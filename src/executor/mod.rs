@@ -114,11 +114,9 @@ pub use expression::{
     CompileContext, CompileError, ExecuteContext, ExprCompiler, ExprVM, Program as ExprProgram,
 };
 pub use parallel::{
-    hash_row_by_keys,
     parallel_hash_build,
     parallel_hash_join,
     parallel_hash_probe,
-    verify_key_match,
     JoinType as ParallelJoinType,
     ParallelConfig,
     ParallelHashTable,

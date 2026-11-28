@@ -48,7 +48,7 @@ use crate::core::{Result, Row, RowVec, Value};
 
 #[cfg(feature = "parallel")]
 use super::expression::RowFilter;
-use super::utils::{hash_composite_key, verify_composite_key_equality};
+use super::hash_table::{hash_row_keys, verify_key_equality};
 
 /// Get number of parallel threads
 #[cfg(feature = "parallel")]
@@ -314,7 +314,7 @@ pub fn parallel_hash_build(
                     .collect();
                 for (local_idx, row) in chunk.iter().enumerate() {
                     deadline.charge(DeadlineSite::ParallelJoin, 1)?;
-                    let hash = hash_composite_key(row, key_indices);
+                    let hash = hash_row_keys(row, key_indices);
                     parts[partition_of(hash, shift)].push((hash, base_idx + local_idx));
                 }
                 Ok(parts)
@@ -350,7 +350,7 @@ pub fn parallel_hash_build(
         KeyMap::with_capacity_and_hasher(row_count, Default::default());
     for (idx, row) in build_rows.iter().enumerate() {
         deadline.charge(DeadlineSite::ParallelJoin, 1)?;
-        let hash = hash_composite_key(row, key_indices);
+        let hash = hash_row_keys(row, key_indices);
         table.entry(hash).or_default().push(idx);
     }
     Ok(ParallelHashTable {
@@ -400,7 +400,7 @@ where
                 for (local_idx, probe_row) in chunk.iter().enumerate() {
                     deadline.charge(DeadlineSite::ParallelJoin, 1)?;
                     let probe_idx = base_idx + local_idx;
-                    let hash = hash_composite_key(probe_row, probe_key_indices);
+                    let hash = hash_row_keys(probe_row, probe_key_indices);
 
                     if let Some(build_indices) = hash_table.get(&hash) {
                         for &build_idx in build_indices {
@@ -423,7 +423,7 @@ where
     let mut matches = Vec::new();
     for (probe_idx, probe_row) in probe_rows.iter().enumerate() {
         deadline.charge(DeadlineSite::ParallelJoin, 1)?;
-        let hash = hash_composite_key(probe_row, probe_key_indices);
+        let hash = hash_row_keys(probe_row, probe_key_indices);
         if let Some(build_indices) = hash_table.get(&hash) {
             for &build_idx in build_indices {
                 deadline.charge(DeadlineSite::ParallelJoin, 1)?;
@@ -434,25 +434,6 @@ where
         }
     }
     Ok(matches)
-}
-
-/// Hash a row using specific key column indices.
-/// Alias for hash_composite_key from utils for backward compatibility.
-#[inline]
-pub fn hash_row_by_keys(row: &Row, key_indices: &[usize]) -> u64 {
-    hash_composite_key(row, key_indices)
-}
-
-/// Verify that two rows match on their respective key columns.
-/// Alias for verify_composite_key_equality from utils for backward compatibility.
-#[inline]
-pub fn verify_key_match(
-    probe_row: &Row,
-    build_row: &Row,
-    probe_key_indices: &[usize],
-    build_key_indices: &[usize],
-) -> bool {
-    verify_composite_key_equality(probe_row, build_row, probe_key_indices, build_key_indices)
 }
 
 // JoinType is imported from operators::hash_join - single source of truth
@@ -483,14 +464,14 @@ fn sequential_probe(
 
     for probe_row in probe_rows.iter() {
         deadline.charge(DeadlineSite::ParallelJoin, 1)?;
-        let hash = hash_row_by_keys(probe_row, probe_key_indices);
+        let hash = hash_row_keys(probe_row, probe_key_indices);
         let mut matched = false;
 
         if let Some(build_indices) = hash_table.get(&hash) {
             for &build_idx in build_indices {
                 deadline.charge(DeadlineSite::ParallelJoin, 1)?;
                 let build_row = &build_rows[build_idx];
-                if verify_key_match(probe_row, build_row, probe_key_indices, build_key_indices) {
+                if verify_key_equality(probe_row, build_row, probe_key_indices, build_key_indices) {
                     matched = true;
                     if let Some(tracker) = build_matched {
                         tracker.mark_matched(build_idx);
@@ -676,12 +657,12 @@ impl Probe<'_> {
                             let mut local_results = Vec::new();
                             for probe_row in chunk {
                                 deadline.charge(DeadlineSite::ParallelJoin, 1)?;
-                                let hash = hash_row_by_keys(probe_row, probe_key_indices);
+                                let hash = hash_row_keys(probe_row, probe_key_indices);
                                 if let Some(build_indices) = hash_table.get(&hash) {
                                     for &build_idx in build_indices {
                                         deadline.charge(DeadlineSite::ParallelJoin, 1)?;
                                         let build_row = &build_rows[build_idx];
-                                        if verify_key_match(
+                                        if verify_key_equality(
                                             probe_row,
                                             build_row,
                                             probe_key_indices,
@@ -722,13 +703,13 @@ impl Probe<'_> {
                             for probe_row in chunk.iter() {
                                 deadline.charge(DeadlineSite::ParallelJoin, 1)?;
                                 let mut matched = false;
-                                let hash = hash_row_by_keys(probe_row, probe_key_indices);
+                                let hash = hash_row_keys(probe_row, probe_key_indices);
 
                                 if let Some(build_indices) = hash_table.get(&hash) {
                                     for &build_idx in build_indices {
                                         deadline.charge(DeadlineSite::ParallelJoin, 1)?;
                                         let build_row = &build_rows[build_idx];
-                                        if verify_key_match(
+                                        if verify_key_equality(
                                             probe_row,
                                             build_row,
                                             probe_key_indices,
@@ -1264,7 +1245,7 @@ mod tests {
 
         assert_eq!(hash_table.row_count, 10_000);
         // Verify some lookups work
-        let test_hash = hash_row_by_keys(&build_rows[500], &[0]);
+        let test_hash = hash_row_keys(&build_rows[500], &[0]);
         assert!(hash_table.get(&test_hash).is_some());
     }
 
@@ -1316,22 +1297,6 @@ mod tests {
         // Each probe row should match exactly one build row
         // 10K probes, each maps to one of 5K build rows
         assert_eq!(matches.len(), 10_000);
-    }
-
-    #[test]
-    fn test_verify_key_match() {
-        let row1 = Row::from_values(vec![Value::Integer(1), Value::Text("a".to_string().into())]);
-        let row2 = Row::from_values(vec![Value::Integer(1), Value::Text("b".to_string().into())]);
-        let row3 = Row::from_values(vec![Value::Integer(2), Value::Text("a".to_string().into())]);
-
-        // Same key column 0
-        assert!(verify_key_match(&row1, &row2, &[0], &[0]));
-
-        // Different key column 0
-        assert!(!verify_key_match(&row1, &row3, &[0], &[0]));
-
-        // Same value in column 1
-        assert!(verify_key_match(&row1, &row3, &[1], &[1]));
     }
 
     // ========================================================================
