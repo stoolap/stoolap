@@ -42,6 +42,8 @@ use crate::common::KeyHasher;
 
 use crate::core::{Row, Value};
 
+use super::utils::values_equal;
+
 /// Sentinel value indicating end of chain or empty bucket.
 const EMPTY: u32 = u32::MAX;
 
@@ -346,7 +348,6 @@ where
 /// Hash row key columns into a single u64.
 ///
 /// Uses KeyHasher which is optimized for trusted keys in embedded database context.
-/// This is the same algorithm used in utils.rs but kept here to avoid circular deps.
 #[inline]
 pub fn hash_row_keys(row: &Row, key_indices: &[usize]) -> u64 {
     let mut hasher = KeyHasher::default();
@@ -386,7 +387,7 @@ fn hash_value<H: Hasher>(hasher: &mut H, value: &Value) {
 /// Verify that two rows have equal key values.
 ///
 /// Used after hash matching to confirm actual equality (handling hash collisions).
-#[inline]
+#[inline(always)]
 pub fn verify_key_equality(row1: &Row, row2: &Row, indices1: &[usize], indices2: &[usize]) -> bool {
     debug_assert_eq!(indices1.len(), indices2.len());
 
@@ -425,32 +426,6 @@ pub fn verify_key_equality(row1: &Row, row2: &Row, indices1: &[usize], indices2:
     }
 
     true
-}
-
-/// Check if two values are equal (for join key comparison).
-///
-/// Uses bit-exact comparison for floats to ensure consistent join semantics.
-/// Two floats that compare equal with `==` will join correctly.
-#[inline]
-fn values_equal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Integer(x), Value::Integer(y)) => x == y,
-        // Exact IEEE equality plus the NaN-equals-NaN convention, matching
-        // Value's PartialEq, the bucketing hash, and the WHERE evaluator
-        // (0.0 = -0.0 joins; all NaNs join each other)
-        (Value::Float(x), Value::Float(y)) => x == y || (x.is_nan() && y.is_nan()),
-        (Value::Text(x), Value::Text(y)) => x == y,
-        (Value::Boolean(x), Value::Boolean(y)) => x == y,
-        (Value::Null(_), Value::Null(_)) => false, // NULL != NULL
-        (Value::Timestamp(x), Value::Timestamp(y)) => x == y,
-        (Value::Extension(x), Value::Extension(y)) => x == y,
-        // Cross-type numeric comparison: convert integer to float and compare bits
-        // Exact above 2^53: `i as f64` rounds and would join i64::MAX
-        // with Float(2^63)
-        (Value::Integer(x), Value::Float(y)) => crate::core::value::i64_eq_f64(*x, *y),
-        (Value::Float(x), Value::Integer(y)) => crate::core::value::i64_eq_f64(*y, *x),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -526,6 +501,30 @@ mod tests {
 
         assert!(verify_key_equality(&row1, &row2, &[0, 1], &[0, 1]));
         assert!(!verify_key_equality(&row1, &row3, &[0, 1], &[0, 1]));
+    }
+
+    fn verify_pair(a: f64, b: f64) -> bool {
+        let r1 = Row::from_values(vec![Value::Float(a)]);
+        let r2 = Row::from_values(vec![Value::Float(b)]);
+        verify_key_equality(&r1, &r2, &[0], &[0])
+    }
+
+    #[test]
+    fn test_float_key_equality_ieee_semantics() {
+        assert!(verify_pair(0.0, -0.0), "0.0 = -0.0 must join");
+        assert!(
+            verify_pair(f64::INFINITY, f64::INFINITY),
+            "inf = inf must join"
+        );
+        assert!(
+            verify_pair(f64::NAN, f64::NAN),
+            "NaN convention: all NaNs join"
+        );
+        assert!(
+            !verify_pair(0.5, 0.5 + f64::EPSILON),
+            "epsilon-close is not equal"
+        );
+        assert!(!verify_pair(1.0, 1.5));
     }
 
     #[test]

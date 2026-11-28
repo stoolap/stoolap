@@ -218,32 +218,6 @@ pub(crate) fn qualified_index(
 }
 
 // ============================================================================
-// Hashing Utilities
-// ============================================================================
-
-/// Hash multiple key columns into a single hash value.
-/// Used heavily in hash joins - called on every row during build and probe phases.
-/// Uses KeyHasher which is optimized for trusted keys in embedded database context.
-#[inline]
-pub fn hash_composite_key(row: &Row, key_indices: &[usize]) -> u64 {
-    let mut hasher = KeyHasher::default();
-
-    for &idx in key_indices {
-        if let Some(value) = row.get(idx) {
-            // Join keys hash via Value's Hash impl so cross-type numeric
-            // keys (Integer 5, Float 5.0) share a bucket; values_equal
-            // decides the match exactly
-            value.hash(&mut hasher);
-        } else {
-            // NULL marker
-            0xDEADBEEFu64.hash(&mut hasher);
-        }
-    }
-
-    hasher.finish()
-}
-
-// ============================================================================
 // Value Comparison Utilities
 // ============================================================================
 
@@ -275,36 +249,6 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
 #[cfg(test)]
 pub fn compare_values(a: &Value, b: &Value) -> Ordering {
     crate::core::value::compare_order_key(Some(a), Some(b), true, None)
-}
-
-/// Verify that all composite key columns match (handles hash collisions).
-#[inline]
-pub fn verify_composite_key_equality(
-    row1: &Row,
-    row2: &Row,
-    indices1: &[usize],
-    indices2: &[usize],
-) -> bool {
-    debug_assert_eq!(indices1.len(), indices2.len());
-
-    for (&idx1, &idx2) in indices1.iter().zip(indices2.iter()) {
-        match (row1.get(idx1), row2.get(idx2)) {
-            (Some(v1), Some(v2)) => {
-                if !values_equal(v1, v2) {
-                    return false;
-                }
-            }
-            (None, None) => {
-                // Both NULL - considered not equal in SQL join semantics
-                return false;
-            }
-            _ => {
-                // One NULL, one not - not equal
-                return false;
-            }
-        }
-    }
-    true
 }
 
 // ============================================================================
@@ -2722,59 +2666,6 @@ mod tests {
     // Hashing Tests
     // ============================================================================
 
-    fn verify_pair(a: f64, b: f64) -> bool {
-        let r1 = Row::from_values(vec![Value::Float(a)]);
-        let r2 = Row::from_values(vec![Value::Float(b)]);
-        verify_composite_key_equality(&r1, &r2, &[0], &[0])
-    }
-
-    #[test]
-    fn test_float_key_equality_ieee_semantics() {
-        assert!(verify_pair(0.0, -0.0), "0.0 = -0.0 must join");
-        assert!(
-            verify_pair(f64::INFINITY, f64::INFINITY),
-            "inf = inf must join"
-        );
-        assert!(
-            verify_pair(f64::NAN, f64::NAN),
-            "NaN convention: all NaNs join"
-        );
-        assert!(
-            !verify_pair(0.5, 0.5 + f64::EPSILON),
-            "epsilon-close is not equal"
-        );
-        assert!(!verify_pair(1.0, 1.5));
-    }
-
-    #[test]
-    fn test_hash_composite_key_single() {
-        let row = Row::from(vec![Value::Integer(42)]);
-        let hash1 = hash_composite_key(&row, &[0]);
-        let hash2 = hash_composite_key(&row, &[0]);
-        assert_eq!(hash1, hash2);
-    }
-
-    #[test]
-    fn test_hash_composite_key_multiple() {
-        let row = Row::from(vec![
-            Value::Integer(1),
-            Value::Text("test".into()),
-            Value::Integer(3),
-        ]);
-        let hash = hash_composite_key(&row, &[0, 1]);
-        assert_ne!(hash, 0);
-    }
-
-    #[test]
-    fn test_hash_composite_key_different_values() {
-        let row1 = Row::from(vec![Value::Integer(1)]);
-        let row2 = Row::from(vec![Value::Integer(2)]);
-
-        let hash1 = hash_composite_key(&row1, &[0]);
-        let hash2 = hash_composite_key(&row2, &[0]);
-        assert_ne!(hash1, hash2);
-    }
-
     #[test]
     fn test_hash_row() {
         let row1 = Row::from(vec![Value::Integer(1), Value::Text("a".into())]);
@@ -3094,45 +2985,6 @@ mod tests {
             find_column_index(&(None, "unknown".to_string()), &columns),
             None
         );
-    }
-
-    // ============================================================================
-    // Verify Composite Key Equality Tests
-    // ============================================================================
-
-    #[test]
-    fn test_verify_composite_key_equality_equal() {
-        let row1 = Row::from(vec![Value::Integer(1), Value::Text("a".into())]);
-        let row2 = Row::from(vec![Value::Integer(1), Value::Text("a".into())]);
-
-        assert!(verify_composite_key_equality(
-            &row1,
-            &row2,
-            &[0, 1],
-            &[0, 1]
-        ));
-    }
-
-    #[test]
-    fn test_verify_composite_key_equality_not_equal() {
-        let row1 = Row::from(vec![Value::Integer(1), Value::Text("a".into())]);
-        let row2 = Row::from(vec![Value::Integer(1), Value::Text("b".into())]);
-
-        assert!(!verify_composite_key_equality(
-            &row1,
-            &row2,
-            &[0, 1],
-            &[0, 1]
-        ));
-    }
-
-    #[test]
-    fn test_verify_composite_key_equality_partial() {
-        let row1 = Row::from(vec![Value::Integer(1), Value::Text("a".into())]);
-        let row2 = Row::from(vec![Value::Integer(1), Value::Text("b".into())]);
-
-        // Only compare first column
-        assert!(verify_composite_key_equality(&row1, &row2, &[0], &[0]));
     }
 
     // ============================================================================

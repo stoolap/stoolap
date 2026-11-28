@@ -190,7 +190,7 @@ fn float_infinity_self_join() {
 #[test]
 fn float_zero_and_infinity_parallel_path() {
     // 11K build rows exceed the 10K parallel-join threshold, so this
-    // exercises verify_composite_key_equality's float arm (an epsilon
+    // exercises the parallel join's key check on floats (an epsilon
     // there dropped Infinity self-joins and previously diverged from
     // the streaming verifier on 0.0 vs -0.0)
     let db = Database::open("memory://xtype_par_float").unwrap();
