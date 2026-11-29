@@ -156,8 +156,8 @@ fn test_names_with_an_apostrophe_read_as_names_without() {
     let db = setup("identity_apostrophe_names");
     for (quoted, plain) in [
         (
-            "SELECT g, SUM(v) AS \"x'Y\" FROM t GROUP BY g ORDER BY g",
-            "SELECT g, SUM(v) AS xy FROM t GROUP BY g ORDER BY g",
+            "SELECT g, MAX(v) AS \"x'Y\" FROM t GROUP BY g ORDER BY g",
+            "SELECT g, MAX(v) AS xy FROM t GROUP BY g ORDER BY g",
         ),
         (
             "SELECT g + 1 AS \"x'Y\", COUNT(*) FROM t GROUP BY g + 1 ORDER BY 1",
