@@ -52,6 +52,42 @@ fn a_parallel_hash_join_makes_only_the_pairs_its_residual_passes() {
     }
 }
 
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn only_a_residual_asking_a_subquery_probes_on_one_thread() {
+    use stoolap::test_failpoints::parallel_probes;
+    let db = open("residual_pair_parallel_probes");
+    let on = "ON b.k = a.k AND b.ts > a.ts AND b.ts < a.ts + 1500";
+    for (sql, rows, across) in [
+        (
+            "SELECT a.id, b.id, (SELECT MAX(ts) FROM a) FROM a JOIN b ON b.k = a.k".to_string(),
+            144_000,
+            true,
+        ),
+        (
+            format!("SELECT a.id, b.id, (SELECT MAX(ts) FROM a) FROM a JOIN b {on}"),
+            11_000,
+            true,
+        ),
+        (
+            format!(
+                "SELECT a.id, b.id FROM a JOIN b {on} \
+                 AND EXISTS (SELECT 1 FROM a c WHERE c.id = b.id - a.id)"
+            ),
+            11_000,
+            false,
+        ),
+    ] {
+        let probes = parallel_probes();
+        assert_eq!(db.query(&sql, ()).unwrap().count(), rows, "{sql}");
+        assert_eq!(
+            parallel_probes() > probes,
+            across,
+            "{sql} probes across threads"
+        );
+    }
+}
+
 #[test]
 fn a_residual_asked_of_each_pair_answers_as_its_condition() {
     let db = open("residual_pair_answers");

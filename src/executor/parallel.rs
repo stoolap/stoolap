@@ -717,7 +717,10 @@ fn probe_chunk_rows(rows: usize, config: &ParallelConfig) -> usize {
     let threads = num_threads();
     let chunk_rows = rows.div_ceil(threads).clamp(1, config.chunk_size.max(1000));
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::join_probe_chunks(rows, chunk_rows, threads);
+    {
+        crate::test_failpoints::join_probe_chunks(rows, chunk_rows, threads);
+        crate::test_failpoints::parallel_probed();
+    }
     chunk_rows
 }
 
@@ -761,7 +764,8 @@ impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
         } = *self;
         let (filters, site) = residual;
         // A residual's subqueries run through a site of this thread only
-        let use_parallel = use_parallel && site.is_none();
+        #[cfg(feature = "parallel")]
+        let use_parallel = use_parallel && !filters.iter().any(JoinFilter::asks_subqueries);
         let (matched_rows, unmatched_probe_rows, rejected) = {
             #[cfg(feature = "parallel")]
             {

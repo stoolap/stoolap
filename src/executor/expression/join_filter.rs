@@ -47,6 +47,13 @@ impl JoinFilter {
         }
     }
 
+    /// Whether the condition runs a subquery, which only its statement's
+    /// site on the calling thread answers
+    #[cfg(feature = "parallel")]
+    pub(crate) fn asks_subqueries(&self) -> bool {
+        self.bound.program.has_subqueries()
+    }
+
     /// Whether every thread may run this filter as it is, without a
     /// [`Self::worker`] of its own
     #[cfg(feature = "parallel")]
