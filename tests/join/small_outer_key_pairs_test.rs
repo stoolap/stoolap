@@ -467,3 +467,55 @@ fn a_seal_inside_the_tuple_probe_leaves_the_join_to_the_lists() {
     );
     assert_eq!(answer(&db, "s JOIN t", ORDERS[0]), want, "after the seal");
 }
+
+#[test]
+fn a_snapshot_of_a_memory_table_joins_a_row_whose_key_moved_since() {
+    use stoolap::IsolationLevel;
+    let db = Database::open("memory://snapshot_pairs_moved_key").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT NOT NULL, ts INTEGER NOT NULL, \
+         v INTEGER NOT NULL, UNIQUE (k, ts))",
+        "INSERT INTO t SELECT value, 'k' || CAST(value % 100 AS TEXT), value / 100, value \
+         FROM generate_series(1, 140000)",
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, k TEXT, ts INTEGER)",
+        "INSERT INTO s SELECT id, k, ts FROM t WHERE id IN (70001, 70002)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT COUNT(*), SUM(t.v) FROM s JOIN t ON t.k = s.k AND t.ts = s.ts";
+    let mut snapshot = db
+        .begin_with_isolation(IsolationLevel::SnapshotIsolation)
+        .unwrap();
+    let mut read = || -> (i64, i64) {
+        let row = snapshot.query(sql, ()).unwrap().next().unwrap().unwrap();
+        (row.get(0).unwrap(), row.get(1).unwrap())
+    };
+    assert_eq!(read(), (2, 140_003), "before the update");
+    db.execute("UPDATE t SET k = 'z' WHERE id = 70001", ())
+        .unwrap();
+    assert_eq!(read(), (2, 140_003), "the snapshot's rows");
+}
+
+#[test]
+fn outer_rows_sharing_a_key_read_its_rows_once_by_the_pairs_index() {
+    let db = Database::open("memory://shared_outer_pairs_key").unwrap();
+    for sql in [
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, k TEXT NOT NULL, ts INTEGER NOT NULL, \
+         v INTEGER NOT NULL)",
+        "CREATE INDEX d_kts ON d (k, ts)",
+        "INSERT INTO d SELECT value, CASE WHEN value <= 100 THEN 'x' \
+         ELSE 'k' || CAST(value % 100 AS TEXT) END, \
+         CASE WHEN value <= 100 THEN 1 ELSE value / 100 + 10 END, value \
+         FROM generate_series(1, 140000)",
+        "CREATE TABLE q (id INTEGER PRIMARY KEY, k TEXT, ts INTEGER)",
+        "INSERT INTO q SELECT value, 'x', 1 FROM generate_series(1, 700)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT COUNT(*), SUM(d.v) FROM q JOIN d ON d.k = q.k AND d.ts = q.ts";
+    let row = db.query(sql, ()).unwrap().next().unwrap().unwrap();
+    let got: (i64, i64) = (row.get(0).unwrap(), row.get(1).unwrap());
+    assert_eq!(got, (70_000, 700 * 5050), "{sql}");
+    let paths = paths(&db, sql);
+    assert!(paths.contains("key_read.key_members"), "{sql}: {paths}");
+}

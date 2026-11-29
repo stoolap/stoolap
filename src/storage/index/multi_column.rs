@@ -1137,6 +1137,31 @@ impl Index for MultiColumnIndex {
         }
     }
 
+    /// A key of every column only: its list's length is read before a copy
+    fn get_row_ids_equal_capped_into(
+        &self,
+        values: &[Value],
+        max: usize,
+        buffer: &mut Vec<i64>,
+    ) -> Option<crate::storage::traits::CappedEqual> {
+        use crate::storage::traits::CappedEqual;
+        if values.len() != self.column_ids.len() {
+            return None;
+        }
+        if self.closed.load(AtomicOrdering::Acquire) {
+            return Some(CappedEqual::Copied);
+        }
+        let key = CompositeKey(values.to_vec());
+        let value_to_rows = self.value_to_rows.read();
+        if let Some(row_ids) = value_to_rows.get(&key) {
+            if row_ids.len() > max {
+                return Some(CappedEqual::OverCap);
+            }
+            row_ids.copy_into(buffer);
+        }
+        Some(CappedEqual::Copied)
+    }
+
     // Uses default trait implementation: get_row_ids_in_range delegates to get_row_ids_in_range_into
 
     fn clear(&self) -> Result<()> {
@@ -1399,6 +1424,43 @@ mod tests {
         // Partial match (first column only)
         let results = index.find(&[Value::Integer(1)]).unwrap();
         assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn a_capped_probe_copies_nothing_of_a_key_past_the_cap() {
+        use crate::storage::traits::CappedEqual;
+        let index = MultiColumnIndex::new(
+            "capped_idx".to_string(),
+            "capped_table".to_string(),
+            vec!["col1".to_string(), "col2".to_string()],
+            vec![0, 1],
+            vec![DataType::Integer, DataType::Integer],
+            false,
+            0,
+        );
+        for row_id in 0..3 {
+            index
+                .add(&[Value::Integer(1), Value::Integer(2)], row_id, 0)
+                .unwrap();
+        }
+        let key = [Value::Integer(1), Value::Integer(2)];
+        let mut buffer = vec![-1];
+        assert_eq!(
+            index.get_row_ids_equal_capped_into(&key, 2, &mut buffer),
+            Some(CappedEqual::OverCap)
+        );
+        assert_eq!(buffer, [-1], "an over-cap key appended ids");
+        assert_eq!(
+            index.get_row_ids_equal_capped_into(&key, 3, &mut buffer),
+            Some(CappedEqual::Copied)
+        );
+        buffer[1..].sort_unstable();
+        assert_eq!(buffer, [-1, 0, 1, 2]);
+        assert_eq!(
+            index.get_row_ids_equal_capped_into(&key[..1], 3, &mut buffer),
+            None,
+            "a prefix is not answered capped"
+        );
     }
 
     #[test]

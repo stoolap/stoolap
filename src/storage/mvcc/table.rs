@@ -3411,7 +3411,10 @@ impl MVCCTable {
             return Ok(None);
         }
         let start = out.len();
-        index.get_row_ids_equal_into(&ordered, out);
+        match index.get_row_ids_equal_capped_into(&ordered, max, out) {
+            Some(CappedEqual::Copied) => {}
+            other => return Ok(other),
+        }
         if let Some(view) = self.view.as_ref() {
             let history = HistoryProbe::new(&self.version_store, view);
             history.add_to(&**index, &|stored| stored == &ordered[..], &mut |id| {
@@ -5185,6 +5188,11 @@ impl Table for MVCCTable {
         let Some(tuple) = self.tuple_index(columns) else {
             return Ok(None);
         };
+        // The indexes name every row the view sees under a key only while
+        // this epoch holds
+        let Some(epoch) = self.candidate_view_epoch() else {
+            return Ok(None);
+        };
         let start = out.len();
         for key in keys.chunks(columns.len()) {
             if key.iter().any(Value::is_null) {
@@ -5198,6 +5206,10 @@ impl Table for MVCCTable {
                     return Ok(other);
                 }
             }
+        }
+        if self.candidate_view_epoch() != Some(epoch) {
+            out.truncate(start);
+            return Ok(None);
         }
         out[start..].sort_unstable();
         let mut kept = start;

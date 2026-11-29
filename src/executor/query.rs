@@ -6945,13 +6945,18 @@ impl Executor {
             return Ok(None);
         }
         let inner: Vec<&str> = pairs.iter().map(|(inner, _)| inner.as_str()).collect();
+        // Each key once: outer rows sharing one would spend the cap on its ids again
+        let mut seen = ahash::AHashSet::with_capacity(rows.len());
         let mut keys = Vec::with_capacity(rows.len() * pairs.len());
         for row in rows {
-            for &at in &outer {
-                let Some(value) = row.get(at) else {
-                    return Ok(None);
-                };
-                keys.push(value.clone());
+            let Some(key) = (outer.iter())
+                .map(|&at| row.get(at))
+                .collect::<Option<smallvec::SmallVec<[&Value; 4]>>>()
+            else {
+                return Ok(None);
+            };
+            if seen.insert(key.clone()) {
+                keys.extend(key.into_iter().cloned());
             }
         }
         let mut ids = Vec::new();
