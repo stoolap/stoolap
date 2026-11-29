@@ -8536,7 +8536,10 @@ impl Table for SegmentedTable {
         scratch: &mut crate::storage::traits::ProbeScratch,
     ) -> Result<Option<crate::storage::traits::CappedEqual>> {
         use crate::storage::traits::CappedEqual;
-        if self.snapshot_seq.is_some() || columns.is_empty() {
+        if self.snapshot_seq.is_some()
+            || columns.is_empty()
+            || !keys.len().is_multiple_of(columns.len())
+        {
             return Ok(None);
         }
         let generation = self.segment_mgr.seal_generation();

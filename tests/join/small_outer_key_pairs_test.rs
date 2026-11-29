@@ -519,3 +519,36 @@ fn outer_rows_sharing_a_key_read_its_rows_once_by_the_pairs_index() {
     let paths = paths(&db, sql);
     assert!(paths.contains("key_read.key_members"), "{sql}: {paths}");
 }
+
+#[test]
+fn keys_ending_in_part_of_a_key_answer_nothing() {
+    use stoolap::core::Value;
+    use stoolap::storage::traits::{Engine, ProbeScratch};
+    let ask = |db: &Database, place: &str| {
+        let tx = db.engine().begin_transaction().unwrap();
+        let table = tx.get_table("t").unwrap();
+        let keys = [Value::text("k1"), Value::Integer(700), Value::text("k2")];
+        let mut out = vec![-1];
+        let found = table
+            .equality_candidates_in(
+                &["k", "ts"],
+                &keys,
+                64,
+                &mut out,
+                &mut ProbeScratch::default(),
+            )
+            .unwrap();
+        assert_eq!((found, out), (None, vec![-1]), "{place}");
+    };
+    let memory = Database::open("memory://pairs_part_of_a_key").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT NOT NULL, ts INTEGER NOT NULL, \
+         UNIQUE (k, ts))",
+        "INSERT INTO t VALUES (70001, 'k1', 700)",
+    ] {
+        memory.execute(sql, ()).unwrap();
+    }
+    ask(&memory, "hot");
+    let dir = tempfile::tempdir().unwrap();
+    ask(&tables(&dir, true), "sealed");
+}

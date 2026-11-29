@@ -5185,6 +5185,9 @@ impl Table for MVCCTable {
         let [_, _, ..] = columns else {
             return Ok(None);
         };
+        if !keys.len().is_multiple_of(columns.len()) {
+            return Ok(None);
+        }
         let Some(tuple) = self.tuple_index(columns) else {
             return Ok(None);
         };

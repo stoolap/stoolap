@@ -1087,9 +1087,10 @@ pub trait Table: Send + Sync {
     /// the table: at most `max` ids in all, sorted and distinct, or None
     /// and `out` as it was. A key is a value of each of `columns` in turn,
     /// `keys` the keys one after another; one with a NULL equals nothing
-    /// and adds no id. Keys of more than one column are asked of an index
-    /// over exactly those columns. The ids are candidates: a caller reads
-    /// each row and checks its values
+    /// and adds no id, and keys ending in a part of a key answer None. Keys
+    /// of more than one column are asked of an index over exactly those
+    /// columns. The ids are candidates: a caller reads each row and checks
+    /// its values
     fn equality_candidates_in(
         &self,
         columns: &[&str],
