@@ -233,3 +233,48 @@ fn a_key_named_after_a_using_merge_narrows_by_the_value_the_join_reads() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_key_no_one_column_carries_runs_the_hash_join_once() {
+    use stoolap::test_failpoints::join_side_runs;
+    let right = [
+        "INSERT INTO a VALUES (1, 1)",
+        "INSERT INTO b VALUES (1, 2, 7), (2, 1, 7)",
+    ];
+    let sides = "a RIGHT JOIN b USING (k) JOIN w";
+    let mut wrong = Vec::new();
+    for seal in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = using_tables(&dir, seal, &right);
+        let runs = |on: &str| {
+            let sql = format!("SELECT COUNT(*) FROM {sides} ON {on}");
+            let before = join_side_runs();
+            let row = db.query(&sql, ()).unwrap().next().unwrap().unwrap();
+            let got: i64 = row.get(0).unwrap();
+            (got, join_side_runs() - before)
+        };
+        // An expression key never probes: the hash join reads each side once
+        let (_, hash) = runs("w.id + 0 = k");
+        for on in ["w.id = k", "w.bucket = w.match_k AND w.id = k"] {
+            let (got, ran) = runs(on);
+            if (got, ran) != (2, hash) {
+                wrong.push(format!(
+                    "seal={seal}: ON {on}: {got} rows, {ran} side runs, want 2 and {hash}"
+                ));
+            }
+            let plan: Vec<String> = db
+                .query(&format!("EXPLAIN SELECT COUNT(*) FROM {sides} ON {on}"), ())
+                .unwrap()
+                .map(|row| row.unwrap().get::<String>(0).unwrap())
+                .collect();
+            if plan.iter().any(|line| line.contains("Index Nested Loop")) {
+                wrong.push(format!(
+                    "seal={seal}: ON {on}: EXPLAIN shows an index join:\n{}",
+                    plan.join("\n")
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

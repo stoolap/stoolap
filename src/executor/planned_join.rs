@@ -28,7 +28,9 @@ use super::operators::index_nested_loop::IndexLookupStrategy;
 use super::prepared_join::{PreparedJoin, SideArms};
 use super::query::{CteNames, HOT_INNER_ROWS_PER_KEY, SMALL_OUTER_ROWS};
 use super::query_classification::QueryClassification;
-use super::utils::{bare_name, eq_names, probes_by_equality, qualified, split_qualified};
+use super::utils::{
+    bare_name, eq_names, get_table_alias_from_expr, probes_by_equality, qualified, split_qualified,
+};
 use super::Executor;
 
 /// What a join's plan is decided from: the statement, and its WHERE as the
@@ -101,13 +103,13 @@ impl Executor {
         [left_alias, right_alias]: [Option<&str>; 2],
         rows_sides: [bool; 2],
     ) -> [Option<IndexProbe>; 2] {
-        let probe = |inner: &Expression, aliases, rows: bool| match rows {
+        let probe = |sides, aliases, rows: bool| match rows {
             true => None,
-            false => self.index_probe(ctes, inner, condition, join_type, aliases),
+            false => self.index_probe(ctes, sides, condition, join_type, aliases),
         };
         [
-            probe(right, [left_alias, right_alias], rows_sides[1]),
-            probe(left, [right_alias, left_alias], rows_sides[0]),
+            probe([left, right], [left_alias, right_alias], rows_sides[1]),
+            probe([right, left], [right_alias, left_alias], rows_sides[0]),
         ]
     }
 
@@ -206,12 +208,13 @@ impl Executor {
     /// How an index join finds the rows of `inner_expr` for a key: its
     /// primary key, an index on the key column, or, when neither has it,
     /// the table's candidates for the key, which a run takes only where
-    /// they pay. `aliases` are the outer side's and the inner side's. Only
-    /// an INNER or LEFT join probes, with an equality between the sides
+    /// they pay. `sides` and `aliases` are the outer side's and the inner
+    /// side's. Only an INNER or LEFT join probes, with an equality between
+    /// the sides
     fn index_probe(
         &self,
         ctes: CteNames<'_>,
-        inner_expr: &Expression,
+        [outer_expr, inner_expr]: [&Expression; 2],
         condition: Option<&Expression>,
         join_type: &str,
         [outer_alias, inner_alias]: [Option<&str>; 2],
@@ -282,9 +285,10 @@ impl Executor {
             }
             None => !(schema.columns.iter()).any(|c| eq_names(&c.name_lower, outer_col)),
         };
-        // The probe takes the first pair that joins the two sides
+        // The probe takes the first pair that joins the two sides by an
+        // outer column the run finds alone
         let keys: Vec<(String, String)> = (sided.into_iter())
-            .filter(|(_, outer)| outer_side(outer))
+            .filter(|(_, outer)| outer_side(outer) && self.names_once(ctes, outer_expr, outer))
             .collect();
         let (inner_col, outer_col) = keys.first()?.clone();
         let is_pk = schema
@@ -304,6 +308,40 @@ impl Executor {
             outer_col,
             keys,
         })
+    }
+
+    /// Whether `column`, an outer key as the ON names it, means one column
+    /// of what the join `side` reads: a bare name one table of the join
+    /// has, never a USING merge's; a qualified one a column its table has.
+    /// A table whose columns planning cannot see carries no bare name
+    fn names_once(&self, ctes: CteNames<'_>, side: &Expression, column: &str) -> bool {
+        if !matches!(side, Expression::JoinSource(_)) {
+            return true;
+        }
+        let mut leaves = Vec::new();
+        join_leaves(side, &mut leaves);
+        let has = |leaf: &Expression, name: &str| {
+            (self.base_table_side_schema(leaf, ctes))
+                .map(|schema| schema.columns.iter().any(|c| eq_names(&c.name_lower, name)))
+        };
+        match split_qualified(column) {
+            Some((qualifier, name)) => leaves
+                .iter()
+                .find(|leaf| {
+                    get_table_alias_from_expr(leaf).is_some_and(|a| eq_names(&a, qualifier))
+                })
+                .is_none_or(|leaf| has(leaf, name) != Some(false)),
+            None => {
+                let mut carriers = 0;
+                for leaf in leaves {
+                    match has(leaf, column) {
+                        Some(carries) => carriers += usize::from(carries),
+                        None => return false,
+                    }
+                }
+                carriers == 1
+            }
+        }
     }
 
     /// Whether the right side of an INNER join is small beside its left one,
@@ -530,6 +568,17 @@ fn join_key_pairs(condition: &Expression, pairs: &mut Vec<(String, String)>) {
             join_key_pairs(&infix.right, pairs);
         }
         _ => {}
+    }
+}
+
+/// The sources the join `expr` reads, in order
+fn join_leaves<'e>(expr: &'e Expression, leaves: &mut Vec<&'e Expression>) {
+    match expr {
+        Expression::JoinSource(join) => {
+            join_leaves(&join.left, leaves);
+            join_leaves(&join.right, leaves);
+        }
+        leaf => leaves.push(leaf),
     }
 }
 
