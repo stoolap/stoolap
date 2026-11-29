@@ -41,7 +41,8 @@ use crate::core::value::NULL_VALUE;
 use crate::core::{Result, Row, Value, ValueMap};
 use crate::executor::expression::{RowFilter, SubqueryExecutor};
 use crate::executor::hash_table::{
-    hash_key_value, hash_row_keys, verify_key_equality, JoinHashTable,
+    computed_read, hash_key_value, hash_keys_of, hash_row_keys, verify_key_equality,
+    verify_keys_of, ComputedKeys, JoinHashTable,
 };
 use crate::executor::operator::{Operator, RowRef};
 use crate::executor::operators::index_nested_loop::reading_key;
@@ -243,6 +244,16 @@ pub struct HashJoinOperator<'a> {
     current_cross_key: Option<Value>,
     // The call's deadline, charged per build row, probe row and pair
     deadline: Deadline,
+    // The values the sides computed for their expression keys
+    computed: Option<Box<ComputedSides>>,
+}
+
+/// The values each side of a hash join computed for its expression keys,
+/// and the probe rows read so far, the last of which is the current one
+struct ComputedSides {
+    left: Option<ComputedKeys>,
+    right: Option<ComputedKeys>,
+    probed: usize,
 }
 
 /// A build key column on one side of a cross, and for a TEXT one, its rows
@@ -312,6 +323,7 @@ impl<'a> HashJoinOperator<'a> {
             cross: None,
             current_cross_key: None,
             deadline: Deadline::NONE,
+            computed: None,
         }
     }
 
@@ -416,6 +428,7 @@ impl<'a> HashJoinOperator<'a> {
             cross: None,
             current_cross_key: None,
             deadline: Deadline::NONE,
+            computed: None,
         }
     }
 
@@ -465,6 +478,7 @@ impl<'a> HashJoinOperator<'a> {
             cross: None,
             current_cross_key: None,
             deadline: Deadline::NONE,
+            computed: None,
         }
     }
 
@@ -472,6 +486,40 @@ impl<'a> HashJoinOperator<'a> {
     pub(crate) fn with_deadline(mut self, deadline: Deadline) -> Self {
         self.deadline = deadline;
         self
+    }
+
+    /// The values the left and the right side computed for their expression
+    /// keys, read by the key indices past each side's columns. Each side's
+    /// rows come in the order the values were computed in
+    pub(crate) fn with_computed_keys(
+        mut self,
+        (left, right): (Option<ComputedKeys>, Option<ComputedKeys>),
+    ) -> Self {
+        if left.is_some() || right.is_some() {
+            debug_assert!(!self.is_self_join && self.hash_table.is_none());
+            self.computed = Some(Box::new(ComputedSides {
+                left,
+                right,
+                probed: 0,
+            }));
+        }
+        self
+    }
+
+    /// The position of the current probe row among the probe side's rows
+    fn probe_at(&self) -> usize {
+        self.computed
+            .as_ref()
+            .map_or(0, |sides| sides.probed.saturating_sub(1))
+    }
+
+    /// The probe and the build side's computed keys
+    fn computed_sides(&self) -> Option<(Option<&ComputedKeys>, Option<&ComputedKeys>)> {
+        let sides = self.computed.as_deref()?;
+        Some(match self.build_side {
+            JoinSide::Left => (sides.right.as_ref(), sides.left.as_ref()),
+            JoinSide::Right => (sides.left.as_ref(), sides.right.as_ref()),
+        })
     }
 
     /// Attach the non-equality part of the ON clause.
@@ -706,8 +754,13 @@ impl Operator for HashJoinOperator<'_> {
         }
 
         // Build hash table
-        let build_key_indices = self.build_key_indices().to_vec();
-        let hash_table = JoinHashTable::build(&build_rows, &build_key_indices);
+        let build_key_indices = self.build_key_indices();
+        let hash_table = match self.computed_sides() {
+            None => JoinHashTable::build(&build_rows, build_key_indices),
+            Some((_, build)) => {
+                JoinHashTable::build_read(&build_rows, build_key_indices, &computed_read(build))
+            }
+        };
 
         // Track which build rows match for OUTER joins that need unmatched BUILD rows:
         // - FULL: always need unmatched rows from both sides
@@ -769,12 +822,24 @@ impl Operator for HashJoinOperator<'_> {
                             .and_then(|build_key| sql_eq(build_key, key))
                             == Some(true)
                     }
-                    None => verify_key_equality(
-                        self.current_probe_row.as_ref().unwrap(),
-                        build_row,
-                        self.probe_key_indices(),
-                        self.build_key_indices(),
-                    ),
+                    None => match self.computed_sides() {
+                        None => verify_key_equality(
+                            self.current_probe_row.as_ref().unwrap(),
+                            build_row,
+                            self.probe_key_indices(),
+                            self.build_key_indices(),
+                        ),
+                        Some((probe, build)) => verify_keys_of(
+                            (
+                                &computed_read(probe),
+                                self.current_probe_row.as_ref().unwrap(),
+                                self.probe_at(),
+                            ),
+                            (&computed_read(build), build_row, build_idx),
+                            self.probe_key_indices(),
+                            self.build_key_indices(),
+                        ),
+                    },
                 };
                 if equal {
                     if !self.residual.is_empty() && !self.residual_matches(build_idx)? {
@@ -850,9 +915,18 @@ impl Operator for HashJoinOperator<'_> {
             match next_probe {
                 Some(probe_row) => {
                     self.deadline.charge(DeadlineSite::HashJoin, 1)?;
+                    if let Some(sides) = self.computed.as_deref_mut() {
+                        sides.probed += 1;
+                    }
                     // Compute hash for probe row (no allocation - use slice directly)
                     let probe_key_indices = self.probe_key_indices();
-                    let hash = hash_row_keys(&probe_row, probe_key_indices);
+                    let hash = match self.computed_sides() {
+                        None => hash_row_keys(&probe_row, probe_key_indices),
+                        Some((probe, _)) => {
+                            let at = self.probe_at();
+                            hash_keys_of(&computed_read(probe), &probe_row, at, probe_key_indices)
+                        }
+                    };
 
                     let crosses = self.cross.as_ref().is_some_and(|cross| {
                         probe_row

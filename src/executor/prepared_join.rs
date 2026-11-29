@@ -33,6 +33,7 @@ use super::join_executor::JoinAnalysis;
 use super::prepared_select::{JoinBlocks, PreparedGrouped};
 use super::query::JoinOutput;
 use super::query_cache::{NestedPlan, PlanValidity};
+use super::utils::KeyPair;
 
 /// The programs one compile builds, shared only once they are held
 pub type BuiltPrograms = SmallVec<[SharedProgram; 2]>;
@@ -53,11 +54,21 @@ pub enum JoinProgramKey {
         /// The inner fetch takes the WHERE's filter on the inner table
         inner_taken: bool,
     },
-    /// The ON clause without the keys a hash join matches, over the joined row
+    /// The ON clause without the keys a hash join matches, over the joined
+    /// row, by the conjuncts of its key expressions too
     HashResidual {
         left_keys: Vec<usize>,
         right_keys: Vec<usize>,
+        key_conjuncts: Vec<usize>,
         columns: Vec<String>,
+    },
+    /// A hash join's key expressions over a (left, right) pair, the left
+    /// side's then the right's, by their conjuncts on each side
+    KeyExpressions {
+        left: Vec<usize>,
+        right: Vec<usize>,
+        left_cols: Vec<String>,
+        right_cols: Vec<String>,
     },
     /// The whole ON clause over a (left, right) pair
     Pair {
@@ -85,12 +96,14 @@ struct WhereKey {
 }
 
 /// The key equalities a join's analysis was asked for: the sides' columns,
-/// and the key pairs it was told to leave in the residual
+/// the key pairs it was told to leave in the residual, and whether it takes
+/// key expressions
 #[derive(Debug)]
 struct AnalysisKey {
     left_cols: Vec<String>,
     right_cols: Vec<String>,
-    kept_out: Vec<(usize, usize)>,
+    kept_out: Vec<KeyPair>,
+    expressions: bool,
 }
 
 /// The joined rows a statement's output was built for: their columns, and
@@ -462,18 +475,19 @@ impl PreparedJoin {
     }
 
     /// The analysis of the join of `left_cols` and `right_cols` that leaves
-    /// the key pairs of `kept_out` in the residual, or the one `analyze` makes
-    pub fn analysis(
+    /// the key pairs of `kept_out` in the residual, with key expressions when
+    /// `expressions`, or the one `analyze` makes
+    pub(crate) fn analysis(
         &self,
-        left_cols: &[String],
-        right_cols: &[String],
-        kept_out: &[(usize, usize)],
+        (left_cols, right_cols): (&[String], &[String]),
+        (kept_out, expressions): (&[KeyPair], bool),
         analyze: impl FnOnce() -> JoinAnalysis,
     ) -> Arc<JoinAnalysis> {
         let wanted = |held: &AnalysisKey| {
             held.left_cols == left_cols
                 && held.right_cols == right_cols
                 && held.kept_out == kept_out
+                && held.expressions == expressions
         };
         if let Some(held) = self.analyses.find(wanted) {
             return held;
@@ -485,6 +499,7 @@ impl PreparedJoin {
                 left_cols: left_cols.to_vec(),
                 right_cols: right_cols.to_vec(),
                 kept_out: kept_out.to_vec(),
+                expressions,
             },
             || Arc::clone(&analysis),
         );

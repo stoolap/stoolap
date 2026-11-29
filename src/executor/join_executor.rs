@@ -80,11 +80,13 @@
 use crate::common::deadline::DeadlineSite;
 use crate::common::CompactArc;
 use crate::core::predicate::{kind, KeySide};
-use crate::core::{Result, Row, RowVec, Schema};
+use crate::core::{Result, Row, RowVec, Schema, Value};
 use crate::executor::aggregation::{compile_over_pair, compile_over_slots};
 use crate::executor::context::ExecutionContext;
-use crate::executor::expression::{JoinFilter, RowFilter, SharedProgram, SubqueryExecutor};
-use crate::executor::hash_table::JoinHashTable;
+use crate::executor::expression::{
+    ExecuteContext, ExprVM, JoinFilter, RowFilter, SharedProgram, SubqueryExecutor,
+};
+use crate::executor::hash_table::{ComputedKeys, JoinHashTable, SideKeys};
 use crate::executor::operator::{MaterializedOperator, Operator, RowRef};
 use crate::executor::operators::hash_join::{HashJoinOperator, JoinSide, JoinType};
 use crate::executor::operators::index_nested_loop::{
@@ -92,11 +94,12 @@ use crate::executor::operators::index_nested_loop::{
 };
 use crate::executor::operators::nested_loop_join::NestedLoopJoinOperator;
 use crate::executor::parallel::{
-    parallel_hash_join_with_room, HashJoinSlices, ParallelConfig, DEFAULT_PARALLEL_JOIN_THRESHOLD,
+    parallel_hash_join_computed, parallel_hash_join_with_room, HashJoinSlices, ParallelConfig,
+    DEFAULT_PARALLEL_JOIN_THRESHOLD,
 };
 use crate::executor::prepared_join::{BuiltPrograms, Held, JoinProgramKey, PreparedJoin};
 use crate::executor::prepared_select::{JoinBlocks, PreparedRunner, SiteRunner};
-use crate::executor::utils::{column_kinds, extract_join_keys_and_residual_keeping};
+use crate::executor::utils::{column_kinds, join_keys, KeyPair};
 use crate::functions::registry::global_registry;
 use crate::parser::ast::Expression;
 use crate::planner::join::{pair_method, PairMethod};
@@ -170,12 +173,29 @@ pub struct JoinAnalysis {
     pub left_key_indices: Vec<usize>,
     /// Right side key column indices for equality join.
     pub right_key_indices: Vec<usize>,
+    /// Each side's key expressions with their conjuncts, read by the key
+    /// indices past the side's columns
+    pub(crate) key_expressions: KeyExpressions,
     /// Non-equality conditions to apply after hash matching.
     pub residual_conditions: Vec<Expression>,
     /// The parsed join type.
     pub join_type: JoinType,
     /// Join type as string (for compatibility).
     pub join_type_str: String,
+}
+
+/// The left and the right side's key expressions, each with its conjunct
+pub(crate) type KeyExpressions = (Vec<(usize, Expression)>, Vec<(usize, Expression)>);
+
+impl JoinAnalysis {
+    /// The conjuncts the key expressions came from, in key order
+    fn key_conjuncts(&self) -> Vec<usize> {
+        let (left, right) = &self.key_expressions;
+        let mut conjuncts: Vec<usize> = left.iter().chain(right).map(|(at, _)| *at).collect();
+        conjuncts.sort_unstable();
+        conjuncts.dedup();
+        conjuncts
+    }
 }
 
 /// Request to execute a join operation.
@@ -323,17 +343,20 @@ fn residual_filters(
             .map(|program| RowFilter::from_program(CompactArc::clone(program)).with_context(ctx))
             .collect()
     };
+    let conjuncts = analysis.key_conjuncts();
     Ok(match prepared {
         Some(prepared) => prepared.programs(
             |held| {
-                matches!(held, JoinProgramKey::HashResidual { left_keys, right_keys, columns }
+                matches!(held, JoinProgramKey::HashResidual { left_keys, right_keys, key_conjuncts, columns }
                     if *left_keys == analysis.left_key_indices
                         && *right_keys == analysis.right_key_indices
+                        && *key_conjuncts == conjuncts
                         && columns == all_columns)
             },
             || JoinProgramKey::HashResidual {
                 left_keys: analysis.left_key_indices.clone(),
                 right_keys: analysis.right_key_indices.clone(),
+                key_conjuncts: conjuncts.clone(),
                 columns: all_columns.to_vec(),
             },
             compile,
@@ -384,8 +407,8 @@ impl JoinExecutor {
         let mut all_columns = request.left_columns.to_vec();
         all_columns.extend(request.right_columns.iter().cloned());
 
-        let (method, analysis) = self.plan(&request);
-        let rows = self.run(method, request, &analysis)?;
+        let (method, analysis, keys) = self.plan(&request)?;
+        let rows = self.run(method, request, (&analysis, keys))?;
 
         Ok(JoinResult {
             rows,
@@ -403,7 +426,7 @@ impl JoinExecutor {
                 .execute(request)
                 .map(|result| JoinRows::Held(result.rows));
         }
-        let (method, analysis) = self.plan(&request);
+        let (method, analysis, keys) = self.plan(&request)?;
         let sides = (
             request.left_rows,
             request.right_rows,
@@ -425,9 +448,13 @@ impl JoinExecutor {
                     let counts = (sides.2.len(), sides.3.len());
                     let (rows, (probe_keys, build_keys), counts, swapped) =
                         Self::probe_and_build((sides.0, sides.1), &analysis, counts, build_left);
+                    let computed = match swapped {
+                        true => (keys.1, keys.0),
+                        false => keys,
+                    };
                     let slices = HashJoinSlices::new(
                         rows,
-                        (probe_keys.to_vec(), build_keys.to_vec()),
+                        ((probe_keys.to_vec(), build_keys.to_vec()), computed),
                         analysis.join_type,
                         (counts.0, counts.1, self.room),
                         swapped,
@@ -441,7 +468,7 @@ impl JoinExecutor {
                 JoinPath::Hash.taken();
                 let (op, filters) = self.hash_join_operator(
                     sides,
-                    &analysis,
+                    (&analysis, keys),
                     &all_columns,
                     build_left,
                     ctx,
@@ -469,27 +496,73 @@ impl JoinExecutor {
         JoinStream::new(source, residual_filters, self.room).map(JoinRows::Streamed)
     }
 
-    /// The method `request`'s join runs by and the keys it runs with
-    fn plan(&self, request: &JoinRequest<'_>) -> (PairMethod, Held<JoinAnalysis>) {
-        // Analyze the join (key extraction)
-        let mut analysis = self.analysis_of(
-            request.prepared,
-            request.left_columns,
-            request.right_columns,
-            request.condition,
-            request.join_type,
-            &[],
-            request.blocks,
-        );
+    /// The method `request`'s join runs by, the keys it runs with, and the
+    /// values each side computed for its key expressions. A key expression
+    /// that fails on a row, or that does not compile, leaves its equality in
+    /// the residual, as does a key pair that can meet as a TEXT the
+    /// comparison reads as the other side's type; the algorithm is then
+    /// chosen again
+    fn plan(
+        &self,
+        request: &JoinRequest<'_>,
+    ) -> Result<(PairMethod, Held<JoinAnalysis>, SideKeys)> {
+        let analysis_of = |kept_out: &[KeyPair], expressions: bool| {
+            self.analysis_of(
+                request.prepared,
+                request.left_columns,
+                request.right_columns,
+                request.condition,
+                request.join_type,
+                (kept_out, expressions),
+                request.blocks,
+            )
+        };
+        let method_of = |analysis: &JoinAnalysis| {
+            pair_method(
+                request.left_rows.len(),
+                request.right_rows.len(),
+                !analysis.left_key_indices.is_empty(),
+                &analysis.join_type_str,
+            )
+        };
+        let mut analysis = analysis_of(&[], true);
+        let mut kept_out = Self::crossing_columns(request, &analysis);
+        if !kept_out.is_empty() {
+            analysis = analysis_of(&kept_out, true);
+        }
+        let (left, right) = &analysis.key_expressions;
+        if (left.is_empty() && right.is_empty())
+            || !matches!(method_of(&analysis), PairMethod::Hash { .. })
+        {
+            let method = method_of(&analysis);
+            return Ok((method, analysis, (None, None)));
+        }
+        let (keys, refused) = self.key_pass(request, &analysis)?;
+        if refused.is_empty() {
+            return Ok((method_of(&analysis), analysis, keys));
+        }
+        kept_out.extend(refused.into_iter().map(KeyPair::Expressions));
+        analysis = analysis_of(&kept_out, true);
+        let (keys, refused) = self.key_pass(request, &analysis)?;
+        if !refused.is_empty() {
+            analysis = analysis_of(&kept_out, false);
+            return Ok((method_of(&analysis), analysis, (None, None)));
+        }
+        Ok((method_of(&analysis), analysis, keys))
+    }
 
-        // A key pair that can meet as a TEXT the comparison reads as the other
-        // side's type is compared in the residual instead, and the algorithm
-        // chosen again
-        let cross_pairs: Vec<(usize, usize)> = analysis
+    /// The column key pairs that can meet as a TEXT the comparison reads as
+    /// the other side's type
+    fn crossing_columns(request: &JoinRequest<'_>, analysis: &JoinAnalysis) -> Vec<KeyPair> {
+        let (left_width, right_width) = (request.left_columns.len(), request.right_columns.len());
+        analysis
             .left_key_indices
             .iter()
             .zip(&analysis.right_key_indices)
             .filter(|(l, r)| {
+                if **l >= left_width || **r >= right_width {
+                    return false;
+                }
                 let left = column_kinds(
                     &request.left_rows,
                     request.left_columns,
@@ -507,28 +580,197 @@ impl JoinExecutor {
                 );
                 kind::crosses(left, right)
             })
-            .map(|(l, r)| (*l, *r))
-            .collect();
-        if !cross_pairs.is_empty() {
-            analysis = self.analysis_of(
-                request.prepared,
-                request.left_columns,
-                request.right_columns,
-                request.condition,
-                request.join_type,
-                &cross_pairs,
-                request.blocks,
-            );
-        }
+            .map(|(l, r)| KeyPair::Columns(*l, *r))
+            .collect()
+    }
 
-        // The plan's rule for read sides, on the keys the join runs with
-        let method = pair_method(
-            request.left_rows.len(),
-            request.right_rows.len(),
-            !analysis.left_key_indices.is_empty(),
-            &analysis.join_type_str,
-        );
-        (method, analysis)
+    /// The values each side computes for `analysis`'s key expressions, one
+    /// pass over each side's rows, and the conjuncts whose expressions do not
+    /// compile or fail on a row, or whose pair can meet across types
+    fn key_pass(
+        &self,
+        request: &JoinRequest<'_>,
+        analysis: &JoinAnalysis,
+    ) -> Result<(SideKeys, Vec<usize>)> {
+        let (left_exprs, right_exprs) = &analysis.key_expressions;
+        let programs = match self.key_programs(request, analysis) {
+            Ok(programs) => programs,
+            Err(_) => {
+                return Ok(((None, None), analysis.key_conjuncts()));
+            }
+        };
+        let (left_programs, right_programs) = programs.split_at(left_exprs.len());
+        let ctx = request.ctx;
+        let site = request.blocks.and_then(|blocks| blocks.site(true));
+        let deadline = ctx.deadline_of_call();
+        let mut vm = ExprVM::new();
+        let mut refused = Vec::new();
+        let mut side = |rows: &[Row],
+                        width: usize,
+                        exprs: &[(usize, Expression)],
+                        programs: &[SharedProgram],
+                        right: bool|
+         -> Result<(Option<ComputedKeys>, Vec<u8>)> {
+            if exprs.is_empty() {
+                return Ok((None, Vec::new()));
+            }
+            let per_row = exprs.len();
+            let mut values = Vec::with_capacity(rows.len() * per_row);
+            let mut kinds = vec![0u8; per_row];
+            let mut failed = vec![false; per_row];
+            let empty = Row::new();
+            for row in rows {
+                deadline.charge(DeadlineSite::HashJoin, 1)?;
+                let (row1, row2) = match right {
+                    false => (row, &empty),
+                    true => (&empty, row),
+                };
+                let run = ExecuteContext::for_join(row1, row2).with_run(
+                    ctx.params(),
+                    ctx.transaction_id(),
+                    site,
+                );
+                for (slot, program) in programs.iter().enumerate() {
+                    let value = match failed[slot] {
+                        true => Value::null_unknown(),
+                        false => vm.execute(program, &run).unwrap_or_else(|_| {
+                            failed[slot] = true;
+                            Value::null_unknown()
+                        }),
+                    };
+                    kinds[slot] |= kind::of(&value);
+                    values.push(value);
+                }
+            }
+            refused.extend(
+                exprs
+                    .iter()
+                    .zip(&failed)
+                    .filter(|(_, failed)| **failed)
+                    .map(|((at, _), _)| *at),
+            );
+            let keys = ComputedKeys {
+                width,
+                per_row,
+                values,
+            };
+            Ok((Some(keys), kinds))
+        };
+        let (left, left_kinds) = side(
+            &request.left_rows,
+            request.left_columns.len(),
+            left_exprs,
+            left_programs,
+            false,
+        )?;
+        let (right, right_kinds) = side(
+            &request.right_rows,
+            request.right_columns.len(),
+            right_exprs,
+            right_programs,
+            true,
+        )?;
+        refused.extend(self.crossing_expressions(request, analysis, (&left_kinds, &right_kinds)));
+        refused.sort_unstable();
+        refused.dedup();
+        Ok(((left, right), refused))
+    }
+
+    /// The conjuncts of the key expression pairs that can meet a TEXT the
+    /// comparison reads as the other side's type, by the kinds each side's
+    /// computed keys hold
+    fn crossing_expressions(
+        &self,
+        request: &JoinRequest<'_>,
+        analysis: &JoinAnalysis,
+        (left_kinds, right_kinds): (&[u8], &[u8]),
+    ) -> Vec<usize> {
+        let (left_width, right_width) = (request.left_columns.len(), request.right_columns.len());
+        let (left_exprs, right_exprs) = &analysis.key_expressions;
+        let kinds_of = |idx: usize, right: bool| match right {
+            false => match idx.checked_sub(left_width) {
+                Some(slot) => left_kinds[slot],
+                None => column_kinds(
+                    &request.left_rows,
+                    request.left_columns,
+                    request.left_schema.as_deref(),
+                    idx,
+                ),
+            },
+            true => match idx.checked_sub(right_width) {
+                Some(slot) => right_kinds[slot],
+                None => column_kinds(
+                    &request.right_rows,
+                    request.right_columns,
+                    request.right_schema.as_deref(),
+                    idx,
+                ),
+            },
+        };
+        analysis
+            .left_key_indices
+            .iter()
+            .zip(&analysis.right_key_indices)
+            .filter_map(|(&l, &r)| {
+                let at = match (l.checked_sub(left_width), r.checked_sub(right_width)) {
+                    (Some(slot), _) => left_exprs[slot].0,
+                    (None, Some(slot)) => right_exprs[slot].0,
+                    (None, None) => return None,
+                };
+                let left = kinds_of(l, false);
+                let crosses = left & (kind::TEXT | kind::READ_FROM_TEXT) != 0
+                    && kind::crosses(left, kinds_of(r, true));
+                crosses.then_some(at)
+            })
+            .collect()
+    }
+
+    /// The programs of `analysis`'s key expressions over a (left, right)
+    /// pair, the left side's then the right's, held with the statement's
+    /// plan when it has one
+    fn key_programs(
+        &self,
+        request: &JoinRequest<'_>,
+        analysis: &JoinAnalysis,
+    ) -> Result<Vec<SharedProgram>> {
+        let (left_exprs, right_exprs) = &analysis.key_expressions;
+        let compile = || {
+            left_exprs
+                .iter()
+                .chain(right_exprs)
+                .map(|(_, expr)| match request.blocks {
+                    Some(blocks) => blocks.blocks.compile(expr, true, global_registry()),
+                    None => compile_over_pair(expr, request.left_columns, request.right_columns),
+                })
+                .collect::<Result<BuiltPrograms>>()
+        };
+        let read = |programs: &[SharedProgram]| programs.to_vec();
+        match request.prepared {
+            None => compile().map(|programs| programs.into_vec()),
+            Some(prepared) => {
+                let conjuncts = |exprs: &[(usize, Expression)]| -> Vec<usize> {
+                    exprs.iter().map(|(at, _)| *at).collect()
+                };
+                let (left, right) = (conjuncts(left_exprs), conjuncts(right_exprs));
+                prepared.programs(
+                    |held| {
+                        matches!(held, JoinProgramKey::KeyExpressions { left: l, right: r, left_cols, right_cols }
+                            if *l == left
+                                && *r == right
+                                && left_cols == request.left_columns
+                                && right_cols == request.right_columns)
+                    },
+                    || JoinProgramKey::KeyExpressions {
+                        left: left.clone(),
+                        right: right.clone(),
+                        left_cols: request.left_columns.to_vec(),
+                        right_cols: request.right_columns.to_vec(),
+                    },
+                    compile,
+                    read,
+                )
+            }
+        }
     }
 
     /// Run the join by `method` (takes ownership of rows)
@@ -536,13 +778,13 @@ impl JoinExecutor {
         &self,
         method: PairMethod,
         request: JoinRequest<'_>,
-        analysis: &JoinAnalysis,
+        (analysis, keys): (&JoinAnalysis, SideKeys),
     ) -> Result<RowVec> {
         match method {
             PairMethod::Hash { build_left } => self.execute_hash_join(
                 request.left_rows,
                 request.right_rows,
-                analysis,
+                (analysis, keys),
                 request.left_columns,
                 request.right_columns,
                 build_left,
@@ -598,14 +840,14 @@ impl JoinExecutor {
         let mut all_columns = left_columns.clone();
         all_columns.extend(right_columns.iter().cloned());
 
-        // Analyze the join condition
+        // Analyze the join condition, its keys plain columns
         let analysis = self.analysis_of(
             request.prepared,
             &left_columns,
             &right_columns,
             request.condition,
             request.join_type,
-            &[],
+            (&[], false),
             request.blocks,
         );
 
@@ -710,9 +952,13 @@ impl JoinExecutor {
         right_columns: &[String],
         condition: Option<&Expression>,
         join_type_str: &str,
-        kept_out: &[(usize, usize)],
+        (kept_out, expressions): (&[KeyPair], bool),
         blocks: Option<StatementRun<'_>>,
     ) -> Held<JoinAnalysis> {
+        let keep = |pair: KeyPair| match pair {
+            KeyPair::Expressions(_) if !expressions => false,
+            pair => !kept_out.contains(&pair),
+        };
         // With the statement's blocks, the ON they rewrote over the scope's
         // names, which lay the columns out as the sides do
         let analyze = || match blocks {
@@ -721,20 +967,16 @@ impl JoinExecutor {
                 &blocks.blocks.right,
                 blocks.blocks.on.as_ref(),
                 join_type_str,
-                &|l, r| !kept_out.contains(&(l, r)),
+                &keep,
             ),
-            None => self.analyze(
-                left_columns,
-                right_columns,
-                condition,
-                join_type_str,
-                &|l, r| !kept_out.contains(&(l, r)),
-            ),
+            None => self.analyze(left_columns, right_columns, condition, join_type_str, &keep),
         };
         match prepared {
-            Some(prepared) => {
-                Held::Shared(prepared.analysis(left_columns, right_columns, kept_out, analyze))
-            }
+            Some(prepared) => Held::Shared(prepared.analysis(
+                (left_columns, right_columns),
+                (kept_out, expressions),
+                analyze,
+            )),
             None => Held::Own(analyze()),
         }
     }
@@ -746,22 +988,20 @@ impl JoinExecutor {
         right_columns: &[String],
         condition: Option<&Expression>,
         join_type_str: &str,
-        keep: &dyn Fn(usize, usize) -> bool,
+        keep: &dyn Fn(KeyPair) -> bool,
     ) -> JoinAnalysis {
         let join_type = JoinType::parse(join_type_str);
 
         // Extract equality keys and residual conditions
-        let (left_key_indices, right_key_indices, residual_conditions) =
-            if let Some(cond) = condition {
-                extract_join_keys_and_residual_keeping(cond, left_columns, right_columns, keep)
-            } else {
-                (Vec::new(), Vec::new(), Vec::new())
-            };
+        let keys = condition
+            .map(|cond| join_keys(cond, left_columns, right_columns, keep))
+            .unwrap_or_default();
 
         JoinAnalysis {
-            left_key_indices,
-            right_key_indices,
-            residual_conditions,
+            left_key_indices: keys.left,
+            right_key_indices: keys.right,
+            key_expressions: (keys.left_expressions, keys.right_expressions),
+            residual_conditions: keys.residual,
             join_type,
             join_type_str: join_type_str.to_uppercase(),
         }
@@ -791,7 +1031,7 @@ impl JoinExecutor {
         &self,
         left_rows: CompactArc<Vec<Row>>,
         right_rows: CompactArc<Vec<Row>>,
-        analysis: &JoinAnalysis,
+        (analysis, keys): (&JoinAnalysis, SideKeys),
         left_columns: &[String],
         right_columns: &[String],
         build_left: bool,
@@ -818,7 +1058,7 @@ impl JoinExecutor {
             self.execute_hash_join_parallel(
                 left_rows,
                 right_rows,
-                analysis,
+                (analysis, keys),
                 left_col_count,
                 right_col_count,
                 &all_columns,
@@ -832,7 +1072,7 @@ impl JoinExecutor {
             self.execute_hash_join_streaming(
                 left_rows,
                 right_rows,
-                analysis,
+                (analysis, keys),
                 left_columns,
                 right_columns,
                 &all_columns,
@@ -854,7 +1094,7 @@ impl JoinExecutor {
         &self,
         left_rows: CompactArc<Vec<Row>>,
         right_rows: CompactArc<Vec<Row>>,
-        analysis: &JoinAnalysis,
+        (analysis, keys): (&JoinAnalysis, SideKeys),
         left_col_count: usize,
         right_col_count: usize,
         all_columns: &[String],
@@ -871,15 +1111,35 @@ impl JoinExecutor {
         let (probe_col_count, build_col_count) = counts;
 
         // Execute parallel hash join
-        let result = parallel_hash_join_with_room(
-            probe_rows.as_slice(),
-            build_rows.as_slice(),
-            (probe_key_indices, build_key_indices),
-            analysis.join_type,
-            (probe_col_count, build_col_count, self.room),
-            swapped,
-            (&config, ctx.deadline_of_call()),
-        )?;
+        let key_indices = (probe_key_indices, build_key_indices);
+        let shape = (probe_col_count, build_col_count, self.room);
+        let run = (&config, ctx.deadline_of_call());
+        let result = match keys {
+            (None, None) => parallel_hash_join_with_room(
+                probe_rows.as_slice(),
+                build_rows.as_slice(),
+                key_indices,
+                analysis.join_type,
+                shape,
+                swapped,
+                run,
+            )?,
+            (left, right) => {
+                let (probe, build) = match swapped {
+                    true => (right, left),
+                    false => (left, right),
+                };
+                parallel_hash_join_computed(
+                    (probe_rows.as_slice(), build_rows.as_slice()),
+                    key_indices,
+                    (probe.as_ref(), build.as_ref()),
+                    analysis.join_type,
+                    shape,
+                    swapped,
+                    run,
+                )?
+            }
+        };
 
         // Wrap with synthetic row IDs for join results
         let mut rows: RowVec = result
@@ -940,7 +1200,7 @@ impl JoinExecutor {
         &self,
         left_rows: CompactArc<Vec<Row>>,
         right_rows: CompactArc<Vec<Row>>,
-        analysis: &JoinAnalysis,
+        analysis: (&JoinAnalysis, SideKeys),
         left_columns: &[String],
         right_columns: &[String],
         all_columns: &[String],
@@ -980,7 +1240,7 @@ impl JoinExecutor {
             &[String],
             &[String],
         ),
-        analysis: &JoinAnalysis,
+        (analysis, keys): (&JoinAnalysis, SideKeys),
         all_columns: &[String],
         build_left: bool,
         ctx: &ExecutionContext,
@@ -1013,7 +1273,8 @@ impl JoinExecutor {
             analysis.right_key_indices.clone(),
             build_side,
         )
-        .with_deadline(ctx.deadline_of_call());
+        .with_deadline(ctx.deadline_of_call())
+        .with_computed_keys(keys);
 
         // Compile the non-equality part of the ON clause
         let is_inner = !analysis.join_type_str.contains("LEFT")
@@ -1682,7 +1943,7 @@ mod tests {
                     &right_cols,
                     Some(&condition),
                     join_type,
-                    &|_, _| true,
+                    &|_| true,
                 );
                 let rows_of = |method: PairMethod| {
                     let request = JoinRequest {
@@ -1699,7 +1960,9 @@ mod tests {
                         prepared: None,
                         blocks: None,
                     };
-                    let rows = executor.run(method, request, &analysis).unwrap();
+                    let rows = executor
+                        .run(method, request, (&analysis, (None, None)))
+                        .unwrap();
                     let mut rows: Vec<String> = rows
                         .iter()
                         .map(|(_, row)| format!("{:?}", row.as_slice()))

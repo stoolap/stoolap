@@ -74,12 +74,23 @@ fn l_g_below_r_w() -> Vec<String> {
     out
 }
 
+/// `COUNT(*), SUM(bl.id), SUM(br.v)` of `bl JOIN br ON br.u = bl.u - 1`
+fn br_u_is_bl_u_less_one() -> Vec<String> {
+    let pairs = (2..=12000i64).map(|bl| (bl, bl - 1));
+    let (count, bl_ids, br_vs) = pairs.fold((0, 0, 0), |(n, s, v), (bl, br)| {
+        (n + 1, s + bl, v + br % 100)
+    });
+    vec![format!(
+        "Integer({count})|Integer({bl_ids})|Integer({br_vs})"
+    )]
+}
+
 const CASES: &[Case] = &[
     Case {
         path: "index_nested_loop",
         sql: "SELECT l.id, r.id, r.w FROM l JOIN r ON l.k = r.k LIMIT 40",
         reference: Reference::Sql(
-            "SELECT l.id, r.id, r.w FROM l JOIN r ON l.k + 0 = r.k + 0",
+            "SELECT l.id, r.id, r.w FROM l JOIN r ON NOT (l.k <> r.k)",
             "nested_loop",
         ),
         limit: Some(40),
@@ -88,7 +99,7 @@ const CASES: &[Case] = &[
         path: "batch_index_nested_loop",
         sql: "SELECT l.id, r.id, r.w FROM l JOIN r ON l.k = r.id",
         reference: Reference::Sql(
-            "SELECT l.id, r.id, r.w FROM l JOIN r ON l.k + 0 = r.id + 0",
+            "SELECT l.id, r.id, r.w FROM l JOIN r ON NOT (l.k <> r.id)",
             "nested_loop",
         ),
         limit: None,
@@ -98,7 +109,7 @@ const CASES: &[Case] = &[
         path: "batch_index_nested_loop",
         sql: "SELECT * FROM r JOIN l ON r.id = l.k AND r.w + 10 < l.id WHERE l.g = 1",
         reference: Reference::Sql(
-            "SELECT * FROM r JOIN l ON r.id + 0 = l.k + 0 AND r.w + 10 < l.id WHERE l.g = 1",
+            "SELECT * FROM r JOIN l ON NOT (r.id <> l.k) AND r.w + 10 < l.id WHERE l.g = 1",
             "nested_loop",
         ),
         limit: None,
@@ -107,7 +118,7 @@ const CASES: &[Case] = &[
         path: "index_nested_loop",
         sql: "SELECT *, l.id - r.w FROM r JOIN l ON r.id = l.k AND r.w > l.id - 15 WHERE l.g = 1 LIMIT 5",
         reference: Reference::Sql(
-            "SELECT *, l.id - r.w FROM r JOIN l ON r.id + 0 = l.k + 0 AND r.w > l.id - 15 WHERE l.g = 1",
+            "SELECT *, l.id - r.w FROM r JOIN l ON NOT (r.id <> l.k) AND r.w > l.id - 15 WHERE l.g = 1",
             "nested_loop",
         ),
         limit: Some(5),
@@ -116,7 +127,7 @@ const CASES: &[Case] = &[
         path: "grouped_index_join",
         sql: "SELECT l.id, COUNT(*), SUM(r.w) FROM l JOIN r ON l.k = r.k GROUP BY l.id LIMIT 5",
         reference: Reference::Sql(
-            "SELECT l.id, COUNT(*), SUM(r.w) FROM l JOIN r ON l.k + 0 = r.k + 0 GROUP BY l.id",
+            "SELECT l.id, COUNT(*), SUM(r.w) FROM l JOIN r ON NOT (l.k <> r.k) GROUP BY l.id",
             "nested_loop",
         ),
         limit: Some(5),
@@ -125,7 +136,7 @@ const CASES: &[Case] = &[
         path: "limit_hash",
         sql: "SELECT l.id, r.id, r.w FROM l JOIN r ON l.g = r.w LIMIT 7",
         reference: Reference::Sql(
-            "SELECT l.id, r.id, r.w FROM l JOIN r ON l.g + 0 = r.w + 0",
+            "SELECT l.id, r.id, r.w FROM l JOIN r ON NOT (l.g <> r.w)",
             "nested_loop",
         ),
         limit: Some(7),
@@ -144,9 +155,25 @@ const CASES: &[Case] = &[
         path: "hash",
         sql: "SELECT l.id, r.id FROM l JOIN r ON l.g = r.w",
         reference: Reference::Sql(
-            "SELECT l.id, r.id FROM l JOIN r ON l.g + 0 = r.w + 0",
+            "SELECT l.id, r.id FROM l JOIN r ON NOT (l.g <> r.w)",
             "nested_loop",
         ),
+        limit: None,
+    },
+    // A key computed on each side, and one a column meets
+    Case {
+        path: "hash",
+        sql: "SELECT l.id, r.id FROM l JOIN r ON l.g + 1 = r.w + 1 AND l.k * 2 = r.k + r.k",
+        reference: Reference::Sql(
+            "SELECT l.id, r.id FROM l JOIN r ON NOT (l.g <> r.w) AND NOT (l.k <> r.k)",
+            "nested_loop",
+        ),
+        limit: None,
+    },
+    Case {
+        path: "parallel_hash",
+        sql: "SELECT COUNT(*), SUM(bl.id), SUM(br.v) FROM bl JOIN br ON br.u = bl.u - 1",
+        reference: Reference::Computed(br_u_is_bl_u_less_one),
         limit: None,
     },
     Case {

@@ -148,10 +148,15 @@ impl JoinHashTable {
     ///
     /// This is the main entry point for creating a join hash table.
     pub fn build(rows: &[Row], key_indices: &[usize]) -> Self {
+        Self::build_read(rows, key_indices, &Columns)
+    }
+
+    /// `build` with the keys read by `read`
+    pub(crate) fn build_read<K: KeyRead>(rows: &[Row], key_indices: &[usize], read: &K) -> Self {
         let mut table = Self::with_capacity(rows.len());
 
         for (idx, row) in rows.iter().enumerate() {
-            let hash = hash_row_keys(row, key_indices);
+            let hash = hash_keys_of(read, row, idx, key_indices);
             table.insert(hash, idx as u32);
         }
 
@@ -326,7 +331,7 @@ impl Iterator for ProbeIter<'_> {
 ///
 /// This is a generic version that works with any type that provides indexed access
 /// to values (Row, RowRef, etc.). Uses the same hash as hash_row_keys.
-#[inline]
+#[inline(always)]
 pub fn hash_keys_with<'a, F>(key_indices: &[usize], get_value: F) -> u64
 where
     F: Fn(usize) -> Option<&'a Value>,
@@ -350,18 +355,89 @@ where
 /// Uses KeyHasher which is optimized for trusted keys in embedded database context.
 #[inline]
 pub fn hash_row_keys(row: &Row, key_indices: &[usize]) -> u64 {
-    let mut hasher = KeyHasher::default();
+    hash_keys_with(key_indices, |idx| row.get(idx))
+}
 
-    for &idx in key_indices {
-        if let Some(value) = row.get(idx) {
-            hash_value(&mut hasher, value);
-        } else {
-            // NULL marker - use a sentinel that's unlikely to collide
-            0xDEADBEEF_u64.hash(&mut hasher);
+/// How a join side's key indices read a row: as its columns, or past the
+/// side's columns as the values computed for its expression keys
+pub(crate) trait KeyRead: Copy + Send + Sync {
+    /// Key `idx` of `row`, the side's row at position `at`
+    fn key<'r>(&'r self, row: &'r Row, at: usize, idx: usize) -> Option<&'r Value>;
+}
+
+/// A side whose keys are all its columns
+#[derive(Clone, Copy)]
+pub(crate) struct Columns;
+
+impl KeyRead for Columns {
+    #[inline(always)]
+    fn key<'r>(&'r self, row: &'r Row, _at: usize, idx: usize) -> Option<&'r Value> {
+        row.get(idx)
+    }
+}
+
+/// The values a join side computed for its expression keys, `per_row` for
+/// each of its rows in row order, read as the key indices from `width` on
+#[derive(Debug, Default)]
+pub(crate) struct ComputedKeys {
+    pub(crate) width: usize,
+    pub(crate) per_row: usize,
+    pub(crate) values: Vec<Value>,
+}
+
+impl ComputedKeys {
+    pub(crate) fn read(&self) -> Computed<'_> {
+        Computed {
+            width: self.width,
+            per_row: self.per_row,
+            values: &self.values,
         }
     }
+}
 
-    hasher.finish()
+/// The values two sides computed for their expression keys
+pub(crate) type SideKeys = (Option<ComputedKeys>, Option<ComputedKeys>);
+
+/// The reader of a side with `keys`, or of one with none, whose key
+/// indices all read its columns
+pub(crate) fn computed_read(keys: Option<&ComputedKeys>) -> Computed<'_> {
+    match keys {
+        Some(keys) => keys.read(),
+        None => Computed {
+            width: usize::MAX,
+            per_row: 0,
+            values: &[],
+        },
+    }
+}
+
+/// A side's columns, then its computed keys
+#[derive(Clone, Copy)]
+pub(crate) struct Computed<'a> {
+    width: usize,
+    per_row: usize,
+    values: &'a [Value],
+}
+
+impl KeyRead for Computed<'_> {
+    #[inline(always)]
+    fn key<'r>(&'r self, row: &'r Row, at: usize, idx: usize) -> Option<&'r Value> {
+        match idx.checked_sub(self.width) {
+            None => row.get(idx),
+            Some(slot) => self.values.get(at * self.per_row + slot),
+        }
+    }
+}
+
+/// [`hash_row_keys`] of the side's row at `at`, read by `read`
+#[inline(always)]
+pub(crate) fn hash_keys_of<K: KeyRead>(
+    read: &K,
+    row: &Row,
+    at: usize,
+    key_indices: &[usize],
+) -> u64 {
+    hash_keys_with(key_indices, |idx| read.key(row, at, idx))
 }
 
 /// The hash `hash_row_keys` gives a row whose one key is `value`
@@ -389,12 +465,24 @@ fn hash_value<H: Hasher>(hasher: &mut H, value: &Value) {
 /// Used after hash matching to confirm actual equality (handling hash collisions).
 #[inline(always)]
 pub fn verify_key_equality(row1: &Row, row2: &Row, indices1: &[usize], indices2: &[usize]) -> bool {
+    verify_keys_of((&Columns, row1, 0), (&Columns, row2, 0), indices1, indices2)
+}
+
+/// [`verify_key_equality`] of two sides' rows, each read by its reader at
+/// its position
+#[inline(always)]
+pub(crate) fn verify_keys_of<A: KeyRead, B: KeyRead>(
+    (read1, row1, at1): (&A, &Row, usize),
+    (read2, row2, at2): (&B, &Row, usize),
+    indices1: &[usize],
+    indices2: &[usize],
+) -> bool {
     debug_assert_eq!(indices1.len(), indices2.len());
 
     // Fast path for single integer key (most common case: PK joins)
     if indices1.len() == 1 {
-        let v1 = row1.get(indices1[0]);
-        let v2 = row2.get(indices2[0]);
+        let v1 = read1.key(row1, at1, indices1[0]);
+        let v2 = read2.key(row2, at2, indices2[0]);
         return match (v1, v2) {
             (Some(Value::Integer(a)), Some(Value::Integer(b))) => a == b,
             (Some(a), Some(b)) => values_equal(a, b),
@@ -403,8 +491,8 @@ pub fn verify_key_equality(row1: &Row, row2: &Row, indices1: &[usize], indices2:
     }
 
     for (&idx1, &idx2) in indices1.iter().zip(indices2.iter()) {
-        let v1 = row1.get(idx1);
-        let v2 = row2.get(idx2);
+        let v1 = read1.key(row1, at1, idx1);
+        let v2 = read2.key(row2, at2, idx2);
 
         match (v1, v2) {
             (Some(Value::Integer(a)), Some(Value::Integer(b))) => {
