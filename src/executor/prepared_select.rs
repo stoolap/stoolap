@@ -13526,6 +13526,37 @@ impl Executor {
         family.catalog()
     }
 
+    /// The read a run of the family decides for an UPDATE or DELETE of
+    /// `table`, scoped `scope_name`, whose WHERE is `where_clause` and whose
+    /// SET and RETURNING values are `others`, with the table's name: no
+    /// choice when each run decides it over its sets; None outside the family
+    pub(crate) fn prepared_dml_read<'e>(
+        &self,
+        ctx: &ExecutionContext,
+        (table, scope_name): (&str, &str),
+        where_clause: &'e Expression,
+        others: impl IntoIterator<Item = &'e Expression>,
+    ) -> Option<(String, Option<ScanChoice>)> {
+        self.dml_family(Some(where_clause), others).ok()?;
+        let store = self.engine.get_version_store(table).ok()?;
+        let schema = store.schema();
+        let prepared = PreparedDml::prepare(
+            self,
+            ctx,
+            &schema,
+            &SmartString::from(scope_name),
+            Some(where_clause),
+            &[],
+            &[] as &[Vec<Expression>],
+            None,
+            None,
+            ctx.params().len(),
+            self.engine.schema_epoch(),
+        )
+        .ok()?;
+        Some((schema.table_name.clone(), prepared.scan))
+    }
+
     /// The prepared UPDATE, DELETE or INSERT `slot` holds when it fits this
     /// run: the schema and columns it was prepared for, its CTEs and its
     /// parameter count. Holding one is what makes the statement one of the

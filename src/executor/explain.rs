@@ -32,7 +32,7 @@ use super::operators::index_nested_loop::IndexLookupStrategy;
 use super::planned_dml::DmlStatement;
 use super::planned_join::pick_index_join_side;
 use super::prepared_join::JoinSides;
-use super::prepared_select::{explain_held_blocks, OutOfFamily};
+use super::prepared_select::{explain_held_blocks, returning_values, OutOfFamily};
 use super::pushdown;
 use super::query::{split_join_where, CteNames, JoinIndexUse, SplitSide};
 use super::query_cache::NestedPlan;
@@ -219,19 +219,49 @@ impl Executor {
         Some((table.schema().table_name.clone(), choice))
     }
 
-    /// The rows an UPDATE or DELETE of `table` reads, shown as a SELECT of
-    /// its WHERE shows its read: the index the rule decides, else the scan
+    /// The rows an UPDATE or DELETE reads, shown as a SELECT of its WHERE
+    /// shows its read: the read a run of the prepared family decides, else
+    /// the index the rule decides, else the scan
     fn explain_write_read(
         &self,
-        table: &str,
-        where_clause: Option<&Expression>,
+        stmt: DmlStatement<'_>,
         prefix: &str,
         lines: &mut Vec<String>,
         ctx: &ExecutionContext,
     ) {
-        let (table, choice) = self
-            .table_read(table, where_clause, ctx)
-            .unwrap_or_else(|| (table.to_string(), ScanChoice::Seq));
+        let (table, scope, where_clause, others): (_, _, _, Vec<&Expression>) = match stmt {
+            DmlStatement::Update(update) => (
+                &update.table_name.value,
+                update.table_name.value_lower.as_str(),
+                update.where_clause.as_deref(),
+                (update.updates.values())
+                    .chain(returning_values(&update.returning))
+                    .collect(),
+            ),
+            DmlStatement::Delete(delete) => (
+                &delete.table_name.value,
+                (delete.alias.as_ref()).map_or(delete.table_name.value_lower.as_str(), |a| {
+                    a.value_lower.as_str()
+                }),
+                delete.where_clause.as_deref(),
+                returning_values(&delete.returning).collect(),
+            ),
+        };
+        let prepared =
+            where_clause.and_then(|w| self.prepared_dml_read(ctx, (table, scope), w, others));
+        let (table, choice) = match prepared {
+            Some((table, Some(choice))) => (table, choice),
+            // A run picks its read once the sets its blocks give are known
+            Some((table, None)) => {
+                let w = where_clause.map(|w| format!(" {w}")).unwrap_or_default();
+                lines.push(format!("{prefix}  Scan {table}{w}"));
+                lines.push(format!("{prefix}    read chosen per run, over its sets"));
+                return;
+            }
+            None => self
+                .table_read(table, where_clause, ctx)
+                .unwrap_or_else(|| (table.to_string(), ScanChoice::Seq)),
+        };
         for line in choice.explain(&table, where_clause) {
             lines.push(format!("{prefix}  {line}"));
         }
@@ -271,15 +301,11 @@ impl Executor {
                     prefix,
                     update.updates.len()
                 ));
-                let where_clause = update.where_clause.as_deref();
-                let table = &update.table_name.value;
-                self.explain_write_read(table, where_clause, &prefix, lines, ctx);
+                self.explain_write_read(DmlStatement::Update(update), &prefix, lines, ctx);
             }
             Statement::Delete(delete) => {
                 lines.push(format!("{}DELETE FROM {}", prefix, delete.table_name));
-                let where_clause = delete.where_clause.as_deref();
-                let table = &delete.table_name.value;
-                self.explain_write_read(table, where_clause, &prefix, lines, ctx);
+                self.explain_write_read(DmlStatement::Delete(delete), &prefix, lines, ctx);
             }
             _ => {
                 lines.push(format!("{}Statement: {}", prefix, stmt));

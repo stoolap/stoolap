@@ -333,3 +333,148 @@ fn a_refused_side_walk_over_a_cold_volume_reads_the_narrowed_range() {
         "{walked} sealed rows asked past the key range"
     );
 }
+
+/// A table of `volumes` volumes of `rows` rows each, every one cold
+#[cfg(feature = "test-failpoints")]
+fn cold_volumes(dir: &std::path::Path, volumes: i64, rows: i64) -> Database {
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600&compact_threshold=1000",
+        dir.display()
+    ))
+    .unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+        (),
+    )
+    .unwrap();
+    for b in 0..volumes {
+        let sql = format!(
+            "INSERT INTO t SELECT value, value % 50, value FROM generate_series({}, {})",
+            b * rows + 1,
+            (b + 1) * rows
+        );
+        db.execute(&sql, ()).unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    let want = (volumes as usize, volumes as usize);
+    assert_eq!(db.engine().cold_volumes_for_test("t"), want, "cold volumes");
+    db
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_write_past_its_deadline_loads_no_further_volume() {
+    use stoolap::test_failpoints::{keep_deadlines, pass_deadlines, volume_loads, FailpointGuard};
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = cold_volumes(dir.path(), 6, 200);
+    db.execute("PRAGMA query_timeout = 3600000", ()).unwrap();
+    for sql in [
+        "UPDATE t SET v = v + 1 WHERE v >= 0",
+        "DELETE FROM t WHERE v >= 0",
+    ] {
+        let (before, _) = volume_loads();
+        pass_deadlines();
+        let result = db.execute(sql, ());
+        keep_deadlines();
+        let (after, _) = volume_loads();
+        assert!(result.is_err(), "{sql} ran past its deadline");
+        assert_eq!(after - before, 0, "{sql} loaded volumes past its deadline");
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_narrow_write_over_a_cold_volume_asks_the_hot_store_row_by_row() {
+    use stoolap::test_failpoints::write_hot_id_gathers;
+    let dir = tempfile::tempdir().unwrap();
+    let db = cold_volumes(dir.path(), 1, 20_000);
+    db.execute(
+        "INSERT INTO t SELECT value, value % 50, value FROM generate_series(20001, 25000)",
+        (),
+    )
+    .unwrap();
+    for sql in [
+        "UPDATE t SET v = v + 1 WHERE id BETWEEN 101 AND 110",
+        "DELETE FROM t WHERE id BETWEEN 121 AND 130",
+    ] {
+        assert_eq!(db.engine().cold_volumes_for_test("t"), (1, 1), "{sql}");
+        let before = write_hot_id_gathers();
+        assert_eq!(db.execute(sql, ()).unwrap(), 10, "{sql}");
+        let gathered = write_hot_id_gathers() - before;
+        assert_eq!(
+            gathered, 0,
+            "{sql} gathered every hot id for ten sealed rows"
+        );
+    }
+}
+
+/// One cold volume of 140,000 rows over three row groups, `k` indexed and
+/// held by runs of 1,000 rows, `v` sorted
+#[cfg(feature = "test-failpoints")]
+fn keyed_groups(dir: &std::path::Path) -> Database {
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600&compact_threshold=1000",
+        dir.display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+        "CREATE INDEX t_k ON t (k)",
+        "INSERT INTO t SELECT value, value / 1000, value FROM generate_series(1, 140000)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    assert_eq!(
+        db.engine().cold_volumes_for_test("t"),
+        (1, 1),
+        "one cold volume"
+    );
+    db
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_read_through_an_open_side_walk_searches_no_sorted_column() {
+    use stoolap::test_failpoints::take_group_column_decodes;
+    let dir = tempfile::tempdir().unwrap();
+    let db = keyed_groups(dir.path());
+    take_group_column_decodes();
+    let sql = "SELECT id FROM t WHERE k = 130 AND v >= 1000 LIMIT 100000";
+    assert_eq!(db.query(sql, ()).unwrap().count(), 1000, "{sql}");
+    let decodes = take_group_column_decodes();
+    assert!(
+        decodes.iter().all(|&(_, group)| group == 1),
+        "{sql} decoded a group its walk names no row of: {decodes:?}"
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_ordered_limit_read_refused_its_side_walk_reads_the_narrowed_range() {
+    use stoolap::core::{Operator, Value};
+    use stoolap::storage::expression::{AndExpr, ComparisonExpr, Expression};
+    use stoolap::storage::traits::{Engine, ScanAccess};
+    use stoolap::test_failpoints::{refuse_side_walks, take_group_column_decodes};
+    let dir = tempfile::tempdir().unwrap();
+    let db = keyed_groups(dir.path());
+    let tx = db.engine().begin_transaction().unwrap();
+    let table = tx.get_table("t").unwrap();
+    let mut filter = AndExpr::new(vec![
+        Box::new(ComparisonExpr::new("k", Operator::Eq, Value::Integer(130))),
+        Box::new(ComparisonExpr::gte("v", Value::Integer(120_000))),
+        Box::new(ComparisonExpr::lte("v", Value::Integer(140_000))),
+    ]);
+    filter.prepare_for_schema(table.schema());
+    take_group_column_decodes();
+    refuse_side_walks(1);
+    let rows = table.collect_access_rows_with_limit(ScanAccess::Seq, Some(&filter), 5, 0);
+    refuse_side_walks(0);
+    assert_eq!(rows.unwrap().len(), 5, "rows of k = 130");
+    let decodes = take_group_column_decodes();
+    assert!(
+        decodes.iter().all(|&(_, group)| group > 0),
+        "the refused walk's scan decoded a group before its range: {decodes:?}"
+    );
+}

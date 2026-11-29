@@ -606,6 +606,33 @@ fn explain_names_the_row_a_key_write_reads() {
             assert_eq!(&lines[1..plan.len()], &plan[1..], "EXPLAIN {analyze}{sql}");
         }
     }
+    // A subquery's keys pick the rows each run reads
+    db.execute("CREATE TABLE u (k INTEGER)", ()).unwrap();
+    db.execute("INSERT INTO u VALUES (99)", ()).unwrap();
+    for (sql, plan) in [
+        (
+            "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id)",
+            vec![
+                "DELETE FROM t",
+                "  Scan t EXISTS (SELECT 1 FROM u WHERE (u.k = t.id))",
+                "    read chosen per run, over its sets",
+            ],
+        ),
+        (
+            "UPDATE t SET v = 0 WHERE id IN (SELECT k FROM u)",
+            vec![
+                "UPDATE t",
+                "  Set: 1 column(s)",
+                "  Scan t id IN (SELECT k FROM u)",
+                "    read chosen per run, over its sets",
+            ],
+        ),
+    ] {
+        for analyze in ["", "ANALYZE "] {
+            let lines = explain(&format!("{analyze}{sql}"));
+            assert_eq!(&lines[1..plan.len()], &plan[1..], "EXPLAIN {analyze}{sql}");
+        }
+    }
 }
 
 #[test]
