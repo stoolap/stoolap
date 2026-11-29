@@ -565,9 +565,9 @@ impl JoinExecutor {
     }
 
     /// The analysis of a small LIMIT's hash join whose probe side streams,
-    /// and the build side's key expression values: a pair of a build side
-    /// expression and a probe column of a known type is a key, any other
-    /// expression pair stays in the residual
+    /// and the build side's key expression values: without a column key, a
+    /// pair of a build side expression and a probe column of a known type is
+    /// a key; any other expression pair stays in the residual
     #[inline(never)]
     pub(crate) fn limit_keys(
         &self,
@@ -612,6 +612,14 @@ impl JoinExecutor {
         let mut analysis = analysis_of(&[], true);
         if analysis.key_conjuncts().is_empty() {
             return Ok((analysis, None));
+        }
+        let (left_width, right_width) = (request.left_columns.len(), request.right_columns.len());
+        let mut pairs = analysis
+            .left_key_indices
+            .iter()
+            .zip(&analysis.right_key_indices);
+        if pairs.any(|(&l, &r)| l < left_width && r < right_width) {
+            return Ok((analysis_of(&[], false), None));
         }
         let mut kept_out = Self::streamed_expressions(request, &analysis, build_left);
         for _ in 0..2 {

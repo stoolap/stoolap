@@ -265,7 +265,7 @@ fn a_key_computed_on_the_built_side_keys_a_limit_hash_join() {
         (
             "SELECT a.id, b.id FROM a JOIN b ON b.y = a.x * 2 AND b.t = a.s \
              WHERE a.id <= 2 LIMIT 10",
-            2,
+            1,
             rows(&[&one, &two]),
         ),
         (
@@ -334,5 +334,75 @@ fn a_limit_join_on_a_computed_key_answers_as_its_condition() {
             .collect();
         got.sort();
         assert_eq!(got, want, "factor {factor}");
+    }
+}
+
+mod limit_column_key {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stoolap::core::{Result, Value};
+    use stoolap::functions::registry::global_registry;
+    use stoolap::functions::{
+        FunctionDataType, FunctionInfo, FunctionSignature, FunctionType, ScalarFunction,
+    };
+    use stoolap::Database;
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Returns its argument and counts its calls
+    #[derive(Default)]
+    struct LimitKeyCalls;
+
+    impl ScalarFunction for LimitKeyCalls {
+        fn name(&self) -> &str {
+            "LIMIT_KEY_CALLS"
+        }
+        fn info(&self) -> FunctionInfo {
+            FunctionInfo::new(
+                "LIMIT_KEY_CALLS",
+                FunctionType::Scalar,
+                "test counter",
+                FunctionSignature::new(
+                    FunctionDataType::Integer,
+                    vec![FunctionDataType::Any],
+                    1,
+                    1,
+                ),
+            )
+        }
+        fn evaluate(&self, args: &[Value]) -> Result<Value> {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            Ok(args[0].clone())
+        }
+        fn clone_box(&self) -> Box<dyn ScalarFunction> {
+            Box::new(LimitKeyCalls)
+        }
+    }
+
+    #[test]
+    fn a_limit_join_with_a_column_key_computes_its_expression_per_pair_it_reads() {
+        global_registry()
+            .register_scalar::<LimitKeyCalls>()
+            .unwrap();
+        let db = Database::open("memory://expression_key_limit_column_key").unwrap();
+        for sql in [
+            "CREATE TABLE l (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+            "INSERT INTO l SELECT g.value, g.value, g.value FROM generate_series(1, 300) g",
+            "CREATE TABLE r (id INTEGER PRIMARY KEY, k INTEGER, y INTEGER)",
+            "INSERT INTO r SELECT g.value, g.value, g.value FROM generate_series(1, 3000) g",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        let before = CALLS.load(Ordering::Relaxed);
+        let rows = db
+            .query(
+                "SELECT l.id, r.id FROM l JOIN r ON l.k = r.k AND r.y = LIMIT_KEY_CALLS(l.x) \
+                 LIMIT 1",
+                (),
+            )
+            .unwrap()
+            .count();
+        let calls = CALLS.load(Ordering::Relaxed) - before;
+        assert_eq!(rows, 1);
+        assert!(calls <= 2, "{calls} calls for one row read under LIMIT 1");
     }
 }
