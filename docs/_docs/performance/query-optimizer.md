@@ -68,7 +68,7 @@ On sealed (cold) data, zone maps and per-column bloom filters skip row groups th
 | Hash join | an equality condition whose one side reads only the left input's columns and whose other side reads only the right input's, each a column or an expression such as `b.ts = a.ts + INTERVAL '1 hour'`: a hash table is built on one side and the other side probes it; on the general path a bloom filter of the build keys skips probe rows early |
 | Nested loop | no equality condition, a side with no rows, or a side so small that comparing every pair costs less than building a hash table |
 
-A key expression is computed once for each row of its side. Its equality is checked for each pair instead when a side draws a new value per call (`RANDOM()`), holds a subquery or a row value, or fails on one of its rows; a hash join under a small `LIMIT` keys only on columns.
+A key expression is computed once for each row of its side. Its equality is checked for each pair instead when a side draws a new value per call (`RANDOM()`), holds a subquery or a row value, or fails on one of its rows. A hash join under a small `LIMIT` streams the side it does not build on, so it keys on an expression only of the side it builds on, met by a column of a table on the streamed side, and only when no equality of two columns keys it: with a column key, the expression is checked for the pairs the key finds until the `LIMIT` is met.
 
 Between a hash join and a nested loop, the run decides from the number of rows each side actually returned. For an outer join the hash table is built on the side whose rows may go unmatched (the right side of a `LEFT` or `FULL JOIN`, the left side of a `RIGHT JOIN`), so the kept side streams through it; for an inner join, on the smaller side.
 

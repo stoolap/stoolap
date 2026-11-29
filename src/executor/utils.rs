@@ -2082,6 +2082,28 @@ pub fn key_kinds(rows: &[Row], idx: usize) -> u8 {
     kinds
 }
 
+/// Whether an AND term of `condition` is an equality whose sides are not
+/// both plain column references, the only terms that can be key expressions
+pub(crate) fn may_key_on_expressions(condition: &Expression) -> bool {
+    match condition {
+        Expression::Infix(infix) if infix.op_type == InfixOperator::And => {
+            may_key_on_expressions(&infix.left) || may_key_on_expressions(&infix.right)
+        }
+        Expression::Infix(infix) if infix.op_type == InfixOperator::Equal => {
+            !(plain_reference(&infix.left) && plain_reference(&infix.right))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` names a column and nothing more
+fn plain_reference(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::Column(_) | Expression::Identifier(_) | Expression::QualifiedIdentifier(_)
+    )
+}
+
 /// Recursively extract equality join keys from AND expressions, counting
 /// the conjuncts in `conjunct`.
 fn extract_join_keys_recursive(
@@ -2149,15 +2171,9 @@ fn extract_join_keys_recursive(
                 }
             }
             let sides = (left_columns, right_columns);
-            let plain = |e: &Expression| {
-                matches!(
-                    e,
-                    Expression::Column(_)
-                        | Expression::Identifier(_)
-                        | Expression::QualifiedIdentifier(_)
-                )
-            };
-            if !(plain(&infix.left) && plain(&infix.right)) && keep(KeyPair::Expressions(at)) {
+            if !(plain_reference(&infix.left) && plain_reference(&infix.right))
+                && keep(KeyPair::Expressions(at))
+            {
                 let pair = match (key_side(&infix.left, sides), key_side(&infix.right, sides)) {
                     (Some(false), Some(true)) => Some((&*infix.left, &*infix.right)),
                     (Some(true), Some(false)) => Some((&*infix.right, &*infix.left)),

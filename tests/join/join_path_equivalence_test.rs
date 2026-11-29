@@ -142,6 +142,15 @@ const CASES: &[Case] = &[
         limit: Some(7),
     },
     Case {
+        path: "limit_hash",
+        sql: "SELECT l.id, r.id, r.w FROM l JOIN r ON r.w = l.g + 1 LIMIT 7",
+        reference: Reference::Sql(
+            "SELECT l.id, r.id, r.w FROM l JOIN r ON NOT (r.w <> l.g + 1)",
+            "nested_loop",
+        ),
+        limit: Some(7),
+    },
+    Case {
         path: "parallel_hash",
         sql: "SELECT COUNT(*), SUM(bl.id), SUM(br.v) FROM bl JOIN br ON bl.u = br.u",
         // u equals id in both tables, so the primary key join holds the same pairs
