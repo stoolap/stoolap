@@ -54,13 +54,14 @@ pub enum JoinProgramKey {
         /// The inner fetch takes the WHERE's filter on the inner table
         inner_taken: bool,
     },
-    /// The ON clause without the keys a hash join matches, over the joined
-    /// row, by the conjuncts of its key expressions too
+    /// The ON clause without the keys a hash join matches, over a (left,
+    /// right) pair, by the conjuncts of its key expressions too
     HashResidual {
         left_keys: Vec<usize>,
         right_keys: Vec<usize>,
         key_conjuncts: Vec<usize>,
-        columns: Vec<String>,
+        left_cols: Vec<String>,
+        right_cols: Vec<String>,
     },
     /// A hash join's key expressions over a (left, right) pair, the left
     /// side's then the right's, by their conjuncts on each side

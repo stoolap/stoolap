@@ -48,6 +48,7 @@ use crate::core::{Result, Row, RowVec, Value};
 
 #[cfg(feature = "parallel")]
 use super::expression::RowFilter;
+use super::expression::{pair_passes, JoinFilter, SubqueryExecutor};
 use super::hash_table::{
     computed_read, hash_keys_of, hash_row_keys, verify_keys_of, Columns, ComputedKeys, KeyRead,
     SideKeys,
@@ -457,7 +458,43 @@ pub struct ParallelJoinResult {
     pub rows: Vec<Row>,
 }
 
-/// Sequential probe phase for hash join (used when parallel is disabled or dataset is small)
+/// A join's residual conditions, asked of each pair its keys match before
+/// the pair's row is made, and the site their subqueries run through
+pub(crate) type Residual<'a> = (&'a [JoinFilter], Option<&'a dyn SubqueryExecutor>);
+
+/// Whether the pair of `probe_row` and `build_row`, read as (left, right),
+/// passes `filters`; a pair it fails is counted in `rejected`
+#[inline(always)]
+fn residual_passes(
+    (filters, site): Residual<'_>,
+    (probe_row, build_row): (&Row, &Row),
+    swapped: bool,
+    rejected: &mut usize,
+) -> Result<bool> {
+    if filters.is_empty() {
+        return Ok(true);
+    }
+    let pair = match swapped {
+        true => (build_row, probe_row),
+        false => (probe_row, build_row),
+    };
+    let passed = pair_passes(filters, pair, site)?;
+    *rejected += usize::from(!passed);
+    Ok(passed)
+}
+
+/// `filters` for one thread of a parallel probe: as they are when every
+/// thread may share them, else a worker copy of each
+#[cfg(feature = "parallel")]
+fn thread_filters(filters: &[JoinFilter]) -> std::borrow::Cow<'_, [JoinFilter]> {
+    match filters.iter().all(JoinFilter::shares_across_threads) {
+        true => std::borrow::Cow::Borrowed(filters),
+        false => std::borrow::Cow::Owned(filters.iter().map(JoinFilter::worker).collect()),
+    }
+}
+
+/// Sequential probe phase for hash join (used when parallel is disabled or
+/// dataset is small), with the pairs the residual rejected
 #[allow(clippy::too_many_arguments)]
 fn sequential_probe<P: KeyRead, B: KeyRead>(
     (probe_rows, base): (&[Row], usize),
@@ -470,9 +507,10 @@ fn sequential_probe<P: KeyRead, B: KeyRead>(
     build_col_count: usize,
     (swapped, room): (bool, usize),
     build_matched: Option<&BuildMatchedTracker>,
-    deadline: Deadline,
-) -> Result<(Vec<Row>, Vec<Row>)> {
+    (deadline, residual): (Deadline, Residual<'_>),
+) -> Result<(Vec<Row>, Vec<Row>, usize)> {
     let mut matched_rows = Vec::new();
+    let mut rejected = 0;
     let needs_unmatched_probe = join_type.needs_unmatched_probe(swapped);
 
     for (local_idx, probe_row) in probe_rows.iter().enumerate() {
@@ -490,7 +528,8 @@ fn sequential_probe<P: KeyRead, B: KeyRead>(
                     (build_read, build_row, build_idx),
                     probe_key_indices,
                     build_key_indices,
-                ) {
+                ) && residual_passes(residual, (probe_row, build_row), swapped, &mut rejected)?
+                {
                     matched = true;
                     if let Some(tracker) = build_matched {
                         tracker.mark_matched(build_idx);
@@ -514,7 +553,7 @@ fn sequential_probe<P: KeyRead, B: KeyRead>(
         }
     }
 
-    Ok((matched_rows, Vec::new()))
+    Ok((matched_rows, Vec::new(), rejected))
 }
 
 /// Execute a complete parallel hash join
@@ -555,12 +594,13 @@ pub fn parallel_hash_join(
         join_type,
         (probe_col_count, build_col_count, 0),
         swapped,
-        (config, deadline),
+        (config, deadline, (&[], None)),
     )
 }
 
 /// [`parallel_hash_join`], each joined row made with room for as many values
-/// more as the last of `counts`, after the probe and the build columns
+/// more as the last of `counts`, after the probe and the build columns, of
+/// the pairs that pass the residual
 pub(crate) fn parallel_hash_join_with_room(
     probe_rows: &[Row],
     build_rows: &[Row],
@@ -568,7 +608,7 @@ pub(crate) fn parallel_hash_join_with_room(
     join_type: JoinType,
     counts: (usize, usize, usize),
     swapped: bool,
-    run: (&ParallelConfig, Deadline),
+    run: (&ParallelConfig, Deadline, Residual<'_>),
 ) -> Result<ParallelJoinResult> {
     let sides = (probe_rows, build_rows);
     join_read(
@@ -592,7 +632,7 @@ pub(crate) fn parallel_hash_join_computed(
     join_type: JoinType,
     counts: (usize, usize, usize),
     swapped: bool,
-    run: (&ParallelConfig, Deadline),
+    run: (&ParallelConfig, Deadline, Residual<'_>),
 ) -> Result<ParallelJoinResult> {
     let reads = (&computed_read(probe_keys), &computed_read(build_keys));
     join_read(
@@ -614,7 +654,7 @@ fn join_read<P: KeyRead, B: KeyRead>(
     join_type: JoinType,
     (probe_col_count, build_col_count, room): (usize, usize, usize),
     swapped: bool,
-    (config, deadline): (&ParallelConfig, Deadline),
+    (config, deadline, residual): (&ParallelConfig, Deadline, Residual<'_>),
 ) -> Result<ParallelJoinResult> {
     let probe_count = probe_rows.len();
     let build_count = build_rows.len();
@@ -636,8 +676,9 @@ fn join_read<P: KeyRead, B: KeyRead>(
         config,
         build_matched: build_matched.as_ref(),
         deadline,
+        residual,
     };
-    let mut result_rows = probe.slice(probe_rows, 0)?;
+    let (mut result_rows, _) = probe.slice(probe_rows, 0)?;
     probe.unmatched_build(0, usize::MAX, &mut result_rows)?;
 
     Ok(ParallelJoinResult { rows: result_rows })
@@ -695,13 +736,15 @@ struct Probe<'a, P, B> {
     config: &'a ParallelConfig,
     build_matched: Option<&'a BuildMatchedTracker>,
     deadline: Deadline,
+    residual: Residual<'a>,
 }
 
 impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
     /// The rows `probe_rows`, the probe rows from `base` on, make: their
-    /// matches, then the probe rows none met when the join keeps them
+    /// matches, then the probe rows none met when the join keeps them; with
+    /// the pairs the residual rejected
     #[allow(unused_variables)]
-    fn slice(&self, probe_rows: &[Row], base: usize) -> Result<Vec<Row>> {
+    fn slice(&self, probe_rows: &[Row], base: usize) -> Result<(Vec<Row>, usize)> {
         let Probe {
             build_rows,
             hash_table,
@@ -714,17 +757,24 @@ impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
             config,
             build_matched,
             deadline,
+            residual,
         } = *self;
-        let (matched_rows, unmatched_probe_rows) = {
+        let (filters, site) = residual;
+        // A residual's subqueries run through a site of this thread only
+        let use_parallel = use_parallel && site.is_none();
+        let (matched_rows, unmatched_probe_rows, rejected) = {
             #[cfg(feature = "parallel")]
             {
                 if use_parallel && join_type == JoinType::Inner {
                     // For INNER joins, we can fully parallelize the probe phase
                     let chunk_rows = probe_chunk_rows(probe_rows.len(), config);
-                    let chunks: Vec<Vec<Row>> = probe_rows
+                    let chunks: Vec<(Vec<Row>, usize)> = probe_rows
                         .par_chunks(chunk_rows)
                         .enumerate()
                         .map(|(chunk_idx, chunk)| {
+                            let filters = thread_filters(filters);
+                            let residual = (&*filters, None);
+                            let mut rejected = 0;
                             let mut local_results = Vec::new();
                             let chunk_base = base + chunk_idx * chunk_rows;
                             for (local_idx, probe_row) in chunk.iter().enumerate() {
@@ -745,7 +795,12 @@ impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
                                             (build_read, build_row, build_idx),
                                             probe_key_indices,
                                             build_key_indices,
-                                        ) {
+                                        ) && residual_passes(
+                                            residual,
+                                            (probe_row, build_row),
+                                            swapped,
+                                            &mut rejected,
+                                        )? {
                                             let combined = combine_join_rows(
                                                 probe_row,
                                                 build_row,
@@ -758,25 +813,30 @@ impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
                                     }
                                 }
                             }
-                            Ok(local_results)
+                            Ok((local_results, rejected))
                         })
                         .collect::<Result<_>>()?;
-                    let mut matches = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
-                    for chunk in chunks {
+                    let mut matches = Vec::with_capacity(chunks.iter().map(|c| c.0.len()).sum());
+                    let mut rejected = 0;
+                    for (chunk, chunk_rejected) in chunks {
                         matches.extend(chunk);
+                        rejected += chunk_rejected;
                     }
-                    (matches, Vec::new())
+                    (matches, Vec::new(), rejected)
                 } else if use_parallel {
                     // For OUTER joins with parallel execution, use atomic tracking for build side
                     // and collect unmatched probe rows directly in parallel
                     let needs_unmatched_probe = join_type.needs_unmatched_probe(swapped);
 
-                    // Each chunk returns: (matched_rows, unmatched_probe_rows)
+                    // Each chunk returns: (matched_rows, unmatched_probe_rows, rejected)
                     let chunk_rows = probe_chunk_rows(probe_rows.len(), config);
-                    let chunk_results: Vec<(Vec<Row>, Vec<Row>)> = probe_rows
+                    let chunk_results: Vec<(Vec<Row>, Vec<Row>, usize)> = probe_rows
                         .par_chunks(chunk_rows)
                         .enumerate()
                         .map(|(chunk_idx, chunk)| {
+                            let filters = thread_filters(filters);
+                            let residual = (&*filters, None);
+                            let mut rejected = 0;
                             let mut matched_results = Vec::new();
                             let mut unmatched_results = Vec::new();
                             let chunk_base = base + chunk_idx * chunk_rows;
@@ -801,7 +861,12 @@ impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
                                             (build_read, build_row, build_idx),
                                             probe_key_indices,
                                             build_key_indices,
-                                        ) {
+                                        ) && residual_passes(
+                                            residual,
+                                            (probe_row, build_row),
+                                            swapped,
+                                            &mut rejected,
+                                        )? {
                                             matched = true;
                                             if let Some(tracker) = build_matched {
                                                 tracker.mark_matched(build_idx);
@@ -829,19 +894,21 @@ impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
                                 }
                             }
 
-                            Ok((matched_results, unmatched_results))
+                            Ok((matched_results, unmatched_results, rejected))
                         })
                         .collect::<Result<_>>()?;
 
-                    let total_matched: usize = chunk_results.iter().map(|(m, _)| m.len()).sum();
-                    let total_unmatched: usize = chunk_results.iter().map(|(_, u)| u.len()).sum();
+                    let total_matched: usize = chunk_results.iter().map(|c| c.0.len()).sum();
+                    let total_unmatched: usize = chunk_results.iter().map(|c| c.1.len()).sum();
 
                     let mut matched_rows = Vec::with_capacity(total_matched);
                     let mut unmatched_rows = Vec::with_capacity(total_unmatched);
+                    let mut rejected = 0;
 
-                    for (matched, unmatched) in chunk_results {
+                    for (matched, unmatched, chunk_rejected) in chunk_results {
                         matched_rows.extend(matched);
                         unmatched_rows.extend(unmatched);
+                        rejected += chunk_rejected;
                     }
 
                     // CRITICAL: Acquire fence for cross-thread visibility of build_matched[] writes.
@@ -849,7 +916,7 @@ impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
                     // are visible before the sequential scan of unmatched build rows below.
                     std::sync::atomic::fence(Ordering::Acquire);
 
-                    (matched_rows, unmatched_rows)
+                    (matched_rows, unmatched_rows, rejected)
                 } else {
                     // Sequential execution for small datasets
                     sequential_probe(
@@ -863,7 +930,7 @@ impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
                         build_col_count,
                         (swapped, room),
                         build_matched,
-                        deadline,
+                        (deadline, (filters, site)),
                     )?
                 }
             }
@@ -880,14 +947,16 @@ impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
                     build_col_count,
                     (swapped, room),
                     build_matched,
-                    deadline,
+                    (deadline, (filters, site)),
                 )?
             }
         };
 
         let mut result_rows = matched_rows;
         result_rows.extend(unmatched_probe_rows);
-        Ok(result_rows)
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::parallel_join_made(result_rows.len());
+        Ok((result_rows, rejected))
     }
 
     /// Into `out`, the build rows from `from` on that no probe row met, at
@@ -980,15 +1049,16 @@ impl HashJoinSlices {
         })
     }
 
-    /// The rows of the next slice, about `rows` of them once the slices
-    /// before it show how many a probe row makes; empty after the last
-    pub(crate) fn next_slice(&mut self, rows: usize) -> Result<Vec<Row>> {
+    /// The rows of the next slice, the pairs that pass `residual`, about
+    /// `rows` of them once the slices before it show how many a probe row
+    /// makes; empty after the last
+    pub(crate) fn next_slice(&mut self, rows: usize, residual: Residual<'_>) -> Result<Vec<Row>> {
         let computed = std::mem::take(&mut self.computed);
         let slice = match &computed {
-            (None, None) => self.next_read((Columns, Columns), rows),
+            (None, None) => self.next_read((Columns, Columns), rows, residual),
             (probe, build) => {
                 let reads = (computed_read(probe.as_ref()), computed_read(build.as_ref()));
-                self.next_read(reads, rows)
+                self.next_read(reads, rows, residual)
             }
         };
         self.computed = computed;
@@ -1000,6 +1070,7 @@ impl HashJoinSlices {
         &mut self,
         reads: (P, B),
         rows: usize,
+        residual: Residual<'_>,
     ) -> Result<Vec<Row>> {
         let probe = Probe {
             build_rows: &self.build_rows,
@@ -1013,23 +1084,25 @@ impl HashJoinSlices {
             config: &self.config,
             build_matched: self.build_matched.as_ref(),
             deadline: self.deadline,
+            residual,
         };
         while self.probed < self.probe_rows.len() {
             let left = self.probe_rows.len() - self.probed;
-            // As many probe rows as made `rows` at the last slice's rate; a
-            // sixty-fourth of `rows` after a slice that made none
+            // As many probe rows as made `rows` at the last slice's rate,
+            // the pairs its residual rejected counted; a sixty-fourth of
+            // `rows` after a slice that made none
             let (taken, made) = self.last;
             let take = match made {
                 0 => rows / 64,
                 made => (rows as u128 * taken as u128 / made as u128) as usize,
             };
             let take = take.clamp(1, left);
-            let slice = probe.slice(
+            let (slice, rejected) = probe.slice(
                 &self.probe_rows[self.probed..self.probed + take],
                 self.probed,
             )?;
             self.probed += take;
-            self.last = (take, slice.len());
+            self.last = (take, slice.len() + rejected);
             if !slice.is_empty() {
                 return Ok(slice);
             }

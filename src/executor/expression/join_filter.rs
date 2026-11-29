@@ -17,7 +17,7 @@
 
 use std::cell::RefCell;
 
-use crate::core::Row;
+use crate::core::{Result, Row};
 use crate::executor::context::ExecutionContext;
 
 use super::bound_program::BoundProgram;
@@ -45,6 +45,41 @@ impl JoinFilter {
         Self {
             bound: self.bound.with_context(ctx),
         }
+    }
+
+    /// Whether every thread may run this filter as it is, without a
+    /// [`Self::worker`] of its own
+    #[cfg(feature = "parallel")]
+    pub(crate) fn shares_across_threads(&self) -> bool {
+        !self.bound.program.holds_thread_state()
+    }
+
+    /// This filter for one more thread, over the program's worker copy
+    #[cfg(feature = "parallel")]
+    pub(crate) fn worker(&self) -> Self {
+        Self {
+            bound: self.bound.worker(),
+        }
+    }
+
+    /// Whether the pair passes the condition, its error returned; its
+    /// subqueries answered by `blocks`
+    #[inline]
+    pub(crate) fn matches_checked_with(
+        &self,
+        left_row: &Row,
+        right_row: &Row,
+        blocks: Option<&dyn SubqueryExecutor>,
+    ) -> Result<bool> {
+        JOIN_VM.with(|vm| {
+            let ctx = self
+                .bound
+                .context(ExecuteContext::for_join(left_row, right_row), blocks);
+            match vm.try_borrow_mut() {
+                Ok(mut vm) => vm.execute_bool_checked(&self.bound.program, &ctx),
+                Err(_) => ExprVM::new().execute_bool_checked(&self.bound.program, &ctx),
+            }
+        })
     }
 
     /// Check if a pair of rows satisfies the join condition. An error in it
@@ -109,6 +144,22 @@ impl JoinFilter {
             crate::core::Error::internal("a join condition failed without an error")
         })
     }
+}
+
+/// Whether the pair passes every one of `filters`, asked in order, the first
+/// error returned; their subqueries answered by `blocks`
+#[inline]
+pub(crate) fn pair_passes(
+    filters: &[JoinFilter],
+    (left_row, right_row): (&Row, &Row),
+    blocks: Option<&dyn SubqueryExecutor>,
+) -> Result<bool> {
+    for filter in filters {
+        if !filter.matches_checked_with(left_row, right_row, blocks)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 thread_local! {

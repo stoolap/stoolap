@@ -47,6 +47,7 @@ mod join_output_keys_test;
 mod join_output_projection_test;
 mod join_path_equivalence_test;
 mod join_plan_test;
+mod join_residual_pair_test;
 mod join_side_blocks_test;
 mod join_side_error_test;
 mod join_side_function_columns_test;

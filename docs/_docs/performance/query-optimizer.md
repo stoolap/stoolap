@@ -70,6 +70,8 @@ On sealed (cold) data, zone maps and per-column bloom filters skip row groups th
 
 A key expression is computed once for each row of its side. Its equality is checked for each pair instead when a side draws a new value per call (`RANDOM()`), holds a subquery or a row value, or fails on one of its rows. A hash join under a small `LIMIT` streams the side it does not build on, so it keys on an expression only of the side it builds on, met by a column of a table on the streamed side, and only when no equality of two columns keys it: with a column key, the expression is checked for the pairs the key finds until the `LIMIT` is met.
 
+The rest of the `ON` condition is checked for each pair the keys match before the pair's joined row is made, so a join whose keys match many pairs and whose other conditions keep few holds only the rows it keeps.
+
 Between a hash join and a nested loop, the run decides from the number of rows each side actually returned. For an outer join the hash table is built on the side whose rows may go unmatched (the right side of a `LEFT` or `FULL JOIN`, the left side of a `RIGHT JOIN`), so the kept side streams through it; for an inner join, on the smaller side.
 
 ### Join Order

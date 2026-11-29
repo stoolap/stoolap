@@ -51,6 +51,7 @@ pub(crate) use compiler::literal_value;
 pub(crate) use compiler::parameter_slot;
 pub(crate) use compiler::Reference;
 pub use compiler::{CompileContext, CompileError, ExprCompiler};
+pub(crate) use join_filter::pair_passes;
 pub use join_filter::JoinFilter;
 pub(crate) use once::{
     compile_once, evaluate_once, evaluate_once_in, execute_context, execute_once, held_once,

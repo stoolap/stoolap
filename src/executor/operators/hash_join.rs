@@ -39,7 +39,7 @@ use crate::common::CompactArc;
 use crate::core::predicate::{sql_eq, KeySide, TextReading};
 use crate::core::value::NULL_VALUE;
 use crate::core::{Result, Row, Value, ValueMap};
-use crate::executor::expression::{RowFilter, SubqueryExecutor};
+use crate::executor::expression::{pair_passes, JoinFilter, SubqueryExecutor};
 use crate::executor::hash_table::{
     computed_read, hash_key_value, hash_keys_of, hash_row_keys, verify_key_equality,
     verify_keys_of, ComputedKeys, JoinHashTable,
@@ -216,7 +216,7 @@ pub struct HashJoinOperator<'a> {
 
     // Non-equality ON conditions, applied to each candidate pair before it
     // counts as a match. Empty when the whole ON clause is equi-keys.
-    residual: Vec<RowFilter>,
+    residual: Vec<JoinFilter>,
     // The statement's subquery blocks, as the residual's site calls them
     blocks: Option<&'a dyn SubqueryExecutor>,
 
@@ -524,11 +524,11 @@ impl<'a> HashJoinOperator<'a> {
 
     /// Attach the non-equality part of the ON clause.
     ///
-    /// The filters are compiled against the joined column layout
-    /// (left columns followed by right columns). A pair that fails them is
+    /// The filters are compiled over a (left, right) pair and asked before
+    /// the pair's row is made. A pair that fails them is
     /// not a match: it is neither emitted nor counted when deciding which
     /// rows an OUTER join has to NULL-pad.
-    pub fn with_residual(mut self, residual: Vec<RowFilter>) -> Self {
+    pub fn with_residual(mut self, residual: Vec<JoinFilter>) -> Self {
         self.residual = residual;
         self
     }
@@ -591,17 +591,15 @@ impl<'a> HashJoinOperator<'a> {
 
     /// Test a candidate pair against the residual ON conditions.
     fn residual_matches(&self, build_idx: usize) -> Result<bool> {
-        let probe_row = match self.current_probe_row.as_ref() {
-            Some(row) => row.clone(),
-            None => return Ok(true),
+        let Some(probe_row) = self.current_probe_row.as_ref() else {
+            return Ok(true);
         };
-        let candidate = self.combine_rows_direct(probe_row, build_idx).into_owned();
-        for filter in &self.residual {
-            if !filter.matches_checked_with(&candidate, self.blocks)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        let build_row = &self.build_rows[build_idx];
+        let pair = match self.build_side {
+            JoinSide::Left => (build_row, probe_row),
+            JoinSide::Right => (probe_row, build_row),
+        };
+        pair_passes(&self.residual, pair, self.blocks)
     }
 
     /// Get the key indices based on which side is build vs probe.
