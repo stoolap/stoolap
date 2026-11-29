@@ -232,7 +232,7 @@ impl Executor {
         let (table, scope, where_clause, others): (_, _, _, Vec<&Expression>) = match stmt {
             DmlStatement::Update(update) => (
                 &update.table_name.value,
-                update.table_name.value_lower.as_str(),
+                (update.table_name.value_lower.as_str(), update.with.as_ref()),
                 update.where_clause.as_deref(),
                 (update.updates.values())
                     .chain(returning_values(&update.returning))
@@ -240,15 +240,19 @@ impl Executor {
             ),
             DmlStatement::Delete(delete) => (
                 &delete.table_name.value,
-                (delete.alias.as_ref()).map_or(delete.table_name.value_lower.as_str(), |a| {
-                    a.value_lower.as_str()
-                }),
+                (
+                    (delete.alias.as_ref()).map_or(delete.table_name.value_lower.as_str(), |a| {
+                        a.value_lower.as_str()
+                    }),
+                    delete.with.as_ref(),
+                ),
                 delete.where_clause.as_deref(),
                 returning_values(&delete.returning).collect(),
             ),
         };
+        let (scope, with) = scope;
         let prepared =
-            where_clause.and_then(|w| self.prepared_dml_read(ctx, (table, scope), w, others));
+            where_clause.and_then(|w| self.prepared_dml_read(ctx, (table, scope, with), w, others));
         let (table, choice) = match prepared {
             Some((table, Some(choice))) => (table, choice),
             // A run picks its read once the sets its blocks give are known

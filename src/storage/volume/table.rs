@@ -221,28 +221,21 @@ struct VolumeReach {
 
 impl VolumeReach {
     /// Calls `each` with every position the reach names: its positions, its
-    /// walk's, or those of `range` when it has neither or the walk's reader
-    /// is refused
+    /// opened `walk`'s, or those of `range` when it has neither
     fn each_position(
         &self,
+        walk: Option<super::secondary::SideWalk>,
         range: (usize, usize),
         each: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<()> {
         if let Some(positions) = &self.positions {
             return positions.iter().try_for_each(|&i| each(i));
         }
-        if let Some(plan) = &self.walk {
-            use super::secondary::{is_refused, READS, SIDE_WINDOW};
-            match plan.walk(SIDE_WINDOW) {
-                Ok(mut walk) => {
-                    while let Some(i) = walk.next_position().map_err(side_read_failed)? {
-                        each(i)?;
-                    }
-                    return Ok(());
-                }
-                Err(error) if is_refused(&error) => READS.count(&READS.refused, 1),
-                Err(error) => return Err(side_read_failed(error)),
+        if let Some(mut walk) = walk {
+            while let Some(i) = walk.next_position().map_err(side_read_failed)? {
+                each(i)?;
             }
+            return Ok(());
         }
         (range.0..range.1).try_for_each(each)
     }
@@ -2113,6 +2106,29 @@ impl SegmentedTable {
         Ok(reaches)
     }
 
+    /// The side walk `reached` names, opened. A refused reader leaves its
+    /// range to walk instead, so `candidates` counts the range and a walk
+    /// asking row by row decides how to ask the hot store again
+    fn open_walk(
+        &self,
+        reached: &WalkVolume<'_>,
+        candidates: &mut usize,
+        decides: &mut HotDecides,
+    ) -> Result<Option<super::secondary::SideWalk>> {
+        let Some(plan) = reached.reach.walk.as_deref() else {
+            return Ok(None);
+        };
+        let walk = start_walk(plan)?;
+        if walk.is_none() {
+            let range = reached.range.1 - reached.range.0;
+            *candidates = candidates.saturating_sub(reached.candidates()) + range;
+            if matches!(decides, HotDecides::ByRow) {
+                *decides = self.hot_decides(*candidates);
+            }
+        }
+        Ok(walk)
+    }
+
     /// How a walk naming about `candidates` sealed rows learns which of them
     /// the hot store decides: each asked as a walk by ids asks it, when they
     /// are few beside the hot rows, else every hot id gathered once
@@ -3008,20 +3024,26 @@ impl SegmentedTable {
         let tombstones_arc = Arc::clone(&snap.tombstones);
         let volumes = snap.volumes_newest_first();
         let reaches = self.walk_reaches(snap, &volumes, &prep.seen_segments, asks, deadline)?;
-        let decides = self.hot_decides(reaches.iter().map(WalkVolume::candidates).sum());
+        // Only the volumes ask it: without one, the hot store is not asked
+        if reaches.is_empty() {
+            return Ok(());
+        }
+        let mut candidates = reaches.iter().map(WalkVolume::candidates).sum();
+        let mut decides = self.hot_decides(candidates);
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
-        for WalkVolume {
-            seg_id,
-            cs,
-            vol,
-            reach,
-            range,
-        } in &reaches
-        {
+        for reached in &reaches {
+            let walk = self.open_walk(reached, &mut candidates, &mut decides)?;
+            let WalkVolume {
+                seg_id,
+                cs,
+                vol,
+                reach,
+                range,
+            } = reached;
             let mapping = cs.mapping.clone();
             let mut reader = super::writer::RowReader::new(Arc::clone(vol));
             let row_ids = vol.row_ids()?;
-            reach.each_position(*range, &mut |i| {
+            reach.each_position(walk, *range, &mut |i| {
                 deadline.charge(DeadlineSite::StorageUpdate, 1)?;
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &tombstones_arc, &decides, cut)?
@@ -5274,7 +5296,8 @@ impl SegmentedTable {
         if reaches.is_empty() {
             return Ok(());
         }
-        let decides = self.hot_decides(reaches.iter().map(WalkVolume::candidates).sum());
+        let mut candidates = reaches.iter().map(WalkVolume::candidates).sum();
+        let mut decides = self.hot_decides(candidates);
         let schema = self.hot.schema();
         // The columns the predicate reads; every row matches without one,
         // and an expression whose columns are unknown reads them all
@@ -5297,21 +5320,22 @@ impl SegmentedTable {
         // Reused for every row: the buffer is allocated once
         let mut reusable_row = Row::with_capacity(schema.columns.len());
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
-        for WalkVolume {
-            seg_id,
-            cs,
-            vol,
-            reach,
-            range,
-        } in &reaches
-        {
+        for reached in &reaches {
+            let walk = self.open_walk(reached, &mut candidates, &mut decides)?;
+            let WalkVolume {
+                seg_id,
+                cs,
+                vol,
+                reach,
+                range,
+            } = reached;
             let mapping = &cs.mapping;
             // One reader for the volume's filtered and deleted rows: it
             // decodes the row groups they fall in, never a column whole, and
             // its pins keep them across the rows
             let mut reader = super::writer::RowReader::new(Arc::clone(vol));
             let row_ids = vol.row_ids()?;
-            reach.each_position(*range, &mut |i| {
+            reach.each_position(walk, *range, &mut |i| {
                 deadline.charge(DeadlineSite::StorageDelete, 1)?;
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &snap.tombstones, &decides, cut)?

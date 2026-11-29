@@ -10761,7 +10761,7 @@ pub(crate) fn returning_values(returning: &[Expression]) -> impl Iterator<Item =
 impl PreparedDml {
     /// Prepare the WHERE, `sets`, `values`, `conflict` and `returning` of a
     /// statement over its target `schema`, named `scope_name`, for executions with
-    /// `param_count` parameters
+    /// `param_count` parameters; a view only its run names runs when `runs`
     #[allow(clippy::too_many_arguments)]
     fn prepare(
         executor: &Executor,
@@ -10773,8 +10773,7 @@ impl PreparedDml {
         values: &[impl AsRef<[Expression]>],
         conflict: Option<&ConflictSites<'_>>,
         returning: Option<&ReturningSites<'_>>,
-        param_count: usize,
-        epoch: u64,
+        (param_count, epoch, runs): (usize, u64, bool),
     ) -> Result<Self> {
         let targets = [schema.table_name.as_str()]
             .into_iter()
@@ -10818,7 +10817,7 @@ impl PreparedDml {
             projected_from: None,
             projected_reads: SmallVec::new(),
             ctes: Vec::new(),
-            runs: true,
+            runs,
         };
         let mut work = Rewritten::default();
         // A value that reads no row is computed once per run, as a run slot
@@ -13527,19 +13526,29 @@ impl Executor {
     }
 
     /// The read a run of the family decides for an UPDATE or DELETE of
-    /// `table`, scoped `scope_name`, whose WHERE is `where_clause` and whose
-    /// SET and RETURNING values are `others`, with the table's name: no
-    /// choice when each run decides it over its sets; None outside the family
+    /// `table`, scoped `scope_name`, under its own `with`, whose WHERE is
+    /// `where_clause` and whose SET and RETURNING values are `others`, with
+    /// the table's name: no choice when each run decides it over its sets;
+    /// None outside the family. Neither a CTE nor a view runs for it
     pub(crate) fn prepared_dml_read<'e>(
         &self,
         ctx: &ExecutionContext,
-        (table, scope_name): (&str, &str),
+        (table, scope_name, with): (&str, &str, Option<&WithClause>),
         where_clause: &'e Expression,
         others: impl IntoIterator<Item = &'e Expression>,
     ) -> Option<(String, Option<ScanChoice>)> {
         self.dml_family(Some(where_clause), others).ok()?;
         let store = self.engine.get_version_store(table).ok()?;
         let schema = store.schema();
+        let with_ctes;
+        let ctx = match with {
+            Some(with) => {
+                let named = self.named_ctes(with, None).ok()?;
+                with_ctes = ctx.with_cte_data(Arc::clone(named.cte_data()?));
+                &with_ctes
+            }
+            None => ctx,
+        };
         let prepared = PreparedDml::prepare(
             self,
             ctx,
@@ -13550,8 +13559,7 @@ impl Executor {
             &[] as &[Vec<Expression>],
             None,
             None,
-            ctx.params().len(),
-            self.engine.schema_epoch(),
+            (ctx.params().len(), self.engine.schema_epoch(), false),
         )
         .ok()?;
         Some((schema.table_name.clone(), prepared.scan))
@@ -13652,8 +13660,7 @@ impl Executor {
                         values,
                         conflict,
                         returning,
-                        ctx.params().len(),
-                        epoch,
+                        (ctx.params().len(), epoch, true),
                     )?);
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::prepared_dml_was_built();

@@ -627,6 +627,24 @@ fn explain_names_the_row_a_key_write_reads() {
                 "    read chosen per run, over its sets",
             ],
         ),
+        // The statement's own WITH names the keys
+        (
+            "WITH picked AS (SELECT k FROM u) DELETE FROM t WHERE id IN (SELECT k FROM picked)",
+            vec![
+                "DELETE FROM t",
+                "  Scan t id IN (SELECT k FROM picked)",
+                "    read chosen per run, over its sets",
+            ],
+        ),
+        (
+            "WITH picked AS (SELECT k FROM u) UPDATE t SET v = 0 WHERE id IN (SELECT k FROM picked)",
+            vec![
+                "UPDATE t",
+                "  Set: 1 column(s)",
+                "  Scan t id IN (SELECT k FROM picked)",
+                "    read chosen per run, over its sets",
+            ],
+        ),
     ] {
         for analyze in ["", "ANALYZE "] {
             let lines = explain(&format!("{analyze}{sql}"));

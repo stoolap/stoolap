@@ -478,3 +478,51 @@ fn an_ordered_limit_read_refused_its_side_walk_reads_the_narrowed_range() {
         "the refused walk's scan decoded a group before its range: {decodes:?}"
     );
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_write_whose_where_reaches_no_volume_gathers_no_hot_id() {
+    use stoolap::test_failpoints::write_hot_id_gathers;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), &State::Sealed);
+    for sql in [
+        "UPDATE t SET v = 0 WHERE id > 1000000",
+        "DELETE FROM t WHERE id > 1000000",
+    ] {
+        let before = write_hot_id_gathers();
+        assert_eq!(db.execute(sql, ()).unwrap(), 0, "{sql}");
+        let gathered = write_hot_id_gathers() - before;
+        assert_eq!(
+            gathered, 0,
+            "{sql} gathered the hot ids with no volume to walk"
+        );
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_refused_side_walk_asks_the_hot_store_as_its_range_needs() {
+    use stoolap::test_failpoints::{refuse_side_walks, write_hot_id_gathers};
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), &State::Sealed);
+    db.execute(
+        "INSERT INTO t SELECT value, 99, value FROM generate_series(3001, 4000)",
+        (),
+    )
+    .unwrap();
+    for (sql, want) in [
+        ("UPDATE t SET v = v + 1 WHERE k = 7", 60),
+        ("DELETE FROM t WHERE k = 8", 60),
+    ] {
+        let before = write_hot_id_gathers();
+        refuse_side_walks(1);
+        let changed = db.execute(sql, ());
+        refuse_side_walks(0);
+        assert_eq!(changed.unwrap(), want, "{sql}");
+        let gathered = write_hot_id_gathers() - before;
+        assert_eq!(
+            gathered, 1,
+            "{sql} walked the whole volume asking each row of the hot store"
+        );
+    }
+}
