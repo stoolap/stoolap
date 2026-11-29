@@ -22,6 +22,7 @@ use crate::core::{Result, Row, RowVec, Value};
 use crate::parser::ast::*;
 use crate::planner::join::{pair_method, PairMethod};
 use crate::planner::ScanChoice;
+use crate::storage::mvcc::index_plan::IndexPlan;
 use crate::storage::traits::transaction::{StatementTable, TableUse};
 use crate::storage::traits::{QueryResult, ScanPlan};
 use std::sync::Weak;
@@ -199,6 +200,41 @@ impl Executor {
         Ok(Box::new(ExecutorResult::new(columns, rows)))
     }
 
+    /// The table `name` names and the index plan the rule decides for the
+    /// part of `where_clause` the storage layer takes; None when the table
+    /// cannot be read
+    fn table_read(
+        &self,
+        name: &str,
+        where_clause: Option<&Expression>,
+    ) -> Option<(String, Option<IndexPlan>)> {
+        let tx = self.begin_transaction().ok()?;
+        let table = tx.get_read_table_at(name, None, TableUse::Read).ok()?;
+        let storage_expr =
+            where_clause.and_then(|w| pushdown::try_pushdown(w, table.schema(), None).0);
+        let plan = storage_expr.as_deref().and_then(|e| table.index_plan(e));
+        Some((table.schema().table_name.clone(), plan))
+    }
+
+    /// The rows an UPDATE or DELETE of `table` reads, shown as a SELECT of
+    /// its WHERE shows its read: the index the rule decides, else the scan
+    fn explain_write_read(
+        &self,
+        table: &str,
+        where_clause: Option<&Expression>,
+        prefix: &str,
+        lines: &mut Vec<String>,
+    ) {
+        let (table, choice) = match self.table_read(table, where_clause) {
+            Some((table, Some(plan))) => (table, ScanChoice::Index(plan, Weak::new())),
+            Some((table, None)) => (table, ScanChoice::Seq),
+            None => (table.to_string(), ScanChoice::Seq),
+        };
+        for line in choice.explain(&table, where_clause) {
+            lines.push(format!("{prefix}  {line}"));
+        }
+    }
+
     /// Generate EXPLAIN output for a statement
     pub(super) fn explain_statement(
         &self,
@@ -232,15 +268,13 @@ impl Executor {
                     prefix,
                     update.updates.len()
                 ));
-                if let Some(ref where_clause) = update.where_clause {
-                    lines.push(format!("{}  Filter: {}", prefix, where_clause));
-                }
+                let where_clause = update.where_clause.as_deref();
+                self.explain_write_read(&update.table_name.value, where_clause, &prefix, lines);
             }
             Statement::Delete(delete) => {
                 lines.push(format!("{}DELETE FROM {}", prefix, delete.table_name));
-                if let Some(ref where_clause) = delete.where_clause {
-                    lines.push(format!("{}  Filter: {}", prefix, where_clause));
-                }
+                let where_clause = delete.where_clause.as_deref();
+                self.explain_write_read(&delete.table_name.value, where_clause, &prefix, lines);
             }
             _ => {
                 lines.push(format!("{}Statement: {}", prefix, stmt));
@@ -448,23 +482,8 @@ impl Executor {
 
         match expr {
             Expression::TableSource(simple) => {
-                // Try to get the table and analyze access plan
-                if let Ok(tx) = self.begin_transaction()
-                    && let Ok(table) =
-                        tx.get_read_table_at(&simple.name.value, None, TableUse::Read)
-                {
-                    // Build storage expression from WHERE clause for analysis
-                    let storage_expr = if let Some(where_expr) = where_clause {
-                        let schema = table.schema();
-                        let (expr, _) = pushdown::try_pushdown(where_expr, schema, None);
-                        expr
-                    } else {
-                        None
-                    };
-
-                    // The access the rule decides, shown as the runner shows it
-                    let plan = storage_expr.as_deref().and_then(|e| table.index_plan(e));
-                    let table = table.schema().table_name.clone();
+                // The access the rule decides, shown as the runner shows it
+                if let Some((table, plan)) = self.table_read(&simple.name.value, where_clause) {
                     let plan_str = match plan {
                         Some(plan) => ScanChoice::Index(plan, Weak::new())
                             .explain(&table, where_clause)

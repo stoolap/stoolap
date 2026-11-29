@@ -529,20 +529,51 @@ fn explain_names_the_row_a_key_write_reads() {
             ],
         ),
         // A DELETE with other conditions the general path runs, asking them
-        // of the version it deletes
+        // of the version it deletes, reading the row the key names
         (
             "DELETE FROM t WHERE v = 3 AND id = 2",
-            vec!["DELETE FROM t", "  Filter: ((v = 3) AND (id = 2))"],
+            vec![
+                "DELETE FROM t",
+                "  IndexScan t ((v = 3) AND (id = 2))",
+                "    PkKey",
+            ],
         ),
         // A key write the general path runs: a parent's delete keeps its
         // children's keys
         (
             "DELETE FROM p WHERE id = 1",
-            vec!["DELETE FROM p", "  Filter: (id = 1)"],
+            vec!["DELETE FROM p", "  IndexScan p (id = 1)", "    PkKey"],
         ),
         (
             "UPDATE t SET v = 1 WHERE id = 1 RETURNING v",
-            vec!["UPDATE t", "  Set: 1 column(s)", "  Filter: (id = 1)"],
+            vec![
+                "UPDATE t",
+                "  Set: 1 column(s)",
+                "  IndexScan t (id = 1)",
+                "    PkKey",
+            ],
+        ),
+        // A key range, an IN list and a WHERE no index reads
+        (
+            "DELETE FROM t WHERE id BETWEEN 1 AND 2 AND v > 0",
+            vec![
+                "DELETE FROM t",
+                "  IndexScan t (id BETWEEN 1 AND 2 AND (v > 0))",
+                "    Index __pk_t_id (id range)",
+            ],
+        ),
+        (
+            "UPDATE t SET v = 0 WHERE id IN (1, 3) RETURNING id",
+            vec![
+                "UPDATE t",
+                "  Set: 1 column(s)",
+                "  IndexScan t id IN (1, 3)",
+                "    PkKeys",
+            ],
+        ),
+        (
+            "DELETE FROM t WHERE v > 1 RETURNING id",
+            vec!["DELETE FROM t", "  SeqScan t (v > 1)"],
         ),
     ] {
         assert_eq!(explain(sql), plan, "{sql}");
