@@ -258,6 +258,10 @@ fn first_equals(key: &[Value], value: &Value) -> bool {
 /// A bound on a column's values with its inclusiveness, None for no bound
 type KeyBound<'a> = Option<(&'a Value, bool)>;
 
+/// A multi-column index and, for each of its columns, the position of that
+/// column's value in a key
+type TupleIndex = (Arc<dyn Index>, SmallVec<[usize; 4]>);
+
 /// A delete of rows found earlier: the ids deleted unless every id was, the
 /// versions taken as found, and the rows changed since, handed back in place
 type FoundDelete<'a> = (
@@ -3368,6 +3372,63 @@ impl MVCCTable {
 }
 
 impl MVCCTable {
+    /// The multi-column index over exactly `columns`, with the position in
+    /// a key over `columns` of each of its own columns
+    fn tuple_index(&self, columns: &[&str]) -> Option<TupleIndex> {
+        self.version_store
+            .get_all_indexes()
+            .into_iter()
+            .find_map(|index| {
+                let names = index.column_names();
+                if index.index_type() != IndexType::MultiColumn || names.len() != columns.len() {
+                    return None;
+                }
+                let order = (names.iter())
+                    .map(|name| columns.iter().position(|column| eq_names(column, name)))
+                    .collect::<Option<SmallVec<[usize; 4]>>>()?;
+                Some((index, order))
+            })
+    }
+
+    /// The ids `tuple`, a `tuple_index`, holds for `key`, at most `max`,
+    /// appended to `out`. None for a value not of its column's type or a
+    /// FLOAT column, as the index's hash misses an equal value of another
+    /// kind, and for a view whose removals the index history declines
+    fn tuple_equality_candidates(
+        &self,
+        (index, order): &TupleIndex,
+        key: &[Value],
+        max: usize,
+        out: &mut Vec<i64>,
+    ) -> Result<Option<crate::storage::traits::CappedEqual>> {
+        use crate::storage::traits::CappedEqual;
+        let ordered: SmallVec<[Value; 4]> = order.iter().map(|&at| key[at].clone()).collect();
+        let types = index.data_types();
+        let exact = (ordered.iter().zip(types)).all(|(value, &data_type)| {
+            value.data_type() == data_type && data_type != DataType::Float
+        });
+        if !exact {
+            return Ok(None);
+        }
+        let start = out.len();
+        index.get_row_ids_equal_into(&ordered, out);
+        if let Some(view) = self.view.as_ref() {
+            let history = HistoryProbe::new(&self.version_store, view);
+            history.add_to(&**index, &|stored| stored == &ordered[..], &mut |id| {
+                out.push(id)
+            });
+            if history.declined() {
+                out.truncate(start);
+                return Ok(None);
+            }
+        }
+        if out.len() - start > max {
+            out.truncate(start);
+            return Ok(Some(CappedEqual::OverCap));
+        }
+        Ok(Some(CappedEqual::Copied))
+    }
+
     /// The rows `access` reads, this transaction's own rows among them, that
     /// `filter` keeps; None for a scan of every row
     fn access_rows(
@@ -5104,6 +5165,50 @@ impl Table for MVCCTable {
         }
         out.extend_from_slice(&removed);
         Ok(found)
+    }
+
+    /// A key of several columns read from the multi-column index over
+    /// exactly them; one column is asked key by key, through
+    /// `equality_candidates`
+    fn equality_candidates_in(
+        &self,
+        columns: &[&str],
+        keys: &[Value],
+        max: usize,
+        out: &mut Vec<i64>,
+        _scratch: &mut crate::storage::traits::ProbeScratch,
+    ) -> Result<Option<crate::storage::traits::CappedEqual>> {
+        use crate::storage::traits::CappedEqual;
+        let [_, _, ..] = columns else {
+            return Ok(None);
+        };
+        let Some(tuple) = self.tuple_index(columns) else {
+            return Ok(None);
+        };
+        let start = out.len();
+        for key in keys.chunks(columns.len()) {
+            if key.iter().any(Value::is_null) {
+                continue;
+            }
+            let left = max.saturating_sub(out.len() - start);
+            match self.tuple_equality_candidates(&tuple, key, left, out)? {
+                Some(CappedEqual::Copied) => {}
+                other => {
+                    out.truncate(start);
+                    return Ok(other);
+                }
+            }
+        }
+        out[start..].sort_unstable();
+        let mut kept = start;
+        for at in start..out.len() {
+            if at == start || out[at] != out[kept - 1] {
+                out[kept] = out[at];
+                kept += 1;
+            }
+        }
+        out.truncate(kept);
+        Ok(Some(CappedEqual::Copied))
     }
 
     fn count_equal_candidates(

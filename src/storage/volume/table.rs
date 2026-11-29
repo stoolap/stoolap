@@ -174,6 +174,10 @@ enum UniqueDecision {
     Positions(Vec<usize>),
 }
 
+/// A unique index's schema columns in its order, each with the position of
+/// its value in a key over the columns a caller names
+type UniqueOrder = smallvec::SmallVec<[(usize, usize); 4]>;
+
 /// A unique key a read sets in full: its schema columns and their values,
 /// in key order
 struct UniqueKey<'a> {
@@ -4155,6 +4159,75 @@ impl SegmentedTable {
             }
         }
         Ok(true)
+    }
+
+    /// The unique index over exactly `columns`: each of its columns in its
+    /// order, with the position of that column's value in a key over
+    /// `columns`; None without one
+    fn unique_over(&self, columns: &[&str]) -> Result<Option<UniqueOrder>> {
+        let schema = self.hot.schema();
+        let mut found = None;
+        self.hot.for_each_unique_non_pk_index(&mut |index| {
+            let names = index.column_names();
+            if found.is_none() && names.len() == columns.len() {
+                found = (names.iter())
+                    .map(|name| {
+                        let at = columns.iter().position(|column| eq_names(column, name))?;
+                        Some((schema.get_column_index(name)?, at))
+                    })
+                    .collect::<Option<UniqueOrder>>();
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    /// One key's ids from every volume in `view`, from each volume's built
+    /// index over the `unique` columns. Unanswered for a volume whose index
+    /// is not built, which a read never builds, and for a value not of its
+    /// column's type or of a FLOAT column, whose hash an equal value misses
+    fn cold_tuple_candidates(
+        &self,
+        view: &super::manifest::ColdSnapshot,
+        unique: &UniqueOrder,
+        key: &[Value],
+        max: usize,
+        out: &mut Vec<i64>,
+    ) -> Result<Option<crate::storage::traits::CappedEqual>> {
+        use crate::core::DataType;
+        use crate::storage::traits::CappedEqual;
+        let schema = self.hot.schema();
+        let mut unique_key = UniqueKey {
+            columns: smallvec::SmallVec::new(),
+            values: smallvec::SmallVec::new(),
+        };
+        for &(col, at) in unique {
+            let data_type = schema.columns[col].data_type;
+            if key[at].data_type() != data_type || data_type == DataType::Float {
+                return Ok(None);
+            }
+            unique_key.columns.push(col);
+            unique_key.values.push(&key[at]);
+        }
+        let start = out.len();
+        for (_, cs) in view.volumes() {
+            match self.unique_decision(cs, std::slice::from_ref(&unique_key)) {
+                UniqueDecision::Empty => {}
+                UniqueDecision::Pass => {
+                    out.truncate(start);
+                    return Ok(None);
+                }
+                UniqueDecision::Positions(positions) => {
+                    let row_ids = cs.volume.row_ids()?;
+                    out.extend(positions.iter().map(|&at| row_ids.at(at)));
+                    if out.len() - start > max {
+                        out.truncate(start);
+                        return Ok(Some(CappedEqual::OverCap));
+                    }
+                }
+            }
+        }
+        Ok(Some(CappedEqual::Copied))
     }
 
     /// One key's ids from every volume's side file in `view`, newest volume
@@ -8444,24 +8517,26 @@ impl Table for SegmentedTable {
         out: &mut Vec<i64>,
         scratch: &mut crate::storage::traits::ProbeScratch,
     ) -> Result<Option<crate::storage::traits::CappedEqual>> {
-        self.equality_candidates_in(column, std::slice::from_ref(key), max, out, scratch)
+        self.equality_candidates_in(&[column], std::slice::from_ref(key), max, out, scratch)
     }
 
     /// The keys' ids from the volumes' side files and the hot index, under
     /// the checks of `walk_btree_groups` taken once for every key: a seal,
     /// a destructive publication or a commit landing anywhere across the
     /// probes drops all their ids. The cold view is taken before the hot
-    /// index is read, so a seal between them moves the generation.
+    /// index is read, so a seal between them moves the generation. A key of
+    /// several columns reads the hot multi-column index over them and each
+    /// volume's built unique index over them
     fn equality_candidates_in(
         &self,
-        column: &str,
+        columns: &[&str],
         keys: &[Value],
         max: usize,
         out: &mut Vec<i64>,
         scratch: &mut crate::storage::traits::ProbeScratch,
     ) -> Result<Option<crate::storage::traits::CappedEqual>> {
         use crate::storage::traits::CappedEqual;
-        if self.snapshot_seq.is_some() {
+        if self.snapshot_seq.is_some() || columns.is_empty() {
             return Ok(None);
         }
         let generation = self.segment_mgr.seal_generation();
@@ -8487,37 +8562,66 @@ impl Table for SegmentedTable {
         };
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::join_probe_admitted();
-        // A key the directories already refuse is found before any key's
-        // pages are read
-        if let Some(view) = view.as_ref().filter(|_| keys.len() > 1)
-            && !self.cold_keys_admitted(view, column, keys, &scratch.defs, &mut scratch.key)?
-        {
-            return Ok(None);
-        }
-        for key in keys.iter().filter(|key| !key.is_null()) {
-            if let Some(view) = &view {
+        if let [column] = columns {
+            // A key the directories already refuse is found before any key's
+            // pages are read
+            if let Some(view) = view.as_ref().filter(|_| keys.len() > 1)
+                && !self.cold_keys_admitted(view, column, keys, &scratch.defs, &mut scratch.key)?
+            {
+                return Ok(None);
+            }
+            for key in keys.iter().filter(|key| !key.is_null()) {
+                if let Some(view) = &view {
+                    let left = max.saturating_sub(out.len() - start);
+                    match self.cold_equality_candidates(view, column, key, left, out, scratch)? {
+                        Some(CappedEqual::Copied) => {}
+                        other => {
+                            out.truncate(start);
+                            return Ok(other);
+                        }
+                    }
+                }
                 let left = max.saturating_sub(out.len() - start);
-                match self.cold_equality_candidates(view, column, key, left, out, scratch)? {
+                match self
+                    .hot
+                    .equality_candidates(column, key, left, out, scratch)?
+                {
                     Some(CappedEqual::Copied) => {}
                     other => {
                         out.truncate(start);
                         return Ok(other);
                     }
                 }
+                #[cfg(any(test, feature = "test-failpoints"))]
+                crate::test_failpoints::equality_key_probed();
+            }
+        } else {
+            if let Some(view) = &view {
+                let Some(unique) = self.unique_over(columns)? else {
+                    return Ok(None);
+                };
+                for key in keys.chunks(columns.len()) {
+                    if key.iter().any(Value::is_null) {
+                        continue;
+                    }
+                    let left = max.saturating_sub(out.len() - start);
+                    match self.cold_tuple_candidates(view, &unique, key, left, out)? {
+                        Some(CappedEqual::Copied) => {}
+                        other => {
+                            out.truncate(start);
+                            return Ok(other);
+                        }
+                    }
+                }
             }
             let left = max.saturating_sub(out.len() - start);
-            match self
-                .hot
-                .equality_candidates(column, key, left, out, scratch)?
-            {
+            match (self.hot).equality_candidates_in(columns, keys, left, out, scratch)? {
                 Some(CappedEqual::Copied) => {}
                 other => {
                     out.truncate(start);
                     return Ok(other);
                 }
             }
-            #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::equality_key_probed();
         }
         if self.segment_mgr.is_destruction_in_progress()
             || self.segment_mgr.seal_generation() != generation

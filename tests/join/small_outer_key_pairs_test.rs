@@ -325,3 +325,145 @@ fn a_key_one_derived_source_names_keeps_the_index_join() {
         assert_eq!(hot_scan_step_rows() - before, 0, "{sql} scanned t");
     }
 }
+
+/// The `Paths:` line EXPLAIN ANALYZE of `sql` ends with
+fn paths(db: &Database, sql: &str) -> String {
+    let lines: Vec<String> = db
+        .query(&format!("EXPLAIN ANALYZE {sql}"), ())
+        .unwrap()
+        .map(|row| row.unwrap().get::<String>(0).unwrap())
+        .collect();
+    lines.last().cloned().unwrap_or_default()
+}
+
+#[test]
+fn an_index_over_the_key_pairs_reads_the_rows_they_name() {
+    let want = (30, outer_ids().iter().sum::<i64>());
+    let mut wrong = Vec::new();
+    for seal in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = tables(&dir, seal);
+        for sides in BOTH_SIDES {
+            for on in ORDERS {
+                let sql = format!("SELECT COUNT(*), SUM(t.v) FROM {sides} ON {on}");
+                let got = answer(&db, sides, on);
+                let paths = paths(&db, &sql);
+                if got != want || !paths.contains("key_read.key_members") {
+                    wrong.push(format!("seal={seal}: {sql}: {got:?}, {paths}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_snapshot_and_a_transaction_s_own_rows_answer_alike_by_the_pairs_index() {
+    use stoolap::IsolationLevel;
+    let on = ORDERS[0];
+    let ids = outer_ids();
+    let all = (30, ids.iter().sum::<i64>());
+    let deleted = (29, all.1 - ids[0]);
+    for seal in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = tables(&dir, seal);
+        let sql = format!("SELECT COUNT(*), SUM(t.v) FROM s JOIN t ON {on}");
+        let read = |tx: &mut stoolap::api::Transaction| -> (i64, i64) {
+            let row = tx.query(&sql, ()).unwrap().next().unwrap().unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap_or(0))
+        };
+        // A snapshot keeps the row another statement deleted since it began
+        let mut snapshot = db
+            .begin_with_isolation(IsolationLevel::SnapshotIsolation)
+            .unwrap();
+        assert_eq!(read(&mut snapshot), all, "seal={seal}: before the delete");
+        db.execute(&format!("DELETE FROM t WHERE id = {}", ids[0]), ())
+            .unwrap();
+        assert_eq!(read(&mut snapshot), all, "seal={seal}: the snapshot's rows");
+        snapshot.rollback().unwrap();
+        assert_eq!(
+            answer(&db, "s JOIN t", on),
+            deleted,
+            "seal={seal}: after it"
+        );
+        // The transaction's own change is read where it changed the row
+        let mut own = db.begin().unwrap();
+        own.execute(&format!("UPDATE t SET v = v + 1 WHERE id = {}", ids[1]), ())
+            .unwrap();
+        assert_eq!(
+            read(&mut own),
+            (deleted.0, deleted.1 + 1),
+            "seal={seal}: the transaction's own row"
+        );
+        own.rollback().unwrap();
+    }
+}
+
+#[test]
+fn a_non_unique_index_over_the_pairs_names_every_row_of_a_key() {
+    const DUPS: i64 = 70_000;
+    // d's (k, ts) is ('k' || id % 100, id / 300): each key holds three rows
+    let key = |id: i64| (id % 100, id / 300);
+    let outer: Vec<i64> = (0..10).map(|j| 1_000 + j * 31).collect();
+    let matching: Vec<i64> = (1..=DUPS)
+        .filter(|&id| outer.iter().any(|&o| key(o) == key(id)))
+        .collect();
+    let want = (matching.len() as i64, matching.iter().sum::<i64>());
+    let ids: Vec<String> = outer.iter().map(|id| id.to_string()).collect();
+    for seal in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&format!(
+            "file://{}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
+            dir.path().display()
+        ))
+        .unwrap();
+        for sql in [
+            "CREATE TABLE d (id INTEGER PRIMARY KEY, k TEXT NOT NULL, ts INTEGER NOT NULL, \
+             v INTEGER NOT NULL)"
+                .to_string(),
+            "CREATE INDEX d_kts ON d (k, ts)".to_string(),
+            format!(
+                "INSERT INTO d SELECT value, 'k' || CAST(value % 100 AS TEXT), value / 300, value \
+                 FROM generate_series(1, {DUPS})"
+            ),
+            "CREATE TABLE q (id INTEGER PRIMARY KEY, k TEXT, ts INTEGER)".to_string(),
+            format!(
+                "INSERT INTO q SELECT id, k, ts FROM d WHERE id IN ({})",
+                ids.join(", ")
+            ),
+        ] {
+            db.execute(&sql, ()).unwrap();
+        }
+        if seal {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        let sql = "SELECT COUNT(*), SUM(d.v) FROM q JOIN d ON d.k = q.k AND d.ts = q.ts";
+        let row = db.query(sql, ()).unwrap().next().unwrap().unwrap();
+        let got: (i64, i64) = (row.get(0).unwrap(), row.get(1).unwrap());
+        assert_eq!(got, want, "seal={seal}: {sql}");
+        assert_eq!(want.0, 30, "three rows of each key");
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_seal_inside_the_tuple_probe_leaves_the_join_to_the_lists() {
+    use stoolap::test_failpoints::{after_join_probe_admitted, tuple_member_reads};
+    let want = (30, outer_ids().iter().sum::<i64>());
+    let dir = tempfile::tempdir().unwrap();
+    let db = tables(&dir, false);
+    let other = db.clone();
+    after_join_probe_admitted(move || {
+        other.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    });
+    let before = tuple_member_reads();
+    let got = answer(&db, "s JOIN t", ORDERS[0]);
+    after_join_probe_admitted(|| {});
+    assert_eq!(got, want, "the rows the seal moved are joined");
+    assert_eq!(
+        tuple_member_reads().0 - before.0,
+        0,
+        "the probe the seal crossed named rows"
+    );
+    assert_eq!(answer(&db, "s JOIN t", ORDERS[0]), want, "after the seal");
+}

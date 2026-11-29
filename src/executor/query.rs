@@ -199,6 +199,21 @@ pub(crate) fn order_key_is_expression(expr: &Expression, stmt: &SelectStatement)
     matches!(bind_order_key(expr, stmt), OrderKey::Expression)
 }
 
+/// `column` of the join side `alias` names, the two kept apart: either may
+/// hold a dot
+fn side_column(alias: &str, column: &str) -> Expression {
+    Expression::QualifiedIdentifier(QualifiedIdentifier {
+        qualifier: Identifier::new(
+            Token::new(TokenType::Identifier, alias, Position::default()),
+            alias.to_string(),
+        ),
+        name: Identifier::new(
+            Token::new(TokenType::Identifier, column, Position::default()),
+            column.to_string(),
+        ),
+    })
+}
+
 /// Whether a qualified name reads the input of a query whose FROM is `from`:
 /// one whose qualifier no entry shows is an enclosing query's column
 fn reads_input(from: Option<&Expression>, qid: &QualifiedIdentifier) -> bool {
@@ -708,6 +723,7 @@ use super::expression::{
     CompileContext, ExecuteContext, ExprCompiler, ExprVM, JoinFilter, RowFilter, SharedProgram,
 };
 use super::hash_table::{computed_read, JoinHashTable};
+use super::index_optimizer::IN_CANDIDATE_CAP;
 use super::join_executor::{
     join_part_rows, JoinExecutor, JoinPath, JoinRows, JoinStream, LimitPlan, StatementRun,
     StreamingJoinRequest,
@@ -4678,32 +4694,27 @@ impl Executor {
                                         keys.push(key.clone());
                                     }
                                 }
-                                // The alias and the column stay apart: either may hold a dot
-                                let column = Expression::QualifiedIdentifier(QualifiedIdentifier {
-                                    qualifier: Identifier::new(
-                                        Token::new(
-                                            TokenType::Identifier,
-                                            inner_alias,
-                                            Position::default(),
-                                        ),
-                                        inner_alias.to_string(),
-                                    ),
-                                    name: Identifier::new(
-                                        Token::new(
-                                            TokenType::Identifier,
-                                            inner_col,
-                                            Position::default(),
-                                        ),
-                                        inner_col.clone(),
-                                    ),
-                                });
-                                Self::in_list_expression(column, &keys)
+                                Self::in_list_expression(side_column(inner_alias, inner_col), &keys)
                             };
                             // Each key pair of the ON narrows by its own list; a
                             // pair whose keys narrow nothing leaves the others
                             let probe = join_plan.probes[usize::from(swapped)].as_ref();
                             let pairs = probe.map(|probe| &probe.keys[..]).unwrap_or_default();
-                            let members = pairs.iter().filter_map(&mut members_of).collect();
+                            let mut members: Vec<Expression> =
+                                pairs.iter().filter_map(&mut members_of).collect();
+                            // The rows an index over the pairs' columns names for
+                            // the outer keys go first, read by their keys
+                            let named = self.tuple_members(
+                                (&snapshot, ctx),
+                                &table_name,
+                                inner_alias,
+                                pairs,
+                                &rows,
+                                &columns,
+                            )?;
+                            if let Some(named) = named {
+                                members.insert(0, named);
+                            }
                             if let Some(members) = combine_predicates_with_and(members) {
                                 inner_keys = Some(members);
                                 #[cfg(any(test, feature = "test-failpoints"))]
@@ -6896,6 +6907,70 @@ impl Executor {
             return active.transaction.get_read_table_at(name, view, table_use);
         }
         snapshot.statement_table_at(name, view)
+    }
+
+    /// The rows of the inner table `name` whose columns of the key `pairs`
+    /// hold one of the outer `rows`' keys, as an IN list of their primary
+    /// keys qualified by `inner_alias`: an index over exactly the pairs'
+    /// inner columns names them, each row's outer values read from its
+    /// column of `columns`. None when no such index answers for this
+    /// statement, the table holds the transaction's own changes, or no row
+    /// is named; the pairs' lists then narrow alone
+    #[allow(clippy::too_many_arguments)]
+    fn tuple_members(
+        &self,
+        (snapshot, ctx): (&StatementSnapshot, &ExecutionContext),
+        name: &str,
+        inner_alias: &str,
+        pairs: &[(String, String)],
+        rows: &[Row],
+        columns: &[String],
+    ) -> Result<Option<Expression>> {
+        use crate::storage::traits::{CappedEqual, ProbeScratch};
+        if pairs.len() < 2 {
+            return Ok(None);
+        }
+        let Some(outer) = (pairs.iter())
+            .map(|(_, outer)| find_sole_column(outer, columns))
+            .collect::<Option<Vec<usize>>>()
+        else {
+            return Ok(None);
+        };
+        let table = self.join_table(snapshot, name, ctx.statement_view(), ctx.table_use())?;
+        let schema = table.schema();
+        let Some(pk) = schema.pk_column_index() else {
+            return Ok(None);
+        };
+        if table.has_local_changes() {
+            return Ok(None);
+        }
+        let inner: Vec<&str> = pairs.iter().map(|(inner, _)| inner.as_str()).collect();
+        let mut keys = Vec::with_capacity(rows.len() * pairs.len());
+        for row in rows {
+            for &at in &outer {
+                let Some(value) = row.get(at) else {
+                    return Ok(None);
+                };
+                keys.push(value.clone());
+            }
+        }
+        let mut ids = Vec::new();
+        let mut scratch = ProbeScratch::default();
+        let found = table.equality_candidates_in(
+            &inner,
+            &keys,
+            IN_CANDIDATE_CAP,
+            &mut ids,
+            &mut scratch,
+        )?;
+        if found != Some(CappedEqual::Copied) || ids.is_empty() {
+            return Ok(None);
+        }
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::test_failpoints::tuple_members_read(ids.len());
+        let ids: Vec<Value> = ids.into_iter().map(Value::Integer).collect();
+        let column = side_column(inner_alias, &schema.columns[pk].name);
+        Ok(Self::in_list_expression(column, &ids))
     }
 
     /// The inner table of an index join for one pass: a later pass reads it
