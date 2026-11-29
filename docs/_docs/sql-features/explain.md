@@ -114,7 +114,7 @@ Update users SET email = 'new@example.com'
     PkKey
 ```
 
-Any other UPDATE or DELETE shows the rows it reads as a SELECT of its WHERE shows them: a primary key range or IN list, or an index, under an `IndexScan` line, else a `SeqScan`. Every row it reads is judged by the whole WHERE, sealed rows included:
+Any other UPDATE or DELETE shows the rows it reads as a SELECT of its WHERE shows them: a primary key range or IN list, or an index, under an `IndexScan` line, else a `SeqScan`. A parameter counts as the value it is bound to, as in a run. Every row it reads is judged by the whole WHERE, sealed rows included:
 
 ```sql
 EXPLAIN UPDATE users SET name = 'x' WHERE email = 'a';

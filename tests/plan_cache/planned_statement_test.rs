@@ -578,6 +578,34 @@ fn explain_names_the_row_a_key_write_reads() {
     ] {
         assert_eq!(explain(sql), plan, "{sql}");
     }
+    for (sql, plan) in [
+        (
+            "UPDATE t SET v = 0 WHERE id BETWEEN $1 AND $2 RETURNING id",
+            vec![
+                "UPDATE t",
+                "  Set: 1 column(s)",
+                "  IndexScan t id BETWEEN $1 AND $2",
+                "    Index __pk_t_id (id range)",
+            ],
+        ),
+        (
+            "DELETE FROM t WHERE id IN ($1, $2) RETURNING id",
+            vec![
+                "DELETE FROM t",
+                "  IndexScan t id IN ($1, $2)",
+                "    PkKeys",
+            ],
+        ),
+    ] {
+        for analyze in ["", "ANALYZE "] {
+            let lines: Vec<String> = db
+                .query(&format!("EXPLAIN {analyze}{sql}"), (1, 3))
+                .unwrap()
+                .map(|row| row.unwrap().get::<String>(0).unwrap())
+                .collect();
+            assert_eq!(&lines[1..plan.len()], &plan[1..], "EXPLAIN {analyze}{sql}");
+        }
+    }
 }
 
 #[test]

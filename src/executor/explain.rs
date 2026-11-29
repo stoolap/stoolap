@@ -22,7 +22,6 @@ use crate::core::{Result, Row, RowVec, Value};
 use crate::parser::ast::*;
 use crate::planner::join::{pair_method, PairMethod};
 use crate::planner::ScanChoice;
-use crate::storage::mvcc::index_plan::IndexPlan;
 use crate::storage::traits::transaction::{StatementTable, TableUse};
 use crate::storage::traits::{QueryResult, ScanPlan};
 use std::sync::Weak;
@@ -103,7 +102,7 @@ impl Executor {
             };
             let mut lines = planned.unwrap_or_else(|| {
                 let mut lines = Vec::new();
-                self.explain_statement(explain_stmt, &mut lines, 0);
+                self.explain_statement(explain_stmt, &mut lines, 0, ctx);
                 lines
             });
             note_order(&mut lines, ordered);
@@ -201,19 +200,23 @@ impl Executor {
     }
 
     /// The table `name` names and the index plan the rule decides for the
-    /// part of `where_clause` the storage layer takes; None when the table
-    /// cannot be read
+    /// part of `where_clause` the storage layer takes, with `ctx`'s
+    /// parameters bound as a run binds them; None when the table cannot be read
     fn table_read(
         &self,
         name: &str,
         where_clause: Option<&Expression>,
-    ) -> Option<(String, Option<IndexPlan>)> {
+        ctx: &ExecutionContext,
+    ) -> Option<(String, ScanChoice)> {
         let tx = self.begin_transaction().ok()?;
         let table = tx.get_read_table_at(name, None, TableUse::Read).ok()?;
         let storage_expr =
-            where_clause.and_then(|w| pushdown::try_pushdown(w, table.schema(), None).0);
-        let plan = storage_expr.as_deref().and_then(|e| table.index_plan(e));
-        Some((table.schema().table_name.clone(), plan))
+            where_clause.and_then(|w| pushdown::try_pushdown(w, table.schema(), Some(ctx)).0);
+        let choice = match storage_expr.as_deref().and_then(|e| table.index_plan(e)) {
+            Some(plan) => ScanChoice::Index(plan, Weak::new()),
+            None => ScanChoice::Seq,
+        };
+        Some((table.schema().table_name.clone(), choice))
     }
 
     /// The rows an UPDATE or DELETE of `table` reads, shown as a SELECT of
@@ -224,12 +227,11 @@ impl Executor {
         where_clause: Option<&Expression>,
         prefix: &str,
         lines: &mut Vec<String>,
+        ctx: &ExecutionContext,
     ) {
-        let (table, choice) = match self.table_read(table, where_clause) {
-            Some((table, Some(plan))) => (table, ScanChoice::Index(plan, Weak::new())),
-            Some((table, None)) => (table, ScanChoice::Seq),
-            None => (table.to_string(), ScanChoice::Seq),
-        };
+        let (table, choice) = self
+            .table_read(table, where_clause, ctx)
+            .unwrap_or_else(|| (table.to_string(), ScanChoice::Seq));
         for line in choice.explain(&table, where_clause) {
             lines.push(format!("{prefix}  {line}"));
         }
@@ -241,18 +243,19 @@ impl Executor {
         stmt: &Statement,
         lines: &mut Vec<String>,
         indent: usize,
+        ctx: &ExecutionContext,
     ) {
         let prefix = "  ".repeat(indent);
 
         match stmt {
             Statement::Select(select) => {
-                self.explain_select(select, lines, indent, true);
+                self.explain_select(select, lines, indent, true, ctx);
             }
             Statement::Insert(insert) => {
                 lines.push(format!("{}INSERT INTO {}", prefix, insert.table_name));
                 if let Some(ref select) = insert.select {
                     lines.push(format!("{}  Source:", prefix));
-                    self.explain_select(select, lines, indent + 2, true);
+                    self.explain_select(select, lines, indent + 2, true, ctx);
                 } else {
                     lines.push(format!(
                         "{}  Values: {} row(s)",
@@ -269,12 +272,14 @@ impl Executor {
                     update.updates.len()
                 ));
                 let where_clause = update.where_clause.as_deref();
-                self.explain_write_read(&update.table_name.value, where_clause, &prefix, lines);
+                let table = &update.table_name.value;
+                self.explain_write_read(table, where_clause, &prefix, lines, ctx);
             }
             Statement::Delete(delete) => {
                 lines.push(format!("{}DELETE FROM {}", prefix, delete.table_name));
                 let where_clause = delete.where_clause.as_deref();
-                self.explain_write_read(&delete.table_name.value, where_clause, &prefix, lines);
+                let table = &delete.table_name.value;
+                self.explain_write_read(table, where_clause, &prefix, lines, ctx);
             }
             _ => {
                 lines.push(format!("{}Statement: {}", prefix, stmt));
@@ -338,6 +343,7 @@ impl Executor {
         lines: &mut Vec<String>,
         indent: usize,
         own: bool,
+        ctx: &ExecutionContext,
     ) {
         let prefix = "  ".repeat(indent);
 
@@ -412,6 +418,7 @@ impl Executor {
                 self.join_index_use(select, self.join_runs_blocks(select, own)),
                 &cte_names(select),
                 (from_plan, select.with.as_ref()),
+                ctx,
             );
         }
 
@@ -446,7 +453,7 @@ impl Executor {
         if !select.set_operations.is_empty() {
             for set_op in &select.set_operations {
                 lines.push(format!("{}  {}", prefix, set_op.operation));
-                self.explain_select(&set_op.right, lines, indent + 2, own);
+                self.explain_select(&set_op.right, lines, indent + 2, own, ctx);
             }
         }
     }
@@ -463,8 +470,18 @@ impl Executor {
         index_use: JoinIndexUse,
         ctes: &[String],
         plans: (bool, Option<&WithClause>),
+        ctx: &ExecutionContext,
     ) {
-        self.explain_table_expr_inner(expr, where_clause, lines, indent, index_use, ctes, plans)
+        self.explain_table_expr_inner(
+            expr,
+            where_clause,
+            lines,
+            indent,
+            index_use,
+            ctes,
+            plans,
+            ctx,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -477,23 +494,23 @@ impl Executor {
         index_use: JoinIndexUse,
         ctes: &[String],
         (from_plan, with): (bool, Option<&WithClause>),
+        ctx: &ExecutionContext,
     ) {
         let prefix = "  ".repeat(indent);
 
         match expr {
             Expression::TableSource(simple) => {
                 // The access the rule decides, shown as the runner shows it
-                if let Some((table, plan)) = self.table_read(&simple.name.value, where_clause) {
-                    let plan_str = match plan {
-                        Some(plan) => ScanChoice::Index(plan, Weak::new())
-                            .explain(&table, where_clause)
-                            .join("\n"),
+                let read = self.table_read(&simple.name.value, where_clause, ctx);
+                if let Some((table, choice)) = read {
+                    let plan_str = match choice {
                         // For SeqScan, use the AST expression's Display format instead of storage expr Debug
-                        None => ScanPlan::SeqScan {
+                        ScanChoice::Seq => ScanPlan::SeqScan {
                             table,
                             filter: where_clause.map(|w| format!("{}", w)),
                         }
                         .to_string(),
+                        choice => choice.explain(&table, where_clause).join("\n"),
                     };
 
                     // Format the scan plan with indentation
@@ -532,7 +549,7 @@ impl Executor {
                 if let Some(wc) = where_clause {
                     lines.push(format!("{}     Filter: {}", prefix, wc));
                 }
-                self.explain_select(&subquery.subquery, lines, indent + 1, from_plan);
+                self.explain_select(&subquery.subquery, lines, indent + 1, from_plan, ctx);
             }
             Expression::JoinSource(join) => {
                 let sides = self.unrun_join_sides(join, with);
@@ -610,6 +627,7 @@ impl Executor {
                     index_use,
                     ctes,
                     (from_plan, with),
+                    ctx,
                 );
                 self.explain_table_expr_inner(
                     &join.right,
@@ -619,6 +637,7 @@ impl Executor {
                     index_use,
                     ctes,
                     (from_plan, with),
+                    ctx,
                 );
             }
             Expression::FunctionTableSource(fs) => {

@@ -929,6 +929,7 @@ thread_local! {
     static COLD_UPDATE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COLD_DELETE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITE_HOT_ID_GATHERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COLUMNS_DECODED_WHOLE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LOCAL_ROWS_ADDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -986,6 +987,15 @@ pub fn write_hot_id_gathers() -> usize {
 
 pub(crate) fn hot_ids_gathered_for_write() {
     WRITE_HOT_ID_GATHERS.with(|c| c.set(c.get() + 1));
+}
+
+/// Volume columns decoded whole on this thread
+pub fn columns_decoded_whole() -> usize {
+    COLUMNS_DECODED_WHOLE.with(std::cell::Cell::get)
+}
+
+pub(crate) fn column_decoded_whole() {
+    COLUMNS_DECODED_WHOLE.with(|c| c.set(c.get() + 1));
 }
 
 /// Segment bounds compared on this thread to find a segment's id range

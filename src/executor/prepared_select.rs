@@ -13213,13 +13213,13 @@ impl Executor {
                     .flatten()
             }),
         };
-        planned.unwrap_or_else(|| self.general_explain(stmt))
+        planned.unwrap_or_else(|| self.general_explain(stmt, ctx))
     }
 
     /// The general path's EXPLAIN of `stmt`
-    fn general_explain(&self, stmt: &SelectStatement) -> Vec<String> {
+    fn general_explain(&self, stmt: &SelectStatement, ctx: &ExecutionContext) -> Vec<String> {
         let mut lines = Vec::new();
-        self.explain_statement(&Statement::Select(stmt.clone()), &mut lines, 0);
+        self.explain_statement(&Statement::Select(stmt.clone()), &mut lines, 0, ctx);
         lines
     }
 
