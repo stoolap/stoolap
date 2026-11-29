@@ -48,8 +48,6 @@ impl AggregateFunction for SumFunction {
     }
 
     fn accumulate(&mut self, value: &Value) {
-        // A boolean counts as one or nought, so SUM(v > 100) counts the
-        // rows the condition holds for
         self.state.add(value);
     }
 

@@ -14,18 +14,38 @@
 
 //! Statistical aggregate functions: STDDEV, VARIANCE, MEDIAN
 
+use crate::core::numeric::NotANumber;
 use crate::core::{Result, Value};
 use crate::functions::{
     AggregateFunction, FunctionDataType, FunctionInfo, FunctionSignature, FunctionType,
 };
 
-/// Helper to extract f64 from Value
-fn value_to_f64(value: &Value) -> Option<f64> {
-    match value {
-        Value::Integer(i) => Some(*i as f64),
-        Value::Float(f) => Some(*f),
-        Value::Text(s) => s.parse().ok(),
-        _ => None,
+/// The numbers a statistical aggregate took, NULL skipped, and the first
+/// value it met that is not a number
+#[derive(Default)]
+struct Numbers {
+    values: Vec<f64>,
+    refused: NotANumber,
+}
+
+impl Numbers {
+    fn push(&mut self, value: &Value) {
+        match value {
+            Value::Integer(i) => self.values.push(*i as f64),
+            Value::Float(f) => self.values.push(*f),
+            Value::Null(_) => {}
+            _ => self.refused.note(value),
+        }
+    }
+
+    /// The numbers, or the error of `function` when a value was not one
+    fn read(&self, function: &str) -> Result<&[f64]> {
+        self.refused.check(function)?;
+        Ok(&self.values)
+    }
+
+    fn clear(&mut self) {
+        *self = Numbers::default();
     }
 }
 
@@ -39,7 +59,7 @@ fn value_to_f64(value: &Value) -> Option<f64> {
 /// Formula: sqrt(sum((x - mean)^2) / N)
 #[derive(Default)]
 pub struct StddevPopFunction {
-    values: Vec<f64>,
+    values: Numbers,
 }
 
 impl AggregateFunction for StddevPopFunction {
@@ -57,23 +77,18 @@ impl AggregateFunction for StddevPopFunction {
     }
 
     fn accumulate(&mut self, value: &Value) {
-        if value.is_null() {
-            return;
-        }
-
-        if let Some(f) = value_to_f64(value) {
-            self.values.push(f);
-        }
+        self.values.push(value);
     }
 
     fn result(&self) -> Result<Value> {
-        if self.values.is_empty() {
+        let values = self.values.read("STDDEV_POP")?;
+        if values.is_empty() {
             return Ok(Value::null_unknown());
         }
 
-        let n = self.values.len() as f64;
-        let mean = self.values.iter().sum::<f64>() / n;
-        let variance = self.values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+        let n = values.len() as f64;
+        let mean = values.iter().sum::<f64>() / n;
+        let variance = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
         Ok(Value::Float(variance.sqrt()))
     }
 
@@ -111,7 +126,7 @@ impl AggregateFunction for StddevFunction {
     }
 
     fn result(&self) -> Result<Value> {
-        self.inner.result()
+        self.inner.result_as("STDDEV")
     }
 
     fn reset(&mut self) {
@@ -134,7 +149,23 @@ impl AggregateFunction for StddevFunction {
 /// Uses Bessel's correction (N-1 instead of N).
 #[derive(Default)]
 pub struct StddevSampFunction {
-    values: Vec<f64>,
+    values: Numbers,
+}
+
+impl StddevSampFunction {
+    /// The result, a value that is not a number an error of `function`
+    fn result_as(&self, function: &str) -> Result<Value> {
+        let values = self.values.read(function)?;
+        // Sample stddev requires at least 2 values
+        if values.len() < 2 {
+            return Ok(Value::null_unknown());
+        }
+
+        let n = values.len() as f64;
+        let mean = values.iter().sum::<f64>() / n;
+        let variance = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        Ok(Value::Float(variance.sqrt()))
+    }
 }
 
 impl AggregateFunction for StddevSampFunction {
@@ -152,25 +183,11 @@ impl AggregateFunction for StddevSampFunction {
     }
 
     fn accumulate(&mut self, value: &Value) {
-        if value.is_null() {
-            return;
-        }
-
-        if let Some(f) = value_to_f64(value) {
-            self.values.push(f);
-        }
+        self.values.push(value);
     }
 
     fn result(&self) -> Result<Value> {
-        // Sample stddev requires at least 2 values
-        if self.values.len() < 2 {
-            return Ok(Value::null_unknown());
-        }
-
-        let n = self.values.len() as f64;
-        let mean = self.values.iter().sum::<f64>() / n;
-        let variance = self.values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
-        Ok(Value::Float(variance.sqrt()))
+        self.result_as("STDDEV_SAMP")
     }
 
     fn reset(&mut self) {
@@ -192,7 +209,7 @@ impl AggregateFunction for StddevSampFunction {
 /// Formula: sum((x - mean)^2) / N
 #[derive(Default)]
 pub struct VarPopFunction {
-    values: Vec<f64>,
+    values: Numbers,
 }
 
 impl AggregateFunction for VarPopFunction {
@@ -210,23 +227,18 @@ impl AggregateFunction for VarPopFunction {
     }
 
     fn accumulate(&mut self, value: &Value) {
-        if value.is_null() {
-            return;
-        }
-
-        if let Some(f) = value_to_f64(value) {
-            self.values.push(f);
-        }
+        self.values.push(value);
     }
 
     fn result(&self) -> Result<Value> {
-        if self.values.is_empty() {
+        let values = self.values.read("VAR_POP")?;
+        if values.is_empty() {
             return Ok(Value::null_unknown());
         }
 
-        let n = self.values.len() as f64;
-        let mean = self.values.iter().sum::<f64>() / n;
-        let variance = self.values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+        let n = values.len() as f64;
+        let mean = values.iter().sum::<f64>() / n;
+        let variance = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
         Ok(Value::Float(variance))
     }
 
@@ -264,7 +276,7 @@ impl AggregateFunction for VarianceFunction {
     }
 
     fn result(&self) -> Result<Value> {
-        self.inner.result()
+        self.inner.result_as("VARIANCE")
     }
 
     fn reset(&mut self) {
@@ -287,7 +299,23 @@ impl AggregateFunction for VarianceFunction {
 /// Uses Bessel's correction (N-1 instead of N).
 #[derive(Default)]
 pub struct VarSampFunction {
-    values: Vec<f64>,
+    values: Numbers,
+}
+
+impl VarSampFunction {
+    /// The result, a value that is not a number an error of `function`
+    fn result_as(&self, function: &str) -> Result<Value> {
+        let values = self.values.read(function)?;
+        // Sample variance requires at least 2 values
+        if values.len() < 2 {
+            return Ok(Value::null_unknown());
+        }
+
+        let n = values.len() as f64;
+        let mean = values.iter().sum::<f64>() / n;
+        let variance = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        Ok(Value::Float(variance))
+    }
 }
 
 impl AggregateFunction for VarSampFunction {
@@ -305,25 +333,11 @@ impl AggregateFunction for VarSampFunction {
     }
 
     fn accumulate(&mut self, value: &Value) {
-        if value.is_null() {
-            return;
-        }
-
-        if let Some(f) = value_to_f64(value) {
-            self.values.push(f);
-        }
+        self.values.push(value);
     }
 
     fn result(&self) -> Result<Value> {
-        // Sample variance requires at least 2 values
-        if self.values.len() < 2 {
-            return Ok(Value::null_unknown());
-        }
-
-        let n = self.values.len() as f64;
-        let mean = self.values.iter().sum::<f64>() / n;
-        let variance = self.values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
-        Ok(Value::Float(variance))
+        self.result_as("VAR_SAMP")
     }
 
     fn reset(&mut self) {
@@ -345,7 +359,7 @@ impl AggregateFunction for VarSampFunction {
 /// For even number of values, returns the average of the two middle values.
 #[derive(Default)]
 pub struct MedianFunction {
-    values: Vec<f64>,
+    values: Numbers,
 }
 
 impl AggregateFunction for MedianFunction {
@@ -363,21 +377,16 @@ impl AggregateFunction for MedianFunction {
     }
 
     fn accumulate(&mut self, value: &Value) {
-        if value.is_null() {
-            return;
-        }
-
-        if let Some(f) = value_to_f64(value) {
-            self.values.push(f);
-        }
+        self.values.push(value);
     }
 
     fn result(&self) -> Result<Value> {
-        if self.values.is_empty() {
+        let values = self.values.read("MEDIAN")?;
+        if values.is_empty() {
             return Ok(Value::null_unknown());
         }
 
-        let mut sorted = self.values.clone();
+        let mut sorted = values.to_vec();
         sorted.sort_by(|a, b| crate::core::value::compare_floats(*a, *b));
 
         let n = sorted.len();

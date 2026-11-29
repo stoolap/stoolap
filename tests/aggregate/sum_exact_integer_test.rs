@@ -30,8 +30,6 @@ fn open(db: Database, seal: bool) -> Database {
         "CREATE TABLE p (id INTEGER PRIMARY KEY, i INTEGER)",
         "CREATE TABLE a (id INTEGER PRIMARY KEY, g INTEGER, i INTEGER)",
         "INSERT INTO a VALUES (1, 1, 9007199254740992), (2, 1, 9007199254740995)",
-        "CREATE TABLE s (id INTEGER PRIMARY KEY, g INTEGER, ts TIMESTAMP)",
-        "INSERT INTO s VALUES (1, 1, '2024-01-01 00:00:00'), (2, 1, '2024-01-02 00:00:00')",
     ] {
         db.execute(sql, ()).unwrap();
     }
@@ -157,16 +155,6 @@ fn check(db: &Database, ctx: &str, wrong: &mut Vec<String>) {
         ),
         (
             "t",
-            "SUM(b)",
-            vec![
-                "i:1|i:1".into(),
-                "i:2|i:1".into(),
-                "i:3|i:2".into(),
-                "i:4|i:3".into(),
-            ],
-        ),
-        (
-            "t",
             "AVG(i)",
             vec![
                 format!("i:1|{}", f(BIG as f64)),
@@ -176,8 +164,6 @@ fn check(db: &Database, ctx: &str, wrong: &mut Vec<String>) {
             ],
         ),
         ("o", "SUM(i)", vec!["error".into()]),
-        ("s", "SUM(ts)", vec!["i:1|null".into()]),
-        ("s", "AVG(ts)", vec!["i:1|null".into()]),
         (
             "a",
             "AVG(i)",
@@ -186,8 +172,6 @@ fn check(db: &Database, ctx: &str, wrong: &mut Vec<String>) {
     ];
     let global: Vec<(&str, &str, Vec<String>)> = vec![
         ("a", "AVG(i)", vec![f(9_007_199_254_740_994.0)]),
-        ("s", "SUM(ts)", vec!["null".into()]),
-        ("s", "AVG(ts)", vec!["null".into()]),
         ("u", "SUM(i)", vec![format!("i:{}", MAX - 8)]),
         ("t", "SUM(f)", vec![f(10.0)]),
         ("w", "SUM(i)", vec!["i:2".into()]),

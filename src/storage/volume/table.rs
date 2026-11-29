@@ -6435,6 +6435,18 @@ impl Table for SegmentedTable {
         // The volume stats count rows a snapshot or a view may not see
         self.newest_across_seals(|generation| {
             let cut = self.read_cut();
+            // Resolve column name for per-volume physical index lookup.
+            let schema = self.hot.schema();
+            // Column resolution uses mapping (handles renames/drops) not col_name.
+
+            // SUM adds INTEGER and FLOAT values only, and a value reads as the
+            // type its column declares; over volumes a column of any other
+            // type is left to the rows, whose values the sum refuses
+            let declared = schema.columns.get(col_idx).map(|c| c.data_type);
+            let numbers = matches!(declared, Some(DataType::Integer) | Some(DataType::Float));
+            if !numbers && self.segment_mgr.has_segments() {
+                return Ok(Some(None));
+            }
             let hot_result = self.hot.sum_column(col_idx, deadline)?;
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::hot_and_cold_reads_split();
@@ -6452,18 +6464,9 @@ impl Table for SegmentedTable {
                 return Ok(Some(None));
             };
 
-            // Resolve column name for per-volume physical index lookup.
-            let schema = self.hot.schema();
-            // Column resolution uses mapping (handles renames/drops) not col_name.
-
-            // SUM adds INTEGER, FLOAT and BOOLEAN values only, and a value
-            // reads as the type its column declares
-            let declared = schema.columns.get(col_idx).map(|c| c.data_type);
-            if !matches!(
-                declared,
-                Some(DataType::Integer) | Some(DataType::Float) | Some(DataType::Boolean)
-            ) {
-                return Ok(Some(Some(total)));
+            // A seal that began after the first look
+            if !numbers {
+                return Ok(Some(None));
             }
             let as_float = declared == Some(DataType::Float);
 
@@ -6475,9 +6478,6 @@ impl Table for SegmentedTable {
                     sum.add_parts(*v as i128 * rows as i128, 0.0, false, false, rows)
                 }
                 Value::Float(v) => sum.add_parts(0, v * rows as f64, true, !v.is_finite(), rows),
-                Value::Boolean(b) => {
-                    sum.add_parts(*b as i128 * rows as i128, 0.0, false, false, rows)
-                }
                 _ => {}
             };
 
@@ -6485,15 +6485,7 @@ impl Table for SegmentedTable {
             // overlapping row_ids between volumes. After UPDATE + seal, tombstones
             // are cleared but overlap remains (two volumes share the same row_id).
             // Compare raw vs deduped count to detect this (cached, O(1)).
-            // A boolean column is read by scanning: volumes sealed before
-            // booleans counted as one or nought carry zeros for it in their
-            // stats, and there is no telling them from volumes sealed since
-            let is_boolean_column = schema
-                .columns
-                .get(col_idx)
-                .is_some_and(|c| c.data_type == crate::core::DataType::Boolean);
-            let can_use_stats = !is_boolean_column
-                && self.segment_mgr.is_tombstone_set_empty()
+            let can_use_stats = self.segment_mgr.is_tombstone_set_empty()
                 && !self.segment_mgr.has_dead_copies()
                 && !self.segment_mgr.has_pending_tombstones(self.txn_id())
                 && self.segment_mgr.total_row_count() == self.segment_mgr.deduped_row_count()?;
@@ -6608,10 +6600,6 @@ impl Table for SegmentedTable {
                                     values,
                                     ..
                                 } => total.add_float_in_run(values[i]),
-                                crate::storage::volume::column::ColumnData::Boolean {
-                                    values,
-                                    ..
-                                } => total.add_int(values[i] as i64),
                                 _ => {}
                             }
                         } else {

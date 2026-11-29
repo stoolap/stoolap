@@ -68,7 +68,8 @@ impl ColumnAggregateStats {
                 self.sum_float += *f;
                 self.numeric_count += 1;
             }
-            // A boolean counts as one or nought, as SUM and AVG read it
+            // A boolean counts as one or nought, as the typed batches write
+            // it; SUM and AVG read these parts of a number column only
             Value::Boolean(b) => {
                 self.sum_int += *b as i128;
                 self.numeric_count += 1;

@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The one SUM and AVG accumulator: INTEGER and BOOLEAN values add exactly,
-//! FLOAT values add in f64, and the sum answers as `+` does
+//! The one SUM and AVG accumulator: INTEGER values add exactly, FLOAT
+//! values add in f64, any other value is an error, and the sum answers as
+//! `+` does
 
+use super::numeric::NotANumber;
 use super::{Error, Result, Value};
 
 /// A running SUM: every path that sums values, in the executor or in
@@ -29,6 +31,7 @@ pub struct SumAccumulator {
     count: u64,
     /// The FLOAT values' magnitudes summed, through `add_float` and `merge`
     magnitude: f64,
+    refused: NotANumber,
 }
 
 /// A sum and the magnitudes merged onto it below this cannot pass the FLOAT
@@ -36,7 +39,7 @@ pub struct SumAccumulator {
 const MERGE_LIMIT: f64 = f64::MAX / 2.0;
 
 impl SumAccumulator {
-    /// Adds an INTEGER, or a BOOLEAN as one or nought
+    /// Adds an INTEGER
     #[inline]
     pub fn add_int(&mut self, v: i64) {
         self.int += v as i128;
@@ -74,19 +77,20 @@ impl SumAccumulator {
         }
     }
 
-    /// Adds a value; NULL and non-numeric values add nothing
+    /// Adds a value; NULL adds nothing, and any other value that is not a
+    /// number makes the sum an error
     #[inline]
     pub fn add(&mut self, value: &Value) {
         match value {
             Value::Integer(i) => self.add_int(*i),
             Value::Float(f) => self.add_float(*f),
-            Value::Boolean(b) => self.add_int(*b as i64),
-            _ => {}
+            Value::Null(_) => {}
+            _ => self.refused.note(value),
         }
     }
 
-    /// Adds `count` values summed elsewhere: `int` from INTEGER and BOOLEAN
-    /// values, `float` from FLOAT values, `has_float` when any was FLOAT,
+    /// Adds `count` values summed elsewhere: `int` from INTEGER values,
+    /// `float` from FLOAT values, `has_float` when any was FLOAT,
     /// `non_finite` when any FLOAT was infinite or NaN
     #[inline]
     pub fn add_parts(
@@ -110,6 +114,7 @@ impl SumAccumulator {
         let (int, float) = (other.int, other.float);
         self.add_parts(int, float, other.has_float, other.non_finite, other.count);
         self.magnitude += other.magnitude;
+        self.refused.merge(&other.refused);
     }
 
     /// The number of values added
@@ -133,9 +138,11 @@ impl SumAccumulator {
     }
 
     /// The sum: NULL with no value, FLOAT when any value was FLOAT, and
-    /// otherwise the exact INTEGER; an overflow error outside either range
+    /// otherwise the exact INTEGER; an overflow error outside either range,
+    /// and an error when a value was not a number
     #[inline]
     pub fn sum(&self) -> Result<Value> {
+        self.refused.check("SUM")?;
         if self.count == 0 {
             return Ok(Value::null_unknown());
         }
@@ -151,9 +158,11 @@ impl SumAccumulator {
     }
 
     /// The average as FLOAT: the exact INTEGER sum divided and rounded
-    /// once, or the FLOAT sum divided; NULL with no value
+    /// once, or the FLOAT sum divided; NULL with no value, and an error when
+    /// a value was not a number
     #[inline]
     pub fn avg(&self) -> Result<Value> {
+        self.refused.check("AVG")?;
         if self.count == 0 {
             return Ok(Value::null_unknown());
         }
@@ -266,15 +275,23 @@ mod tests {
     }
 
     #[test]
-    fn booleans_count_one_or_nought_and_null_adds_nothing() {
-        let acc = of(&[
-            Value::Boolean(true),
-            Value::Boolean(false),
-            Value::null_unknown(),
-            Value::Boolean(true),
-        ]);
-        assert_eq!(acc.sum().unwrap(), Value::Integer(2));
-        assert_eq!(acc.count(), 3);
+    fn a_value_that_is_not_a_number_is_an_error_and_null_adds_nothing() {
+        let error = |acc: SumAccumulator| acc.sum().unwrap_err().to_string();
+        let acc = of(&[Value::Integer(1), Value::Boolean(true), Value::text("x")]);
+        assert_eq!(
+            error(acc),
+            "type error: SUM needs INTEGER or FLOAT, got BOOLEAN"
+        );
+        assert_eq!(
+            acc.avg().unwrap_err().to_string(),
+            "type error: AVG needs INTEGER or FLOAT, got BOOLEAN"
+        );
+        let mut merged = of(&[Value::Integer(1)]);
+        merged.merge(&of(&[Value::text("42")]));
+        assert_eq!(
+            error(merged),
+            "type error: SUM needs INTEGER or FLOAT, got TEXT"
+        );
         assert!(of(&[Value::null_unknown()]).sum().unwrap().is_null());
         assert!(of(&[]).avg().unwrap().is_null());
     }
