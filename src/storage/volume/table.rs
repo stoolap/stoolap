@@ -2106,25 +2106,23 @@ impl SegmentedTable {
         Ok(reaches)
     }
 
-    /// The side walk `reached` names, opened. A refused reader leaves its
-    /// range to walk instead, so `candidates` counts the range and a walk
-    /// asking row by row decides how to ask the hot store again
+    /// The side walk `reached` names, opened, with `left`, the rows the
+    /// volumes not walked yet name, taken past it. A refused reader leaves
+    /// its range to walk instead, so a walk asking row by row decides again
+    /// over that range and the volumes after it
     fn open_walk(
         &self,
         reached: &WalkVolume<'_>,
-        candidates: &mut usize,
+        left: &mut usize,
         decides: &mut HotDecides,
     ) -> Result<Option<super::secondary::SideWalk>> {
+        *left = left.saturating_sub(reached.candidates());
         let Some(plan) = reached.reach.walk.as_deref() else {
             return Ok(None);
         };
         let walk = start_walk(plan)?;
-        if walk.is_none() {
-            let range = reached.range.1 - reached.range.0;
-            *candidates = candidates.saturating_sub(reached.candidates()) + range;
-            if matches!(decides, HotDecides::ByRow) {
-                *decides = self.hot_decides(*candidates);
-            }
+        if walk.is_none() && matches!(decides, HotDecides::ByRow) {
+            *decides = self.hot_decides(*left + (reached.range.1 - reached.range.0));
         }
         Ok(walk)
     }
@@ -3028,11 +3026,11 @@ impl SegmentedTable {
         if reaches.is_empty() {
             return Ok(());
         }
-        let mut candidates = reaches.iter().map(WalkVolume::candidates).sum();
-        let mut decides = self.hot_decides(candidates);
+        let mut left = reaches.iter().map(WalkVolume::candidates).sum();
+        let mut decides = self.hot_decides(left);
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
         for reached in &reaches {
-            let walk = self.open_walk(reached, &mut candidates, &mut decides)?;
+            let walk = self.open_walk(reached, &mut left, &mut decides)?;
             let WalkVolume {
                 seg_id,
                 cs,
@@ -5296,8 +5294,8 @@ impl SegmentedTable {
         if reaches.is_empty() {
             return Ok(());
         }
-        let mut candidates = reaches.iter().map(WalkVolume::candidates).sum();
-        let mut decides = self.hot_decides(candidates);
+        let mut left = reaches.iter().map(WalkVolume::candidates).sum();
+        let mut decides = self.hot_decides(left);
         let schema = self.hot.schema();
         // The columns the predicate reads; every row matches without one,
         // and an expression whose columns are unknown reads them all
@@ -5321,7 +5319,7 @@ impl SegmentedTable {
         let mut reusable_row = Row::with_capacity(schema.columns.len());
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
         for reached in &reaches {
-            let walk = self.open_walk(reached, &mut candidates, &mut decides)?;
+            let walk = self.open_walk(reached, &mut left, &mut decides)?;
             let WalkVolume {
                 seg_id,
                 cs,

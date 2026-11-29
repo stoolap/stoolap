@@ -526,3 +526,39 @@ fn a_refused_side_walk_asks_the_hot_store_as_its_range_needs() {
         );
     }
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_later_refused_side_walk_decides_over_the_volumes_left() {
+    use stoolap::test_failpoints::{refuse_side_walks, write_hot_id_gathers};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600&compact_threshold=1000",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+        "CREATE INDEX t_k ON t (k)",
+        "INSERT INTO t SELECT value, value % 50, value FROM generate_series(1, 400)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO t SELECT value, value % 50, value FROM generate_series(401, 600)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO t SELECT value, 99, value FROM generate_series(1001, 5000)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    assert_eq!(db.engine().cold_volumes_for_test("t").0, 2, "two volumes");
+    for (sql, want) in [
+        ("UPDATE t SET v = v + 1 WHERE k = 7", 12),
+        ("DELETE FROM t WHERE k = 8", 12),
+    ] {
+        let before = write_hot_id_gathers();
+        refuse_side_walks(2);
+        let changed = db.execute(sql, ());
+        refuse_side_walks(0);
+        assert_eq!(changed.unwrap(), want, "{sql}");
+        let gathered = write_hot_id_gathers() - before;
+        assert_eq!(gathered, 0, "{sql} counted a walked volume's rows again");
+    }
+}
