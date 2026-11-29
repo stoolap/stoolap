@@ -354,6 +354,31 @@ pub(crate) fn pk_conjunct_id(expr: &dyn Expression, schema: &Schema) -> Option<i
     }
 }
 
+/// The row ids a primary key IN list among `scope` names, ascending and
+/// once each, a NULL member left out; None without such a list, and with a
+/// member that is not an integer, which leaves the list to the scan
+pub(crate) fn pk_list_ids(scope: &[&dyn Expression], schema: &Schema) -> Option<RowIdVec> {
+    let pk = &schema.columns[schema.pk_column_index()?].name;
+    let list = scope.iter().find_map(|c| {
+        c.as_any()
+            .downcast_ref::<crate::storage::expression::InListExpr>()
+            .filter(|list| {
+                !list.is_not() && list.get_column_name().is_some_and(|n| eq_names(n, pk))
+            })
+    })?;
+    let mut row_ids = RowIdVec::with_capacity(list.get_values().len());
+    for value in list.get_values() {
+        match value {
+            Value::Integer(id) => row_ids.push(*id),
+            Value::Null(_) => {}
+            _ => return None,
+        }
+    }
+    row_ids.sort_unstable();
+    row_ids.dedup();
+    Some(row_ids)
+}
+
 /// How an UPDATE or DELETE reaches the hot rows its WHERE names
 enum WriteAccess<'a> {
     /// The row a primary key equality names, judged by the WHERE again
@@ -1102,29 +1127,7 @@ impl MVCCTable {
                 row_ids.push(id);
                 Some(row_ids)
             }
-            // A member that is not an integer leaves the list to the scan
-            IndexPlan::Keys => {
-                let pk = &schema.columns[schema.pk_column_index()?].name;
-                let list = scope.iter().find_map(|c| {
-                    c.as_any()
-                        .downcast_ref::<crate::storage::expression::InListExpr>()
-                        .filter(|list| {
-                            !list.is_not()
-                                && list.get_column_name().is_some_and(|n| eq_names(n, pk))
-                        })
-                })?;
-                let mut row_ids = RowIdVec::with_capacity(list.get_values().len());
-                for value in list.get_values() {
-                    match value {
-                        Value::Integer(id) => row_ids.push(*id),
-                        Value::Null(_) => {}
-                        _ => return None,
-                    }
-                }
-                row_ids.sort_unstable();
-                row_ids.dedup();
-                Some(row_ids)
-            }
+            IndexPlan::Keys => pk_list_ids(scope, schema),
             // An unindexed operand leaves the rows to a scan
             IndexPlan::Mixed(_) => None,
             IndexPlan::Read { index, read } => {

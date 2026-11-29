@@ -927,6 +927,7 @@ thread_local! {
     static WHERE_PUSHDOWNS_CONVERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOT_INDEX_IDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COLD_UPDATE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COLD_DELETE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LOCAL_ROWS_ADDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -965,6 +966,15 @@ pub fn cold_update_rows_walked() -> usize {
 
 pub(crate) fn cold_update_row_walked() {
     COLD_UPDATE_ROWS_WALKED.with(|c| c.set(c.get() + 1));
+}
+
+/// Cold rows a DELETE's filter walk asked on this thread
+pub fn cold_delete_rows_walked() -> usize {
+    COLD_DELETE_ROWS_WALKED.with(std::cell::Cell::get)
+}
+
+pub(crate) fn cold_delete_row_walked() {
+    COLD_DELETE_ROWS_WALKED.with(|c| c.set(c.get() + 1));
 }
 
 /// Segment bounds compared on this thread to find a segment's id range
