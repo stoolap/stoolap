@@ -31,9 +31,18 @@ enum State {
     Deleted,
     /// Sealed, then more rows inserted
     Grown,
+    /// Sealed, then half the rows changed, so a narrow statement asks the
+    /// hot store of each sealed row instead of gathering every hot id
+    HalfChanged,
 }
 
-const STATES: [State; 4] = [State::Sealed, State::Changed, State::Deleted, State::Grown];
+const STATES: [State; 5] = [
+    State::Sealed,
+    State::Changed,
+    State::Deleted,
+    State::Grown,
+    State::HalfChanged,
+];
 
 fn open(dir: &std::path::Path, state: &State) -> (Database, Model) {
     let db = Database::open(&format!(
@@ -75,6 +84,14 @@ fn open(dir: &std::path::Path, state: &State) -> (Database, Model) {
             )
             .unwrap();
             model.extend((ROWS + 1..=ROWS + 200).map(|id| (id, id % 50, id)));
+        }
+        State::HalfChanged => {
+            db.execute("UPDATE t SET k = k + 1, v = v + 7 WHERE id % 2 = 0", ())
+                .unwrap();
+            for row in model.iter_mut().filter(|row| row.0 % 2 == 0) {
+                row.1 += 1;
+                row.2 += 7;
+            }
         }
     }
     (db, model)
@@ -189,4 +206,37 @@ fn a_narrow_update_or_delete_asks_only_the_sealed_rows_a_read_reads() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_narrow_write_beside_many_hot_rows_asks_the_hot_store_row_by_row() {
+    use stoolap::test_failpoints::write_hot_id_gathers;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, model) = open(dir.path(), &State::HalfChanged);
+    let count = |passes: &dyn Fn(&(i64, i64, i64)) -> bool| {
+        model.iter().filter(|r| passes(r)).count() as i64
+    };
+    for (sql, want) in [
+        (
+            "UPDATE t SET v = v + 1 WHERE id BETWEEN 101 AND 110",
+            count(&|r| (101..=110).contains(&r.0)),
+        ),
+        ("DELETE FROM t WHERE k = 7", count(&|r| r.1 == 7)),
+    ] {
+        let before = write_hot_id_gathers();
+        assert_eq!(db.execute(sql, ()).unwrap(), want, "{sql}");
+        assert_eq!(
+            write_hot_id_gathers() - before,
+            0,
+            "{sql} gathered the hot ids"
+        );
+    }
+    let before = write_hot_id_gathers();
+    db.execute("UPDATE t SET v = v + 1 WHERE v < 1000000", ())
+        .unwrap();
+    assert!(
+        write_hot_id_gathers() > before,
+        "a statement reading every sealed row gathers the hot ids once"
+    );
 }

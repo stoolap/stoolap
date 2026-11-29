@@ -928,6 +928,7 @@ thread_local! {
     static HOT_INDEX_IDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COLD_UPDATE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COLD_DELETE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WRITE_HOT_ID_GATHERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LOCAL_ROWS_ADDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -975,6 +976,16 @@ pub fn cold_delete_rows_walked() -> usize {
 
 pub(crate) fn cold_delete_row_walked() {
     COLD_DELETE_ROWS_WALKED.with(|c| c.set(c.get() + 1));
+}
+
+/// Times an UPDATE's or a DELETE's sealed walk gathered every hot row id
+/// on this thread
+pub fn write_hot_id_gathers() -> usize {
+    WRITE_HOT_ID_GATHERS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn hot_ids_gathered_for_write() {
+    WRITE_HOT_ID_GATHERS.with(|c| c.set(c.get() + 1));
 }
 
 /// Segment bounds compared on this thread to find a segment's id range

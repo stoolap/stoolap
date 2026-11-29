@@ -252,6 +252,28 @@ impl VolumeReach {
     }
 }
 
+/// Which sealed rows of a walk the hot store decides: every hot id gathered
+/// once, or each row asked as the walk meets it
+enum HotDecides {
+    Gathered(KeySet<i64>),
+    ByRow,
+}
+
+/// A walk naming fewer sealed rows than the hot rows over this asks each
+/// row of the hot store instead of gathering every hot id
+const HOT_BY_ROW_SHARE: usize = 8;
+
+impl VolumeReach {
+    /// The rows the reach names, its range's when it names no positions
+    fn candidates(&self) -> usize {
+        match (&self.positions, &self.walk) {
+            (Some(positions), _) => positions.len(),
+            (None, Some(walk)) => usize::try_from(walk.candidates()).unwrap_or(usize::MAX),
+            (None, None) => self.end - self.start,
+        }
+    }
+}
+
 #[cold]
 fn side_read_failed(error: std::io::Error) -> crate::core::Error {
     crate::core::Error::internal(format!("side index read failed: {error}"))
@@ -2024,9 +2046,82 @@ impl SegmentedTable {
         hot_skip: &KeySet<i64>,
         cut: &CommitCut,
     ) -> bool {
-        cs.is_visible(i)
-            && !self.is_row_tombstoned(tombstones, row_id, cut)
-            && !hot_skip.contains(&row_id)
+        self.cold_row_live(cs, i, row_id, tombstones, cut) && !hot_skip.contains(&row_id)
+    }
+
+    /// Whether the sealed row at position `i` of `cs` is live in its volume
+    /// and not tombstoned for this handle's reads at `cut`
+    #[inline(always)]
+    fn cold_row_live(
+        &self,
+        cs: &super::manifest::ColdSegment,
+        i: usize,
+        row_id: i64,
+        tombstones: &KeyMap<i64, u64>,
+        cut: &CommitCut,
+    ) -> bool {
+        cs.is_visible(i) && !self.is_row_tombstoned(tombstones, row_id, cut)
+    }
+
+    /// [`Self::shows_cold_row`] with the hot store's part asked as `decides`
+    /// answers it
+    fn shows_cold_row_by(
+        &self,
+        cs: &super::manifest::ColdSegment,
+        (i, row_id): (usize, i64),
+        tombstones: &KeyMap<i64, u64>,
+        decides: &HotDecides,
+        cut: &CommitCut,
+    ) -> Result<bool> {
+        Ok(match decides {
+            HotDecides::Gathered(hot_skip) => {
+                self.shows_cold_row(cs, i, row_id, tombstones, hot_skip, cut)
+            }
+            HotDecides::ByRow => {
+                self.cold_row_live(cs, i, row_id, tombstones, cut)
+                    && !self.hot.has_decided_row(row_id)?
+                    && !self
+                        .segment_mgr
+                        .is_pending_tombstone(self.pending(), row_id)
+            }
+        })
+    }
+
+    /// The volumes of `volumes` a walk has not walked whole yet that `asks`
+    /// reach, each with the rows its reach names
+    fn walk_reaches<'v>(
+        &self,
+        volumes: &'v [(u64, super::manifest::ColdSegment)],
+        seen: &KeySet<u64>,
+        asks: &ReachAsks<'_>,
+    ) -> Result<Vec<(u64, &'v super::manifest::ColdSegment, VolumeReach)>> {
+        let mut reaches = Vec::new();
+        for (seg_id, cs) in volumes {
+            if seen.contains(seg_id) {
+                continue;
+            }
+            if let Some(reach) = self.volume_reach(cs, asks)? {
+                reaches.push((*seg_id, cs, reach));
+            }
+        }
+        Ok(reaches)
+    }
+
+    /// How a walk naming about `candidates` sealed rows learns which of them
+    /// the hot store decides: each asked as a walk by ids asks it, when they
+    /// are few beside the hot rows, else every hot id gathered once
+    fn hot_decides(&self, candidates: usize) -> HotDecides {
+        if candidates.saturating_mul(HOT_BY_ROW_SHARE) < self.hot.row_count_hint() {
+            return HotDecides::ByRow;
+        }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::hot_ids_gathered_for_write();
+        let mut hot_skip: KeySet<i64> =
+            KeySet::with_capacity_and_hasher(10_000, Default::default());
+        self.hot.collect_hot_row_ids_into(&mut hot_skip);
+        self.segment_mgr
+            .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+        HotDecides::Gathered(hot_skip)
     }
 
     /// One round of `get_active_row_ids` across seals: the ids this handle
@@ -2902,23 +2997,14 @@ impl SegmentedTable {
         deadline: Deadline,
     ) -> Result<()> {
         let tombstones_arc = Arc::clone(&snap.tombstones);
-        let mut hot_skip: KeySet<i64> =
-            KeySet::with_capacity_and_hasher(10_000, Default::default());
-        self.hot.collect_hot_row_ids_into(&mut hot_skip);
-        self.segment_mgr
-            .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+        let volumes = snap.volumes_newest_first();
+        let reaches = self.walk_reaches(&volumes, &prep.seen_segments, asks)?;
+        let decides = self.hot_decides(reaches.iter().map(|(.., r)| r.candidates()).sum());
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
-        for (seg_id, cs) in snap.volumes_newest_first().iter() {
-            if prep.seen_segments.contains(seg_id) {
-                continue;
-            }
-            // The rows a read of the same filter reads
-            let Some(reach) = self.volume_reach(cs, asks)? else {
-                continue;
-            };
+        for (seg_id, cs, reach) in &reaches {
             // A cold volume the reach kept is read through its captured owner
             let vol = &snap.volume(&self.segment_mgr, *seg_id, cs)?;
-            let Some(range) = Self::reach_range(cs, vol, &reach, asks)? else {
+            let Some(range) = Self::reach_range(cs, vol, reach, asks)? else {
                 continue;
             };
             let mapping = cs.mapping.clone();
@@ -2927,7 +3013,7 @@ impl SegmentedTable {
             reach.each_position(range, &mut |i| {
                 deadline.charge(DeadlineSite::StorageUpdate, 1)?;
                 let row_id = row_ids.at(i);
-                if !self.shows_cold_row(cs, i, row_id, &tombstones_arc, &hot_skip, cut)
+                if !self.shows_cold_row_by(cs, (i, row_id), &tombstones_arc, &decides, cut)?
                     || prep.visited.contains_key(&row_id)
                 {
                     return Ok(());
@@ -5200,14 +5286,12 @@ impl SegmentedTable {
         deadline: Deadline,
     ) -> Result<()> {
         let volumes = snap.volumes_newest_first();
-        // Only the volumes read it: without one, gathering every hot row id is waste
-        let mut hot_skip: KeySet<i64> = KeySet::default();
-        if !volumes.is_empty() {
-            hot_skip.reserve(10_000);
-            self.hot.collect_hot_row_ids_into(&mut hot_skip);
-            self.segment_mgr
-                .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+        let reaches = self.walk_reaches(&volumes, &prep.seen_segments, asks)?;
+        // Only the volumes ask it: without one, the hot store is not asked
+        if reaches.is_empty() {
+            return Ok(());
         }
+        let decides = self.hot_decides(reaches.iter().map(|(.., r)| r.candidates()).sum());
         let schema = self.hot.schema();
         // The columns the predicate reads; every row matches without one,
         // and an expression whose columns are unknown reads them all
@@ -5230,17 +5314,10 @@ impl SegmentedTable {
         // Reused for every row: the buffer is allocated once
         let mut reusable_row = Row::with_capacity(schema.columns.len());
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
-        for (seg_id, cs) in volumes.iter() {
-            if prep.seen_segments.contains(seg_id) {
-                continue;
-            }
-            // The rows a read of the same filter reads
-            let Some(reach) = self.volume_reach(cs, asks)? else {
-                continue;
-            };
+        for (seg_id, cs, reach) in &reaches {
             // A cold volume the reach kept is read through its captured owner
             let vol = &snap.volume(&self.segment_mgr, *seg_id, cs)?;
-            let Some(range) = Self::reach_range(cs, vol, &reach, asks)? else {
+            let Some(range) = Self::reach_range(cs, vol, reach, asks)? else {
                 continue;
             };
             let mapping = &cs.mapping;
@@ -5251,7 +5328,7 @@ impl SegmentedTable {
             reach.each_position(range, &mut |i| {
                 deadline.charge(DeadlineSite::StorageDelete, 1)?;
                 let row_id = row_ids.at(i);
-                if !self.shows_cold_row(cs, i, row_id, &snap.tombstones, &hot_skip, cut)
+                if !self.shows_cold_row_by(cs, (i, row_id), &snap.tombstones, &decides, cut)?
                     || (!prep.prepared.is_empty() && prep.prepared.contains(&row_id))
                 {
                     return Ok(());
