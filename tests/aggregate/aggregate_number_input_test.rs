@@ -223,3 +223,29 @@ fn a_boolean_is_refused_over_many_rows_on_the_scanning_path_too() {
     db.execute("DELETE FROM m WHERE id % 5 = 0", ()).unwrap();
     check("after a delete");
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_sum_over_volumes_of_a_column_that_is_not_a_number_reads_no_hot_row_first() {
+    use stoolap::test_failpoints::take_read_paths;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    create(&db, true);
+    db.execute(
+        "INSERT INTO n VALUES (4, 2, 4, 4.5, '7', TRUE, NULL, NULL, NULL)",
+        (),
+    )
+    .unwrap();
+    take_read_paths();
+    assert_eq!(
+        answer(&db, "SELECT SUM(s) FROM n"),
+        Err("type error: SUM needs INTEGER or FLOAT, got TEXT".to_string())
+    );
+    let paths = take_read_paths();
+    assert!(paths.contains(&"seg.sum_column"), "{paths:?}");
+    assert!(!paths.contains(&"vs.sum_column"), "{paths:?}");
+}

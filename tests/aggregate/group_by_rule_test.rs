@@ -201,9 +201,25 @@ fn check_registry(db: &Database, ctx: &str, wrong: &mut Vec<String>) {
                 ("i:2", "g = 2"),
                 ("NULL", "g IS NULL"),
             ] {
-                for value in rows(db, &format!("SELECT {call} FROM d WHERE {filter}")) {
-                    alone.push(format!("{key}|{value}"));
+                let values = rows(db, &format!("SELECT {call} FROM d WHERE {filter}"));
+                let one_group = rows(
+                    db,
+                    &format!("SELECT g, {call} FROM d WHERE {filter} GROUP BY g"),
+                );
+                let want: Vec<String> = match values.first() {
+                    Some(error) if error.starts_with("error") => values.clone(),
+                    _ => values
+                        .iter()
+                        .map(|value| format!("{key}|{value}"))
+                        .collect(),
+                };
+                if one_group != want {
+                    wrong.push(format!(
+                        "{ctx}: {call} GROUP BY g WHERE {filter}: got {one_group:?}, \
+                         the group alone {want:?}"
+                    ));
                 }
+                alone.extend(want);
             }
             alone.sort();
             // A call that refuses its input refuses it in groups too

@@ -6435,6 +6435,18 @@ impl Table for SegmentedTable {
         // The volume stats count rows a snapshot or a view may not see
         self.newest_across_seals(|generation| {
             let cut = self.read_cut();
+            // Resolve column name for per-volume physical index lookup.
+            let schema = self.hot.schema();
+            // Column resolution uses mapping (handles renames/drops) not col_name.
+
+            // SUM adds INTEGER and FLOAT values only, and a value reads as the
+            // type its column declares; over volumes a column of any other
+            // type is left to the rows, whose values the sum refuses
+            let declared = schema.columns.get(col_idx).map(|c| c.data_type);
+            let numbers = matches!(declared, Some(DataType::Integer) | Some(DataType::Float));
+            if !numbers && self.segment_mgr.has_segments() {
+                return Ok(Some(None));
+            }
             let hot_result = self.hot.sum_column(col_idx, deadline)?;
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::hot_and_cold_reads_split();
@@ -6452,15 +6464,8 @@ impl Table for SegmentedTable {
                 return Ok(Some(None));
             };
 
-            // Resolve column name for per-volume physical index lookup.
-            let schema = self.hot.schema();
-            // Column resolution uses mapping (handles renames/drops) not col_name.
-
-            // SUM adds INTEGER and FLOAT values only, and a value reads as the
-            // type its column declares; a column of any other type is left to
-            // the rows, whose values the sum refuses
-            let declared = schema.columns.get(col_idx).map(|c| c.data_type);
-            if !matches!(declared, Some(DataType::Integer) | Some(DataType::Float)) {
+            // A seal that began after the first look
+            if !numbers {
                 return Ok(Some(None));
             }
             let as_float = declared == Some(DataType::Float);
