@@ -56,6 +56,9 @@ pub(crate) struct IndexProbe {
     pub inner_col: String,
     /// As the ON names it, of the outer side
     pub outer_col: String,
+    /// Every column equality of the ON between the inner table and the
+    /// outer side, as `inner_col` and `outer_col` are, the probe's own first
+    pub keys: Vec<(String, String)>,
 }
 
 /// How a key finds the inner table's rows

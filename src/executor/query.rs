@@ -4636,69 +4636,72 @@ impl Executor {
                             } else {
                                 right_alias.as_deref().unwrap_or(&table_name)
                             };
-                            // A literal list for the IN list path: integer keys narrow
-                            // any column, others only one of their own type, NaN none
-                            let mut inner_type = None;
-                            let mut inner_type = || {
-                                *inner_type.get_or_insert_with(|| {
+                            let mut inner_schema = None;
+                            let mut inner_type = |column: &str| {
+                                let schema = inner_schema.get_or_insert_with(|| {
                                     let inner_expr = if swapped {
                                         &join_source.left
                                     } else {
                                         &join_source.right
                                     };
-                                    let name = bare_name(&inner_col);
                                     self.base_table_side_schema(inner_expr, CteNames::Context(ctx))
-                                        .and_then(|schema| schema.get_column_type(name))
-                                })
-                            };
-                            let keys = Self::find_column_index_by_name(&outer_col, &columns)
-                                .and_then(|idx| {
-                                    let mut seen = ValueSet::default();
-                                    let mut keys = Vec::new();
-                                    for key in rows.iter().filter_map(|row| row.get(idx)) {
-                                        let narrows = match key {
-                                            Value::Null(_) => continue,
-                                            Value::Integer(_) => true,
-                                            Value::Text(_) => inner_type() == Some(DataType::Text),
-                                            Value::Float(f) => {
-                                                !f.is_nan() && inner_type() == Some(DataType::Float)
-                                            }
-                                            Value::Timestamp(_) => {
-                                                inner_type() == Some(DataType::Timestamp)
-                                            }
-                                            _ => false,
-                                        };
-                                        if !narrows {
-                                            return None;
-                                        }
-                                        if seen.insert(key.clone()) {
-                                            keys.push(key.clone());
-                                        }
-                                    }
-                                    Some(keys)
                                 });
-                            // The alias and the column stay apart: either may hold a dot
-                            let column = Expression::QualifiedIdentifier(QualifiedIdentifier {
-                                qualifier: Identifier::new(
-                                    Token::new(
-                                        TokenType::Identifier,
-                                        inner_alias,
-                                        Position::default(),
+                                (schema.as_ref()).and_then(|s| s.get_column_type(bare_name(column)))
+                            };
+                            // A literal list for the IN list path: integer keys narrow
+                            // any column, others only one of their own type, NaN none
+                            let mut members_of = |(inner_col, outer_col): &(String, String)| {
+                                let idx = Self::find_column_index_by_name(outer_col, &columns)?;
+                                let inner_type = inner_type(inner_col);
+                                let mut seen = ValueSet::default();
+                                let mut keys = Vec::new();
+                                for key in rows.iter().filter_map(|row| row.get(idx)) {
+                                    let narrows = match key {
+                                        Value::Null(_) => continue,
+                                        Value::Integer(_) => true,
+                                        Value::Text(_) => inner_type == Some(DataType::Text),
+                                        Value::Float(f) => {
+                                            !f.is_nan() && inner_type == Some(DataType::Float)
+                                        }
+                                        Value::Timestamp(_) => {
+                                            inner_type == Some(DataType::Timestamp)
+                                        }
+                                        _ => false,
+                                    };
+                                    if !narrows {
+                                        return None;
+                                    }
+                                    if seen.insert(key.clone()) {
+                                        keys.push(key.clone());
+                                    }
+                                }
+                                // The alias and the column stay apart: either may hold a dot
+                                let column = Expression::QualifiedIdentifier(QualifiedIdentifier {
+                                    qualifier: Identifier::new(
+                                        Token::new(
+                                            TokenType::Identifier,
+                                            inner_alias,
+                                            Position::default(),
+                                        ),
+                                        inner_alias.to_string(),
                                     ),
-                                    inner_alias.to_string(),
-                                ),
-                                name: Identifier::new(
-                                    Token::new(
-                                        TokenType::Identifier,
-                                        &inner_col,
-                                        Position::default(),
+                                    name: Identifier::new(
+                                        Token::new(
+                                            TokenType::Identifier,
+                                            inner_col,
+                                            Position::default(),
+                                        ),
+                                        inner_col.clone(),
                                     ),
-                                    inner_col.clone(),
-                                ),
-                            });
-                            let members =
-                                keys.and_then(|keys| Self::in_list_expression(column, &keys));
-                            if let Some(members) = members {
+                                });
+                                Self::in_list_expression(column, &keys)
+                            };
+                            // Each key pair of the ON narrows by its own list; a
+                            // pair whose keys narrow nothing leaves the others
+                            let probe = join_plan.probes[usize::from(swapped)].as_ref();
+                            let pairs = probe.map(|probe| &probe.keys[..]).unwrap_or_default();
+                            let members = pairs.iter().filter_map(&mut members_of).collect();
+                            if let Some(members) = combine_predicates_with_and(members) {
                                 inner_keys = Some(members);
                                 #[cfg(any(test, feature = "test-failpoints"))]
                                 crate::test_failpoints::small_outer_joined();

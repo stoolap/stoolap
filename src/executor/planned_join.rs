@@ -241,7 +241,8 @@ impl Executor {
         if ctes.hides(&table_name) {
             return None;
         }
-        let (left_col, right_col) = simple_join_key(condition?)?;
+        let mut pairs = Vec::new();
+        join_key_pairs(condition?, &mut pairs);
         let inner_alias_lower = effective_alias
             .as_deref()
             .or(inner_alias)
@@ -250,18 +251,20 @@ impl Executor {
         let qualified_by = |col: &str, alias: &str| {
             split_qualified(&col.to_lowercase()).is_some_and(|(qualifier, _)| qualifier == alias)
         };
-        let (inner_col, outer_col) = if qualified_by(&left_col, &inner_alias_lower) {
-            (left_col, right_col)
-        } else if qualified_by(&right_col, &inner_alias_lower) {
-            (right_col, left_col)
-        } else {
-            return None;
+        // A pair's inner column, unqualified, and its outer column
+        let sides = |(left, right): &(String, String)| {
+            let (inner, outer) = if qualified_by(left, &inner_alias_lower) {
+                (left, right)
+            } else if qualified_by(right, &inner_alias_lower) {
+                (right, left)
+            } else {
+                return None;
+            };
+            // An equality between two columns of the inner table joins nothing
+            (!qualified_by(outer, &inner_alias_lower))
+                .then(|| (bare_name(inner).to_string(), outer.clone()))
         };
-        // An equality between two columns of the inner table joins nothing
-        if qualified_by(&outer_col, &inner_alias_lower) {
-            return None;
-        }
-        let inner_col = bare_name(&inner_col).to_string();
+        let (inner_col, outer_col) = sides(pairs.first()?)?;
         let txn = self.begin_transaction().ok()?;
         let table = txn
             .get_read_table_at(&table_name, None, TableUse::Read)
@@ -269,17 +272,19 @@ impl Executor {
         let schema = table.schema();
         // The outer column is the outer side's: qualified by its name, or a
         // bare name the inner table has no column of
-        let outer_named_by_inner =
-            || (schema.columns.iter()).any(|c| eq_names(&c.name_lower, &outer_col));
-        let outer_side = match split_qualified(&outer_col) {
+        let outer_side = |outer_col: &str| match split_qualified(outer_col) {
             Some(_) => {
-                outer_alias.is_none_or(|alias| qualified_by(&outer_col, &alias.to_lowercase()))
+                outer_alias.is_none_or(|alias| qualified_by(outer_col, &alias.to_lowercase()))
             }
-            None => !outer_named_by_inner(),
+            None => !(schema.columns.iter()).any(|c| eq_names(&c.name_lower, outer_col)),
         };
-        if !outer_side {
+        if !outer_side(&outer_col) {
             return None;
         }
+        let keys = (pairs.iter())
+            .filter_map(sides)
+            .filter(|(_, outer)| outer_side(outer))
+            .collect();
         let is_pk = schema
             .pk_column_index()
             .is_some_and(|pk| schema.columns[pk].name_lower == inner_col.to_lowercase());
@@ -295,6 +300,7 @@ impl Executor {
             index,
             inner_col,
             outer_col,
+            keys,
         })
     }
 
@@ -502,14 +508,26 @@ impl Executor {
 /// The first equality between two columns in `condition`'s AND chain,
 /// each as the ON names it
 fn simple_join_key(condition: &Expression) -> Option<(String, String)> {
+    let mut pairs = Vec::new();
+    join_key_pairs(condition, &mut pairs);
+    pairs.into_iter().next()
+}
+
+/// Each equality between two columns in `condition`'s AND chain, in order,
+/// each as the ON names it
+fn join_key_pairs(condition: &Expression, pairs: &mut Vec<(String, String)>) {
     match condition {
         Expression::Infix(infix) if infix.op_type == InfixOperator::Equal => {
-            Some((column_name(&infix.left)?, column_name(&infix.right)?))
+            if let (Some(left), Some(right)) = (column_name(&infix.left), column_name(&infix.right))
+            {
+                pairs.push((left, right));
+            }
         }
         Expression::Infix(infix) if infix.op_type == InfixOperator::And => {
-            simple_join_key(&infix.left).or_else(|| simple_join_key(&infix.right))
+            join_key_pairs(&infix.left, pairs);
+            join_key_pairs(&infix.right, pairs);
         }
-        _ => None,
+        _ => {}
     }
 }
 
