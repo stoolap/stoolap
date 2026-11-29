@@ -364,7 +364,7 @@ impl CompiledAggregate {
                 }
             }
 
-            // SUM and AVG add numeric values, a boolean as one or nought
+            // SUM and AVG add numbers and refuse any other value
             CompiledAggregate::Sum { state } | CompiledAggregate::Avg { state } => {
                 state.add(value);
             }

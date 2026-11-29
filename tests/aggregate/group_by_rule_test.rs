@@ -168,7 +168,7 @@ fn check_keys(db: &Database, ctx: &str, wrong: &mut Vec<String>) {
 /// The calls each registered aggregate is checked with; a function that
 /// needs a second argument gets a separator
 fn calls(db: &Database, name: &str) -> Vec<String> {
-    let needs_separator = rows(db, &format!("SELECT {name}(s) FROM d"))[0].starts_with("error");
+    let needs_separator = rows(db, &format!("SELECT {name}(x) FROM d"))[0].starts_with("error");
     let call = |arg: &str, modifiers: &str| {
         if needs_separator {
             format!("{name}({arg}, '-'{modifiers})")
@@ -206,9 +206,12 @@ fn check_registry(db: &Database, ctx: &str, wrong: &mut Vec<String>) {
                 }
             }
             alone.sort();
-            if grouped.iter().any(|row| row.starts_with("error")) {
+            // A call that refuses its input refuses it in groups too
+            let whole = rows(db, &format!("SELECT {call} FROM d"));
+            let refused = grouped.iter().any(|row| row.starts_with("error"));
+            if refused && grouped != whole {
                 wrong.push(format!("{ctx}: {call} GROUP BY g: {grouped:?}"));
-            } else if grouped != alone {
+            } else if !refused && grouped != alone {
                 wrong.push(format!(
                     "{ctx}: {call} GROUP BY g: got {grouped:?}, each group alone {alone:?}"
                 ));

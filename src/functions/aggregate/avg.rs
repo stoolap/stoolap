@@ -43,8 +43,6 @@ impl AggregateFunction for AvgFunction {
     }
 
     fn accumulate(&mut self, value: &Value) {
-        // A boolean counts as one or nought, so AVG(v > 100) is the share of
-        // rows the condition holds for
         self.state.add(value);
     }
 

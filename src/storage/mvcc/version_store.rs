@@ -908,7 +908,6 @@ fn kept_delete(reader: Reader<'_>, deleted_at_txn_id: i64) -> i64 {
 const SUM_ANY: u8 = 0;
 const SUM_INTEGER: u8 = 1;
 const SUM_FLOAT: u8 = 2;
-const SUM_BOOLEAN: u8 = 3;
 
 /// [`SumAccumulator::add`] with the declared type `LEAD` and NULL tested
 /// first and any other value out of line, so the order holds whatever order
@@ -920,7 +919,6 @@ fn add_led<const LEAD: u8>(sum: &mut SumAccumulator, val: &Value) {
         (SUM_ANY, _) => sum.add(val),
         (SUM_INTEGER, Value::Integer(i)) => sum.add_int(*i),
         (SUM_FLOAT, Value::Float(f)) => sum.add_float_in_run(*f),
-        (SUM_BOOLEAN, Value::Boolean(b)) => sum.add_int(*b as i64),
         (_, Value::Null(_)) => {}
         _ => *sum = add_other(*sum, val),
     }
@@ -6061,9 +6059,6 @@ impl VersionStore {
                 }
                 Some(DataType::Float) => {
                     sum_heads_charged::<SUM_FLOAT>(meta, data, col_idx, visible, deadline)
-                }
-                Some(DataType::Boolean) => {
-                    sum_heads_charged::<SUM_BOOLEAN>(meta, data, col_idx, visible, deadline)
                 }
                 _ => sum_heads_charged::<SUM_ANY>(meta, data, col_idx, visible, deadline),
             }?;
@@ -11741,8 +11736,8 @@ mod tests {
         let rows = [
             (Value::Integer(5), Value::Float(2.5)),
             (Value::Float(1.5), Value::Integer(4)),
-            (Value::Null(DataType::Float), Value::Boolean(true)),
-            (Value::Boolean(true), Value::Null(DataType::Integer)),
+            (Value::Null(DataType::Float), Value::Float(1.0)),
+            (Value::Integer(1), Value::Null(DataType::Integer)),
         ];
         for (id, (f, i)) in rows.into_iter().enumerate() {
             let row = Row::from(vec![Value::from(id as i64 + 1), f, i]);

@@ -14,7 +14,7 @@
 
 //! Arithmetic on two values of either number type: which of `integer_op`
 //! and `float_op` answers a pair, and the error an operand that is not a
-//! number gives
+//! number gives, to an operator or to an aggregate of numbers
 
 use super::float::{float_op, FloatOp};
 use super::integer::{integer_neg, integer_op, IntegerOp};
@@ -63,4 +63,43 @@ fn not_a_number(operand: &Value) -> Error {
         "arithmetic needs INTEGER or FLOAT, got {}",
         operand.data_type()
     ))
+}
+
+/// The first value an aggregate of numbers met that is not one: such an
+/// aggregate skips NULL, takes INTEGER and FLOAT, and answers any other
+/// value with an error
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NotANumber(Option<DataType>);
+
+impl NotANumber {
+    /// Notes `value`, a value that is neither NULL nor a number
+    #[cold]
+    #[inline(never)]
+    pub fn note(&mut self, value: &Value) {
+        self.0.get_or_insert(value.data_type());
+    }
+
+    /// Keeps the first of `other`'s too
+    #[inline]
+    pub fn merge(&mut self, other: &NotANumber) {
+        if self.0.is_none() {
+            self.0 = other.0;
+        }
+    }
+
+    /// The error of aggregate `function` when it met a value that is not a
+    /// number
+    #[inline]
+    pub fn check(&self, function: &str) -> Result<()> {
+        match self.0 {
+            None => Ok(()),
+            Some(found) => Err(aggregate_needs_number(function, found)),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn aggregate_needs_number(function: &str, found: DataType) -> Error {
+    Error::Type(format!("{function} needs INTEGER or FLOAT, got {found}"))
 }
