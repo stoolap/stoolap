@@ -25,7 +25,7 @@ use crate::storage::traits::Engine;
 
 use super::aggregation::grouped_item;
 use super::operators::index_nested_loop::IndexLookupStrategy;
-use super::prepared_join::{PreparedJoin, SideArms};
+use super::prepared_join::{JoinSide, JoinSides, PreparedJoin, SideArms, SideLeaf};
 use super::query::{CteNames, HOT_INNER_ROWS_PER_KEY, SMALL_OUTER_ROWS};
 use super::query_classification::QueryClassification;
 use super::utils::{bare_name, eq_names, probes_by_equality, qualified, split_qualified};
@@ -49,6 +49,8 @@ pub(crate) struct JoinShape<'a> {
     /// Whether the statement's blocks run its subqueries
     pub blocks: bool,
     pub ctes: CteNames<'a>,
+    /// The sides' sources as the caller named them already, if it did
+    pub sides: Option<&'a JoinSides>,
 }
 
 impl Executor {
@@ -62,7 +64,7 @@ impl Executor {
             shape.condition,
             shape.join_type,
             shape.aliases,
-            shape.rows_sides,
+            (shape.rows_sides, shape.sides),
         );
         let filters_have_subquery = !shape.blocks
             && [shape.filters[0], shape.filters[1], shape.cross_filter]
@@ -91,7 +93,8 @@ impl Executor {
 
     /// The probe each of the `sides` of a join on `condition` offers as the
     /// inner side of an index join, the right side's first; none for a side
-    /// read as rows
+    /// read as rows. `named` are the sides' sources as the caller named them
+    /// already; without them a run names a joined side in its own context
     pub(crate) fn join_probes(
         &self,
         ctes: CteNames<'_>,
@@ -99,15 +102,19 @@ impl Executor {
         condition: Option<&Expression>,
         join_type: &str,
         [left_alias, right_alias]: [Option<&str>; 2],
-        rows_sides: [bool; 2],
+        (rows_sides, named): ([bool; 2], Option<&JoinSides>),
     ) -> [Option<IndexProbe>; 2] {
-        let probe = |inner: &Expression, aliases, rows: bool| match rows {
+        let probe = |sides, outer: usize, aliases, rows: bool| match rows {
             true => None,
-            false => self.index_probe(ctes, inner, condition, join_type, aliases),
+            false => {
+                let outer_named = named.map(|named| &named[outer]);
+                let sides = (sides, outer_named);
+                self.index_probe(ctes, sides, condition, join_type, aliases)
+            }
         };
         [
-            probe(right, [left_alias, right_alias], rows_sides[1]),
-            probe(left, [right_alias, left_alias], rows_sides[0]),
+            probe([left, right], 0, [left_alias, right_alias], rows_sides[1]),
+            probe([right, left], 1, [right_alias, left_alias], rows_sides[0]),
         ]
     }
 
@@ -206,12 +213,13 @@ impl Executor {
     /// How an index join finds the rows of `inner_expr` for a key: its
     /// primary key, an index on the key column, or, when neither has it,
     /// the table's candidates for the key, which a run takes only where
-    /// they pay. `aliases` are the outer side's and the inner side's. Only
+    /// they pay. `sides` and `aliases` are the outer side's and the inner
+    /// side's, with the outer side's sources when the caller named them. Only
     /// an INNER or LEFT join probes, with an equality between the sides
     fn index_probe(
         &self,
         ctes: CteNames<'_>,
-        inner_expr: &Expression,
+        ([outer_expr, inner_expr], outer_named): ([&Expression; 2], Option<&JoinSide>),
         condition: Option<&Expression>,
         join_type: &str,
         [outer_alias, inner_alias]: [Option<&str>; 2],
@@ -241,7 +249,8 @@ impl Executor {
         if ctes.hides(&table_name) {
             return None;
         }
-        let (left_col, right_col) = simple_join_key(condition?)?;
+        let mut pairs = Vec::new();
+        join_key_pairs(condition?, &mut pairs);
         let inner_alias_lower = effective_alias
             .as_deref()
             .or(inner_alias)
@@ -250,18 +259,24 @@ impl Executor {
         let qualified_by = |col: &str, alias: &str| {
             split_qualified(&col.to_lowercase()).is_some_and(|(qualifier, _)| qualifier == alias)
         };
-        let (inner_col, outer_col) = if qualified_by(&left_col, &inner_alias_lower) {
-            (left_col, right_col)
-        } else if qualified_by(&right_col, &inner_alias_lower) {
-            (right_col, left_col)
-        } else {
-            return None;
+        // A pair's inner column, unqualified, and its outer column
+        let sides = |(left, right): &(String, String)| {
+            let (inner, outer) = if qualified_by(left, &inner_alias_lower) {
+                (left, right)
+            } else if qualified_by(right, &inner_alias_lower) {
+                (right, left)
+            } else {
+                return None;
+            };
+            // An equality between two columns of the inner table joins nothing
+            (!qualified_by(outer, &inner_alias_lower))
+                .then(|| (bare_name(inner).to_string(), outer.clone()))
         };
-        // An equality between two columns of the inner table joins nothing
-        if qualified_by(&outer_col, &inner_alias_lower) {
+        // The table opens only for a pair whose one side is its own
+        let sided: Vec<(String, String)> = pairs.iter().filter_map(sides).collect();
+        if sided.is_empty() {
             return None;
         }
-        let inner_col = bare_name(&inner_col).to_string();
         let txn = self.begin_transaction().ok()?;
         let table = txn
             .get_read_table_at(&table_name, None, TableUse::Read)
@@ -269,17 +284,30 @@ impl Executor {
         let schema = table.schema();
         // The outer column is the outer side's: qualified by its name, or a
         // bare name the inner table has no column of
-        let outer_named_by_inner =
-            || (schema.columns.iter()).any(|c| eq_names(&c.name_lower, &outer_col));
-        let outer_side = match split_qualified(&outer_col) {
+        let outer_side = |outer_col: &str| match split_qualified(outer_col) {
             Some(_) => {
-                outer_alias.is_none_or(|alias| qualified_by(&outer_col, &alias.to_lowercase()))
+                outer_alias.is_none_or(|alias| qualified_by(outer_col, &alias.to_lowercase()))
             }
-            None => !outer_named_by_inner(),
+            None => !(schema.columns.iter()).any(|c| eq_names(&c.name_lower, outer_col)),
         };
-        if !outer_side {
-            return None;
-        }
+        // A joined outer side's sources, as the caller named them, else as a
+        // run names them without running one
+        let ran;
+        let joined = matches!(outer_expr, Expression::JoinSource(_));
+        let outer_named = match (outer_named, ctes) {
+            (Some(named), _) => Some(named),
+            (None, CteNames::Context(ctx)) if joined => {
+                ran = self.join_side(outer_expr, ctx, false);
+                ran.as_ref()
+            }
+            _ => None,
+        };
+        // The probe takes the first pair that joins the two sides by an
+        // outer column the run finds alone
+        let keys: Vec<(String, String)> = (sided.into_iter())
+            .filter(|(_, outer)| outer_side(outer) && names_once(joined, outer_named, outer))
+            .collect();
+        let (inner_col, outer_col) = keys.first()?.clone();
         let is_pk = schema
             .pk_column_index()
             .is_some_and(|pk| schema.columns[pk].name_lower == inner_col.to_lowercase());
@@ -295,6 +323,7 @@ impl Executor {
             index,
             inner_col,
             outer_col,
+            keys,
         })
     }
 
@@ -502,14 +531,49 @@ impl Executor {
 /// The first equality between two columns in `condition`'s AND chain,
 /// each as the ON names it
 fn simple_join_key(condition: &Expression) -> Option<(String, String)> {
+    let mut pairs = Vec::new();
+    join_key_pairs(condition, &mut pairs);
+    pairs.into_iter().next()
+}
+
+/// Each equality between two columns in `condition`'s AND chain, in order,
+/// each as the ON names it
+fn join_key_pairs(condition: &Expression, pairs: &mut Vec<(String, String)>) {
     match condition {
         Expression::Infix(infix) if infix.op_type == InfixOperator::Equal => {
-            Some((column_name(&infix.left)?, column_name(&infix.right)?))
+            if let (Some(left), Some(right)) = (column_name(&infix.left), column_name(&infix.right))
+            {
+                pairs.push((left, right));
+            }
         }
         Expression::Infix(infix) if infix.op_type == InfixOperator::And => {
-            simple_join_key(&infix.left).or_else(|| simple_join_key(&infix.right))
+            join_key_pairs(&infix.left, pairs);
+            join_key_pairs(&infix.right, pairs);
         }
-        _ => None,
+        _ => {}
+    }
+}
+
+/// Whether `column`, an outer key as the ON names it, means one column of
+/// the outer side, whose tables are `named` when it is `joined`: a bare
+/// name one of them has, never a USING merge's; a qualified one a column
+/// its table has. A joined side whose tables are not named carries no bare
+/// name; any other side names its columns once
+fn names_once(joined: bool, named: Option<&JoinSide>, column: &str) -> bool {
+    if !joined {
+        return true;
+    }
+    let Some(named) = named else {
+        return split_qualified(column).is_some();
+    };
+    let has = |leaf: &SideLeaf, name: &str| {
+        (leaf.1.columns.iter()).any(|c| eq_names(&c.name_lower, name))
+    };
+    match split_qualified(column) {
+        Some((qualifier, name)) => (named.leaves.iter())
+            .find(|leaf| leaf.0.as_deref().is_some_and(|n| eq_names(n, qualifier)))
+            .is_none_or(|leaf| has(leaf, name)),
+        None => named.leaves.iter().filter(|leaf| has(leaf, column)).count() == 1,
     }
 }
 

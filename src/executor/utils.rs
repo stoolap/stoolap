@@ -1597,6 +1597,28 @@ pub fn find_column_index(col_info: &(Option<String>, String), columns: &[String]
     None
 }
 
+/// The one column of `columns` that `name`, spelled as a condition names
+/// it, can mean: a qualified name its own column alone, a bare one any
+/// column of that name. None when none or more than one could be meant,
+/// as a bare name after a USING merge, whose column the kind of join decides
+pub fn find_sole_column(name: &str, columns: &[String]) -> Option<usize> {
+    let lower = name.to_lowercase();
+    let qualified = split_qualified(&lower).is_some();
+    let mut found = None;
+    for (at, column) in columns.iter().enumerate() {
+        let column = column.to_lowercase();
+        let meant = column == lower
+            || (!qualified && split_qualified(&column).is_some_and(|(_, bare)| bare == lower));
+        if meant {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(at);
+        }
+    }
+    found
+}
+
 // ============================================================================
 // Type Conversion Utilities
 // ============================================================================

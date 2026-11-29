@@ -740,11 +740,12 @@ use super::utils::{
     add_table_qualifier, bare_name, build_column_index_map, by_qualifier, collect_table_qualifiers,
     collect_unqualified_columns, column_kinds, combine_predicates_with_and, dummy_token, eq_folded,
     eq_folded_qualified, eq_names, expression_contains_aggregate, extract_and_conditions,
-    extract_base_column_name, extract_join_keys_and_residual, flatten_and_predicates,
-    flip_operator, for_each_qualified_star_column, get_table_alias_from_expr, index_join_residual,
-    infix_to_operator, item_name, may_key_on_expressions, needed_columns, order_by_names_an_alias,
-    qualified, qualified_index, shown_name, split_qualified, strip_table_qualifier,
-    substitute_filter_column, visit_column_refs, where_without_aggregates,
+    extract_base_column_name, extract_join_keys_and_residual, find_sole_column,
+    flatten_and_predicates, flip_operator, for_each_qualified_star_column,
+    get_table_alias_from_expr, index_join_residual, infix_to_operator, item_name,
+    may_key_on_expressions, needed_columns, order_by_names_an_alias, qualified, qualified_index,
+    shown_name, split_qualified, strip_table_qualifier, substitute_filter_column,
+    visit_column_refs, where_without_aggregates,
 };
 use super::volatility::{expression_volatility, statement_constant};
 use super::window::WindowOutput;
@@ -3761,7 +3762,12 @@ impl Executor {
         ])
     }
 
-    fn join_side(&self, expr: &Expression, ctx: &ExecutionContext, runs: bool) -> Option<JoinSide> {
+    pub(crate) fn join_side(
+        &self,
+        expr: &Expression,
+        ctx: &ExecutionContext,
+        runs: bool,
+    ) -> Option<JoinSide> {
         match expr {
             // A table read AS OF is a row source in the table's columns; a
             // view or a CTE of the name has no history to read
@@ -4274,6 +4280,7 @@ impl Executor {
             rows_sides,
             blocks: statement_run.is_some(),
             ctes: CteNames::Context(ctx),
+            sides: block_sides.as_ref(),
         };
         let planned;
         let join_plan = match prepared {
@@ -4432,7 +4439,7 @@ impl Executor {
                         .collect(),
                 ),
             };
-            let left_key_idx = Self::find_column_index_by_name(&left_key_col, &left_cols);
+            let left_key_idx = find_sole_column(&left_key_col, &left_cols);
             let join_key_values: Vec<Value> = if let Some(idx) = left_key_idx {
                 left_rows
                     .iter()
@@ -4636,69 +4643,68 @@ impl Executor {
                             } else {
                                 right_alias.as_deref().unwrap_or(&table_name)
                             };
+                            let inner_schema = if swapped {
+                                left_schema.as_deref()
+                            } else {
+                                right_schema.as_deref()
+                            };
+                            let inner_type = |column: &str| {
+                                inner_schema.and_then(|s| s.get_column_type(bare_name(column)))
+                            };
                             // A literal list for the IN list path: integer keys narrow
                             // any column, others only one of their own type, NaN none
-                            let mut inner_type = None;
-                            let mut inner_type = || {
-                                *inner_type.get_or_insert_with(|| {
-                                    let inner_expr = if swapped {
-                                        &join_source.left
-                                    } else {
-                                        &join_source.right
+                            let mut members_of = |(inner_col, outer_col): &(String, String)| {
+                                let idx = find_sole_column(outer_col, &columns)?;
+                                let inner_type = inner_type(inner_col);
+                                let mut seen = ValueSet::default();
+                                let mut keys = Vec::new();
+                                for key in rows.iter().filter_map(|row| row.get(idx)) {
+                                    let narrows = match key {
+                                        Value::Null(_) => continue,
+                                        Value::Integer(_) => true,
+                                        Value::Text(_) => inner_type == Some(DataType::Text),
+                                        Value::Float(f) => {
+                                            !f.is_nan() && inner_type == Some(DataType::Float)
+                                        }
+                                        Value::Timestamp(_) => {
+                                            inner_type == Some(DataType::Timestamp)
+                                        }
+                                        _ => false,
                                     };
-                                    let name = bare_name(&inner_col);
-                                    self.base_table_side_schema(inner_expr, CteNames::Context(ctx))
-                                        .and_then(|schema| schema.get_column_type(name))
-                                })
-                            };
-                            let keys = Self::find_column_index_by_name(&outer_col, &columns)
-                                .and_then(|idx| {
-                                    let mut seen = ValueSet::default();
-                                    let mut keys = Vec::new();
-                                    for key in rows.iter().filter_map(|row| row.get(idx)) {
-                                        let narrows = match key {
-                                            Value::Null(_) => continue,
-                                            Value::Integer(_) => true,
-                                            Value::Text(_) => inner_type() == Some(DataType::Text),
-                                            Value::Float(f) => {
-                                                !f.is_nan() && inner_type() == Some(DataType::Float)
-                                            }
-                                            Value::Timestamp(_) => {
-                                                inner_type() == Some(DataType::Timestamp)
-                                            }
-                                            _ => false,
-                                        };
-                                        if !narrows {
-                                            return None;
-                                        }
-                                        if seen.insert(key.clone()) {
-                                            keys.push(key.clone());
-                                        }
+                                    if !narrows {
+                                        return None;
                                     }
-                                    Some(keys)
+                                    if seen.insert(key.clone()) {
+                                        keys.push(key.clone());
+                                    }
+                                }
+                                // The alias and the column stay apart: either may hold a dot
+                                let column = Expression::QualifiedIdentifier(QualifiedIdentifier {
+                                    qualifier: Identifier::new(
+                                        Token::new(
+                                            TokenType::Identifier,
+                                            inner_alias,
+                                            Position::default(),
+                                        ),
+                                        inner_alias.to_string(),
+                                    ),
+                                    name: Identifier::new(
+                                        Token::new(
+                                            TokenType::Identifier,
+                                            inner_col,
+                                            Position::default(),
+                                        ),
+                                        inner_col.clone(),
+                                    ),
                                 });
-                            // The alias and the column stay apart: either may hold a dot
-                            let column = Expression::QualifiedIdentifier(QualifiedIdentifier {
-                                qualifier: Identifier::new(
-                                    Token::new(
-                                        TokenType::Identifier,
-                                        inner_alias,
-                                        Position::default(),
-                                    ),
-                                    inner_alias.to_string(),
-                                ),
-                                name: Identifier::new(
-                                    Token::new(
-                                        TokenType::Identifier,
-                                        &inner_col,
-                                        Position::default(),
-                                    ),
-                                    inner_col.clone(),
-                                ),
-                            });
-                            let members =
-                                keys.and_then(|keys| Self::in_list_expression(column, &keys));
-                            if let Some(members) = members {
+                                Self::in_list_expression(column, &keys)
+                            };
+                            // Each key pair of the ON narrows by its own list; a
+                            // pair whose keys narrow nothing leaves the others
+                            let probe = join_plan.probes[usize::from(swapped)].as_ref();
+                            let pairs = probe.map(|probe| &probe.keys[..]).unwrap_or_default();
+                            let members = pairs.iter().filter_map(&mut members_of).collect();
+                            if let Some(members) = combine_predicates_with_and(members) {
                                 inner_keys = Some(members);
                                 #[cfg(any(test, feature = "test-failpoints"))]
                                 crate::test_failpoints::small_outer_joined();
@@ -4761,21 +4767,9 @@ impl Executor {
                     outer_limit = None;
                 }
 
-                // Find the outer key index in outer columns
-                // OPTIMIZATION: Pre-compute lowercase column names to avoid per-column to_lowercase()
-                let outer_cols_lower: Vec<String> =
-                    outer_cols.iter().map(|c| c.to_lowercase()).collect();
-                let outer_col_lower = outer_col.to_lowercase();
-                let outer_key_idx = outer_cols_lower
-                    .iter()
-                    .position(|c| c == &outer_col_lower)
-                    .or_else(|| {
-                        // Try unqualified match
-                        let outer_unqualified = bare_name(&outer_col_lower);
-                        outer_cols_lower
-                            .iter()
-                            .position(|c_lower| bare_name(c_lower) == outer_unqualified)
-                    });
+                // The outer key's column; a name more than one column could
+                // mean leaves the join to the hash join below
+                let outer_key_idx = find_sole_column(&outer_col, &outer_cols);
 
                 if let Some(outer_idx) = outer_key_idx {
                     let inner_token = inner_table.layout_token();
@@ -7531,18 +7525,7 @@ impl Executor {
             .iter()
             .map(|col| qualified(left_alias, &col.name))
             .collect();
-        let unqualified = |name: &str| bare_name(name).to_string();
-        let outer_key_lower = outer_key_col.to_lowercase();
-        let outer_key_unqualified = unqualified(&outer_key_lower);
-        let Some(outer_key_idx) = outer_cols
-            .iter()
-            .position(|c| c.to_lowercase() == outer_key_lower)
-            .or_else(|| {
-                outer_cols
-                    .iter()
-                    .position(|c| unqualified(&c.to_lowercase()) == outer_key_unqualified)
-            })
-        else {
+        let Some(outer_key_idx) = find_sole_column(&outer_key_col, &outer_cols) else {
             return Ok(None);
         };
         if let Some(run) = run {
@@ -10651,6 +10634,7 @@ impl Executor {
             rows_sides: rows,
             blocks,
             ctes: CteNames::Listed(&ctes),
+            sides: sides.as_ref(),
         };
         let Ok(plan) = self.plan_join(&shape) else {
             return JoinIndexUse::None;

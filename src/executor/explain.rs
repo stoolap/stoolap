@@ -772,7 +772,7 @@ impl Executor {
                 Some(cond),
                 &join_type_upper,
                 [left_alias.as_deref(), right_alias.as_deref()],
-                rows,
+                (rows, sides),
             );
             let inlj_info = right_probe
                 .as_ref()
