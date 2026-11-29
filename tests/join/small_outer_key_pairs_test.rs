@@ -278,3 +278,50 @@ fn a_key_no_one_column_carries_runs_the_hash_join_once() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_key_one_derived_source_names_keeps_the_index_join() {
+    use stoolap::test_failpoints::hot_scan_step_rows;
+    let db = Database::open("memory://small_outer_key_pairs_derived_source").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+        .unwrap();
+    db.execute(
+        "INSERT INTO t SELECT value, value * 10 FROM generate_series(1, 2000)",
+        (),
+    )
+    .unwrap();
+    for sql in [
+        "SELECT k, m, t.v FROM (SELECT 1 AS k) JOIN (SELECT 1 AS m) ON k = m JOIN t ON t.id = k",
+        // Read twice, the CTE is not inlined and EXPLAIN names its columns
+        "WITH c AS (SELECT 1 AS k) SELECT k, m, t.v FROM c JOIN (SELECT 1 AS m) ON k = m \
+         JOIN t ON t.id = k WHERE k IN (SELECT k FROM c)",
+    ] {
+        let plan: Vec<String> = db
+            .query(&format!("EXPLAIN {sql}"), ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<String>(0).unwrap())
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("Index Nested Loop (PK)")),
+            "{sql}\n{}",
+            plan.join("\n")
+        );
+        let before = hot_scan_step_rows();
+        let rows: Vec<(i64, i64, i64)> = db
+            .query(sql, ())
+            .unwrap()
+            .map(|row| {
+                let row = row.unwrap();
+                (
+                    row.get(0).unwrap(),
+                    row.get(1).unwrap(),
+                    row.get(2).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, [(1, 1, 10)], "{sql}");
+        assert_eq!(hot_scan_step_rows() - before, 0, "{sql} scanned t");
+    }
+}

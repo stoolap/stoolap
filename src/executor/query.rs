@@ -3762,7 +3762,12 @@ impl Executor {
         ])
     }
 
-    fn join_side(&self, expr: &Expression, ctx: &ExecutionContext, runs: bool) -> Option<JoinSide> {
+    pub(crate) fn join_side(
+        &self,
+        expr: &Expression,
+        ctx: &ExecutionContext,
+        runs: bool,
+    ) -> Option<JoinSide> {
         match expr {
             // A table read AS OF is a row source in the table's columns; a
             // view or a CTE of the name has no history to read
