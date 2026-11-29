@@ -176,8 +176,18 @@ fn a_key_named_after_a_using_merge_narrows_by_the_value_the_join_reads() {
     ];
     let full_join = "a FULL JOIN b USING (k) JOIN w";
     let right_join = "a RIGHT JOIN b USING (k) JOIN w";
+    let left_join = "a LEFT JOIN b USING (k) JOIN w";
     let cross_join = "a FULL JOIN b USING (k) CROSS JOIN c JOIN w";
-    let cases: [(&[&str], &str, &str, i64); 9] = [
+    // w.id 1 and 2 hold bucket = match_k; the key reads w's primary key
+    let by_id = "w.bucket = w.match_k AND w.id = k";
+    let cases: [(&[&str], &str, &str, i64); 15] = [
+        (&full, full_join, "w.id = k", 2),
+        (&full, full_join, by_id, 2),
+        (&right, right_join, "w.id = k", 2),
+        (&right, right_join, by_id, 2),
+        (&right, right_join, "w.id = k AND w.bucket = w.match_k", 2),
+        // A LEFT join's bare k is a's: 1
+        (&right, left_join, by_id, 1),
         (&full, full_join, "w.match_k = k", one + two),
         (&full, full_join, "w.bucket = b.bucket AND w.match_k = k", 1),
         (&full, full_join, "w.match_k = k AND w.bucket = b.bucket", 1),

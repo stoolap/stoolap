@@ -4761,21 +4761,9 @@ impl Executor {
                     outer_limit = None;
                 }
 
-                // Find the outer key index in outer columns
-                // OPTIMIZATION: Pre-compute lowercase column names to avoid per-column to_lowercase()
-                let outer_cols_lower: Vec<String> =
-                    outer_cols.iter().map(|c| c.to_lowercase()).collect();
-                let outer_col_lower = outer_col.to_lowercase();
-                let outer_key_idx = outer_cols_lower
-                    .iter()
-                    .position(|c| c == &outer_col_lower)
-                    .or_else(|| {
-                        // Try unqualified match
-                        let outer_unqualified = bare_name(&outer_col_lower);
-                        outer_cols_lower
-                            .iter()
-                            .position(|c_lower| bare_name(c_lower) == outer_unqualified)
-                    });
+                // The outer key's column; a name more than one column could
+                // mean leaves the join to the hash join below
+                let outer_key_idx = find_sole_column(&outer_col, &outer_cols);
 
                 if let Some(outer_idx) = outer_key_idx {
                     let inner_token = inner_table.layout_token();
@@ -7531,18 +7519,7 @@ impl Executor {
             .iter()
             .map(|col| qualified(left_alias, &col.name))
             .collect();
-        let unqualified = |name: &str| bare_name(name).to_string();
-        let outer_key_lower = outer_key_col.to_lowercase();
-        let outer_key_unqualified = unqualified(&outer_key_lower);
-        let Some(outer_key_idx) = outer_cols
-            .iter()
-            .position(|c| c.to_lowercase() == outer_key_lower)
-            .or_else(|| {
-                outer_cols
-                    .iter()
-                    .position(|c| unqualified(&c.to_lowercase()) == outer_key_unqualified)
-            })
-        else {
+        let Some(outer_key_idx) = find_sole_column(&outer_key_col, &outer_cols) else {
             return Ok(None);
         };
         if let Some(run) = run {
