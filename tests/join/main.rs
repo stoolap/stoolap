@@ -29,6 +29,7 @@ mod join_bare_outer_key_test;
 mod join_clause_matrix_test;
 mod join_comprehensive_test;
 mod join_consumer_rule_test;
+mod join_expression_key_test;
 mod join_group_limit_chunks_test;
 mod join_group_limit_sources_test;
 mod join_grouped_feed_test;

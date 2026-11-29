@@ -48,7 +48,10 @@ use crate::core::{Result, Row, RowVec, Value};
 
 #[cfg(feature = "parallel")]
 use super::expression::RowFilter;
-use super::hash_table::{hash_row_keys, verify_key_equality};
+use super::hash_table::{
+    computed_read, hash_keys_of, hash_row_keys, verify_keys_of, Columns, ComputedKeys, KeyRead,
+    SideKeys,
+};
 
 /// Get number of parallel threads
 #[cfg(feature = "parallel")]
@@ -294,6 +297,16 @@ pub fn parallel_hash_build(
     config: &ParallelConfig,
     deadline: Deadline,
 ) -> Result<ParallelHashTable> {
+    hash_build_read(build_rows, (key_indices, &Columns), config, deadline)
+}
+
+/// [`parallel_hash_build`] with the keys read by `read`
+fn hash_build_read<K: KeyRead>(
+    build_rows: &[Row],
+    (key_indices, read): (&[usize], &K),
+    config: &ParallelConfig,
+    deadline: Deadline,
+) -> Result<ParallelHashTable> {
     let row_count = build_rows.len();
 
     #[cfg(feature = "parallel")]
@@ -314,7 +327,7 @@ pub fn parallel_hash_build(
                     .collect();
                 for (local_idx, row) in chunk.iter().enumerate() {
                     deadline.charge(DeadlineSite::ParallelJoin, 1)?;
-                    let hash = hash_row_keys(row, key_indices);
+                    let hash = hash_keys_of(read, row, base_idx + local_idx, key_indices);
                     parts[partition_of(hash, shift)].push((hash, base_idx + local_idx));
                 }
                 Ok(parts)
@@ -350,7 +363,7 @@ pub fn parallel_hash_build(
         KeyMap::with_capacity_and_hasher(row_count, Default::default());
     for (idx, row) in build_rows.iter().enumerate() {
         deadline.charge(DeadlineSite::ParallelJoin, 1)?;
-        let hash = hash_row_keys(row, key_indices);
+        let hash = hash_keys_of(read, row, idx, key_indices);
         table.entry(hash).or_default().push(idx);
     }
     Ok(ParallelHashTable {
@@ -446,12 +459,12 @@ pub struct ParallelJoinResult {
 
 /// Sequential probe phase for hash join (used when parallel is disabled or dataset is small)
 #[allow(clippy::too_many_arguments)]
-fn sequential_probe(
-    probe_rows: &[Row],
+fn sequential_probe<P: KeyRead, B: KeyRead>(
+    (probe_rows, base): (&[Row], usize),
     build_rows: &[Row],
     hash_table: &ParallelHashTable,
-    probe_key_indices: &[usize],
-    build_key_indices: &[usize],
+    (probe_key_indices, probe_read): (&[usize], &P),
+    (build_key_indices, build_read): (&[usize], &B),
     join_type: &JoinType,
     probe_col_count: usize,
     build_col_count: usize,
@@ -462,16 +475,22 @@ fn sequential_probe(
     let mut matched_rows = Vec::new();
     let needs_unmatched_probe = join_type.needs_unmatched_probe(swapped);
 
-    for probe_row in probe_rows.iter() {
+    for (local_idx, probe_row) in probe_rows.iter().enumerate() {
         deadline.charge(DeadlineSite::ParallelJoin, 1)?;
-        let hash = hash_row_keys(probe_row, probe_key_indices);
+        let probe_at = base + local_idx;
+        let hash = hash_keys_of(probe_read, probe_row, probe_at, probe_key_indices);
         let mut matched = false;
 
         if let Some(build_indices) = hash_table.get(&hash) {
             for &build_idx in build_indices {
                 deadline.charge(DeadlineSite::ParallelJoin, 1)?;
                 let build_row = &build_rows[build_idx];
-                if verify_key_equality(probe_row, build_row, probe_key_indices, build_key_indices) {
+                if verify_keys_of(
+                    (probe_read, probe_row, probe_at),
+                    (build_read, build_row, build_idx),
+                    probe_key_indices,
+                    build_key_indices,
+                ) {
                     matched = true;
                     if let Some(tracker) = build_matched {
                         tracker.mark_matched(build_idx);
@@ -545,7 +564,53 @@ pub fn parallel_hash_join(
 pub(crate) fn parallel_hash_join_with_room(
     probe_rows: &[Row],
     build_rows: &[Row],
+    keys: (&[usize], &[usize]),
+    join_type: JoinType,
+    counts: (usize, usize, usize),
+    swapped: bool,
+    run: (&ParallelConfig, Deadline),
+) -> Result<ParallelJoinResult> {
+    let sides = (probe_rows, build_rows);
+    join_read(
+        sides,
+        keys,
+        (&Columns, &Columns),
+        join_type,
+        counts,
+        swapped,
+        run,
+    )
+}
+
+/// [`parallel_hash_join_with_room`] where the probe and the build side
+/// computed the values of their expression keys
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parallel_hash_join_computed(
+    (probe_rows, build_rows): (&[Row], &[Row]),
+    keys: (&[usize], &[usize]),
+    (probe_keys, build_keys): (Option<&ComputedKeys>, Option<&ComputedKeys>),
+    join_type: JoinType,
+    counts: (usize, usize, usize),
+    swapped: bool,
+    run: (&ParallelConfig, Deadline),
+) -> Result<ParallelJoinResult> {
+    let reads = (&computed_read(probe_keys), &computed_read(build_keys));
+    join_read(
+        (probe_rows, build_rows),
+        keys,
+        reads,
+        join_type,
+        counts,
+        swapped,
+        run,
+    )
+}
+
+/// The join of the two, the keys of each side read by its reader
+fn join_read<P: KeyRead, B: KeyRead>(
+    (probe_rows, build_rows): (&[Row], &[Row]),
     (probe_key_indices, build_key_indices): (&[usize], &[usize]),
+    (probe_read, build_read): (&P, &B),
     join_type: JoinType,
     (probe_col_count, build_col_count, room): (usize, usize, usize),
     swapped: bool,
@@ -556,12 +621,14 @@ pub(crate) fn parallel_hash_join_with_room(
     let use_parallel = probes_in_parallel(config, build_count, probe_count);
 
     // Build phase: Create hash table (parallel if large enough)
-    let hash_table = parallel_hash_build(build_rows, build_key_indices, config, deadline)?;
+    let build_keys = (build_key_indices, build_read);
+    let hash_table = hash_build_read(build_rows, build_keys, config, deadline)?;
     let build_matched = tracker_for(join_type, swapped, build_count);
     let probe = Probe {
         build_rows,
         hash_table: &hash_table,
         keys: (probe_key_indices, build_key_indices),
+        reads: (*probe_read, *build_read),
         join_type,
         counts: (probe_col_count, build_col_count, room),
         swapped,
@@ -570,7 +637,7 @@ pub(crate) fn parallel_hash_join_with_room(
         build_matched: build_matched.as_ref(),
         deadline,
     };
-    let mut result_rows = probe.slice(probe_rows)?;
+    let mut result_rows = probe.slice(probe_rows, 0)?;
     probe.unmatched_build(0, usize::MAX, &mut result_rows)?;
 
     Ok(ParallelJoinResult { rows: result_rows })
@@ -616,10 +683,11 @@ fn probe_chunk_rows(rows: usize, config: &ParallelConfig) -> usize {
 /// One hash join's probe: its build side and hash table, keys, shape and
 /// the flags of the build rows met
 #[derive(Clone, Copy)]
-struct Probe<'a> {
+struct Probe<'a, P, B> {
     build_rows: &'a [Row],
     hash_table: &'a ParallelHashTable,
     keys: (&'a [usize], &'a [usize]),
+    reads: (P, B),
     join_type: JoinType,
     counts: (usize, usize, usize),
     swapped: bool,
@@ -629,15 +697,16 @@ struct Probe<'a> {
     deadline: Deadline,
 }
 
-impl Probe<'_> {
-    /// The rows `probe_rows` make: their matches, then the probe rows none
-    /// met when the join keeps them
+impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
+    /// The rows `probe_rows`, the probe rows from `base` on, make: their
+    /// matches, then the probe rows none met when the join keeps them
     #[allow(unused_variables)]
-    fn slice(&self, probe_rows: &[Row]) -> Result<Vec<Row>> {
+    fn slice(&self, probe_rows: &[Row], base: usize) -> Result<Vec<Row>> {
         let Probe {
             build_rows,
             hash_table,
             keys: (probe_key_indices, build_key_indices),
+            reads: (ref probe_read, ref build_read),
             join_type,
             counts: (probe_col_count, build_col_count, room),
             swapped,
@@ -651,20 +720,29 @@ impl Probe<'_> {
             {
                 if use_parallel && join_type == JoinType::Inner {
                     // For INNER joins, we can fully parallelize the probe phase
+                    let chunk_rows = probe_chunk_rows(probe_rows.len(), config);
                     let chunks: Vec<Vec<Row>> = probe_rows
-                        .par_chunks(probe_chunk_rows(probe_rows.len(), config))
-                        .map(|chunk| {
+                        .par_chunks(chunk_rows)
+                        .enumerate()
+                        .map(|(chunk_idx, chunk)| {
                             let mut local_results = Vec::new();
-                            for probe_row in chunk {
+                            let chunk_base = base + chunk_idx * chunk_rows;
+                            for (local_idx, probe_row) in chunk.iter().enumerate() {
                                 deadline.charge(DeadlineSite::ParallelJoin, 1)?;
-                                let hash = hash_row_keys(probe_row, probe_key_indices);
+                                let probe_at = chunk_base + local_idx;
+                                let hash = hash_keys_of(
+                                    probe_read,
+                                    probe_row,
+                                    probe_at,
+                                    probe_key_indices,
+                                );
                                 if let Some(build_indices) = hash_table.get(&hash) {
                                     for &build_idx in build_indices {
                                         deadline.charge(DeadlineSite::ParallelJoin, 1)?;
                                         let build_row = &build_rows[build_idx];
-                                        if verify_key_equality(
-                                            probe_row,
-                                            build_row,
+                                        if verify_keys_of(
+                                            (probe_read, probe_row, probe_at),
+                                            (build_read, build_row, build_idx),
                                             probe_key_indices,
                                             build_key_indices,
                                         ) {
@@ -694,24 +772,33 @@ impl Probe<'_> {
                     let needs_unmatched_probe = join_type.needs_unmatched_probe(swapped);
 
                     // Each chunk returns: (matched_rows, unmatched_probe_rows)
+                    let chunk_rows = probe_chunk_rows(probe_rows.len(), config);
                     let chunk_results: Vec<(Vec<Row>, Vec<Row>)> = probe_rows
-                        .par_chunks(probe_chunk_rows(probe_rows.len(), config))
-                        .map(|chunk| {
+                        .par_chunks(chunk_rows)
+                        .enumerate()
+                        .map(|(chunk_idx, chunk)| {
                             let mut matched_results = Vec::new();
                             let mut unmatched_results = Vec::new();
+                            let chunk_base = base + chunk_idx * chunk_rows;
 
-                            for probe_row in chunk.iter() {
+                            for (local_idx, probe_row) in chunk.iter().enumerate() {
                                 deadline.charge(DeadlineSite::ParallelJoin, 1)?;
                                 let mut matched = false;
-                                let hash = hash_row_keys(probe_row, probe_key_indices);
+                                let probe_at = chunk_base + local_idx;
+                                let hash = hash_keys_of(
+                                    probe_read,
+                                    probe_row,
+                                    probe_at,
+                                    probe_key_indices,
+                                );
 
                                 if let Some(build_indices) = hash_table.get(&hash) {
                                     for &build_idx in build_indices {
                                         deadline.charge(DeadlineSite::ParallelJoin, 1)?;
                                         let build_row = &build_rows[build_idx];
-                                        if verify_key_equality(
-                                            probe_row,
-                                            build_row,
+                                        if verify_keys_of(
+                                            (probe_read, probe_row, probe_at),
+                                            (build_read, build_row, build_idx),
                                             probe_key_indices,
                                             build_key_indices,
                                         ) {
@@ -766,11 +853,11 @@ impl Probe<'_> {
                 } else {
                     // Sequential execution for small datasets
                     sequential_probe(
-                        probe_rows,
+                        (probe_rows, base),
                         build_rows,
                         hash_table,
-                        probe_key_indices,
-                        build_key_indices,
+                        (probe_key_indices, probe_read),
+                        (build_key_indices, build_read),
                         &join_type,
                         probe_col_count,
                         build_col_count,
@@ -783,11 +870,11 @@ impl Probe<'_> {
             #[cfg(not(feature = "parallel"))]
             {
                 sequential_probe(
-                    probe_rows,
+                    (probe_rows, base),
                     build_rows,
                     hash_table,
-                    probe_key_indices,
-                    build_key_indices,
+                    (probe_key_indices, probe_read),
+                    (build_key_indices, build_read),
                     &join_type,
                     probe_col_count,
                     build_col_count,
@@ -838,6 +925,8 @@ pub(crate) struct HashJoinSlices {
     probe_rows: CompactArc<Vec<Row>>,
     build_rows: CompactArc<Vec<Row>>,
     keys: (Vec<usize>, Vec<usize>),
+    /// The values the probe and the build side computed for their expression keys
+    computed: SideKeys,
     join_type: JoinType,
     counts: (usize, usize, usize),
     swapped: bool,
@@ -857,19 +946,26 @@ impl HashJoinSlices {
     /// `keys`, shaped as `parallel_hash_join_with_room` shapes its rows
     pub(crate) fn new(
         (probe_rows, build_rows): (CompactArc<Vec<Row>>, CompactArc<Vec<Row>>),
-        keys: (Vec<usize>, Vec<usize>),
+        (keys, computed): ((Vec<usize>, Vec<usize>), SideKeys),
         join_type: JoinType,
         counts: (usize, usize, usize),
         swapped: bool,
         (config, deadline): (ParallelConfig, Deadline),
     ) -> Result<Self> {
         let use_parallel = probes_in_parallel(&config, build_rows.len(), probe_rows.len());
-        let hash_table = parallel_hash_build(&build_rows, &keys.1, &config, deadline)?;
+        let hash_table = match &computed.1 {
+            None => parallel_hash_build(&build_rows, &keys.1, &config, deadline)?,
+            Some(build) => {
+                let read = build.read();
+                hash_build_read(&build_rows, (&keys.1, &read), &config, deadline)?
+            }
+        };
         let build_matched = tracker_for(join_type, swapped, build_rows.len());
         Ok(Self {
             probe_rows,
             build_rows,
             keys,
+            computed,
             join_type,
             counts,
             swapped,
@@ -887,10 +983,29 @@ impl HashJoinSlices {
     /// The rows of the next slice, about `rows` of them once the slices
     /// before it show how many a probe row makes; empty after the last
     pub(crate) fn next_slice(&mut self, rows: usize) -> Result<Vec<Row>> {
+        let computed = std::mem::take(&mut self.computed);
+        let slice = match &computed {
+            (None, None) => self.next_read((Columns, Columns), rows),
+            (probe, build) => {
+                let reads = (computed_read(probe.as_ref()), computed_read(build.as_ref()));
+                self.next_read(reads, rows)
+            }
+        };
+        self.computed = computed;
+        slice
+    }
+
+    /// [`Self::next_slice`] with the probe and the build side's keys read by `reads`
+    fn next_read<P: KeyRead, B: KeyRead>(
+        &mut self,
+        reads: (P, B),
+        rows: usize,
+    ) -> Result<Vec<Row>> {
         let probe = Probe {
             build_rows: &self.build_rows,
             hash_table: &self.hash_table,
             keys: (&self.keys.0, &self.keys.1),
+            reads,
             join_type: self.join_type,
             counts: self.counts,
             swapped: self.swapped,
@@ -909,7 +1024,10 @@ impl HashJoinSlices {
                 made => (rows as u128 * taken as u128 / made as u128) as usize,
             };
             let take = take.clamp(1, left);
-            let slice = probe.slice(&self.probe_rows[self.probed..self.probed + take])?;
+            let slice = probe.slice(
+                &self.probe_rows[self.probed..self.probed + take],
+                self.probed,
+            )?;
             self.probed += take;
             self.last = (take, slice.len());
             if !slice.is_empty() {

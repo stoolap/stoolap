@@ -38,7 +38,7 @@ use super::query::{split_join_where, CteNames, JoinIndexUse, SplitSide};
 use super::query_cache::NestedPlan;
 use super::query_classification::get_classification;
 use super::result::ExecutorResult;
-use super::utils::get_table_alias_from_expr;
+use super::utils::{get_table_alias_from_expr, join_keys};
 use super::Executor;
 
 impl Executor {
@@ -773,11 +773,15 @@ impl Executor {
             .map(|s| s.row_count as usize)
             .unwrap_or(1000);
 
-        // Determine if we have equality keys
-        let has_equality_keys = if let Some(cond) = join_condition {
-            is_equality_condition(cond)
-        } else {
-            !using_columns.is_empty()
+        // The keys a run extracts, over the sides' columns when they are known
+        let has_equality_keys = match (join_condition, sides) {
+            (Some(cond), Some([left, right])) => {
+                let left: Vec<String> = left.column_texts().collect();
+                let right: Vec<String> = right.column_texts().collect();
+                !join_keys(cond, &left, &right, &|_| true).left.is_empty()
+            }
+            (Some(cond), None) => is_equality_condition(cond),
+            (None, _) => !using_columns.is_empty(),
         };
 
         let algo_name = match pair_method(

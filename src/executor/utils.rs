@@ -2012,21 +2012,48 @@ pub fn extract_join_keys_and_residual_keeping(
     right_columns: &[String],
     keep: &dyn Fn(usize, usize) -> bool,
 ) -> (Vec<usize>, Vec<usize>, Vec<Expression>) {
-    let mut left_indices = Vec::new();
-    let mut right_indices = Vec::new();
-    let mut residual = Vec::new();
+    let keep = |pair: KeyPair| match pair {
+        KeyPair::Columns(left, right) => keep(left, right),
+        KeyPair::Expressions(_) => false,
+    };
+    let keys = join_keys(condition, left_columns, right_columns, &keep);
+    (keys.left, keys.right, keys.residual)
+}
 
-    extract_join_keys_recursive(
-        condition,
-        left_columns,
-        right_columns,
-        keep,
-        &mut left_indices,
-        &mut right_indices,
-        &mut residual,
-    );
+/// A key pair the extraction asks `keep` about: a column of each side, or
+/// an equality conjunct, by its place among the condition's conjuncts,
+/// whose sides each read one side's columns and are not both a column
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyPair {
+    Columns(usize, usize),
+    Expressions(usize),
+}
 
-    (left_indices, right_indices, residual)
+/// The equality keys of a join condition and the rest of it. A key index
+/// past a side's columns reads that side's key expression at its place
+/// after them; each expression comes with its conjunct
+#[derive(Debug, Clone, Default)]
+pub(crate) struct JoinKeys {
+    pub(crate) left: Vec<usize>,
+    pub(crate) right: Vec<usize>,
+    pub(crate) left_expressions: Vec<(usize, Expression)>,
+    pub(crate) right_expressions: Vec<(usize, Expression)>,
+    pub(crate) residual: Vec<Expression>,
+}
+
+/// The keys of `condition` over the two sides' columns, each pair `keep`
+/// refuses left in the residual as an ordinary equality
+pub(crate) fn join_keys(
+    condition: &Expression,
+    left_columns: &[String],
+    right_columns: &[String],
+    keep: &dyn Fn(KeyPair) -> bool,
+) -> JoinKeys {
+    let mut keys = JoinKeys::default();
+    let mut conjunct = 0;
+    let sides = (left_columns, right_columns);
+    extract_join_keys_recursive(condition, sides, keep, &mut conjunct, &mut keys);
+    keys
 }
 
 /// The kinds a key column holds: by the schema of a side that reads a base
@@ -2055,38 +2082,29 @@ pub fn key_kinds(rows: &[Row], idx: usize) -> u8 {
     kinds
 }
 
-/// Recursively extract equality join keys from AND expressions.
+/// Recursively extract equality join keys from AND expressions, counting
+/// the conjuncts in `conjunct`.
 fn extract_join_keys_recursive(
     condition: &Expression,
-    left_columns: &[String],
-    right_columns: &[String],
-    keep: &dyn Fn(usize, usize) -> bool,
-    left_indices: &mut Vec<usize>,
-    right_indices: &mut Vec<usize>,
-    residual: &mut Vec<Expression>,
+    (left_columns, right_columns): (&[String], &[String]),
+    keep: &dyn Fn(KeyPair) -> bool,
+    conjunct: &mut usize,
+    keys: &mut JoinKeys,
 ) {
+    if let Expression::Infix(infix) = condition
+        && infix.op_type == InfixOperator::And
+    {
+        // Recurse into AND branches
+        let sides = (left_columns, right_columns);
+        extract_join_keys_recursive(&infix.left, sides, keep, conjunct, keys);
+        extract_join_keys_recursive(&infix.right, sides, keep, conjunct, keys);
+        return;
+    }
+    let at = *conjunct;
+    *conjunct += 1;
+    let keep_columns = |l: usize, r: usize| keep(KeyPair::Columns(l, r));
+    let (left_indices, right_indices) = (&mut keys.left, &mut keys.right);
     match condition {
-        Expression::Infix(infix) if infix.op_type == InfixOperator::And => {
-            // Recurse into AND branches
-            extract_join_keys_recursive(
-                &infix.left,
-                left_columns,
-                right_columns,
-                keep,
-                left_indices,
-                right_indices,
-                residual,
-            );
-            extract_join_keys_recursive(
-                &infix.right,
-                left_columns,
-                right_columns,
-                keep,
-                left_indices,
-                right_indices,
-                residual,
-            );
-        }
         Expression::Infix(infix) if infix.op_type == InfixOperator::Equal => {
             // Columns bound over the joined row, the right side's after the left's
             if let (Expression::Column(a), Expression::Column(b)) = (&*infix.left, &*infix.right) {
@@ -2097,7 +2115,7 @@ fn extract_join_keys_recursive(
                     (false, true) => Some((b, a - split)),
                     _ => None,
                 };
-                if let Some((left_idx, right_idx)) = pair.filter(|(l, r)| keep(*l, *r)) {
+                if let Some((left_idx, right_idx)) = pair.filter(|(l, r)| keep_columns(*l, *r)) {
                     left_indices.push(left_idx);
                     right_indices.push(right_idx);
                     return;
@@ -2112,7 +2130,7 @@ fn extract_join_keys_recursive(
                 if let (Some(left_idx), Some(right_idx)) = (
                     find_join_side_index(&left_col, left_columns, right_columns),
                     find_join_side_index(&right_col, right_columns, left_columns),
-                ) && keep(left_idx, right_idx)
+                ) && keep_columns(left_idx, right_idx)
                 {
                     left_indices.push(left_idx);
                     right_indices.push(right_idx);
@@ -2123,21 +2141,122 @@ fn extract_join_keys_recursive(
                 if let (Some(left_idx), Some(right_idx)) = (
                     find_join_side_index(&right_col, left_columns, right_columns),
                     find_join_side_index(&left_col, right_columns, left_columns),
-                ) && keep(left_idx, right_idx)
+                ) && keep_columns(left_idx, right_idx)
                 {
                     left_indices.push(left_idx);
                     right_indices.push(right_idx);
                     return;
                 }
             }
+            let sides = (left_columns, right_columns);
+            let plain = |e: &Expression| {
+                matches!(
+                    e,
+                    Expression::Column(_)
+                        | Expression::Identifier(_)
+                        | Expression::QualifiedIdentifier(_)
+                )
+            };
+            if !(plain(&infix.left) && plain(&infix.right)) && keep(KeyPair::Expressions(at)) {
+                let pair = match (key_side(&infix.left, sides), key_side(&infix.right, sides)) {
+                    (Some(false), Some(true)) => Some((&*infix.left, &*infix.right)),
+                    (Some(true), Some(false)) => Some((&*infix.right, &*infix.left)),
+                    _ => None,
+                };
+                if let Some((left, right)) = pair {
+                    let left_idx = side_key(left, at, false, sides, &mut keys.left_expressions);
+                    let right_idx = side_key(right, at, true, sides, &mut keys.right_expressions);
+                    keys.left.push(left_idx);
+                    keys.right.push(right_idx);
+                    return;
+                }
+            }
             // Non-join equality (e.g., a.x = 5) - add to residual
-            residual.push(condition.clone());
+            keys.residual.push(condition.clone());
         }
         _ => {
             // Non-equality condition - add to residual filters
-            residual.push(condition.clone());
+            keys.residual.push(condition.clone());
         }
     }
+}
+
+/// The side whose columns `expr` reads, true for the right one: None when
+/// it reads both, neither, a name either side or none holds, or anything a
+/// key cannot hold (a row value, a subquery, a call that draws per row)
+fn key_side(expr: &Expression, (left, right): (&[String], &[String])) -> Option<bool> {
+    const LEFT: u8 = 1;
+    const RIGHT: u8 = 2;
+    const OTHER: u8 = 4;
+    if matches!(expr, Expression::List(_) | Expression::ExpressionList(_)) {
+        return None;
+    }
+    let reads = std::cell::Cell::new(0u8);
+    let bound = |e: &Expression| match e {
+        Expression::Column(column) => {
+            let side = match (column.index as usize) < left.len() {
+                true => LEFT,
+                false => RIGHT,
+            };
+            reads.set(reads.get() | side);
+            true
+        }
+        _ => false,
+    };
+    let walked = visit_column_refs_outside(expr, &bound, &mut |name| {
+        let side = extract_column_name_with_qualifier(name).map(|info| {
+            (
+                find_join_side_index(&info, left, right).is_some(),
+                find_join_side_index(&info, right, left).is_some(),
+            )
+        });
+        let side = match side {
+            Some((true, false)) => LEFT,
+            Some((false, true)) => RIGHT,
+            _ => OTHER,
+        };
+        reads.set(reads.get() | side);
+    });
+    let registry = crate::functions::registry::global_registry();
+    if !walked
+        || crate::executor::volatility::expression_volatility(expr, registry)
+            == crate::functions::Volatility::PerCall
+    {
+        return None;
+    }
+    match reads.get() {
+        LEFT => Some(false),
+        RIGHT => Some(true),
+        _ => None,
+    }
+}
+
+/// The key index of `expr` on its side, the right one when `right`: its
+/// column when it is one, else past the side's columns, `expressions`
+/// taking it with its conjunct `at`
+fn side_key(
+    expr: &Expression,
+    at: usize,
+    right: bool,
+    (left_columns, right_columns): (&[String], &[String]),
+    expressions: &mut Vec<(usize, Expression)>,
+) -> usize {
+    let (columns, other) = match right {
+        false => (left_columns, right_columns),
+        true => (right_columns, left_columns),
+    };
+    let column = match expr {
+        Expression::Column(column) => match right {
+            false => Some(column.index as usize),
+            true => (column.index as usize).checked_sub(left_columns.len()),
+        },
+        _ => extract_column_name_with_qualifier(expr)
+            .and_then(|info| find_join_side_index(&info, columns, other)),
+    };
+    column.unwrap_or_else(|| {
+        expressions.push((at, expr.clone()));
+        columns.len() + expressions.len() - 1
+    })
 }
 
 /// A qualified column the other side names exactly belongs to that side, even
