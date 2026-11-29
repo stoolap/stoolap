@@ -66,7 +66,12 @@ fn answer(db: &Database, sides: &str, on: &str) -> (i64, i64) {
     (row.get(0).unwrap(), row.get(1).unwrap_or(0))
 }
 
-const BOTH_ORDERS: [&str; 2] = ["t.k = s.k AND t.ts = s.ts", "t.ts = s.ts AND t.k = s.k"];
+/// The keys in either order, and after an equality of two inner columns
+const ORDERS: [&str; 3] = [
+    "t.k = s.k AND t.ts = s.ts",
+    "t.ts = s.ts AND t.k = s.k",
+    "t.id = t.v AND t.k = s.k AND t.ts = s.ts",
+];
 
 /// The inner table on the right, and on the left
 const BOTH_SIDES: [&str; 2] = ["s JOIN t", "t JOIN s"];
@@ -77,7 +82,7 @@ fn every_key_pair_answers_as_the_rows_it_names() {
     for seal in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let db = tables(&dir, seal);
-        for on in BOTH_ORDERS.into_iter().chain([
+        for on in ORDERS.into_iter().chain([
             // A FLOAT key narrows no INTEGER column; the k pair still does
             "t.k = s.k AND t.ts = s.tsf",
             "t.ts = s.tsf AND t.k = s.k",
@@ -95,10 +100,10 @@ fn every_key_pair_answers_as_the_rows_it_names() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn either_order_of_the_keys_leaves_the_last_inner_group_unread() {
+fn any_order_of_the_keys_leaves_the_last_inner_group_unread() {
     use stoolap::test_failpoints::take_group_column_decodes;
     let mut wrong = Vec::new();
-    for (sides, on) in BOTH_SIDES.iter().flat_map(|s| BOTH_ORDERS.map(|o| (*s, o))) {
+    for (sides, on) in BOTH_SIDES.iter().flat_map(|s| ORDERS.map(|o| (*s, o))) {
         // Its own database: decoded groups are shared across statements
         let dir = tempfile::tempdir().unwrap();
         let db = tables(&dir, true);
@@ -114,4 +119,59 @@ fn either_order_of_the_keys_leaves_the_last_inner_group_unread() {
         "a row group the keys name no row of was read:\n{}",
         wrong.join("\n")
     );
+}
+
+/// `a` and `b` meet by `USING (k)` in a FULL join, so a bare `k` reads the
+/// merged value; `w`'s match_k = id % 50 and bucket = id % 1000, with one
+/// more row of bucket 7 and match_k 2, which only `b`'s row meets
+fn using_tables(dir: &tempfile::TempDir, seal: bool) -> Database {
+    let db = Database::open(&format!(
+        "file://{}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER)".to_string(),
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, bucket INTEGER)".to_string(),
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, bucket INTEGER, match_k INTEGER)".to_string(),
+        "INSERT INTO a VALUES (1, 1)".to_string(),
+        "INSERT INTO b VALUES (1, 2, 7)".to_string(),
+        format!(
+            "INSERT INTO w SELECT value, value % 1000, value % 50 FROM generate_series(1, {ROWS})"
+        ),
+        "INSERT INTO w VALUES (300000, 7, 2)".to_string(),
+    ] {
+        db.execute(&sql, ()).unwrap();
+    }
+    if seal {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    db
+}
+
+#[test]
+fn a_using_column_narrows_by_the_value_the_join_reads() {
+    // k is 1 from a and 2 from b: id % 50 meets each 2,800 times, and the
+    // extra row meets 2
+    let either = 2 * (ROWS / 50) + 1;
+    for seal in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = using_tables(&dir, seal);
+        for (on, want) in [
+            ("w.match_k = k", either),
+            ("w.bucket = b.bucket AND w.match_k = k", 1),
+            ("w.match_k = k AND w.bucket = b.bucket", 1),
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM a FULL JOIN b USING (k) JOIN w ON {on}");
+            let got: i64 = db
+                .query(&sql, ())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .get(0)
+                .unwrap();
+            assert_eq!(got, want, "seal={seal}: {sql}");
+        }
+    }
 }

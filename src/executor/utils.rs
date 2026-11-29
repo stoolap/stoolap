@@ -1597,6 +1597,20 @@ pub fn find_column_index(col_info: &(Option<String>, String), columns: &[String]
     None
 }
 
+/// The column `name`, spelled as a condition names it, found as
+/// [`find_column_index`] finds a join key: an exact name first, so a bare
+/// USING column is the merged one
+pub fn find_named_column(name: &str, columns: &[String]) -> Option<usize> {
+    let lower = name.to_lowercase();
+    let split =
+        split_qualified(&lower).map(|(qualifier, name)| (qualifier.to_string(), name.to_string()));
+    let named = match split {
+        Some((qualifier, name)) => (Some(qualifier), name),
+        None => (None, lower),
+    };
+    find_column_index(&named, columns)
+}
+
 // ============================================================================
 // Type Conversion Utilities
 // ============================================================================

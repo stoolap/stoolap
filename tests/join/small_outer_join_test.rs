@@ -351,12 +351,23 @@ mod counted {
             db.execute(&format!("INSERT INTO {table} VALUES (1, 1, 999)"), ())
                 .unwrap();
         }
-        // The first equality names two inner columns; the outer side is a
-        // join, so no left alias qualifies the outer column
-        let sql = "SELECT t.id FROM p JOIN q USING (k, v) JOIN t ON t.k = t.v AND t.k = p.k";
-        let (found, counts) = run(&db, sql);
-        assert_eq!(counts.narrowed, 0, "an unsure key narrowed: {sql}");
-        assert_eq!(found, same_as_control(&db, sql), "{sql}");
+        // The outer side is a join, so no left alias qualifies the outer
+        // column; an equality of two inner columns is no key, the one after
+        // it is
+        for (sql, narrowed) in [
+            (
+                "SELECT t.id FROM p JOIN q USING (k, v) JOIN t ON t.k = t.v AND t.v > p.k",
+                0,
+            ),
+            (
+                "SELECT t.id FROM p JOIN q USING (k, v) JOIN t ON t.k = t.v AND t.k = p.k",
+                1,
+            ),
+        ] {
+            let (found, counts) = run(&db, sql);
+            assert_eq!(counts.narrowed, narrowed, "{sql}");
+            assert_eq!(found, same_as_control(&db, sql), "{sql}");
+        }
         // An unqualified name the inner table also has is ambiguous
         let sql = "SELECT t.id FROM p JOIN q USING (k, v) JOIN t ON t.k = v";
         let err = db.query(sql, ()).map(|rows| rows.count()).unwrap_err();

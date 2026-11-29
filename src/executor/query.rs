@@ -740,11 +740,12 @@ use super::utils::{
     add_table_qualifier, bare_name, build_column_index_map, by_qualifier, collect_table_qualifiers,
     collect_unqualified_columns, column_kinds, combine_predicates_with_and, dummy_token, eq_folded,
     eq_folded_qualified, eq_names, expression_contains_aggregate, extract_and_conditions,
-    extract_base_column_name, extract_join_keys_and_residual, flatten_and_predicates,
-    flip_operator, for_each_qualified_star_column, get_table_alias_from_expr, index_join_residual,
-    infix_to_operator, item_name, may_key_on_expressions, needed_columns, order_by_names_an_alias,
-    qualified, qualified_index, shown_name, split_qualified, strip_table_qualifier,
-    substitute_filter_column, visit_column_refs, where_without_aggregates,
+    extract_base_column_name, extract_join_keys_and_residual, find_named_column,
+    flatten_and_predicates, flip_operator, for_each_qualified_star_column,
+    get_table_alias_from_expr, index_join_residual, infix_to_operator, item_name,
+    may_key_on_expressions, needed_columns, order_by_names_an_alias, qualified, qualified_index,
+    shown_name, split_qualified, strip_table_qualifier, substitute_filter_column,
+    visit_column_refs, where_without_aggregates,
 };
 use super::volatility::{expression_volatility, statement_constant};
 use super::window::WindowOutput;
@@ -4432,7 +4433,7 @@ impl Executor {
                         .collect(),
                 ),
             };
-            let left_key_idx = Self::find_column_index_by_name(&left_key_col, &left_cols);
+            let left_key_idx = find_named_column(&left_key_col, &left_cols);
             let join_key_values: Vec<Value> = if let Some(idx) = left_key_idx {
                 left_rows
                     .iter()
@@ -4636,22 +4637,18 @@ impl Executor {
                             } else {
                                 right_alias.as_deref().unwrap_or(&table_name)
                             };
-                            let mut inner_schema = None;
-                            let mut inner_type = |column: &str| {
-                                let schema = inner_schema.get_or_insert_with(|| {
-                                    let inner_expr = if swapped {
-                                        &join_source.left
-                                    } else {
-                                        &join_source.right
-                                    };
-                                    self.base_table_side_schema(inner_expr, CteNames::Context(ctx))
-                                });
-                                (schema.as_ref()).and_then(|s| s.get_column_type(bare_name(column)))
+                            let inner_schema = if swapped {
+                                left_schema.as_deref()
+                            } else {
+                                right_schema.as_deref()
+                            };
+                            let inner_type = |column: &str| {
+                                inner_schema.and_then(|s| s.get_column_type(bare_name(column)))
                             };
                             // A literal list for the IN list path: integer keys narrow
                             // any column, others only one of their own type, NaN none
                             let mut members_of = |(inner_col, outer_col): &(String, String)| {
-                                let idx = Self::find_column_index_by_name(outer_col, &columns)?;
+                                let idx = find_named_column(outer_col, &columns)?;
                                 let inner_type = inner_type(inner_col);
                                 let mut seen = ValueSet::default();
                                 let mut keys = Vec::new();

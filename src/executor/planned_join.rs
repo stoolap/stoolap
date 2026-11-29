@@ -264,7 +264,11 @@ impl Executor {
             (!qualified_by(outer, &inner_alias_lower))
                 .then(|| (bare_name(inner).to_string(), outer.clone()))
         };
-        let (inner_col, outer_col) = sides(pairs.first()?)?;
+        // The table opens only for a pair whose one side is its own
+        let sided: Vec<(String, String)> = pairs.iter().filter_map(sides).collect();
+        if sided.is_empty() {
+            return None;
+        }
         let txn = self.begin_transaction().ok()?;
         let table = txn
             .get_read_table_at(&table_name, None, TableUse::Read)
@@ -278,13 +282,11 @@ impl Executor {
             }
             None => !(schema.columns.iter()).any(|c| eq_names(&c.name_lower, outer_col)),
         };
-        if !outer_side(&outer_col) {
-            return None;
-        }
-        let keys = (pairs.iter())
-            .filter_map(sides)
+        // The probe takes the first pair that joins the two sides
+        let keys: Vec<(String, String)> = (sided.into_iter())
             .filter(|(_, outer)| outer_side(outer))
             .collect();
+        let (inner_col, outer_col) = keys.first()?.clone();
         let is_pk = schema
             .pk_column_index()
             .is_some_and(|pk| schema.columns[pk].name_lower == inner_col.to_lowercase());
