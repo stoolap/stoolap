@@ -4280,6 +4280,7 @@ impl Executor {
             rows_sides,
             blocks: statement_run.is_some(),
             ctes: CteNames::Context(ctx),
+            sides: block_sides.as_ref(),
         };
         let planned;
         let join_plan = match prepared {
@@ -10633,6 +10634,7 @@ impl Executor {
             rows_sides: rows,
             blocks,
             ctes: CteNames::Listed(&ctes),
+            sides: sides.as_ref(),
         };
         let Ok(plan) = self.plan_join(&shape) else {
             return JoinIndexUse::None;

@@ -49,6 +49,8 @@ pub(crate) struct JoinShape<'a> {
     /// Whether the statement's blocks run its subqueries
     pub blocks: bool,
     pub ctes: CteNames<'a>,
+    /// The sides' sources as the caller named them already, if it did
+    pub sides: Option<&'a JoinSides>,
 }
 
 impl Executor {
@@ -62,7 +64,7 @@ impl Executor {
             shape.condition,
             shape.join_type,
             shape.aliases,
-            (shape.rows_sides, None),
+            (shape.rows_sides, shape.sides),
         );
         let filters_have_subquery = !shape.blocks
             && [shape.filters[0], shape.filters[1], shape.cross_filter]
@@ -91,8 +93,8 @@ impl Executor {
 
     /// The probe each of the `sides` of a join on `condition` offers as the
     /// inner side of an index join, the right side's first; none for a side
-    /// read as rows. `named` are the sides' tables as EXPLAIN names them
-    /// without running anything; a run names them in its own context
+    /// read as rows. `named` are the sides' sources as the caller named them
+    /// already; without them a run names a joined side in its own context
     pub(crate) fn join_probes(
         &self,
         ctes: CteNames<'_>,
@@ -212,7 +214,7 @@ impl Executor {
     /// primary key, an index on the key column, or, when neither has it,
     /// the table's candidates for the key, which a run takes only where
     /// they pay. `sides` and `aliases` are the outer side's and the inner
-    /// side's, with the outer side's tables when EXPLAIN named them. Only
+    /// side's, with the outer side's sources when the caller named them. Only
     /// an INNER or LEFT join probes, with an equality between the sides
     fn index_probe(
         &self,
@@ -288,8 +290,8 @@ impl Executor {
             }
             None => !(schema.columns.iter()).any(|c| eq_names(&c.name_lower, outer_col)),
         };
-        // A joined outer side's tables, as EXPLAIN named them, else as a run
-        // names them without running a source
+        // A joined outer side's sources, as the caller named them, else as a
+        // run names them without running one
         let ran;
         let joined = matches!(outer_expr, Expression::JoinSource(_));
         let outer_named = match (outer_named, ctes) {
