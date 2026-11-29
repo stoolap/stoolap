@@ -3991,6 +3991,17 @@ thread_local! {
     static INDEX_JOIN_OUTER_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LIMIT_HASH_LEFT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LIMIT_HASH_BUILD_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LIMIT_HASH_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Key pairs this thread's streaming LIMIT joins built their hash tables
+/// on, so far
+pub fn limit_hash_keys() -> usize {
+    LIMIT_HASH_KEYS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn limit_hash_keyed(keys: usize) {
+    LIMIT_HASH_KEYS.with(|n| n.set(n.get() + keys));
 }
 
 /// Rows this thread's streaming LIMIT joins built their hash tables on, so far

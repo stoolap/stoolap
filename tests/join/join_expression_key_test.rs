@@ -236,3 +236,103 @@ fn a_sealed_side_matches_by_a_computed_key() {
     ]);
     assert_eq!(pairs(&db, sql), Ok(want));
 }
+
+/// A statement's rows as their columns' integers
+type Rows = Vec<Vec<Option<i64>>>;
+
+/// `pairs`, in order
+fn sorted(db: &Database, sql: &str) -> Result<Rows, String> {
+    pairs(db, sql).map(|mut found| {
+        found.sort();
+        found
+    })
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_key_computed_on_the_built_side_keys_a_limit_hash_join() {
+    use stoolap::test_failpoints::{
+        limit_hash_keys, limit_hash_left_builds, streaming_joins_streamed,
+    };
+    let db = open("expression_key_limit_keys");
+    let (one, two) = ([Some(1), Some(1)], [Some(2), Some(2)]);
+    let cases: [(&str, usize, Rows); 4] = [
+        (
+            "SELECT a.id, b.id FROM a JOIN b ON b.y = a.x * 2 WHERE a.id <= 2 LIMIT 10",
+            1,
+            rows(&[&one, &two]),
+        ),
+        (
+            "SELECT a.id, b.id FROM a JOIN b ON b.y = a.x * 2 AND b.t = a.s \
+             WHERE a.id <= 2 LIMIT 10",
+            2,
+            rows(&[&one, &two]),
+        ),
+        (
+            "SELECT a.id, b.id FROM a JOIN b ON b.y * 1 = a.x * 2 WHERE a.id <= 2 LIMIT 10",
+            0,
+            rows(&[&one, &two]),
+        ),
+        (
+            "SELECT a.id, b.id FROM a JOIN b ON b.t = a.x * 2 WHERE a.id <= 2 LIMIT 10",
+            0,
+            rows(&[&one, &[Some(2), Some(4)]]),
+        ),
+    ];
+    for (sql, keys, want) in cases {
+        let (streamed, left, keyed) = (
+            streaming_joins_streamed(),
+            limit_hash_left_builds(),
+            limit_hash_keys(),
+        );
+        assert_eq!(sorted(&db, sql), Ok(want), "{sql}");
+        assert_eq!(streaming_joins_streamed() - streamed, 1, "{sql} streams");
+        assert_eq!(limit_hash_left_builds() - left, 1, "{sql} builds on a");
+        assert_eq!(limit_hash_keys() - keyed, keys, "{sql} keys");
+    }
+}
+
+#[test]
+fn a_limit_join_on_a_computed_key_answers_as_its_condition() {
+    let db = open("expression_key_limit_answers");
+    let failing = "type error: cannot cast TEXT 'x' to INTEGER";
+    let cases: [(&str, Result<Rows, String>); 3] = [
+        (
+            "SELECT a.id, v.id FROM a JOIN (SELECT id, y FROM b) v ON v.y = a.x * 2 \
+             WHERE a.id <= 2 LIMIT 10",
+            Ok(rows(&[&[Some(1), Some(1)], &[Some(2), Some(2)]])),
+        ),
+        (
+            "SELECT a.id, b.id FROM a JOIN b ON b.y = CAST(a.s AS INTEGER) \
+             WHERE a.id <= 2 LIMIT 10",
+            Err(failing.to_string()),
+        ),
+        (
+            "SELECT a.id, b.id FROM a JOIN b ON b.y = CAST(a.s AS INTEGER) \
+             WHERE a.id IN (1, 3) LIMIT 10",
+            Ok(rows(&[&[Some(1), Some(1)], &[Some(3), Some(2)]])),
+        ),
+    ];
+    for (sql, want) in cases {
+        assert_eq!(sorted(&db, sql), want, "{sql}");
+    }
+    let stmt = db
+        .prepare("SELECT a.id, b.id FROM a JOIN b ON b.y = a.x * $1 WHERE a.id <= 2 LIMIT 10")
+        .unwrap();
+    for (factor, want) in [
+        (2, vec![(1, 1), (2, 2)]),
+        (3, vec![(2, 3)]),
+        (2, vec![(1, 1), (2, 2)]),
+    ] {
+        let mut got: Vec<(i64, i64)> = stmt
+            .query((factor,))
+            .unwrap()
+            .map(|row| {
+                let row = row.unwrap();
+                (row.get(0).unwrap(), row.get(1).unwrap())
+            })
+            .collect();
+        got.sort();
+        assert_eq!(got, want, "factor {factor}");
+    }
+}

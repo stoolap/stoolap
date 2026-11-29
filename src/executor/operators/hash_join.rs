@@ -496,7 +496,7 @@ impl<'a> HashJoinOperator<'a> {
         (left, right): (Option<ComputedKeys>, Option<ComputedKeys>),
     ) -> Self {
         if left.is_some() || right.is_some() {
-            debug_assert!(!self.is_self_join && self.hash_table.is_none());
+            debug_assert!(!self.is_self_join);
             self.computed = Some(Box::new(ComputedSides {
                 left,
                 right,

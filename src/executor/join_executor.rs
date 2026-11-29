@@ -99,7 +99,7 @@ use crate::executor::parallel::{
 };
 use crate::executor::prepared_join::{BuiltPrograms, Held, JoinProgramKey, PreparedJoin};
 use crate::executor::prepared_select::{JoinBlocks, PreparedRunner, SiteRunner};
-use crate::executor::utils::{column_kinds, join_keys, KeyPair};
+use crate::executor::utils::{bare_name, column_kinds, join_keys, KeyPair};
 use crate::functions::registry::global_registry;
 use crate::parser::ast::Expression;
 use crate::planner::join::{pair_method, PairMethod};
@@ -276,7 +276,20 @@ pub struct StreamingJoinRequest<'a> {
     pub prepared: Option<&'a PreparedJoin>,
     /// The statement's blocks and their run, when its ON holds a subquery
     pub(crate) blocks: Option<StatementRun<'a>>,
+    /// The join's analysis, with the build side key expression values the
+    /// pre-built hash table holds; None to analyze it with column keys
+    pub(crate) analysis: Option<Box<LimitPlan>>,
 }
+
+/// A LIMIT hash join's analysis, with the build side's key expression values
+pub(crate) type LimitPlan = (Held<JoinAnalysis>, Option<ComputedKeys>);
+
+/// A LIMIT hash join's build side: its rows, columns and table schema
+pub(crate) type BuildSide<'a> = (
+    &'a CompactArc<Vec<Row>>,
+    &'a [String],
+    Option<&'a CompactArc<Schema>>,
+);
 
 /// A join statement's blocks, rewritten with its ON, and this execution's
 /// one run of them
@@ -549,6 +562,109 @@ impl JoinExecutor {
             return Ok((method_of(&analysis), analysis, (None, None)));
         }
         Ok((method_of(&analysis), analysis, keys))
+    }
+
+    /// The analysis of a small LIMIT's hash join whose probe side streams,
+    /// and the build side's key expression values: a pair of a build side
+    /// expression and a probe column of a known type is a key, any other
+    /// expression pair stays in the residual
+    #[inline(never)]
+    pub(crate) fn limit_keys(
+        &self,
+        (build_rows, build_columns, build_schema): BuildSide<'_>,
+        (probe_columns, probe_schema): (&[String], Option<&CompactArc<Schema>>),
+        build_left: bool,
+        (condition, join_type): (&Expression, &str),
+        ctx: &ExecutionContext,
+        (prepared, blocks): (Option<&PreparedJoin>, Option<StatementRun<'_>>),
+    ) -> Result<LimitPlan> {
+        let build = (CompactArc::clone(build_rows), build_columns, build_schema);
+        let probe = (CompactArc::new(Vec::new()), probe_columns, probe_schema);
+        let (left, right) = match build_left {
+            true => (build, probe),
+            false => (probe, build),
+        };
+        let request = &JoinRequest {
+            left_rows: left.0,
+            right_rows: right.0,
+            left_columns: left.1,
+            right_columns: right.1,
+            condition: Some(condition),
+            join_type,
+            limit: None,
+            ctx,
+            left_schema: left.2.cloned(),
+            right_schema: right.2.cloned(),
+            prepared,
+            blocks,
+        };
+        let analysis_of = |kept_out: &[KeyPair], expressions: bool| {
+            self.analysis_of(
+                request.prepared,
+                request.left_columns,
+                request.right_columns,
+                request.condition,
+                request.join_type,
+                (kept_out, expressions),
+                request.blocks,
+            )
+        };
+        let mut analysis = analysis_of(&[], true);
+        if analysis.key_conjuncts().is_empty() {
+            return Ok((analysis, None));
+        }
+        let mut kept_out = Self::streamed_expressions(request, &analysis, build_left);
+        for _ in 0..2 {
+            if !kept_out.is_empty() {
+                analysis = analysis_of(&kept_out, true);
+            }
+            if analysis.key_conjuncts().is_empty() {
+                break;
+            }
+            let ((left, right), refused) = self.key_pass(request, &analysis)?;
+            if refused.is_empty() {
+                let keys = match build_left {
+                    true => left,
+                    false => right,
+                };
+                return Ok((analysis, keys));
+            }
+            kept_out.extend(refused.into_iter().map(KeyPair::Expressions));
+        }
+        Ok((analysis_of(&[], false), None))
+    }
+
+    /// The expression pairs a streamed probe side cannot key on: its side an
+    /// expression, or a column of no type its schema names
+    fn streamed_expressions(
+        request: &JoinRequest<'_>,
+        analysis: &JoinAnalysis,
+        build_left: bool,
+    ) -> Vec<KeyPair> {
+        let (left_width, right_width) = (request.left_columns.len(), request.right_columns.len());
+        let (left_exprs, right_exprs) = &analysis.key_expressions;
+        let (probe_columns, probe_schema) = match build_left {
+            true => (request.right_columns, request.right_schema.as_deref()),
+            false => (request.left_columns, request.left_schema.as_deref()),
+        };
+        analysis
+            .left_key_indices
+            .iter()
+            .zip(&analysis.right_key_indices)
+            .filter_map(|(&l, &r)| {
+                let at = match (l.checked_sub(left_width), r.checked_sub(right_width)) {
+                    (Some(slot), _) => left_exprs[slot].0,
+                    (None, Some(slot)) => right_exprs[slot].0,
+                    (None, None) => return None,
+                };
+                let probe = probe_columns.get(if build_left { r } else { l });
+                let typed = probe
+                    .zip(probe_schema)
+                    .and_then(|(column, schema)| schema.get_column_type(bare_name(column)))
+                    .is_some();
+                (!typed).then_some(KeyPair::Expressions(at))
+            })
+            .collect()
     }
 
     /// The column key pairs that can meet as a TEXT the comparison reads as
@@ -844,16 +960,22 @@ impl JoinExecutor {
         let mut all_columns = left_columns.clone();
         all_columns.extend(right_columns.iter().cloned());
 
-        // Analyze the join condition, its keys plain columns
-        let analysis = self.analysis_of(
-            request.prepared,
-            &left_columns,
-            &right_columns,
-            request.condition,
-            request.join_type,
-            (&[], false),
-            request.blocks,
-        );
+        // The analysis the caller planned, else one with plain column keys
+        let (analysis, computed) = match request.analysis {
+            Some(planned) => *planned,
+            None => (
+                self.analysis_of(
+                    request.prepared,
+                    &left_columns,
+                    &right_columns,
+                    request.condition,
+                    request.join_type,
+                    (&[], false),
+                    request.blocks,
+                ),
+                None,
+            ),
+        };
 
         // Probe side is already a streaming operator
         let probe_op = request.probe_source;
@@ -910,6 +1032,12 @@ impl JoinExecutor {
         join_op = join_op.with_deadline(request.ctx.deadline_of_call());
         if let Some(build) = request.cross_key {
             join_op = join_op.with_cross_key(build);
+        }
+        if let Some(keys) = computed {
+            join_op = join_op.with_computed_keys(match request.build_is_left {
+                true => (Some(keys), None),
+                false => (None, Some(keys)),
+            });
         }
 
         // Compile the non-equality part of the ON clause

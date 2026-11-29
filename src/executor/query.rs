@@ -707,9 +707,9 @@ use super::expression::SubqueryExecutor;
 use super::expression::{
     CompileContext, ExecuteContext, ExprCompiler, ExprVM, JoinFilter, RowFilter, SharedProgram,
 };
-use super::hash_table::JoinHashTable;
+use super::hash_table::{computed_read, JoinHashTable};
 use super::join_executor::{
-    join_part_rows, JoinExecutor, JoinPath, JoinRows, JoinStream, StatementRun,
+    join_part_rows, JoinExecutor, JoinPath, JoinRows, JoinStream, LimitPlan, StatementRun,
     StreamingJoinRequest,
 };
 use super::operator::{Operator, QueryResultOperator};
@@ -742,9 +742,9 @@ use super::utils::{
     eq_folded_qualified, eq_names, expression_contains_aggregate, extract_and_conditions,
     extract_base_column_name, extract_join_keys_and_residual, flatten_and_predicates,
     flip_operator, for_each_qualified_star_column, get_table_alias_from_expr, index_join_residual,
-    infix_to_operator, item_name, needed_columns, order_by_names_an_alias, qualified,
-    qualified_index, shown_name, split_qualified, strip_table_qualifier, substitute_filter_column,
-    visit_column_refs, where_without_aggregates,
+    infix_to_operator, item_name, may_key_on_expressions, needed_columns, order_by_names_an_alias,
+    qualified, qualified_index, shown_name, split_qualified, strip_table_qualifier,
+    substitute_filter_column, visit_column_refs, where_without_aggregates,
 };
 use super::volatility::{expression_volatility, statement_constant};
 use super::window::WindowOutput;
@@ -5633,6 +5633,24 @@ impl Executor {
                 let build_schema = self.base_table_side_schema(build_expr, CteNames::Context(ctx));
                 let probe_schema = self.base_table_side_schema(probe_expr, CteNames::Context(ctx));
 
+                // A build side key expression that meets a probe column joins
+                // the hash keys, computed once per build row
+                let mut limit_plan = match on_condition {
+                    Some(cond) if may_key_on_expressions(cond) => {
+                        Some(Box::new(JoinExecutor::new().limit_keys(
+                            (&build_rows, &build_cols, build_schema.as_ref()),
+                            (&probe_cols, probe_schema.as_ref()),
+                            build_is_left,
+                            (cond, &join_type),
+                            ctx,
+                            (prepared, statement_run),
+                        )?))
+                    }
+                    _ => None,
+                };
+                let keyed =
+                    |plan: &Option<Box<LimitPlan>>| matches!(plan.as_deref(), Some((_, Some(_))));
+
                 // Skip bloom filter for small LIMIT queries - the overhead of building
                 // a bloom filter for thousands of rows isn't worth it when we only
                 // need a few results. With streaming + early termination, we don't
@@ -5659,7 +5677,7 @@ impl Executor {
                         .is_some()
                 };
                 let one_key_built = match build_key_indices.as_slice() {
-                    &[build_idx] if !typed(build_idx) => {
+                    &[build_idx] if !keyed(&limit_plan) && !typed(build_idx) => {
                         let mut builder = wants_bloom.then(new_bloom);
                         let (table, kinds) =
                             JoinHashTable::build_one_key(&build_rows, build_idx, builder.as_mut());
@@ -5696,6 +5714,9 @@ impl Executor {
                         _ => {}
                     }
                 }
+                if (cross_key.is_some() || unverified) && keyed(&limit_plan) {
+                    limit_plan = None;
+                }
                 if unverified {
                     let probe_rows =
                         Self::materialize_result_arc(probe_result, ctx.deadline_of_call())?;
@@ -5715,7 +5736,17 @@ impl Executor {
                 // A probe key the comparison reads as another type would miss
                 // a bloom filter of the build keys as they are
                 let (bloom_filter, pre_built_hash_table) =
-                    if let Some((table, builder, _)) = one_key_built {
+                    if let Some((analysis, Some(keys))) = limit_plan.as_deref() {
+                        let build_keys = match build_is_left {
+                            true => &analysis.left_key_indices,
+                            false => &analysis.right_key_indices,
+                        };
+                        let read = computed_read(Some(keys));
+                        (
+                            None,
+                            Some(JoinHashTable::build_read(&build_rows, build_keys, &read)),
+                        )
+                    } else if let Some((table, builder, _)) = one_key_built {
                         let bloom = builder
                             .filter(|_| cross_key.is_none())
                             .map(BloomFilterBuilder::build)
@@ -5749,6 +5780,12 @@ impl Executor {
                     _ => probe_source,
                 };
 
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::limit_hash_keyed(match limit_plan.as_deref() {
+                    Some((analysis, Some(_))) => analysis.left_key_indices.len(),
+                    _ => build_key_indices.len(),
+                });
+
                 // Execute streaming hash join
                 let join_executor = JoinExecutor::new();
                 let streaming_request = StreamingJoinRequest {
@@ -5765,6 +5802,7 @@ impl Executor {
                     cross_key,
                     prepared,
                     blocks: statement_run,
+                    analysis: limit_plan,
                 };
 
                 #[cfg(any(test, feature = "test-failpoints"))]
