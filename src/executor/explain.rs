@@ -32,7 +32,7 @@ use super::operators::index_nested_loop::IndexLookupStrategy;
 use super::planned_dml::DmlStatement;
 use super::planned_join::pick_index_join_side;
 use super::prepared_join::JoinSides;
-use super::prepared_select::{explain_held_blocks, OutOfFamily};
+use super::prepared_select::{explain_held_blocks, returning_values, OutOfFamily};
 use super::pushdown;
 use super::query::{split_join_where, CteNames, JoinIndexUse, SplitSide};
 use super::query_cache::NestedPlan;
@@ -102,7 +102,7 @@ impl Executor {
             };
             let mut lines = planned.unwrap_or_else(|| {
                 let mut lines = Vec::new();
-                self.explain_statement(explain_stmt, &mut lines, 0);
+                self.explain_statement(explain_stmt, &mut lines, 0, ctx);
                 lines
             });
             note_order(&mut lines, ordered);
@@ -199,24 +199,97 @@ impl Executor {
         Ok(Box::new(ExecutorResult::new(columns, rows)))
     }
 
+    /// The table `name` names and the index plan the rule decides for the
+    /// part of `where_clause` the storage layer takes, with `ctx`'s
+    /// parameters bound as a run binds them; None when the table cannot be read
+    fn table_read(
+        &self,
+        name: &str,
+        where_clause: Option<&Expression>,
+        ctx: &ExecutionContext,
+    ) -> Option<(String, ScanChoice)> {
+        let tx = self.begin_transaction().ok()?;
+        let table = tx.get_read_table_at(name, None, TableUse::Read).ok()?;
+        let storage_expr =
+            where_clause.and_then(|w| pushdown::try_pushdown(w, table.schema(), Some(ctx)).0);
+        let choice = match storage_expr.as_deref().and_then(|e| table.index_plan(e)) {
+            Some(plan) => ScanChoice::Index(plan, Weak::new()),
+            None => ScanChoice::Seq,
+        };
+        Some((table.schema().table_name.clone(), choice))
+    }
+
+    /// The rows an UPDATE or DELETE reads, shown as a SELECT of its WHERE
+    /// shows its read: the read a run of the prepared family decides, else
+    /// the index the rule decides, else the scan
+    fn explain_write_read(
+        &self,
+        stmt: DmlStatement<'_>,
+        prefix: &str,
+        lines: &mut Vec<String>,
+        ctx: &ExecutionContext,
+    ) {
+        let (table, scope, where_clause, others): (_, _, _, Vec<&Expression>) = match stmt {
+            DmlStatement::Update(update) => (
+                &update.table_name.value,
+                (update.table_name.value_lower.as_str(), update.with.as_ref()),
+                update.where_clause.as_deref(),
+                (update.updates.values())
+                    .chain(returning_values(&update.returning))
+                    .collect(),
+            ),
+            DmlStatement::Delete(delete) => (
+                &delete.table_name.value,
+                (
+                    (delete.alias.as_ref()).map_or(delete.table_name.value_lower.as_str(), |a| {
+                        a.value_lower.as_str()
+                    }),
+                    delete.with.as_ref(),
+                ),
+                delete.where_clause.as_deref(),
+                returning_values(&delete.returning).collect(),
+            ),
+        };
+        let (scope, with) = scope;
+        let prepared =
+            where_clause.and_then(|w| self.prepared_dml_read(ctx, (table, scope, with), w, others));
+        let (table, choice) = match prepared {
+            Some((table, Some(choice))) => (table, choice),
+            // A run picks its read once the sets its blocks give are known
+            Some((table, None)) => {
+                let w = where_clause.map(|w| format!(" {w}")).unwrap_or_default();
+                lines.push(format!("{prefix}  Scan {table}{w}"));
+                lines.push(format!("{prefix}    read chosen per run, over its sets"));
+                return;
+            }
+            None => self
+                .table_read(table, where_clause, ctx)
+                .unwrap_or_else(|| (table.to_string(), ScanChoice::Seq)),
+        };
+        for line in choice.explain(&table, where_clause) {
+            lines.push(format!("{prefix}  {line}"));
+        }
+    }
+
     /// Generate EXPLAIN output for a statement
     pub(super) fn explain_statement(
         &self,
         stmt: &Statement,
         lines: &mut Vec<String>,
         indent: usize,
+        ctx: &ExecutionContext,
     ) {
         let prefix = "  ".repeat(indent);
 
         match stmt {
             Statement::Select(select) => {
-                self.explain_select(select, lines, indent, true);
+                self.explain_select(select, lines, indent, true, ctx);
             }
             Statement::Insert(insert) => {
                 lines.push(format!("{}INSERT INTO {}", prefix, insert.table_name));
                 if let Some(ref select) = insert.select {
                     lines.push(format!("{}  Source:", prefix));
-                    self.explain_select(select, lines, indent + 2, true);
+                    self.explain_select(select, lines, indent + 2, true, ctx);
                 } else {
                     lines.push(format!(
                         "{}  Values: {} row(s)",
@@ -232,15 +305,11 @@ impl Executor {
                     prefix,
                     update.updates.len()
                 ));
-                if let Some(ref where_clause) = update.where_clause {
-                    lines.push(format!("{}  Filter: {}", prefix, where_clause));
-                }
+                self.explain_write_read(DmlStatement::Update(update), &prefix, lines, ctx);
             }
             Statement::Delete(delete) => {
                 lines.push(format!("{}DELETE FROM {}", prefix, delete.table_name));
-                if let Some(ref where_clause) = delete.where_clause {
-                    lines.push(format!("{}  Filter: {}", prefix, where_clause));
-                }
+                self.explain_write_read(DmlStatement::Delete(delete), &prefix, lines, ctx);
             }
             _ => {
                 lines.push(format!("{}Statement: {}", prefix, stmt));
@@ -304,6 +373,7 @@ impl Executor {
         lines: &mut Vec<String>,
         indent: usize,
         own: bool,
+        ctx: &ExecutionContext,
     ) {
         let prefix = "  ".repeat(indent);
 
@@ -378,6 +448,7 @@ impl Executor {
                 self.join_index_use(select, self.join_runs_blocks(select, own)),
                 &cte_names(select),
                 (from_plan, select.with.as_ref()),
+                ctx,
             );
         }
 
@@ -412,7 +483,7 @@ impl Executor {
         if !select.set_operations.is_empty() {
             for set_op in &select.set_operations {
                 lines.push(format!("{}  {}", prefix, set_op.operation));
-                self.explain_select(&set_op.right, lines, indent + 2, own);
+                self.explain_select(&set_op.right, lines, indent + 2, own, ctx);
             }
         }
     }
@@ -429,8 +500,18 @@ impl Executor {
         index_use: JoinIndexUse,
         ctes: &[String],
         plans: (bool, Option<&WithClause>),
+        ctx: &ExecutionContext,
     ) {
-        self.explain_table_expr_inner(expr, where_clause, lines, indent, index_use, ctes, plans)
+        self.explain_table_expr_inner(
+            expr,
+            where_clause,
+            lines,
+            indent,
+            index_use,
+            ctes,
+            plans,
+            ctx,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -443,38 +524,23 @@ impl Executor {
         index_use: JoinIndexUse,
         ctes: &[String],
         (from_plan, with): (bool, Option<&WithClause>),
+        ctx: &ExecutionContext,
     ) {
         let prefix = "  ".repeat(indent);
 
         match expr {
             Expression::TableSource(simple) => {
-                // Try to get the table and analyze access plan
-                if let Ok(tx) = self.begin_transaction()
-                    && let Ok(table) =
-                        tx.get_read_table_at(&simple.name.value, None, TableUse::Read)
-                {
-                    // Build storage expression from WHERE clause for analysis
-                    let storage_expr = if let Some(where_expr) = where_clause {
-                        let schema = table.schema();
-                        let (expr, _) = pushdown::try_pushdown(where_expr, schema, None);
-                        expr
-                    } else {
-                        None
-                    };
-
-                    // The access the rule decides, shown as the runner shows it
-                    let plan = storage_expr.as_deref().and_then(|e| table.index_plan(e));
-                    let table = table.schema().table_name.clone();
-                    let plan_str = match plan {
-                        Some(plan) => ScanChoice::Index(plan, Weak::new())
-                            .explain(&table, where_clause)
-                            .join("\n"),
+                // The access the rule decides, shown as the runner shows it
+                let read = self.table_read(&simple.name.value, where_clause, ctx);
+                if let Some((table, choice)) = read {
+                    let plan_str = match choice {
                         // For SeqScan, use the AST expression's Display format instead of storage expr Debug
-                        None => ScanPlan::SeqScan {
+                        ScanChoice::Seq => ScanPlan::SeqScan {
                             table,
                             filter: where_clause.map(|w| format!("{}", w)),
                         }
                         .to_string(),
+                        choice => choice.explain(&table, where_clause).join("\n"),
                     };
 
                     // Format the scan plan with indentation
@@ -513,7 +579,7 @@ impl Executor {
                 if let Some(wc) = where_clause {
                     lines.push(format!("{}     Filter: {}", prefix, wc));
                 }
-                self.explain_select(&subquery.subquery, lines, indent + 1, from_plan);
+                self.explain_select(&subquery.subquery, lines, indent + 1, from_plan, ctx);
             }
             Expression::JoinSource(join) => {
                 let sides = self.unrun_join_sides(join, with);
@@ -591,6 +657,7 @@ impl Executor {
                     index_use,
                     ctes,
                     (from_plan, with),
+                    ctx,
                 );
                 self.explain_table_expr_inner(
                     &join.right,
@@ -600,6 +667,7 @@ impl Executor {
                     index_use,
                     ctes,
                     (from_plan, with),
+                    ctx,
                 );
             }
             Expression::FunctionTableSource(fs) => {

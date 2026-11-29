@@ -114,10 +114,12 @@ Update users SET email = 'new@example.com'
     PkKey
 ```
 
-Any other UPDATE or DELETE shows its clauses:
+Any other UPDATE or DELETE shows the rows it reads as a SELECT of its WHERE shows them: a primary key range or IN list, or an index, under an `IndexScan` line, else a `SeqScan`. A parameter counts as the value it is bound to, as in a run, except a LIKE pattern: `name LIKE $1` shows the index's prefix read even when the bound pattern starts with `%`, which the run reads by a scan; the `Paths:` line of EXPLAIN ANALYZE shows the read the run took. A WHERE whose subquery gives the keys shows `Scan` and `read chosen per run, over its sets`, as a SELECT does: each run picks its read once the subquery's rows are known. Every row it reads is judged by the whole WHERE, sealed rows included:
 
 ```sql
 EXPLAIN UPDATE users SET name = 'x' WHERE email = 'a';
+EXPLAIN DELETE FROM users WHERE id BETWEEN 10 AND 20;
+EXPLAIN DELETE FROM users WHERE name = 'x';
 ```
 
 Output:
@@ -126,7 +128,15 @@ plan
 ----
 UPDATE users
   Set: 1 column(s)
-  Filter: (email = 'a')
+  IndexScan users (email = 'a')
+    Index unique_users_email (email =)
+
+DELETE FROM users
+  IndexScan users id BETWEEN 10 AND 20
+    Index __pk_users_id (id range)
+
+DELETE FROM users
+  SeqScan users (name = 'x')
 ```
 
 ### Index Scan

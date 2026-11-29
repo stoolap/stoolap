@@ -200,6 +200,83 @@ struct SideAsk {
 /// counts first
 type SideAsks = smallvec::SmallVec<[SideAsk; 2]>;
 
+/// What a filter's comparisons ask of every volume, prepared once per read
+struct ReachAsks<'a> {
+    comparisons: &'a [(&'a str, crate::core::Operator, &'a Value)],
+    bloom_hashes: Vec<Option<u64>>,
+    sides: SideAsks,
+    unique_keys: Vec<UniqueKey<'a>>,
+}
+
+/// The rows of one volume a filter can match, decided before its data is
+/// read: a built unique index's positions, else the range zone maps and an
+/// equality on a sorted column leave, walked through the side file when it
+/// counts fewer rows
+struct VolumeReach {
+    start: usize,
+    end: usize,
+    walk: Option<Box<super::secondary::SidePlan>>,
+    positions: Option<Vec<usize>>,
+}
+
+impl VolumeReach {
+    /// Calls `each` with every position the reach names: its positions, its
+    /// opened `walk`'s, or those of `range` when it has neither
+    fn each_position(
+        &self,
+        walk: Option<super::secondary::SideWalk>,
+        range: (usize, usize),
+        each: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(positions) = &self.positions {
+            return positions.iter().try_for_each(|&i| each(i));
+        }
+        if let Some(mut walk) = walk {
+            while let Some(i) = walk.next_position().map_err(side_read_failed)? {
+                each(i)?;
+            }
+            return Ok(());
+        }
+        (range.0..range.1).try_for_each(each)
+    }
+}
+
+/// Which sealed rows of a walk the hot store decides: every hot id gathered
+/// once, or each row asked as the walk meets it
+enum HotDecides {
+    Gathered(KeySet<i64>),
+    ByRow,
+}
+
+/// A walk naming fewer sealed rows than the hot rows over this asks each
+/// row of the hot store instead of gathering every hot id
+const HOT_BY_ROW_SHARE: usize = 8;
+
+/// A volume a walk reaches, loaded, with the range its reach reads once loaded
+struct WalkVolume<'v> {
+    seg_id: u64,
+    cs: &'v super::manifest::ColdSegment,
+    vol: Arc<FrozenVolume>,
+    reach: VolumeReach,
+    range: (usize, usize),
+}
+
+impl WalkVolume<'_> {
+    /// The rows the reach names, its loaded range's when it names no positions
+    fn candidates(&self) -> usize {
+        match (&self.reach.positions, &self.reach.walk) {
+            (Some(positions), _) => positions.len(),
+            (None, Some(walk)) => usize::try_from(walk.candidates()).unwrap_or(usize::MAX),
+            (None, None) => self.range.1 - self.range.0,
+        }
+    }
+}
+
+#[cold]
+fn side_read_failed(error: std::io::Error) -> crate::core::Error {
+    crate::core::Error::internal(format!("side index read failed: {error}"))
+}
+
 /// A visit of each side index definition a table holds
 type SideDefs<'a> = &'a dyn Fn(&mut dyn FnMut(SideIndexDef));
 
@@ -938,35 +1015,16 @@ impl SegmentedTable {
             let comparisons = where_expr
                 .map(|e| e.collect_comparisons())
                 .unwrap_or_default();
-            let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
-            let asks = self.side_asks(&comparisons);
-            let unique_keys = self.unique_keys_for(&comparisons)?;
+            let asks = self.reach_asks(&comparisons)?;
 
             'outer: for (seg_id, cs) in view.volumes() {
                 let vol = &cs.volume;
-                // Zone-map pruning: skip entire volume if no rows can match.
-                let pruned = if !comparisons.is_empty() {
-                    let (skip, _, _) =
-                        Self::prune_volume(vol, &cs.mapping, &comparisons, &bloom_hashes)?;
-                    skip
-                } else {
-                    false
-                };
-
-                if pruned {
+                // The rows a read of the filter reads, decided before the
+                // volume's data is touched
+                let Some(reach) = self.volume_reach(cs, &asks)? else {
                     continue;
-                }
-                // A built unique index, then the side file, are probed before
-                // the volume's data is touched
-                let (mut walk, positions) = match self.unique_decision(cs, &unique_keys) {
-                    UniqueDecision::Empty => continue,
-                    UniqueDecision::Positions(positions) => (None, Some(positions)),
-                    UniqueDecision::Pass => match self.side_decision(cs, &asks)? {
-                        SideDecision::Empty => continue,
-                        SideDecision::Walk(plan) => (start_walk(&plan)?, None),
-                        SideDecision::Scan => (None, None),
-                    },
                 };
+                let mut walk = reach.walk.as_deref().map(start_walk).transpose()?.flatten();
 
                 // Load cold volume on demand after pruning.
                 let loaded;
@@ -984,22 +1042,27 @@ impl SegmentedTable {
                     vol
                 };
 
+                let walking = walk.is_some();
+                let Some((start, end)) = Self::reach_range(cs, vol, (&reach, walking), &asks)?
+                else {
+                    continue;
+                };
+                let positions = reach.positions;
                 let mut reader = super::writer::RowReader::new(Arc::clone(vol));
                 let row_ids = vol.row_ids()?;
                 let indexed = walk.is_some();
                 let mut served = 0u64;
-                let mut plain = 0usize;
-                // The walk or the positions name the rows; else every position in turn
+                let (mut listed, mut plain) = (0usize, start);
+                // The walk or the positions name the rows; else every position
+                // of the range in turn
                 let mut next_position = move || -> Result<Option<usize>> {
                     if let Some(walk) = walk.as_mut() {
-                        walk.next_position().map_err(|error| {
-                            crate::core::Error::internal(format!("side index read failed: {error}"))
-                        })
+                        walk.next_position().map_err(side_read_failed)
                     } else if let Some(positions) = positions.as_ref() {
-                        let next = positions.get(plain).copied();
-                        plain += 1;
+                        let next = positions.get(listed).copied();
+                        listed += 1;
                         Ok(next)
-                    } else if plain < row_ids.len() {
+                    } else if plain < end {
                         plain += 1;
                         Ok(Some(plain - 1))
                     } else {
@@ -1967,9 +2030,118 @@ impl SegmentedTable {
         hot_skip: &KeySet<i64>,
         cut: &CommitCut,
     ) -> bool {
-        cs.is_visible(i)
-            && !self.is_row_tombstoned(tombstones, row_id, cut)
-            && !hot_skip.contains(&row_id)
+        self.cold_row_live(cs, i, row_id, tombstones, cut) && !hot_skip.contains(&row_id)
+    }
+
+    /// Whether the sealed row at position `i` of `cs` is live in its volume
+    /// and not tombstoned for this handle's reads at `cut`
+    #[inline(always)]
+    fn cold_row_live(
+        &self,
+        cs: &super::manifest::ColdSegment,
+        i: usize,
+        row_id: i64,
+        tombstones: &KeyMap<i64, u64>,
+        cut: &CommitCut,
+    ) -> bool {
+        cs.is_visible(i) && !self.is_row_tombstoned(tombstones, row_id, cut)
+    }
+
+    /// [`Self::shows_cold_row`] with the hot store's part asked as `decides`
+    /// answers it
+    fn shows_cold_row_by(
+        &self,
+        cs: &super::manifest::ColdSegment,
+        (i, row_id): (usize, i64),
+        tombstones: &KeyMap<i64, u64>,
+        decides: &HotDecides,
+        cut: &CommitCut,
+    ) -> Result<bool> {
+        Ok(match decides {
+            HotDecides::Gathered(hot_skip) => {
+                self.shows_cold_row(cs, i, row_id, tombstones, hot_skip, cut)
+            }
+            HotDecides::ByRow => {
+                self.cold_row_live(cs, i, row_id, tombstones, cut)
+                    && !self.hot.has_decided_row(row_id)?
+                    && !self
+                        .segment_mgr
+                        .is_pending_tombstone(self.pending(), row_id)
+            }
+        })
+    }
+
+    /// The volumes of `volumes` a walk has not walked whole yet that `asks`
+    /// reach, each loaded with the rows its reach names, a cold one through
+    /// `snap`'s captured owner; `deadline` is checked before each volume
+    fn walk_reaches<'v>(
+        &self,
+        snap: &super::manifest::StatementSnapshot,
+        volumes: &'v [(u64, super::manifest::ColdSegment)],
+        seen: &KeySet<u64>,
+        asks: &ReachAsks<'_>,
+        deadline: Deadline,
+    ) -> Result<Vec<WalkVolume<'v>>> {
+        let mut reaches = Vec::new();
+        for (seg_id, cs) in volumes {
+            deadline.check()?;
+            if seen.contains(seg_id) {
+                continue;
+            }
+            let Some(reach) = self.volume_reach(cs, asks)? else {
+                continue;
+            };
+            let vol = snap.volume(&self.segment_mgr, *seg_id, cs)?;
+            if let Some(range) = Self::reach_range(cs, &vol, (&reach, false), asks)? {
+                let seg_id = *seg_id;
+                reaches.push(WalkVolume {
+                    seg_id,
+                    cs,
+                    vol,
+                    reach,
+                    range,
+                });
+            }
+        }
+        Ok(reaches)
+    }
+
+    /// The side walk `reached` names, opened, with `left`, the rows the
+    /// volumes not walked yet name, taken past it. A refused reader leaves
+    /// its range to walk instead, so a walk asking row by row decides again
+    /// over that range and the volumes after it
+    fn open_walk(
+        &self,
+        reached: &WalkVolume<'_>,
+        left: &mut usize,
+        decides: &mut HotDecides,
+    ) -> Result<Option<super::secondary::SideWalk>> {
+        *left = left.saturating_sub(reached.candidates());
+        let Some(plan) = reached.reach.walk.as_deref() else {
+            return Ok(None);
+        };
+        let walk = start_walk(plan)?;
+        if walk.is_none() && matches!(decides, HotDecides::ByRow) {
+            *decides = self.hot_decides(*left + (reached.range.1 - reached.range.0));
+        }
+        Ok(walk)
+    }
+
+    /// How a walk naming about `candidates` sealed rows learns which of them
+    /// the hot store decides: each asked as a walk by ids asks it, when they
+    /// are few beside the hot rows, else every hot id gathered once
+    fn hot_decides(&self, candidates: usize) -> HotDecides {
+        if candidates.saturating_mul(HOT_BY_ROW_SHARE) < self.hot.row_count_hint() {
+            return HotDecides::ByRow;
+        }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::hot_ids_gathered_for_write();
+        let mut hot_skip: KeySet<i64> =
+            KeySet::with_capacity_and_hasher(10_000, Default::default());
+        self.hot.collect_hot_row_ids_into(&mut hot_skip);
+        self.segment_mgr
+            .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+        HotDecides::Gathered(hot_skip)
     }
 
     /// One round of `get_active_row_ids` across seals: the ids this handle
@@ -2581,6 +2753,35 @@ impl SegmentedTable {
         ))
     }
 
+    /// The keys a primary key equality, or a primary key IN list, among the
+    /// conjuncts of `where_expr` names, when `access` reads the rows by them
+    /// and the table holds volumes to find them in
+    fn named_keys(
+        &self,
+        access: ScanAccess<'_>,
+        where_expr: Option<&dyn Expression>,
+    ) -> Option<crate::core::RowIdVec> {
+        use crate::storage::mvcc::table::{pk_conjunct_id, pk_list_ids};
+        let expr = where_expr?;
+        if !self.segment_mgr.has_segments() {
+            return None;
+        }
+        let schema = self.hot.schema();
+        match access {
+            ScanAccess::Index(IndexPlan::Key) => pk_conjunct_id(expr, schema).map(|id| {
+                let mut ids = crate::core::RowIdVec::new();
+                ids.push(id);
+                ids
+            }),
+            ScanAccess::Index(IndexPlan::Keys) => {
+                let mut scope = smallvec::SmallVec::new();
+                index_plan::conjuncts(expr, schema, &mut scope);
+                pk_list_ids(&scope, schema)
+            }
+            _ => None,
+        }
+    }
+
     /// Prepares the cold rows an UPDATE changes outside the seal fence and
     /// returns the fence once neither a seal nor any publication moved the
     /// volumes since; each round walks only the volumes the snapshot gained,
@@ -2616,7 +2817,7 @@ impl SegmentedTable {
             .filter(|_| ids.is_none())
             .map(|e| e.collect_comparisons())
             .unwrap_or_default();
-        let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
+        let asks = self.reach_asks(&comparisons)?;
         let mut prep = ColdPrepare::default();
         let held = self.cold_rounds(mgr, &mut |snap, cut, round, settled| {
             prep.hot_ids.clear();
@@ -2625,17 +2826,11 @@ impl SegmentedTable {
             }
             match ids {
                 Some(ids) => {
-                    self.prepare_cold_rows_by_id(snap, cut, ids, where_expr, setter, &mut prep)?
+                    let by_ids = (ids, where_expr, deadline);
+                    self.prepare_cold_rows_by_id(snap, cut, by_ids, setter, &mut prep)?
                 }
                 None => self.prepare_cold_rows_where(
-                    snap,
-                    cut,
-                    where_expr,
-                    &comparisons,
-                    &bloom_hashes,
-                    setter,
-                    &mut prep,
-                    deadline,
+                    snap, cut, where_expr, &asks, setter, &mut prep, deadline,
                 )?,
             }
             // A volume registered at a settled generation is walked whole;
@@ -2762,19 +2957,19 @@ impl SegmentedTable {
     }
 
     /// One round over the rows named that no round set yet and `where_expr`
-    /// passes
+    /// passes, each id charged against `deadline`
     fn prepare_cold_rows_by_id(
         &self,
         snap: &super::manifest::StatementSnapshot,
         cut: &CommitCut,
-        ids: &[i64],
-        where_expr: Option<&dyn Expression>,
+        (ids, where_expr, deadline): (&[i64], Option<&dyn Expression>, Deadline),
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
         prep: &mut ColdPrepare,
     ) -> Result<()> {
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
         let mut cached: Option<(super::writer::RowReader, super::writer::ColumnMapping)> = None;
         for &row_id in ids {
+            deadline.charge(DeadlineSite::StorageUpdate, 1)?;
             // A row an earlier round ran the setter on is never set again; a
             // changed one that left the volumes is refused by revalidation
             if prep.visited.contains_key(&row_id) {
@@ -2819,40 +3014,40 @@ impl SegmentedTable {
         snap: &super::manifest::StatementSnapshot,
         cut: &CommitCut,
         where_expr: Option<&dyn Expression>,
-        comparisons: &[(&str, crate::core::Operator, &Value)],
-        bloom_hashes: &[Option<u64>],
+        asks: &ReachAsks<'_>,
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
         prep: &mut ColdPrepare,
         deadline: Deadline,
     ) -> Result<()> {
         let tombstones_arc = Arc::clone(&snap.tombstones);
-        let mut hot_skip: KeySet<i64> =
-            KeySet::with_capacity_and_hasher(10_000, Default::default());
-        self.hot.collect_hot_row_ids_into(&mut hot_skip);
-        self.segment_mgr
-            .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+        let volumes = snap.volumes_newest_first();
+        let reaches = self.walk_reaches(snap, &volumes, &prep.seen_segments, asks, deadline)?;
+        // Only the volumes ask it: without one, the hot store is not asked
+        if reaches.is_empty() {
+            return Ok(());
+        }
+        let mut left = reaches.iter().map(WalkVolume::candidates).sum();
+        let mut decides = self.hot_decides(left);
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
-        for (seg_id, cs) in snap.volumes_newest_first().iter() {
-            if prep.seen_segments.contains(seg_id) {
-                continue;
-            }
-            let vol = &cs.volume;
-            // Prune volume by zone maps and bloom filters.
-            let (should_skip, _, _) =
-                Self::prune_volume(vol, &cs.mapping, comparisons, bloom_hashes)?;
-            if should_skip {
-                continue;
-            }
-            // A cold volume pruning kept is read through its captured owner
-            let vol = &snap.volume(&self.segment_mgr, *seg_id, cs)?;
+        for reached in &reaches {
+            let walk = self.open_walk(reached, &mut left, &mut decides)?;
+            let WalkVolume {
+                seg_id,
+                cs,
+                vol,
+                reach,
+                range,
+            } = reached;
             let mapping = cs.mapping.clone();
             let mut reader = super::writer::RowReader::new(Arc::clone(vol));
-            for (i, row_id) in vol.row_ids()?.iter().enumerate() {
+            let row_ids = vol.row_ids()?;
+            reach.each_position(walk, *range, &mut |i| {
                 deadline.charge(DeadlineSite::StorageUpdate, 1)?;
-                if !self.shows_cold_row(cs, i, row_id, &tombstones_arc, &hot_skip, cut)
+                let row_id = row_ids.at(i);
+                if !self.shows_cold_row_by(cs, (i, row_id), &tombstones_arc, &decides, cut)?
                     || prep.visited.contains_key(&row_id)
                 {
-                    continue;
+                    return Ok(());
                 }
                 let row = reader.row(i, &mapping)?;
                 #[cfg(feature = "test-failpoints")]
@@ -2860,10 +3055,10 @@ impl SegmentedTable {
                 if let Some(expr) = where_expr
                     && !passes(expr, fallible, &row)?
                 {
-                    continue;
+                    return Ok(());
                 }
-                self.prepare_cold_row(*seg_id, row_id, row, setter, prep)?;
-            }
+                self.prepare_cold_row(*seg_id, row_id, row, setter, prep)
+            })?;
         }
         Ok(())
     }
@@ -4358,6 +4553,92 @@ impl SegmentedTable {
         })
     }
 
+    /// What `comparisons` ask of every volume of this table
+    fn reach_asks<'a>(
+        &self,
+        comparisons: &'a [(&'a str, crate::core::Operator, &'a Value)],
+    ) -> Result<ReachAsks<'a>> {
+        Ok(ReachAsks {
+            comparisons,
+            bloom_hashes: Self::precompute_bloom_hashes(comparisons),
+            sides: self.side_asks(comparisons),
+            unique_keys: self.unique_keys_for(comparisons)?,
+        })
+    }
+
+    /// The rows of `cs`'s volume `asks` can match, None for none: zone maps
+    /// and blooms first, then a built unique index, then an equality on a
+    /// sorted column, then the side file, all before the volume's data is
+    /// touched
+    fn volume_reach(
+        &self,
+        cs: &super::manifest::ColdSegment,
+        asks: &ReachAsks<'_>,
+    ) -> Result<Option<VolumeReach>> {
+        let vol = &cs.volume;
+        let comparisons = asks.comparisons;
+        let (should_skip, start, end) =
+            Self::prune_volume(vol, &cs.mapping, comparisons, &asks.bloom_hashes)?;
+        if should_skip {
+            return Ok(None);
+        }
+        let reach = |walk, positions| VolumeReach {
+            start,
+            end,
+            walk,
+            positions,
+        };
+        Ok(match self.unique_decision(cs, &asks.unique_keys) {
+            UniqueDecision::Empty => None,
+            UniqueDecision::Positions(positions) => Some(reach(None, Some(positions))),
+            UniqueDecision::Pass => {
+                let (start, end) =
+                    Self::narrow_to_equalities(vol, &cs.mapping, comparisons, start, end)?;
+                if start >= end {
+                    return Ok(None);
+                }
+                let narrowed = |walk| VolumeReach {
+                    start,
+                    end,
+                    walk,
+                    positions: None,
+                };
+                if Self::range_beats_side(vol, start, end) {
+                    Some(narrowed(None))
+                } else {
+                    match self.side_decision(cs, &asks.sides)? {
+                        SideDecision::Empty => None,
+                        SideDecision::Walk(plan) => Some(narrowed(Some(plan))),
+                        SideDecision::Scan => Some(narrowed(None)),
+                    }
+                }
+            }
+        })
+    }
+
+    /// The rows of `vol`, `cs`'s volume as it is read, that `reach` reads
+    /// when it names no positions, and a side walk whose reader is refused
+    /// reads: a volume that was cold is pruned again once loaded, as its
+    /// sorted columns can be searched now, unless the walk is `walking`
+    /// already; None when nothing is left
+    fn reach_range(
+        cs: &super::manifest::ColdSegment,
+        vol: &FrozenVolume,
+        (reach, walking): (&VolumeReach, bool),
+        asks: &ReachAsks<'_>,
+    ) -> Result<Option<(usize, usize)>> {
+        if !cs.volume.is_cold() {
+            return Ok(Some((reach.start, reach.end)));
+        }
+        if reach.positions.is_some() || walking {
+            return Ok(Some((0, vol.meta.row_count)));
+        }
+        let (_, s, e) = Self::prune_volume(vol, &cs.mapping, asks.comparisons, &asks.bloom_hashes)?;
+        let (s, e) = Self::narrow_to_equalities(vol, &cs.mapping, asks.comparisons, s, e)?;
+        // Narrowings that share no row leave nothing to read
+        Ok((s < e).then_some((s, e)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_segment_scanners_filtered(
         &self,
@@ -4396,77 +4677,46 @@ impl SegmentedTable {
         // hot_skip is shared across all scanners via Arc — no clone per volume.
         let hot_skip_arc = Arc::new(hot_skip);
 
-        let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
-        let asks = self.side_asks(&comparisons);
-        let unique_keys = self.unique_keys_for(&comparisons)?;
+        let asks = self.reach_asks(&comparisons)?;
         let mut scanners_reverse: Vec<Box<dyn Scanner>> = Vec::with_capacity(view.seg_ids.len());
 
         for (seg_id, cs) in view.volumes() {
             let vol = &cs.volume;
-            let (should_skip, start, end) =
-                Self::prune_volume(vol, &cs.mapping, &comparisons, &bloom_hashes)?;
-            if should_skip {
+            let Some(reach) = self.volume_reach(cs, &asks)? else {
                 continue;
-            }
-            // A built unique index, then an equality on a sorted column, then
-            // the side file, are asked before the volume's data is touched:
-            // an empty answer skips the volume
-            let (start, end, plan, positions) = match self.unique_decision(cs, &unique_keys) {
-                UniqueDecision::Empty => continue,
-                UniqueDecision::Positions(positions) => (start, end, None, Some(positions)),
-                UniqueDecision::Pass => {
-                    let (start, end) =
-                        Self::narrow_to_equalities(vol, &cs.mapping, &comparisons, start, end)?;
-                    if start >= end {
-                        continue;
-                    }
-                    if Self::range_beats_side(vol, start, end) {
-                        (start, end, None, None)
-                    } else {
-                        match self.side_decision(cs, &asks)? {
-                            SideDecision::Empty => continue,
-                            SideDecision::Walk(plan) => (start, end, Some(plan), None),
-                            SideDecision::Scan => (start, end, None, None),
-                        }
-                    }
-                }
             };
-            let walk = &plan;
-            let positioned = walk.is_some() || positions.is_some();
+            #[cfg(feature = "test-failpoints")]
+            let positioned = reach.walk.is_some() || reach.positions.is_some();
             // Load cold volume on demand after zone-map/bloom pruning.
-            // Re-prune to get binary-search range narrowing on sorted columns.
             let loaded;
-            let (vol, start, end) = if vol.is_cold() {
-                if walk.is_some() {
+            let vol = if vol.is_cold() {
+                if reach.walk.is_some() {
                     super::secondary::READS.count(&super::secondary::READS.reloads, 1);
                 }
                 loaded = match self.load_volume_of_view(&view, seg_id)? {
                     Some(v) => v,
                     None => continue,
                 };
-                if positioned {
-                    (&loaded, 0, loaded.meta.row_count)
-                } else {
-                    let (_, s, e) =
-                        Self::prune_volume(&loaded, &cs.mapping, &comparisons, &bloom_hashes)?;
-                    let (s, e) =
-                        Self::narrow_to_equalities(&loaded, &cs.mapping, &comparisons, s, e)?;
-                    // Narrowings that share no row leave nothing to scan
-                    if s >= e {
-                        continue;
-                    }
-                    (&loaded, s, e)
-                }
+                &loaded
             } else {
-                (vol, start, end)
+                vol
             };
+            let Some((start, end)) = Self::reach_range(cs, vol, (&reach, false), &asks)? else {
+                continue;
+            };
+            let VolumeReach {
+                walk: plan,
+                positions,
+                ..
+            } = reach;
             #[cfg(feature = "test-failpoints")]
             if !positioned {
                 crate::test_failpoints::volume_range_pruned(end.saturating_sub(start));
             }
 
-            // VolumeScanner constructor calls mark_accessed.
-            let mut scanner = if !positioned && (start > 0 || end < vol.meta.row_count) {
+            // VolumeScanner constructor calls mark_accessed. A side walk's
+            // range is the one a refused reader scans
+            let mut scanner = if positions.is_none() && (start > 0 || end < vol.meta.row_count) {
                 VolumeScanner::with_range(
                     Arc::clone(vol),
                     column_indices.to_vec(),
@@ -4590,44 +4840,19 @@ impl SegmentedTable {
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
 
         // Per-volume row collection closure. Returns Some(vol_rows) or None if pruned.
-        let asks = self.side_asks(&comparisons);
-        let unique_keys = self.unique_keys_for(&comparisons)?;
+        let asks = self.reach_asks(&comparisons)?;
         let process_volume =
             |(seg_id, cs): &(u64, &super::manifest::ColdSegment)| -> Result<Option<RowVec>> {
-                let vol = &cs.volume;
-                let (should_skip, start, end) =
-                    Self::prune_volume(vol, &cs.mapping, &comparisons, &bloom_hashes)?;
-                if should_skip {
+                // The rows a read of the filter reads, decided before the
+                // volume's data is touched
+                let Some(reach) = self.volume_reach(cs, &asks)? else {
                     return Ok(None);
-                }
-                // A built unique index, then an equality on a sorted column,
-                // then the side file, are asked before the volume's data is
-                // touched
-                let (start, end, mut walk, positions) = match self.unique_decision(cs, &unique_keys)
-                {
-                    UniqueDecision::Empty => return Ok(None),
-                    UniqueDecision::Positions(positions) => (start, end, None, Some(positions)),
-                    UniqueDecision::Pass => {
-                        let (start, end) =
-                            Self::narrow_to_equalities(vol, &cs.mapping, &comparisons, start, end)?;
-                        if start >= end {
-                            return Ok(None);
-                        }
-                        if Self::range_beats_side(vol, start, end) {
-                            (start, end, None, None)
-                        } else {
-                            match self.side_decision(cs, &asks)? {
-                                SideDecision::Empty => return Ok(None),
-                                SideDecision::Walk(plan) => (start, end, start_walk(&plan)?, None),
-                                SideDecision::Scan => (start, end, None, None),
-                            }
-                        }
-                    }
                 };
-                let positioned = walk.is_some() || positions.is_some();
+                let mut walk = reach.walk.as_deref().map(start_walk).transpose()?.flatten();
+                let positioned = walk.is_some() || reach.positions.is_some();
                 // Load cold volume on demand after zone-map/bloom pruning.
                 let loaded;
-                let (vol, start, end) = if vol.is_cold() {
+                let vol = if cs.volume.is_cold() {
                     if walk.is_some() {
                         super::secondary::READS.count(&super::secondary::READS.reloads, 1);
                     }
@@ -4635,23 +4860,17 @@ impl SegmentedTable {
                         Some(v) => v,
                         None => return Ok(None),
                     };
-                    if positioned {
-                        (&loaded, 0, loaded.meta.row_count)
-                    } else {
-                        let (_, s, e) =
-                            Self::prune_volume(&loaded, &cs.mapping, &comparisons, &bloom_hashes)?;
-                        let (s, e) =
-                            Self::narrow_to_equalities(&loaded, &cs.mapping, &comparisons, s, e)?;
-                        // Narrowings that share no row leave nothing to scan
-                        if s >= e {
-                            return Ok(None);
-                        }
-                        (&loaded, s, e)
-                    }
+                    &loaded
                 } else {
-                    vol.mark_accessed();
-                    (vol, start, end)
+                    cs.volume.mark_accessed();
+                    &cs.volume
                 };
+                let walking = walk.is_some();
+                let Some((start, end)) = Self::reach_range(cs, vol, (&reach, walking), &asks)?
+                else {
+                    return Ok(None);
+                };
+                let positions = reach.positions;
                 #[cfg(feature = "test-failpoints")]
                 if !positioned {
                     crate::test_failpoints::volume_range_pruned(end.saturating_sub(start));
@@ -4907,9 +5126,10 @@ impl SegmentedTable {
             drop(guard);
         }
         let comparisons = where_expr
+            .filter(|_| ids.is_none())
             .map(|e| e.collect_comparisons())
             .unwrap_or_default();
-        let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
+        let asks = self.reach_asks(&comparisons)?;
         let mut prep = ColdDeletes {
             hot_ids: hot_ids.then(Vec::new),
             ..ColdDeletes::default()
@@ -4930,13 +5150,7 @@ impl SegmentedTable {
                 Some(ids) => self.prepare_cold_deletes_by_id(snap, cut, ids, &mut prep, deadline),
                 None => {
                     self.prepare_cold_deletes_where(
-                        snap,
-                        cut,
-                        where_expr,
-                        &comparisons,
-                        &bloom_hashes,
-                        &mut prep,
-                        deadline,
+                        snap, cut, where_expr, &asks, &mut prep, deadline,
                     )?;
                     // A volume registered at a settled generation is walked whole
                     prep.seen_segments.extend(settled);
@@ -5070,20 +5284,18 @@ impl SegmentedTable {
         snap: &super::manifest::StatementSnapshot,
         cut: &CommitCut,
         where_expr: Option<&dyn Expression>,
-        comparisons: &[(&str, crate::core::Operator, &Value)],
-        bloom_hashes: &[Option<u64>],
+        asks: &ReachAsks<'_>,
         prep: &mut ColdDeletes,
         deadline: Deadline,
     ) -> Result<()> {
         let volumes = snap.volumes_newest_first();
-        // Only the volumes read it: without one, gathering every hot row id is waste
-        let mut hot_skip: KeySet<i64> = KeySet::default();
-        if !volumes.is_empty() {
-            hot_skip.reserve(10_000);
-            self.hot.collect_hot_row_ids_into(&mut hot_skip);
-            self.segment_mgr
-                .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+        let reaches = self.walk_reaches(snap, &volumes, &prep.seen_segments, asks, deadline)?;
+        // Only the volumes ask it: without one, the hot store is not asked
+        if reaches.is_empty() {
+            return Ok(());
         }
+        let mut left = reaches.iter().map(WalkVolume::candidates).sum();
+        let mut decides = self.hot_decides(left);
         let schema = self.hot.schema();
         // The columns the predicate reads; every row matches without one,
         // and an expression whose columns are unknown reads them all
@@ -5106,35 +5318,38 @@ impl SegmentedTable {
         // Reused for every row: the buffer is allocated once
         let mut reusable_row = Row::with_capacity(schema.columns.len());
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
-        for (seg_id, cs) in volumes.iter() {
-            if prep.seen_segments.contains(seg_id) {
-                continue;
-            }
-            let (should_skip, _, _) =
-                Self::prune_volume(&cs.volume, &cs.mapping, comparisons, bloom_hashes)?;
-            if should_skip {
-                continue;
-            }
-            // A cold volume pruning kept is read through its captured owner
-            let vol = &snap.volume(&self.segment_mgr, *seg_id, cs)?;
+        for reached in &reaches {
+            let walk = self.open_walk(reached, &mut left, &mut decides)?;
+            let WalkVolume {
+                seg_id,
+                cs,
+                vol,
+                reach,
+                range,
+            } = reached;
             let mapping = &cs.mapping;
-            // One reader for the volume's deleted rows: its pins keep the
-            // groups decoded across the rows
-            let mut old_rows: Option<super::writer::RowReader> = None;
-            for (i, row_id) in vol.row_ids()?.iter().enumerate() {
+            // One reader for the volume's filtered and deleted rows: it
+            // decodes the row groups they fall in, never a column whole, and
+            // its pins keep them across the rows
+            let mut reader = super::writer::RowReader::new(Arc::clone(vol));
+            let row_ids = vol.row_ids()?;
+            reach.each_position(walk, *range, &mut |i| {
                 deadline.charge(DeadlineSite::StorageDelete, 1)?;
-                if !self.shows_cold_row(cs, i, row_id, &snap.tombstones, &hot_skip, cut)
+                let row_id = row_ids.at(i);
+                if !self.shows_cold_row_by(cs, (i, row_id), &snap.tombstones, &decides, cut)?
                     || (!prep.prepared.is_empty() && prep.prepared.contains(&row_id))
                 {
-                    continue;
+                    return Ok(());
                 }
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::cold_delete_row_walked();
                 if let Some(expr) = where_expr {
                     reusable_row.clear();
                     match (&needed_cols, mapping.is_identity) {
                         (Some(mask), true) => {
                             for ci in 0..vol.columns.len() {
                                 if ci < mask.len() && mask[ci] {
-                                    reusable_row.push(vol.columns.get(ci)?.get_value(i));
+                                    reusable_row.push(reader.cell(ci, i, Some(row_id))?);
                                 } else {
                                     reusable_row.push(Value::Null(vol.columns.data_type(ci)));
                                 }
@@ -5145,7 +5360,7 @@ impl SegmentedTable {
                                 if ci < mask.len() && mask[ci] {
                                     match src {
                                         super::writer::ColSource::Volume(vi) => {
-                                            reusable_row.push(vol.columns.get(*vi)?.get_value(i));
+                                            reusable_row.push(reader.cell(*vi, i, Some(row_id))?);
                                         }
                                         super::writer::ColSource::Default(val) => {
                                             reusable_row.push(val.clone());
@@ -5166,14 +5381,14 @@ impl SegmentedTable {
                         }
                         (None, true) => {
                             for ci in 0..vol.columns.len() {
-                                reusable_row.push(vol.columns.get(ci)?.get_value(i));
+                                reusable_row.push(reader.cell(ci, i, Some(row_id))?);
                             }
                         }
                         (None, false) => {
                             for src in &mapping.sources {
                                 match src {
                                     super::writer::ColSource::Volume(vi) => {
-                                        reusable_row.push(vol.columns.get(*vi)?.get_value(i));
+                                        reusable_row.push(reader.cell(*vi, i, Some(row_id))?);
                                     }
                                     super::writer::ColSource::Default(val) => {
                                         reusable_row.push(val.clone());
@@ -5183,18 +5398,17 @@ impl SegmentedTable {
                         }
                     };
                     if !passes(expr, fallible, &reusable_row)? {
-                        continue;
+                        return Ok(());
                     }
                 }
-                let old_row = old_rows
-                    .get_or_insert_with(|| super::writer::RowReader::new(Arc::clone(vol)))
-                    .row(i, mapping)?;
+                let old_row = reader.row_with_id(i, Some(row_id), mapping)?;
                 prep.deletes.push(ColdDelete {
                     row_id,
                     seg_id: *seg_id,
                     old_row,
                 });
-            }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -5661,16 +5875,15 @@ impl Table for SegmentedTable {
             return self.update_admitted_by_row_ids(&[pk], setter);
         }
         let txn_id = self.txn_id();
-        // A key ANDed with other conditions names the one cold row they judge
-        let named = where_expr
-            .filter(|_| keyed)
-            .and_then(|e| crate::storage::mvcc::table::pk_conjunct_id(e, self.hot.schema()));
+        // A key, or a key IN list, ANDed with other conditions names the
+        // cold rows they judge
+        let named = self.named_keys(access, where_expr);
         // The cold rows the statement changes are read, filtered, set and
         // checked outside the fence; under it they are claimed, then the hot
         // rows are set, skipping every row the cold half ran the setter on
         let prepared = self.prepare_cold_updates(
             &self.segment_mgr,
-            named.as_ref().map(std::slice::from_ref),
+            named.as_deref().map(Vec::as_slice),
             where_expr,
             setter,
             deadline,
@@ -5834,15 +6047,13 @@ impl Table for SegmentedTable {
         deadline: Deadline,
     ) -> Result<i32> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
-        // A bare `pk = k` names one row: the hot half keeps the predicate and
-        // the cold half resolves the id instead of walking every cold row
-        if let Some(pk) = where_expr
-            .filter(|_| matches!(access, ScanAccess::Index(IndexPlan::Key)))
-            .and_then(|e| crate::storage::mvcc::table::pk_equality_id(e, self.hot.schema()))
-        {
+        // A bare `pk = k`, or a bare key IN list, names its rows: the hot half
+        // keeps the predicate and the cold half resolves the ids instead of
+        // walking cold rows
+        let bare = where_expr.is_some_and(|e| e.get_and_operands().is_none());
+        if let Some(ids) = bare.then(|| self.named_keys(access, where_expr)).flatten() {
             let mgr = Arc::clone(&self.segment_mgr);
-            let named = Some(std::slice::from_ref(&pk));
-            let prepared = self.prepare_cold_deletes(&mgr, named, None, false, Deadline::NONE)?;
+            let prepared = self.prepare_cold_deletes(&mgr, Some(&ids), None, false, deadline)?;
             return self.apply_cold_deletes(prepared.deletes, prepared.seen, |hot, _| {
                 hot.delete(access, where_expr, deadline)
             });
@@ -6139,41 +6350,27 @@ impl Table for SegmentedTable {
             let comparisons = where_expr
                 .map(|e| e.collect_comparisons())
                 .unwrap_or_default();
-            let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
-            let asks = self.side_asks(&comparisons);
-            let unique_keys = self.unique_keys_for(&comparisons)?;
+            let asks = self.reach_asks(&comparisons)?;
 
             'done: for (nf_idx, seg_id) in view.seg_ids.iter().enumerate().rev() {
                 let Some(cs) = view.segs.get(seg_id) else {
                     continue;
                 };
                 let vol = &cs.volume;
-                if !comparisons.is_empty() {
-                    let (skip, _, _) =
-                        Self::prune_volume(vol, &cs.mapping, &comparisons, &bloom_hashes)?;
-                    if skip {
-                        continue;
-                    }
-                }
-                // The side file is probed before the volume's data is touched;
-                // the authority map keeps deciding which copy of a row is read.
-                // The executor calls again with a larger offset, so the walk's
-                // positions are sorted first: the order is the scan's whatever
-                // the admission decides per call. A built unique index answers
-                // first, its positions sorted already
-                let unique = match self.unique_decision(cs, &unique_keys) {
-                    UniqueDecision::Empty => continue,
-                    UniqueDecision::Positions(positions) => Some(positions),
-                    UniqueDecision::Pass => None,
+                // The rows a read of the filter reads, decided before the
+                // volume's data is touched; the authority map keeps deciding
+                // which copy of a row is read. The executor calls again with a
+                // larger offset, so the walk's positions are sorted first: the
+                // order is the scan's whatever the admission decides per call
+                let Some(reach) = self.volume_reach(cs, &asks)? else {
+                    continue;
                 };
-                let side = if unique.is_some() {
-                    SideDecision::Scan
-                } else {
-                    self.side_decision(cs, &asks)?
-                };
-                let candidates: Option<(Vec<u32>, super::secondary::Reservation)> = match side {
-                    SideDecision::Empty => continue,
-                    SideDecision::Walk(plan) => match start_walk(&plan)? {
+                let candidates: Option<(Vec<u32>, super::secondary::Reservation)> = match reach
+                    .walk
+                    .as_deref()
+                {
+                    None => None,
+                    Some(plan) => match start_walk(plan)? {
                         // The positions are admitted beside the reader and
                         // charged as long as they live; refused, the scan
                         // reads the same order
@@ -6199,7 +6396,6 @@ impl Table for SegmentedTable {
                         },
                         None => None,
                     },
-                    SideDecision::Scan => None,
                 };
 
                 // Load cold volume on demand after pruning.
@@ -6218,16 +6414,23 @@ impl Table for SegmentedTable {
                     vol
                 };
 
+                let indexed = candidates.is_some();
+                let Some((start, end)) = Self::reach_range(cs, vol, (&reach, indexed), &asks)?
+                else {
+                    continue;
+                };
+                let unique = reach.positions;
                 let mut reader = super::writer::RowReader::new(Arc::clone(vol));
                 let row_ids = vol.row_ids()?;
-                let indexed = candidates.is_some();
                 let mut served = 0u64;
                 let mut at = 0usize;
+                // A built unique index's positions, sorted already, or the
+                // walk's; else every position of the range in turn
                 let mut next_position = move || -> Option<usize> {
                     let position = match (unique.as_ref(), candidates.as_ref()) {
                         (Some(positions), _) => positions.get(at).copied(),
                         (None, Some((positions, _))) => positions.get(at).map(|&p| p as usize),
-                        (None, None) => (at < row_ids.len()).then_some(at),
+                        (None, None) => (start + at < end).then_some(start + at),
                     };
                     at += 1;
                     position

@@ -529,23 +529,127 @@ fn explain_names_the_row_a_key_write_reads() {
             ],
         ),
         // A DELETE with other conditions the general path runs, asking them
-        // of the version it deletes
+        // of the version it deletes, reading the row the key names
         (
             "DELETE FROM t WHERE v = 3 AND id = 2",
-            vec!["DELETE FROM t", "  Filter: ((v = 3) AND (id = 2))"],
+            vec![
+                "DELETE FROM t",
+                "  IndexScan t ((v = 3) AND (id = 2))",
+                "    PkKey",
+            ],
         ),
         // A key write the general path runs: a parent's delete keeps its
         // children's keys
         (
             "DELETE FROM p WHERE id = 1",
-            vec!["DELETE FROM p", "  Filter: (id = 1)"],
+            vec!["DELETE FROM p", "  IndexScan p (id = 1)", "    PkKey"],
         ),
         (
             "UPDATE t SET v = 1 WHERE id = 1 RETURNING v",
-            vec!["UPDATE t", "  Set: 1 column(s)", "  Filter: (id = 1)"],
+            vec![
+                "UPDATE t",
+                "  Set: 1 column(s)",
+                "  IndexScan t (id = 1)",
+                "    PkKey",
+            ],
+        ),
+        // A key range, an IN list and a WHERE no index reads
+        (
+            "DELETE FROM t WHERE id BETWEEN 1 AND 2 AND v > 0",
+            vec![
+                "DELETE FROM t",
+                "  IndexScan t (id BETWEEN 1 AND 2 AND (v > 0))",
+                "    Index __pk_t_id (id range)",
+            ],
+        ),
+        (
+            "UPDATE t SET v = 0 WHERE id IN (1, 3) RETURNING id",
+            vec![
+                "UPDATE t",
+                "  Set: 1 column(s)",
+                "  IndexScan t id IN (1, 3)",
+                "    PkKeys",
+            ],
+        ),
+        (
+            "DELETE FROM t WHERE v > 1 RETURNING id",
+            vec!["DELETE FROM t", "  SeqScan t (v > 1)"],
         ),
     ] {
         assert_eq!(explain(sql), plan, "{sql}");
+    }
+    for (sql, plan) in [
+        (
+            "UPDATE t SET v = 0 WHERE id BETWEEN $1 AND $2 RETURNING id",
+            vec![
+                "UPDATE t",
+                "  Set: 1 column(s)",
+                "  IndexScan t id BETWEEN $1 AND $2",
+                "    Index __pk_t_id (id range)",
+            ],
+        ),
+        (
+            "DELETE FROM t WHERE id IN ($1, $2) RETURNING id",
+            vec![
+                "DELETE FROM t",
+                "  IndexScan t id IN ($1, $2)",
+                "    PkKeys",
+            ],
+        ),
+    ] {
+        for analyze in ["", "ANALYZE "] {
+            let lines: Vec<String> = db
+                .query(&format!("EXPLAIN {analyze}{sql}"), (1, 3))
+                .unwrap()
+                .map(|row| row.unwrap().get::<String>(0).unwrap())
+                .collect();
+            assert_eq!(&lines[1..plan.len()], &plan[1..], "EXPLAIN {analyze}{sql}");
+        }
+    }
+    // A subquery's keys pick the rows each run reads
+    db.execute("CREATE TABLE u (k INTEGER)", ()).unwrap();
+    db.execute("INSERT INTO u VALUES (99)", ()).unwrap();
+    for (sql, plan) in [
+        (
+            "DELETE FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.id)",
+            vec![
+                "DELETE FROM t",
+                "  Scan t EXISTS (SELECT 1 FROM u WHERE (u.k = t.id))",
+                "    read chosen per run, over its sets",
+            ],
+        ),
+        (
+            "UPDATE t SET v = 0 WHERE id IN (SELECT k FROM u)",
+            vec![
+                "UPDATE t",
+                "  Set: 1 column(s)",
+                "  Scan t id IN (SELECT k FROM u)",
+                "    read chosen per run, over its sets",
+            ],
+        ),
+        // The statement's own WITH names the keys
+        (
+            "WITH picked AS (SELECT k FROM u) DELETE FROM t WHERE id IN (SELECT k FROM picked)",
+            vec![
+                "DELETE FROM t",
+                "  Scan t id IN (SELECT k FROM picked)",
+                "    read chosen per run, over its sets",
+            ],
+        ),
+        (
+            "WITH picked AS (SELECT k FROM u) UPDATE t SET v = 0 WHERE id IN (SELECT k FROM picked)",
+            vec![
+                "UPDATE t",
+                "  Set: 1 column(s)",
+                "  Scan t id IN (SELECT k FROM picked)",
+                "    read chosen per run, over its sets",
+            ],
+        ),
+    ] {
+        for analyze in ["", "ANALYZE "] {
+            let lines = explain(&format!("{analyze}{sql}"));
+            assert_eq!(&lines[1..plan.len()], &plan[1..], "EXPLAIN {analyze}{sql}");
+        }
     }
 }
 

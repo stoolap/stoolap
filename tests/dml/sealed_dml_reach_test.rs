@@ -1,0 +1,564 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! An UPDATE or DELETE reaches sealed rows as a SELECT of its WHERE reads
+//! them, and changes exactly the rows its WHERE passes
+
+use stoolap::Database;
+
+const ROWS: i64 = 3000;
+
+/// A row of `t`: id, k, v
+type Model = Vec<(i64, i64, i64)>;
+
+/// What a table holds before a statement runs, and the model of it
+enum State {
+    Sealed,
+    /// Sealed, then some rows changed, their indexed key among them
+    Changed,
+    /// Sealed, then some rows deleted
+    Deleted,
+    /// Sealed, then more rows inserted
+    Grown,
+    /// Sealed, then half the rows changed, so a narrow statement asks the
+    /// hot store of each sealed row instead of gathering every hot id
+    HalfChanged,
+}
+
+const STATES: [State; 5] = [
+    State::Sealed,
+    State::Changed,
+    State::Deleted,
+    State::Grown,
+    State::HalfChanged,
+];
+
+fn open(dir: &std::path::Path, state: &State) -> (Database, Model) {
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0&sync_mode=none",
+        dir.display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)".to_string(),
+        "CREATE INDEX t_k ON t (k)".to_string(),
+        format!("INSERT INTO t SELECT value, value % 50, value FROM generate_series(1, {ROWS})"),
+        "PRAGMA CHECKPOINT".to_string(),
+    ] {
+        db.execute(&sql, ()).unwrap();
+    }
+    let mut model: Model = (1..=ROWS).map(|id| (id, id % 50, id)).collect();
+    match state {
+        State::Sealed => {}
+        State::Changed => {
+            db.execute("UPDATE t SET k = 99, v = v + 100000 WHERE id % 11 = 0", ())
+                .unwrap();
+            for row in model.iter_mut().filter(|row| row.0 % 11 == 0) {
+                row.1 = 99;
+                row.2 += 100_000;
+            }
+        }
+        State::Deleted => {
+            db.execute("DELETE FROM t WHERE id % 13 = 0", ()).unwrap();
+            model.retain(|row| row.0 % 13 != 0);
+        }
+        State::Grown => {
+            db.execute(
+                &format!(
+                    "INSERT INTO t SELECT value, value % 50, value FROM generate_series({}, {})",
+                    ROWS + 1,
+                    ROWS + 200
+                ),
+                (),
+            )
+            .unwrap();
+            model.extend((ROWS + 1..=ROWS + 200).map(|id| (id, id % 50, id)));
+        }
+        State::HalfChanged => {
+            db.execute("UPDATE t SET k = k + 1, v = v + 7 WHERE id % 2 = 0", ())
+                .unwrap();
+            for row in model.iter_mut().filter(|row| row.0 % 2 == 0) {
+                row.1 += 1;
+                row.2 += 7;
+            }
+        }
+    }
+    (db, model)
+}
+
+type Shape = (&'static str, fn(&(i64, i64, i64)) -> bool);
+
+const SHAPES: [Shape; 8] = [
+    ("id BETWEEN 100 AND 140", |r| (100..=140).contains(&r.0)),
+    ("id IN (5, 77, 1001, 2999, 3100)", |r| {
+        [5, 77, 1001, 2999, 3100].contains(&r.0)
+    }),
+    ("k = 7", |r| r.1 == 7),
+    ("k BETWEEN 3 AND 5", |r| (3..=5).contains(&r.1)),
+    ("k = 7 AND v > 1500", |r| r.1 == 7 && r.2 > 1500),
+    ("v < 30", |r| r.2 < 30),
+    ("id IN (5, 77, 1001, 2999, 3100) AND v > 50", |r| {
+        [5, 77, 1001, 2999, 3100].contains(&r.0) && r.2 > 50
+    }),
+    ("id IN (5, NULL, 1001, 1001)", |r| [5, 1001].contains(&r.0)),
+];
+
+/// Every row of the table in primary key order
+fn rows(db: &Database) -> Model {
+    db.query("SELECT id, k, v FROM t ORDER BY id", ())
+        .unwrap()
+        .map(|row| {
+            let row = row.unwrap();
+            (
+                row.get(0).unwrap(),
+                row.get(1).unwrap(),
+                row.get(2).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_update_or_delete_of_sealed_rows_changes_the_rows_its_where_passes() {
+    let mut wrong = Vec::new();
+    for state in &STATES {
+        for (sql_where, passes) in SHAPES {
+            // Each statement runs on its own copy of the state
+            let dir = tempfile::tempdir().unwrap();
+            let (db, mut model) = open(dir.path(), state);
+            let sql = format!("UPDATE t SET v = -v WHERE {sql_where}");
+            let want = model.iter().filter(|r| passes(r)).count() as i64;
+            let got = db.execute(&sql, ()).unwrap();
+            for row in model.iter_mut().filter(|r| passes(r)) {
+                row.2 = -row.2;
+            }
+            model.sort_unstable();
+            if got != want || rows(&db) != model {
+                wrong.push(format!("{sql}: {got} rows, want {want}"));
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (db, mut model) = open(dir.path(), state);
+            let sql = format!("DELETE FROM t WHERE {sql_where}");
+            let want = model.iter().filter(|r| passes(r)).count() as i64;
+            let got = db.execute(&sql, ()).unwrap();
+            model.retain(|r| !passes(r));
+            model.sort_unstable();
+            if got != want || rows(&db) != model {
+                wrong.push(format!("{sql}: {got} rows, want {want}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_narrow_update_or_delete_asks_only_the_sealed_rows_a_read_reads() {
+    use stoolap::test_failpoints::{cold_delete_rows_walked, cold_update_rows_walked};
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), &State::Sealed);
+    let mut wrong = Vec::new();
+    for (sql_where, rows, most) in [
+        ("id BETWEEN 100 AND 109", 10, 10),
+        ("id IN (5, 77, 1001)", 3, 3),
+        ("k = 7", 60, 60),
+        // The key list sits in an AND nested in another
+        ("v >= 0 AND id IN (8, 2998) AND k >= 0", 2, 2),
+    ] {
+        let before = cold_update_rows_walked();
+        let sql = format!("UPDATE t SET v = v + 1 WHERE {sql_where}");
+        assert_eq!(db.execute(&sql, ()).unwrap(), rows, "{sql}");
+        let walked = cold_update_rows_walked() - before;
+        if walked > most {
+            wrong.push(format!("{sql}: {walked} sealed rows asked, at most {most}"));
+        }
+    }
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    for (sql_where, rows, most) in [
+        ("id BETWEEN 200 AND 209", 10, 10),
+        ("id IN (6, 78, 1002)", 3, 3),
+        // 208, of the range above, held k = 8
+        ("k = 8", 59, 60),
+    ] {
+        let before = cold_delete_rows_walked();
+        let sql = format!("DELETE FROM t WHERE {sql_where}");
+        assert_eq!(db.execute(&sql, ()).unwrap(), rows, "{sql}");
+        let walked = cold_delete_rows_walked() - before;
+        if walked > most {
+            wrong.push(format!("{sql}: {walked} sealed rows asked, at most {most}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_narrow_write_beside_many_hot_rows_asks_the_hot_store_row_by_row() {
+    use stoolap::test_failpoints::write_hot_id_gathers;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, model) = open(dir.path(), &State::HalfChanged);
+    let count = |passes: &dyn Fn(&(i64, i64, i64)) -> bool| {
+        model.iter().filter(|r| passes(r)).count() as i64
+    };
+    for (sql, want) in [
+        (
+            "UPDATE t SET v = v + 1 WHERE id BETWEEN 101 AND 110",
+            count(&|r| (101..=110).contains(&r.0)),
+        ),
+        ("DELETE FROM t WHERE k = 7", count(&|r| r.1 == 7)),
+    ] {
+        let before = write_hot_id_gathers();
+        assert_eq!(db.execute(sql, ()).unwrap(), want, "{sql}");
+        assert_eq!(
+            write_hot_id_gathers() - before,
+            0,
+            "{sql} gathered the hot ids"
+        );
+    }
+    let before = write_hot_id_gathers();
+    db.execute("UPDATE t SET v = v + 1 WHERE v < 1000000", ())
+        .unwrap();
+    assert!(
+        write_hot_id_gathers() > before,
+        "a statement reading every sealed row gathers the hot ids once"
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_update_of_a_sealed_key_list_charges_each_key_against_the_deadline() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{
+        count_deadline_charges, deadline_charges, keep_deadlines, FailpointGuard,
+    };
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), &State::Sealed);
+    db.execute("PRAGMA query_timeout = 3600000", ()).unwrap();
+    let ids: Vec<String> = (1..=300).map(|id| (id * 7).to_string()).collect();
+    let sql = format!("UPDATE t SET v = v + 1 WHERE id IN ({})", ids.join(", "));
+    count_deadline_charges(DeadlineSite::StorageUpdate);
+    let changed = db.execute(&sql, ());
+    let charges = deadline_charges();
+    keep_deadlines();
+    assert_eq!(changed.unwrap(), 300);
+    // A key is charged as its sealed row is prepared and again as it is written
+    assert!(charges >= 600, "{charges} charges for 300 sealed keys");
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_narrow_delete_of_a_reopened_table_decodes_no_column_whole() {
+    use stoolap::test_failpoints::columns_decoded_whole;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, model) = open(dir.path(), &State::Sealed);
+    db.close().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0&sync_mode=none",
+        dir.path().display()
+    ))
+    .unwrap();
+    let count = |passes: &dyn Fn(&(i64, i64, i64)) -> bool| {
+        model.iter().filter(|r| passes(r)).count() as i64
+    };
+    for (sql, want) in [
+        (
+            "DELETE FROM t WHERE id BETWEEN 100 AND 109 AND v > 0",
+            count(&|r| (100..=109).contains(&r.0)),
+        ),
+        // 107, of the range above, held k = 7
+        (
+            "DELETE FROM t WHERE k = 7 AND v > 0",
+            count(&|r| r.1 == 7 && !(100..=109).contains(&r.0)),
+        ),
+    ] {
+        let before = columns_decoded_whole();
+        assert_eq!(db.execute(sql, ()).unwrap(), want, "{sql}");
+        assert_eq!(
+            columns_decoded_whole() - before,
+            0,
+            "{sql} decoded a column whole"
+        );
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_refused_side_walk_over_a_cold_volume_reads_the_narrowed_range() {
+    use stoolap::test_failpoints::{cold_delete_rows_walked, refuse_side_walks};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600&compact_threshold=1000",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)".to_string(),
+        "CREATE INDEX t_k ON t (k)".to_string(),
+        format!("INSERT INTO t SELECT value, value % 50, value FROM generate_series(1, {ROWS})"),
+        "PRAGMA CHECKPOINT".to_string(),
+    ] {
+        db.execute(&sql, ()).unwrap();
+    }
+    assert_eq!(
+        db.engine().cold_volumes_for_test("t"),
+        (1, 1),
+        "one cold volume"
+    );
+    let want = (1..=500).filter(|id| id % 50 == 7).count() as i64;
+    refuse_side_walks(1);
+    let before = cold_delete_rows_walked();
+    let sql = "DELETE FROM t WHERE k = 7 AND id BETWEEN 1 AND 500";
+    assert_eq!(db.execute(sql, ()).unwrap(), want, "{sql}");
+    refuse_side_walks(0);
+    let walked = cold_delete_rows_walked() - before;
+    assert!(
+        walked <= 500,
+        "{walked} sealed rows asked past the key range"
+    );
+}
+
+/// A table of `volumes` volumes of `rows` rows each, every one cold
+#[cfg(feature = "test-failpoints")]
+fn cold_volumes(dir: &std::path::Path, volumes: i64, rows: i64) -> Database {
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600&compact_threshold=1000",
+        dir.display()
+    ))
+    .unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+        (),
+    )
+    .unwrap();
+    for b in 0..volumes {
+        let sql = format!(
+            "INSERT INTO t SELECT value, value % 50, value FROM generate_series({}, {})",
+            b * rows + 1,
+            (b + 1) * rows
+        );
+        db.execute(&sql, ()).unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    let want = (volumes as usize, volumes as usize);
+    assert_eq!(db.engine().cold_volumes_for_test("t"), want, "cold volumes");
+    db
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_write_past_its_deadline_loads_no_further_volume() {
+    use stoolap::test_failpoints::{keep_deadlines, pass_deadlines, volume_loads, FailpointGuard};
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = cold_volumes(dir.path(), 6, 200);
+    db.execute("PRAGMA query_timeout = 3600000", ()).unwrap();
+    for sql in [
+        "UPDATE t SET v = v + 1 WHERE v >= 0",
+        "DELETE FROM t WHERE v >= 0",
+    ] {
+        let (before, _) = volume_loads();
+        pass_deadlines();
+        let result = db.execute(sql, ());
+        keep_deadlines();
+        let (after, _) = volume_loads();
+        assert!(result.is_err(), "{sql} ran past its deadline");
+        assert_eq!(after - before, 0, "{sql} loaded volumes past its deadline");
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_narrow_write_over_a_cold_volume_asks_the_hot_store_row_by_row() {
+    use stoolap::test_failpoints::write_hot_id_gathers;
+    let dir = tempfile::tempdir().unwrap();
+    let db = cold_volumes(dir.path(), 1, 20_000);
+    db.execute(
+        "INSERT INTO t SELECT value, value % 50, value FROM generate_series(20001, 25000)",
+        (),
+    )
+    .unwrap();
+    for sql in [
+        "UPDATE t SET v = v + 1 WHERE id BETWEEN 101 AND 110",
+        "DELETE FROM t WHERE id BETWEEN 121 AND 130",
+    ] {
+        assert_eq!(db.engine().cold_volumes_for_test("t"), (1, 1), "{sql}");
+        let before = write_hot_id_gathers();
+        assert_eq!(db.execute(sql, ()).unwrap(), 10, "{sql}");
+        let gathered = write_hot_id_gathers() - before;
+        assert_eq!(
+            gathered, 0,
+            "{sql} gathered every hot id for ten sealed rows"
+        );
+    }
+}
+
+/// One cold volume of 140,000 rows over three row groups, `k` indexed and
+/// held by runs of 1,000 rows, `v` sorted
+#[cfg(feature = "test-failpoints")]
+fn keyed_groups(dir: &std::path::Path) -> Database {
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600&compact_threshold=1000",
+        dir.display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+        "CREATE INDEX t_k ON t (k)",
+        "INSERT INTO t SELECT value, value / 1000, value FROM generate_series(1, 140000)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    assert_eq!(
+        db.engine().cold_volumes_for_test("t"),
+        (1, 1),
+        "one cold volume"
+    );
+    db
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_read_through_an_open_side_walk_searches_no_sorted_column() {
+    use stoolap::test_failpoints::take_group_column_decodes;
+    let dir = tempfile::tempdir().unwrap();
+    let db = keyed_groups(dir.path());
+    take_group_column_decodes();
+    let sql = "SELECT id FROM t WHERE k = 130 AND v >= 1000 LIMIT 100000";
+    assert_eq!(db.query(sql, ()).unwrap().count(), 1000, "{sql}");
+    let decodes = take_group_column_decodes();
+    assert!(
+        decodes.iter().all(|&(_, group)| group == 1),
+        "{sql} decoded a group its walk names no row of: {decodes:?}"
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_ordered_limit_read_refused_its_side_walk_reads_the_narrowed_range() {
+    use stoolap::core::{Operator, Value};
+    use stoolap::storage::expression::{AndExpr, ComparisonExpr, Expression};
+    use stoolap::storage::traits::{Engine, ScanAccess};
+    use stoolap::test_failpoints::{refuse_side_walks, take_group_column_decodes};
+    let dir = tempfile::tempdir().unwrap();
+    let db = keyed_groups(dir.path());
+    let tx = db.engine().begin_transaction().unwrap();
+    let table = tx.get_table("t").unwrap();
+    let mut filter = AndExpr::new(vec![
+        Box::new(ComparisonExpr::new("k", Operator::Eq, Value::Integer(130))),
+        Box::new(ComparisonExpr::gte("v", Value::Integer(120_000))),
+        Box::new(ComparisonExpr::lte("v", Value::Integer(140_000))),
+    ]);
+    filter.prepare_for_schema(table.schema());
+    take_group_column_decodes();
+    refuse_side_walks(1);
+    let rows = table.collect_access_rows_with_limit(ScanAccess::Seq, Some(&filter), 5, 0);
+    refuse_side_walks(0);
+    assert_eq!(rows.unwrap().len(), 5, "rows of k = 130");
+    let decodes = take_group_column_decodes();
+    assert!(
+        decodes.iter().all(|&(_, group)| group > 0),
+        "the refused walk's scan decoded a group before its range: {decodes:?}"
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_write_whose_where_reaches_no_volume_gathers_no_hot_id() {
+    use stoolap::test_failpoints::write_hot_id_gathers;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), &State::Sealed);
+    for sql in [
+        "UPDATE t SET v = 0 WHERE id > 1000000",
+        "DELETE FROM t WHERE id > 1000000",
+    ] {
+        let before = write_hot_id_gathers();
+        assert_eq!(db.execute(sql, ()).unwrap(), 0, "{sql}");
+        let gathered = write_hot_id_gathers() - before;
+        assert_eq!(
+            gathered, 0,
+            "{sql} gathered the hot ids with no volume to walk"
+        );
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_refused_side_walk_asks_the_hot_store_as_its_range_needs() {
+    use stoolap::test_failpoints::{refuse_side_walks, write_hot_id_gathers};
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), &State::Sealed);
+    db.execute(
+        "INSERT INTO t SELECT value, 99, value FROM generate_series(3001, 4000)",
+        (),
+    )
+    .unwrap();
+    for (sql, want) in [
+        ("UPDATE t SET v = v + 1 WHERE k = 7", 60),
+        ("DELETE FROM t WHERE k = 8", 60),
+    ] {
+        let before = write_hot_id_gathers();
+        refuse_side_walks(1);
+        let changed = db.execute(sql, ());
+        refuse_side_walks(0);
+        assert_eq!(changed.unwrap(), want, "{sql}");
+        let gathered = write_hot_id_gathers() - before;
+        assert_eq!(
+            gathered, 1,
+            "{sql} walked the whole volume asking each row of the hot store"
+        );
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_later_refused_side_walk_decides_over_the_volumes_left() {
+    use stoolap::test_failpoints::{refuse_side_walks, write_hot_id_gathers};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600&compact_threshold=1000",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+        "CREATE INDEX t_k ON t (k)",
+        "INSERT INTO t SELECT value, value % 50, value FROM generate_series(1, 400)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO t SELECT value, value % 50, value FROM generate_series(401, 600)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO t SELECT value, 99, value FROM generate_series(1001, 5000)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    assert_eq!(db.engine().cold_volumes_for_test("t").0, 2, "two volumes");
+    for (sql, want) in [
+        ("UPDATE t SET v = v + 1 WHERE k = 7", 12),
+        ("DELETE FROM t WHERE k = 8", 12),
+    ] {
+        let before = write_hot_id_gathers();
+        refuse_side_walks(2);
+        let changed = db.execute(sql, ());
+        refuse_side_walks(0);
+        assert_eq!(changed.unwrap(), want, "{sql}");
+        let gathered = write_hot_id_gathers() - before;
+        assert_eq!(gathered, 0, "{sql} counted a walked volume's rows again");
+    }
+}

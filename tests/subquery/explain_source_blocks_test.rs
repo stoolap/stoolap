@@ -195,6 +195,9 @@ fn explain_runs_no_view_whose_names_were_not_recorded() {
         "SELECT d.id FROM (SELECT id FROM t) d WHERE d.id IN (SELECT n FROM rv)",
         "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM rv JOIN m ON rv.n = m.x WHERE m.x = t.v)",
         "SELECT id FROM t ORDER BY (SELECT MAX(n) FROM rv), id LIMIT 1",
+        "DELETE FROM t WHERE id IN (SELECT n FROM rv)",
+        "UPDATE t SET w = 0 WHERE EXISTS (SELECT 1 FROM rv WHERE rv.n = t.id)",
+        "WITH picked AS (SELECT n FROM rv) DELETE FROM t WHERE id IN (SELECT n FROM picked)",
     ]
     .into_iter()
     .enumerate()
