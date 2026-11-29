@@ -52,7 +52,7 @@ fn a_parallel_hash_join_makes_only_the_pairs_its_residual_passes() {
     }
 }
 
-#[cfg(feature = "test-failpoints")]
+#[cfg(all(feature = "test-failpoints", feature = "parallel"))]
 #[test]
 fn only_a_residual_asking_a_subquery_probes_on_one_thread() {
     use stoolap::test_failpoints::parallel_probes;

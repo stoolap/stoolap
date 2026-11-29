@@ -4023,6 +4023,7 @@ pub fn parallel_probes() -> usize {
     PARALLEL_PROBES.with(std::cell::Cell::get)
 }
 
+#[cfg(feature = "parallel")]
 pub(crate) fn parallel_probed() {
     PARALLEL_PROBES.with(|n| n.set(n.get() + 1));
 }
