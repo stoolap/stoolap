@@ -4004,6 +4004,30 @@ pub(crate) fn limit_hash_keyed(keys: usize) {
     LIMIT_HASH_KEYS.with(|n| n.set(n.get() + keys));
 }
 
+thread_local! {
+    static PARALLEL_JOIN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PARALLEL_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Rows the parallel hash joins this thread ran made, so far
+pub fn parallel_join_rows() -> usize {
+    PARALLEL_JOIN_ROWS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn parallel_join_made(rows: usize) {
+    PARALLEL_JOIN_ROWS.with(|n| n.set(n.get() + rows));
+}
+
+/// Probes this thread's hash joins spread across threads, so far
+pub fn parallel_probes() -> usize {
+    PARALLEL_PROBES.with(std::cell::Cell::get)
+}
+
+#[cfg(feature = "parallel")]
+pub(crate) fn parallel_probed() {
+    PARALLEL_PROBES.with(|n| n.set(n.get() + 1));
+}
+
 /// Rows this thread's streaming LIMIT joins built their hash tables on, so far
 pub fn limit_hash_build_rows() -> usize {
     LIMIT_HASH_BUILD_ROWS.with(std::cell::Cell::get)

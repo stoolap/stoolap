@@ -81,10 +81,10 @@ use crate::common::deadline::DeadlineSite;
 use crate::common::CompactArc;
 use crate::core::predicate::{kind, KeySide};
 use crate::core::{Result, Row, RowVec, Schema, Value};
-use crate::executor::aggregation::{compile_over_pair, compile_over_slots};
+use crate::executor::aggregation::compile_over_pair;
 use crate::executor::context::ExecutionContext;
 use crate::executor::expression::{
-    ExecuteContext, ExprVM, JoinFilter, Program, RowFilter, SharedProgram, SubqueryExecutor,
+    ExecuteContext, ExprVM, JoinFilter, Program, SharedProgram, SubqueryExecutor,
 };
 use crate::executor::hash_table::{ComputedKeys, JoinHashTable, SideKeys};
 use crate::executor::operator::{MaterializedOperator, Operator, RowRef};
@@ -95,7 +95,7 @@ use crate::executor::operators::index_nested_loop::{
 use crate::executor::operators::nested_loop_join::NestedLoopJoinOperator;
 use crate::executor::parallel::{
     parallel_hash_join_computed, parallel_hash_join_with_room, HashJoinSlices, ParallelConfig,
-    DEFAULT_PARALLEL_JOIN_THRESHOLD,
+    Residual, DEFAULT_PARALLEL_JOIN_THRESHOLD,
 };
 use crate::executor::prepared_join::{BuiltPrograms, Held, JoinProgramKey, PreparedJoin};
 use crate::executor::prepared_select::{JoinBlocks, PreparedRunner, SiteRunner};
@@ -329,19 +329,19 @@ impl<'a> StatementRun<'a> {
     }
 }
 
-/// The residual conditions of `analysis` as filters over `all_columns`,
-/// held with the statement's plan when it has one; with the statement's
-/// `blocks`, conditions of the ON they rewrote
+/// The residual conditions of `analysis` as filters over a (left, right)
+/// pair, held with the statement's plan when it has one; with the
+/// statement's `blocks`, conditions of the ON they rewrote
 fn residual_filters(
     analysis: &JoinAnalysis,
-    all_columns: &[String],
+    (left_columns, right_columns): (&[String], &[String]),
     ctx: &ExecutionContext,
     prepared: Option<&PreparedJoin>,
     blocks: Option<StatementRun<'_>>,
-) -> Result<Vec<RowFilter>> {
+) -> Result<Vec<JoinFilter>> {
     let compile_one = |cond: &Expression| match blocks {
-        Some(blocks) => blocks.blocks.compile(cond, false, global_registry()),
-        None => compile_over_slots(cond, all_columns, global_registry(), None, false, None),
+        Some(blocks) => blocks.blocks.compile(cond, true, global_registry()),
+        None => compile_over_pair(cond, left_columns, right_columns),
     };
     let compile = || {
         analysis
@@ -353,24 +353,26 @@ fn residual_filters(
     let read = |programs: &[SharedProgram]| {
         programs
             .iter()
-            .map(|program| RowFilter::from_program(CompactArc::clone(program)).with_context(ctx))
+            .map(|program| JoinFilter::from_program(CompactArc::clone(program)).with_context(ctx))
             .collect()
     };
     let conjuncts = analysis.key_conjuncts();
     Ok(match prepared {
         Some(prepared) => prepared.programs(
             |held| {
-                matches!(held, JoinProgramKey::HashResidual { left_keys, right_keys, key_conjuncts, columns }
+                matches!(held, JoinProgramKey::HashResidual { left_keys, right_keys, key_conjuncts, left_cols, right_cols }
                     if *left_keys == analysis.left_key_indices
                         && *right_keys == analysis.right_key_indices
                         && *key_conjuncts == conjuncts
-                        && columns == all_columns)
+                        && left_cols == left_columns
+                        && right_cols == right_columns)
             },
             || JoinProgramKey::HashResidual {
                 left_keys: analysis.left_key_indices.clone(),
                 right_keys: analysis.right_key_indices.clone(),
                 key_conjuncts: conjuncts.clone(),
-                columns: all_columns.to_vec(),
+                left_cols: left_columns.to_vec(),
+                right_cols: right_columns.to_vec(),
             },
             compile,
             read,
@@ -379,7 +381,7 @@ fn residual_filters(
             .residual_conditions
             .iter()
             .map(|cond| {
-                compile_one(cond).map(|program| RowFilter::from_program(program).with_context(ctx))
+                compile_one(cond).map(|program| JoinFilter::from_program(program).with_context(ctx))
             })
             .collect::<Result<_>>()?,
     })
@@ -446,16 +448,15 @@ impl JoinExecutor {
             request.left_columns,
             request.right_columns,
         );
-        let (source, residual_filters) = match method {
+        let source = match method {
             PairMethod::Hash { build_left } => {
                 let build_rows = match build_left {
                     true => sides.0.len(),
                     false => sides.1.len(),
                 };
-                let mut all_columns = request.left_columns.to_vec();
-                all_columns.extend(request.right_columns.iter().cloned());
+                let columns = (request.left_columns, request.right_columns);
                 let (ctx, prepared, blocks) = (request.ctx, request.prepared, request.blocks);
-                let site = blocks.and_then(|blocks| blocks.site(false));
+                let site = blocks.and_then(|blocks| blocks.site(true));
                 if Self::uses_parallel(&analysis, build_rows, None) {
                     JoinPath::ParallelHash.taken();
                     let counts = (sides.2.len(), sides.3.len());
@@ -473,23 +474,22 @@ impl JoinExecutor {
                         swapped,
                         (ParallelConfig::default(), ctx.deadline_of_call()),
                     )?;
-                    let filters = residual_filters(&analysis, &all_columns, ctx, prepared, blocks)?;
+                    let filters = residual_filters(&analysis, columns, ctx, prepared, blocks)?;
                     let source = StreamSource::Slices(Box::new(slices), Vec::new().into_iter());
                     return JoinStream::new(source, (filters, site), self.room)
                         .map(JoinRows::Streamed);
                 }
                 JoinPath::Hash.taken();
-                let (op, filters) = self.hash_join_operator(
+                let op = self.hash_join_operator(
                     sides,
                     (&analysis, keys),
-                    &all_columns,
                     build_left,
                     ctx,
                     prepared,
                     blocks,
                     site,
                 )?;
-                (StreamSource::Operator(Box::new(op)), (filters, site))
+                StreamSource::Operator(Box::new(op))
             }
             PairMethod::NestedLoop => {
                 JoinPath::NestedLoop.taken();
@@ -503,10 +503,10 @@ impl JoinExecutor {
                     blocks,
                     blocks.and_then(|blocks| blocks.site(true)),
                 )?;
-                (StreamSource::Operator(Box::new(op)), (Vec::new(), None))
+                StreamSource::Operator(Box::new(op))
             }
         };
-        JoinStream::new(source, residual_filters, self.room).map(JoinRows::Streamed)
+        JoinStream::new(source, (Vec::new(), None), self.room).map(JoinRows::Streamed)
     }
 
     /// The method `request`'s join runs by, the keys it runs with, and the
@@ -1048,33 +1048,21 @@ impl JoinExecutor {
             });
         }
 
-        // Compile the non-equality part of the ON clause
-        let is_inner = !analysis.join_type_str.contains("LEFT")
-            && !analysis.join_type_str.contains("RIGHT")
-            && !analysis.join_type_str.contains("FULL");
-
+        // The non-equality part of the ON clause, asked of each pair
         let residual_filters = residual_filters(
             &analysis,
-            &all_columns,
+            (&left_columns, &right_columns),
             request.ctx,
             request.prepared,
             request.blocks,
         )?;
-        let site = request.blocks.and_then(|blocks| blocks.site(false));
-
-        // OUTER joins have to reject a pair inside the operator so the row it
-        // came from still counts as unmatched; INNER joins can filter the
-        // output rows, which avoids materializing a candidate per pair.
-        let inline_filters: &[RowFilter] = if is_inner {
-            &residual_filters
-        } else {
+        if !residual_filters.is_empty() {
+            let site = request.blocks.and_then(|blocks| blocks.site(true));
             join_op = join_op.with_residual(residual_filters).with_blocks(site);
-            &[]
-        };
+        }
 
         // Execute with Volcano model - this is where true streaming happens!
-        let rows =
-            self.execute_operator_with_filter(&mut join_op, request.limit, inline_filters, site)?;
+        let rows = self.execute_operator(&mut join_op, request.limit)?;
 
         Ok(JoinResult {
             rows,
@@ -1180,14 +1168,6 @@ impl JoinExecutor {
         prepared: Option<&PreparedJoin>,
         blocks: Option<StatementRun<'_>>,
     ) -> Result<RowVec> {
-        // Use schema for column counts (not row data - handles empty tables correctly)
-        let left_col_count = left_columns.len();
-        let right_col_count = right_columns.len();
-
-        // Build combined column list for residual filter compilation
-        let mut all_columns = left_columns.to_vec();
-        all_columns.extend(right_columns.iter().cloned());
-
         let build_row_count = if build_left {
             left_rows.len()
         } else {
@@ -1199,9 +1179,7 @@ impl JoinExecutor {
                 left_rows,
                 right_rows,
                 (analysis, keys),
-                left_col_count,
-                right_col_count,
-                &all_columns,
+                (left_columns, right_columns),
                 build_left,
                 ctx,
                 prepared,
@@ -1215,7 +1193,6 @@ impl JoinExecutor {
                 (analysis, keys),
                 left_columns,
                 right_columns,
-                &all_columns,
                 build_left,
                 limit,
                 ctx,
@@ -1235,9 +1212,7 @@ impl JoinExecutor {
         left_rows: CompactArc<Vec<Row>>,
         right_rows: CompactArc<Vec<Row>>,
         (analysis, keys): (&JoinAnalysis, SideKeys),
-        left_col_count: usize,
-        right_col_count: usize,
-        all_columns: &[String],
+        columns: (&[String], &[String]),
         build_left: bool,
         ctx: &ExecutionContext,
         prepared: Option<&PreparedJoin>,
@@ -1245,7 +1220,9 @@ impl JoinExecutor {
     ) -> Result<RowVec> {
         JoinPath::ParallelHash.taken();
         let config = ParallelConfig::default();
-        let counts = (left_col_count, right_col_count);
+        let filters = residual_filters(analysis, columns, ctx, prepared, blocks)?;
+        let site = blocks.and_then(|blocks| blocks.site(true));
+        let counts = (columns.0.len(), columns.1.len());
         let ((probe_rows, build_rows), (probe_key_indices, build_key_indices), counts, swapped) =
             Self::probe_and_build((left_rows, right_rows), analysis, counts, build_left);
         let (probe_col_count, build_col_count) = counts;
@@ -1253,7 +1230,7 @@ impl JoinExecutor {
         // Execute parallel hash join
         let key_indices = (probe_key_indices, build_key_indices);
         let shape = (probe_col_count, build_col_count, self.room);
-        let run = (&config, ctx.deadline_of_call());
+        let run = (&config, ctx.deadline_of_call(), (&filters[..], site));
         let result = match keys {
             (None, None) => parallel_hash_join_with_room(
                 probe_rows.as_slice(),
@@ -1282,21 +1259,12 @@ impl JoinExecutor {
         };
 
         // Wrap with synthetic row IDs for join results
-        let mut rows: RowVec = result
+        Ok(result
             .rows
             .into_iter()
             .enumerate()
             .map(|(i, row)| (i as i64, row))
-            .collect();
-
-        // Only INNER joins reach this path: execute_hash_join() routes OUTER
-        // joins carrying a residual to the streaming operator.
-        let site = blocks.and_then(|blocks| blocks.site(false));
-        for filter in residual_filters(analysis, all_columns, ctx, prepared, blocks)? {
-            filter.retain_checked_with(&mut rows, site)?;
-        }
-
-        Ok(rows)
+            .collect())
     }
 
     /// The probe side and the build side of a parallel hash join that builds
@@ -1343,7 +1311,6 @@ impl JoinExecutor {
         analysis: (&JoinAnalysis, SideKeys),
         left_columns: &[String],
         right_columns: &[String],
-        all_columns: &[String],
         build_left: bool,
         limit: Option<u64>,
         ctx: &ExecutionContext,
@@ -1351,26 +1318,17 @@ impl JoinExecutor {
         blocks: Option<StatementRun<'_>>,
     ) -> Result<RowVec> {
         JoinPath::Hash.taken();
-        let site = blocks.and_then(|blocks| blocks.site(false));
+        let site = blocks.and_then(|blocks| blocks.site(true));
         let sides = (left_rows, right_rows, left_columns, right_columns);
-        let (mut join_op, inline_filters) = self.hash_join_operator(
-            sides,
-            analysis,
-            all_columns,
-            build_left,
-            ctx,
-            prepared,
-            blocks,
-            site,
-        )?;
+        let mut join_op =
+            self.hash_join_operator(sides, analysis, build_left, ctx, prepared, blocks, site)?;
 
         // Execute with Volcano model
-        self.execute_operator_with_filter(&mut join_op, limit, &inline_filters, site)
+        self.execute_operator(&mut join_op, limit)
     }
 
-    /// The hash join operator over both sides, an OUTER join asking its
-    /// residual of each pair inside it with `site`, and the residual filters
-    /// an INNER join's rows pass after it
+    /// The hash join operator over both sides, asking its residual of each
+    /// pair with `site` before the pair's row is made
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn hash_join_operator<'s>(
         &self,
@@ -1381,13 +1339,12 @@ impl JoinExecutor {
             &[String],
         ),
         (analysis, keys): (&JoinAnalysis, SideKeys),
-        all_columns: &[String],
         build_left: bool,
         ctx: &ExecutionContext,
         prepared: Option<&PreparedJoin>,
         blocks: Option<StatementRun<'_>>,
         site: Option<&'s dyn SubqueryExecutor>,
-    ) -> Result<(HashJoinOperator<'s>, Vec<RowFilter>)> {
+    ) -> Result<HashJoinOperator<'s>> {
         // Create input operators from Arc (unwraps if sole owner, clones if shared)
         let left_op = Box::new(MaterializedOperator::from_arc(
             left_rows,
@@ -1416,21 +1373,18 @@ impl JoinExecutor {
         .with_deadline(ctx.deadline_of_call())
         .with_computed_keys(keys);
 
-        // Compile the non-equality part of the ON clause
-        let is_inner = !analysis.join_type_str.contains("LEFT")
-            && !analysis.join_type_str.contains("RIGHT")
-            && !analysis.join_type_str.contains("FULL");
-
-        let residual_filters = residual_filters(analysis, all_columns, ctx, prepared, blocks)?;
-
-        // OUTER joins have to reject a pair inside the operator so the row it
-        // came from still counts as unmatched; INNER joins can filter the
-        // output rows, which avoids materializing a candidate per pair.
-        if is_inner {
-            return Ok((join_op, residual_filters));
+        // The non-equality part of the ON clause, asked of each pair
+        let residual_filters = residual_filters(
+            analysis,
+            (left_columns, right_columns),
+            ctx,
+            prepared,
+            blocks,
+        )?;
+        if !residual_filters.is_empty() {
+            join_op = join_op.with_residual(residual_filters).with_blocks(site);
         }
-        join_op = join_op.with_residual(residual_filters).with_blocks(site);
-        Ok((join_op, Vec::new()))
+        Ok(join_op)
     }
 
     /// Execute nested loop join using NestedLoopJoinOperator.
@@ -1462,7 +1416,7 @@ impl JoinExecutor {
         )?;
 
         // Execute with Volcano model
-        self.execute_operator_with_filter(&mut nl_op, limit, &[], None)
+        self.execute_operator(&mut nl_op, limit)
     }
 
     /// The nested loop operator over both sides, asking `condition` of each
@@ -1546,21 +1500,15 @@ impl JoinExecutor {
         )
     }
 
-    /// Execute operator with Volcano model and optional residual filter.
-    fn execute_operator_with_filter(
-        &self,
-        op: &mut dyn Operator,
-        limit: Option<u64>,
-        residual_filters: &[RowFilter],
-        blocks: Option<&dyn SubqueryExecutor>,
-    ) -> Result<RowVec> {
+    /// Execute operator with Volcano model
+    fn execute_operator(&self, op: &mut dyn Operator, limit: Option<u64>) -> Result<RowVec> {
         op.open()?;
 
         let max_rows = limit.map(|l| l as usize).unwrap_or(usize::MAX);
         let mut rows = RowVec::with_capacity(max_rows.min(1000));
         let mut row_id = 0i64;
 
-        while let Some(row) = next_passing(op, residual_filters, blocks, self.room)? {
+        while let Some(row) = next_owned(op, self.room)? {
             rows.push((row_id, row));
             row_id += 1;
 
@@ -1575,61 +1523,23 @@ impl JoinExecutor {
     }
 }
 
-/// The next row of the opened `op` that every one of `residual_filters`
-/// passes, made with room for `room` values more; None at its end
-#[inline]
-fn next_passing(
-    op: &mut dyn Operator,
-    residual_filters: &[RowFilter],
-    blocks: Option<&dyn SubqueryExecutor>,
-    room: usize,
-) -> Result<Option<Row>> {
-    while let Some(row_ref) = op.next()? {
-        let row = row_ref.into_owned_with_room(room);
-        if passes(residual_filters, &row, blocks)? {
-            return Ok(Some(row));
-        }
-    }
-    Ok(None)
+/// The next row of the opened `op`, made with room for `room` values more;
+/// None at its end
+#[inline(never)]
+fn next_owned(op: &mut dyn Operator, room: usize) -> Result<Option<Row>> {
+    let next = AlignedNext {
+        _tag: 0,
+        next: op.next(),
+    };
+    Ok(next.next?.map(|row| row.into_owned_with_room(room)))
 }
 
-/// Whether `row` passes every one of `residual_filters`
-#[inline]
-fn passes(
-    residual_filters: &[RowFilter],
-    row: &Row,
-    blocks: Option<&dyn SubqueryExecutor>,
-) -> Result<bool> {
-    // Specialized unrolling for common cases (1-4 filters)
-    Ok(match residual_filters.len() {
-        0 => true,
-        1 => residual_filters[0].matches_checked_with(row, blocks)?,
-        2 => {
-            residual_filters[0].matches_checked_with(row, blocks)?
-                && residual_filters[1].matches_checked_with(row, blocks)?
-        }
-        3 => {
-            residual_filters[0].matches_checked_with(row, blocks)?
-                && residual_filters[1].matches_checked_with(row, blocks)?
-                && residual_filters[2].matches_checked_with(row, blocks)?
-        }
-        4 => {
-            residual_filters[0].matches_checked_with(row, blocks)?
-                && residual_filters[1].matches_checked_with(row, blocks)?
-                && residual_filters[2].matches_checked_with(row, blocks)?
-                && residual_filters[3].matches_checked_with(row, blocks)?
-        }
-        _ => {
-            let mut all_pass = true;
-            for f in residual_filters {
-                if !f.matches_checked_with(row, blocks)? {
-                    all_pass = false;
-                    break;
-                }
-            }
-            all_pass
-        }
-    })
+/// An operator's next row with its payload on a 16-byte boundary, so the
+/// copies of it never split a cache line
+#[repr(C, align(16))]
+struct AlignedNext {
+    _tag: u64,
+    next: Result<Option<RowRef>>,
 }
 
 /// The joined rows an aggregation reads in one part, and a parallel hash
@@ -1655,11 +1565,11 @@ enum StreamSource<'a> {
     Slices(Box<HashJoinSlices>, std::vec::IntoIter<Row>),
 }
 
-/// A join's rows as they are made, each passed by the residual filters, an
-/// operator closed at their end
+/// A join's rows as they are made, an operator closed at their end
 pub(crate) struct JoinStream<'a> {
     source: StreamSource<'a>,
-    residual_filters: Vec<RowFilter>,
+    /// The residual a slice asks of each pair before its row is made
+    residual_filters: Vec<JoinFilter>,
     /// The site the residual filters ask their subqueries through
     site: Option<&'a dyn SubqueryExecutor>,
     room: usize,
@@ -1685,7 +1595,7 @@ impl<'a> JoinStream<'a> {
 
     fn new(
         mut source: StreamSource<'a>,
-        (residual_filters, site): (Vec<RowFilter>, Option<&'a dyn SubqueryExecutor>),
+        (residual_filters, site): (Vec<JoinFilter>, Option<&'a dyn SubqueryExecutor>),
         room: usize,
     ) -> Result<Self> {
         match &mut source {
@@ -1704,21 +1614,18 @@ impl<'a> JoinStream<'a> {
     }
 
     /// The next joined row; None once every row was made
-    pub(crate) fn next_row(&mut self, ctx: &ExecutionContext) -> Result<Option<Row>> {
+    pub(crate) fn next_row(&mut self) -> Result<Option<Row>> {
         if !self.open {
             return Ok(None);
         }
         let row = match &mut self.source {
-            StreamSource::Operator(op) => {
-                next_passing(&mut **op, &self.residual_filters, self.site, self.room)?
-            }
+            StreamSource::Operator(op) => next_owned(&mut **op, self.room)?,
             StreamSource::Index(op) => op.next()?.map(RowRef::into_owned),
             StreamSource::IndexBatch(op) => op.next_joined()?,
             StreamSource::Slices(slices, rows) => loop {
                 match rows.next() {
                     Some(row) => break Some(row),
-                    None if next_slice(slices, rows, (&self.residual_filters, self.site), ctx)? => {
-                    }
+                    None if next_slice(slices, rows, (&self.residual_filters, self.site))? => {}
                     None => break None,
                 }
             },
@@ -1758,7 +1665,7 @@ impl<'a> JoinStream<'a> {
                     part.extend(made.by_ref().take(wanted).map(|row| (0, row)));
                     ctx.charge(DeadlineSite::JoinParts, part.len() - held)?;
                     if part.len() < rows
-                        && !next_slice(slices, made, (&self.residual_filters, self.site), ctx)?
+                        && !next_slice(slices, made, (&self.residual_filters, self.site))?
                     {
                         self.open = false;
                         return Ok(false);
@@ -1780,7 +1687,7 @@ impl<'a> JoinStream<'a> {
                     }
                     ctx.charge(DeadlineSite::JoinParts, part.len() - held)?;
                 }
-                _ => match self.next_row(ctx)? {
+                _ => match self.next_row()? {
                     Some(row) => {
                         part.push((0, row));
                         ctx.charge(DeadlineSite::JoinParts, 1)?;
@@ -1793,38 +1700,18 @@ impl<'a> JoinStream<'a> {
     }
 }
 
-/// The next slice of `slices` in `rows`, the rows `residual_filters` pass
-/// through `site`, each row asked charged against `ctx`'s deadline; false
-/// after the last
+/// The next slice of `slices` in `rows`, the pairs that pass `residual`;
+/// false after the last
 fn next_slice(
     slices: &mut HashJoinSlices,
     rows: &mut std::vec::IntoIter<Row>,
-    (residual_filters, site): (&[RowFilter], Option<&dyn SubqueryExecutor>),
-    ctx: &ExecutionContext,
+    residual: Residual<'_>,
 ) -> Result<bool> {
-    let mut slice = slices.next_slice(join_part_rows())?;
+    let slice = slices.next_slice(join_part_rows(), residual)?;
     #[cfg(feature = "test-failpoints")]
     crate::test_failpoints::join_part_held(slice.len());
     if slice.is_empty() {
         return Ok(false);
-    }
-    if !residual_filters.is_empty() {
-        let mut failed = None;
-        slice.retain(|row| {
-            if failed.is_some() {
-                return false;
-            }
-            let asked = ctx.charge(DeadlineSite::JoinParts, 1);
-            asked
-                .and_then(|()| passes(residual_filters, row, site))
-                .unwrap_or_else(|e| {
-                    failed = Some(e);
-                    false
-                })
-        });
-        if let Some(e) = failed {
-            return Err(e);
-        }
     }
     *rows = slice.into_iter();
     Ok(true)
