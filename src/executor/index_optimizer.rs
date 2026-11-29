@@ -51,7 +51,7 @@ const FETCH_BATCH_ROWS: usize = 1024;
 
 /// The most candidate ids an IN list's members may name in all, 512 KiB
 /// of ids, before the members are read by a scan instead
-const IN_CANDIDATE_CAP: usize = 65_536;
+pub(crate) const IN_CANDIDATE_CAP: usize = 65_536;
 
 /// The members of a set as the comparison reads them against a numeric
 /// column: the numbers, a TEXT read as one; and whether a member was UNKNOWN
@@ -305,7 +305,7 @@ impl Executor {
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::in_members_probed();
             table.equality_candidates_in(
-                column,
+                &[column],
                 membership.values(),
                 IN_CANDIDATE_CAP,
                 &mut ids,

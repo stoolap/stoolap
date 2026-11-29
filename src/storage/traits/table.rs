@@ -1085,17 +1085,21 @@ pub trait Table: Send + Sync {
 
     /// `equality_candidates` for every key of `keys` under one capture of
     /// the table: at most `max` ids in all, sorted and distinct, or None
-    /// and `out` as it was. A NULL key equals nothing and adds no id. The
-    /// ids are candidates: a caller reads each row and checks its value
+    /// and `out` as it was. A key is a value of each of `columns` in turn,
+    /// `keys` the keys one after another; one with a NULL equals nothing
+    /// and adds no id, and keys ending in a part of a key answer None. Keys
+    /// of more than one column are asked of an index over exactly those
+    /// columns. The ids are candidates: a caller reads each row and checks
+    /// its values
     fn equality_candidates_in(
         &self,
-        column: &str,
+        columns: &[&str],
         keys: &[Value],
         max: usize,
         out: &mut Vec<i64>,
         scratch: &mut ProbeScratch,
     ) -> Result<Option<CappedEqual>> {
-        let _ = (column, keys, max, out, scratch);
+        let _ = (columns, keys, max, out, scratch);
         Ok(None)
     }
 

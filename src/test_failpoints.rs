@@ -1512,6 +1512,22 @@ pub(crate) fn in_members_read(by_scan: bool) {
     IN_MEMBER_READS[by_scan as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+thread_local! {
+    /// The joins whose inner rows an index over their key pairs named, and
+    /// the ids it named, on this thread
+    static TUPLE_MEMBER_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The joins whose inner rows an index over their key pairs named, and the
+/// ids it named, on this thread so far
+pub fn tuple_member_reads() -> (usize, usize) {
+    TUPLE_MEMBER_READS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn tuple_members_read(ids: usize) {
+    TUPLE_MEMBER_READS.with(|n| n.set((n.get().0 + 1, n.get().1 + ids)));
+}
+
 /// Process-wide: IN members asked of a table's candidates
 static IN_MEMBER_PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
