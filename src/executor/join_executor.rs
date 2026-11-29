@@ -84,7 +84,7 @@ use crate::core::{Result, Row, RowVec, Schema, Value};
 use crate::executor::aggregation::{compile_over_pair, compile_over_slots};
 use crate::executor::context::ExecutionContext;
 use crate::executor::expression::{
-    ExecuteContext, ExprVM, JoinFilter, RowFilter, SharedProgram, SubqueryExecutor,
+    ExecuteContext, ExprVM, JoinFilter, Program, RowFilter, SharedProgram, SubqueryExecutor,
 };
 use crate::executor::hash_table::{ComputedKeys, JoinHashTable, SideKeys};
 use crate::executor::operator::{MaterializedOperator, Operator, RowRef};
@@ -599,8 +599,12 @@ impl JoinExecutor {
                 return Ok(((None, None), analysis.key_conjuncts()));
             }
         };
-        let (left_programs, right_programs) = programs.split_at(left_exprs.len());
         let ctx = request.ctx;
+        let programs: Vec<SharedProgram> = programs
+            .into_iter()
+            .map(|program| Program::bound(program, ctx.params()))
+            .collect();
+        let (left_programs, right_programs) = programs.split_at(left_exprs.len());
         let site = request.blocks.and_then(|blocks| blocks.site(true));
         let deadline = ctx.deadline_of_call();
         let mut vm = ExprVM::new();

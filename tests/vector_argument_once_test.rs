@@ -86,9 +86,10 @@ fn allocations(test: &str, rows: i64, sql: &str) -> usize {
         .collect();
     db.execute(&format!("INSERT INTO t VALUES {}", values.join(",")), ())
         .unwrap();
-    db.execute("CREATE TABLE r (id INTEGER PRIMARY KEY)", ())
+    db.execute("CREATE TABLE r (id INTEGER PRIMARY KEY, k INTEGER)", ())
         .unwrap();
-    db.execute("INSERT INTO r SELECT id FROM t", ()).unwrap();
+    db.execute("INSERT INTO r SELECT id, id FROM t", ())
+        .unwrap();
     let stmt = db.prepare(sql).unwrap();
     let count = || -> i64 {
         match sql.contains("$1") {
@@ -159,6 +160,26 @@ fn a_parameter_folded_into_a_vector_argument_is_read_once_per_execution() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_text_vector_in_a_join_key_is_read_once_per_execution() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let vector = allocations(
+        "join_key",
+        2_000,
+        "SELECT COUNT(*) FROM t JOIN r \
+         ON t.id + CAST(VEC_DISTANCE_L2(t.e, $1) * 0 AS INTEGER) = r.k",
+    );
+    let plain = allocations(
+        "join_key_plain",
+        2_000,
+        "SELECT COUNT(*) FROM t JOIN r ON t.id + CAST(LENGTH($1) * 0 AS INTEGER) = r.k",
+    );
+    assert!(
+        vector < plain + 200,
+        "{vector} allocations over 2000 rows with a vector distance in the key, {plain} without"
+    );
 }
 
 #[test]
