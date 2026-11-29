@@ -740,7 +740,7 @@ use super::utils::{
     add_table_qualifier, bare_name, build_column_index_map, by_qualifier, collect_table_qualifiers,
     collect_unqualified_columns, column_kinds, combine_predicates_with_and, dummy_token, eq_folded,
     eq_folded_qualified, eq_names, expression_contains_aggregate, extract_and_conditions,
-    extract_base_column_name, extract_join_keys_and_residual, find_named_column,
+    extract_base_column_name, extract_join_keys_and_residual, find_sole_column,
     flatten_and_predicates, flip_operator, for_each_qualified_star_column,
     get_table_alias_from_expr, index_join_residual, infix_to_operator, item_name,
     may_key_on_expressions, needed_columns, order_by_names_an_alias, qualified, qualified_index,
@@ -4433,7 +4433,7 @@ impl Executor {
                         .collect(),
                 ),
             };
-            let left_key_idx = find_named_column(&left_key_col, &left_cols);
+            let left_key_idx = find_sole_column(&left_key_col, &left_cols);
             let join_key_values: Vec<Value> = if let Some(idx) = left_key_idx {
                 left_rows
                     .iter()
@@ -4648,7 +4648,7 @@ impl Executor {
                             // A literal list for the IN list path: integer keys narrow
                             // any column, others only one of their own type, NaN none
                             let mut members_of = |(inner_col, outer_col): &(String, String)| {
-                                let idx = find_named_column(outer_col, &columns)?;
+                                let idx = find_sole_column(outer_col, &columns)?;
                                 let inner_type = inner_type(inner_col);
                                 let mut seen = ValueSet::default();
                                 let mut keys = Vec::new();
