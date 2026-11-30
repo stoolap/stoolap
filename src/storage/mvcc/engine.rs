@@ -98,10 +98,17 @@ struct ReplayLog {
     /// The volume files a TRUNCATE emptied, removed after the replay unless
     /// a later attach took one
     truncated: Vec<(u64, std::path::PathBuf)>,
-    /// Per table, the tombstones the replay added that its manifest did not
-    /// hold: a TRUNCATE or DROP the manifest reflects takes them back, since
-    /// they hid rows that went before the volumes it lists came
-    replayed_tombstones: KeyMap<String, Vec<i64>>,
+    /// Per segment manager, by its address since a rename moves it to
+    /// another name, the tombstones the replay added that its manifest did
+    /// not hold: a TRUNCATE or DROP the manifest reflects takes them back,
+    /// since they hid rows that went before the volumes it lists came
+    replayed_tombstones: KeyMap<usize, Vec<i64>>,
+}
+
+/// The key of `mgr` in `ReplayLog::replayed_tombstones`; a manager leaves
+/// the replay only by a DROP, which takes its entry out first
+fn replay_key(mgr: &Arc<crate::storage::volume::manifest::SegmentManager>) -> usize {
+    Arc::as_ptr(mgr) as usize
 }
 
 impl ReplayLog {
@@ -2689,14 +2696,15 @@ impl MVCCEngine {
                 // takes them back, else they go once the log is read. A
                 // manifest written after the drop is the table created
                 // again under the name, whose segments stay
-                let recreated = (self.segment_managers.read().get(&table_name))
+                let named = self.segment_managers.read().get(&table_name).cloned();
+                let recreated = named
+                    .as_ref()
                     .is_some_and(|mgr| entry.lsn <= mgr.segments_lsn());
-                let replayed = log.replayed_tombstones.remove(&table_name);
-                if recreated
-                    && let Some(ids) = replayed
-                    && let Some(mgr) = self.segment_managers.read().get(&table_name)
-                {
-                    mgr.remove_tombstones_for_rows(&ids.into_iter().collect());
+                if let Some(mgr) = &named {
+                    let replayed = log.replayed_tombstones.remove(&replay_key(mgr));
+                    if recreated && let Some(ids) = replayed {
+                        mgr.remove_tombstones_for_rows(&ids.into_iter().collect());
+                    }
                 }
                 if !recreated && let Some(mgr) = self.segment_managers.write().remove(&table_name) {
                     // A name the open gave moved files leaves them to their own
@@ -2829,7 +2837,7 @@ impl MVCCEngine {
                 // so it is excluded from scans and point lookups.
                 if in_volume {
                     if !mgr.is_tombstoned(entry.row_id) {
-                        (log.replayed_tombstones.entry(table_name.clone()))
+                        (log.replayed_tombstones.entry(replay_key(&mgr)))
                             .or_default()
                             .push(entry.row_id);
                     }
@@ -2916,14 +2924,15 @@ impl MVCCEngine {
                 }
                 // Segments a manifest wrote after the truncate already
                 // reflect it, the loads committed after it among them
-                let reflected = (self.segment_managers.read().get(&table_name))
+                let named = self.segment_managers.read().get(&table_name).cloned();
+                let reflected = named
+                    .as_ref()
                     .is_some_and(|mgr| entry.lsn <= mgr.segments_lsn());
-                let replayed = log.replayed_tombstones.remove(&table_name);
-                if reflected
-                    && let Some(ids) = replayed
-                    && let Some(mgr) = self.segment_managers.read().get(&table_name)
-                {
-                    mgr.remove_tombstones_for_rows(&ids.into_iter().collect());
+                if let Some(mgr) = &named {
+                    let replayed = log.replayed_tombstones.remove(&replay_key(mgr));
+                    if reflected && let Some(ids) = replayed {
+                        mgr.remove_tombstones_for_rows(&ids.into_iter().collect());
+                    }
                 }
                 // Clear segments (truncate removes everything)
                 if !reflected {
@@ -3756,8 +3765,18 @@ impl MVCCEngine {
                 let new_table_name = renamed_to(data)
                     .ok_or_else(|| Error::internal("invalid RenameTable data: missing new name"))?;
 
-                // Apply the RENAME TABLE using engine method
-                self.rename_table(&table_name, &new_table_name)?;
+                // A manifest under the old name written after this rename,
+                // with the renamed table's files found under the new name, is
+                // a table created again under the old one: those files were
+                // moved then, and that table's stay where they are
+                let later = {
+                    let mgrs = self.segment_managers.read();
+                    mgrs.get(&table_name.to_lowercase())
+                        .is_some_and(|mgr| lsn <= mgr.segments_lsn())
+                        && mgrs.contains_key(&new_table_name.to_lowercase())
+                };
+                self.operations()
+                    .rename_table_moving(&table_name, &new_table_name, !later)?;
             }
             6 => {
                 // ClusterBy: count (u16) then column indices (u16 each)
@@ -10960,13 +10979,13 @@ impl TransactionEngineOperations for EngineOperations {
         Ok(schemas.keys().cloned().collect())
     }
 
-    fn rename_table(&self, old_name: &str, new_name: &str) -> Result<()> {
+    fn rename_table_moving(&self, old_name: &str, new_name: &str, files: bool) -> Result<()> {
         let old_name_lower = old_name.to_lowercase();
         let new_name_lower = new_name.to_lowercase();
 
         // Files under the new name are taken over only by a replay whose
         // open loaded them there, from a manager that holds no rows
-        let taken = {
+        let taken = files && {
             let mgrs = self.segment_managers.read();
             let moving = mgrs.get(&old_name_lower);
             match mgrs.get(&new_name_lower) {
@@ -11027,7 +11046,7 @@ impl TransactionEngineOperations for EngineOperations {
 
         // Move segment manager to new name and update its manifest table_name
         // (persist() uses manifest.table_name for the on-disk directory)
-        {
+        if files {
             let mut mgrs = self.segment_managers.write();
             if let Some(mgr) = mgrs.remove(&old_name_lower) {
                 mgrs.entry(new_name_lower.clone()).or_insert(mgr);
@@ -11040,11 +11059,15 @@ impl TransactionEngineOperations for EngineOperations {
             .filter(|pm| pm.is_enabled())
             .map(|pm| pm.path().join("volumes").join(&old_name_lower))
             .is_some_and(|old_dir| old_dir.exists());
-        if !files_to_move && let Some(mgr) = self.segment_managers.read().get(&new_name_lower) {
+        if files
+            && !files_to_move
+            && let Some(mgr) = self.segment_managers.read().get(&new_name_lower)
+        {
             mgr.rename(new_name_lower.as_str());
         }
         // Rename on-disk volume directory and tombstones
-        if let Some(ref pm) = *self.persistence
+        if files
+            && let Some(ref pm) = *self.persistence
             && pm.is_enabled()
         {
             let vol_dir = pm.path().join("volumes");

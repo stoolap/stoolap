@@ -264,8 +264,15 @@ impl MVCCEngine {
         let written = || crate::storage::volume::manifest::TableManifest::written_in_v9(&manifest);
         if !written() {
             let _ddl = self.ddl_guard();
+            let previous = load.mgr.segments_lsn();
             load.mgr.raise_segments_lsn(pm.current_lsn());
-            load.mgr.persist_manifest_only()?;
+            let persisted = load.mgr.persist_manifest_only();
+            // Not written, the position goes back: a later checkpoint would
+            // write it, and V9, for a table that took no volume
+            if persisted.is_err() || !written() {
+                load.mgr.restore_segments_lsn(previous);
+            }
+            persisted?;
         }
         // What decides is the file: a write that failed or was skipped
         // leaves the next load to write it

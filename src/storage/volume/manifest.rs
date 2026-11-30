@@ -4484,6 +4484,12 @@ impl SegmentManager {
         manifest.segments_lsn = manifest.segments_lsn.max(lsn);
     }
 
+    /// Puts the position back to `lsn`, read before a raise whose manifest
+    /// was not written; the caller holds the DDL guard every raise takes
+    pub(crate) fn restore_segments_lsn(&self, lsn: u64) {
+        self.manifest.write().segments_lsn = lsn;
+    }
+
     /// Persist only the manifest.
     pub fn persist_manifest_only(&self) -> Result<()> {
         let Some(ref vol_dir) = self.volume_dir else {

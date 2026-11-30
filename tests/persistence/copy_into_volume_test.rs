@@ -841,6 +841,56 @@ fn a_row_deleted_before_a_truncate_does_not_hide_the_copy_of_its_id() {
     assert_eq!(scalar(&db, "SELECT n FROM t WHERE id = 7"), 14);
 }
 
+#[test]
+fn a_row_deleted_before_a_truncate_under_another_name_does_not_hide_the_copy_of_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (7, 0, 'old')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    for sql in [
+        "DELETE FROM t WHERE id = 7",
+        "ALTER TABLE t RENAME TO u",
+        "TRUNCATE TABLE u",
+        "ALTER TABLE u RENAME TO t",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.execute(&copy_sql(&file), ()).unwrap();
+    let image = dir.path().join("image");
+    crash_image(&db_dir, &image);
+    drop(db);
+    let db = open(&image);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), ROWS);
+    assert_eq!(scalar(&db, "SELECT n FROM t WHERE id = 7"), 14);
+}
+
+#[test]
+fn a_name_given_again_after_a_rename_keeps_both_tables_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (-1, 5, 'old'), (-2, 6, 'old')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("ALTER TABLE t RENAME TO u", ()).unwrap();
+    db.execute(TABLE, ()).unwrap();
+    db.execute(&copy_sql(&file), ()).unwrap();
+    let image = dir.path().join("image");
+    crash_image(&db_dir, &image);
+    drop(db);
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM u"), 2);
+    assert_eq!(scalar(&db, "SELECT SUM(n) FROM u"), 11);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), ROWS);
+    assert_eq!(scalar(&db, "SELECT SUM(n) FROM t"), ROWS * (ROWS + 1));
+}
+
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_point_read_in_a_transaction_while_the_copy_commits_does_not_read_its_rows() {
@@ -907,6 +957,16 @@ fn a_manifest_write_that_failed_before_the_first_volume_is_made_again() {
     assert_eq!(loaded.unwrap(), ROWS);
     assert_eq!(volume_rows(&db), 1, "a table not readied took volumes");
     let manifest = db_dir.join("volumes").join("t").join("manifest.bin");
+    let version = |path: &Path| {
+        let data = std::fs::read(path).unwrap();
+        u32::from_le_bytes(data[4..8].try_into().unwrap())
+    };
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    assert_eq!(
+        version(&manifest),
+        8,
+        "a checkpoint wrote V9 for a table that took no volume"
+    );
     let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
     let into = std::sync::Arc::clone(&seen);
     stoolap::test_failpoints::before_volume_load_publishes(move || {
