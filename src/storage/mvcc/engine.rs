@@ -11015,7 +11015,13 @@ impl TransactionEngineOperations for EngineOperations {
         let new_name_lower = new_name.to_lowercase();
         // Both names take no volume load until the log no longer holds this
         // rename: its replay moves directories by name. Counted under the
-        // set's lock, which a cut compares and clears under
+        // set's lock, which a cut compares and clears under; an engine
+        // without files has no cut and takes no load
+        if self
+            .persistence
+            .as_ref()
+            .as_ref()
+            .is_some_and(|pm| pm.is_enabled())
         {
             let mut renamed = self.renamed_since_cut.lock();
             renamed.extend([old_name_lower.clone(), new_name_lower.clone()]);
