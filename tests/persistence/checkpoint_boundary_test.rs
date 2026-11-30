@@ -130,3 +130,23 @@ fn a_crash_between_two_tables_manifests_of_a_cutting_checkpoint_keeps_both_table
     };
     assert_eq!((rows("a"), rows("b")), (100, 201));
 }
+
+#[test]
+fn a_lost_checkpoint_meta_leaves_the_replay_at_the_manifests_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 1), (2, 2)", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    // In the log file the first cut left, before the next cut's catalog copies
+    db.execute("UPDATE t SET n = 20 WHERE id = 2", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    drop(db);
+    std::fs::remove_file(db_dir.join("wal").join("checkpoint.meta")).unwrap();
+    let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    let n: i64 = db.query_one("SELECT n FROM t WHERE id = 2", ()).unwrap();
+    assert_eq!(n, 20);
+}

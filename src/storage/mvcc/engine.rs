@@ -4516,6 +4516,8 @@ impl MVCCEngine {
         let mut min_checkpoint_lsn: u64 = u64::MAX;
         let mut has_table_dirs = false;
         let mut any_loaded = false;
+        // A table directory whose manifest holds no boundary, or has none
+        let mut unbounded = false;
 
         for entry in entries {
             let entry = entry?;
@@ -4543,6 +4545,7 @@ impl MVCCEngine {
                     if lsn > 0 && lsn < min_checkpoint_lsn {
                         min_checkpoint_lsn = lsn;
                     }
+                    unbounded |= lsn == 0;
                     any_loaded = true;
 
                     // Store the segment manager so WAL replay can use
@@ -4558,6 +4561,7 @@ impl MVCCEngine {
                 }
                 Ok(None) => {
                     // No manifest.bin in this directory, skip
+                    unbounded = true;
                 }
                 Err(e) => {
                     return Err(Error::Internal {
@@ -4583,9 +4587,12 @@ impl MVCCEngine {
             return Ok(Some(0));
         }
 
-        // No later than the published boundary: a checkpoint publishes it once
-        // every manifest is written, so a crash between two manifests leaves
-        // one table's at the new boundary and another's behind it, or at 0
+        if !unbounded {
+            return Ok(Some(min_checkpoint_lsn));
+        }
+        // A table without a boundary has its rows past the published one: a
+        // checkpoint publishes it once every manifest is written, so a crash
+        // between two manifests leaves a new boundary beside one at 0
         let published = crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
             &pm.path().join("wal").join("checkpoint.meta"),
         )
