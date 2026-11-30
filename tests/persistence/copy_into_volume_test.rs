@@ -820,6 +820,104 @@ fn the_manifest_is_one_an_older_build_refuses_before_any_attach_record() {
     assert_eq!(seen.lock().unwrap().take(), Some(9));
 }
 
+#[test]
+fn a_row_deleted_before_a_truncate_does_not_hide_the_copy_of_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (7, 0, 'old')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("DELETE FROM t WHERE id = 7", ()).unwrap();
+    db.execute("TRUNCATE TABLE t", ()).unwrap();
+    db.execute(&copy_sql(&file), ()).unwrap();
+    let image = dir.path().join("image");
+    crash_image(&db_dir, &image);
+    drop(db);
+    let db = open(&image);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), ROWS);
+    assert_eq!(scalar(&db, "SELECT n FROM t WHERE id = 7"), 14);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_point_read_in_a_transaction_while_the_copy_commits_does_not_read_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db = open(&dir.path().join("db"));
+    db.execute(TABLE, ()).unwrap();
+    let mut tx = db.begin().unwrap();
+    let before = tx.id();
+    tx.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    tx.commit().unwrap();
+    let reader = db.clone();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let into = std::sync::Arc::clone(&seen);
+    stoolap::test_failpoints::before_commit_marker(move || {
+        reader.execute("BEGIN", ()).unwrap();
+        let sql = format!("SELECT COUNT(*) FROM t AS OF TRANSACTION {before}");
+        let read = reader
+            .query_one::<i64, _>(&sql, ())
+            .map_err(|e| e.to_string());
+        reader.execute("COMMIT", ()).unwrap();
+        *into.lock().unwrap() = Some(read);
+    });
+    db.execute(&copy_sql(&file), ()).unwrap();
+    assert_eq!(seen.lock().unwrap().take(), Some(Ok(1)));
+}
+
+#[test]
+fn a_copy_that_writes_no_volume_leaves_the_manifest_v8() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=1000);
+    let db_dir = dir.path().join("db");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute(&copy_sql(&file), ()).unwrap();
+    assert!(db
+        .execute(&copy_sql(&dir.path().join("missing.csv")), ())
+        .is_err());
+    let data = std::fs::read(db_dir.join("volumes").join("t").join("manifest.bin")).unwrap();
+    assert_eq!(u32::from_le_bytes(data[4..8].try_into().unwrap()), 8);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_manifest_write_that_failed_before_the_first_volume_is_made_again() {
+    use std::sync::atomic::Ordering::Release;
+    use stoolap::test_failpoints::{FailpointGuard, MANIFEST_WRITE_FAIL};
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    MANIFEST_WRITE_FAIL.store(true, Release);
+    let first = csv(dir.path(), "first.csv", 1..=ROWS);
+    let loaded = db.execute(&copy_sql(&first), ());
+    MANIFEST_WRITE_FAIL.store(false, Release);
+    assert_eq!(loaded.unwrap(), ROWS);
+    assert_eq!(volume_rows(&db), 1, "a table not readied took volumes");
+    let manifest = db_dir.join("volumes").join("t").join("manifest.bin");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let into = std::sync::Arc::clone(&seen);
+    stoolap::test_failpoints::before_volume_load_publishes(move || {
+        let data = std::fs::read(&manifest).unwrap();
+        *into.lock().unwrap() = Some(u32::from_le_bytes(data[4..8].try_into().unwrap()));
+    });
+    let second = csv(dir.path(), "second.csv", ROWS + 1..=2 * ROWS);
+    db.execute(&copy_sql(&second), ()).unwrap();
+    assert_eq!(seen.lock().unwrap().take(), Some(9));
+}
+
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_row_committed_into_the_range_meanwhile_fails_the_copy() {

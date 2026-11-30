@@ -798,6 +798,20 @@ impl TableManifest {
             crate::core::Error::internal(format!("failed to deserialize manifest: {}", e))
         })
     }
+
+    /// Whether the manifest file at `path` is V9 or later, read from its
+    /// header; false when it cannot be read
+    pub(crate) fn written_in_v9(path: &Path) -> bool {
+        use std::io::Read;
+        let mut header = [0u8; 8];
+        std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut header))
+            .is_ok_and(|()| {
+                header[0..4] == MANIFEST_MAGIC
+                    && u32::from_le_bytes([header[4], header[5], header[6], header[7]])
+                        >= MANIFEST_VERSION
+            })
+    }
 }
 
 /// A manifest as read from disk, with the tombstones stored beside it as

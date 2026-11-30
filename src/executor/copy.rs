@@ -338,7 +338,7 @@ impl Executor {
                 )?;
             }
 
-            sink.put(table, row)?;
+            sink.put(table, &self.engine, row)?;
             rows_affected += 1;
         }
 
@@ -422,7 +422,7 @@ impl Executor {
                 check_programs,
                 (fk_schema, &mut *pending),
             )?;
-            sink.put(table, row)?;
+            sink.put(table, &self.engine, row)?;
             rows_affected += 1;
         }
 
@@ -531,7 +531,7 @@ impl CopySink {
     /// Takes one row. A row whose id falls out of order sends the rows
     /// before it into the table, in the order they came and with the ids
     /// they were given, and itself and every row after it too
-    fn put(&mut self, table: &mut Box<dyn Table>, mut row: Row) -> Result<()> {
+    fn put(&mut self, table: &mut Box<dyn Table>, engine: &MVCCEngine, mut row: Row) -> Result<()> {
         let (spilled, rising) = match self {
             CopySink::Table => return table.insert_discard(row).map(drop),
             CopySink::Volumes(load) => {
@@ -553,8 +553,15 @@ impl CopySink {
                 (None, rising)
             }
         };
+        // The table is readied for volumes before the first is written; one
+        // that cannot be takes the rows itself
+        let write = rising
+            && match &*self {
+                CopySink::Gathering(load, _) => engine.ready_volume_load(load).is_ok(),
+                _ => false,
+            };
         match (std::mem::replace(self, CopySink::Table), spilled) {
-            (CopySink::Gathering(mut load, rows), _) if rising => {
+            (CopySink::Gathering(mut load, rows), _) if write => {
                 for (row_id, row) in rows {
                     load.push(row_id, &row)?;
                 }

@@ -98,6 +98,10 @@ struct ReplayLog {
     /// The volume files a TRUNCATE emptied, removed after the replay unless
     /// a later attach took one
     truncated: Vec<(u64, std::path::PathBuf)>,
+    /// Per table, the tombstones the replay added that its manifest did not
+    /// hold: a TRUNCATE or DROP the manifest reflects takes them back, since
+    /// they hid rows that went before the volumes it lists came
+    replayed_tombstones: KeyMap<String, Vec<i64>>,
 }
 
 impl ReplayLog {
@@ -2687,6 +2691,13 @@ impl MVCCEngine {
                 // again under the name, whose segments stay
                 let recreated = (self.segment_managers.read().get(&table_name))
                     .is_some_and(|mgr| entry.lsn <= mgr.segments_lsn());
+                let replayed = log.replayed_tombstones.remove(&table_name);
+                if recreated
+                    && let Some(ids) = replayed
+                    && let Some(mgr) = self.segment_managers.read().get(&table_name)
+                {
+                    mgr.remove_tombstones_for_rows(&ids.into_iter().collect());
+                }
                 if !recreated && let Some(mgr) = self.segment_managers.write().remove(&table_name) {
                     // A name the open gave moved files leaves them to their own
                     if mgr.table_name().as_str() == table_name {
@@ -2817,6 +2828,11 @@ impl MVCCEngine {
                 // If the deleted row_id lives in a cold segment, add a tombstone
                 // so it is excluded from scans and point lookups.
                 if in_volume {
+                    if !mgr.is_tombstoned(entry.row_id) {
+                        (log.replayed_tombstones.entry(table_name.clone()))
+                            .or_default()
+                            .push(entry.row_id);
+                    }
                     // Recovery tombstones get commit_seq=0, which is always visible
                     // to all new snapshots (any begin_seq > 0). This is correct:
                     // these tombstones were committed before the restart.
@@ -2902,6 +2918,13 @@ impl MVCCEngine {
                 // reflect it, the loads committed after it among them
                 let reflected = (self.segment_managers.read().get(&table_name))
                     .is_some_and(|mgr| entry.lsn <= mgr.segments_lsn());
+                let replayed = log.replayed_tombstones.remove(&table_name);
+                if reflected
+                    && let Some(ids) = replayed
+                    && let Some(mgr) = self.segment_managers.read().get(&table_name)
+                {
+                    mgr.remove_tombstones_for_rows(&ids.into_iter().collect());
+                }
                 // Clear segments (truncate removes everything)
                 if !reflected {
                     let mgrs = self.segment_managers.read();

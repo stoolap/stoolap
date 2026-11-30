@@ -9056,6 +9056,9 @@ impl Table for SegmentedTable {
         self.across_seals(|generation| {
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::merged_read_began();
+            // A volume whose commit is in flight is part of no point; one
+            // that completed raised the history mark over the points before it
+            let cut = self.hot.commit_cut();
             let mut decided = KeySet::default();
             let hot_rows = self.hot.rows_at(point, Some(&mut decided), deadline)?;
             if let Some(authority) = authority.as_deref_mut() {
@@ -9063,14 +9066,8 @@ impl Table for SegmentedTable {
             }
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::as_of_hot_read();
-            let Some(cold_rows) = self.collect_cold_rows(
-                None,
-                decided,
-                generation,
-                Some(point),
-                &CommitCut::every(),
-                deadline,
-            )?
+            let Some(cold_rows) =
+                self.collect_cold_rows(None, decided, generation, Some(point), &cut, deadline)?
             else {
                 return Ok(None);
             };

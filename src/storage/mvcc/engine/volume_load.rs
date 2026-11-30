@@ -208,17 +208,6 @@ impl MVCCEngine {
         if generation & 1 != 0 {
             return Ok(None);
         }
-        // Before any attach record: a manifest on disk, so a crash leaves a
-        // load's uncommitted files to the removal after the replay, and in
-        // V9, which a build that cannot replay an attach refuses to open
-        // before it removes any file. Under the guard every record that
-        // changes the segments takes, they reflect every record so far
-        let manifest = pm.path().join("volumes").join(&table).join("manifest.bin");
-        if mgr.segments_lsn() == 0 || !manifest.exists() {
-            let _ddl = self.ddl_guard();
-            mgr.raise_segments_lsn(pm.current_lsn());
-            mgr.persist_manifest_only()?;
-        }
         let definition = mgr.definition_epoch();
         let destructions = mgr.destructions_begun();
         let mut floor = store.get_auto_increment_counter();
@@ -258,6 +247,35 @@ impl MVCCEngine {
             last_id: floor,
             published: false,
         }))
+    }
+
+    /// Readies `load`'s table for its first volume, before any is written:
+    /// its manifest on disk in V9, so a crash leaves a load's uncommitted
+    /// files to the removal after the replay, and a build that cannot
+    /// replay an attach refuses the database before it removes any file.
+    /// Under the guard every record that changes the segments takes, they
+    /// reflect every record so far
+    pub(crate) fn ready_volume_load(&self, load: &VolumeLoad) -> Result<()> {
+        let pm = match self.persistence.as_ref() {
+            Some(pm) if pm.is_enabled() => pm,
+            _ => return Err(Error::internal("a volume load needs a file database")),
+        };
+        let manifest = load.dir.join(&load.table).join("manifest.bin");
+        let written = || crate::storage::volume::manifest::TableManifest::written_in_v9(&manifest);
+        if !written() {
+            let _ddl = self.ddl_guard();
+            load.mgr.raise_segments_lsn(pm.current_lsn());
+            load.mgr.persist_manifest_only()?;
+        }
+        // What decides is the file: a write that failed or was skipped
+        // leaves the next load to write it
+        match written() {
+            true => Ok(()),
+            false => Err(Error::internal(format!(
+                "the manifest of table '{}' is not written in V9",
+                load.table
+            ))),
+        }
     }
 
     /// Publishes `load` by one commit of its own, unless `deadline` refuses
