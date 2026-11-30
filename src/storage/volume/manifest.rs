@@ -1608,6 +1608,14 @@ fn rename_into(
     ));
 }
 
+/// The newest birth among the segments `ids` an output replaces: a reader
+/// that does not see it reads none of the output, as of the source
+fn newest_birth(segments: &KeyMap<u64, ColdSegment>, ids: &[u64]) -> Option<i64> {
+    ids.iter()
+        .filter_map(|id| segments.get(id).and_then(|cs| cs.born))
+        .max()
+}
+
 /// Every volume column read as the schema column at its position
 fn identity_mapping(volume: &FrozenVolume) -> super::writer::ColumnMapping {
     super::writer::ColumnMapping {
@@ -3909,10 +3917,12 @@ impl SegmentManager {
     /// This variant fills in defaults for missing columns.
     /// Iterates newest-first so overlapping row_ids return the newest version.
     /// Uses metadata-only search, reloads only the target cold volume if needed.
+    /// A volume whose publishing commit `cut` does not count holds no row yet
     pub fn get_cold_row_normalized(
         &self,
         row_id: i64,
         needed: Option<&[bool]>,
+        cut: &crate::storage::mvcc::registry::CommitCut,
     ) -> crate::core::Result<Option<crate::core::Row>> {
         let ts = Arc::clone(&*self.tombstones.read());
         if ts.contains_key(&row_id) {
@@ -3934,6 +3944,7 @@ impl SegmentManager {
                 continue;
             }
             if let Some(cold) = segments.get(seg_id)
+                && cold.born.is_none_or(|seq| cut.sees(seq))
                 && let Some(idx) = cold.locate_authoritative(row_id)
             {
                 let vol = if cold.volume.is_cold() {
@@ -3941,7 +3952,7 @@ impl SegmentManager {
                         Some(v) => v,
                         None => {
                             // Segment removed by compaction — retry with fresh state.
-                            return self.get_cold_row_normalized_retry(row_id, needed);
+                            return self.get_cold_row_normalized_retry(row_id, needed, cut);
                         }
                     }
                 } else {
@@ -3959,6 +3970,7 @@ impl SegmentManager {
         &self,
         row_id: i64,
         needed: Option<&[bool]>,
+        cut: &crate::storage::mvcc::registry::CommitCut,
     ) -> crate::core::Result<Option<crate::core::Row>> {
         self.ensure_columns();
         let (seg_ids, segments) = {
@@ -3974,6 +3986,7 @@ impl SegmentManager {
         };
         for seg_id in &seg_ids {
             if let Some(cold) = segments.get(seg_id)
+                && cold.born.is_none_or(|seq| cut.sees(seq))
                 && let Some(idx) = cold.locate_authoritative(row_id)
             {
                 if cold.volume.is_cold() {
@@ -4732,6 +4745,7 @@ impl SegmentManager {
             let segments = self.segments.read();
             let order: Vec<u64> = manifest.segments.iter().map(|m| m.segment_id).collect();
             let bounds = segment_bounds(&manifest.segments);
+            let born = newest_birth(&segments, old_segment_ids);
             let mut map = (**segments).clone();
             for &id in old_segment_ids {
                 map.remove(&id);
@@ -4747,7 +4761,7 @@ impl SegmentManager {
                         dead: None,
                         file: owner.0.clone(),
                         side: owner.1.clone(),
-                        born: None,
+                        born,
                     },
                 );
             }
@@ -4793,6 +4807,7 @@ impl SegmentManager {
             .iter()
             .map(|(_, vol, meta)| mapping_for(&manifest, vol, meta.schema_version, schema))
             .collect::<crate::core::Result<Vec<_>>>()?;
+        let born = newest_birth(&segments, old_segment_ids);
         let mut map = if fresh {
             prepared.map
         } else {
@@ -4829,7 +4844,7 @@ impl SegmentManager {
                             dead: None,
                             file: owners[i].0.clone(),
                             side: owners[i].1.clone(),
-                            born: None,
+                            born,
                         },
                     );
                 }

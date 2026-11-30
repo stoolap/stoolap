@@ -228,6 +228,96 @@ fn a_compaction_while_the_commit_is_in_flight_leaves_the_volume_hidden() {
 }
 
 #[test]
+fn a_snapshot_begun_while_the_commit_is_in_flight_reads_none_of_the_volume() {
+    let db = Database::open("memory://born_volume_snapshot_in_flight").unwrap();
+    setup(&db);
+    let before = Database::open("memory://born_volume_snapshot_in_flight_before").unwrap();
+    setup(&before);
+    let expected = answers(&before);
+    let stage = db
+        .engine()
+        .stage_born_volume_for_test("t", &born_rows())
+        .unwrap();
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    let wrong = differences(&answers(&reader), &expected);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let changed = reader
+        .execute("UPDATE t SET v = 0 WHERE id > 100", ())
+        .unwrap();
+    assert_eq!(
+        changed, 0,
+        "the snapshot updated rows of a commit in flight"
+    );
+    reader.execute("ROLLBACK", ()).unwrap();
+    db.engine().complete_born_volume_for_test(stage);
+}
+
+#[test]
+fn a_fetch_by_id_returns_no_row_of_a_commit_in_flight() {
+    use stoolap::storage::traits::Engine;
+
+    let db = Database::open("memory://born_volume_fetch_by_id").unwrap();
+    setup(&db);
+    let stage = db
+        .engine()
+        .stage_born_volume_for_test("t", &born_rows())
+        .unwrap();
+    let engine = db.engine();
+    let (_, token) = engine.get_version_store("t").unwrap().schema_and_token();
+    let ids = |rows: stoolap::core::RowVec| rows.iter().map(|(id, _)| *id).collect::<Vec<i64>>();
+    let rows = engine.fetch_rows_by_ids("t", &[2, 101], token).unwrap();
+    assert_eq!(
+        ids(rows),
+        vec![2],
+        "a row of the commit in flight came back"
+    );
+    db.engine().complete_born_volume_for_test(stage);
+    let rows = engine.fetch_rows_by_ids("t", &[2, 101], token).unwrap();
+    let mut seen = ids(rows);
+    seen.sort_unstable();
+    assert_eq!(seen, vec![2, 101]);
+}
+
+#[test]
+fn a_column_retyped_after_the_commit_keeps_the_volume_from_an_older_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.path().display()
+    ))
+    .unwrap();
+    setup(&db);
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    assert_eq!(
+        answer(&reader, "SELECT COUNT(*) FROM u"),
+        vec!["Some(Integer(3))"]
+    );
+    let stage = db
+        .engine()
+        .stage_born_volume_for_test("t", &born_rows())
+        .unwrap();
+    db.engine().complete_born_volume_for_test(stage);
+    db.execute("ALTER TABLE t MODIFY COLUMN v FLOAT", ())
+        .unwrap();
+    assert_eq!(
+        answer(&reader, "SELECT COUNT(*) FROM t WHERE id > 100"),
+        vec!["Some(Integer(0))"],
+        "the retyped volume showed rows born after the snapshot"
+    );
+    reader.execute("COMMIT", ()).unwrap();
+    assert_eq!(
+        answer(&db.clone(), "SELECT COUNT(*) FROM t WHERE id > 100"),
+        vec!["Some(Integer(4))"]
+    );
+}
+
+#[test]
 fn a_birth_every_reader_sees_retires_and_the_shortcuts_count_the_volume() {
     let db = Database::open("memory://born_volume_retired").unwrap();
     setup(&db);

@@ -7795,8 +7795,10 @@ impl MVCCEngine {
                 // The one V4 volume a cycle rewrites for its format alone
                 let mut v4_position: Option<usize> = None;
                 {
-                    let segs = mgr.segments_raw();
+                    // The map under the manifest guard: a volume a
+                    // registration added is in both, with its birth
                     let manifest = mgr.manifest();
+                    let segs = mgr.segments_raw();
                     for seg in manifest.segments.iter() {
                         // Skip volumes sealed after the earliest snapshot began.
                         // seal_seq = cutoff used during extraction. A volume with
@@ -7982,6 +7984,13 @@ impl MVCCEngine {
                 // Cold volumes are loaded on demand via ensure_volume.
                 let old_ids: Vec<u64> = merge.iter().map(|entry| entry.0).collect();
                 let segs = mgr.segments_raw();
+                // A volume some reader may not see is left out of every batch
+                if old_ids
+                    .iter()
+                    .any(|id| segs.get(id).is_some_and(|cs| cs.born.is_some()))
+                {
+                    continue;
+                }
                 let mut vols: Vec<(u64, Arc<crate::storage::volume::writer::FrozenVolume>)> =
                     old_ids
                         .iter()
@@ -9629,9 +9638,11 @@ impl MVCCEngine {
                 if mgr.has_segments() {
                     let found_ids: crate::common::KeySet<i64> =
                         result.iter().map(|(id, _)| *id).collect();
+                    // Only the volumes of complete commits hold committed rows
+                    let cut = self.registry.commit_cut();
                     for &rid in row_ids {
                         if !found_ids.contains(&rid)
-                            && let Some(row) = mgr.get_cold_row_normalized(rid, needed)?
+                            && let Some(row) = mgr.get_cold_row_normalized(rid, needed, &cut)?
                         {
                             result.push((rid, row));
                         }

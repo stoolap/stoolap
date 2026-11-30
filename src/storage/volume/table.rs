@@ -1979,11 +1979,11 @@ impl SegmentedTable {
 
     /// The commits a read's tombstones count by, taken before it reads the
     /// hot store: a commit completing in between shows its rows hot, so the
-    /// read sees the row in one layer. A snapshot counts those at or below
-    /// its sequence; a view decides alone
+    /// read sees the row in one layer. A snapshot counts those of them at or
+    /// below its sequence; a view decides alone
     fn read_cut(&self) -> CommitCut {
         match self.snapshot_seq {
-            Some(seq) => CommitCut::through(seq as i64),
+            Some(seq) => self.hot.commit_cut().held_to(seq as i64),
             None if self.view.is_some() => CommitCut::every(),
             None => self.hot.commit_cut(),
         }
@@ -6679,29 +6679,25 @@ impl Table for SegmentedTable {
         if !self.segment_mgr.has_segments() {
             return Ok(false);
         }
-        // Snapshot-aware: row_exists() checks all tombstones unconditionally,
-        // but a snapshot txn should still see rows tombstoned after its begin_seq.
-        let back_in_time = self.reads_back_in_time();
-        if back_in_time || self.segment_mgr.has_unborn() {
-            let cut = self.read_cut();
-            let ts = self.segment_mgr.tombstone_set_arc();
-            let tombstoned = if back_in_time {
-                self.is_row_tombstoned(&ts, row_id, &cut)
-            } else {
-                ts.contains_key(&row_id)
-            };
-            if tombstoned {
-                return Ok(false);
-            }
-            if !self.segment_mgr.has_unborn() {
-                return self.segment_mgr.is_row_id_in_volume(row_id);
-            }
-            let view = self.born_snapshot(&cut);
-            return Ok(view
+        // The volumes, their births and the tombstones of one capture: a
+        // snapshot still sees a row tombstoned after it began, and no read
+        // sees a volume whose commit it does not
+        let cut = self.read_cut();
+        let mut view = self.segment_mgr.cold_snapshot();
+        view.seg_ids.retain(|id| {
+            view.segs
+                .get(id)
+                .is_none_or(|cs| self.shows_volume(cs, &cut))
+        });
+        let tombstoned = if self.reads_back_in_time() {
+            self.is_row_tombstoned(&view.ts, row_id, &cut)
+        } else {
+            view.ts.contains_key(&row_id)
+        };
+        Ok(!tombstoned
+            && view
                 .volumes()
-                .any(|(_, cs)| cs.locate_authoritative(row_id).is_some()));
-        }
-        self.segment_mgr.row_exists(row_id)
+                .any(|(_, cs)| cs.locate_authoritative(row_id).is_some()))
     }
 
     fn has_visible_row(&self, row_id: i64, deadline: Deadline) -> Result<bool> {
