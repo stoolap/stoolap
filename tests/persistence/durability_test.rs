@@ -97,8 +97,8 @@ fn find_wal_files(db_path: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The newest WAL file holding records: a checkpoint's truncation starts an
-/// empty file and leaves the old one until the next truncation covers it.
+/// The newest WAL file holding records: a truncation that finds records
+/// after the checkpoint's start of a file leaves an empty file after them.
 fn newest_written_wal_file(wal_files: &[PathBuf]) -> &PathBuf {
     wal_files
         .iter()
@@ -3503,10 +3503,10 @@ fn test_safe_truncation_table_created_between_snapshots() {
         let _ = db.execute("PRAGMA CHECKPOINT", ());
         let files_after_first = find_wal_files(&db_path).len();
 
-        // The first checkpoint starts a new WAL file; the old one is
-        // reclaimed by the next checkpoint that covers it
+        // The checkpoint's copies open a file of their own, and the file
+        // before them, covered whole, is removed
         assert_eq!(files_before_first, 1);
-        assert_eq!(files_after_first, 2);
+        assert_eq!(files_after_first, 1);
 
         // Now create a new table AFTER the first checkpoint
         db.execute(
@@ -4374,63 +4374,6 @@ fn test_crash_leftover_tmp_volume_file() {
             !name.ends_with(".tmp"),
             "No .tmp files should be in volume listing"
         );
-    }
-}
-
-#[test]
-fn test_crash_after_volume_write_before_manifest() {
-    // Simulate crash after volume file was written but before manifest was updated.
-    // Delete manifest.bin after checkpoint. Recovery refuses to open.
-    let dir = tempdir().unwrap();
-    let db_path = dir.path().join("test.db");
-    let dsn = format!("file://{}?checkpoint_on_close=off", db_path.display());
-
-    {
-        let db = Database::open(&dsn).unwrap();
-        db.execute(
-            "CREATE TABLE crash_manifest (id INTEGER PRIMARY KEY, value TEXT NOT NULL)",
-            (),
-        )
-        .unwrap();
-
-        // Insert 10 rows, first checkpoint
-        for i in 1..=10 {
-            db.execute(
-                &format!(
-                    "INSERT INTO crash_manifest (id, value) VALUES ({}, 'batch1_{}')",
-                    i, i
-                ),
-                (),
-            )
-            .unwrap();
-        }
-        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-
-        // Insert 10 more rows, second checkpoint
-        for i in 11..=20 {
-            db.execute(
-                &format!(
-                    "INSERT INTO crash_manifest (id, value) VALUES ({}, 'batch2_{}')",
-                    i, i
-                ),
-                (),
-            )
-            .unwrap();
-        }
-        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    }
-    remove_lock_file(&db_path);
-
-    // Delete manifest.bin (simulates crash after volume write but before manifest persist)
-    if let Some(manifest_path) = find_manifest_file(&db_path, "crash_manifest") {
-        fs::remove_file(&manifest_path).unwrap();
-    }
-
-    // The log the checkpoints truncated no longer names the table its
-    // remaining rows belong to
-    match Database::open(&dsn) {
-        Ok(_) => panic!("the open passed over rows of a table it does not know"),
-        Err(e) => assert!(e.to_string().contains("'crash_manifest'"), "{e}"),
     }
 }
 

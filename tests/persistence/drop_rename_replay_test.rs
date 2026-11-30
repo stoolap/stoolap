@@ -223,20 +223,27 @@ fn a_manifest_a_dropped_table_left_behind_opens_with_the_rows_the_log_kept() {
     // An emptied manifest of an earlier checkpoint, as a drop wrote one
     // before drops removed it
     let stale = std::fs::read(volumes.join("s").join("manifest.bin")).unwrap();
-    run(
-        dir.path(),
-        &[
-            "CREATE TABLE tmp (id INTEGER PRIMARY KEY, n INTEGER, w INTEGER)",
-            "INSERT INTO tmp SELECT id, n * 10, 7 FROM t",
-            "ALTER TABLE t RENAME TO bak",
-            "ALTER TABLE tmp RENAME TO t",
-            "DROP TABLE bak",
-        ],
-    );
+    // The drop as a crash leaves it, its records still in the log: a close
+    // checkpoints them and removes the file they are in
+    let crash_dir = tempfile::tempdir().unwrap();
+    let crashed = crash_dir.path();
+    let db = Database::open(&dsn(dir.path())).unwrap();
+    for sql in [
+        "CREATE TABLE tmp (id INTEGER PRIMARY KEY, n INTEGER, w INTEGER)",
+        "INSERT INTO tmp SELECT id, n * 10, 7 FROM t",
+        "ALTER TABLE t RENAME TO bak",
+        "ALTER TABLE tmp RENAME TO t",
+        "DROP TABLE bak",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    crash_image(dir.path(), crashed);
+    db.close().unwrap();
+    let volumes = crashed.join("volumes");
     std::fs::create_dir_all(volumes.join("bak")).unwrap();
     std::fs::write(volumes.join("bak").join("manifest.bin"), stale).unwrap();
     for open in 1..=2 {
-        let db = Database::open(&dsn(dir.path())).unwrap();
+        let db = Database::open(&dsn(crashed)).unwrap();
         assert_eq!(
             rows(&db, "SELECT id, n FROM t ORDER BY id"),
             [(1, 10), (2, 20)],

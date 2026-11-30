@@ -230,7 +230,14 @@ fn a_header_without_its_body_is_dropped_and_later_commits_stay() {
     file.write_all(&[0xAB; 10]).unwrap();
     drop(file);
     let with_new = first_session(dir.path(), &[1, 2, 3, 4, 5, 6]);
-    assert_whole_records(dir.path(), &wal, bytes.len() as u64);
+    // The open replays row 6, and its checkpoint removes the file it covers
+    for file in wal_files(dir.path()) {
+        assert!(
+            whole_records(&std::fs::read(&file).unwrap()),
+            "{} holds whole records only",
+            file.display()
+        );
+    }
     later_sessions(dir.path(), with_new);
 }
 

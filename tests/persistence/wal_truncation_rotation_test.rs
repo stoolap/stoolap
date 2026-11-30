@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A checkpoint's WAL truncation starts a new file and leaves the old one
-//! to the next truncation that covers it; nothing is copied.
+//! A checkpoint writes its catalog copies into a file of its own, so the
+//! truncation after it removes every file it covers; nothing is copied.
 
 use std::path::Path;
 use stoolap::Database;
@@ -50,7 +50,7 @@ fn lsn_in(name: &str) -> u64 {
 }
 
 #[test]
-fn a_checkpoint_under_writes_leaves_the_old_file_until_the_next_one_covers_it() {
+fn a_checkpoint_removes_the_file_holding_the_records_it_covers() {
     let dir = tempdir().unwrap();
     let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
     let db = Database::open(&dsn).unwrap();
@@ -63,47 +63,33 @@ fn a_checkpoint_under_writes_leaves_the_old_file_until_the_next_one_covers_it() 
     let before = wal_files(dir.path());
     assert_eq!(before.len(), 1);
 
-    // The first checkpoint truncates: the old file stays whole, a new one
-    // starts at the last record the old one holds
+    // The copies open a file starting at the last record the old one
+    // holds; the old file, covered whole, is removed
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     let after = wal_files(dir.path());
-    assert_eq!(after.len(), 2, "{:?}", after);
-    let (old, new) = if after[0].0 == before[0].0 {
-        (&after[0], &after[1])
-    } else {
-        (&after[1], &after[0])
-    };
-    // The old file grew by the checkpoint's catalog copies only, appended
-    // above the boundary before the truncation; the new file is empty
-    assert!(old.1 >= before[0].1, "{:?} vs {:?}", old, before[0]);
-    assert_eq!(new.1, 0);
-    assert!(lsn_in(&new.0) > lsn_in(&old.0));
+    assert_eq!(after.len(), 1, "{:?}", after);
+    let copies = &after[0];
+    assert_ne!(copies.0, before[0].0);
+    assert!(lsn_in(&copies.0) > lsn_in(&before[0].0));
+    assert!(copies.1 > 0, "the copies are in it: {:?}", copies);
 
-    // Writes after it land in the new file
+    // Writes after it land in that file
     for i in 21..=25 {
         db.execute(&format!("INSERT INTO t VALUES ({}, 'r{}')", i, i), ())
             .unwrap();
     }
     let written = wal_files(dir.path());
-    assert_eq!(written.len(), 2);
-    assert!(written.iter().any(|f| f.0 == new.0 && f.1 > new.1));
+    assert_eq!(written.len(), 1);
+    assert!(written[0].0 == copies.0 && written[0].1 > copies.1);
 
-    // The next checkpoint covers the old file and removes it
-    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    let next = wal_files(dir.path());
-    assert!(
-        next.iter().all(|f| f.0 != old.0),
-        "the old file goes once covered: {:?}",
-        next
-    );
-
-    // A checkpoint with nothing new starts no file; its catalog copies go
-    // into the current one, and the file it covers is removed
-    let current = next.iter().max_by_key(|f| lsn_in(&f.0)).unwrap().0.clone();
-    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    let idle = wal_files(dir.path());
-    assert_eq!(idle.len(), 1, "{:?}", idle);
-    assert_eq!(idle[0].0, current);
+    // The next checkpoint covers it and removes it, an idle one too
+    for checkpoint in ["the next", "an idle"] {
+        let current = wal_files(dir.path())[0].0.clone();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        let next = wal_files(dir.path());
+        assert_eq!(next.len(), 1, "after {checkpoint} checkpoint: {:?}", next);
+        assert_ne!(next[0].0, current, "after {checkpoint} checkpoint");
+    }
 
     let _ = db.close();
     let db = Database::open(&dsn).unwrap();
@@ -112,7 +98,7 @@ fn a_checkpoint_under_writes_leaves_the_old_file_until_the_next_one_covers_it() 
 }
 
 #[test]
-fn rows_committed_across_checkpoints_are_recovered_from_both_files() {
+fn rows_committed_after_a_checkpoint_are_recovered_from_its_file() {
     let dir = tempdir().unwrap();
     let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
     let db = Database::open(&dsn).unwrap();
@@ -120,10 +106,10 @@ fn rows_committed_across_checkpoints_are_recovered_from_both_files() {
         .unwrap();
     db.execute("INSERT INTO t VALUES (1, 'a')", ()).unwrap();
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    // The new file starts empty; this row is its first record and the old
-    // file's tail above the boundary is empty
+    // The file the checkpoint's copies opened holds this row after them;
+    // the row before the checkpoint is in a volume
     db.execute("INSERT INTO t VALUES (2, 'b')", ()).unwrap();
-    assert_eq!(wal_files(dir.path()).len(), 2);
+    assert_eq!(wal_files(dir.path()).len(), 1);
 
     let _ = db.close();
     let db = Database::open(&dsn).unwrap();

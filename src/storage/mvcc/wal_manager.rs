@@ -1774,6 +1774,22 @@ impl WALManager {
         Ok(true)
     }
 
+    /// Starts a new file unless the current one holds no record yet, so a
+    /// checkpoint's catalog copies open the file they land in, and the
+    /// truncation after the checkpoint removes the file before them, which
+    /// then holds only records the checkpoint covers
+    pub fn start_file_for_checkpoint(&self) -> Result<()> {
+        if !self.running.load(Ordering::Acquire) {
+            return Err(Error::WalNotRunning);
+        }
+        let seen = self.current_wal_file.lock().clone();
+        if Self::extract_lsn_from_filename(&seen) == Some(self.current_lsn.load(Ordering::Acquire))
+        {
+            return Ok(());
+        }
+        self.start_new_wal_file(&seen).map(|_| ())
+    }
+
     /// Get current WAL file size
     pub fn current_file_size(&self) -> u64 {
         self.current_file_position.load(Ordering::Relaxed)
@@ -1910,12 +1926,27 @@ impl WALManager {
         // Sort by embedded LSN for correct replay order.
         // Lexicographic sort would misorder wal- (truncated) and wal_ (rotated)
         // files when both coexist after a crash.
-        wal_files.sort_by_key(|p| {
+        let start_of = |p: &PathBuf| {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .and_then(Self::extract_lsn_from_filename)
-                .unwrap_or(0)
-        });
+        };
+        wal_files.sort_by_key(|p| start_of(p).unwrap_or(0));
+        // A file holds records up to the next greater start: one whose
+        // records all lie at or below `from_lsn` is not read at all. A
+        // file whose name gives no start is always read
+        let starts: Vec<Option<u64>> = wal_files.iter().map(start_of).collect();
+        let wal_files: Vec<PathBuf> = (wal_files.into_iter().enumerate())
+            .filter(|&(i, _)| {
+                let covered = starts[i].is_some_and(|start| {
+                    (starts[i + 1..].iter().flatten())
+                        .find(|&&next| next > start)
+                        .is_some_and(|&next| next <= from_lsn)
+                });
+                !covered
+            })
+            .map(|(_, path)| path)
+            .collect();
 
         // =====================================================
         // Phase 1: Analysis - read each file through once, every record
@@ -2332,12 +2363,14 @@ impl WALManager {
         self.current_wal_file.lock().clone()
     }
 
-    /// Truncate the WAL up to the given LSN. The current file is left as
-    /// it is and a new one is started, so nothing is copied and no record
-    /// appended meanwhile can be missed. Files whose every record is at
-    /// or below the LSN are removed; the file left behind goes at the
-    /// next truncation that covers it. Recovery skips the records below
-    /// the boundary, which the caller publishes before this.
+    /// Truncate the WAL up to the given LSN. Files whose every record is at
+    /// or below the LSN are removed. A checkpoint starts the file its
+    /// catalog copies go into before writing them, so the file before
+    /// holds only covered records and goes here; when records landed after
+    /// that start, the current file is left as it is and a new one is
+    /// started, so nothing is copied and no record appended meanwhile can
+    /// be missed. Recovery skips the records below the boundary, which the
+    /// caller publishes before this.
     pub fn truncate_wal(&self, up_to_lsn: u64) -> Result<()> {
         if !self.running.load(Ordering::Acquire) {
             return Err(Error::WalNotRunning);
@@ -3741,6 +3774,53 @@ mod tests {
                 "room {room}, the kept scan's index dropped: {drop_kept}"
             );
         }
+    }
+
+    #[test]
+    fn a_replay_reads_no_file_its_boundary_covers() {
+        let _guard = crate::test_failpoints::FailpointGuard::new();
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+        let insert =
+            |txn: i64| WALEntry::new(txn, "t".into(), txn, WALOperationType::Insert, vec![1]);
+        let covered_end = {
+            let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
+            for txn in 1..=3 {
+                wal.append_entry(insert(txn)).unwrap();
+                wal.write_commit_marker(txn).unwrap();
+            }
+            let covered_end = wal.current_lsn();
+            wal.start_file_for_checkpoint().unwrap();
+            wal.start_file_for_checkpoint().unwrap();
+            assert_eq!(
+                wal_file_names(&wal_path).len(),
+                2,
+                "a file holding no record is not followed by another"
+            );
+            wal.append_entry(insert(4)).unwrap();
+            wal.write_commit_marker(4).unwrap();
+            wal.close().unwrap();
+            covered_end
+        };
+        // A scan of the covered file would have to look past a damaged record
+        let covered = wal_path.join(&wal_file_names(&wal_path)[0]);
+        let mut bytes = fs::read(&covered).unwrap();
+        bytes[40] ^= 0xFF;
+        fs::write(&covered, &bytes).unwrap();
+
+        let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
+        crate::test_failpoints::WAL_SCAN_READ_FAIL.store(true, Ordering::Release);
+        let mut rows = Vec::new();
+        let replayed = wal.replay_two_phase(covered_end, |entry| {
+            if !entry.is_commit_marker() {
+                rows.push(entry.row_id);
+            }
+            Ok(())
+        });
+        crate::test_failpoints::WAL_SCAN_READ_FAIL.store(false, Ordering::Release);
+        replayed.unwrap();
+        assert_eq!(rows, vec![4]);
+        wal.close().unwrap();
     }
 
     #[test]

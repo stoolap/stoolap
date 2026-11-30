@@ -7795,6 +7795,9 @@ impl MVCCEngine {
                 .into_iter()
                 .map(|(name, data)| (name, WALOperationType::CreateView, data)),
         );
+        // The copies open a file of their own: the one before them holds
+        // only records this checkpoint covers, and its truncation removes it
+        pm.start_file_for_checkpoint()?;
         let before = pm.checkpoint_cut()?;
         let lsns = pm.record_catalog_copies(copies)?;
         let boundary = lsns.first().map_or(before, |&lsn| lsn.saturating_sub(1));
