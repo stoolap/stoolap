@@ -1983,10 +1983,11 @@ impl SegmentedTable {
     /// The commits a read's tombstones count by, taken before it reads the
     /// hot store: a commit completing in between shows its rows hot, so the
     /// read sees the row in one layer. A snapshot counts those of them at or
-    /// below its sequence; a view decides alone
+    /// below its sequence complete at its statement's first such read, for
+    /// the whole statement; a view decides alone
     fn read_cut(&self) -> CommitCut {
         match self.snapshot_seq {
-            Some(seq) => self.hot.commit_cut().held_to(seq as i64),
+            Some(seq) => self.hot.snapshot_cut(seq as i64),
             None if self.view.is_some() => CommitCut::every(),
             None => self.hot.commit_cut(),
         }
@@ -5791,7 +5792,13 @@ impl SegmentedTable {
             };
             let segs = Arc::clone(&view.segs);
             if cold.volume.is_cold() {
-                if let Some(volume) = self.segment_mgr.ensure_volume(seg_id)? {
+                // Through the file the lookup pinned, so a segment a
+                // compaction dropped since is still the one read
+                let loaded = match &cold.file {
+                    Some(handle) => self.segment_mgr.ensure_pinned_volume(seg_id, handle)?,
+                    None => self.segment_mgr.ensure_volume(seg_id)?,
+                };
+                if let Some(volume) = loaded {
                     return Ok(Some(SegmentRow {
                         segs,
                         seg_id,
@@ -6696,33 +6703,19 @@ impl Table for SegmentedTable {
         // snapshot still sees a row tombstoned after it began, and no read
         // sees a volume whose commit it does not
         let cut = self.read_cut();
-        let mut view = self.segment_mgr.cold_snapshot();
-        view.seg_ids.retain(|id| {
-            view.segs
-                .get(id)
-                .is_none_or(|cs| self.shows_volume(cs, &cut))
-        });
+        let (bounds, segs, ts) = self.segment_mgr.bounded_cold_snapshot();
         let tombstoned = if self.reads_back_in_time() {
-            self.is_row_tombstoned(&view.ts, row_id, &cut)
+            self.is_row_tombstoned(&ts, row_id, &cut)
         } else {
-            view.ts.contains_key(&row_id)
+            ts.contains_key(&row_id)
         };
-        if tombstoned {
-            return Ok(false);
-        }
-        // A segment's id bounds never change, so the manifest's are its own
-        let bounds: Vec<(u64, i64, i64)> = (self.segment_mgr.manifest().segments.iter())
-            .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
-            .collect();
-        let outside = |seg_id: u64| {
-            bounds
-                .iter()
-                .find(|&&(id, _, _)| id == seg_id)
-                .is_some_and(|&(_, min, max)| row_id < min || row_id > max)
-        };
-        Ok(view
-            .volumes()
-            .any(|(seg_id, cs)| !outside(seg_id) && cs.locate_authoritative(row_id).is_some()))
+        Ok(!tombstoned
+            && bounds.iter().any(|&(seg_id, min, max)| {
+                (min..=max).contains(&row_id)
+                    && segs.get(&seg_id).is_some_and(|cs| {
+                        self.shows_volume(cs, &cut) && cs.locate_authoritative(row_id).is_some()
+                    })
+            }))
     }
 
     fn has_visible_row(&self, row_id: i64, deadline: Deadline) -> Result<bool> {

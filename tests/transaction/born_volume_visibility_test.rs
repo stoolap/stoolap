@@ -416,3 +416,76 @@ fn a_birth_every_reader_sees_retires_and_the_shortcuts_count_the_volume() {
         ]
     );
 }
+
+/// Seventeen rows of one volume, ids 201 to 217, more than one batch of
+/// an IN list read up to a LIMIT
+fn seventeen_born_rows() -> Vec<(i64, Row)> {
+    (201..=217)
+        .map(|id| {
+            let values = vec![Value::Integer(id), Value::Integer(7), Value::Integer(id)];
+            (id, Row::from_values(values))
+        })
+        .collect()
+}
+
+#[test]
+fn a_snapshot_statement_reads_every_batch_of_an_in_list_by_one_state() {
+    let db = Database::open("memory://born_volume_in_list_batches").unwrap();
+    setup(&db);
+    let stage = db
+        .engine()
+        .stage_born_volume_for_test("t", &seventeen_born_rows())
+        .unwrap();
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    let (other, done) = (db.clone(), Rc::new(Cell::new(false)));
+    let flag = Rc::clone(&done);
+    stoolap::test_failpoints::after_segment_row_hot_checked(move || {
+        other.engine().complete_born_volume_for_test(stage);
+        flag.set(true);
+    });
+    let ids: Vec<String> = (201..=217).map(|id| id.to_string()).collect();
+    let sql = format!("SELECT id FROM t WHERE id IN ({}) LIMIT 2", ids.join(", "));
+    let seen = answer(&reader, &sql);
+    assert!(done.get(), "the read took no sealed lookup by id");
+    assert!(seen.is_empty(), "one statement read two states: {seen:?}");
+    // The next statement counts the commit, complete now, as hot rows are
+    assert_eq!(answer(&reader, &sql).len(), 2);
+    reader.execute("COMMIT", ()).unwrap();
+}
+
+#[test]
+fn a_fetch_by_ids_reads_a_volume_compaction_dropped_through_its_capture() {
+    use stoolap::storage::traits::Engine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.path().display()
+    ))
+    .unwrap();
+    setup(&db);
+    let (_, cold) = db.engine().cold_volumes_for_test("t");
+    assert!(cold > 0, "no volume of t went cold");
+    let (other, done) = (db.clone(), Rc::new(Cell::new(false)));
+    let flag = Rc::clone(&done);
+    stoolap::test_failpoints::after_cold_row_fetched(move || {
+        other
+            .execute("DELETE FROM t WHERE id IN (2, 3)", ())
+            .unwrap();
+        other.engine().compact_for_test().unwrap();
+        flag.set(true);
+    });
+    let engine = db.engine();
+    let (_, token) = engine.get_version_store("t").unwrap().schema_and_token();
+    let rows = engine.fetch_rows_by_ids("t", &[2, 3], token).unwrap();
+    assert!(
+        done.get(),
+        "the delete and compaction did not land between the ids"
+    );
+    let mut seen: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    seen.sort_unstable();
+    assert_eq!(seen, vec![2, 3], "one fetch read two states");
+}

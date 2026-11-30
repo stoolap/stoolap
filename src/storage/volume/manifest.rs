@@ -222,6 +222,14 @@ fn clear_dead(bits: &mut [u64], dead: &[u32]) {
     }
 }
 
+/// Each segment's (id, smallest row id, largest row id), newest first, with
+/// the segment map and the tombstones of the same moment
+pub type BoundedColdSnapshot = (
+    Vec<(u64, i64, i64)>,
+    Arc<KeyMap<u64, ColdSegment>>,
+    Arc<KeyMap<i64, u64>>,
+);
+
 /// Consistent segment order, visibility and tombstones for cold reads.
 /// Captured segments keep their file owners alive across compaction.
 pub struct ColdSnapshot {
@@ -2437,6 +2445,20 @@ impl SegmentManager {
         ColdSnapshot { seg_ids, segs, ts }
     }
 
+    /// `cold_snapshot` with each segment's id bounds in place of its id,
+    /// newest first, for a lookup of one id that skips the volumes it lies
+    /// outside of
+    pub fn bounded_cold_snapshot(&self) -> BoundedColdSnapshot {
+        let manifest = self.manifest.read();
+        let bounds: Vec<(u64, i64, i64)> = (manifest.segments.iter().rev())
+            .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
+            .collect();
+        let segs = Arc::clone(&*self.segments.read());
+        let ts = Arc::clone(&*self.tombstones.read());
+        drop(manifest);
+        (bounds, segs, ts)
+    }
+
     /// Resolve a file owner while table renames are excluded.
     pub(crate) fn file_of(&self, seg_id: u64) -> Option<Arc<super::writer::VolumeFile>> {
         let dir = self.volume_dir.as_ref()?;
@@ -3956,11 +3978,17 @@ impl SegmentManager {
                     && let Some(idx) = cold.locate_authoritative(row_id)
                 {
                     let vol = if cold.volume.is_cold() {
-                        match self.ensure_volume(*seg_id)? {
+                        // Through the file this capture pinned, so a segment a
+                        // compaction dropped since is still the one read
+                        let loaded = match &cold.file {
+                            Some(handle) => self.ensure_pinned_volume(*seg_id, handle)?,
+                            None => self.ensure_volume(*seg_id)?,
+                        };
+                        match loaded {
                             Some(v) => v,
                             None => {
-                                // Segment removed by compaction, which takes no
-                                // born volume: retry with fresh state
+                                // A segment without a pinned file that compaction
+                                // removed, which takes no born volume: fresh state
                                 if let Some(row) =
                                     self.get_cold_row_normalized_retry(row_id, needed, cut)?
                                 {

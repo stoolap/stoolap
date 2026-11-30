@@ -4690,6 +4690,10 @@ impl Table for MVCCTable {
         self.version_store.commit_cut()
     }
 
+    fn snapshot_cut(&self, begin_seq: i64) -> CommitCut {
+        self.version_store.snapshot_cut(self.txn_id, begin_seq)
+    }
+
     fn walk_btree_groups(
         &self,
         column: &str,

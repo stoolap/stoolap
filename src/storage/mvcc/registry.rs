@@ -615,6 +615,12 @@ pub struct TransactionRegistry {
     /// sequence is taken, lowered once the status says how it ended
     commits_in_flight: AtomicUsize,
 
+    /// Per snapshot transaction, the cut its current statement's cold reads
+    /// count by, held while a commit at or below its sequence is in flight
+    statement_cuts: Mutex<I64Map<CommitCut>>,
+    /// Entries in `statement_cuts`, read without its lock
+    statement_cuts_held: AtomicUsize,
+
     /// Moves as a truncate or drop begins and again as it ends; written
     /// under the transactions lock, read by a view checking it still holds
     destruction_epoch: AtomicU64,
@@ -701,6 +707,8 @@ impl TransactionRegistry {
             aborted_floor: AtomicI64::new(0),
             live_views: AtomicUsize::new(0),
             commits_in_flight: AtomicUsize::new(0),
+            statement_cuts: Mutex::new(I64Map::new()),
+            statement_cuts_held: AtomicUsize::new(0),
             destruction_epoch: AtomicU64::new(0),
             destructions_active: AtomicU32::new(0),
             commit_log: CommitLog::new(log_capacity()),
@@ -978,6 +986,7 @@ impl TransactionRegistry {
             self.advance_base(&txns);
         };
         self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
+        self.begin_statement(txn_id);
     }
 
     /// Commits a transaction (single-phase). Its sequence is taken in the
@@ -1006,6 +1015,7 @@ impl TransactionRegistry {
             self.advance_base(&txns);
         }
         self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
+        self.begin_statement(txn_id);
 
         commit_seq
     }
@@ -1043,6 +1053,7 @@ impl TransactionRegistry {
         if should_decrement {
             self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
         }
+        self.begin_statement(txn_id);
     }
 
     /// Ends a transaction that wrote nothing: no version carries its id, so
@@ -1065,6 +1076,7 @@ impl TransactionRegistry {
         if was_active {
             self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
         }
+        self.begin_statement(txn_id);
     }
 
     /// Makes the next transaction id greater than `txn_id`, without marking
@@ -1444,6 +1456,44 @@ impl TransactionRegistry {
             };
         }
         self.commit_cut_locked()
+    }
+
+    /// The cut a snapshot transaction's cold reads count by in its current
+    /// statement: the commits at or below `begin_seq` complete at the
+    /// statement's first cold read. While one of them is in flight the cut
+    /// is held, so every later read of the statement answers as the first
+    pub fn snapshot_cut(&self, txn_id: i64, begin_seq: i64) -> CommitCut {
+        let cut = self.commit_cut().held_to(begin_seq);
+        // Whole, it counts every commit at or below the sequence: final
+        if cut.whole() && self.statement_cuts_held.load(Ordering::Acquire) == 0 {
+            return cut;
+        }
+        let mut cuts = self.statement_cuts.lock();
+        if let Some(held) = cuts.get(txn_id) {
+            return held.clone();
+        }
+        if !cut.whole() {
+            cuts.insert(txn_id, cut.clone());
+            self.statement_cuts_held.fetch_add(1, Ordering::AcqRel);
+        }
+        cut
+    }
+
+    /// Whether a snapshot transaction's statement holds a cut
+    #[inline]
+    pub fn holds_statement_cuts(&self) -> bool {
+        self.statement_cuts_held.load(Ordering::Acquire) != 0
+    }
+
+    /// Lets the cut a snapshot transaction's statement held go, as its next
+    /// statement begins or the transaction ends
+    pub fn begin_statement(&self, txn_id: i64) {
+        if !self.holds_statement_cuts() {
+            return;
+        }
+        if self.statement_cuts.lock().remove(txn_id).is_some() {
+            self.statement_cuts_held.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     #[cold]
@@ -1934,6 +1984,10 @@ impl VisibilityChecker for TransactionRegistry {
 
     fn commit_cut(&self) -> CommitCut {
         TransactionRegistry::commit_cut(self)
+    }
+
+    fn snapshot_cut(&self, txn_id: i64, begin_seq: i64) -> CommitCut {
+        TransactionRegistry::snapshot_cut(self, txn_id, begin_seq)
     }
 
     fn commit_of(&self, txn_id: i64) -> CommitOf {
