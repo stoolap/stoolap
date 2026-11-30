@@ -98,7 +98,18 @@ struct ReplayLog {
     /// By the LSN of the creation record that brings its table in, each
     /// manager a replay by plan holds until then
     pending: KeyMap<u64, Arc<crate::storage::volume::manifest::SegmentManager>>,
+    /// Whether a record other than a catalog record was applied
+    changed: bool,
 }
+
+/// The WAL LSN and the id counters the files last held in full
+struct Settled {
+    lsn: u64,
+    counters: Vec<(std::sync::Weak<VersionStore>, i64)>,
+}
+
+/// Each table's store with the id counter a checkpoint's copy carries
+type CopiedCounters = Vec<(Arc<VersionStore>, i64)>;
 
 impl ReplayLog {
     /// A catalog record or a drop of `table_name` settles every rename that
@@ -1244,6 +1255,9 @@ pub struct MVCCEngine {
     /// When true, seal_hot_buffers bypasses thresholds and seals all rows.
     /// Set during close_engine to ensure all data is in volumes before shutdown.
     force_seal_all: AtomicBool,
+    /// What the files last held in full, None before any; a close that
+    /// finds it unchanged has nothing to checkpoint
+    settled: Mutex<Option<Settled>>,
     /// Hot size limits and the seal request they raise, shared with commits
     hot_limits: Arc<HotLimits>,
     /// Prevents concurrent checkpoint cycles (background thread vs PRAGMA SNAPSHOT).
@@ -1497,6 +1511,7 @@ impl MVCCEngine {
             snapshot_timestamps: RwLock::new(KeyMap::default()),
             segment_managers: Arc::new(RwLock::new(KeyMap::default())),
             force_seal_all: AtomicBool::new(false),
+            settled: Mutex::new(None),
             hot_limits,
             checkpoint_mutex: Mutex::new(()),
             close_serial: Mutex::new(()),
@@ -1618,7 +1633,16 @@ impl MVCCEngine {
             self.cleanup_stale_dv_files();
 
             // Replay WAL entries after the checkpoint/snapshot LSN
-            self.replay_wal(replay_from_lsn)?;
+            // A log of catalog records only adds nothing the files lack
+            if self.replay_wal(replay_from_lsn)? && !has_legacy_snapshots {
+                let counters = (self.version_stores.read().values())
+                    .map(|store| (Arc::downgrade(store), store.get_auto_increment_counter()))
+                    .collect();
+                *self.settled.lock() = Some(Settled {
+                    lsn: pm.current_lsn(),
+                    counters,
+                });
+            }
             // A TRUNCATE or DROP replayed above may have retired a segment
             // whose file it removed, so the check follows the replay
             self.mark_unloaded_tables(&unreadable);
@@ -2345,10 +2369,11 @@ impl MVCCEngine {
     /// - Phase 2: Apply only entries from committed transactions
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
-    fn replay_wal(&self, from_lsn: u64) -> Result<()> {
+    /// Returns whether the log held catalog records only, none left unapplied.
+    fn replay_wal(&self, from_lsn: u64) -> Result<bool> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
 
         // Use two-phase recovery for crash consistency
@@ -2408,7 +2433,7 @@ impl MVCCEngine {
                 // This is O(N + M) instead of O(N * M) when populating each index separately
                 self.populate_all_indexes();
 
-                Ok(())
+                Ok(!log.changed && info.skipped_entries == 0)
             }
             Err(e) => Err(e),
         }
@@ -2714,6 +2739,14 @@ impl MVCCEngine {
         use crate::storage::mvcc::wal_manager::WALOperationType;
 
         let fail = |e| unreplayable(&entry, e);
+        log.changed |= entry.txn_id != crate::storage::mvcc::persistence::DDL_TXN_ID
+            || !matches!(
+                entry.operation,
+                WALOperationType::CreateTable
+                    | WALOperationType::CreateIndex
+                    | WALOperationType::CreateView
+                    | WALOperationType::Commit
+            );
         match entry.operation {
             WALOperationType::CreateTable => {
                 let (schema, auto_increment) =
@@ -3332,6 +3365,7 @@ impl MVCCEngine {
         if checkpoint_on_close
             && let Some(ref pm) = *self.persistence
             && pm.is_enabled()
+            && !self.files_settled(pm)
         {
             // Retry checkpoint until all hot buffers are empty.
             // After stop_accepting_transactions(), no new writes can start,
@@ -6958,13 +6992,14 @@ impl MVCCEngine {
     }
 
     fn checkpoint_cycle_inner(&self, force: bool) -> Result<()> {
-        if let Some(ref pm) = *self.persistence {
-            if !pm.is_enabled() {
-                return Ok(());
-            }
-        } else {
+        let Some(pm) = self
+            .persistence
+            .as_ref()
+            .as_ref()
+            .filter(|pm| pm.is_enabled())
+        else {
             return Ok(());
-        }
+        };
 
         // Serialize the entire cycle: prevent concurrent seal+compact from
         // the background thread and explicit PRAGMA CHECKPOINT.
@@ -7011,28 +7046,30 @@ impl MVCCEngine {
         // and every record before them durable. The boundary is the LSN just
         // before them, so a recovery knows every table before any record
         // that names it. A failure leaves the boundary where it was.
-        let copied_before = if self.may_cut() {
+        let copied = if self.may_cut() {
             self.rerecord_ddl_to_wal()?
         } else {
             None
         };
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::catalog_copies_written();
 
         // Then a brief fence: block commits just long enough to check that
         // all hot buffers are still empty. NO disk I/O inside the fence.
         // If they aren't, we skip WAL truncation this cycle and let the next
         // cycle's bulk seal drain them.
-        let checkpoint_lsn = match copied_before {
-            None => 0,
-            Some(boundary) => match self
+        let (checkpoint_lsn, settled_at) = match copied {
+            None => (0, None),
+            Some((boundary, written, counters)) => match self
                 .seal_fence
                 .try_write_for(std::time::Duration::from_secs(15))
             {
                 // In-flight commits finished (they held the read lock)
-                Some(_fence) if self.may_cut() => boundary,
-                Some(_fence) => 0,
+                Some(_fence) if self.may_cut() => (boundary, Some((written, counters))),
+                Some(_fence) => (0, None),
                 None => {
                     eprintln!("Warning: seal_fence timeout, skipping WAL truncation");
-                    0
+                    (0, None)
                 }
             },
         };
@@ -7093,12 +7130,18 @@ impl MVCCEngine {
         // checkpoint_lsn > 0 already guarantees all_hot_empty was true inside
         // the fence. Don't re-check the outer all_hot_empty (stale, checked
         // before fence when continuous inserts make it always false).
-        if checkpoint_lsn > 0
-            && manifest_error.is_none()
-            && let Some(ref pm) = *self.persistence
-            && let Err(e) = pm.truncate_wal(checkpoint_lsn)
-        {
-            eprintln!("Warning: Failed to truncate WAL: {}", e);
+        if checkpoint_lsn > 0 && manifest_error.is_none() {
+            match pm.truncate_wal(checkpoint_lsn) {
+                Ok(()) => {
+                    *self.settled.lock() = settled_at.map(|(lsn, counters)| Settled {
+                        lsn,
+                        counters: (counters.iter())
+                            .map(|(store, counter)| (Arc::downgrade(store), *counter))
+                            .collect(),
+                    })
+                }
+                Err(e) => eprintln!("Warning: Failed to truncate WAL: {}", e),
+            }
         }
 
         // A WAL any step above poisoned, its error swallowed or not, refuses every write
@@ -7135,6 +7178,29 @@ impl MVCCEngine {
             retype::repair_retyped_volumes(&shared, &table)?;
         }
         Ok(())
+    }
+
+    /// Whether the files hold every change: no commit in flight, and the
+    /// log, every table's id counter and nothing to seal as last settled
+    fn files_settled(&self, pm: &PersistenceManager) -> bool {
+        let Some(_fence) = (self.seal_fence).try_write_for(std::time::Duration::from_secs(15))
+        else {
+            return false;
+        };
+        let settled = self.settled.lock();
+        let Some(settled) = settled.as_ref() else {
+            return false;
+        };
+        if pm.current_lsn() != settled.lsn || !self.may_cut() {
+            return false;
+        }
+        let stores = self.version_stores.read().len();
+        stores == settled.counters.len()
+            && (settled.counters.iter()).all(|(store, counter)| {
+                store
+                    .upgrade()
+                    .is_some_and(|store| store.get_auto_increment_counter() == *counter)
+            })
     }
 
     /// Whether the log up to now may go once the manifests are written:
@@ -7653,10 +7719,11 @@ impl MVCCEngine {
     /// because index replay needs the version store to exist.
     ///
     /// Returns the LSN just before the copies, from which a recovery replays
-    /// them ahead of every later record. None, with nothing written, while
-    /// an open transaction has created a table: a copy of it would commit it.
-    /// None too when an id counter moved while the copies were written.
-    fn rerecord_ddl_to_wal(&self) -> Result<Option<u64>> {
+    /// them ahead of every later record, the LSN once they are written, and
+    /// the id counters they carry. None, with nothing written, while an open
+    /// transaction has created a table: a copy of it would commit it. None
+    /// too when an id counter moved while the copies were written.
+    fn rerecord_ddl_to_wal(&self) -> Result<Option<(u64, u64, CopiedCounters)>> {
         // One DDL statement at a time between the read of the catalog and
         // the records written from it: a statement landing in between
         // would replay before the records that carry the state it changed
@@ -7770,6 +7837,7 @@ impl MVCCEngine {
         let before = pm.checkpoint_cut()?;
         let lsns = pm.record_catalog_copies(copies)?;
         let boundary = lsns.first().map_or(before, |&lsn| lsn.saturating_sub(1));
+        let written = pm.current_lsn();
 
         // An index that reached here without an identity (a record or a
         // restore from before identities) takes its copy's LSN, the copy
@@ -7787,7 +7855,7 @@ impl MVCCEngine {
             .iter()
             .any(|(store, counter)| store.get_auto_increment_counter() != *counter);
         drop(ddl);
-        Ok((!moved).then_some(boundary))
+        Ok((!moved).then_some((boundary, written, counters)))
     }
 
     fn compact_volumes(&self) -> Result<()> {
