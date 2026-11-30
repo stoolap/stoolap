@@ -7000,11 +7000,14 @@ impl MVCCEngine {
         {
             match pm.truncate_wal(checkpoint_lsn) {
                 Err(e) => eprintln!("Warning: Failed to truncate WAL: {}", e),
-                // The log holds no rename counted before the boundary now
-                Ok(()) if self.renames.load(Ordering::Acquire) == renames_before => {
-                    self.renamed_since_cut.lock().clear();
+                // The log holds no rename counted before the boundary now; the
+                // count is compared under the lock a rename counts under
+                Ok(()) => {
+                    let mut renamed = self.renamed_since_cut.lock();
+                    if self.renames.load(Ordering::Acquire) == renames_before {
+                        renamed.clear();
+                    }
                 }
-                Ok(()) => {}
             }
         }
 
@@ -10929,11 +10932,13 @@ impl TransactionEngineOperations for EngineOperations {
         let old_name_lower = old_name.to_lowercase();
         let new_name_lower = new_name.to_lowercase();
         // Both names take no volume load until the log no longer holds this
-        // rename: its replay moves directories by name
-        self.renamed_since_cut
-            .lock()
-            .extend([old_name_lower.clone(), new_name_lower.clone()]);
-        self.renames.fetch_add(1, Ordering::AcqRel);
+        // rename: its replay moves directories by name. Counted under the
+        // set's lock, which a cut compares and clears under
+        {
+            let mut renamed = self.renamed_since_cut.lock();
+            renamed.extend([old_name_lower.clone(), new_name_lower.clone()]);
+            self.renames.fetch_add(1, Ordering::AcqRel);
+        }
 
         // Files under the new name are taken over only by a replay whose
         // open loaded them there, from a manager that holds no rows
