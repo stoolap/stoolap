@@ -42,6 +42,7 @@ mod persistence_trace_test;
 mod persistence_wal_dump2_test;
 mod persistence_wal_dump_test;
 mod pragma_restore_test;
+mod read_only_close_test;
 mod recovery_reseal_test;
 mod registry_close_test;
 mod retype_fixture_test;

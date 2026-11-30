@@ -93,6 +93,8 @@ struct ReplayLog {
     /// Each rename that did not apply, by LSN, old name and new name, until
     /// a later catalog record of the new name restates the table
     failed_renames: Vec<(u64, String, String, Error)>,
+    /// Whether a record other than a catalog record was applied
+    changed: bool,
 }
 
 impl ReplayLog {
@@ -1239,6 +1241,9 @@ pub struct MVCCEngine {
     /// When true, seal_hot_buffers bypasses thresholds and seals all rows.
     /// Set during close_engine to ensure all data is in volumes before shutdown.
     force_seal_all: AtomicBool,
+    /// The WAL LSN at which volumes and manifests last held every change,
+    /// u64::MAX before any; a close at the same LSN has nothing to checkpoint
+    settled_lsn: AtomicU64,
     /// Hot size limits and the seal request they raise, shared with commits
     hot_limits: Arc<HotLimits>,
     /// Prevents concurrent checkpoint cycles (background thread vs PRAGMA SNAPSHOT).
@@ -1478,6 +1483,7 @@ impl MVCCEngine {
             snapshot_timestamps: RwLock::new(KeyMap::default()),
             segment_managers: Arc::new(RwLock::new(KeyMap::default())),
             force_seal_all: AtomicBool::new(false),
+            settled_lsn: AtomicU64::new(u64::MAX),
             hot_limits,
             checkpoint_mutex: Mutex::new(()),
             close_serial: Mutex::new(()),
@@ -1597,7 +1603,10 @@ impl MVCCEngine {
             self.cleanup_stale_dv_files();
 
             // Replay WAL entries after the checkpoint/snapshot LSN
-            self.replay_wal(replay_from_lsn)?;
+            // A log of catalog records only adds nothing the files lack
+            if self.replay_wal(replay_from_lsn)? && !has_legacy_snapshots {
+                self.settled_lsn.store(pm.current_lsn(), Ordering::Release);
+            }
             // A TRUNCATE or DROP replayed above may have retired a segment
             // whose file it removed, so the check follows the replay
             self.mark_unloaded_tables(&unreadable);
@@ -2324,10 +2333,11 @@ impl MVCCEngine {
     /// - Phase 2: Apply only entries from committed transactions
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
-    fn replay_wal(&self, from_lsn: u64) -> Result<()> {
+    /// Returns whether the log held catalog records only, none left unapplied.
+    fn replay_wal(&self, from_lsn: u64) -> Result<bool> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
 
         // Use two-phase recovery for crash consistency
@@ -2368,7 +2378,7 @@ impl MVCCEngine {
                 // This is O(N + M) instead of O(N * M) when populating each index separately
                 self.populate_all_indexes();
 
-                Ok(())
+                Ok(!log.changed && info.skipped_entries == 0)
             }
             Err(e) => Err(e),
         }
@@ -2606,6 +2616,14 @@ impl MVCCEngine {
         use crate::storage::mvcc::wal_manager::WALOperationType;
 
         let fail = |e| unreplayable(&entry, e);
+        log.changed |= entry.txn_id != crate::storage::mvcc::persistence::DDL_TXN_ID
+            || !matches!(
+                entry.operation,
+                WALOperationType::CreateTable
+                    | WALOperationType::CreateIndex
+                    | WALOperationType::CreateView
+                    | WALOperationType::Commit
+            );
         match entry.operation {
             WALOperationType::CreateTable => {
                 let (schema, auto_increment) =
@@ -3211,6 +3229,7 @@ impl MVCCEngine {
         if checkpoint_on_close
             && let Some(ref pm) = *self.persistence
             && pm.is_enabled()
+            && (pm.current_lsn() != self.settled_lsn.load(Ordering::Acquire) || !self.may_cut())
         {
             // Retry checkpoint until all hot buffers are empty.
             // After stop_accepting_transactions(), no new writes can start,
@@ -6813,13 +6832,14 @@ impl MVCCEngine {
     /// regardless of threshold (used by PRAGMA CHECKPOINT and close_engine).
     /// When false, respects the normal seal thresholds (used by background thread).
     fn checkpoint_cycle_inner(&self, force: bool) -> Result<()> {
-        if let Some(ref pm) = *self.persistence {
-            if !pm.is_enabled() {
-                return Ok(());
-            }
-        } else {
+        let Some(pm) = self
+            .persistence
+            .as_ref()
+            .as_ref()
+            .filter(|pm| pm.is_enabled())
+        else {
             return Ok(());
-        }
+        };
 
         // Serialize the entire cycle: prevent concurrent seal+compact from
         // the background thread and explicit PRAGMA CHECKPOINT.
@@ -6875,18 +6895,18 @@ impl MVCCEngine {
         // all hot buffers are still empty. NO disk I/O inside the fence.
         // If they aren't, we skip WAL truncation this cycle and let the next
         // cycle's bulk seal drain them.
-        let checkpoint_lsn = match copied_before {
-            None => 0,
+        let (checkpoint_lsn, settled_at) = match copied_before {
+            None => (0, 0),
             Some(boundary) => match self
                 .seal_fence
                 .try_write_for(std::time::Duration::from_secs(15))
             {
                 // In-flight commits finished (they held the read lock)
-                Some(_fence) if self.may_cut() => boundary,
-                Some(_fence) => 0,
+                Some(_fence) if self.may_cut() => (boundary, pm.current_lsn()),
+                Some(_fence) => (0, 0),
                 None => {
                     eprintln!("Warning: seal_fence timeout, skipping WAL truncation");
-                    0
+                    (0, 0)
                 }
             },
         };
@@ -6942,12 +6962,11 @@ impl MVCCEngine {
         // checkpoint_lsn > 0 already guarantees all_hot_empty was true inside
         // the fence. Don't re-check the outer all_hot_empty (stale, checked
         // before fence when continuous inserts make it always false).
-        if checkpoint_lsn > 0
-            && manifest_error.is_none()
-            && let Some(ref pm) = *self.persistence
-            && let Err(e) = pm.truncate_wal(checkpoint_lsn)
-        {
-            eprintln!("Warning: Failed to truncate WAL: {}", e);
+        if checkpoint_lsn > 0 && manifest_error.is_none() {
+            match pm.truncate_wal(checkpoint_lsn) {
+                Ok(()) => self.settled_lsn.store(settled_at, Ordering::Release),
+                Err(e) => eprintln!("Warning: Failed to truncate WAL: {}", e),
+            }
         }
 
         // A WAL any step above poisoned, its error swallowed or not, refuses every write
