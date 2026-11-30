@@ -6947,11 +6947,6 @@ impl MVCCEngine {
         if checkpoint_lsn > 0 {
             crate::test_failpoints::checkpoint_cut_taken();
         }
-        if checkpoint_lsn > 0
-            && let Some(ref pm) = *self.persistence
-        {
-            pm.publish_checkpoint(checkpoint_lsn)?;
-        }
 
         // Step 4: Persist manifests (includes tombstones + checkpoint_lsn).
         // checkpoint_lsn is > 0 only when all hot buffers are empty (fully sealed).
@@ -6986,6 +6981,16 @@ impl MVCCEngine {
         }
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::checkpoint_manifests_persisted();
+
+        // The boundary is published once every manifest holds it: an open
+        // that finds a manifest at 0 replays from the published boundary, so
+        // one published before the manifests skipped rows only they listed
+        if checkpoint_lsn > 0
+            && manifest_error.is_none()
+            && let Some(ref pm) = *self.persistence
+        {
+            pm.publish_checkpoint(checkpoint_lsn)?;
+        }
 
         // Step 5: Truncate WAL BEFORE compaction.
         // WAL truncation only depends on seal + manifest persist, not compaction.

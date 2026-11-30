@@ -520,6 +520,31 @@ fn a_crash_in_the_first_checkpoint_after_a_copy_keeps_its_rows() {
     assert_eq!(scalar(&db, "SELECT SUM(n) FROM t"), ROWS * (ROWS + 1));
 }
 
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_crash_in_a_checkpoint_after_one_the_copy_held_back_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    // A checkpoint while the rows are logged writes the table's manifest
+    // without cutting the log, its log position left at 0
+    let checkpointer = db.clone();
+    stoolap::test_failpoints::before_volume_load_publishes(move || {
+        checkpointer.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    });
+    db.execute(&copy_sql(&file), ()).unwrap();
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_managers_taken(move || crash_image(&from, &to));
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    drop(db);
+    let db = open(&image);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), ROWS);
+    assert_eq!(scalar(&db, "SELECT SUM(n) FROM t"), ROWS * (ROWS + 1));
+}
+
 #[test]
 fn a_copy_into_a_name_two_renames_passed_keeps_every_table_apart_after_a_crash() {
     let dir = tempfile::tempdir().unwrap();

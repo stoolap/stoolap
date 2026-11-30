@@ -19,6 +19,7 @@ mod auto_increment_column_test;
 mod auto_increment_reopen_test;
 mod bug_manifest_version_fail_closed_test;
 mod bug_unique_lost_after_reopen_test;
+mod checkpoint_boundary_test;
 mod checkpoint_catalog_copy_test;
 mod close_beside_alter_test;
 mod close_wakes_cleanup_test;
