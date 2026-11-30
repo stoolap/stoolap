@@ -8115,6 +8115,10 @@ impl fmt::Debug for VersionStore {
 /// inserts go into `FreshRows` instead
 const FRESH_AFTER: usize = 256;
 
+/// Slots below which the fresh rows' list keeps its empty ones rather than
+/// rebuild its positions for them
+const CLOSE_UP_FROM: usize = 1024;
+
 /// New rows a transaction inserted where it saw none, written once since:
 /// one version each, no claim and no write set entry, in write order. A
 /// row written again moves out and leaves its slot empty, until the empty
@@ -8148,10 +8152,20 @@ impl FreshRows {
         let at = self.positions.remove(row_id)? as usize;
         let version = self.rows[at].1.take();
         self.moved.push(row_id);
-        if self.rows.len() - self.positions.len() > self.positions.len() {
+        if self.rows.len() >= CLOSE_UP_FROM
+            && self.rows.len() - self.positions.len() > self.positions.len()
+        {
             self.close_up();
         }
         version
+    }
+
+    /// Keeps the moved rows `keep` holds, giving back the room of the rest
+    fn keep_moved(&mut self, keep: impl Fn(i64) -> bool) {
+        self.moved.retain(|&row_id| keep(row_id));
+        if self.moved.capacity() > 2 * self.moved.len() {
+            self.moved.shrink_to_fit();
+        }
     }
 
     /// Drops the empty slots, keeping the write order, and gives back the
@@ -8187,7 +8201,7 @@ impl FreshRows {
             }
             self.rows.pop();
         }
-        if self.rows.capacity() > 2 * self.rows.len() {
+        if self.rows.capacity() >= CLOSE_UP_FROM && self.rows.capacity() > 2 * self.rows.len() {
             self.close_up();
         }
     }
@@ -10491,9 +10505,7 @@ impl TransactionVersionStore {
                 restored.extend(dropped);
             }
             let versions = self.local_versions.as_ref();
-            fresh
-                .moved
-                .retain(|&row_id| versions.is_some_and(|all| all.contains_key(row_id)));
+            fresh.keep_moved(|row_id| versions.is_some_and(|all| all.contains_key(row_id)));
             if fresh.len() == 0 && fresh.moved.is_empty() {
                 self.fresh = None;
             }

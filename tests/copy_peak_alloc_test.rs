@@ -23,11 +23,15 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Mutex;
 
 use stoolap::Database;
 
 static LIVE: AtomicI64 = AtomicI64::new(0);
 static PEAK: AtomicI64 = AtomicI64::new(0);
+
+/// The counters are process-wide, so the tests in this file never overlap
+static SERIAL: Mutex<()> = Mutex::new(());
 
 struct Counting;
 
@@ -63,6 +67,7 @@ const ROWS: i64 = 100_000;
 
 #[test]
 fn a_copy_through_the_table_peaks_below_its_per_row_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let csv = dir.path().join("rows.csv");
     let mut text = String::from("id,a,b,s\n");
@@ -92,6 +97,7 @@ fn a_copy_through_the_table_peaks_below_its_per_row_budget() {
 
 #[test]
 fn a_transaction_updating_every_row_it_inserted_peaks_below_its_per_row_budget() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let db = Database::open("memory://update_peak_alloc").unwrap();
     db.execute(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, s TEXT)",
@@ -122,9 +128,10 @@ fn a_transaction_updating_every_row_it_inserted_peaks_below_its_per_row_budget()
     );
 }
 
-#[test]
-fn a_rollback_to_a_savepoint_gives_back_the_room_of_the_rows_after_it() {
-    let db = Database::open("memory://savepoint_room_alloc").unwrap();
+/// The heap left after a rollback to a savepoint taking back `ROWS` new
+/// rows, each updated first when `update` is given
+fn heap_left_by_rows_rolled_back(name: &str, update: Option<&str>) -> i64 {
+    let db = Database::open(&format!("memory://{name}")).unwrap();
     db.execute(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, s TEXT)",
         (),
@@ -142,16 +149,45 @@ fn a_rollback_to_a_savepoint_gives_back_the_room_of_the_rows_after_it() {
     };
     db.execute("BEGIN", ()).unwrap();
     insert(1, 300);
+    if let Some(update) = update {
+        // Its plan cached before the count starts, finding no row yet
+        db.execute(update, ()).unwrap();
+    }
     db.execute("SAVEPOINT s", ()).unwrap();
     let base = LIVE.load(Ordering::Relaxed);
     insert(301, 300 + ROWS);
+    if let Some(update) = update {
+        db.execute(update, ()).unwrap();
+    }
     db.execute("ROLLBACK TO SAVEPOINT s", ()).unwrap();
     let left = LIVE.load(Ordering::Relaxed) - base;
+    db.execute("COMMIT", ()).unwrap();
+    left
+}
+
+#[test]
+fn a_rollback_to_a_savepoint_gives_back_the_room_of_the_rows_after_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let left = heap_left_by_rows_rolled_back("savepoint_room_alloc", None);
     eprintln!("heap left by the rows rolled back: {left} bytes");
     // 7.3 MB with the list's room kept, none with it given back
     assert!(
         left <= 256 * 1024,
         "the rolled back rows leave {left} bytes"
     );
-    db.execute("COMMIT", ()).unwrap();
+}
+
+#[test]
+fn a_rollback_to_a_savepoint_gives_back_the_room_of_the_rows_moved_after_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Moves the new rows out of the dense list, onto its list of moved rows
+    let update = "UPDATE t SET n = -1 WHERE id > 300";
+    let left = heap_left_by_rows_rolled_back("savepoint_moved_room_alloc", Some(update));
+    eprintln!("heap left by the updated rows rolled back: {left} bytes");
+    // 854 KB without the dense list, left by the update elsewhere; 862 KB
+    // with it, 1.9 MB with the moved rows' room kept
+    assert!(
+        left <= 1024 * 1024,
+        "the rolled back rows leave {left} bytes"
+    );
 }
