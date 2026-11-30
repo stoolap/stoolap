@@ -200,3 +200,33 @@ fn rows_of(table: &dyn stoolap::storage::traits::Table) -> Vec<(i64, i64)> {
     rows.sort_unstable();
     rows
 }
+
+#[test]
+fn a_commit_lets_its_claims_go_under_one_lock() {
+    let db = Database::open("memory://claim_release_one_lock").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)", ())
+        .unwrap();
+    let mut txn = db.begin().unwrap();
+    txn.execute("UPDATE t SET v = 1 WHERE id IN (1, 2)", ())
+        .unwrap();
+    let before = test_failpoints::claim_batch_releases();
+    txn.commit().unwrap();
+    drop(txn);
+    assert_eq!(
+        test_failpoints::claim_batch_releases() - before,
+        1,
+        "commit"
+    );
+
+    let mut txn = db.begin().unwrap();
+    txn.execute("UPDATE t SET v = 2 WHERE id IN (1, 2)", ())
+        .unwrap();
+    txn.rollback().unwrap();
+    drop(txn);
+    db.execute("UPDATE t SET v = 3 WHERE id IN (1, 2)", ())
+        .unwrap();
+    let total: i64 = db.query_one("SELECT SUM(v) FROM t", ()).unwrap();
+    assert_eq!(total, 6, "the rolled back claims were let go");
+}

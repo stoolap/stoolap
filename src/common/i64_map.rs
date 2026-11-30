@@ -37,12 +37,12 @@ const EMPTY: i64 = i64::MIN;
 
 #[cfg(test)]
 thread_local! {
-    /// Slots a shrink or a drop walked on this thread, past minimum tables
+    /// Slots a shrink, a clear or a drop walked on this thread, past minimum tables
     static SLOT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Slots shrinks and drops walked on this thread in tables larger than the
-/// minimum
+/// Slots shrinks, clears and drops walked on this thread in tables larger
+/// than the minimum
 #[cfg(test)]
 pub(crate) fn slot_visits() -> usize {
     SLOT_VISITS.with(|v| v.get())
@@ -168,7 +168,7 @@ impl<V> I64Map<V> {
         self.len == 0 && self.min_slot.is_none()
     }
 
-    #[cfg(test)]
+    /// The slots the table holds, empty ones among them
     pub fn capacity(&self) -> usize {
         self.slots.len()
     }
@@ -460,13 +460,17 @@ impl<V> I64Map<V> {
     }
 
     pub fn clear(&mut self) {
-        for slot in self.slots.iter_mut() {
-            if slot.key != EMPTY {
-                // SAFETY: slot.key != EMPTY means the value is initialized.
-                unsafe {
-                    std::ptr::drop_in_place(slot.value.as_mut_ptr());
+        // No slot holds a value while the count is zero
+        if self.len != 0 {
+            count_slot_visits(self.slots.len());
+            for slot in self.slots.iter_mut() {
+                if slot.key != EMPTY {
+                    // SAFETY: slot.key != EMPTY means the value is initialized.
+                    unsafe {
+                        std::ptr::drop_in_place(slot.value.as_mut_ptr());
+                    }
+                    slot.key = EMPTY;
                 }
-                slot.key = EMPTY;
             }
         }
         self.len = 0;
@@ -632,6 +636,10 @@ impl<V> I64Map<V> {
 
 impl<V> Drop for I64Map<V> {
     fn drop(&mut self) {
+        // No slot holds a value while the count is zero
+        if self.len == 0 {
+            return;
+        }
         count_slot_visits(self.slots.len());
         for slot in self.slots.iter_mut() {
             if slot.key != EMPTY {
@@ -1324,6 +1332,38 @@ mod tests {
         assert!(
             clock > n as usize / 2,
             "ids with a clock on top share {clock} homes"
+        );
+    }
+
+    #[test]
+    fn an_emptied_map_is_cleared_and_dropped_without_a_walk() {
+        let held = std::rc::Rc::new(());
+        let filled = |map: &mut I64Map<std::rc::Rc<()>>| {
+            for key in 0..4_096 {
+                map.insert(key, held.clone());
+            }
+        };
+        let mut map = I64Map::with_capacity(4_096);
+        filled(&mut map);
+        let drained = map.drain().count();
+        let before = slot_visits();
+        map.clear();
+        drop(map);
+        assert_eq!((drained, slot_visits() - before), (4_096, 0));
+        let mut map = I64Map::with_capacity(4_096);
+        filled(&mut map);
+        map.clear();
+        assert_eq!(
+            std::rc::Rc::strong_count(&held),
+            1,
+            "a clear dropped every value"
+        );
+        filled(&mut map);
+        drop(map);
+        assert_eq!(
+            std::rc::Rc::strong_count(&held),
+            1,
+            "a drop dropped every value"
         );
     }
 

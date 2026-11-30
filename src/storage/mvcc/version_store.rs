@@ -376,6 +376,10 @@ pub struct WriteSetEntry {
 /// Prevents unbounded memory growth while allowing reasonable reuse.
 const MAP_POOL_MAX_SIZE: usize = 64;
 
+/// The most slots a map may hold to go back to a pool: a larger one, grown
+/// by a large transaction, is freed when it ends
+const POOLED_MAP_MAX_SLOTS: usize = 256;
+
 /// Global pool for VersionList maps (local_versions in TransactionVersionStore)
 static VERSION_LIST_MAP_POOL: Mutex<Vec<I64Map<VersionList>>> = Mutex::new(Vec::new());
 
@@ -400,26 +404,30 @@ fn get_write_set_map() -> I64Map<WriteSetEntry> {
     }
 }
 
-/// Return a VersionList map to the pool for reuse
+/// Puts `map` back in `pool`, emptied, unless it is larger than a pooled
+/// map may be or the pool is full; then it is freed
 #[inline]
-fn return_version_list_map(mut map: I64Map<VersionList>) {
+fn pool_map<V>(pool: &Mutex<Vec<I64Map<V>>>, mut map: I64Map<V>) {
+    if map.capacity() > POOLED_MAP_MAX_SLOTS {
+        return;
+    }
     map.clear();
-    let mut pool = VERSION_LIST_MAP_POOL.lock();
+    let mut pool = pool.lock();
     if pool.len() < MAP_POOL_MAX_SIZE {
         pool.push(map);
     }
-    // If pool is full, map is dropped (deallocated)
+}
+
+/// Return a VersionList map to the pool for reuse
+#[inline]
+fn return_version_list_map(map: I64Map<VersionList>) {
+    pool_map(&VERSION_LIST_MAP_POOL, map);
 }
 
 /// Return a WriteSetEntry map to the pool for reuse
 #[inline]
-fn return_write_set_map(mut map: I64Map<WriteSetEntry>) {
-    map.clear();
-    let mut pool = WRITE_SET_MAP_POOL.lock();
-    if pool.len() < MAP_POOL_MAX_SIZE {
-        pool.push(map);
-    }
-    // If pool is full, map is dropped (deallocated)
+fn return_write_set_map(map: I64Map<WriteSetEntry>) {
+    pool_map(&WRITE_SET_MAP_POOL, map);
 }
 
 /// Clear the transaction version map pools.
@@ -6153,6 +6161,8 @@ impl VersionStore {
     /// OPTIMIZATION: Single lock acquisition for all removals
     #[inline]
     pub fn release_row_claims_batch(&self, row_ids: &[i64], txn_id: i64) {
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::test_failpoints::claim_batch_released();
         let mut map = self.uncommitted_writes.write();
         for &row_id in row_ids {
             if let Some(&v) = map.get(row_id)
@@ -10328,7 +10338,8 @@ impl TransactionVersionStore {
 
     /// Release all row claims held by this transaction
     pub(crate) fn release_all_claims(&self) {
-        let Some(write_set) = self.write_set.as_ref() else {
+        // A commit drained the set as it let its claims go
+        let Some(write_set) = self.write_set.as_ref().filter(|set| !set.is_empty()) else {
             return;
         };
         // OPTIMIZATION: Collect row_ids first, then batch release
@@ -10406,6 +10417,26 @@ mod tests {
     use super::*;
     use crate::core::Value;
     use std::sync::atomic::AtomicI64;
+
+    #[test]
+    fn a_pool_keeps_a_small_map_and_frees_a_large_one() {
+        fn pooled<V>(what: &str) {
+            let pool = Mutex::new(Vec::new());
+            let large = new_i64_map_with_capacity::<V>(700);
+            let small = new_i64_map_with_capacity::<V>(96);
+            assert_eq!((large.capacity(), small.capacity()), (1_024, 128));
+            pool_map(&pool, large);
+            pool_map(&pool, small);
+            let capacities: Vec<usize> = pool.lock().iter().map(I64Map::capacity).collect();
+            assert_eq!(capacities, [128], "{what}");
+            for _ in 1..MAP_POOL_MAX_SIZE + 1 {
+                pool_map(&pool, new_i64_map_with_capacity::<V>(96));
+            }
+            assert_eq!(pool.lock().len(), MAP_POOL_MAX_SIZE, "{what}: a full pool");
+        }
+        pooled::<VersionList>("versions");
+        pooled::<WriteSetEntry>("write set");
+    }
 
     /// Simple visibility checker for testing
     struct TestVisibilityChecker {
