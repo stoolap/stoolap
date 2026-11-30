@@ -115,6 +115,19 @@ fn a_copy_past_the_threshold_lands_in_volumes() {
 }
 
 #[test]
+fn a_rename_refused_for_a_taken_name_leaves_the_copy_its_volumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db = open(&dir.path().join("db"));
+    db.execute(TABLE, ()).unwrap();
+    db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    assert!(db.execute("ALTER TABLE t RENAME TO u", ()).is_err());
+    assert_eq!(db.execute(&copy_sql(&file), ()).unwrap(), ROWS);
+    assert_eq!(volume_rows(&db), ROWS, "the rows went into volumes");
+}
+
+#[test]
 fn a_json_copy_past_the_threshold_lands_in_volumes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rows.json");

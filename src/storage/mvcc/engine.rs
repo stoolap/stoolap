@@ -11020,20 +11020,6 @@ impl TransactionEngineOperations for EngineOperations {
     fn rename_table(&self, old_name: &str, new_name: &str) -> Result<()> {
         let old_name_lower = old_name.to_lowercase();
         let new_name_lower = new_name.to_lowercase();
-        // Both names take no volume load until the log no longer holds this
-        // rename: its replay moves directories by name. Counted under the
-        // set's lock, which a cut compares and clears under; an engine
-        // without files has no cut and takes no load
-        if self
-            .persistence
-            .as_ref()
-            .as_ref()
-            .is_some_and(|pm| pm.is_enabled())
-        {
-            let mut renamed = self.renamed_since_cut.lock();
-            renamed.extend([old_name_lower.clone(), new_name_lower.clone()]);
-            self.renames.fetch_add(1, Ordering::AcqRel);
-        }
 
         // Files under the new name are taken over only by a replay whose
         // open loaded them there, from a manager that holds no rows
@@ -11068,6 +11054,18 @@ impl TransactionEngineOperations for EngineOperations {
             }
             if schemas.contains_key(&new_name_lower) {
                 return Err(Error::TableAlreadyExists(new_name_lower.to_string()));
+            }
+            // No volume load for either name while the log holds this rename,
+            // noted before the new name is seen and counted under the cut's lock
+            if self
+                .persistence
+                .as_ref()
+                .as_ref()
+                .is_some_and(|pm| pm.is_enabled())
+            {
+                let mut renamed = self.renamed_since_cut.lock();
+                renamed.extend([old_name_lower.clone(), new_name_lower.clone()]);
+                self.renames.fetch_add(1, Ordering::AcqRel);
             }
             if let Some(mut schema_arc) = schemas.remove(&old_name_lower) {
                 let schema = CompactArc::make_mut(&mut schema_arc);
