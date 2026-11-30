@@ -3966,7 +3966,8 @@ impl SegmentManager {
             if std::mem::replace(&mut looked_up, true) {
                 crate::test_failpoints::cold_row_fetched();
             }
-            if ts.contains_key(&row_id) {
+            // A tombstone of a commit `cut` does not count hides nothing yet
+            if ts.get(&row_id).is_some_and(|&seq| cut.sees(seq as i64)) {
                 continue;
             }
             for (seg_id, min_id, max_id) in &seg_ids {

@@ -450,3 +450,33 @@ fn a_fetch_by_ids_reads_a_volume_compaction_dropped_through_its_capture() {
     seen.sort_unstable();
     assert_eq!(seen, vec![2, 3], "one fetch read two states");
 }
+
+#[test]
+fn a_fetch_by_id_keeps_a_sealed_row_a_delete_in_flight_tombstoned() {
+    use stoolap::storage::traits::Engine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.path().display()
+    ))
+    .unwrap();
+    setup(&db);
+    let engine = db.engine();
+    let (_, token) = engine.get_version_store("t").unwrap().schema_and_token();
+    let ids = |rows: stoolap::core::RowVec| rows.iter().map(|(id, _)| *id).collect::<Vec<i64>>();
+    let (reader, seen) = (db.clone(), Rc::new(RefCell::new(None)));
+    let during = Rc::clone(&seen);
+    stoolap::test_failpoints::before_commit_visible(move || {
+        let rows = reader.engine().fetch_rows_by_ids("t", &[2], token).unwrap();
+        *during.borrow_mut() = Some(ids(rows));
+    });
+    db.execute("DELETE FROM t WHERE id = 2", ()).unwrap();
+    assert_eq!(
+        seen.borrow_mut().take(),
+        Some(vec![2]),
+        "a delete not yet committed hid the row"
+    );
+    let rows = engine.fetch_rows_by_ids("t", &[2], token).unwrap();
+    assert!(ids(rows).is_empty(), "the committed delete left the row");
+}
