@@ -2254,6 +2254,20 @@ impl WALManager {
         lsn_str[..dot_pos].parse::<u64>().ok()
     }
 
+    /// Whether the log in `wal_dir` holds every record from the first: a
+    /// truncation removes the oldest file first, so its first file is there
+    pub(crate) fn holds_log_from_start(wal_dir: &Path) -> bool {
+        fs::read_dir(wal_dir).is_ok_and(|entries| {
+            entries.filter_map(|entry| entry.ok()).any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("wal-")
+                    && name.ends_with(".log")
+                    && Self::extract_lsn_from_filename(&name) == Some(0)
+            })
+        })
+    }
+
     /// Get current WAL file name
     pub fn current_wal_file(&self) -> String {
         self.current_wal_file.lock().clone()

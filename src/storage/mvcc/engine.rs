@@ -4592,12 +4592,19 @@ impl MVCCEngine {
         }
         // A table without a boundary has its rows past the published one: a
         // checkpoint publishes it once every manifest is written, so a crash
-        // between two manifests leaves a new boundary beside one at 0
-        let published = crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
-            &pm.path().join("wal").join("checkpoint.meta"),
-        )
-        .map_or(0, |checkpoint| checkpoint.lsn);
-        Ok(Some(min_checkpoint_lsn.min(published)))
+        // between two manifests leaves a new boundary beside one at 0. With
+        // none to read, the whole log if it is all there, else as before
+        let wal_dir = pm.path().join("wal");
+        use crate::storage::mvcc::wal_manager::{CheckpointMetadata, WALManager};
+        let published = match CheckpointMetadata::read_from_file(&wal_dir.join("checkpoint.meta")) {
+            Ok(checkpoint) => checkpoint.lsn,
+            Err(_) if WALManager::holds_log_from_start(&wal_dir) => 0,
+            Err(_) => u64::MAX,
+        };
+        Ok(Some(match min_checkpoint_lsn.min(published) {
+            u64::MAX => 0,
+            lsn => lsn,
+        }))
     }
 
     /// Load standalone volumes from the volumes/ directory.

@@ -150,3 +150,42 @@ fn a_lost_checkpoint_meta_leaves_the_replay_at_the_manifests_boundary() {
     let n: i64 = db.query_one("SELECT n FROM t WHERE id = 2", ()).unwrap();
     assert_eq!(n, 20);
 }
+
+#[test]
+fn a_lost_checkpoint_meta_beside_a_table_without_a_manifest_keeps_every_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let csv = dir.path().join("rows.csv");
+    let mut text = String::from("id,n\n");
+    for id in 1..=65_536 {
+        text.push_str(&format!("{id},{id}\n"));
+    }
+    std::fs::write(&csv, text).unwrap();
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 1), (2, 2)", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("UPDATE t SET n = 20 WHERE id = 2", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    // A COPY into a new table leaves its directory without a manifest
+    db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, n INTEGER)", ())
+        .unwrap();
+    db.execute(&format!("COPY u FROM '{}'", csv.display()), ())
+        .unwrap();
+    assert!(image_has_no_manifest(&db_dir, "u"));
+    crash_image(&db_dir, &image);
+    drop(db);
+    std::fs::remove_file(image.join("wal").join("checkpoint.meta")).unwrap();
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    let n: i64 = db.query_one("SELECT n FROM t WHERE id = 2", ()).unwrap();
+    let rows: i64 = db.query_one("SELECT COUNT(*) FROM u", ()).unwrap();
+    assert_eq!((n, rows), (20, 65_536));
+}
+
+fn image_has_no_manifest(db_dir: &Path, table: &str) -> bool {
+    let table_dir = db_dir.join("volumes").join(table);
+    table_dir.is_dir() && !table_dir.join("manifest.bin").exists()
+}
