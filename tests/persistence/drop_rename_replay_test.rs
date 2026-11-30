@@ -59,6 +59,30 @@ fn run(dir: &Path, statements: &[&str]) {
 }
 
 #[test]
+fn rows_written_after_a_rename_replay_into_the_renamed_table_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 1)",
+        "ALTER TABLE t RENAME TO u",
+        "INSERT INTO u VALUES (2, 2)",
+        "UPDATE u SET n = 20 WHERE id = 2",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    crash_image(&db_dir, &image);
+    drop(db);
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM u ORDER BY id"),
+        [(1, 1), (2, 20)]
+    );
+}
+
+#[test]
 fn a_copying_alter_over_a_table_on_disk_keeps_its_rows_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     run(

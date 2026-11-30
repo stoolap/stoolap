@@ -598,22 +598,6 @@ impl PersistenceManager {
         wal.replay_two_phase(from_lsn, callback)
     }
 
-    /// `replay_two_phase`, handing `plan` the committed table creations,
-    /// drops and changes before any record is applied
-    pub fn replay_two_phase_planned<P, F>(
-        &self,
-        from_lsn: u64,
-        plan: P,
-        callback: F,
-    ) -> Result<super::wal_manager::TwoPhaseRecoveryInfo>
-    where
-        P: FnOnce(&[super::wal_manager::WALEntry]) -> Result<()>,
-        F: FnMut(super::wal_manager::WALEntry) -> Result<()>,
-    {
-        let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
-        wal.replay_two_phase_planned(from_lsn, plan, callback)
-    }
-
     /// Get the persistence path
     pub fn path(&self) -> &Path {
         &self.path
