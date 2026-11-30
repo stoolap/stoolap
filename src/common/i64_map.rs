@@ -168,7 +168,7 @@ impl<V> I64Map<V> {
         self.len == 0 && self.min_slot.is_none()
     }
 
-    #[cfg(test)]
+    /// The slots the table holds, empty ones among them
     pub fn capacity(&self) -> usize {
         self.slots.len()
     }

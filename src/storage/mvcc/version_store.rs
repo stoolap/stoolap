@@ -376,6 +376,10 @@ pub struct WriteSetEntry {
 /// Prevents unbounded memory growth while allowing reasonable reuse.
 const MAP_POOL_MAX_SIZE: usize = 64;
 
+/// The most slots a map may hold to go back to a pool: a larger one, grown
+/// by a large transaction, is freed when it ends
+const POOLED_MAP_MAX_SLOTS: usize = 256;
+
 /// Global pool for VersionList maps (local_versions in TransactionVersionStore)
 static VERSION_LIST_MAP_POOL: Mutex<Vec<I64Map<VersionList>>> = Mutex::new(Vec::new());
 
@@ -403,6 +407,9 @@ fn get_write_set_map() -> I64Map<WriteSetEntry> {
 /// Return a VersionList map to the pool for reuse
 #[inline]
 fn return_version_list_map(mut map: I64Map<VersionList>) {
+    if map.capacity() > POOLED_MAP_MAX_SLOTS {
+        return;
+    }
     map.clear();
     let mut pool = VERSION_LIST_MAP_POOL.lock();
     if pool.len() < MAP_POOL_MAX_SIZE {
@@ -414,6 +421,9 @@ fn return_version_list_map(mut map: I64Map<VersionList>) {
 /// Return a WriteSetEntry map to the pool for reuse
 #[inline]
 fn return_write_set_map(mut map: I64Map<WriteSetEntry>) {
+    if map.capacity() > POOLED_MAP_MAX_SLOTS {
+        return;
+    }
     map.clear();
     let mut pool = WRITE_SET_MAP_POOL.lock();
     if pool.len() < MAP_POOL_MAX_SIZE {
