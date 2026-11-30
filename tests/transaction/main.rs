@@ -17,6 +17,7 @@
 mod as_of_history_test;
 mod as_of_sources_test;
 mod as_of_test;
+mod born_volume_visibility_test;
 mod bug_current_txn_id_test;
 mod bug_tx_partial_columns_test;
 mod cache_commit_staleness_test;

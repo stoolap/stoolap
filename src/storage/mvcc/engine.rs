@@ -1274,6 +1274,14 @@ pub struct MVCCEngine {
     eviction_epoch: AtomicU64,
 }
 
+/// A born volume registered by a commit not completed yet, the table's
+/// publication held until it is
+#[cfg(feature = "test-failpoints")]
+pub struct BornStageForTest {
+    txn_id: i64,
+    _hold: super::version_store::PublishGuard,
+}
+
 /// What a backfill pass did: volumes examined, side files built and
 /// attached, builds the budget refused, files discarded at publication,
 /// builds that failed, and candidates left for a later pass
@@ -6812,6 +6820,30 @@ impl MVCCEngine {
     /// truncates the WAL. When `force` is true, seals ALL hot rows
     /// regardless of threshold (used by PRAGMA CHECKPOINT and close_engine).
     /// When false, respects the normal seal thresholds (used by background thread).
+    /// Lets the volumes whose publishing commit every reader sees be read as
+    /// a seal's are: at or below the commits all complete and every live
+    /// snapshot and view counts
+    fn retire_volume_births(&self) {
+        let mgrs: Vec<Arc<crate::storage::volume::manifest::SegmentManager>> = self
+            .segment_managers
+            .read()
+            .values()
+            .filter(|mgr| mgr.has_unborn())
+            .cloned()
+            .collect();
+        if mgrs.is_empty() {
+            return;
+        }
+        let complete = self.registry.safe_snapshot_cutoff();
+        let floor = self
+            .registry
+            .min_reader_seq()
+            .map_or(complete, |reader| reader.min(complete));
+        for mgr in mgrs {
+            mgr.retire_births(floor);
+        }
+    }
+
     fn checkpoint_cycle_inner(&self, force: bool) -> Result<()> {
         if let Some(ref pm) = *self.persistence {
             if !pm.is_enabled() {
@@ -6824,6 +6856,7 @@ impl MVCCEngine {
         // Serialize the entire cycle: prevent concurrent seal+compact from
         // the background thread and explicit PRAGMA CHECKPOINT.
         let _checkpoint_guard = self.checkpoint_mutex.lock();
+        self.retire_volume_births();
 
         // Step 1: Seal hot rows into frozen volumes (the actual checkpoint).
         // Sealed rows are written to .vol files and removed from the hot buffer.
@@ -7337,6 +7370,75 @@ impl MVCCEngine {
         self.compact_after_checkpoint_forced()
     }
 
+    /// Publishes `rows` of `table` as one volume born by a commit of its
+    /// own, the table's publication held: the commit completes, and the
+    /// hold goes, when the returned stage is completed
+    #[cfg(feature = "test-failpoints")]
+    pub fn stage_born_volume_for_test(
+        &self,
+        table: &str,
+        rows: &[(i64, crate::core::Row)],
+    ) -> Result<BornStageForTest> {
+        let table = table.to_lowercase();
+        let store = self.get_version_store(&table)?;
+        let schema = self
+            .schemas
+            .read()
+            .get(&table)
+            .cloned()
+            .ok_or_else(|| Error::TableNotFound(table.clone()))?;
+        let volume = Arc::new(crate::storage::volume::seal::seal_rows(&schema, rows)?);
+        let (txn_id, _) = self.registry.begin_transaction();
+        let commit_seq = self.registry.start_commit(txn_id);
+        let hold = store.begin_publish(commit_seq);
+        let mgr = self.get_or_create_segment_manager(&table);
+        let segment_id = crate::storage::volume::io::next_volume_id();
+        let (min_row_id, max_row_id) = volume.id_bounds().unwrap_or((0, 0));
+        let meta = crate::storage::volume::manifest::SegmentMeta {
+            segment_id,
+            file_path: std::path::PathBuf::new(),
+            row_count: volume.meta.row_count,
+            min_row_id,
+            max_row_id,
+            creation_lsn: 0,
+            seal_seq: commit_seq as u64,
+            schema_version: self.ddl.schema_epoch.load(Ordering::Acquire),
+        };
+        let prepared = mgr.prepare_registration(std::slice::from_ref(&volume));
+        let entry = (segment_id, volume, meta, None, None, None);
+        let _fence = mgr.acquire_seal_write();
+        let schemas = self.schemas.read();
+        match mgr.register_sealed(
+            vec![entry],
+            prepared,
+            schemas.get(&table).map(|s| &**s),
+            Some(commit_seq),
+        )? {
+            Ok(_) => Ok(BornStageForTest {
+                txn_id,
+                _hold: hold,
+            }),
+            Err(_) => Err(Error::internal("the born volume's registration was stale")),
+        }
+    }
+
+    /// Completes the commit of a staged born volume
+    #[cfg(feature = "test-failpoints")]
+    pub fn complete_born_volume_for_test(&self, stage: BornStageForTest) {
+        self.registry.complete_commit(stage.txn_id);
+    }
+
+    /// Lets the volumes every reader sees be read as a seal's, as a
+    /// checkpoint does; whether one some reader may not see remains
+    #[cfg(feature = "test-failpoints")]
+    pub fn retire_volume_births_for_test(&self, table: &str) -> bool {
+        self.retire_volume_births();
+        self.segment_managers
+            .read()
+            .get(&table.to_lowercase())
+            .is_some_and(|mgr| mgr.has_unborn())
+    }
+
     /// Marks one table's volumes idle and evicts them to metadata-only, so a
     /// test can read through the reload path. The epochs are local: the
     /// global eviction epoch does not move, and nothing else in the process
@@ -7693,16 +7795,21 @@ impl MVCCEngine {
                 // The one V4 volume a cycle rewrites for its format alone
                 let mut v4_position: Option<usize> = None;
                 {
-                    let segs = mgr.segments_raw();
+                    // The map under the manifest guard: a volume a
+                    // registration added is in both, with its birth
                     let manifest = mgr.manifest();
+                    let segs = mgr.segments_raw();
                     for seg in manifest.segments.iter() {
                         // Skip volumes sealed after the earliest snapshot began.
                         // seal_seq = cutoff used during extraction. A volume with
                         // seal_seq <= limit contains only pre-snapshot data (safe).
                         // seal_seq > limit means the volume may have post-snapshot data.
-                        if let Some(limit) = compact_seal_seq_limit
-                            && seg.seal_seq > 0
-                            && seg.seal_seq > limit
+                        let unborn = segs
+                            .get(&seg.segment_id)
+                            .is_some_and(|cs| cs.born.is_some());
+                        if unborn
+                            || compact_seal_seq_limit
+                                .is_some_and(|limit| seg.seal_seq > 0 && seg.seal_seq > limit)
                         {
                             deferred = true;
                             planned.push((seg.segment_id, seg.row_count, false, true));
@@ -7877,6 +7984,13 @@ impl MVCCEngine {
                 // Cold volumes are loaded on demand via ensure_volume.
                 let old_ids: Vec<u64> = merge.iter().map(|entry| entry.0).collect();
                 let segs = mgr.segments_raw();
+                // A volume some reader may not see is left out of every batch
+                if old_ids
+                    .iter()
+                    .any(|id| segs.get(id).is_some_and(|cs| cs.born.is_some()))
+                {
+                    continue;
+                }
                 let mut vols: Vec<(u64, Arc<crate::storage::volume::writer::FrozenVolume>)> =
                     old_ids
                         .iter()
@@ -8933,7 +9047,8 @@ impl MVCCEngine {
                     // segments are visible, as a single registration does
                     let schemas = self.schemas.read();
                     let schema = schemas.get(&table_name).map(|s| &**s);
-                    match mgr.register_sealed(std::mem::take(&mut entries), prepared, schema) {
+                    match mgr.register_sealed(std::mem::take(&mut entries), prepared, schema, None)
+                    {
                         Ok(Ok(published)) => break Some((guard, outcome, published)),
                         Err(error) => {
                             mgr.clear_seal_overlap();
@@ -9523,13 +9638,10 @@ impl MVCCEngine {
                 if mgr.has_segments() {
                     let found_ids: crate::common::KeySet<i64> =
                         result.iter().map(|(id, _)| *id).collect();
-                    for &rid in row_ids {
-                        if !found_ids.contains(&rid)
-                            && let Some(row) = mgr.get_cold_row_normalized(rid, needed)?
-                        {
-                            result.push((rid, row));
-                        }
-                    }
+                    // Only the volumes of complete commits hold committed rows
+                    let cut = self.registry.commit_cut();
+                    let cold_ids = row_ids.iter().copied().filter(|id| !found_ids.contains(id));
+                    mgr.get_cold_rows_normalized(cold_ids, needed, &cut, &mut result)?;
                 }
                 if !mgr.is_destruction_in_progress()
                     && mgr.destructions_begun() == begun

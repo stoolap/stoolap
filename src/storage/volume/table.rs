@@ -95,6 +95,9 @@ type ColdView = (
     Arc<Vec<(u64, super::manifest::ColdSegment)>>,
 );
 
+/// The cut and the cold snapshot a run of row lookups answers by
+type SegmentLookup = (CommitCut, super::manifest::ColdSnapshot);
+
 /// How many positions below `rows` have their bit set
 fn shown_count(bits: &[u64], rows: usize) -> u64 {
     let (full, tail) = (rows / 64, rows % 64);
@@ -1003,7 +1006,7 @@ impl SegmentedTable {
 
             self.segment_mgr
                 .check_schema_generation(self.schema_generation)?;
-            let view = self.segment_mgr.cold_snapshot();
+            let view = self.born_snapshot(&cut);
             self.segment_mgr
                 .check_schema_generation(self.schema_generation)?;
             #[cfg(any(test, feature = "test-failpoints"))]
@@ -1217,7 +1220,7 @@ impl SegmentedTable {
     ) -> Result<Option<usize>> {
         self.segment_mgr
             .check_schema_generation(self.schema_generation)?;
-        let view = self.segment_mgr.cold_snapshot();
+        let view = self.born_snapshot(cut);
         self.segment_mgr
             .check_schema_generation(self.schema_generation)?;
         #[cfg(any(test, feature = "test-failpoints"))]
@@ -1355,6 +1358,7 @@ impl SegmentedTable {
     /// no tombstone, dead copy, overlap or copy a newer volume hides
     fn zone_maps_count_shown_rows(&self) -> bool {
         self.segment_mgr.seal_overlap() == 0
+            && !self.segment_mgr.has_unborn()
             && self.segment_mgr.is_tombstone_set_empty()
             && !self.segment_mgr.has_dead_copies()
             && self
@@ -1554,7 +1558,7 @@ impl SegmentedTable {
         };
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::cold_view_taken();
-        Ok((tombstones, volumes))
+        Ok((tombstones, self.newest_born(volumes)))
     }
 
     /// Adds to `hot_skip` the hot ids and pending tombstones that hide
@@ -1978,11 +1982,11 @@ impl SegmentedTable {
 
     /// The commits a read's tombstones count by, taken before it reads the
     /// hot store: a commit completing in between shows its rows hot, so the
-    /// read sees the row in one layer. A snapshot counts those at or below
-    /// its sequence; a view decides alone
+    /// read sees the row in one layer. A snapshot counts those of them at or
+    /// below its sequence; a view decides alone
     fn read_cut(&self) -> CommitCut {
         match self.snapshot_seq {
-            Some(seq) => CommitCut::through(seq as i64),
+            Some(seq) => self.hot.commit_cut().held_to(seq as i64),
             None if self.view.is_some() => CommitCut::every(),
             None => self.hot.commit_cut(),
         }
@@ -2001,11 +2005,76 @@ impl SegmentedTable {
     /// original cold row stays visible to an older snapshot.
     #[inline]
     fn is_tombstone_visible(&self, commit_seq: u64, cut: &CommitCut) -> bool {
-        cut.sees(commit_seq as i64)
+        self.sees_commit(commit_seq as i64, cut)
+    }
+
+    /// Whether this handle's reads at `cut` see the commit `commit_seq`:
+    /// one `cut` counts and the statement view sees
+    #[inline]
+    fn sees_commit(&self, commit_seq: i64, cut: &CommitCut) -> bool {
+        cut.sees(commit_seq)
             && self
                 .view
                 .as_ref()
-                .is_none_or(|view| view.sees_commit(commit_seq as i64))
+                .is_none_or(|view| view.sees_commit(commit_seq))
+    }
+
+    /// Whether this handle's reads at `cut` see the rows of `cs`: none of a
+    /// volume whose publishing commit they do not see
+    #[inline]
+    fn shows_volume(&self, cs: &super::manifest::ColdSegment, cut: &CommitCut) -> bool {
+        cs.born.is_none_or(|seq| self.sees_commit(seq, cut))
+    }
+
+    /// `volumes` without those this handle's reads at `cut` do not see
+    fn born_volumes(
+        &self,
+        volumes: Arc<Vec<(u64, super::manifest::ColdSegment)>>,
+        cut: &CommitCut,
+    ) -> Arc<Vec<(u64, super::manifest::ColdSegment)>> {
+        if !self.segment_mgr.has_unborn()
+            || volumes.iter().all(|(_, cs)| self.shows_volume(cs, cut))
+        {
+            return volumes;
+        }
+        Arc::new(
+            volumes
+                .iter()
+                .filter(|(_, cs)| self.shows_volume(cs, cut))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// `born_volumes` at the cut this handle's reads count by now
+    fn newest_born(
+        &self,
+        volumes: Arc<Vec<(u64, super::manifest::ColdSegment)>>,
+    ) -> Arc<Vec<(u64, super::manifest::ColdSegment)>> {
+        if !self.segment_mgr.has_unborn() {
+            return volumes;
+        }
+        self.born_volumes(volumes, &self.read_cut())
+    }
+
+    /// The cold snapshot of the volumes this handle's reads at `cut` see
+    fn born_snapshot(&self, cut: &CommitCut) -> super::manifest::ColdSnapshot {
+        let mut view = self.segment_mgr.cold_snapshot();
+        self.retain_born(&mut view.seg_ids, &view.segs, cut);
+        view
+    }
+
+    /// Drops from `seg_ids` the volumes of `segs` this handle's reads at
+    /// `cut` do not see
+    fn retain_born(
+        &self,
+        seg_ids: &mut smallvec::SmallVec<[u64; 4]>,
+        segs: &KeyMap<u64, super::manifest::ColdSegment>,
+        cut: &CommitCut,
+    ) {
+        if self.segment_mgr.has_unborn() {
+            seg_ids.retain(|id| segs.get(id).is_none_or(|cs| self.shows_volume(cs, cut)));
+        }
     }
 
     /// Check if a row_id is tombstoned and visible to this snapshot.
@@ -2168,7 +2237,7 @@ impl SegmentedTable {
 
         // Build hot_skip from hot row_ids + pending tombstones.
         // Committed tombstones are kept as a shared Arc (no clone).
-        let volumes = self.segment_mgr.get_volumes_newest_first()?;
+        let volumes = self.born_volumes(self.segment_mgr.get_volumes_newest_first()?, &cut);
         let tombstones_arc = self.segment_mgr.tombstone_set_arc();
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::merged_read_collected();
@@ -2866,10 +2935,17 @@ impl SegmentedTable {
             let (generation, settled) = Self::settled_state(mgr);
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::cold_round_snapshot_starting();
-            let snap = mgr.statement_snapshot();
+            let mut snap = mgr.statement_snapshot();
             // Taken after the snapshot: every tombstone it holds is of a
             // commit the cut counts as complete or in flight
             let cut = self.read_cut();
+            if mgr.has_unborn() {
+                snap.seg_ids_newest_first.retain(|id| {
+                    snap.segs
+                        .get(id)
+                        .is_none_or(|cs| self.shows_volume(cs, &cut))
+                });
+            }
             // The rows are read through these mappings
             self.check_cold()?;
             snap.adopt(std::mem::take(&mut carried));
@@ -4730,7 +4806,7 @@ impl SegmentedTable {
         self.segment_mgr
             .check_schema_generation(self.schema_generation)?;
         // Capture once; load only volumes that survive metadata pruning.
-        let view = self.segment_mgr.cold_snapshot();
+        let view = self.born_snapshot(&cut);
         self.segment_mgr
             .check_schema_generation(self.schema_generation)?;
         #[cfg(any(test, feature = "test-failpoints"))]
@@ -4875,7 +4951,7 @@ impl SegmentedTable {
             .unwrap_or_default();
 
         // Capture once; load only volumes that survive metadata pruning.
-        let view = self.segment_mgr.cold_snapshot();
+        let view = self.born_snapshot(cut);
         self.segment_mgr
             .check_schema_generation(self.schema_generation)?;
         #[cfg(any(test, feature = "test-failpoints"))]
@@ -5578,12 +5654,15 @@ impl SegmentedTable {
         &self,
         row_ids: &[i64],
         (filter, fallible, deadline): (&dyn Expression, bool, Deadline),
+        lookup: &SegmentLookup,
         buffer: &mut RowVec,
-        hot_ids: &mut Vec<i64>,
-        cached: &mut Option<(super::writer::RowReader, super::writer::ColumnMapping)>,
+        (hot_ids, cached): (
+            &mut Vec<i64>,
+            &mut Option<(super::writer::RowReader, super::writer::ColumnMapping)>,
+        ),
     ) -> Result<()> {
         for &row_id in row_ids {
-            match self.find_segment_row(row_id, deadline)? {
+            match self.find_segment_row_by(row_id, deadline, lookup)? {
                 Some(found) => {
                     let idx = found.idx;
                     if !cached
@@ -5626,13 +5705,16 @@ impl SegmentedTable {
         let mut hot_ids = Vec::new();
         let mut cached = None;
         let sealed = (read.0, read.1, deadline);
+        let lookup = self.segment_lookup();
         if TIMED {
             for ids in row_ids.chunks(CHARGE_BEAT) {
                 deadline.charge(DeadlineSite::StorageRead, ids.len())?;
-                self.sealed_rows_into(ids, sealed, buffer, &mut hot_ids, &mut cached)?;
+                let held = (&mut hot_ids, &mut cached);
+                self.sealed_rows_into(ids, sealed, &lookup, buffer, held)?;
             }
         } else {
-            self.sealed_rows_into(row_ids, sealed, buffer, &mut hot_ids, &mut cached)?;
+            let held = (&mut hot_ids, &mut cached);
+            self.sealed_rows_into(row_ids, sealed, &lookup, buffer, held)?;
         }
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::row_ids_classified();
@@ -5658,7 +5740,24 @@ impl SegmentedTable {
     }
 
     fn find_segment_row(&self, row_id: i64, deadline: Deadline) -> Result<Option<SegmentRow>> {
+        self.find_segment_row_by(row_id, deadline, &self.segment_lookup())
+    }
+
+    /// The cut and the cold state a run of row lookups reads by, taken once
+    /// so every id of the run answers for the same moment
+    fn segment_lookup(&self) -> SegmentLookup {
         let cut = self.read_cut();
+        (cut, self.segment_mgr.cold_snapshot())
+    }
+
+    /// `find_segment_row` by the cut and the volumes, newest first, and
+    /// tombstones of `lookup`
+    fn find_segment_row_by(
+        &self,
+        row_id: i64,
+        deadline: Deadline,
+        (cut, view): &SegmentLookup,
+    ) -> Result<Option<SegmentRow>> {
         // A hot version this transaction sees decides the row; a newer one it
         // does not see leaves the sealed copy to the tombstones below
         if self.hot.has_visible_row(row_id, deadline)? {
@@ -5667,11 +5766,8 @@ impl SegmentedTable {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::segment_row_hot_checked();
         // Check committed tombstones (snapshot-aware: newer tombstones are invisible)
-        {
-            let ts = self.segment_mgr.tombstone_set_arc();
-            if self.is_row_tombstoned(&ts, row_id, &cut) {
-                return Ok(None);
-            }
+        if self.is_row_tombstoned(&view.ts, row_id, cut) {
+            return Ok(None);
         }
         // Check pending tombstones for this transaction (no Vec clone)
         if self
@@ -5683,28 +5779,25 @@ impl SegmentedTable {
 
         // Metadata-only search: row_ids are in vol.meta (available even on cold volumes).
         // No ensure_columns needed — avoids reloading all cold segments for a point lookup.
-        // Atomic snapshot: hold manifest lock while cloning segments to prevent
-        // compaction from swapping the map between the two reads.
-        let (seg_ids, segs) = {
-            let manifest = self.segment_mgr.manifest();
-            let seg_ids: Vec<u64> = manifest
-                .segments
-                .iter()
-                .rev()
-                .map(|m| m.segment_id)
-                .collect();
-            let segs = self.segment_mgr.segments_raw();
-            (seg_ids, segs)
-        };
-        for &seg_id in &seg_ids {
-            let Some(cold) = segs.get(&seg_id) else {
+        for &seg_id in &view.seg_ids {
+            let Some(cold) = view.segs.get(&seg_id) else {
                 continue;
             };
+            if !self.shows_volume(cold, cut) {
+                continue;
+            }
             let Some(idx) = cold.locate_authoritative(row_id) else {
                 continue;
             };
+            let segs = Arc::clone(&view.segs);
             if cold.volume.is_cold() {
-                if let Some(volume) = self.segment_mgr.ensure_volume(seg_id)? {
+                // Through the file the lookup pinned, so a segment a
+                // compaction dropped since is still the one read
+                let loaded = match &cold.file {
+                    Some(handle) => self.segment_mgr.ensure_pinned_volume(seg_id, handle)?,
+                    None => self.segment_mgr.ensure_volume(seg_id)?,
+                };
+                if let Some(volume) = loaded {
                     return Ok(Some(SegmentRow {
                         segs,
                         seg_id,
@@ -5714,8 +5807,9 @@ impl SegmentedTable {
                 }
                 // ensure_volume returned None: compaction removed this
                 // segment. Row now lives in a newer compacted volume.
-                // Retry once with fresh manifest state.
-                return self.find_segment_row_retry(row_id);
+                // Retry once with fresh manifest state; compaction takes no
+                // born volume, so the row is one the cut sees in any map
+                return self.find_segment_row_retry(row_id, cut);
             }
             cold.volume.mark_accessed();
             let volume = Arc::clone(&cold.volume);
@@ -5731,7 +5825,7 @@ impl SegmentedTable {
 
     /// Retry find_segment_row with a fresh consistent snapshot.
     /// Called when ensure_volume returns None (compaction removed the segment).
-    fn find_segment_row_retry(&self, row_id: i64) -> Result<Option<SegmentRow>> {
+    fn find_segment_row_retry(&self, row_id: i64, cut: &CommitCut) -> Result<Option<SegmentRow>> {
         // ensure_columns before manifest lock to avoid deadlock
         // (ensure_columns may need manifest.write via reload_cold_volumes).
         let segs = self.segment_mgr.segments_snapshot()?;
@@ -5748,6 +5842,9 @@ impl SegmentedTable {
             let Some(cold) = segs.get(&seg_id) else {
                 continue;
             };
+            if !self.shows_volume(cold, cut) {
+                continue;
+            }
             if let Some(idx) = cold.locate_authoritative(row_id) {
                 // segments_snapshot fails closed, so vol is never cold here.
                 cold.volume.mark_accessed();
@@ -6244,9 +6341,10 @@ impl Table for SegmentedTable {
             let mut result = RowVec::with_capacity(row_ids.len());
             let mut hot_ids = Vec::new();
             let mut cached: Option<(super::writer::RowReader, super::writer::ColumnMapping)> = None;
+            let lookup = self.segment_lookup();
 
             for &row_id in row_ids {
-                match self.find_segment_row(row_id, Deadline::NONE)? {
+                match self.find_segment_row_by(row_id, Deadline::NONE, &lookup)? {
                     Some(found) => {
                         let idx = found.idx;
                         if !cached
@@ -6373,7 +6471,7 @@ impl Table for SegmentedTable {
             // loads cold volumes on demand after pruning.
             self.segment_mgr
                 .check_schema_generation(self.schema_generation)?;
-            let view = self.segment_mgr.cold_snapshot();
+            let view = self.born_snapshot(&cut);
             self.segment_mgr
                 .check_schema_generation(self.schema_generation)?;
             #[cfg(any(test, feature = "test-failpoints"))]
@@ -6600,16 +6698,23 @@ impl Table for SegmentedTable {
         if !self.segment_mgr.has_segments() {
             return Ok(false);
         }
-        // Snapshot-aware: row_exists() checks all tombstones unconditionally,
-        // but a snapshot txn should still see rows tombstoned after its begin_seq.
-        if self.reads_back_in_time() {
-            let ts = self.segment_mgr.tombstone_set_arc();
-            if self.is_row_tombstoned(&ts, row_id, &self.read_cut()) {
-                return Ok(false);
-            }
-            return self.segment_mgr.is_row_id_in_volume(row_id);
-        }
-        self.segment_mgr.row_exists(row_id)
+        // The volumes, their births and the tombstones of one capture: a
+        // snapshot still sees a row tombstoned after it began, and no read
+        // sees a volume whose commit it does not
+        let cut = self.read_cut();
+        let (bounds, segs, ts) = self.segment_mgr.bounded_cold_snapshot();
+        let tombstoned = if self.reads_back_in_time() {
+            self.is_row_tombstoned(&ts, row_id, &cut)
+        } else {
+            ts.contains_key(&row_id)
+        };
+        Ok(!tombstoned
+            && bounds.iter().any(|&(seg_id, min, max)| {
+                (min..=max).contains(&row_id)
+                    && segs.get(&seg_id).is_some_and(|cs| {
+                        self.shows_volume(cs, &cut) && cs.locate_authoritative(row_id).is_some()
+                    })
+            }))
     }
 
     fn has_visible_row(&self, row_id: i64, deadline: Deadline) -> Result<bool> {
@@ -7683,7 +7788,7 @@ impl Table for SegmentedTable {
 
             // 3. Get volumes (oldest first — segment_id ascending order).
             //    We need column data for materialization, so use ensure_columns path.
-            let volumes = self.segment_mgr.get_volumes_newest_first()?;
+            let volumes = self.newest_born(self.segment_mgr.get_volumes_newest_first()?);
             // volumes is oldest-first after the reverse inside get_volumes_newest_first.
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::merged_read_collected();
@@ -8106,7 +8211,7 @@ impl Table for SegmentedTable {
             self.segment_mgr
                 .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
 
-            let volumes = self.segment_mgr.get_volumes_newest_first_lazy();
+            let volumes = self.born_volumes(self.segment_mgr.get_volumes_newest_first_lazy(), &cut);
             // A NaN, which no zone map bounds, comes first descending
             let nan_first =
                 |vol: &FrozenVolume, vcol: usize| !ascending && vol.meta.nan_count(vcol) != Some(0);
@@ -8556,7 +8661,11 @@ impl Table for SegmentedTable {
             self.hot.side_index_defs_into(&mut scratch.defs);
             self.segment_mgr
                 .check_schema_generation(self.schema_generation)?;
-            let view = self.segment_mgr.cold_snapshot();
+            let view = if self.segment_mgr.has_unborn() {
+                self.born_snapshot(&self.read_cut())
+            } else {
+                self.segment_mgr.cold_snapshot()
+            };
             self.segment_mgr
                 .check_schema_generation(self.schema_generation)?;
             Some(view)

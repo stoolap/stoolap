@@ -507,6 +507,16 @@ impl CommitCut {
         }
     }
 
+    /// `self`, a cut of now, held to the commits at or below `seq`: a
+    /// snapshot's read counts those complete when it reads, as its hot
+    /// versions do
+    pub fn held_to(mut self, seq: i64) -> Self {
+        self.floor = self.floor.min(seq);
+        self.seq = self.seq.min(seq);
+        self.in_flight.retain(|&mut commit| commit <= seq);
+        self
+    }
+
     /// Whether the commit with `commit_seq` was complete at the cut
     #[inline(always)]
     pub fn sees(&self, commit_seq: i64) -> bool {

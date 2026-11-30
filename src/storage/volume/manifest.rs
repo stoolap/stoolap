@@ -83,6 +83,9 @@ pub struct ColdSegment {
     /// and released with the segment's last holder; absent for an
     /// uncovered volume
     pub side: Option<Arc<super::secondary::IndexFile>>,
+    /// The commit that published the volume's rows, which a read sees them
+    /// by; None once every reader sees them, as for a seal's volume
+    pub born: Option<i64>,
 }
 
 impl ColdSegment {
@@ -218,6 +221,14 @@ fn clear_dead(bits: &mut [u64], dead: &[u32]) {
         bits[pos >> 6] &= !(1u64 << (pos & 63));
     }
 }
+
+/// Each segment's (id, smallest row id, largest row id), newest first, with
+/// the segment map and the tombstones of the same moment
+pub type BoundedColdSnapshot = (
+    Vec<(u64, i64, i64)>,
+    Arc<KeyMap<u64, ColdSegment>>,
+    Arc<KeyMap<i64, u64>>,
+);
 
 /// Consistent segment order, visibility and tombstones for cold reads.
 /// Captured segments keep their file owners alive across compaction.
@@ -1605,6 +1616,14 @@ fn rename_into(
     ));
 }
 
+/// The newest birth among the segments `ids` an output replaces: a reader
+/// that does not see it reads none of the output, as of the source
+fn newest_birth(segments: &KeyMap<u64, ColdSegment>, ids: &[u64]) -> Option<i64> {
+    ids.iter()
+        .filter_map(|id| segments.get(id).and_then(|cs| cs.born))
+        .max()
+}
+
 /// Every volume column read as the schema column at its position
 fn identity_mapping(volume: &FrozenVolume) -> super::writer::ColumnMapping {
     super::writer::ColumnMapping {
@@ -1873,6 +1892,8 @@ pub struct SegmentManager {
     volume_dir: Option<PathBuf>,
     /// Fast atomic flag: true if any segments are loaded.
     has_segments_flag: std::sync::atomic::AtomicBool,
+    /// True while a segment's `born` commit is one some reader may not see
+    has_unborn: std::sync::atomic::AtomicBool,
     /// Current eviction epoch. Updated by evict_idle_volumes.
     pub current_eviction_epoch: std::sync::atomic::AtomicU64,
     /// True when any segment in the map is cold (metadata only, needs reload).
@@ -1969,6 +1990,7 @@ impl SegmentManager {
             segments: RwLock::new(Arc::new(KeyMap::default())),
             volume_dir,
             has_segments_flag: std::sync::atomic::AtomicBool::new(false),
+            has_unborn: std::sync::atomic::AtomicBool::new(false),
             has_cold: std::sync::atomic::AtomicBool::new(false),
             unavailable: std::sync::OnceLock::new(),
             recluster_requested: std::sync::atomic::AtomicU64::new(1),
@@ -2013,6 +2035,7 @@ impl SegmentManager {
             segments: RwLock::new(Arc::new(KeyMap::default())),
             volume_dir,
             has_segments_flag: std::sync::atomic::AtomicBool::new(false),
+            has_unborn: std::sync::atomic::AtomicBool::new(false),
             has_cold: std::sync::atomic::AtomicBool::new(false),
             unavailable: std::sync::OnceLock::new(),
             recluster_requested: std::sync::atomic::AtomicU64::new(1),
@@ -2378,6 +2401,34 @@ impl SegmentManager {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether a segment's rows may be hidden from some reader by the
+    /// commit that published them; the shortcuts over every volume stand
+    /// down while it is
+    pub fn has_unborn(&self) -> bool {
+        self.has_unborn.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Lets every segment published at or below `floor`, a commit each
+    /// reader sees, be read as a seal's volume is
+    pub(crate) fn retire_births(&self, floor: i64) {
+        if !self.has_unborn() {
+            return;
+        }
+        let mut segments = self.segments.write();
+        let retired = |cs: &ColdSegment| cs.born.is_some_and(|seq| seq <= floor);
+        if segments.values().any(retired) {
+            let mut map = (**segments).clone();
+            for cs in map.values_mut().filter(|cs| retired(cs)) {
+                cs.born = None;
+            }
+            *segments = Arc::new(map);
+        }
+        if segments.values().all(|cs| cs.born.is_none()) {
+            self.has_unborn
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// Capture segment order, visibility, file owners and tombstones together.
     /// Reuses the segment map and tombstone set without loading volume data.
     pub fn cold_snapshot(&self) -> ColdSnapshot {
@@ -2392,6 +2443,20 @@ impl SegmentManager {
         let ts = Arc::clone(&*self.tombstones.read());
         drop(manifest);
         ColdSnapshot { seg_ids, segs, ts }
+    }
+
+    /// `cold_snapshot` with each segment's id bounds in place of its id,
+    /// newest first, for a lookup of one id that skips the volumes it lies
+    /// outside of
+    pub fn bounded_cold_snapshot(&self) -> BoundedColdSnapshot {
+        let manifest = self.manifest.read();
+        let bounds: Vec<(u64, i64, i64)> = (manifest.segments.iter().rev())
+            .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
+            .collect();
+        let segs = Arc::clone(&*self.segments.read());
+        let ts = Arc::clone(&*self.tombstones.read());
+        drop(manifest);
+        (bounds, segs, ts)
     }
 
     /// Resolve a file owner while table renames are excluded.
@@ -3372,6 +3437,7 @@ impl SegmentManager {
                 dead: None,
                 file,
                 side,
+                born: None,
             };
             let seg_ids: Vec<u64> = manifest.segments.iter().map(|m| m.segment_id).collect();
             let bounds = segment_bounds(&manifest.segments);
@@ -3423,6 +3489,7 @@ impl SegmentManager {
         volumes: Vec<SealedEntry>,
         mut prepared: PreparedRegistration,
         schema: Option<&crate::core::Schema>,
+        born: Option<i64>,
     ) -> crate::core::Result<SealRegistration> {
         {
             let mut manifest = self.manifest.write();
@@ -3483,6 +3550,7 @@ impl SegmentManager {
                         dead,
                         file,
                         side,
+                        born,
                     },
                 );
             }
@@ -3498,6 +3566,10 @@ impl SegmentManager {
             // sees the generation that published it
             self.seal_generation
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+            if born.is_some() {
+                self.has_unborn
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             *segments = Arc::new(new_map);
         }
         #[cfg(any(test, feature = "test-failpoints"))]
@@ -3561,6 +3633,7 @@ impl SegmentManager {
                 dead,
                 file,
                 side,
+                born: None,
             };
             let mut segments = self.segments.write();
             let mut new_map = (**segments).clone();
@@ -3861,20 +3934,20 @@ impl SegmentManager {
         Ok(false)
     }
 
-    /// Get a cold row by row_id, normalized to the current schema.
-    /// After ALTER TABLE ADD COLUMN, cold volumes may have fewer columns.
-    /// This variant fills in defaults for missing columns.
-    /// Iterates newest-first so overlapping row_ids return the newest version.
-    /// Uses metadata-only search, reloads only the target cold volume if needed.
-    pub fn get_cold_row_normalized(
+    /// The cold rows of `row_ids`, normalized to the current schema, added to
+    /// `out`. After ALTER TABLE ADD COLUMN, cold volumes may have fewer columns;
+    /// the defaults fill them. The tombstones and volumes are taken once, so
+    /// every id answers for one state; newest-first, so an overlapping id
+    /// gives its newest copy. A volume whose publishing commit `cut` does not
+    /// count holds no row yet. Only the target cold volume is reloaded.
+    pub fn get_cold_rows_normalized(
         &self,
-        row_id: i64,
+        row_ids: impl IntoIterator<Item = i64>,
         needed: Option<&[bool]>,
-    ) -> crate::core::Result<Option<crate::core::Row>> {
+        cut: &crate::storage::mvcc::registry::CommitCut,
+        out: &mut crate::core::RowVec,
+    ) -> crate::core::Result<()> {
         let ts = Arc::clone(&*self.tombstones.read());
-        if ts.contains_key(&row_id) {
-            return Ok(None);
-        }
         let (seg_ids, segments) = {
             let manifest = self.manifest.read();
             let seg_ids: Vec<(u64, i64, i64)> = manifest
@@ -3886,29 +3959,55 @@ impl SegmentManager {
             let segments = Arc::clone(&*self.segments.read());
             (seg_ids, segments)
         };
-        for (seg_id, min_id, max_id) in &seg_ids {
-            if row_id < *min_id || row_id > *max_id {
+        #[cfg(feature = "test-failpoints")]
+        let mut looked_up = false;
+        'ids: for row_id in row_ids {
+            #[cfg(feature = "test-failpoints")]
+            if std::mem::replace(&mut looked_up, true) {
+                crate::test_failpoints::cold_row_fetched();
+            }
+            // A tombstone of a commit `cut` does not count hides nothing yet
+            if ts.get(&row_id).is_some_and(|&seq| cut.sees(seq as i64)) {
                 continue;
             }
-            if let Some(cold) = segments.get(seg_id)
-                && let Some(idx) = cold.locate_authoritative(row_id)
-            {
-                let vol = if cold.volume.is_cold() {
-                    match self.ensure_volume(*seg_id)? {
-                        Some(v) => v,
-                        None => {
-                            // Segment removed by compaction — retry with fresh state.
-                            return self.get_cold_row_normalized_retry(row_id, needed);
+            for (seg_id, min_id, max_id) in &seg_ids {
+                if row_id < *min_id || row_id > *max_id {
+                    continue;
+                }
+                if let Some(cold) = segments.get(seg_id)
+                    && cold.born.is_none_or(|seq| cut.sees(seq))
+                    && let Some(idx) = cold.locate_authoritative(row_id)
+                {
+                    let vol = if cold.volume.is_cold() {
+                        // Through the file this capture pinned, so a segment a
+                        // compaction dropped since is still the one read
+                        let loaded = match &cold.file {
+                            Some(handle) => self.ensure_pinned_volume(*seg_id, handle)?,
+                            None => self.ensure_volume(*seg_id)?,
+                        };
+                        match loaded {
+                            Some(v) => v,
+                            None => {
+                                // A segment without a pinned file that compaction
+                                // removed, which takes no born volume: fresh state
+                                if let Some(row) =
+                                    self.get_cold_row_normalized_retry(row_id, needed, cut)?
+                                {
+                                    out.push((row_id, row));
+                                }
+                                continue 'ids;
+                            }
                         }
-                    }
-                } else {
-                    cold.volume.mark_accessed();
-                    Arc::clone(&cold.volume)
-                };
-                return Ok(Some(row_of(&vol, idx, &cold.mapping, needed)?));
+                    } else {
+                        cold.volume.mark_accessed();
+                        Arc::clone(&cold.volume)
+                    };
+                    out.push((row_id, row_of(&vol, idx, &cold.mapping, needed)?));
+                    continue 'ids;
+                }
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Retry get_cold_row_normalized with a fresh consistent snapshot after compaction.
@@ -3916,6 +4015,7 @@ impl SegmentManager {
         &self,
         row_id: i64,
         needed: Option<&[bool]>,
+        cut: &crate::storage::mvcc::registry::CommitCut,
     ) -> crate::core::Result<Option<crate::core::Row>> {
         self.ensure_columns();
         let (seg_ids, segments) = {
@@ -3931,6 +4031,7 @@ impl SegmentManager {
         };
         for seg_id in &seg_ids {
             if let Some(cold) = segments.get(seg_id)
+                && cold.born.is_none_or(|seq| cut.sees(seq))
                 && let Some(idx) = cold.locate_authoritative(row_id)
             {
                 if cold.volume.is_cold() {
@@ -4506,6 +4607,8 @@ impl SegmentManager {
         self.invalidate_count();
         self.has_segments_flag
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.has_unborn
+            .store(false, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::clear_before_generation();
         // Clearing takes rows away as much as a seal does, so a reader that
@@ -4687,6 +4790,7 @@ impl SegmentManager {
             let segments = self.segments.read();
             let order: Vec<u64> = manifest.segments.iter().map(|m| m.segment_id).collect();
             let bounds = segment_bounds(&manifest.segments);
+            let born = newest_birth(&segments, old_segment_ids);
             let mut map = (**segments).clone();
             for &id in old_segment_ids {
                 map.remove(&id);
@@ -4702,6 +4806,7 @@ impl SegmentManager {
                         dead: None,
                         file: owner.0.clone(),
                         side: owner.1.clone(),
+                        born,
                     },
                 );
             }
@@ -4747,6 +4852,7 @@ impl SegmentManager {
             .iter()
             .map(|(_, vol, meta)| mapping_for(&manifest, vol, meta.schema_version, schema))
             .collect::<crate::core::Result<Vec<_>>>()?;
+        let born = newest_birth(&segments, old_segment_ids);
         let mut map = if fresh {
             prepared.map
         } else {
@@ -4783,6 +4889,7 @@ impl SegmentManager {
                             dead: None,
                             file: owners[i].0.clone(),
                             side: owners[i].1.clone(),
+                            born,
                         },
                     );
                 }
@@ -5152,6 +5259,7 @@ mod tests {
             dead: dead.map(Arc::from),
             file: None,
             side: None,
+            born: None,
         }
     }
 
@@ -5964,7 +6072,9 @@ mod tests {
         let prepared = mgr.prepare_registration(std::slice::from_ref(&volume));
         let dead = (!dead.is_empty()).then(|| Arc::<[u32]>::from(dead));
         let entry = (id, volume, meta_for_ids(id, ids), None, None, dead);
-        assert!(mgr.register_sealed(vec![entry], prepared, None).is_ok());
+        assert!(mgr
+            .register_sealed(vec![entry], prepared, None, None)
+            .is_ok());
     }
 
     fn visible_positions(mgr: &SegmentManager, id: u64) -> Vec<usize> {
@@ -6081,7 +6191,10 @@ mod tests {
         let volume = volume_of(&[2, 3, 4]);
         let prepared = mgr.prepare_registration(std::slice::from_ref(&volume));
         let entry = (2, volume, meta_for_ids(2, &[2, 3, 4]), None, None, None);
-        let Ok(published) = mgr.register_sealed(vec![entry], prepared, None).unwrap() else {
+        let Ok(published) = mgr
+            .register_sealed(vec![entry], prepared, None, None)
+            .unwrap()
+        else {
             panic!("the registration was stale");
         };
         let hidden: Vec<&Vec<(i64, u32)>> = published.changes.iter().map(|c| &c.3).collect();
@@ -6316,6 +6429,7 @@ mod tests {
             vec![(id, volume, meta_for_ids(id, ids), None, None, None)],
             prepared,
             None,
+            None,
         )
         .is_ok()
     }
@@ -6444,7 +6558,8 @@ mod tests {
     fn a_stale_seal_registration_publishes_nothing_and_is_prepared_again() {
         let (mgr, entries, prepared) = stale_registration("register_prepared_stale");
         let before = published_visibility(&mgr);
-        let Err((entries, stale)) = mgr.register_sealed(entries, prepared, None).unwrap() else {
+        let Err((entries, stale)) = mgr.register_sealed(entries, prepared, None, None).unwrap()
+        else {
             panic!("a stale preparation is not published");
         };
         assert_eq!(published_visibility(&mgr), before, "nothing published");
@@ -6456,7 +6571,7 @@ mod tests {
         let volumes: Vec<Arc<FrozenVolume>> = entries.iter().map(|e| Arc::clone(&e.1)).collect();
         let prepared = mgr.prepare_registration(&volumes);
         assert!(
-            mgr.register_sealed(entries, prepared, None).is_ok(),
+            mgr.register_sealed(entries, prepared, None, None).is_ok(),
             "prepared again, it stands"
         );
         assert_eq!(published_visibility(&mgr), reference_visibility(&mgr));
