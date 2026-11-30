@@ -48,7 +48,9 @@ use crate::storage::volume::manifest::Pending;
 use crate::storage::volume::row_ids::RowIds;
 
 mod retype;
+mod volume_load;
 pub use retype::{ColumnTypeChange, RowJudge};
+pub(crate) use volume_load::VolumeLoad;
 
 /// The operation byte of an ALTER TABLE ... MODIFY COLUMN record
 const ALTER_MODIFY_COLUMN: u8 = 4;
@@ -1266,6 +1268,14 @@ pub struct MVCCEngine {
     /// (exclusive, brief ~100ms) to create a quiet moment where all_hot_empty can
     /// be true. This enables WAL truncation under continuous writes.
     seal_fence: Arc<parking_lot::RwLock<()>>,
+    /// Volume loads whose rows are in the log ahead of their commit marker:
+    /// a checkpoint cuts the log only while there is none
+    volume_loads: Arc<AtomicUsize>,
+    /// The table names a rename the log still holds gave or took, which
+    /// take no volume load; cleared by a cut no rename came during
+    renamed_since_cut: Arc<parking_lot::Mutex<KeySet<String>>>,
+    /// Renames so far, for a cut to tell whether one came during it
+    renames: Arc<AtomicU64>,
     /// The open transactions that created a table, entered before the table
     /// is in `schemas`: the catalog copies wait until they end
     creating_txns: Arc<parking_lot::Mutex<KeySet<i64>>>,
@@ -1505,6 +1515,9 @@ impl MVCCEngine {
             checkpoint_mutex: Mutex::new(()),
             close_serial: Mutex::new(()),
             seal_fence: Arc::new(parking_lot::RwLock::new(())),
+            volume_loads: Arc::new(AtomicUsize::new(0)),
+            renamed_since_cut: Arc::new(parking_lot::Mutex::new(KeySet::default())),
+            renames: Arc::new(AtomicU64::new(0)),
             creating_txns: Arc::new(parking_lot::Mutex::new(KeySet::default())),
             compaction_running: Arc::new(AtomicBool::new(false)),
             backfill_running: AtomicBool::new(false),
@@ -4503,6 +4516,8 @@ impl MVCCEngine {
         let mut min_checkpoint_lsn: u64 = u64::MAX;
         let mut has_table_dirs = false;
         let mut any_loaded = false;
+        // A table directory whose manifest holds no boundary, or has none
+        let mut unbounded = false;
 
         for entry in entries {
             let entry = entry?;
@@ -4530,6 +4545,7 @@ impl MVCCEngine {
                     if lsn > 0 && lsn < min_checkpoint_lsn {
                         min_checkpoint_lsn = lsn;
                     }
+                    unbounded |= lsn == 0;
                     any_loaded = true;
 
                     // Store the segment manager so WAL replay can use
@@ -4545,6 +4561,7 @@ impl MVCCEngine {
                 }
                 Ok(None) => {
                     // No manifest.bin in this directory, skip
+                    unbounded = true;
                 }
                 Err(e) => {
                     return Err(Error::Internal {
@@ -4570,10 +4587,23 @@ impl MVCCEngine {
             return Ok(Some(0));
         }
 
-        Ok(Some(if min_checkpoint_lsn == u64::MAX {
-            0
-        } else {
-            min_checkpoint_lsn
+        if !unbounded {
+            return Ok(Some(min_checkpoint_lsn));
+        }
+        // A table without a boundary has its rows past the published one: a
+        // checkpoint publishes it once every manifest is written, so a crash
+        // between two manifests leaves a new boundary beside one at 0. With
+        // none to read, the whole log if it is all there, else as before
+        let wal_dir = pm.path().join("wal");
+        use crate::storage::mvcc::wal_manager::{CheckpointMetadata, WALManager};
+        let published = match CheckpointMetadata::read_from_file(&wal_dir.join("checkpoint.meta")) {
+            Ok(checkpoint) => checkpoint.lsn,
+            Err(_) if WALManager::holds_log_from_start(&wal_dir) => 0,
+            Err(_) => u64::MAX,
+        };
+        Ok(Some(match min_checkpoint_lsn.min(published) {
+            u64::MAX => 0,
+            lsn => lsn,
         }))
     }
 
@@ -6933,6 +6963,12 @@ impl MVCCEngine {
         // and every record before them durable. The boundary is the LSN just
         // before them, so a recovery knows every table before any record
         // that names it. A failure leaves the boundary where it was.
+        // The renames are counted under the DDL guard a rename holds through
+        // its record, so every one counted lies before the boundary
+        let renames_before = {
+            let _ddl = self.ddl_guard();
+            self.renames.load(Ordering::Acquire)
+        };
         let copied = if self.may_cut() {
             self.rerecord_ddl_to_wal()?
         } else {
@@ -6964,11 +7000,6 @@ impl MVCCEngine {
         #[cfg(feature = "test-failpoints")]
         if checkpoint_lsn > 0 {
             crate::test_failpoints::checkpoint_cut_taken();
-        }
-        if checkpoint_lsn > 0
-            && let Some(ref pm) = *self.persistence
-        {
-            pm.publish_checkpoint(checkpoint_lsn)?;
         }
 
         // Step 4: Persist manifests (includes tombstones + checkpoint_lsn).
@@ -7005,6 +7036,16 @@ impl MVCCEngine {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::checkpoint_manifests_persisted();
 
+        // The boundary is published once every manifest holds it: an open
+        // that finds a manifest at 0 replays from the published boundary, so
+        // one published before the manifests skipped rows only they listed
+        if checkpoint_lsn > 0
+            && manifest_error.is_none()
+            && let Some(ref pm) = *self.persistence
+        {
+            pm.publish_checkpoint(checkpoint_lsn)?;
+        }
+
         // Step 5: Truncate WAL BEFORE compaction.
         // WAL truncation only depends on seal + manifest persist, not compaction.
         // Running compaction first (30+ seconds) delays truncation and extends
@@ -7014,13 +7055,19 @@ impl MVCCEngine {
         // before fence when continuous inserts make it always false).
         if checkpoint_lsn > 0 && manifest_error.is_none() {
             match pm.truncate_wal(checkpoint_lsn) {
+                // The log holds no rename counted before the boundary now; the
+                // count is compared under the lock a rename counts under
                 Ok(()) => {
                     *self.settled.lock() = settled_at.map(|(lsn, counters)| Settled {
                         lsn,
                         counters: (counters.iter())
                             .map(|(store, counter)| (Arc::downgrade(store), *counter))
                             .collect(),
-                    })
+                    });
+                    let mut renamed = self.renamed_since_cut.lock();
+                    if self.renames.load(Ordering::Acquire) == renames_before {
+                        renamed.clear();
+                    }
                 }
                 Err(e) => eprintln!("Warning: Failed to truncate WAL: {}", e),
             }
@@ -7087,8 +7134,9 @@ impl MVCCEngine {
 
     /// Whether the log up to now may go once the manifests are written:
     /// every committed row is in a volume, no table misses a listed volume
-    /// (a DELETE of a row only it holds is recorded nowhere else), and no
-    /// column type change is left without its manifest
+    /// (a DELETE of a row only it holds is recorded nowhere else), no
+    /// column type change is left without its manifest, and no volume load
+    /// has rows in the log ahead of its commit marker
     fn may_cut(&self) -> bool {
         let sealed = {
             let stores = self.version_stores.read();
@@ -7096,7 +7144,7 @@ impl MVCCEngine {
                 .values()
                 .all(|store| store.committed_row_count() == 0 && !store.is_cold_unavailable())
         };
-        sealed && !self.has_incomplete_change()
+        sealed && !self.has_incomplete_change() && self.volume_loads.load(Ordering::Acquire) == 0
     }
 
     /// Whether a table holds a column type change durable in the log whose
@@ -10276,6 +10324,10 @@ struct EngineOperations {
         Arc<RwLock<KeyMap<String, Arc<crate::storage::volume::manifest::SegmentManager>>>>,
     /// Seal fence for WAL truncation safety
     seal_fence: Arc<parking_lot::RwLock<()>>,
+    /// The engine's names a rename the log still holds gave or took
+    renamed_since_cut: Arc<parking_lot::Mutex<KeySet<String>>>,
+    /// The engine's count of renames
+    renames: Arc<AtomicU64>,
     /// The engine's open transactions that created a table
     creating_txns: Arc<parking_lot::Mutex<KeySet<i64>>>,
     /// Hot size limits shared with the engine
@@ -10409,6 +10461,8 @@ impl EngineOperations {
             loading_from_disk: Arc::clone(&engine.loading_from_disk),
             segment_managers: Arc::clone(&engine.segment_managers),
             seal_fence: Arc::clone(&engine.seal_fence),
+            renamed_since_cut: Arc::clone(&engine.renamed_since_cut),
+            renames: Arc::clone(&engine.renames),
             creating_txns: Arc::clone(&engine.creating_txns),
             hot_limits: Arc::clone(&engine.hot_limits),
             ddl: Arc::clone(&engine.ddl),
@@ -10691,11 +10745,13 @@ impl EngineOperations {
         Ok(())
     }
 
-    fn record_table_to_wal(&self, txn_id: i64, table: &MVCCTable) -> Result<()> {
+    /// Logs `table`'s pending versions under `table_name`, the name the
+    /// transaction found it by: its store keeps the name it was created
+    /// with, which a rename since does not change
+    fn record_table_to_wal(&self, txn_id: i64, table_name: &str, table: &MVCCTable) -> Result<()> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::table_wal_record_written();
         if let Some(pm) = self.persistence() {
-            let table_name = table.name();
             let pending = table.get_pending_versions();
 
             for (row_id, row_data, is_deleted, version_txn_id) in pending {
@@ -10998,6 +11054,18 @@ impl TransactionEngineOperations for EngineOperations {
             }
             if schemas.contains_key(&new_name_lower) {
                 return Err(Error::TableAlreadyExists(new_name_lower.to_string()));
+            }
+            // No volume load for either name while the log holds this rename,
+            // noted before the new name is seen and counted under the cut's lock
+            if self
+                .persistence
+                .as_ref()
+                .as_ref()
+                .is_some_and(|pm| pm.is_enabled())
+            {
+                let mut renamed = self.renamed_since_cut.lock();
+                renamed.extend([old_name_lower.clone(), new_name_lower.clone()]);
+                self.renames.fetch_add(1, Ordering::AcqRel);
             }
             if let Some(mut schema_arc) = schemas.remove(&old_name_lower) {
                 let schema = CompactArc::make_mut(&mut schema_arc);
@@ -11309,7 +11377,9 @@ impl TransactionEngineOperations for EngineOperations {
             );
 
             // Record hot pending versions to WAL (after tombstone DELETEs)
-            if should_record_wal && let Err(e) = self.record_table_to_wal(txn_id, &table) {
+            if should_record_wal
+                && let Err(e) = self.record_table_to_wal(txn_id, table_name, &table)
+            {
                 commit_error = Some(e);
                 break;
             }

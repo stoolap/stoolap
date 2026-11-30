@@ -22,6 +22,7 @@ use crate::common::{CompactArc, SmartString};
 use crate::core::integer::integer_from_text;
 use crate::core::{DataType, Error, Result, Row, Schema, Value};
 use crate::parser::ast::{CopyFormat, CopyStatement};
+use crate::storage::mvcc::engine::{MVCCEngine, VolumeLoad};
 use crate::storage::traits::transaction::StatementTable;
 use crate::storage::traits::{QueryResult, Table};
 
@@ -165,10 +166,18 @@ impl Executor {
 
         // Keys into this table whose parent is a later row of the file
         let mut pending = super::foreign_key::PendingParents::new(table_name);
+        let mut sink = match self
+            .engine
+            .begin_volume_load(table_name, &table.schema_arc())?
+        {
+            Some(load) => CopySink::Gathering(load, Vec::new()),
+            None => CopySink::Table,
+        };
         let rows_affected = match stmt.format {
             CopyFormat::Csv => self.copy_from_csv(
                 stmt,
                 &mut table,
+                &mut sink,
                 &column_indices,
                 &column_names,
                 &all_column_types,
@@ -181,6 +190,7 @@ impl Executor {
             CopyFormat::Json => self.copy_from_json(
                 stmt,
                 &mut table,
+                &mut sink,
                 &column_indices,
                 &column_types,
                 &column_names,
@@ -192,6 +202,7 @@ impl Executor {
                 ctx.deadline_of_call(),
             )?,
         };
+        let published = sink.finish(&mut table, &self.engine, ctx)?;
         pending.check(&self.engine, table.txn_id())?;
 
         // Invalidate caches and commit
@@ -199,19 +210,23 @@ impl Executor {
             self.semantic_cache.invalidate_table(table_name);
         }
 
-        // A copy that outlasted its deadline commits nothing
-        ctx.check_deadline()?;
+        // A copy that outlasted its deadline commits nothing; volumes
+        // published checked it last before their commit
+        if !published {
+            ctx.check_deadline()?;
+        }
         tx.commit()?;
 
         Ok(Box::new(ExecResult::with_rows_affected(rows_affected)))
     }
 
-    /// Import rows from a CSV file
+    /// Import rows from a CSV file into `sink`
     #[allow(clippy::too_many_arguments)]
     fn copy_from_csv(
         &self,
         stmt: &CopyStatement,
         table: &mut Box<dyn Table>,
+        sink: &mut CopySink,
         column_indices: &[usize],
         column_names: &[String],
         all_column_types: &[DataType],
@@ -323,19 +338,20 @@ impl Executor {
                 )?;
             }
 
-            table.insert_discard(row)?;
+            sink.put(table, row)?;
             rows_affected += 1;
         }
 
         Ok(rows_affected)
     }
 
-    /// Import rows from a JSON file (JSON Lines or JSON array)
+    /// Import rows from a JSON file (JSON Lines or JSON array) into `sink`
     #[allow(clippy::too_many_arguments)]
     fn copy_from_json(
         &self,
         stmt: &CopyStatement,
         table: &mut Box<dyn Table>,
+        sink: &mut CopySink,
         column_indices: &[usize],
         column_types: &[DataType],
         column_names: &[String],
@@ -392,7 +408,7 @@ impl Executor {
             let obj = item.as_object().ok_or_else(|| {
                 Error::InvalidArgument(format!("JSON item {} is not an object", idx + 1))
             })?;
-            self.insert_json_row(
+            let row = self.json_row(
                 obj,
                 table,
                 defaults,
@@ -406,15 +422,17 @@ impl Executor {
                 check_programs,
                 (fk_schema, &mut *pending),
             )?;
+            sink.put(table, row)?;
             rows_affected += 1;
         }
 
         Ok(rows_affected)
     }
 
-    /// Insert a single JSON object as a row. Shared by array and lines paths.
+    /// The row a JSON object gives, its parents checked. Shared by array
+    /// and lines paths.
     #[allow(clippy::too_many_arguments)]
-    fn insert_json_row(
+    fn json_row(
         &self,
         obj: &serde_json::Map<String, serde_json::Value>,
         table: &mut Box<dyn Table>,
@@ -428,7 +446,7 @@ impl Executor {
         null_str: Option<&str>,
         check_programs: &[super::dml::CompiledCheck],
         (fk_schema, pending): ParentChecks<'_, '_>,
-    ) -> Result<()> {
+    ) -> Result<Row> {
         let mut row_values = defaults.template.clone();
         let JsonRowState {
             given,
@@ -494,8 +512,95 @@ impl Executor {
             )?;
         }
 
-        table.insert_discard(row)?;
+        Ok(row)
+    }
+}
+
+/// Rows a COPY gathers before it writes volumes: fewer go into the table
+const VOLUME_LOAD_ROWS: usize = 65_536;
+
+/// Where a COPY's rows go: into the table; or gathered while their ids
+/// rise past every id the table held, until enough of them write volumes
+enum CopySink {
+    Table,
+    Gathering(VolumeLoad, Vec<(i64, Row)>),
+    Volumes(VolumeLoad),
+}
+
+impl CopySink {
+    /// Takes one row. A row whose id falls out of order sends the rows
+    /// before it into the table, in the order they came and with the ids
+    /// they were given, and itself and every row after it too
+    fn put(&mut self, table: &mut Box<dyn Table>, mut row: Row) -> Result<()> {
+        let (spilled, rising) = match self {
+            CopySink::Table => return table.insert_discard(row).map(drop),
+            CopySink::Volumes(load) => {
+                let row_id = table.admit_loaded_row(&mut row)?;
+                if load.accepts(row_id) {
+                    return load.push(row_id, row);
+                }
+                (Some(row), false)
+            }
+            CopySink::Gathering(load, rows) => {
+                let row_id = table.admit_loaded_row(&mut row)?;
+                let rising = rows
+                    .last()
+                    .map_or(load.accepts(row_id), |&(last, _)| row_id > last);
+                rows.push((row_id, row));
+                if rising && rows.len() < VOLUME_LOAD_ROWS {
+                    return Ok(());
+                }
+                (None, rising)
+            }
+        };
+        match (std::mem::replace(self, CopySink::Table), spilled) {
+            (CopySink::Gathering(mut load, rows), _) if rising => {
+                for (row_id, row) in rows {
+                    load.push(row_id, row)?;
+                }
+                *self = CopySink::Volumes(load);
+            }
+            (CopySink::Gathering(_, rows), _) => {
+                for (_, row) in rows {
+                    table.insert_discard(row)?;
+                }
+            }
+            (CopySink::Volumes(load), Some(row)) => {
+                load.drain(&mut |written| table.insert_discard(written).map(drop))?;
+                table.insert_discard(row)?;
+            }
+            _ => {}
+        }
         Ok(())
+    }
+
+    /// Ends the rows: those gathered go into the table; volumes are
+    /// published, or go into the table when the publication refused them.
+    /// True when volumes were published
+    fn finish(
+        &mut self,
+        table: &mut Box<dyn Table>,
+        engine: &MVCCEngine,
+        ctx: &ExecutionContext,
+    ) -> Result<bool> {
+        match std::mem::replace(self, CopySink::Table) {
+            CopySink::Table => Ok(false),
+            CopySink::Gathering(_, rows) => {
+                for (_, row) in rows {
+                    table.insert_discard(row)?;
+                }
+                Ok(false)
+            }
+            CopySink::Volumes(load) => {
+                match engine.publish_volume_load(load, &|| ctx.check_deadline())? {
+                    None => Ok(true),
+                    Some(load) => {
+                        load.drain(&mut |row| table.insert_discard(row).map(drop))?;
+                        Ok(false)
+                    }
+                }
+            }
+        }
     }
 }
 
