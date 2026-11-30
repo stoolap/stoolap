@@ -5995,6 +5995,10 @@ impl Table for SegmentedTable {
         Ok(row_id)
     }
 
+    fn admit_loaded_row(&mut self, row: &mut Row) -> Result<i64> {
+        self.hot.admit_loaded_row(row)
+    }
+
     fn insert_batch(&mut self, rows: Vec<Row>) -> Result<()> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]

@@ -219,6 +219,8 @@ pub enum WALOperationType {
     CreateView = 11,
     DropView = 12,
     TruncateTable = 13,
+    /// A volume file a bulk load wrote, its segment id the record's data
+    AttachVolume = 15,
 }
 
 impl WALOperationType {
@@ -238,6 +240,7 @@ impl WALOperationType {
             11 => Some(WALOperationType::CreateView),
             12 => Some(WALOperationType::DropView),
             13 => Some(WALOperationType::TruncateTable),
+            15 => Some(WALOperationType::AttachVolume),
             _ => None,
         }
     }

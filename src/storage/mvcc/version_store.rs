@@ -4546,6 +4546,16 @@ impl VersionStore {
         self.committed_row_count.load(Ordering::Relaxed)
     }
 
+    /// The largest row id a version chain is kept for, live or deleted
+    pub(crate) fn largest_chain_id(&self) -> Option<i64> {
+        self.versions.read().range_rev(..).next().map(|(&id, _)| id)
+    }
+
+    /// Whether a version chain is kept for some row id in `lo..=hi`
+    pub(crate) fn has_chain_in(&self, lo: i64, hi: i64) -> bool {
+        self.versions.read().range(lo..=hi).next().is_some()
+    }
+
     /// Bytes of the rows the arena holds, kept exact by every mutation
     #[inline]
     pub fn hot_bytes(&self) -> usize {

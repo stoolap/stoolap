@@ -540,6 +540,28 @@ impl PersistenceManager {
         wal.append_entry(entry).map(Some)
     }
 
+    /// Records that transaction `txn_id` attaches volume `segment_id` of
+    /// `table_name`, its file written and synced before
+    pub fn record_volume_attach(
+        &self,
+        txn_id: i64,
+        table_name: &str,
+        segment_id: u64,
+    ) -> Result<()> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
+        let entry = WALEntry::new(
+            txn_id,
+            table_name.to_string(),
+            0,
+            WALOperationType::AttachVolume,
+            segment_id.to_le_bytes().to_vec(),
+        );
+        wal.append_entry(entry).map(|_| ())
+    }
+
     /// Record a transaction commit
     ///
     /// Uses commit_marker() which sets the COMMIT_MARKER flag for two-phase recovery

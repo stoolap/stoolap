@@ -48,7 +48,9 @@ use crate::storage::volume::manifest::Pending;
 use crate::storage::volume::row_ids::RowIds;
 
 mod retype;
+mod volume_load;
 pub use retype::{ColumnTypeChange, RowJudge};
+pub(crate) use volume_load::VolumeLoad;
 
 /// The operation byte of an ALTER TABLE ... MODIFY COLUMN record
 const ALTER_MODIFY_COLUMN: u8 = 4;
@@ -1580,11 +1582,12 @@ impl MVCCEngine {
                     .unwrap_or(false);
 
             let mut unreadable = Vec::new();
+            let mut unlisted = Vec::new();
             let replay_from_lsn = if let Some(lsn) = volume_lsn {
                 // New path: load manifests + volumes BEFORE WAL replay.
                 // Volumes must be loaded so is_row_id_in_volume() can check
                 // row_ids for idempotent INSERT during replay.
-                unreadable = self.load_standalone_volumes_no_schema_check();
+                unreadable = self.load_standalone_volumes_no_schema_check(&mut unlisted);
                 lsn
             } else if has_legacy_snapshots {
                 // Legacy path: load snapshots (creates schemas + version stores)
@@ -1606,6 +1609,7 @@ impl MVCCEngine {
 
             // Replay WAL entries after the checkpoint/snapshot LSN
             self.replay_wal(replay_from_lsn)?;
+            self.remove_unattached_volumes(unlisted);
             // A TRUNCATE or DROP replayed above may have retired a segment
             // whose file it removed, so the check follows the replay
             self.mark_unloaded_tables(&unreadable);
@@ -2859,6 +2863,14 @@ impl MVCCEngine {
                 let name_lower = view_name.to_lowercase();
                 let mut views = self.views.write();
                 views.remove(&name_lower);
+            }
+            WALOperationType::AttachVolume => {
+                let segment_id = <[u8; 8]>::try_from(entry.data.as_slice())
+                    .map(u64::from_le_bytes)
+                    .map_err(|_| fail(Error::internal("an attach record holds no volume id")))?;
+                let table_name = entry.table_name.to_lowercase();
+                self.attach_recovered_volume(&table_name, segment_id, entry.lsn)
+                    .map_err(fail)?;
             }
             WALOperationType::TruncateTable => {
                 // Clear all data from the table
@@ -4647,8 +4659,12 @@ impl MVCCEngine {
     /// Used during the new volume-only recovery path where volumes are loaded
     /// BEFORE WAL replay (which creates schemas). Volumes carry their own schema
     /// in the file format, so no external schema lookup is needed.
-    /// Returns each listed volume file that did not read, with its table.
-    fn load_standalone_volumes_no_schema_check(&self) -> Vec<(String, String)> {
+    /// Returns each listed volume file that did not read, with its table;
+    /// each file no manifest lists goes to `unlisted`, for a replayed attach
+    fn load_standalone_volumes_no_schema_check(
+        &self,
+        unlisted: &mut Vec<(u64, std::path::PathBuf)>,
+    ) -> Vec<(String, String)> {
         let mut unreadable = Vec::new();
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
@@ -4703,8 +4719,7 @@ impl MVCCEngine {
                     continue;
                 }
                 if !mgr.manifest_has_segment(stable_id) {
-                    let _ = std::fs::remove_file(&path);
-                    sides.retire_for(&path);
+                    unlisted.push((stable_id, path));
                     continue;
                 }
 

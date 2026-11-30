@@ -2200,6 +2200,44 @@ impl MVCCTable {
     /// Returns the row_id on success. The row is modified in-place with auto-increment values.
     #[inline]
     fn prepare_insert(&mut self, row: &mut Row) -> Result<i64> {
+        let row_id = self.admit_row(row)?;
+
+        // Check if row already exists in local versions. A row this
+        // transaction has deleted is gone for it, whatever the global
+        // store still holds, so the key may be taken again
+        let deleted_locally = {
+            let txn_versions = self.local_store()?.read();
+            if txn_versions.has_locally_seen(row_id) && txn_versions.get(row_id).is_some() {
+                return Err(Error::primary_key_constraint(row_id));
+            }
+            txn_versions
+                .local_versions_ref()
+                .and_then(|versions| versions.get(row_id))
+                .and_then(|versions| versions.last())
+                .is_some_and(|version| version.is_deleted())
+        };
+
+        // Check if row exists in global store
+        if !deleted_locally
+            && self.version_store.quick_check_row_existence(row_id)
+            && let Some(version) = self
+                .version_store
+                .get_visible_version(row_id, self.reader())
+            && !version.is_deleted()
+        {
+            return Err(Error::primary_key_constraint(row_id));
+        }
+
+        // Check unique index constraints (READ lock).
+        self.check_unique_constraints(row, row_id)?;
+
+        Ok(row_id)
+    }
+
+    /// The row as the table stores it, its id taken: the auto-increment id
+    /// given, the row validated and coerced; no key is checked
+    #[inline]
+    fn admit_row(&mut self, row: &mut Row) -> Result<i64> {
         // Before any id is taken: a lowering of the counter waits or sees it
         if !self.inserting {
             (self.local_store()?.read()).note_inserting();
@@ -2263,36 +2301,6 @@ impl MVCCTable {
                     .unwrap_or("?"),
             )));
         }
-
-        // Check if row already exists in local versions. A row this
-        // transaction has deleted is gone for it, whatever the global
-        // store still holds, so the key may be taken again
-        let deleted_locally = {
-            let txn_versions = self.local_store()?.read();
-            if txn_versions.has_locally_seen(row_id) && txn_versions.get(row_id).is_some() {
-                return Err(Error::primary_key_constraint(row_id));
-            }
-            txn_versions
-                .local_versions_ref()
-                .and_then(|versions| versions.get(row_id))
-                .and_then(|versions| versions.last())
-                .is_some_and(|version| version.is_deleted())
-        };
-
-        // Check if row exists in global store
-        if !deleted_locally
-            && self.version_store.quick_check_row_existence(row_id)
-            && let Some(version) = self
-                .version_store
-                .get_visible_version(row_id, self.reader())
-            && !version.is_deleted()
-        {
-            return Err(Error::primary_key_constraint(row_id));
-        }
-
-        // Check unique index constraints (READ lock).
-        self.check_unique_constraints(row, row_id)?;
-
         Ok(row_id)
     }
 
@@ -3897,6 +3905,11 @@ impl Table for MVCCTable {
 
     fn validate_row(&self, row: &mut Row) -> Result<()> {
         self.validate_and_coerce_row(row)
+    }
+
+    fn admit_loaded_row(&mut self, row: &mut Row) -> Result<i64> {
+        let _admitted = TxnGate::admit_for(&self.gate)?;
+        self.admit_row(row)
     }
 
     fn publish_update(&mut self, plan: &mut PlannedUpdate) -> Result<i32> {

@@ -22,6 +22,7 @@ mod bug_unique_lost_after_reopen_test;
 mod checkpoint_catalog_copy_test;
 mod close_beside_alter_test;
 mod close_wakes_cleanup_test;
+mod copy_into_volume_test;
 mod dml_lsn_receipt_test;
 mod drop_rename_replay_test;
 mod durability_test;

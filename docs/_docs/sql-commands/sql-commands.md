@@ -592,6 +592,8 @@ A type conversion failure on any row aborts the entire import with an error.
 
 COPY is faster than INSERT because it skips SQL parsing, expression compilation, and per-row transaction overhead. All rows are inserted in a single auto-commit transaction.
 
+On a file database, a COPY of 65,536 rows or more whose primary keys rise through the file, each above every key the table already holds, writes its rows straight into columnar volume files and publishes them with one commit. Its memory then stays near the size of one row group instead of growing with the file: loading one million five-column rows peaks at about 120 bytes per row instead of about 580. A table with a UNIQUE secondary index, an HNSW index, a foreign key or a clustering key, an in-memory database, and a file whose keys do not rise load row by row as before. When a key falls out of order after the volumes were started, or a row with a key in the loaded range is committed meanwhile, the file is read again and loaded row by row, with the same result and errors.
+
 | Method | Relative Speed |
 |---|---|
 | COPY FROM | 1.0x (baseline) |
