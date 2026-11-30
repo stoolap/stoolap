@@ -144,6 +144,50 @@ fn close_keeps_an_id_counter_raised_without_a_log_record() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
+fn close_keeps_an_id_counter_a_truncate_after_the_copies_lowered() {
+    use stoolap::test_failpoints as fp;
+
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE a (id INTEGER PRIMARY KEY AUTO_INCREMENT, v TEXT)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO a (v) VALUES ('x'), ('y')", ())
+        .unwrap();
+    let other = db.clone();
+    fp::after_catalog_copies_written(move || {
+        std::thread::spawn(move || other.execute("TRUNCATE TABLE a", ()).unwrap())
+            .join()
+            .unwrap();
+    });
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+
+    db.execute("BEGIN", ()).unwrap();
+    db.execute("SAVEPOINT s", ()).unwrap();
+    db.execute("INSERT INTO a (v) VALUES ('p'), ('q')", ())
+        .unwrap();
+    db.execute("ROLLBACK TO SAVEPOINT s", ()).unwrap();
+    db.execute("COMMIT", ()).unwrap();
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    db.execute("INSERT INTO a (v) VALUES ('z')", ()).unwrap();
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT id FROM a WHERE v = 'z'", ())
+            .unwrap(),
+        3,
+        "an id the rolled-back inserts took was given again after reopen"
+    );
+    db.close().unwrap();
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
 fn close_waits_for_a_commit_in_flight() {
     use std::sync::mpsc;
     use std::time::Duration;

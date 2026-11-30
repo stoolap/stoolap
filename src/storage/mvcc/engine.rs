@@ -6905,6 +6905,8 @@ impl MVCCEngine {
         } else {
             None
         };
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::catalog_copies_written();
 
         // Then a brief fence: block commits just long enough to check that
         // all hot buffers are still empty. NO disk I/O inside the fence.
@@ -6912,12 +6914,12 @@ impl MVCCEngine {
         // cycle's bulk seal drain them.
         let (checkpoint_lsn, settled_at) = match copied {
             None => (0, None),
-            Some((boundary, counters)) => match self
+            Some((boundary, written, counters)) => match self
                 .seal_fence
                 .try_write_for(std::time::Duration::from_secs(15))
             {
                 // In-flight commits finished (they held the read lock)
-                Some(_fence) if self.may_cut() => (boundary, Some((pm.current_lsn(), counters))),
+                Some(_fence) if self.may_cut() => (boundary, Some((written, counters))),
                 Some(_fence) => (0, None),
                 None => {
                     eprintln!("Warning: seal_fence timeout, skipping WAL truncation");
@@ -7496,11 +7498,11 @@ impl MVCCEngine {
     /// because index replay needs the version store to exist.
     ///
     /// Returns the LSN just before the copies, from which a recovery replays
-    /// them ahead of every later record, and the id counters the copies
-    /// carry. None, with nothing written, while an open transaction has
-    /// created a table: a copy of it would commit it. None too when an id
-    /// counter moved while the copies were written.
-    fn rerecord_ddl_to_wal(&self) -> Result<Option<(u64, CopiedCounters)>> {
+    /// them ahead of every later record, the LSN once they are written, and
+    /// the id counters they carry. None, with nothing written, while an open
+    /// transaction has created a table: a copy of it would commit it. None
+    /// too when an id counter moved while the copies were written.
+    fn rerecord_ddl_to_wal(&self) -> Result<Option<(u64, u64, CopiedCounters)>> {
         // One DDL statement at a time between the read of the catalog and
         // the records written from it: a statement landing in between
         // would replay before the records that carry the state it changed
@@ -7614,6 +7616,7 @@ impl MVCCEngine {
         let before = pm.checkpoint_cut()?;
         let lsns = pm.record_catalog_copies(copies)?;
         let boundary = lsns.first().map_or(before, |&lsn| lsn.saturating_sub(1));
+        let written = pm.current_lsn();
 
         // An index that reached here without an identity (a record or a
         // restore from before identities) takes its copy's LSN, the copy
@@ -7631,7 +7634,7 @@ impl MVCCEngine {
             .iter()
             .any(|(store, counter)| store.get_auto_increment_counter() != *counter);
         drop(ddl);
-        Ok((!moved).then_some((boundary, counters)))
+        Ok((!moved).then_some((boundary, written, counters)))
     }
 
     fn compact_volumes(&self) -> Result<()> {
