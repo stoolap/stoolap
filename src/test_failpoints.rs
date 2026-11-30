@@ -1528,6 +1528,21 @@ pub(crate) fn tuple_members_read(ids: usize) {
     TUPLE_MEMBER_READS.with(|n| n.set((n.get().0 + 1, n.get().1 + ids)));
 }
 
+thread_local! {
+    /// The batch releases of row claims on this thread, each one a take of
+    /// the claim map's write lock
+    static CLAIM_BATCH_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The batch releases of row claims on this thread so far
+pub fn claim_batch_releases() -> usize {
+    CLAIM_BATCH_RELEASES.with(std::cell::Cell::get)
+}
+
+pub(crate) fn claim_batch_released() {
+    CLAIM_BATCH_RELEASES.with(|n| n.set(n.get() + 1));
+}
+
 /// Process-wide: IN members asked of a table's candidates
 static IN_MEMBER_PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 

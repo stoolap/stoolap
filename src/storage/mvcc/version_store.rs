@@ -6163,6 +6163,8 @@ impl VersionStore {
     /// OPTIMIZATION: Single lock acquisition for all removals
     #[inline]
     pub fn release_row_claims_batch(&self, row_ids: &[i64], txn_id: i64) {
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::test_failpoints::claim_batch_released();
         let mut map = self.uncommitted_writes.write();
         for &row_id in row_ids {
             if let Some(&v) = map.get(row_id)
@@ -10338,7 +10340,8 @@ impl TransactionVersionStore {
 
     /// Release all row claims held by this transaction
     pub(crate) fn release_all_claims(&self) {
-        let Some(write_set) = self.write_set.as_ref() else {
+        // A commit drained the set as it let its claims go
+        let Some(write_set) = self.write_set.as_ref().filter(|set| !set.is_empty()) else {
             return;
         };
         // OPTIMIZATION: Collect row_ids first, then batch release
@@ -10416,6 +10419,44 @@ mod tests {
     use super::*;
     use crate::core::Value;
     use std::sync::atomic::AtomicI64;
+
+    #[test]
+    fn each_pool_keeps_a_small_map_and_frees_a_large_one() {
+        let large = new_i64_map_with_capacity::<VersionList>(700);
+        let small = new_i64_map_with_capacity::<VersionList>(96);
+        assert_eq!((large.capacity(), small.capacity()), (1_024, 128));
+        return_version_list_map(large);
+        return_version_list_map(small);
+        let capacities: Vec<usize> = VERSION_LIST_MAP_POOL
+            .lock()
+            .iter()
+            .map(I64Map::capacity)
+            .collect();
+        assert!(capacities.contains(&128), "versions: {capacities:?}");
+        assert!(
+            capacities
+                .iter()
+                .all(|&slots| slots <= POOLED_MAP_MAX_SLOTS),
+            "versions: {capacities:?}"
+        );
+
+        let large = new_i64_map_with_capacity::<WriteSetEntry>(700);
+        let small = new_i64_map_with_capacity::<WriteSetEntry>(96);
+        return_write_set_map(large);
+        return_write_set_map(small);
+        let capacities: Vec<usize> = WRITE_SET_MAP_POOL
+            .lock()
+            .iter()
+            .map(I64Map::capacity)
+            .collect();
+        assert!(capacities.contains(&128), "write set: {capacities:?}");
+        assert!(
+            capacities
+                .iter()
+                .all(|&slots| slots <= POOLED_MAP_MAX_SLOTS),
+            "write set: {capacities:?}"
+        );
+    }
 
     /// Simple visibility checker for testing
     struct TestVisibilityChecker {
