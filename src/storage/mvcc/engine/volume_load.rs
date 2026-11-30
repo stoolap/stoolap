@@ -86,6 +86,18 @@ impl VolumeLoad {
         Ok(())
     }
 
+    /// Hands every row written to `insert` in id order, the order they
+    /// came in; the files go with the load
+    pub(crate) fn drain(mut self, insert: &mut dyn FnMut(Row) -> Result<()>) -> Result<()> {
+        self.finish_volume()?;
+        for (volume, _, _) in &self.written {
+            for at in 0..volume.meta.row_count {
+                insert(volume.get_row(at)?)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Closes the volume being written, its file synced
     fn finish_volume(&mut self) -> Result<()> {
         if let Some((writer, volume_id)) = self.writer.take() {
@@ -110,6 +122,17 @@ impl Drop for VolumeLoad {
             retire_side_of(&path);
         }
     }
+}
+
+/// Whether `table` may take a load into volumes: none of its constraints
+/// or indexes is checked or kept by the hot store alone
+fn takes_volume_load(schema: &Schema, store: &VersionStore) -> bool {
+    schema.cluster_key.is_empty()
+        && schema.foreign_keys.is_empty()
+        && schema.pk_column_index().is_some()
+        && !store.is_cold_unavailable()
+        && store.get_unique_non_pk_index_columns().is_empty()
+        && !(store.get_all_indexes().iter()).any(|index| index.index_type() == IndexType::Hnsw)
 }
 
 /// Whether a segment `mgr` lists holds ids in `lo..=hi` by its bounds
@@ -139,19 +162,25 @@ impl MVCCEngine {
                 None => return Err(Error::TableNotFound(table)),
             }
         };
-        if !schema.cluster_key.is_empty()
-            || !schema.foreign_keys.is_empty()
-            || schema.pk_column_index().is_none()
-            || store.is_cold_unavailable()
-            || !store.get_unique_non_pk_index_columns().is_empty()
-            || (store.get_all_indexes().iter()).any(|index| index.index_type() == IndexType::Hnsw)
-        {
+        if !takes_volume_load(&schema, &store) {
             return Ok(None);
         }
         let mgr = self.get_or_create_segment_manager(&table);
         let generation = mgr.schema_generation();
         if generation & 1 != 0 {
             return Ok(None);
+        }
+        // A table with a manifest has its files no commit listed removed
+        // after a crash, a load's among them
+        if !pm
+            .path()
+            .join("volumes")
+            .join(&table)
+            .join("manifest.bin")
+            .exists()
+        {
+            let _ddl = self.ddl_guard();
+            mgr.persist_manifest_only()?;
         }
         let definition = mgr.definition_epoch();
         let destructions = mgr.destructions_begun();
@@ -194,15 +223,28 @@ impl MVCCEngine {
         }))
     }
 
-    /// Publishes `load` by one commit of its own: true when it did; false,
-    /// with nothing published, when the table changed since the load began
-    /// or a row came into its id range
-    pub(crate) fn publish_volume_load(&self, mut load: VolumeLoad) -> Result<bool> {
+    /// Publishes `load` by one commit of its own, unless `deadline` refuses
+    /// it first; hands it back, nothing published, when the table changed
+    /// since the load began or a row came into its id range
+    pub(crate) fn publish_volume_load(
+        &self,
+        mut load: VolumeLoad,
+        deadline: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<VolumeLoad>> {
         load.finish_volume()?;
-        if load.written.is_empty() {
+        if load.written.is_empty() || self.publish_written(&load, deadline)? {
             load.published = true;
-            return Ok(true);
+            return Ok(None);
         }
+        Ok(Some(load))
+    }
+
+    /// The commit of `publish_volume_load`: false when it refused
+    fn publish_written(
+        &self,
+        load: &VolumeLoad,
+        deadline: &dyn Fn() -> Result<()>,
+    ) -> Result<bool> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
             _ => return Ok(false),
@@ -242,6 +284,8 @@ impl MVCCEngine {
 
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::volume_load_publishing();
+        // The last point the statement may still stop at
+        deadline()?;
         let (txn_id, _) = self.registry.begin_transaction();
         let ddl = self.ddl_guard();
         // Held as a commit holds it: a checkpoint cuts the log before the
@@ -258,13 +302,16 @@ impl MVCCEngine {
                 return refuse(Some(error));
             }
         }
-        // The table the load began on, under the DDL guard a drop and a
-        // create of its name take
+        // The table and schema the load began on, still taking it, under
+        // the DDL guard every table, column, constraint and index change takes
         let same_table = (self.version_stores.read().get(&load.table))
             .is_some_and(|current| Arc::ptr_eq(current, &store))
             && (self.segment_managers.read().get(&load.table))
-                .is_some_and(|current| Arc::ptr_eq(current, &mgr));
+                .is_some_and(|current| Arc::ptr_eq(current, &mgr))
+            && (self.schemas.read().get(&load.table))
+                .is_some_and(|current| CompactArc::ptr_eq(current, &load.schema));
         if !same_table
+            || !takes_volume_load(&load.schema, &store)
             || mgr.definition_epoch() != load.definition
             || mgr.check_schema_generation(load.generation).is_err()
         {
@@ -285,6 +332,9 @@ impl MVCCEngine {
             for entry in entries.iter_mut() {
                 entry.2.seal_seq = commit_seq as u64;
             }
+            // A point before the commit cannot tell the volumes' rows apart
+            // once their birth is retired, so it is refused from now on
+            store.raise_history_mark(commit_seq);
             let schemas = self.schemas.read();
             let schema = schemas.get(&load.table).map(|s| &**s);
             match mgr.register_sealed(
@@ -314,7 +364,9 @@ impl MVCCEngine {
                 }
             }
         }
-        drop(ddl);
+        // The DDL guard stays to the manifest: a checkpoint writes no
+        // manifest listing the volumes before their marker, and no rename
+        // moves their files before the manifest lists them
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::commit_marker_next();
         if let Err(error) = pm.record_commit(txn_id) {
@@ -322,7 +374,15 @@ impl MVCCEngine {
             mgr.remove_segments(&ids);
             return refuse(Some(error));
         }
-        load.published = true;
+        // Committed either way: a manifest not written leaves the attach
+        // records to the replay
+        if let Err(error) = mgr.persist_manifest_only() {
+            eprintln!(
+                "Warning: Failed to persist manifest for {} after a load: {}",
+                load.table, error
+            );
+        }
+        drop(ddl);
         self.registry.complete_commit(txn_id);
         drop((publish, commit_fence));
         Ok(true)
@@ -342,13 +402,13 @@ impl MVCCEngine {
             _ => return Ok(()),
         };
         self.get_version_store(table)?;
-        let mgr = self.get_or_create_segment_manager(table);
-        if mgr.has_segment(segment_id) {
-            return Ok(());
-        }
         let dir = pm.path().join("volumes").join(table);
         let path = dir.join(format!("vol_{:016x}.{}", segment_id, VOLUME_EXT));
         if !path.exists() {
+            return Ok(());
+        }
+        let mgr = self.get_or_create_segment_manager(table);
+        if mgr.has_segment(segment_id) {
             return Ok(());
         }
         let volume = Arc::new(read_volume_from_disk(&path)?);

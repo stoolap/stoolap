@@ -170,42 +170,36 @@ impl Executor {
             Some(load) => CopySink::Gathering(load, Vec::new()),
             None => CopySink::Table,
         };
-        // A load the rows did not fit reads the file again into the table
-        let rows_affected = loop {
-            let read = match stmt.format {
-                CopyFormat::Csv => self.copy_from_csv(
-                    stmt,
-                    &mut table,
-                    &mut sink,
-                    &column_indices,
-                    &column_names,
-                    &all_column_types,
-                    &all_vector_dims,
-                    &defaults,
-                    &check_programs,
-                    (&fk_schema, &mut pending),
-                    ctx.deadline_of_call(),
-                )?,
-                CopyFormat::Json => self.copy_from_json(
-                    stmt,
-                    &mut table,
-                    &mut sink,
-                    &column_indices,
-                    &column_types,
-                    &column_names,
-                    &all_column_types,
-                    &all_vector_dims,
-                    &defaults,
-                    &check_programs,
-                    (&fk_schema, &mut pending),
-                    ctx.deadline_of_call(),
-                )?,
-            };
-            match read {
-                Some(rows) if sink.finish(&mut table, &self.engine, ctx)? => break rows,
-                _ => sink = CopySink::Table,
-            }
+        let rows_affected = match stmt.format {
+            CopyFormat::Csv => self.copy_from_csv(
+                stmt,
+                &mut table,
+                &mut sink,
+                &column_indices,
+                &column_names,
+                &all_column_types,
+                &all_vector_dims,
+                &defaults,
+                &check_programs,
+                (&fk_schema, &mut pending),
+                ctx.deadline_of_call(),
+            )?,
+            CopyFormat::Json => self.copy_from_json(
+                stmt,
+                &mut table,
+                &mut sink,
+                &column_indices,
+                &column_types,
+                &column_names,
+                &all_column_types,
+                &all_vector_dims,
+                &defaults,
+                &check_programs,
+                (&fk_schema, &mut pending),
+                ctx.deadline_of_call(),
+            )?,
         };
+        let published = sink.finish(&mut table, &self.engine, ctx)?;
         pending.check(&self.engine, table.txn_id())?;
 
         // Invalidate caches and commit
@@ -213,15 +207,17 @@ impl Executor {
             self.semantic_cache.invalidate_table(table_name);
         }
 
-        // A copy that outlasted its deadline commits nothing
-        ctx.check_deadline()?;
+        // A copy that outlasted its deadline commits nothing; volumes
+        // published checked it last before their commit
+        if !published {
+            ctx.check_deadline()?;
+        }
         tx.commit()?;
 
         Ok(Box::new(ExecResult::with_rows_affected(rows_affected)))
     }
 
-    /// Import rows from a CSV file: their count, or None when `sink` asks
-    /// for the file to be read again
+    /// Import rows from a CSV file into `sink`
     #[allow(clippy::too_many_arguments)]
     fn copy_from_csv(
         &self,
@@ -236,7 +232,7 @@ impl Executor {
         check_programs: &[super::dml::CompiledCheck],
         (fk_schema, pending): ParentChecks<'_, '_>,
         deadline: Deadline,
-    ) -> Result<Option<i64>> {
+    ) -> Result<i64> {
         let file = std::fs::File::open(&stmt.file_path).map_err(|e| {
             Error::InvalidArgument(format!("cannot open file '{}': {}", stmt.file_path, e))
         })?;
@@ -339,17 +335,14 @@ impl Executor {
                 )?;
             }
 
-            if !sink.put(table, row)? {
-                return Ok(None);
-            }
+            sink.put(table, row)?;
             rows_affected += 1;
         }
 
-        Ok(Some(rows_affected))
+        Ok(rows_affected)
     }
 
-    /// Import rows from a JSON file (JSON Lines or JSON array): their
-    /// count, or None when `sink` asks for the file to be read again
+    /// Import rows from a JSON file (JSON Lines or JSON array) into `sink`
     #[allow(clippy::too_many_arguments)]
     fn copy_from_json(
         &self,
@@ -365,7 +358,7 @@ impl Executor {
         check_programs: &[super::dml::CompiledCheck],
         (fk_schema, pending): ParentChecks<'_, '_>,
         deadline: Deadline,
-    ) -> Result<Option<i64>> {
+    ) -> Result<i64> {
         let null_str = stmt.null_string.as_deref();
         let use_columns = !stmt.columns.is_empty();
 
@@ -426,13 +419,11 @@ impl Executor {
                 check_programs,
                 (fk_schema, &mut *pending),
             )?;
-            if !sink.put(table, row)? {
-                return Ok(None);
-            }
+            sink.put(table, row)?;
             rows_affected += 1;
         }
 
-        Ok(Some(rows_affected))
+        Ok(rows_affected)
     }
 
     /// The row a JSON object gives, its parents checked. Shared by array
@@ -534,21 +525,18 @@ enum CopySink {
 }
 
 impl CopySink {
-    /// Takes one row; false when the volumes written cannot take it, and
-    /// the file is to be read again into the table
-    fn put(&mut self, table: &mut Box<dyn Table>, mut row: Row) -> Result<bool> {
-        let rising = match self {
-            CopySink::Table => {
-                table.insert_discard(row)?;
-                return Ok(true);
-            }
+    /// Takes one row. A row whose id falls out of order sends the rows
+    /// before it into the table, in the order they came and with the ids
+    /// they were given, and itself and every row after it too
+    fn put(&mut self, table: &mut Box<dyn Table>, mut row: Row) -> Result<()> {
+        let (spilled, rising) = match self {
+            CopySink::Table => return table.insert_discard(row).map(drop),
             CopySink::Volumes(load) => {
                 let row_id = table.admit_loaded_row(&mut row)?;
-                if !load.accepts(row_id) {
-                    return Ok(false);
+                if load.accepts(row_id) {
+                    return load.push(row_id, &row);
                 }
-                load.push(row_id, &row)?;
-                return Ok(true);
+                (Some(row), false)
             }
             CopySink::Gathering(load, rows) => {
                 let row_id = table.admit_loaded_row(&mut row)?;
@@ -557,29 +545,35 @@ impl CopySink {
                     .map_or(load.accepts(row_id), |&(last, _)| row_id > last);
                 rows.push((row_id, row));
                 if rising && rows.len() < VOLUME_LOAD_ROWS {
-                    return Ok(true);
+                    return Ok(());
                 }
-                rising
+                (None, rising)
             }
         };
-        if let CopySink::Gathering(mut load, rows) = std::mem::replace(self, CopySink::Table) {
-            if rising {
+        match (std::mem::replace(self, CopySink::Table), spilled) {
+            (CopySink::Gathering(mut load, rows), _) if rising => {
                 for (row_id, row) in rows {
                     load.push(row_id, &row)?;
                 }
                 *self = CopySink::Volumes(load);
-            } else {
+            }
+            (CopySink::Gathering(_, rows), _) => {
                 for (_, row) in rows {
                     table.insert_discard(row)?;
                 }
             }
+            (CopySink::Volumes(load), Some(row)) => {
+                load.drain(&mut |written| table.insert_discard(written).map(drop))?;
+                table.insert_discard(row)?;
+            }
+            _ => {}
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// Ends the rows: those gathered go into the table, volumes are
-    /// published; false when the volumes were not, and the file is to be
-    /// read again into the table
+    /// Ends the rows: those gathered go into the table; volumes are
+    /// published, or go into the table when the publication refused them.
+    /// True when volumes were published
     fn finish(
         &mut self,
         table: &mut Box<dyn Table>,
@@ -587,16 +581,21 @@ impl CopySink {
         ctx: &ExecutionContext,
     ) -> Result<bool> {
         match std::mem::replace(self, CopySink::Table) {
-            CopySink::Table => Ok(true),
+            CopySink::Table => Ok(false),
             CopySink::Gathering(_, rows) => {
                 for (_, row) in rows {
                     table.insert_discard(row)?;
                 }
-                Ok(true)
+                Ok(false)
             }
             CopySink::Volumes(load) => {
-                ctx.check_deadline()?;
-                engine.publish_volume_load(load)
+                match engine.publish_volume_load(load, &|| ctx.check_deadline())? {
+                    None => Ok(true),
+                    Some(load) => {
+                        load.drain(&mut |row| table.insert_discard(row).map(drop))?;
+                        Ok(false)
+                    }
+                }
             }
         }
     }

@@ -174,7 +174,7 @@ fn a_table_with_a_unique_index_loads_through_the_table() {
 }
 
 #[test]
-fn a_row_out_of_order_past_the_threshold_loads_the_file_through_the_table() {
+fn a_row_out_of_order_past_the_threshold_loads_through_the_table() {
     let dir = tempfile::tempdir().unwrap();
     let file = csv(dir.path(), "rows.csv", (2..=ROWS + 1).chain([1]));
     let db = open(&dir.path().join("db"));
@@ -419,6 +419,181 @@ fn a_truncate_while_the_copy_was_written_leaves_its_rows_whole() {
     let db = open(&db_dir);
     assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), ROWS);
     assert_eq!(scalar(&db, "SELECT SUM(n) FROM t"), ROWS * (ROWS + 1));
+}
+
+#[test]
+fn generated_ids_then_a_duplicate_fail_the_copy_as_the_table_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.csv");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    writeln!(out, "id,n,s").unwrap();
+    for id in 1..=ROWS {
+        writeln!(out, ",{},name_{id}", id * 2).unwrap();
+    }
+    writeln!(out, "1,0,again").unwrap();
+    out.flush().unwrap();
+    drop(out);
+    let db = open(&dir.path().join("db"));
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY AUTO_INCREMENT, n INTEGER, s TEXT)",
+        (),
+    )
+    .unwrap();
+    let error = db.execute(&copy_sql(&path), ()).unwrap_err().to_string();
+    assert!(error.contains("primary key"), "{error}");
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 0);
+}
+
+#[test]
+fn a_point_before_the_copy_does_not_read_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db = open(&dir.path().join("db"));
+    db.execute(TABLE, ()).unwrap();
+    let mut tx = db.begin().unwrap();
+    let before = tx.id();
+    tx.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    tx.commit().unwrap();
+    db.execute(&copy_sql(&file), ()).unwrap();
+    let sql = format!("SELECT COUNT(*) FROM t AS OF TRANSACTION {before}");
+    match db.query_one::<i64, _>(&sql, ()) {
+        Ok(count) => assert_eq!(count, 1, "the point read rows committed after it"),
+        Err(error) => assert!(error.to_string().contains("AS OF"), "{error}"),
+    }
+}
+
+#[test]
+fn a_renamed_table_keeps_a_copy_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute(&copy_sql(&file), ()).unwrap();
+    db.execute("ALTER TABLE t RENAME TO u", ()).unwrap();
+    let image = dir.path().join("image");
+    crash_image(&db_dir, &image);
+    drop(db);
+    let db = open(&image);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM u"), ROWS + 1);
+    assert_eq!(scalar(&db, "SELECT SUM(n) FROM u"), ROWS * (ROWS + 1));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_copy_crashed_before_its_marker_on_a_new_table_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::before_commit_marker(move || crash_image(&from, &to));
+    db.execute(&copy_sql(&file), ()).unwrap();
+    drop(db);
+    let db = open(&image);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 0);
+    assert_eq!(
+        volume_files(&image),
+        0,
+        "the uncommitted copy's file was kept"
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_checkpoint_during_the_commit_lists_no_volume_before_its_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    // A reader keeps a later row hot, so a checkpoint goes straight to
+    // writing the manifests
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    assert_eq!(scalar(&reader, "SELECT COUNT(*) FROM t"), 1);
+    db.execute("INSERT INTO t VALUES (-2, 0, 'hot')", ())
+        .unwrap();
+    let checkpointer = db.clone();
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::before_commit_marker(move || {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            checkpointer.execute("PRAGMA CHECKPOINT", ()).unwrap();
+            let _ = done.send(());
+        });
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+        crash_image(&from, &to);
+    });
+    db.execute(&copy_sql(&file), ()).unwrap();
+    reader.execute("COMMIT", ()).unwrap();
+    drop((db, reader));
+    let db = open(&image);
+    assert_eq!(
+        scalar(&db, "SELECT COUNT(*) FROM t"),
+        2,
+        "a copy without its marker came back"
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_unique_index_created_while_the_copy_was_written_checks_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.csv");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    writeln!(out, "id,n,s").unwrap();
+    for id in 1..=ROWS {
+        writeln!(out, "{id},{},name_{}", id * 2, id % 10).unwrap();
+    }
+    out.flush().unwrap();
+    drop(out);
+    let db = open(&dir.path().join("db"));
+    db.execute(TABLE, ()).unwrap();
+    let other = db.clone();
+    stoolap::test_failpoints::before_volume_load_publishes(move || {
+        other
+            .execute("CREATE UNIQUE INDEX t_s ON t (s)", ())
+            .unwrap();
+    });
+    let error = db.execute(&copy_sql(&path), ()).unwrap_err().to_string();
+    assert!(error.to_lowercase().contains("unique"), "{error}");
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 0);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_copy_past_its_deadline_at_the_publication_commits_nothing() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{keep_deadlines, pass_deadline_after, FailpointGuard};
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db = open(&dir.path().join("db"));
+    db.execute(TABLE, ()).unwrap();
+    stoolap::test_failpoints::before_volume_load_publishes(|| {
+        pass_deadline_after(DeadlineSite::Copy, 0);
+    });
+    let stopped = db.execute_with_timeout(&copy_sql(&file), (), 3_600_000);
+    keep_deadlines();
+    assert!(
+        matches!(stopped, Err(stoolap::Error::QueryCancelled)),
+        "{stopped:?}"
+    );
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 0);
+    assert_eq!(volume_files(&dir.path().join("db")), 0);
 }
 
 #[cfg(feature = "test-failpoints")]
