@@ -1921,8 +1921,12 @@ impl WALManager {
                 if record.lsn <= from_lsn {
                     continue;
                 }
-                match WALEntry::decode(record.lsn, record.previous_lsn, record.flags, &records.body)
-                {
+                match WALEntry::decode(
+                    record.lsn,
+                    record.previous_lsn,
+                    record.flags,
+                    records.body(),
+                ) {
                     Ok(entry) => {
                         max_txn_id = max_txn_id.max(entry.txn_id);
                         // Skip rotation/snapshot markers (internal WAL management)
@@ -2011,10 +2015,10 @@ impl WALManager {
             }
             let is_commit = record.flags.contains(WalFlags::COMMIT_MARKER);
             if (is_commit || record.flags.contains(WalFlags::ABORT_MARKER))
-                && records.body.len() >= 12
+                && records.body().len() >= 12
             {
                 let mut txn_id = [0u8; 8];
-                txn_id.copy_from_slice(&records.body[..8]);
+                txn_id.copy_from_slice(&records.body()[..8]);
                 let txn_id = i64::from_le_bytes(txn_id);
                 if is_commit {
                     committed_txns.insert(txn_id);
@@ -2533,38 +2537,8 @@ fn shorten_wal_file(_file: &File, path: &Path, len: u64) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Fills `buf` from the file; false when the file ends first
-fn read_whole(file: &mut File, buf: &mut [u8]) -> io::Result<bool> {
-    match file.read_exact(buf) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-/// Moves to the next record magic, however far on; false at the end of the
-/// file. The window is built little-endian, as the magic is stored
-fn scan_to_magic(file: &mut File) -> io::Result<bool> {
-    let mut buffer = [0u8; 8192];
-    let mut window: u32 = 0;
-    loop {
-        #[cfg(any(test, feature = "test-failpoints"))]
-        if crate::test_failpoints::WAL_SCAN_READ_FAIL.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(io::Error::other("failpoint: WAL scan read"));
-        }
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(false);
-        }
-        for (i, &byte) in buffer[..read].iter().enumerate() {
-            window = (window >> 8) | ((byte as u32) << 24);
-            if window == WAL_ENTRY_MAGIC {
-                file.seek(SeekFrom::Current(-((read - i - 1 + 4) as i64)))?;
-                return Ok(true);
-            }
-        }
-    }
-}
+/// Bytes a WAL reader asks its file for at a time
+const WAL_READ_CHUNK: usize = 1 << 20;
 
 /// Where a WAL record read whole lies and what its header says; its body
 /// is the reader's
@@ -2582,8 +2556,14 @@ struct WalRecordHead {
 /// records after it. An I/O error other than the end of the file is an error
 struct WalRecords<'a> {
     file: &'a mut File,
-    /// The data portion and CRC of the record last read
-    body: Vec<u8>,
+    /// Bytes read from the file; `start..filled` are not consumed yet
+    buf: Vec<u8>,
+    start: usize,
+    filled: usize,
+    /// The file offset of `buf[0]`
+    base: u64,
+    /// Where the data portion and CRC of the record last read lie in `buf`
+    body: std::ops::Range<usize>,
     /// Records passed over
     damaged: u64,
 }
@@ -2593,43 +2573,103 @@ impl<'a> WalRecords<'a> {
         file.seek(SeekFrom::Start(0))?;
         Ok(Self {
             file,
-            body: Vec::new(),
+            buf: Vec::new(),
+            start: 0,
+            filled: 0,
+            base: 0,
+            body: 0..0,
             damaged: 0,
         })
     }
 
+    /// The data portion and CRC of the record last read
+    fn body(&self) -> &[u8] {
+        &self.buf[self.body.clone()]
+    }
+
+    /// Whether `need` bytes past `start` are buffered, read on until they
+    /// are or the file ends; the consumed bytes make room first
+    fn fill(&mut self, need: usize) -> io::Result<bool> {
+        if self.filled - self.start >= need {
+            return Ok(true);
+        }
+        self.buf.copy_within(self.start..self.filled, 0);
+        self.base += self.start as u64;
+        self.filled -= self.start;
+        self.start = 0;
+        let len = need.max(WAL_READ_CHUNK);
+        if self.buf.len() < len {
+            self.buf.resize(len, 0);
+        }
+        while self.filled < need {
+            match self.file.read(&mut self.buf[self.filled..]) {
+                Ok(0) => return Ok(false),
+                Ok(read) => self.filled += read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Moves to the next record magic at or after `start`, however far on;
+    /// false at the end of the file
+    fn scan_to_magic(&mut self) -> io::Result<bool> {
+        let magic = WAL_ENTRY_MAGIC.to_le_bytes();
+        loop {
+            #[cfg(any(test, feature = "test-failpoints"))]
+            if crate::test_failpoints::WAL_SCAN_READ_FAIL.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(io::Error::other("failpoint: WAL scan read"));
+            }
+            let unread = &self.buf[self.start..self.filled];
+            if let Some(at) = unread.windows(4).position(|w| w == magic) {
+                self.start += at;
+                return Ok(true);
+            }
+            // The last three bytes may begin a magic the next read ends
+            self.start = self.filled.saturating_sub(3).max(self.start);
+            if !self.fill(self.filled - self.start + 1)? {
+                return Ok(false);
+            }
+        }
+    }
+
     fn next(&mut self) -> io::Result<Option<WalRecordHead>> {
         loop {
-            let start = self.file.stream_position()?;
-            let mut header = [0u8; 32];
-            if !read_whole(self.file, &mut header)? {
+            if !self.fill(32)? {
                 return Ok(None);
             }
+            let header = &self.buf[self.start..self.start + 32];
+            let word = |at: usize| {
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(&header[at..at + 8]);
+                u64::from_le_bytes(bytes)
+            };
             let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
             let header_size = u16::from_le_bytes([header[6], header[7]]) as usize;
             let entry_size =
                 u32::from_le_bytes([header[24], header[25], header[26], header[27]]) as usize;
+            let (flags, lsn, previous_lsn) = (WalFlags::from_byte(header[5]), word(8), word(16));
             if magic == WAL_ENTRY_MAGIC && header_size >= 32 && entry_size <= 64 * 1024 * 1024 {
-                self.file
-                    .seek(SeekFrom::Current((header_size - 32) as i64))?;
-                self.body.resize(entry_size + 4, 0);
-                if read_whole(self.file, &mut self.body)? && record_checksum_holds(&self.body) {
-                    let mut word = [0u8; 8];
-                    word.copy_from_slice(&header[8..16]);
-                    let lsn = u64::from_le_bytes(word);
-                    word.copy_from_slice(&header[16..24]);
-                    let previous_lsn = u64::from_le_bytes(word);
-                    return Ok(Some(WalRecordHead {
-                        flags: WalFlags::from_byte(header[5]),
-                        lsn,
-                        previous_lsn,
-                        end: self.file.stream_position()?,
-                    }));
+                let len = header_size + entry_size + 4;
+                if self.fill(len)? {
+                    let body = self.start + header_size..self.start + len;
+                    if record_checksum_holds(&self.buf[body.clone()]) {
+                        self.body = body;
+                        self.start += len;
+                        return Ok(Some(WalRecordHead {
+                            flags,
+                            lsn,
+                            previous_lsn,
+                            end: self.base + self.start as u64,
+                        }));
+                    }
                 }
             }
             self.damaged += 1;
-            self.file.seek(SeekFrom::Start(start + 1))?;
-            if !scan_to_magic(self.file)? {
+            self.start += 1;
+            if !self.scan_to_magic()? {
                 return Ok(None);
             }
         }
@@ -3393,6 +3433,59 @@ mod tests {
         let (last_lsn, valid_end) = find_valid_end(&mut File::open(&path).unwrap()).unwrap();
         assert_eq!(last_lsn, 10);
         assert_eq!(valid_end, fs::metadata(&path).unwrap().len());
+    }
+
+    #[test]
+    fn records_and_a_magic_across_the_reads_of_the_file_are_read_whole() {
+        let record = |lsn: u64, len: usize| {
+            let mut state = lsn as u32 | 1;
+            let data = (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state as u8
+                })
+                .collect();
+            let entry = WALEntry::new(lsn as i64, "t".into(), 1, WALOperationType::Insert, data);
+            let mut bytes = entry.encode();
+            WALEntry::stamp_lsns(&mut bytes, lsn, lsn - 1);
+            bytes
+        };
+        let mut bytes = record(1, 64);
+        bytes[40] ^= 0xFF;
+        bytes.resize(WAL_READ_CHUNK - 2, 0);
+        let mut ends = Vec::new();
+        for (lsn, len) in [(2, 100), (3, WAL_READ_CHUNK * 3 / 2), (4, 100)] {
+            bytes.extend(record(lsn, len));
+            ends.push((lsn, bytes.len() as u64));
+        }
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal-0.log");
+        fs::write(&path, &bytes).unwrap();
+
+        let mut file = File::open(&path).unwrap();
+        let mut records = WalRecords::new(&mut file).unwrap();
+        let mut read = Vec::new();
+        while let Some(record) = records.next().unwrap() {
+            assert!(
+                WALEntry::decode(
+                    record.lsn,
+                    record.previous_lsn,
+                    record.flags,
+                    records.body()
+                )
+                .is_ok(),
+                "record {} decodes",
+                record.lsn
+            );
+            read.push((record.lsn, record.end));
+        }
+        assert_eq!(
+            read, ends,
+            "the records after the damaged one, where they end"
+        );
+        assert_eq!(records.damaged, 1);
     }
 
     fn wal_file_names(wal_path: &Path) -> Vec<String> {
