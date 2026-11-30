@@ -166,7 +166,10 @@ impl Executor {
 
         // Keys into this table whose parent is a later row of the file
         let mut pending = super::foreign_key::PendingParents::new(table_name);
-        let mut sink = match self.engine.begin_volume_load(table_name)? {
+        let mut sink = match self
+            .engine
+            .begin_volume_load(table_name, &table.schema_arc())?
+        {
             Some(load) => CopySink::Gathering(load, Vec::new()),
             None => CopySink::Table,
         };

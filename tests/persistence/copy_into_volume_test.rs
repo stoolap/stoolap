@@ -596,6 +596,113 @@ fn a_copy_past_its_deadline_at_the_publication_commits_nothing() {
     assert_eq!(volume_files(&dir.path().join("db")), 0);
 }
 
+#[test]
+fn a_copy_after_a_truncate_is_there_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("TRUNCATE TABLE t", ()).unwrap();
+    db.execute(&copy_sql(&file), ()).unwrap();
+    let image = dir.path().join("image");
+    crash_image(&db_dir, &image);
+    drop(db);
+    let db = open(&image);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), ROWS);
+    assert_eq!(scalar(&db, "SELECT SUM(n) FROM t"), ROWS * (ROWS + 1));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_copy_whose_manifest_failed_is_there_after_a_rename_and_a_crash() {
+    use std::sync::atomic::Ordering::Release;
+    use stoolap::test_failpoints::{FailpointGuard, MANIFEST_WRITE_FAIL};
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    stoolap::test_failpoints::before_commit_marker(|| MANIFEST_WRITE_FAIL.store(true, Release));
+    db.execute(&copy_sql(&file), ()).unwrap();
+    MANIFEST_WRITE_FAIL.store(false, Release);
+    db.execute("ALTER TABLE t RENAME TO u", ()).unwrap();
+    let image = dir.path().join("image");
+    crash_image(&db_dir, &image);
+    drop(db);
+    let db = open(&image);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM u"), ROWS + 1);
+    assert_eq!(scalar(&db, "SELECT SUM(n) FROM u"), ROWS * (ROWS + 1));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_table_created_again_as_the_copy_began_takes_no_rows_checked_by_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db = open(&dir.path().join("db"));
+    db.execute(TABLE, ()).unwrap();
+    let other = db.clone();
+    stoolap::test_failpoints::before_volume_load_begins(move || {
+        other.execute("DROP TABLE t", ()).unwrap();
+        other
+            .execute(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER CHECK (n < 0), s TEXT)",
+                (),
+            )
+            .unwrap();
+    });
+    let _ = db.execute(&copy_sql(&file), ());
+    assert_eq!(
+        scalar(&db, "SELECT COUNT(*) FROM t"),
+        0,
+        "rows the new table's CHECK refuses were published into it"
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_copy_whose_marker_failed_leaves_the_history_readable() {
+    use std::sync::atomic::Ordering::Release;
+    use stoolap::test_failpoints::{FailpointGuard, WAL_WRITE_FAIL};
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db = open(&dir.path().join("db"));
+    db.execute(TABLE, ()).unwrap();
+    let mut tx = db.begin().unwrap();
+    let before = tx.id();
+    tx.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    tx.commit().unwrap();
+    // A sealed row makes the point read through the volumes, and a later
+    // commit ends the point below the copy's sequence
+    db.engine().seal_for_test().unwrap();
+    db.execute("INSERT INTO t VALUES (-2, 0, 'later')", ())
+        .unwrap();
+    let sql = format!("SELECT COUNT(*) FROM t AS OF TRANSACTION {before}");
+    assert_eq!(
+        db.query_one::<i64, _>(&sql, ()).map_err(|e| e.to_string()),
+        Ok(1)
+    );
+    stoolap::test_failpoints::before_commit_marker(|| WAL_WRITE_FAIL.store(true, Release));
+    assert!(db.execute(&copy_sql(&file), ()).is_err());
+    WAL_WRITE_FAIL.store(false, Release);
+    // Another text than the first, which a result cache answers
+    let sql = format!("SELECT COUNT(id) FROM t AS OF TRANSACTION {before}");
+    assert_eq!(
+        db.query_one::<i64, _>(&sql, ()).map_err(|e| e.to_string()),
+        Ok(1)
+    );
+}
+
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_row_committed_into_the_range_meanwhile_fails_the_copy() {

@@ -2850,6 +2850,23 @@ pub(crate) fn commit_marker_next() {
 }
 
 thread_local! {
+    static VOLUME_LOAD_BEGINNING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next COPY, its table opened, asks
+/// for a volume load
+pub fn before_volume_load_begins(hook: impl FnOnce() + 'static) {
+    VOLUME_LOAD_BEGINNING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn volume_load_beginning() {
+    let hook = VOLUME_LOAD_BEGINNING_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
     static VOLUME_LOAD_PUBLISHING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 

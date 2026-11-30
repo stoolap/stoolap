@@ -95,6 +95,9 @@ struct ReplayLog {
     /// Each rename that did not apply, by LSN, old name and new name, until
     /// a later catalog record of the new name restates the table
     failed_renames: Vec<(u64, String, String, Error)>,
+    /// The volume files a TRUNCATE emptied, removed after the replay unless
+    /// a later attach took one
+    truncated: Vec<(u64, std::path::PathBuf)>,
 }
 
 impl ReplayLog {
@@ -1608,7 +1611,7 @@ impl MVCCEngine {
             self.cleanup_stale_dv_files();
 
             // Replay WAL entries after the checkpoint/snapshot LSN
-            self.replay_wal(replay_from_lsn)?;
+            self.replay_wal(replay_from_lsn, &mut unlisted)?;
             self.remove_unattached_volumes(unlisted);
             // A TRUNCATE or DROP replayed above may have retired a segment
             // whose file it removed, so the check follows the replay
@@ -2336,7 +2339,12 @@ impl MVCCEngine {
     /// - Phase 2: Apply only entries from committed transactions
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
-    fn replay_wal(&self, from_lsn: u64) -> Result<()> {
+    /// The volume files a replayed TRUNCATE emptied go to `unattached`
+    fn replay_wal(
+        &self,
+        from_lsn: u64,
+        unattached: &mut Vec<(u64, std::path::PathBuf)>,
+    ) -> Result<()> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
             _ => return Ok(()),
@@ -2346,6 +2354,7 @@ impl MVCCEngine {
         // This ensures uncommitted transactions are NOT applied after a crash
         let mut log = ReplayLog::default();
         let result = pm.replay_two_phase(from_lsn, |entry| self.apply_wal_entry(entry, &mut log));
+        unattached.append(&mut log.truncated);
 
         match result {
             Ok(info) => {
@@ -2885,12 +2894,16 @@ impl MVCCEngine {
                         mgr.clear();
                     }
                 }
-                // Delete standalone volume files from disk
+                // The files go after the replay: a load committed after the
+                // truncate attaches its own file later in the log
                 if let Some(ref pm) = *self.persistence
                     && pm.is_enabled()
                 {
                     let vol_dir = pm.path().join("volumes");
-                    let _ = crate::storage::volume::io::delete_all_volumes(&vol_dir, &table_name);
+                    for path in crate::storage::volume::io::list_volumes(&vol_dir, &table_name) {
+                        log.truncated
+                            .push((parse_volume_id(&path).unwrap_or(0), path));
+                    }
                 }
             }
         }

@@ -25,7 +25,7 @@ use crate::storage::volume::output::VolumeFileWriter;
 use crate::storage::volume::secondary::{build_side_for, retire_side_of, SideFiles};
 use crate::storage::volume::side_index::schema_entries;
 use crate::storage::volume::writer::{FrozenVolume, VolumeFile};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -145,24 +145,26 @@ impl MVCCEngine {
     /// rows through the hot store: an in-memory database, a clustered
     /// table, a table with foreign keys, a unique secondary or HNSW index,
     /// a table whose volumes did not load, or a column change in progress
-    pub(crate) fn begin_volume_load(&self, table: &str) -> Result<Option<VolumeLoad>> {
+    /// `checked` is the schema the caller checked the rows by: a table
+    /// dropped and created again under the name since takes no load
+    pub(crate) fn begin_volume_load(
+        &self,
+        table: &str,
+        checked: &CompactArc<Schema>,
+    ) -> Result<Option<VolumeLoad>> {
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::volume_load_beginning();
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
             _ => return Ok(None),
         };
         let table = table.to_lowercase();
         let store = self.get_version_store(&table)?;
-        let (schema, schema_version) = {
-            let schemas = self.schemas.read();
-            match schemas.get(&table) {
-                Some(schema) => (
-                    schema.clone(),
-                    self.ddl.schema_epoch.load(Ordering::Acquire),
-                ),
-                None => return Err(Error::TableNotFound(table)),
-            }
-        };
-        if !takes_volume_load(&schema, &store) {
+        // The handle's schema is its store's, so the same schema is the same
+        // table at the same definition
+        let schema_version = self.ddl.schema_epoch.load(Ordering::Acquire);
+        let schema = store.schema();
+        if !CompactArc::ptr_eq(&schema, checked) || !takes_volume_load(&schema, &store) {
             return Ok(None);
         }
         let mgr = self.get_or_create_segment_manager(&table);
@@ -308,8 +310,7 @@ impl MVCCEngine {
             .is_some_and(|current| Arc::ptr_eq(current, &store))
             && (self.segment_managers.read().get(&load.table))
                 .is_some_and(|current| Arc::ptr_eq(current, &mgr))
-            && (self.schemas.read().get(&load.table))
-                .is_some_and(|current| CompactArc::ptr_eq(current, &load.schema));
+            && CompactArc::ptr_eq(&store.schema(), &load.schema);
         if !same_table
             || !takes_volume_load(&load.schema, &store)
             || mgr.definition_epoch() != load.definition
@@ -319,6 +320,8 @@ impl MVCCEngine {
         }
         let mut prepared = mgr.prepare_registration(&volumes);
         let mut rounds = 0;
+        let previous_mark = store.history_mark();
+        let lower_mark = || store.lower_history_mark(commit_seq, previous_mark);
         loop {
             let fence = mgr.acquire_seal_write();
             // A TRUNCATE since may have removed the files
@@ -354,12 +357,14 @@ impl MVCCEngine {
                     drop(stale);
                     rounds += 1;
                     if rounds == 3 {
+                        lower_mark();
                         return refuse(None);
                     }
                     prepared = mgr.prepare_registration(&volumes);
                 }
                 Err(error) => {
                     drop((schemas, fence));
+                    lower_mark();
                     return refuse(Some(error));
                 }
             }
@@ -372,6 +377,7 @@ impl MVCCEngine {
         if let Err(error) = pm.record_commit(txn_id) {
             let ids: Vec<u64> = (load.written.iter()).map(|(_, _, id)| *id).collect();
             mgr.remove_segments(&ids);
+            lower_mark();
             return refuse(Some(error));
         }
         // Committed either way: a manifest not written leaves the attach
@@ -390,7 +396,8 @@ impl MVCCEngine {
 
     /// Attaches the volume `segment_id` of `table` an attach record at
     /// `lsn` names, unless the volumes loaded already hold its rows or a
-    /// later TRUNCATE or DROP removed its file
+    /// later DROP removed its file. A later RENAME moved the file to its
+    /// new name's directory, where it is found by its id
     pub(super) fn attach_recovered_volume(
         &self,
         table: &str,
@@ -402,15 +409,26 @@ impl MVCCEngine {
             _ => return Ok(()),
         };
         self.get_version_store(table)?;
-        let dir = pm.path().join("volumes").join(table);
-        let path = dir.join(format!("vol_{:016x}.{}", segment_id, VOLUME_EXT));
-        if !path.exists() {
+        if (self.segment_managers.read().values()).any(|mgr| mgr.has_segment(segment_id)) {
             return Ok(());
         }
+        let name = format!("vol_{:016x}.{}", segment_id, VOLUME_EXT);
+        let vol_dir = pm.path().join("volumes");
+        let found = std::iter::once(vol_dir.join(table))
+            .chain(
+                std::fs::read_dir(&vol_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path()),
+            )
+            .map(|dir| dir.join(&name))
+            .find(|path| path.exists());
+        let Some(path) = found else {
+            return Ok(());
+        };
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let mgr = self.get_or_create_segment_manager(table);
-        if mgr.has_segment(segment_id) {
-            return Ok(());
-        }
         let volume = Arc::new(read_volume_from_disk(&path)?);
         let Some((min_row_id, max_row_id)) = volume.id_bounds() else {
             return Ok(());
