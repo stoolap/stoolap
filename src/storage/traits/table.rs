@@ -822,12 +822,6 @@ pub trait Table: Send + Sync {
         CommitCut::every()
     }
 
-    /// The cut this table's transaction, a snapshot begun at `begin_seq`,
-    /// reads the volumes by in its current statement
-    fn snapshot_cut(&self, begin_seq: i64) -> CommitCut {
-        CommitCut::through(begin_seq)
-    }
-
     /// The publish epoch while the shared indexes hold the committed keys
     /// this handle sees: `publish_epoch_if_quiet` when `sees_newest` holds.
     /// The transaction's own writes are the caller's to merge. A probe made

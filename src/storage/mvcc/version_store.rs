@@ -899,12 +899,6 @@ pub trait VisibilityChecker: Send + Sync {
     fn commit_cut(&self) -> CommitCut {
         CommitCut::every()
     }
-
-    /// The cut a snapshot transaction begun at `begin_seq` reads its cold
-    /// rows by in its current statement
-    fn snapshot_cut(&self, _txn_id: i64, begin_seq: i64) -> CommitCut {
-        self.commit_cut().held_to(begin_seq)
-    }
 }
 
 /// The delete a returned version carries: one `reader` does not see is no
@@ -4711,15 +4705,6 @@ impl VersionStore {
         self.visibility_checker
             .as_ref()
             .map_or_else(CommitCut::every, |checker| checker.commit_cut())
-    }
-
-    /// The cut `txn_id`, a snapshot begun at `begin_seq`, reads its cold rows
-    /// by in its current statement
-    pub fn snapshot_cut(&self, txn_id: i64, begin_seq: i64) -> CommitCut {
-        self.visibility_checker.as_ref().map_or_else(
-            || CommitCut::through(begin_seq),
-            |checker| checker.snapshot_cut(txn_id, begin_seq),
-        )
     }
 
     /// Notes, before a commit changes an index entry, that it does

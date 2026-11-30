@@ -499,17 +499,9 @@ impl Executor {
         if self.statement_gate.try_write().is_none() {
             crate::test_failpoints::statement_gate_blocked();
         }
-        let gate = StatementGate::Exclusive {
+        StatementGate::Exclusive {
             _write: self.statement_gate.write(),
-        };
-        // A new statement of an open snapshot transaction takes its own cut
-        let registry = self.engine.registry_ref();
-        if registry.holds_statement_cuts()
-            && let Some(txn_id) = self.active_txn_id()
-        {
-            registry.begin_statement(txn_id);
         }
-        gate
     }
 
     /// The shared gate, or None while an explicit transaction is open

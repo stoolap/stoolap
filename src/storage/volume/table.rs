@@ -1983,11 +1983,10 @@ impl SegmentedTable {
     /// The commits a read's tombstones count by, taken before it reads the
     /// hot store: a commit completing in between shows its rows hot, so the
     /// read sees the row in one layer. A snapshot counts those of them at or
-    /// below its sequence complete at its statement's first such read, for
-    /// the whole statement; a view decides alone
+    /// below its sequence; a view decides alone
     fn read_cut(&self) -> CommitCut {
         match self.snapshot_seq {
-            Some(seq) => self.hot.snapshot_cut(seq as i64),
+            Some(seq) => self.hot.commit_cut().held_to(seq as i64),
             None if self.view.is_some() => CommitCut::every(),
             None => self.hot.commit_cut(),
         }

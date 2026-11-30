@@ -417,45 +417,6 @@ fn a_birth_every_reader_sees_retires_and_the_shortcuts_count_the_volume() {
     );
 }
 
-/// Seventeen rows of one volume, ids 201 to 217, more than one batch of
-/// an IN list read up to a LIMIT
-fn seventeen_born_rows() -> Vec<(i64, Row)> {
-    (201..=217)
-        .map(|id| {
-            let values = vec![Value::Integer(id), Value::Integer(7), Value::Integer(id)];
-            (id, Row::from_values(values))
-        })
-        .collect()
-}
-
-#[test]
-fn a_snapshot_statement_reads_every_batch_of_an_in_list_by_one_state() {
-    let db = Database::open("memory://born_volume_in_list_batches").unwrap();
-    setup(&db);
-    let stage = db
-        .engine()
-        .stage_born_volume_for_test("t", &seventeen_born_rows())
-        .unwrap();
-    let reader = db.clone();
-    reader
-        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
-        .unwrap();
-    let (other, done) = (db.clone(), Rc::new(Cell::new(false)));
-    let flag = Rc::clone(&done);
-    stoolap::test_failpoints::after_segment_row_hot_checked(move || {
-        other.engine().complete_born_volume_for_test(stage);
-        flag.set(true);
-    });
-    let ids: Vec<String> = (201..=217).map(|id| id.to_string()).collect();
-    let sql = format!("SELECT id FROM t WHERE id IN ({}) LIMIT 2", ids.join(", "));
-    let seen = answer(&reader, &sql);
-    assert!(done.get(), "the read took no sealed lookup by id");
-    assert!(seen.is_empty(), "one statement read two states: {seen:?}");
-    // The next statement counts the commit, complete now, as hot rows are
-    assert_eq!(answer(&reader, &sql).len(), 2);
-    reader.execute("COMMIT", ()).unwrap();
-}
-
 #[test]
 fn a_fetch_by_ids_reads_a_volume_compaction_dropped_through_its_capture() {
     use stoolap::storage::traits::Engine;
