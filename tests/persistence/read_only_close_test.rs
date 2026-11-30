@@ -108,3 +108,84 @@ fn close_after_reads_only_leaves_the_files_unchanged() {
     );
     db.close().unwrap();
 }
+
+#[test]
+fn close_keeps_an_id_counter_raised_without_a_log_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}", dir.path().display());
+
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE a (id INTEGER PRIMARY KEY AUTO_INCREMENT, v TEXT)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO a (v) VALUES ('x')", ()).unwrap();
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    db.execute("BEGIN", ()).unwrap();
+    db.execute("SAVEPOINT s", ()).unwrap();
+    db.execute("INSERT INTO a (v) VALUES ('y')", ()).unwrap();
+    db.execute("ROLLBACK TO SAVEPOINT s", ()).unwrap();
+    db.execute("COMMIT", ()).unwrap();
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    db.execute("INSERT INTO a (v) VALUES ('z')", ()).unwrap();
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT id FROM a WHERE v = 'z'", ())
+            .unwrap(),
+        3,
+        "the id the rolled-back insert took was given again after reopen"
+    );
+    db.close().unwrap();
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn close_waits_for_a_commit_in_flight() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use stoolap::test_failpoints as fp;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}", dir.path().display());
+
+    let db = Database::open(&dsn).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", ())
+        .unwrap();
+    for i in 1..=50 {
+        db.execute("INSERT INTO t VALUES ($1, 'v')", (i,)).unwrap();
+    }
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    let other = db.clone();
+    let (counted, reached) = mpsc::channel();
+    let deleter = std::thread::spawn(move || {
+        fp::after_commit_counted(move || {
+            counted.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        other.execute("DELETE FROM t WHERE id = 7", ())
+    });
+    reached
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the commit holds the seal fence");
+    db.close().unwrap();
+    let deleted = deleter.join().unwrap();
+    assert!(
+        deleted.is_ok(),
+        "a commit in flight at close failed: {deleted:?}"
+    );
+
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT COUNT(*) FROM t WHERE id = 7", ())
+            .unwrap(),
+        0,
+        "a delete committed while the database closed came back"
+    );
+    db.close().unwrap();
+}
