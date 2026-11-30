@@ -377,6 +377,14 @@ struct LiveView {
     base: i64,
 }
 
+/// What a snapshot transaction reads: the commits complete when it took its
+/// cut, registered as live view `view` until the transaction ends
+struct SnapshotCut {
+    view: u64,
+    base: i64,
+    cut: CommitCut,
+}
+
 /// The memory of a statement view. Its leases are the [`StatementView`]
 /// handles out; one memory is taken again only once no `Arc` of it is left
 /// but the caller's, which the last lease keeps until it has unregistered
@@ -507,16 +515,6 @@ impl CommitCut {
         }
     }
 
-    /// `self`, a cut of now, held to the commits at or below `seq`: a
-    /// snapshot's read counts those complete when it reads, as its hot
-    /// versions do
-    pub fn held_to(mut self, seq: i64) -> Self {
-        self.floor = self.floor.min(seq);
-        self.seq = self.seq.min(seq);
-        self.in_flight.retain(|&mut commit| commit <= seq);
-        self
-    }
-
     /// Whether the commit with `commit_seq` was complete at the cut
     #[inline(always)]
     pub fn sees(&self, commit_seq: i64) -> bool {
@@ -553,11 +551,7 @@ impl Drop for StatementView {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::last_view_lease_released();
         let registry = &self.state.registry;
-        let mut txns = registry.transactions.lock();
-        if let Some(position) = txns.views.iter().position(|view| view.id == self.state.id) {
-            txns.views.swap_remove(position);
-            registry.live_views.fetch_sub(1, Ordering::Release);
-        }
+        registry.remove_view(&mut registry.transactions.lock(), self.state.id);
     }
 }
 
@@ -576,6 +570,13 @@ pub struct TransactionRegistry {
     /// For SNAPSHOT ISOLATION: txn_id -> commit_seq.
     /// GC removes old entries when commit_seq < min_active_begin_seq.
     snapshot_seqs: Mutex<I64Map<i64>>,
+
+    /// The cut each snapshot transaction reads; taken under the transactions
+    /// lock, never locked while that lock is held
+    snapshots: Mutex<I64Map<SnapshotCut>>,
+
+    /// Entries in `snapshots`: none skips the lookup
+    snapshot_count: AtomicUsize,
 
     /// Last assigned transaction ID (after begin_transaction, equals txn_id).
     next_txn_id: AtomicI64,
@@ -689,6 +690,8 @@ impl TransactionRegistry {
         Self {
             transactions: Mutex::new(TxnTable::with_capacity(capacity)),
             snapshot_seqs: Mutex::new(I64Map::new()),
+            snapshots: Mutex::new(I64Map::new()),
+            snapshot_count: AtomicUsize::new(0),
             next_txn_id: AtomicI64::new(0),
             next_sequence: AtomicI64::new(0),
             global_isolation_level: AtomicU8::new(0),
@@ -801,13 +804,35 @@ impl TransactionRegistry {
         Self::u8_to_isolation(self.global_isolation_level.load(Ordering::Acquire))
     }
 
-    /// Sets the isolation level for a specific transaction.
+    /// Sets the isolation level for a specific transaction. One turning to
+    /// snapshot isolation reads the commits complete now; one already reading
+    /// a snapshot keeps it
     pub fn set_transaction_isolation_level(&self, txn_id: i64, level: IsolationLevel) {
-        let mut map = self.isolation_overrides.lock();
-        let is_new = !map.contains_key(txn_id);
-        map.insert(txn_id, Self::isolation_to_u8(level));
-        if is_new {
-            self.override_count.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut map = self.isolation_overrides.lock();
+            let is_new = !map.contains_key(txn_id);
+            map.insert(txn_id, Self::isolation_to_u8(level));
+            if is_new {
+                self.override_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if level != IsolationLevel::SnapshotIsolation {
+            if let Some(view) = self.release_snapshot(txn_id) {
+                self.remove_view(&mut self.transactions.lock(), view);
+            }
+            return;
+        }
+        if self.needs_snapshot_isolation(txn_id) {
+            return;
+        }
+        let cut = {
+            let mut txns = self.transactions.lock();
+            txns.get(txn_id)
+                .is_some_and(|state| state.is_active_or_committing())
+                .then(|| self.take_snapshot_cut(&mut txns))
+        };
+        if let Some(cut) = cut {
+            self.hold_snapshot(txn_id, cut);
         }
     }
 
@@ -833,43 +858,74 @@ impl TransactionRegistry {
         self.get_global_isolation_level()
     }
 
-    /// Checks if snapshot isolation is needed for a transaction.
+    /// Whether `txn_id` reads a snapshot
     #[inline(always)]
     fn needs_snapshot_isolation(&self, txn_id: i64) -> bool {
-        let global = self.global_isolation_level.load(Ordering::Relaxed);
-        if global == 1 {
-            return true;
-        }
-        if self.override_count.load(Ordering::Relaxed) > 0
-            && let Some(&level) = self.isolation_overrides.lock().get(txn_id)
-        {
-            return level == 1;
-        }
-        false
+        self.snapshot_count.load(Ordering::Acquire) > 0
+            && self.snapshots.lock().contains_key(txn_id)
     }
 
-    /// The minimum begin_seq among active snapshot isolation transactions,
-    /// None with none, for a caller holding the lock
-    fn min_snapshot_begin(&self, transactions: &TxnTable) -> Option<i64> {
-        let global = self.global_isolation_level.load(Ordering::Relaxed);
-        if global == 1 {
-            return transactions
-                .values()
-                .filter(|s| s.is_active_or_committing())
-                .map(|s| s.begin_seq())
-                .min();
+    /// The commits `txn_id` reads as a snapshot, None when it reads committed
+    pub fn snapshot_cut(&self, txn_id: i64) -> Option<CommitCut> {
+        if self.snapshot_count.load(Ordering::Acquire) == 0 {
+            return None;
         }
+        self.snapshots
+            .lock()
+            .get(txn_id)
+            .map(|snapshot| snapshot.cut.clone())
+    }
 
-        if self.override_count.load(Ordering::Relaxed) > 0 {
-            let overrides = self.isolation_overrides.lock();
-            return transactions
-                .iter()
-                .filter(|(id, s)| s.is_active_or_committing() && overrides.get(*id) == Some(&1))
-                .map(|(_, s)| s.begin_seq())
-                .min();
+    /// A snapshot of the commits complete now, registered as a live view so
+    /// maintenance keeps what it reads; called under the transactions lock
+    fn take_snapshot_cut(&self, txns: &mut TxnTable) -> SnapshotCut {
+        let base = self.base.load(Ordering::Acquire);
+        let seq = self.next_sequence.load(Ordering::Acquire);
+        let floor = Self::completed_through(txns, seq);
+        let view = self.add_view(txns, floor, base);
+        SnapshotCut {
+            view,
+            base,
+            cut: CommitCut {
+                floor,
+                seq,
+                in_flight: txns.committing.iter().copied().collect(),
+            },
         }
+    }
 
-        None
+    /// Makes `cut` the snapshot `txn_id` reads, outside the transactions lock
+    fn hold_snapshot(&self, txn_id: i64, cut: SnapshotCut) {
+        self.snapshots.lock().insert(txn_id, cut);
+        self.snapshot_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Takes `txn_id`'s snapshot out, before the transactions lock: the view
+    /// the caller removes under it
+    fn release_snapshot(&self, txn_id: i64) -> Option<u64> {
+        if self.snapshot_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let snapshot = self.snapshots.lock().remove(txn_id)?;
+        self.snapshot_count.fetch_sub(1, Ordering::AcqRel);
+        Some(snapshot.view)
+    }
+
+    /// Registers a live view with `floor` and `base`, under the transactions lock
+    fn add_view(&self, txns: &mut TxnTable, floor: i64, base: i64) -> u64 {
+        let id = txns.next_view_id;
+        txns.next_view_id += 1;
+        txns.views.push(LiveView { id, floor, base });
+        self.live_views.fetch_add(1, Ordering::Release);
+        id
+    }
+
+    /// Takes view `id` off the live views, under the transactions lock
+    fn remove_view(&self, txns: &mut TxnTable, id: u64) {
+        if let Some(position) = txns.views.iter().position(|view| view.id == id) {
+            txns.views.swap_remove(position);
+            self.live_views.fetch_sub(1, Ordering::Release);
+        }
     }
 
     /// The lowest id whose status slot must stay: the base, or a live view's
@@ -885,15 +941,15 @@ impl TransactionRegistry {
         self.begin_transaction_at(IsolationLevel::ReadCommitted)
     }
 
-    /// Begins a transaction at `level`. A snapshot is protected under the same
-    /// lock its sequence is taken in, the lock the oldest-snapshot query reads
-    /// under, so every publication after that sequence keeps what it reads.
+    /// Begins a transaction at `level`. A snapshot takes its cut under the
+    /// same lock its sequence is taken in, the lock commits take theirs in,
+    /// and is registered there, so maintenance keeps what it reads.
     pub fn begin_transaction_at(&self, level: IsolationLevel) -> (i64, i64) {
         if !self.accepting.load(Ordering::Acquire) {
             return (INVALID_TRANSACTION_ID, 0);
         }
 
-        let (txn_id, begin_seq) = {
+        let (txn_id, begin_seq, snapshot) = {
             let mut txns = self.transactions.lock();
             // Taken under the lock, so no id is handed out the map does not hold
             let txn_id = self.next_txn_id.fetch_add(1, Ordering::AcqRel) + 1;
@@ -916,8 +972,13 @@ impl TransactionRegistry {
             if self.status.hold(TxnStatusTable::run_of(txn_id), base_run) {
                 self.status.set(txn_id, slot_open(txn_id));
             }
-            (txn_id, begin_seq)
+            let snapshot = (level == IsolationLevel::SnapshotIsolation)
+                .then(|| self.take_snapshot_cut(&mut txns));
+            (txn_id, begin_seq, snapshot)
         };
+        if let Some(snapshot) = snapshot {
+            self.hold_snapshot(txn_id, snapshot);
+        }
         self.active_txn_count.fetch_add(1, Ordering::Relaxed);
 
         (txn_id, begin_seq)
@@ -949,8 +1010,12 @@ impl TransactionRegistry {
     /// Completes the commit process (two-phase commit).
     #[inline]
     pub fn complete_commit(&self, txn_id: i64) {
+        let snapshot = self.release_snapshot(txn_id);
         {
             let mut txns = self.transactions.lock();
+            if let Some(view) = snapshot {
+                self.remove_view(&mut txns, view);
+            }
             let seq = txns.get(txn_id).map(|e| e.commit_seq()).unwrap_or(0);
             if seq > 0 {
                 txns.uncommitting(seq);
@@ -983,9 +1048,13 @@ impl TransactionRegistry {
     /// Commits a transaction (single-phase). Its sequence is taken in the
     /// lock section that makes it visible, as `start_commit` does
     pub fn commit_transaction(&self, txn_id: i64) -> i64 {
+        let snapshot = self.release_snapshot(txn_id);
         let commit_seq;
         {
             let mut txns = self.transactions.lock();
+            if let Some(view) = snapshot {
+                self.remove_view(&mut txns, view);
+            }
             self.commits_in_flight.fetch_add(1, Ordering::AcqRel);
             commit_seq = self.next_sequence.fetch_add(1, Ordering::AcqRel) + 1;
             self.log_completion(&txns, txn_id, commit_seq);
@@ -1019,8 +1088,12 @@ impl TransactionRegistry {
         // CRITICAL: We must check if the transaction exists before inserting the aborted marker.
         // If it's not in the map, it's already committed (or invalid), and we must NOT
         // resurrect it as an aborted transaction.
+        let snapshot = self.release_snapshot(txn_id);
         let should_decrement = {
             let mut txns = self.transactions.lock();
+            if let Some(view) = snapshot {
+                self.remove_view(&mut txns, view);
+            }
             if let Some(state) = txns.get_mut(txn_id) {
                 let was_active = state.is_active_or_committing();
                 let committing =
@@ -1054,8 +1127,12 @@ impl TransactionRegistry {
             self.abort_transaction(txn_id);
             return;
         }
+        let snapshot = self.release_snapshot(txn_id);
         let was_active = {
             let mut txns = self.transactions.lock();
+            if let Some(view) = snapshot {
+                self.remove_view(&mut txns, view);
+            }
             let was_active = txns
                 .remove(txn_id)
                 .is_some_and(|state| state.is_active_or_committing());
@@ -1157,14 +1234,14 @@ impl TransactionRegistry {
             return true;
         }
 
-        // FAST PATH 3: Check isolation level
-        let needs_snapshot = self.needs_snapshot_isolation(viewer_txn_id);
-
-        if needs_snapshot {
-            self.is_visible_snapshot(version_txn_id, viewer_txn_id)
-        } else {
-            self.check_committed(version_txn_id)
+        if self.snapshot_count.load(Ordering::Acquire) > 0 {
+            let snapshots = self.snapshots.lock();
+            if let Some(snapshot) = snapshots.get(viewer_txn_id) {
+                return self
+                    .is_visible_from(version_txn_id, snapshot.base, |seq| snapshot.cut.sees(seq));
+            }
         }
+        self.check_committed(version_txn_id)
     }
 
     /// Checks if a transaction is committed (READ COMMITTED visibility).
@@ -1205,69 +1282,6 @@ impl TransactionRegistry {
         self.check_committed(version_txn_id)
     }
 
-    /// Snapshot isolation visibility check.
-    ///
-    /// Avoids nested locking by releasing transactions lock before acquiring snapshot_seqs.
-    #[cold]
-    #[inline(never)]
-    fn is_visible_snapshot(&self, version_txn_id: i64, viewer_txn_id: i64) -> bool {
-        // First lock: get transaction states
-        let (version_state, viewer_begin_seq) = {
-            let txns = self.transactions.lock();
-
-            // Get viewer's begin_seq (must be active to be viewing)
-            let viewer_begin_seq = match txns.get(viewer_txn_id) {
-                Some(state) if state.is_active_or_committing() => state.begin_seq(),
-                _ => {
-                    // Viewer not active - this is unusual but handle gracefully
-                    drop(txns);
-                    // For a committed viewer, use current sequence as begin_seq
-                    // (they can see everything committed before they finished)
-                    return self.check_committed(version_txn_id);
-                }
-            };
-
-            // Get version's state
-            let version_state = txns.get(version_txn_id).copied();
-
-            (version_state, viewer_begin_seq)
-        };
-        // transactions lock released here
-
-        // Check version state
-        match version_state {
-            Some(state) => {
-                if state.is_aborted() {
-                    return false; // Aborted = never visible
-                }
-                // Active or Committing = not visible to others
-                false
-            }
-            None => {
-                // Not in transactions map - either committed or invalid
-                let next = self.next_txn_id.load(Ordering::Acquire);
-                if version_txn_id <= 0 || version_txn_id > next {
-                    return false; // Invalid txn_id
-                }
-
-                // Second lock: get commit_seq (only if needed)
-                let commit_seq = self.snapshot_seqs.lock().get(version_txn_id).copied();
-
-                // Committed - check commit_seq against viewer's begin_seq
-                if let Some(commit_seq) = commit_seq {
-                    return commit_seq <= viewer_begin_seq;
-                }
-
-                // Not in snapshot_seqs = old committed (GC'd)
-                // GC only removes when commit_seq < min_active_begin_seq
-                // Since viewer is active, viewer_begin_seq >= min_active_begin_seq
-                // So if GC'd, commit_seq < min_active_begin_seq <= viewer_begin_seq
-                // Therefore visible
-                true
-            }
-        }
-    }
-
     /// Gets the commit sequence for a transaction.
     #[cfg(test)]
     pub fn get_commit_sequence(&self, txn_id: i64) -> Option<i64> {
@@ -1290,15 +1304,6 @@ impl TransactionRegistry {
         }
 
         None
-    }
-
-    /// Gets the begin sequence for an active transaction.
-    pub fn get_transaction_begin_sequence(&self, txn_id: i64) -> i64 {
-        self.transactions
-            .lock()
-            .get(txn_id)
-            .map(|e| e.begin_seq())
-            .unwrap_or(0)
     }
 
     /// Gets the commit sequence for a transaction that is currently committing.
@@ -1490,14 +1495,14 @@ impl TransactionRegistry {
     pub fn capture_view_reusing(self: &Arc<Self>, spare: Option<Arc<ViewState>>) -> StatementView {
         let mut spare = spare.filter(|state| Arc::ptr_eq(&state.registry, self));
         let mut txns = self.transactions.lock();
-        let id = txns.next_view_id;
-        txns.next_view_id += 1;
         let base = self.base.load(Ordering::Acquire);
         let seq = self.next_sequence.load(Ordering::Acquire);
         // Both move only under this lock, so the view orders with each truncate or drop
         let destructions = self.destruction_epoch.load(Ordering::Acquire);
         let destroying = self.destructions_active.load(Ordering::Acquire) > 0;
-        let (floor, fresh) = match spare.as_mut().and_then(Arc::get_mut) {
+        let floor = Self::completed_through(&txns, seq);
+        let id = self.add_view(&mut txns, floor, base);
+        let fresh = match spare.as_mut().and_then(Arc::get_mut) {
             Some(state) => {
                 state.id = id;
                 state.seq = seq;
@@ -1507,17 +1512,10 @@ impl TransactionRegistry {
                 state.in_flight.clear();
                 state.in_flight.extend(txns.committing.iter().copied());
                 *state.leases.get_mut() = 1;
-                let floor = state.in_flight.iter().min().map_or(seq, |&s| s - 1);
-                (floor, None)
+                None
             }
-            None => {
-                let in_flight: SmallVec<[i64; 4]> = txns.committing.iter().copied().collect();
-                let floor = in_flight.iter().min().map_or(seq, |&s| s - 1);
-                (floor, Some(in_flight))
-            }
+            None => Some(txns.committing.iter().copied().collect()),
         };
-        txns.views.push(LiveView { id, floor, base });
-        self.live_views.fetch_add(1, Ordering::Release);
         drop(txns);
         let state = match (spare, fresh) {
             (Some(state), None) => state,
@@ -1540,25 +1538,18 @@ impl TransactionRegistry {
     /// Removals act only on what they classified before reading it
     pub fn maintenance_limit(&self) -> i64 {
         let txns = self.transactions.lock();
-        let snapshot = self.min_snapshot_begin(&txns);
         let completed = Self::completed_through(&txns, self.next_sequence.load(Ordering::Acquire));
         let views = txns.views.iter().map(|view| view.floor).min();
         drop(txns);
-        let limit = views.map_or(completed, |floor| floor.min(completed)) + 1;
-        snapshot.map_or(limit, |begin| begin.min(limit))
+        views.map_or(completed, |floor| floor.min(completed)) + 1
     }
 
     /// Every commit at or below the returned sequence is seen by every open
-    /// snapshot and live view; None with neither. It says nothing about
-    /// commits still in flight: a caller classifies by state first
+    /// snapshot and live view, a snapshot being one; None with none. It says
+    /// nothing about commits still in flight: a caller classifies by state first
     pub fn min_reader_seq(&self) -> Option<i64> {
         let txns = self.transactions.lock();
-        let snapshot = self.min_snapshot_begin(&txns);
-        let views = txns.views.iter().map(|view| view.floor).min();
-        match (snapshot, views) {
-            (Some(begin), Some(floor)) => Some(begin.min(floor)),
-            (begin, floor) => begin.or(floor),
-        }
+        txns.views.iter().map(|view| view.floor).min()
     }
 
     /// Whether `version_txn_id`'s version is visible to a statement of
@@ -1573,30 +1564,37 @@ impl TransactionRegistry {
         if version_txn_id == viewer_txn_id || version_txn_id == RECOVERY_TRANSACTION_ID {
             return true;
         }
+        self.is_visible_from(version_txn_id, view.state.base, |seq| view.sees_commit(seq))
+    }
+
+    /// Whether another transaction's version is visible to a reader whose
+    /// view was taken at `base` and sees the commits `sees` accepts
+    #[inline(always)]
+    fn is_visible_from(&self, version_txn_id: i64, base: i64, sees: impl Fn(i64) -> bool) -> bool {
         if version_txn_id <= 0 {
             return false;
         }
         // Finished before the view was taken: committed or aborted for good
-        if version_txn_id < view.state.base {
+        if version_txn_id < base {
             return self.check_committed(version_txn_id);
         }
         match self.status.get(version_txn_id) {
-            Some(slot) if slot > 0 => return view.sees_commit(slot),
+            Some(slot) if slot > 0 => return sees(slot),
             // Open, published, committing or aborted: a commit completing
             // after this read completed after the view was taken
             Some(slot) if slot < 0 => return false,
             _ => {}
         }
-        self.is_visible_at_locked(version_txn_id, view)
+        self.is_visible_from_locked(version_txn_id, &sees)
     }
 
-    /// [`Self::is_visible_at`] for an id the status table holds no slot for
+    /// [`Self::is_visible_from`] for an id the status table holds no slot for
     #[cold]
     #[inline(never)]
-    fn is_visible_at_locked(&self, version_txn_id: i64, view: &StatementView) -> bool {
+    fn is_visible_from_locked(&self, version_txn_id: i64, sees: &dyn Fn(i64) -> bool) -> bool {
         let txns = self.transactions.lock();
         match self.status.get(version_txn_id) {
-            Some(slot) if slot > 0 => return view.sees_commit(slot),
+            Some(slot) if slot > 0 => return sees(slot),
             Some(slot) if slot < 0 => return false,
             _ => {}
         }
@@ -1604,7 +1602,7 @@ impl TransactionRegistry {
             return false;
         }
         match txns.slotless.get(version_txn_id) {
-            Some(&seq) => view.sees_commit(seq),
+            Some(&seq) => sees(seq),
             None => {
                 debug_assert!(
                     false,
@@ -2063,7 +2061,7 @@ mod tests {
         let (txn1, _) = registry.begin_transaction();
         registry.commit_transaction(txn1);
 
-        let (txn2, _) = registry.begin_transaction();
+        let (txn2, _) = registry.begin_transaction_at(IsolationLevel::SnapshotIsolation);
 
         // txn1 committed before txn2 began - visible
         assert!(registry.is_visible(txn1, txn2));
@@ -2890,5 +2888,38 @@ mod tests {
             "a commit at {x_seq} was taken as before {}",
             x_seq - 1
         );
+    }
+
+    #[test]
+    fn a_snapshot_never_sees_a_commit_in_flight_at_its_begin() {
+        let registry = Arc::new(TransactionRegistry::new());
+        let (a, _) = registry.begin_transaction();
+        let a_seq = registry.start_commit(a);
+        let (b, _) = registry.begin_transaction();
+        registry.commit_transaction(b);
+        let (reader, _) = registry.begin_transaction_at(IsolationLevel::SnapshotIsolation);
+        assert!(!registry.is_visible(a, reader), "a is in flight");
+        assert!(
+            registry.is_visible(b, reader),
+            "b completed before the begin"
+        );
+        registry.complete_commit(a);
+        assert!(
+            !registry.is_visible(a, reader),
+            "a completed after the begin"
+        );
+        assert!(
+            registry.maintenance_limit() <= a_seq,
+            "maintenance may act on a commit the snapshot does not see"
+        );
+        assert!(registry.min_reader_seq().is_some_and(|seq| seq < a_seq));
+        registry.run_gc();
+        assert!(
+            !registry.is_visible(a, reader),
+            "run_gc forgot a's sequence"
+        );
+        assert!(registry.is_visible(b, reader));
+        let (later, _) = registry.begin_transaction_at(IsolationLevel::SnapshotIsolation);
+        assert!(registry.is_visible(a, later));
     }
 }

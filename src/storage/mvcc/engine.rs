@@ -10915,9 +10915,8 @@ impl TransactionEngineOperations for EngineOperations {
         // A persistent database may seal rows at any moment, so its tables
         // always go through the segment-aware wrapper, even before the first
         // seal. Elsewhere the wrapper is only needed once segments exist.
-        // For snapshot isolation transactions, pass the begin_seq so
-        // tombstone filtering respects the snapshot's point-in-time view of
-        // cold data.
+        // A snapshot transaction's handle counts tombstones and born volumes
+        // by the cut it took as it began, the one its hot versions are read by.
         let mgr = if self.persistence.is_some() {
             get_or_create_segment_manager(
                 &self.segment_managers,
@@ -10945,17 +10944,15 @@ impl TransactionEngineOperations for EngineOperations {
         mgr.check_schema_generation(schema_generation)?;
         // A read through a statement view is read committed's, whatever the
         // engine's default: the view, not a begin point, decides what it sees
-        let snapshot_seq = (table_use != TableUse::KeyCheck
-            && view.is_none()
-            && self.registry.get_isolation_level(txn_id)
-                == crate::IsolationLevel::SnapshotIsolation)
-            .then(|| self.registry.get_transaction_begin_sequence(txn_id) as u64);
+        let snapshot = (table_use != TableUse::KeyCheck && view.is_none())
+            .then(|| self.registry.snapshot_cut(txn_id))
+            .flatten();
         // The wrapper admits every statement; the hot table it owns does not
         Ok(Box::new(
             crate::storage::volume::table::SegmentedTable::from_captured_schema(
                 Box::new(table),
                 mgr,
-                snapshot_seq,
+                snapshot,
                 schema_generation,
             )
             .with_txn_gate(gate.cloned())

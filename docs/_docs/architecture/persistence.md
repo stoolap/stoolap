@@ -120,7 +120,7 @@ The background checkpoint thread periodically seals hot buffer rows into cold se
 
 On clean shutdown, a force checkpoint seals ALL remaining hot rows regardless of threshold. A session that wrote nothing since the last checkpoint, or since an open whose log held only the catalog, skips it: once the commits in flight have finished, no hot row, no WAL record, no moved AUTO_INCREMENT counter and no manifest is pending, so the close leaves every file as it is.
 
-When snapshot isolation transactions are active, seal uses a cutoff filter: only rows committed before the earliest snapshot's `begin_seq` are sealed. Rows committed after stay in the hot buffer where MVCC visibility handles them correctly. This allows seal and compaction to proceed during long-running snapshot transactions instead of being blocked entirely.
+When snapshot isolation transactions are active, seal uses a cutoff filter: only rows of commits that every open snapshot sees are sealed. Rows of other commits stay in the hot buffer where MVCC visibility handles them correctly. This allows seal and compaction to proceed during long-running snapshot transactions instead of being blocked entirely.
 
 ### Per-Volume Skip Sets (Deduplication)
 
@@ -143,7 +143,7 @@ When a cold row is deleted or updated, a versioned tombstone is recorded as a `(
 
 - **Per-transaction pending**: Tracked on the segment manager, applied at commit with the transaction's commit sequence
 - **Committed tombstones**: Stored in the manifest (V8 format, with a CRC-32C; V6 and V7 manifests still read), persisted atomically
-- **Snapshot isolation**: A snapshot transaction at `begin_seq=N` only sees tombstones with `commit_seq <= N`. Newer tombstones are invisible, so the original cold row remains visible to the older snapshot. Auto-commit transactions see all tombstones.
+- **Snapshot isolation**: A snapshot transaction sees a tombstone only when its commit was complete as the snapshot began, the same commits whose hot rows it sees. Other tombstones are invisible, so the original cold row remains visible to the older snapshot. Auto-commit transactions see all tombstones.
 - **Cleared after compaction**: Rows are physically removed from the merged volume
 - **Cleared after seal**: When sealed row_ids overlap with existing tombstones, those tombstones are removed (the new volume is authoritative)
 
@@ -165,7 +165,7 @@ The compaction process:
 5. Atomically register all new volumes and remove old ones (no visibility gap)
 6. Clear tombstones for row_ids in the merged volumes
 7. Persist manifest before deleting old volume files (crash safety)
-8. Cutoff-filtered during snapshot isolation: only rows committed before the earliest snapshot's begin_seq are compacted. Post-snapshot tombstones are preserved. Volume seal_seq metadata tracks when each volume was created for compaction eligibility
+8. Cutoff-filtered during snapshot isolation: only rows of commits every open snapshot sees are compacted. Tombstones of other commits are preserved. Volume seal_seq metadata tracks when each volume was created for compaction eligibility
 
 ### What Volumes Optimize
 

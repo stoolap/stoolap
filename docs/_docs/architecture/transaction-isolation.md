@@ -52,7 +52,7 @@ This setting affects:
 
 The setting belongs to the connection (one `Database` handle). Another handle on the same database, including one from `db.clone()` or from opening the same DSN again, keeps its own level. `db.set_default_isolation_level(...)` sets the same value as `SET isolation_level`. A connection that never sets a level runs at READ COMMITTED.
 
-Inside an open transaction, `SET isolation_level` changes that transaction's level instead.
+Inside an open transaction, `SET isolation_level` changes that transaction's level instead. A READ COMMITTED transaction set to SNAPSHOT reads, from then on, the commits that were complete at that `SET`; a transaction that already reads a snapshot keeps it.
 
 ### Transaction-specific Isolation Level
 
@@ -123,8 +123,8 @@ In READ COMMITTED mode (the default):
 
 In SNAPSHOT mode:
 - A transaction sees its own uncommitted changes
-- A transaction sees only changes that were committed before the transaction started
-- Changes committed by other transactions after this transaction started are not visible
+- A transaction sees exactly the changes of the commits that were complete when it started
+- A commit still in progress when the transaction started stays invisible for the whole transaction, even after it completes; so do commits made after it started
 
 ## Transaction Operations
 

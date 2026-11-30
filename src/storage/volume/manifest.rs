@@ -289,7 +289,7 @@ pub struct SegmentMeta {
     /// WAL LSN at which this segment was created (for recovery).
     pub creation_lsn: u64,
     /// Commit sequence at which this volume was sealed. Used to gate compaction:
-    /// volumes with seal_seq > min_snapshot_begin_seq are not compacted.
+    /// volumes sealed past what every open snapshot and view sees are not compacted.
     /// Old volumes (pre-tracking) have seal_seq=0, treated as "always safe".
     pub seal_seq: u64,
     /// Schema version when this segment was created. Used with dropped_columns
@@ -1921,8 +1921,8 @@ pub struct SegmentManager {
     /// Built from manifest tombstones on startup, updated at commit time.
     /// Wrapped in Arc for cheap O(1) reads — most callers only need to check
     /// membership, not mutate. Writers swap the Arc on mutation.
-    /// The commit_seq enables snapshot isolation: a snapshot at begin_seq=N
-    /// only sees tombstones with commit_seq <= N.
+    /// The commit_seq enables snapshot isolation: a snapshot sees a tombstone
+    /// only when its commit was complete as the snapshot began.
     tombstones: RwLock<Arc<KeyMap<i64, u64>>>,
     /// Per-transaction pending tombstones: txn_id → list of cold row_ids to tombstone.
     /// Applied to the shared tombstone set on commit, discarded on rollback.

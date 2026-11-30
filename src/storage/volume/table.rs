@@ -929,11 +929,10 @@ pub struct SegmentedTable {
     hot: Box<dyn Table>,
     /// Segment manager (shared, engine-owned): segments, tombstones, manifest
     segment_mgr: Arc<SegmentManager>,
-    /// Snapshot sequence for snapshot isolation transactions.
-    /// If Some(seq), only tombstones with commit_seq <= seq are visible,
-    /// preserving the snapshot's point-in-time view of cold data.
-    /// None for auto-commit transactions (all tombstones visible).
-    snapshot_seq: Option<u64>,
+    /// The commits a snapshot transaction reads, taken as it began: a
+    /// tombstone or a born volume counts only when the cut sees its commit.
+    /// None for a read committed handle
+    snapshot: Option<CommitCut>,
     /// The statement view this handle's reads are held to, the same one its
     /// hot table reads through: a tombstone counts only when it sees the commit
     view: Option<StatementView>,
@@ -1264,27 +1263,26 @@ impl SegmentedTable {
         Self::from_captured_schema(hot, segment_mgr, None, schema_generation)
     }
 
-    /// Create a segmented table with a snapshot sequence for snapshot isolation.
-    /// Only tombstones with commit_seq <= snapshot_seq are visible to this table.
-    pub fn with_snapshot_seq(
+    /// Create a segmented table read by a snapshot whose commits are `cut`
+    pub fn with_snapshot(
         hot: Box<dyn Table>,
         segment_mgr: Arc<SegmentManager>,
-        snapshot_seq: u64,
+        cut: CommitCut,
     ) -> Self {
         let schema_generation = segment_mgr.schema_generation();
-        Self::from_captured_schema(hot, segment_mgr, Some(snapshot_seq), schema_generation)
+        Self::from_captured_schema(hot, segment_mgr, Some(cut), schema_generation)
     }
 
     pub(crate) fn from_captured_schema(
         hot: Box<dyn Table>,
         segment_mgr: Arc<SegmentManager>,
-        snapshot_seq: Option<u64>,
+        snapshot: Option<CommitCut>,
         schema_generation: u64,
     ) -> Self {
         Self {
             hot,
             segment_mgr,
-            snapshot_seq,
+            snapshot,
             view: None,
             schema_generation,
             gate: None,
@@ -1323,7 +1321,7 @@ impl SegmentedTable {
     /// ones: under a snapshot or a statement view
     #[inline]
     fn reads_back_in_time(&self) -> bool {
-        self.snapshot_seq.is_some() || self.view.is_some()
+        self.snapshot.is_some() || self.view.is_some()
     }
 
     /// Whether the hot store's index on `column`, the one its bounds read,
@@ -1372,7 +1370,7 @@ impl SegmentedTable {
     /// the sealed reads would tear the answer. Under a view, only while the
     /// view sees every commit the table published. None stands down
     fn read_newest<T>(&self, read: impl FnOnce() -> Result<Option<T>>) -> Result<Option<T>> {
-        if self.snapshot_seq.is_some() {
+        if self.snapshot.is_some() {
             return Ok(None);
         }
         let Some(epoch) = self.hot.publish_epoch_if_quiet() else {
@@ -1399,7 +1397,7 @@ impl SegmentedTable {
         Self {
             segment_mgr: Arc::new(SegmentManager::new("", None)),
             hot,
-            snapshot_seq: None,
+            snapshot: None,
             view: None,
             schema_generation: 0,
             gate: None,
@@ -1585,7 +1583,7 @@ impl SegmentedTable {
         with_null: bool,
         deadline: Deadline,
     ) -> Result<Option<ValueSet>> {
-        if self.snapshot_seq.is_some() || self.segment_mgr.seal_overlap() > 0 {
+        if self.snapshot.is_some() || self.segment_mgr.seal_overlap() > 0 {
             return Ok(None);
         }
         #[cfg(feature = "test-failpoints")]
@@ -1982,11 +1980,11 @@ impl SegmentedTable {
 
     /// The commits a read's tombstones count by, taken before it reads the
     /// hot store: a commit completing in between shows its rows hot, so the
-    /// read sees the row in one layer. A snapshot counts those of them at or
-    /// below its sequence; a view decides alone
+    /// read sees the row in one layer. A snapshot counts the commits its hot
+    /// versions are read by, those complete as it began; a view decides alone
     fn read_cut(&self) -> CommitCut {
-        match self.snapshot_seq {
-            Some(seq) => self.hot.commit_cut().held_to(seq as i64),
+        match &self.snapshot {
+            Some(cut) => cut.clone(),
             None if self.view.is_some() => CommitCut::every(),
             None => self.hot.commit_cut(),
         }
@@ -1995,8 +1993,7 @@ impl SegmentedTable {
     /// The cut that counts every published tombstone this handle's snapshot
     /// sees, for a read no hot read pairs with
     fn published_cut(&self) -> CommitCut {
-        self.snapshot_seq
-            .map_or_else(CommitCut::every, |seq| CommitCut::through(seq as i64))
+        self.snapshot.clone().unwrap_or_else(CommitCut::every)
     }
 
     /// Whether a tombstone hides its sealed row from this handle: its
@@ -2986,7 +2983,7 @@ impl SegmentedTable {
     /// The committed tombstones a round that stood read, when this handle
     /// reads them with no snapshot filter and its cut counted every one
     fn unfiltered_tombstones(&self, held: &HeldRound<'_>) -> Option<Arc<KeyMap<i64, u64>>> {
-        if self.snapshot_seq.is_some() || !held.whole {
+        if self.snapshot.is_some() || !held.whole {
             return None;
         }
         held.snap.as_ref().map(|snap| Arc::clone(&snap.tombstones))
@@ -3687,7 +3684,7 @@ impl SegmentedTable {
     ) -> Result<Vec<UniqueKey<'a>>> {
         use crate::core::DataType;
         if comparisons.is_empty()
-            || self.snapshot_seq.is_some()
+            || self.snapshot.is_some()
             || !self.hot.has_unique_non_pk_indexes()
         {
             return Ok(Vec::new());
@@ -7588,7 +7585,7 @@ impl Table for SegmentedTable {
         column_name: &str,
         deadline: Deadline,
     ) -> Result<Option<Vec<Value>>> {
-        if self.snapshot_seq.is_some() {
+        if self.snapshot.is_some() {
             return Ok(None);
         }
         if let Some(result) = self.unsealed(|hot| hot.get_partition_values(column_name, deadline)) {
@@ -7731,7 +7728,7 @@ impl Table for SegmentedTable {
 
         // The merge path reads the newest committed state: a snapshot, or a
         // view that misses a commit, takes the full scan + sort path
-        if self.snapshot_seq.is_some() {
+        if self.snapshot.is_some() {
             return Ok(None);
         }
 
@@ -8082,7 +8079,7 @@ impl Table for SegmentedTable {
     }
 
     fn sees_newest(&self) -> bool {
-        self.snapshot_seq.is_none() && self.hot.sees_newest()
+        self.snapshot.is_none() && self.hot.sees_newest()
     }
 
     fn count_equal_candidates(
@@ -8130,7 +8127,7 @@ impl Table for SegmentedTable {
     ) -> Result<Option<RowVec>> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::note_read("seg.scan_top_k");
-        if self.snapshot_seq.is_some() {
+        if self.snapshot.is_some() {
             return Ok(None);
         }
         // Without volumes the hot store answers alone, from its index or not
@@ -8645,7 +8642,7 @@ impl Table for SegmentedTable {
         scratch: &mut crate::storage::traits::ProbeScratch,
     ) -> Result<Option<crate::storage::traits::CappedEqual>> {
         use crate::storage::traits::CappedEqual;
-        if self.snapshot_seq.is_some()
+        if self.snapshot.is_some()
             || columns.is_empty()
             || !keys.len().is_multiple_of(columns.len())
         {
@@ -8761,7 +8758,7 @@ impl Table for SegmentedTable {
         max_bytes: usize,
         f: &mut dyn FnMut(&Value, GroupIds<'_>) -> Result<bool>,
     ) -> Result<Option<()>> {
-        if self.snapshot_seq.is_some() {
+        if self.snapshot.is_some() {
             return Ok(None);
         }
         // Sampled before either check below. A publication that starts and
