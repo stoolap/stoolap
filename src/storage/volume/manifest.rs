@@ -253,7 +253,10 @@ impl ColdSnapshot {
 
 // Manifest file magic: "STMF" (SToolap ManiFest)
 const MANIFEST_MAGIC: [u8; 4] = *b"STMF";
-const MANIFEST_VERSION: u32 = 8;
+const MANIFEST_VERSION: u32 = 9;
+/// The last version without the log position the segments reflect, still
+/// written while a table has none
+const MANIFEST_VERSION_V8: u32 = 8;
 /// The last version without file identities and with a CRC-32 IEEE, still read
 const MANIFEST_VERSION_V7: u32 = 7;
 /// The last version without dead copies, still read
@@ -266,7 +269,7 @@ const SEGMENT_ENTRY_V8: usize = SEGMENT_FIELDS_V7 + 24;
 
 /// The manifest's checksum: CRC-32C from V8, CRC-32 IEEE before
 fn manifest_crc(version: u32, payload: &[u8]) -> u32 {
-    if version >= MANIFEST_VERSION {
+    if version >= MANIFEST_VERSION_V8 {
         crc32c::crc32c(payload)
     } else {
         crc32fast::hash(payload)
@@ -328,6 +331,10 @@ pub struct TableManifest {
     /// Per segment, the identity of the V5 file it was written to (V8); an
     /// open refuses a file that is not that one
     pub identities: KeyMap<u64, super::writer::FileIdentity>,
+    /// The log position whose records, and every earlier one, the segments
+    /// reflect (V9): a replay leaves their segment effects alone. Zero when
+    /// no bulk load into volumes set it
+    pub segments_lsn: u64,
 }
 
 impl TableManifest {
@@ -342,6 +349,7 @@ impl TableManifest {
             dropped_columns: Vec::new(),
             dead_copies: KeyMap::default(),
             identities: KeyMap::default(),
+            segments_lsn: 0,
         }
     }
 
@@ -369,10 +377,15 @@ impl TableManifest {
     /// (row_id, commit_seq), to bytes (V6 format).
     pub fn serialize(&self, tombstones: &KeyMap<i64, u64>) -> io::Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(256);
+        // V9 only for a table that needs it: a build before it reads V8
+        let version = match self.segments_lsn {
+            0 => MANIFEST_VERSION_V8,
+            _ => MANIFEST_VERSION,
+        };
 
         // Header
         buf.write_all(&MANIFEST_MAGIC)?;
-        buf.write_all(&MANIFEST_VERSION.to_le_bytes())?;
+        buf.write_all(&version.to_le_bytes())?;
         buf.write_all(&self.next_segment_id.to_le_bytes())?;
         buf.write_all(&self.checkpoint_lsn.to_le_bytes())?;
 
@@ -413,7 +426,8 @@ impl TableManifest {
             .sum();
         let drops: usize = self.dropped_columns.iter().map(|(n, _)| 10 + n.len()).sum();
         let dead: usize = self.dead_copies.values().map(|p| 12 + p.len() * 4).sum();
-        buf.reserve(8 + tombstones.len() * 16 + 4 + renames + 4 + drops + 4 + dead + 4);
+        let position = if version >= MANIFEST_VERSION { 8 } else { 0 };
+        buf.reserve(8 + tombstones.len() * 16 + 4 + renames + 4 + drops + 4 + dead + position + 4);
 
         // Tombstones: (row_id, commit_seq) pairs, in no set order
         buf.write_all(&(tombstones.len() as u64).to_le_bytes())?;
@@ -452,8 +466,13 @@ impl TableManifest {
             }
         }
 
+        // The log position the segments reflect (V9)
+        if version >= MANIFEST_VERSION {
+            buf.write_all(&self.segments_lsn.to_le_bytes())?;
+        }
+
         // Trailing CRC-32C over the entire payload
-        let crc = manifest_crc(MANIFEST_VERSION, &buf);
+        let crc = manifest_crc(version, &buf);
         buf.write_all(&crc.to_le_bytes())?;
 
         Ok(buf)
@@ -526,7 +545,7 @@ impl TableManifest {
         let mut segments = Vec::with_capacity(seg_count);
         let mut identities = KeyMap::default();
         for _ in 0..seg_count {
-            let entry = if version >= MANIFEST_VERSION {
+            let entry = if version >= MANIFEST_VERSION_V8 {
                 read_u32(data, &mut pos)? as usize
             } else {
                 SEGMENT_FIELDS_V7
@@ -704,6 +723,10 @@ impl TableManifest {
                 dead_copies.insert(seg_id, positions);
             }
         }
+        let segments_lsn = match version >= MANIFEST_VERSION {
+            true => read_u64(data, &mut pos)?,
+            false => 0,
+        };
 
         Ok(StoredManifest {
             manifest: Self {
@@ -715,6 +738,7 @@ impl TableManifest {
                 dropped_columns,
                 dead_copies,
                 identities,
+                segments_lsn,
             },
             tombstones,
         })
@@ -4434,6 +4458,18 @@ impl SegmentManager {
         self.persist_manifest_only()
     }
 
+    /// The log position whose records the segments reflect; see
+    /// `TableManifest::segments_lsn`
+    pub(crate) fn segments_lsn(&self) -> u64 {
+        self.manifest.read().segments_lsn
+    }
+
+    /// Records that the segments reflect every log record through `lsn`
+    pub(crate) fn raise_segments_lsn(&self, lsn: u64) {
+        let mut manifest = self.manifest.write();
+        manifest.segments_lsn = manifest.segments_lsn.max(lsn);
+    }
+
     /// Persist only the manifest.
     pub fn persist_manifest_only(&self) -> Result<()> {
         let Some(ref vol_dir) = self.volume_dir else {
@@ -5467,6 +5503,32 @@ mod tests {
         m.remove_segments(&[1]);
         assert_eq!(m.segments.len(), 1);
         assert_eq!(m.segments[0].segment_id, 2);
+    }
+
+    #[test]
+    fn a_manifest_without_a_segments_lsn_stays_v8_and_one_with_it_is_v9() {
+        let tombstones: KeyMap<i64, u64> = KeyMap::default();
+        let mut m = TableManifest::new("t");
+        let data = m.serialize(&tombstones).unwrap();
+        assert_eq!(&data[4..8], &MANIFEST_VERSION_V8.to_le_bytes());
+        assert_eq!(
+            TableManifest::deserialize(&data)
+                .unwrap()
+                .manifest
+                .segments_lsn,
+            0
+        );
+
+        m.segments_lsn = 77;
+        let data = m.serialize(&tombstones).unwrap();
+        assert_eq!(&data[4..8], &MANIFEST_VERSION.to_le_bytes());
+        assert_eq!(
+            TableManifest::deserialize(&data)
+                .unwrap()
+                .manifest
+                .segments_lsn,
+            77
+        );
     }
 
     #[test]

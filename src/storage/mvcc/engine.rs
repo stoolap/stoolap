@@ -2682,8 +2682,12 @@ impl MVCCEngine {
                     }
                 }
                 // The segments are set aside: a later rename to this name
-                // takes them back, else they go once the log is read
-                if let Some(mgr) = self.segment_managers.write().remove(&table_name) {
+                // takes them back, else they go once the log is read. A
+                // manifest written after the drop is the table created
+                // again under the name, whose segments stay
+                let recreated = (self.segment_managers.read().get(&table_name))
+                    .is_some_and(|mgr| entry.lsn <= mgr.segments_lsn());
+                if !recreated && let Some(mgr) = self.segment_managers.write().remove(&table_name) {
                     // A name the open gave moved files leaves them to their own
                     if mgr.table_name().as_str() == table_name {
                         log.dropped.push((table_name, mgr));
@@ -2874,11 +2878,18 @@ impl MVCCEngine {
                 views.remove(&name_lower);
             }
             WALOperationType::AttachVolume => {
-                let segment_id = <[u8; 8]>::try_from(entry.data.as_slice())
-                    .map(u64::from_le_bytes)
-                    .map_err(|_| fail(Error::internal("an attach record holds no volume id")))?;
+                let field = |at: usize| {
+                    (entry.data.get(at..at + 8))
+                        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+                        .map(u64::from_le_bytes)
+                };
+                let (Some(segment_id), Some(schema_version)) = (field(0), field(8)) else {
+                    return Err(fail(Error::internal(
+                        "an attach record holds no volume id and schema version",
+                    )));
+                };
                 let table_name = entry.table_name.to_lowercase();
-                self.attach_recovered_volume(&table_name, segment_id, entry.lsn)
+                self.attach_recovered_volume(&table_name, segment_id, schema_version, entry.lsn)
                     .map_err(fail)?;
             }
             WALOperationType::TruncateTable => {
@@ -2887,8 +2898,12 @@ impl MVCCEngine {
                 if let Ok(store) = self.get_version_store(&table_name) {
                     store.truncate_all().map_err(fail)?;
                 }
+                // Segments a manifest wrote after the truncate already
+                // reflect it, the loads committed after it among them
+                let reflected = (self.segment_managers.read().get(&table_name))
+                    .is_some_and(|mgr| entry.lsn <= mgr.segments_lsn());
                 // Clear segments (truncate removes everything)
-                {
+                if !reflected {
                     let mgrs = self.segment_managers.read();
                     if let Some(mgr) = mgrs.get(&table_name) {
                         mgr.clear();
@@ -2896,7 +2911,8 @@ impl MVCCEngine {
                 }
                 // The files go after the replay: a load committed after the
                 // truncate attaches its own file later in the log
-                if let Some(ref pm) = *self.persistence
+                if !reflected
+                    && let Some(ref pm) = *self.persistence
                     && pm.is_enabled()
                 {
                     let vol_dir = pm.path().join("volumes");

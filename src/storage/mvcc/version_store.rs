@@ -2939,17 +2939,6 @@ impl VersionStore {
         self.history_mark.load(Ordering::Acquire)
     }
 
-    /// Puts the mark back to `previous` while it stands at `raised`: a
-    /// publication that raised it and then failed leaves the history whole
-    pub(crate) fn lower_history_mark(&self, raised: i64, previous: i64) {
-        let _ = (self.history_mark).compare_exchange(
-            raised,
-            previous,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-
     /// Every row as it stood at `point`: per chain the newest version the
     /// point sees, unless that is a delete marker. `authority` collects every
     /// row with such a version, a delete marker included. Fails when the

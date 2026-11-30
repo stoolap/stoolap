@@ -135,6 +135,42 @@ fn takes_volume_load(schema: &Schema, store: &VersionStore) -> bool {
         && !(store.get_all_indexes().iter()).any(|index| index.index_type() == IndexType::Hnsw)
 }
 
+/// The file of volume `segment_id`: in `table`'s directory, else in any
+/// table's, a volume id being unique across tables. Only a file that is not
+/// there is missing; any other error stops the open before files go
+fn find_volume_file(vol_dir: &Path, table: &str, segment_id: u64) -> Result<Option<PathBuf>> {
+    let name = format!("vol_{:016x}.{}", segment_id, VOLUME_EXT);
+    let present = |path: &Path| match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::internal(format!(
+            "cannot look for {:?}: {}",
+            path, e
+        ))),
+    };
+    let own = vol_dir.join(table).join(&name);
+    if present(&own)? {
+        return Ok(Some(own));
+    }
+    let listing = |e: std::io::Error| Error::internal(format!("cannot list {:?}: {}", vol_dir, e));
+    let dirs = match std::fs::read_dir(vol_dir) {
+        Ok(dirs) => dirs,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(listing(e)),
+    };
+    for dir in dirs {
+        let dir = dir.map_err(listing)?;
+        if !dir.file_type().map_err(listing)?.is_dir() {
+            continue;
+        }
+        let path = dir.path().join(&name);
+        if present(&path)? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether a segment `mgr` lists holds ids in `lo..=hi` by its bounds
 fn bounds_meet(mgr: &SegmentManager, lo: i64, hi: i64) -> bool {
     (mgr.manifest().segments.iter()).any(|s| s.min_row_id <= hi && s.max_row_id >= lo)
@@ -172,16 +208,15 @@ impl MVCCEngine {
         if generation & 1 != 0 {
             return Ok(None);
         }
-        // A table with a manifest has its files no commit listed removed
-        // after a crash, a load's among them
-        if !pm
-            .path()
-            .join("volumes")
-            .join(&table)
-            .join("manifest.bin")
-            .exists()
-        {
+        // Before any attach record: a manifest on disk, so a crash leaves a
+        // load's uncommitted files to the removal after the replay, and in
+        // V9, which a build that cannot replay an attach refuses to open
+        // before it removes any file. Under the guard every record that
+        // changes the segments takes, they reflect every record so far
+        let manifest = pm.path().join("volumes").join(&table).join("manifest.bin");
+        if mgr.segments_lsn() == 0 || !manifest.exists() {
             let _ddl = self.ddl_guard();
+            mgr.raise_segments_lsn(pm.current_lsn());
             mgr.persist_manifest_only()?;
         }
         let definition = mgr.definition_epoch();
@@ -300,7 +335,9 @@ impl MVCCEngine {
             error.map_or(Ok(false), Err)
         };
         for (_, _, volume_id) in &load.written {
-            if let Err(error) = pm.record_volume_attach(txn_id, &load.table, *volume_id) {
+            let recorded =
+                pm.record_volume_attach(txn_id, &load.table, *volume_id, load.schema_version);
+            if let Err(error) = recorded {
                 return refuse(Some(error));
             }
         }
@@ -320,8 +357,6 @@ impl MVCCEngine {
         }
         let mut prepared = mgr.prepare_registration(&volumes);
         let mut rounds = 0;
-        let previous_mark = store.history_mark();
-        let lower_mark = || store.lower_history_mark(commit_seq, previous_mark);
         loop {
             let fence = mgr.acquire_seal_write();
             // A TRUNCATE since may have removed the files
@@ -335,9 +370,6 @@ impl MVCCEngine {
             for entry in entries.iter_mut() {
                 entry.2.seal_seq = commit_seq as u64;
             }
-            // A point before the commit cannot tell the volumes' rows apart
-            // once their birth is retired, so it is refused from now on
-            store.raise_history_mark(commit_seq);
             let schemas = self.schemas.read();
             let schema = schemas.get(&load.table).map(|s| &**s);
             match mgr.register_sealed(
@@ -357,14 +389,12 @@ impl MVCCEngine {
                     drop(stale);
                     rounds += 1;
                     if rounds == 3 {
-                        lower_mark();
                         return refuse(None);
                     }
                     prepared = mgr.prepare_registration(&volumes);
                 }
                 Err(error) => {
                     drop((schemas, fence));
-                    lower_mark();
                     return refuse(Some(error));
                 }
             }
@@ -377,9 +407,15 @@ impl MVCCEngine {
         if let Err(error) = pm.record_commit(txn_id) {
             let ids: Vec<u64> = (load.written.iter()).map(|(_, _, id)| *id).collect();
             mgr.remove_segments(&ids);
-            lower_mark();
             return refuse(Some(error));
         }
+        // A point before the commit cannot tell the volumes' rows apart
+        // once the commit completes, so it is refused from then on; raised
+        // only now, a failed commit leaves the history as it was
+        store.raise_history_mark(commit_seq);
+        // The segments reflect every record through the marker: no record
+        // of this table's segments can come between them under the guard
+        mgr.raise_segments_lsn(pm.current_lsn());
         // Committed either way: a manifest not written leaves the attach
         // records to the replay
         if let Err(error) = mgr.persist_manifest_only() {
@@ -394,14 +430,16 @@ impl MVCCEngine {
         Ok(true)
     }
 
-    /// Attaches the volume `segment_id` of `table` an attach record at
-    /// `lsn` names, unless the volumes loaded already hold its rows or a
-    /// later DROP removed its file. A later RENAME moved the file to its
-    /// new name's directory, where it is found by its id
+    /// Attaches the volume `segment_id` of `table`, written under schema
+    /// version `schema_version`, that an attach record at `lsn` names,
+    /// unless the manifest reflects the record, the volumes loaded already
+    /// hold its rows, or a later DROP removed its file. A later RENAME
+    /// moved the file to its new name's directory, where it is found by id
     pub(super) fn attach_recovered_volume(
         &self,
         table: &str,
         segment_id: u64,
+        schema_version: u64,
         lsn: u64,
     ) -> Result<()> {
         let pm = match self.persistence.as_ref() {
@@ -409,22 +447,14 @@ impl MVCCEngine {
             _ => return Ok(()),
         };
         self.get_version_store(table)?;
-        if (self.segment_managers.read().values()).any(|mgr| mgr.has_segment(segment_id)) {
+        let reflected =
+            (self.segment_managers.read().get(table)).is_some_and(|mgr| lsn <= mgr.segments_lsn());
+        if reflected
+            || (self.segment_managers.read().values()).any(|mgr| mgr.has_segment(segment_id))
+        {
             return Ok(());
         }
-        let name = format!("vol_{:016x}.{}", segment_id, VOLUME_EXT);
-        let vol_dir = pm.path().join("volumes");
-        let found = std::iter::once(vol_dir.join(table))
-            .chain(
-                std::fs::read_dir(&vol_dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|entry| entry.path()),
-            )
-            .map(|dir| dir.join(&name))
-            .find(|path| path.exists());
-        let Some(path) = found else {
+        let Some(path) = find_volume_file(&pm.path().join("volumes"), table, segment_id)? else {
             return Ok(());
         };
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -451,11 +481,11 @@ impl MVCCEngine {
             max_row_id,
             creation_lsn: 0,
             seal_seq: lsn,
-            schema_version: self.ddl.schema_epoch.load(Ordering::Acquire),
+            schema_version,
         };
         let prepared = mgr.prepare_registration(std::slice::from_ref(&volume));
         let entry = (segment_id, volume, meta, Some(file), side, None);
-        let _fence = mgr.acquire_seal_write();
+        let fence = mgr.acquire_seal_write();
         let schemas = self.schemas.read();
         match mgr.register_sealed(
             vec![entry],
@@ -463,7 +493,12 @@ impl MVCCEngine {
             schemas.get(table).map(|s| &**s),
             None,
         )? {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                drop((schemas, fence));
+                // The next manifest written carries the record as reflected
+                mgr.raise_segments_lsn(lsn);
+                Ok(())
+            }
             Err(_) => Err(Error::internal(format!(
                 "the volumes of table '{}' changed while recovery attached volume {}",
                 table, segment_id

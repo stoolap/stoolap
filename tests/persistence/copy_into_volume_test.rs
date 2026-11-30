@@ -705,6 +705,123 @@ fn a_copy_whose_marker_failed_leaves_the_history_readable() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
+fn a_copy_after_a_truncate_compacted_before_a_crash_keeps_its_rows() {
+    copy_compacted_before_a_crash_after(&["TRUNCATE TABLE t"]);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_copy_into_a_table_created_again_compacted_before_a_crash_keeps_its_rows() {
+    copy_compacted_before_a_crash_after(&["DROP TABLE t", TABLE]);
+}
+
+/// A COPY into table t after `emptied` empties it, compacted while the log
+/// still holds `emptied`, then a crash: the open keeps every row the COPY
+/// and the rows after it left
+#[cfg(feature = "test-failpoints")]
+fn copy_compacted_before_a_crash_after(emptied: &[&str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let compacting = |dir: &Path| {
+        let dsn = format!(
+            "file://{}?checkpoint_interval=3600&compact_threshold=2",
+            dir.display()
+        );
+        Database::open(&dsn).unwrap()
+    };
+    let db = compacting(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    for sql in emptied {
+        db.execute(sql, ()).unwrap();
+    }
+    // A reader keeps a later row hot, so the checkpoint keeps the log
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    assert_eq!(scalar(&reader, "SELECT COUNT(*) FROM t"), 0);
+    db.execute(&copy_sql(&file), ()).unwrap();
+    let copied = segment_ids(&db);
+    db.execute("INSERT INTO t VALUES (80000, 0, 'hot')", ())
+        .unwrap();
+    db.execute("DELETE FROM t WHERE id = 7", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    reader.execute("COMMIT", ()).unwrap();
+    assert!(!db.engine().retire_volume_births_for_test("t"));
+    db.engine().seal_for_test().unwrap();
+    db.engine().compact_for_test().unwrap();
+    let compacted = segment_ids(&db);
+    assert!(
+        copied.iter().all(|id| !compacted.contains(id)),
+        "the compaction left the copy's volume: {copied:?} {compacted:?}"
+    );
+    let image = dir.path().join("image");
+    crash_image(&db_dir, &image);
+    drop((db, reader));
+    let db = compacting(&image);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), ROWS);
+    assert_eq!(scalar(&db, "SELECT SUM(n) FROM t"), ROWS * (ROWS + 1) - 14);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_point_read_while_the_copy_commits_does_not_read_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db = open(&dir.path().join("db"));
+    db.execute(TABLE, ()).unwrap();
+    let mut tx = db.begin().unwrap();
+    let before = tx.id();
+    tx.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    tx.commit().unwrap();
+    let reader = db.clone();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let into = std::sync::Arc::clone(&seen);
+    stoolap::test_failpoints::before_commit_marker(move || {
+        let sql = format!("SELECT COUNT(*) FROM t AS OF TRANSACTION {before}");
+        *into.lock().unwrap() = Some(
+            reader
+                .query_one::<i64, _>(&sql, ())
+                .map_err(|e| e.to_string()),
+        );
+    });
+    db.execute(&copy_sql(&file), ()).unwrap();
+    assert_eq!(seen.lock().unwrap().take(), Some(Ok(1)));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn the_manifest_is_one_an_older_build_refuses_before_any_attach_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let manifest = db_dir.join("volumes").join("t").join("manifest.bin");
+    let version = move || {
+        let data = std::fs::read(&manifest).unwrap();
+        u32::from_le_bytes(data[4..8].try_into().unwrap())
+    };
+    assert_eq!(version(), 8, "a table that took no load keeps V8");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let into = std::sync::Arc::clone(&seen);
+    stoolap::test_failpoints::before_volume_load_publishes(move || {
+        *into.lock().unwrap() = Some(version());
+    });
+    db.execute(&copy_sql(&file), ()).unwrap();
+    assert_eq!(seen.lock().unwrap().take(), Some(9));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
 fn a_row_committed_into_the_range_meanwhile_fails_the_copy() {
     let dir = tempfile::tempdir().unwrap();
     let file = csv(dir.path(), "rows.csv", 1..=ROWS);
