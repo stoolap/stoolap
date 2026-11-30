@@ -1257,6 +1257,11 @@ pub struct MVCCEngine {
     /// Volume loads whose rows are in the log ahead of their commit marker:
     /// a checkpoint cuts the log only while there is none
     volume_loads: Arc<AtomicUsize>,
+    /// The table names a rename the log still holds gave or took, which
+    /// take no volume load; cleared by a cut no rename came during
+    renamed_since_cut: Arc<parking_lot::Mutex<KeySet<String>>>,
+    /// Renames so far, for a cut to tell whether one came during it
+    renames: Arc<AtomicU64>,
     /// The open transactions that created a table, entered before the table
     /// is in `schemas`: the catalog copies wait until they end
     creating_txns: Arc<parking_lot::Mutex<KeySet<i64>>>,
@@ -1496,6 +1501,8 @@ impl MVCCEngine {
             close_serial: Mutex::new(()),
             seal_fence: Arc::new(parking_lot::RwLock::new(())),
             volume_loads: Arc::new(AtomicUsize::new(0)),
+            renamed_since_cut: Arc::new(parking_lot::Mutex::new(KeySet::default())),
+            renames: Arc::new(AtomicU64::new(0)),
             creating_txns: Arc::new(parking_lot::Mutex::new(KeySet::default())),
             compaction_running: Arc::new(AtomicBool::new(false)),
             backfill_running: AtomicBool::new(false),
@@ -6904,6 +6911,12 @@ impl MVCCEngine {
         // and every record before them durable. The boundary is the LSN just
         // before them, so a recovery knows every table before any record
         // that names it. A failure leaves the boundary where it was.
+        // The renames are counted under the DDL guard a rename holds through
+        // its record, so every one counted lies before the boundary
+        let renames_before = {
+            let _ddl = self.ddl_guard();
+            self.renames.load(Ordering::Acquire)
+        };
         let copied_before = if self.may_cut() {
             self.rerecord_ddl_to_wal()?
         } else {
@@ -6984,9 +6997,15 @@ impl MVCCEngine {
         if checkpoint_lsn > 0
             && manifest_error.is_none()
             && let Some(ref pm) = *self.persistence
-            && let Err(e) = pm.truncate_wal(checkpoint_lsn)
         {
-            eprintln!("Warning: Failed to truncate WAL: {}", e);
+            match pm.truncate_wal(checkpoint_lsn) {
+                Err(e) => eprintln!("Warning: Failed to truncate WAL: {}", e),
+                // The log holds no rename counted before the boundary now
+                Ok(()) if self.renames.load(Ordering::Acquire) == renames_before => {
+                    self.renamed_since_cut.lock().clear();
+                }
+                Ok(()) => {}
+            }
         }
 
         // A WAL any step above poisoned, its error swallowed or not, refuses every write
@@ -10215,6 +10234,10 @@ struct EngineOperations {
         Arc<RwLock<KeyMap<String, Arc<crate::storage::volume::manifest::SegmentManager>>>>,
     /// Seal fence for WAL truncation safety
     seal_fence: Arc<parking_lot::RwLock<()>>,
+    /// The engine's names a rename the log still holds gave or took
+    renamed_since_cut: Arc<parking_lot::Mutex<KeySet<String>>>,
+    /// The engine's count of renames
+    renames: Arc<AtomicU64>,
     /// The engine's open transactions that created a table
     creating_txns: Arc<parking_lot::Mutex<KeySet<i64>>>,
     /// Hot size limits shared with the engine
@@ -10348,6 +10371,8 @@ impl EngineOperations {
             loading_from_disk: Arc::clone(&engine.loading_from_disk),
             segment_managers: Arc::clone(&engine.segment_managers),
             seal_fence: Arc::clone(&engine.seal_fence),
+            renamed_since_cut: Arc::clone(&engine.renamed_since_cut),
+            renames: Arc::clone(&engine.renames),
             creating_txns: Arc::clone(&engine.creating_txns),
             hot_limits: Arc::clone(&engine.hot_limits),
             ddl: Arc::clone(&engine.ddl),
@@ -10903,22 +10928,16 @@ impl TransactionEngineOperations for EngineOperations {
     fn rename_table(&self, old_name: &str, new_name: &str) -> Result<()> {
         let old_name_lower = old_name.to_lowercase();
         let new_name_lower = new_name.to_lowercase();
-
-        // A replay that finds files under both names: the rename moved this
-        // table's then, and a table created again under the old name has
-        // its own there. Both directories and their managers stay
-        let both_kept = self.loading_from_disk.load(Ordering::Acquire)
-            && (*self.persistence)
-                .as_ref()
-                .filter(|pm| pm.is_enabled())
-                .is_some_and(|pm| {
-                    let vol_dir = pm.path().join("volumes");
-                    vol_dir.join(&old_name_lower).exists() && vol_dir.join(&new_name_lower).exists()
-                });
+        // Both names take no volume load until the log no longer holds this
+        // rename: its replay moves directories by name
+        self.renamed_since_cut
+            .lock()
+            .extend([old_name_lower.clone(), new_name_lower.clone()]);
+        self.renames.fetch_add(1, Ordering::AcqRel);
 
         // Files under the new name are taken over only by a replay whose
         // open loaded them there, from a manager that holds no rows
-        let taken = !both_kept && {
+        let taken = {
             let mgrs = self.segment_managers.read();
             let moving = mgrs.get(&old_name_lower);
             match mgrs.get(&new_name_lower) {
@@ -10975,11 +10994,6 @@ impl TransactionEngineOperations for EngineOperations {
             let mut schemas = self.schemas().write();
             let stores = self.version_stores().read();
             retarget_fk_references(&mut schemas, &stores, &old_name_lower, &new_name_lower);
-        }
-
-        if both_kept {
-            self.renamed(&old_name_lower, &new_name_lower);
-            return Ok(());
         }
 
         // Move segment manager to new name and update its manifest table_name

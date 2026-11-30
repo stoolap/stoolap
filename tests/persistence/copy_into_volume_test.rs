@@ -485,7 +485,7 @@ fn a_renamed_table_keeps_a_copy_after_a_crash() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn a_copy_crashed_before_its_marker_on_a_new_table_leaves_no_file() {
+fn a_copy_crashed_before_its_marker_on_a_new_table_leaves_no_rows() {
     let dir = tempfile::tempdir().unwrap();
     let file = csv(dir.path(), "rows.csv", 1..=ROWS);
     let db_dir = dir.path().join("db");
@@ -498,11 +498,55 @@ fn a_copy_crashed_before_its_marker_on_a_new_table_leaves_no_file() {
     drop(db);
     let db = open(&image);
     assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 0);
-    assert_eq!(
-        volume_files(&image),
-        0,
-        "the uncommitted copy's file was kept"
-    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_crash_in_the_first_checkpoint_after_a_copy_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute(&copy_sql(&file), ()).unwrap();
+    // The checkpoint's boundary is published, no manifest written yet
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_managers_taken(move || crash_image(&from, &to));
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    drop(db);
+    let db = open(&image);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), ROWS);
+    assert_eq!(scalar(&db, "SELECT SUM(n) FROM t"), ROWS * (ROWS + 1));
+}
+
+#[test]
+fn a_copy_into_a_name_two_renames_passed_keeps_every_table_apart_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+    let db_dir = dir.path().join("db");
+    let db = open(&db_dir);
+    db.execute(TABLE, ()).unwrap();
+    db.execute("INSERT INTO t VALUES (-1, 5, 'old'), (-2, 6, 'old')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("ALTER TABLE t RENAME TO u", ()).unwrap();
+    db.execute(TABLE, ()).unwrap();
+    db.execute(&copy_sql(&file), ()).unwrap();
+    db.execute("ALTER TABLE u RENAME TO v", ()).unwrap();
+    let image = dir.path().join("image");
+    crash_image(&db_dir, &image);
+    drop(db);
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), ROWS);
+    assert_eq!(scalar(&db, "SELECT SUM(n) FROM t"), ROWS * (ROWS + 1));
+    assert_eq!(scalar(&db, "SELECT SUM(n) FROM v"), 11);
+    db.execute(
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, n INTEGER, s TEXT)",
+        (),
+    )
+    .unwrap();
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM u"), 0);
 }
 
 #[cfg(feature = "test-failpoints")]

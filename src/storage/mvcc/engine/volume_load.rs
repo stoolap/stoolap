@@ -16,7 +16,9 @@
 //! commit of its own, its rows in the log as an insert's are: the hot
 //! store never holds them, and a recovery finds them as it finds a seal's
 
-use super::{MVCCEngine, PersistenceManager, TransactionRegistry, VersionStore};
+use super::{
+    MVCCEngine, PersistenceManager, TransactionRegistry, VersionStore, INVALID_TRANSACTION_ID,
+};
 use crate::common::CompactArc;
 use crate::core::{IndexType, Result, Row, Schema};
 use crate::storage::mvcc::version_store::RowVersion;
@@ -195,25 +197,18 @@ impl MVCCEngine {
         // table at the same definition
         let schema_version = self.ddl.schema_epoch.load(Ordering::Acquire);
         let schema = store.schema();
-        if !CompactArc::ptr_eq(&schema, checked) || !takes_volume_load(&schema, &store) {
+        // A name a rename the log still holds gave or took: its replay moves
+        // directories by name, and a load's file could go with the wrong one
+        if !CompactArc::ptr_eq(&schema, checked)
+            || !takes_volume_load(&schema, &store)
+            || self.renamed_since_cut.lock().contains(&table)
+        {
             return Ok(None);
         }
         let mgr = self.get_or_create_segment_manager(&table);
         let generation = mgr.schema_generation();
         if generation & 1 != 0 {
             return Ok(None);
-        }
-        // A table with a manifest has the files no commit listed removed at
-        // the next open, a load's that crashed before its marker among them
-        if !pm
-            .path()
-            .join("volumes")
-            .join(&table)
-            .join("manifest.bin")
-            .exists()
-        {
-            let _ddl = self.ddl_guard();
-            mgr.persist_manifest_only()?;
         }
         let definition = mgr.definition_epoch();
         let destructions = mgr.destructions_begun();
@@ -236,10 +231,15 @@ impl MVCCEngine {
             0 => 16 * ROW_GROUP,
             rows => (rows / ROW_GROUP).max(1) * ROW_GROUP,
         };
+        // A registry that takes no transaction now, as a restore holds it,
+        // leaves the rows to the table's path
+        let (txn_id, _) = self.registry.begin_transaction();
+        if txn_id == INVALID_TRANSACTION_ID {
+            return Ok(None);
+        }
         // Counted before any record: a checkpoint that cuts the log after
         // this sees the count, and one that saw none cut before the records
         self.volume_loads.fetch_add(1, Ordering::AcqRel);
-        let (txn_id, _) = self.registry.begin_transaction();
         Ok(Some(VolumeLoad {
             table,
             store,
