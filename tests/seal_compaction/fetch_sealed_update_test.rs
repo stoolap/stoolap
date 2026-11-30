@@ -43,6 +43,15 @@ fn sealed(dir: &Path) -> Database {
     db
 }
 
+/// Sealed, the engine's transactions snapshot isolated by default
+fn sealed_snapshot_by_default(dir: &Path) -> Database {
+    let db = sealed(dir);
+    db.engine()
+        .registry()
+        .set_global_isolation_level(stoolap::IsolationLevel::SnapshotIsolation);
+    db
+}
+
 /// The rows a fetch of `ids` returns while another session runs `across`
 /// between its hot read and its volume read, as (id, v)
 fn fetched_across(
@@ -88,6 +97,21 @@ fn a_sealed_row_updated_across_the_fetch_is_found() {
 #[test]
 fn sealed_rows_one_updated_across_the_fetch_are_all_found() {
     let rows = fetched_across(sealed, &["UPDATE t SET v = 31 WHERE id = 3"], &[1, 3]);
+    assert_eq!(rows.len(), 2, "{rows:?}: rows 1 and 3");
+    assert_eq!(rows[0], (1, Value::Integer(10)));
+    assert!(
+        rows[1] == (3, Value::Integer(30)) || rows[1] == (3, Value::Integer(31)),
+        "{rows:?}: row 3 before or after the update"
+    );
+}
+
+#[test]
+fn sealed_rows_one_updated_across_the_fetch_are_found_under_snapshot_isolation_by_default() {
+    let rows = fetched_across(
+        sealed_snapshot_by_default,
+        &["UPDATE t SET v = 31 WHERE id = 3"],
+        &[1, 3],
+    );
     assert_eq!(rows.len(), 2, "{rows:?}: rows 1 and 3");
     assert_eq!(rows[0], (1, Value::Integer(10)));
     assert!(

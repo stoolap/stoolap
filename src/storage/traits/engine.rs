@@ -204,7 +204,7 @@ pub trait Engine: Send + Sync {
     /// in the layout `token` names, or `SchemaChanged` once the table moved off it.
     /// A commit publishing to the table during the read sends it through one
     /// statement view, so the rows are one committed state; `ViewOvertaken`
-    /// when a truncate overtook that view.
+    /// when a truncate or a drop overtook that view.
     fn fetch_rows_by_ids(
         &self,
         table_name: &str,

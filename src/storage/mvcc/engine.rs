@@ -9721,7 +9721,8 @@ impl Engine for MVCCEngine {
             view.held()?;
             return Ok(rows);
         }
-        let mut tx = self.begin_transaction()?;
+        // Read committed whatever the engine's default: a view narrows no snapshot
+        let mut tx = self.begin_transaction_with_level(IsolationLevel::ReadCommitted)?;
         let table = tx.get_read_table_at(table_name, Some(&view), TableUse::Read)?;
         if table.layout_token() != token {
             return Err(Error::SchemaChanged {
