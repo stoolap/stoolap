@@ -202,6 +202,8 @@ pub trait Engine: Send + Sync {
     ///
     /// The returned rows represent the latest committed state visible to any reader,
     /// in the layout `token` names, or `SchemaChanged` once the table moved off it.
+    /// A commit publishing to the table during the read sends it through a
+    /// snapshot transaction, so the rows are one committed state.
     fn fetch_rows_by_ids(
         &self,
         table_name: &str,

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A fetch of rows by id finds a sealed row that an update committed while
-//! the fetch went from the hot store to the volumes
+//! A fetch of rows by id answers one committed state of them while a commit
+//! or a seal lands between its hot read and its volume read
 
 #![cfg(feature = "test-failpoints")]
 
@@ -24,7 +24,7 @@ use stoolap::storage::traits::Engine;
 use stoolap::test_failpoints as fp;
 use stoolap::Database;
 
-fn sealed(dir: &Path) -> Database {
+fn hot(dir: &Path) -> Database {
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=3600",
         dir.display()
@@ -34,16 +34,25 @@ fn sealed(dir: &Path) -> Database {
         .unwrap();
     db.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)", ())
         .unwrap();
+    db
+}
+
+fn sealed(dir: &Path) -> Database {
+    let db = hot(dir);
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     db
 }
 
-/// The rows a fetch of `ids` returns while `statement` commits from another
-/// session between its hot read and its volume read, as (id, v)
-fn fetched_across(statement: &'static str, ids: &[i64]) -> Vec<(i64, Value)> {
+/// The rows a fetch of `ids` returns while another session runs `across`
+/// between its hot read and its volume read, as (id, v)
+fn fetched_across(
+    setup: fn(&Path) -> Database,
+    across: &'static [&'static str],
+    ids: &[i64],
+) -> Vec<(i64, Value)> {
     let _guard = fp::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
-    let db = sealed(dir.path());
+    let db = setup(dir.path());
     let engine = db.engine();
     let (_, token) = engine.get_version_store("t").unwrap().schema_and_token();
     let other = db.clone();
@@ -51,7 +60,11 @@ fn fetched_across(statement: &'static str, ids: &[i64]) -> Vec<(i64, Value)> {
     let noted = std::rc::Rc::clone(&ran);
     fp::after_pk_hot_rows_fetched(move || {
         noted.set(true);
-        other.execute(statement, ()).unwrap();
+        for sql in across {
+            other
+                .execute(sql, ())
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
     });
     let rows = engine.fetch_rows_by_ids("t", ids, token).unwrap();
     assert!(ran.get(), "the fetch went on to the volumes");
@@ -65,7 +78,7 @@ fn fetched_across(statement: &'static str, ids: &[i64]) -> Vec<(i64, Value)> {
 
 #[test]
 fn a_sealed_row_updated_across_the_fetch_is_found() {
-    let rows = fetched_across("UPDATE t SET v = 21 WHERE id = 2", &[2]);
+    let rows = fetched_across(sealed, &["UPDATE t SET v = 21 WHERE id = 2"], &[2]);
     assert!(
         rows == [(2, Value::Integer(20))] || rows == [(2, Value::Integer(21))],
         "{rows:?}: row 2 before or after the update"
@@ -74,7 +87,7 @@ fn a_sealed_row_updated_across_the_fetch_is_found() {
 
 #[test]
 fn sealed_rows_one_updated_across_the_fetch_are_all_found() {
-    let rows = fetched_across("UPDATE t SET v = 31 WHERE id = 3", &[1, 3]);
+    let rows = fetched_across(sealed, &["UPDATE t SET v = 31 WHERE id = 3"], &[1, 3]);
     assert_eq!(rows.len(), 2, "{rows:?}: rows 1 and 3");
     assert_eq!(rows[0], (1, Value::Integer(10)));
     assert!(
@@ -85,9 +98,38 @@ fn sealed_rows_one_updated_across_the_fetch_are_all_found() {
 
 #[test]
 fn a_sealed_row_deleted_across_the_fetch_is_found_whole_or_not_at_all() {
-    let rows = fetched_across("DELETE FROM t WHERE id = 2", &[2]);
+    let rows = fetched_across(sealed, &["DELETE FROM t WHERE id = 2"], &[2]);
     assert!(
         rows.is_empty() || rows == [(2, Value::Integer(20))],
         "{rows:?}: row 2 before the delete or none"
+    );
+}
+
+#[test]
+fn a_commit_changing_two_sealed_rows_across_the_fetch_is_seen_whole_or_not_at_all() {
+    let rows = fetched_across(
+        sealed,
+        &[
+            "BEGIN",
+            "DELETE FROM t WHERE id = 1",
+            "UPDATE t SET v = 21 WHERE id = 2",
+            "COMMIT",
+        ],
+        &[1, 2],
+    );
+    let before = [(1, Value::Integer(10)), (2, Value::Integer(20))];
+    assert!(
+        rows == before || rows == [(2, Value::Integer(21))],
+        "{rows:?}: both rows before the commit, or row 2 after it"
+    );
+}
+
+#[test]
+fn a_hot_row_the_first_seal_moves_across_the_fetch_is_found() {
+    let rows = fetched_across(hot, &["PRAGMA CHECKPOINT"], &[1, 999]);
+    assert_eq!(
+        rows,
+        [(1, Value::Integer(10))],
+        "row 1, before or after the seal"
     );
 }

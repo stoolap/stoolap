@@ -673,7 +673,7 @@ impl Executor {
                     }
                 } else {
                     self.engine
-                        .fetch_rows_by_ids_settled(table_name, &[pk_value], token, true, needed)?
+                        .fetch_rows_by_ids_settled(table_name, &[pk_value], token, needed)?
                         .map(KeyRows::Many)
                 };
                 if let Some(rows) = latest {

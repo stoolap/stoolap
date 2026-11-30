@@ -9709,23 +9709,38 @@ impl Engine for MVCCEngine {
         row_ids: &[i64],
         token: crate::storage::mvcc::version_store::LayoutToken,
     ) -> Result<crate::core::RowVec> {
-        self.fetch_rows_by_ids_settled(table_name, row_ids, token, false, None)
-            .map(Option::unwrap_or_default)
+        if let Some(rows) = self.fetch_rows_by_ids_settled(table_name, row_ids, token, None)? {
+            return Ok(rows);
+        }
+        // A commit published to the table across the read: one snapshot
+        // reads the rows, none of them half updated
+        let mut tx = self.begin_transaction_with_level(IsolationLevel::SnapshotIsolation)?;
+        let table = tx.get_table(table_name)?;
+        if table.layout_token() != token {
+            return Err(Error::SchemaChanged {
+                table: table_name.to_string(),
+            });
+        }
+        let every = crate::storage::expression::ConstBoolExpr::true_expr();
+        let rows =
+            table.fetch_rows_by_ids(row_ids, &every, crate::common::deadline::Deadline::NONE)?;
+        drop(table);
+        tx.rollback()?;
+        Ok(rows)
     }
 }
 
 impl MVCCEngine {
-    /// The rows `row_ids` name in the latest committed state. When `settled`,
-    /// None unless no commit published to the table across the read: a
-    /// commit that has published its rows or tombstones and is not visible
-    /// yet would leave a row half read. A sealed row reads only the columns
-    /// `needed` marks, the others null
+    /// The rows `row_ids` name in the latest committed state, None unless no
+    /// commit published to the table across the read: a commit that has
+    /// published its rows or tombstones and is not visible yet would leave a
+    /// row half read. A sealed row reads only the columns `needed` marks,
+    /// the others null
     pub(crate) fn fetch_rows_by_ids_settled(
         &self,
         table_name: &str,
         row_ids: &[i64],
         token: crate::storage::mvcc::version_store::LayoutToken,
-        settled: bool,
         needed: Option<&[bool]>,
     ) -> Result<Option<crate::core::RowVec>> {
         if !self.is_open() {
@@ -9734,37 +9749,26 @@ impl MVCCEngine {
         let store = self.get_version_store(table_name)?;
         self.check_cold_available(table_name, &store)?;
         let epoch = store.publish_epoch_if_quiet();
-        let hot_missed = false;
-        self.fetch_rows_by_ids_in(
-            table_name, &store, row_ids, token, settled, epoch, needed, hot_missed,
-        )
+        self.fetch_rows_by_ids_in(table_name, &store, row_ids, token, epoch, needed)
     }
 
     /// [`Self::fetch_rows_by_ids_settled`] from `store`, found by
-    /// `table_name`, whose publish epoch the caller read as `epoch`;
-    /// `hot_missed` when the caller found none of `row_ids` hot
+    /// `table_name`, whose publish epoch the caller read as `epoch`
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     fn fetch_rows_by_ids_in(
         &self,
         table_name: &str,
         store: &Arc<VersionStore>,
         row_ids: &[i64],
         token: crate::storage::mvcc::version_store::LayoutToken,
-        settled: bool,
         epoch: Option<u64>,
         needed: Option<&[bool]>,
-        hot_missed: bool,
     ) -> Result<Option<crate::core::RowVec>> {
-        if settled && epoch.is_none() {
+        if epoch.is_none() {
             return Ok(None);
         }
         let read_txn_id = INVALID_TRANSACTION_ID + 1;
-        let mut result = if hot_missed {
-            crate::core::RowVec::new()
-        } else {
-            store.get_visible_versions_batch(row_ids, read_txn_id.into())
-        };
+        let mut result = store.get_visible_versions_batch(row_ids, read_txn_id.into());
 
         // Fall back to cold segments for rows not found in hot
         if result.len() < row_ids.len() {
@@ -9772,10 +9776,10 @@ impl MVCCEngine {
             crate::test_failpoints::pk_hot_rows_fetched();
             let mgr = self.get_or_create_segment_manager(table_name);
             // Hot rows found before the truncate count are read again after
-            // it, and a truncate around the cold read is waited out and retried;
-            // a settled read retries a seal around it too, which removes the
-            // hot rows before it clears their tombstones
-            let mut stale = hot_missed || !result.is_empty();
+            // it, and a truncate around the cold read is waited out and retried,
+            // as is a seal around it, which removes the hot rows before it
+            // clears their tombstones
+            let mut stale = !result.is_empty();
             loop {
                 let begun = mgr.destructions_begun();
                 if mgr.is_destruction_in_progress() {
@@ -9787,24 +9791,22 @@ impl MVCCEngine {
                     stale = true;
                     continue;
                 }
-                let generation = settled.then(|| mgr.settled_seal_generation());
-                // Only the volumes of complete commits hold committed rows. The
-                // cut comes before the hot read, so a commit it leaves out left
-                // the rows its tombstones hide in the volumes, not in the hot store
-                let cut = mgr.has_segments().then(|| self.registry.commit_cut());
-                if stale || cut.is_some() {
+                let generation = mgr.settled_seal_generation();
+                if stale {
                     result = store.get_visible_versions_batch(row_ids, read_txn_id.into());
                 }
                 stale = true;
-                if let Some(cut) = cut {
+                if mgr.has_segments() {
                     let found_ids: crate::common::KeySet<i64> =
                         result.iter().map(|(id, _)| *id).collect();
+                    // Only the volumes of complete commits hold committed rows
+                    let cut = self.registry.commit_cut();
                     let cold_ids = row_ids.iter().copied().filter(|id| !found_ids.contains(id));
                     mgr.get_cold_rows_normalized(cold_ids, needed, &cut, &mut result)?;
                 }
                 if !mgr.is_destruction_in_progress()
                     && mgr.destructions_begun() == begun
-                    && generation.is_none_or(|generation| mgr.seal_generation() == generation)
+                    && mgr.seal_generation() == generation
                 {
                     break;
                 }
@@ -9819,7 +9821,7 @@ impl MVCCEngine {
         }
         // The rows were captured in the layout the caller resolved for
         store.check_token(token)?;
-        if settled && store.publish_epoch_if_quiet() != epoch {
+        if store.publish_epoch_if_quiet() != epoch {
             return Ok(None);
         }
         Ok(Some(result))
@@ -9875,17 +9877,7 @@ impl MVCCEngine {
         if epoch.is_none() {
             return Ok(None);
         }
-        let hot_missed = true;
-        let rows = self.fetch_rows_by_ids_in(
-            table_name,
-            store,
-            &[row_id],
-            token,
-            true,
-            epoch,
-            needed,
-            hot_missed,
-        )?;
+        let rows = self.fetch_rows_by_ids_in(table_name, store, &[row_id], token, epoch, needed)?;
         Ok(rows.map(crate::core::KeyRows::Many))
     }
 
@@ -10122,18 +10114,10 @@ impl MVCCEngine {
             }
             false => None,
         };
-        let hot_missed = false;
         let rows = match found {
-            Some(row_id) => self.fetch_rows_by_ids_in(
-                table_name,
-                store,
-                &[row_id],
-                token,
-                true,
-                Some(epoch),
-                needed,
-                hot_missed,
-            )?,
+            Some(row_id) => {
+                self.fetch_rows_by_ids_in(table_name, store, &[row_id], token, Some(epoch), needed)?
+            }
             None => Some(crate::core::RowVec::new()),
         };
         if mgr.seal_generation() != generation {
