@@ -78,3 +78,55 @@ fn a_crash_before_the_manifests_of_a_cutting_checkpoint_keeps_its_sealed_rows() 
     let db = Database::open(&dsn(&image)).unwrap();
     assert_eq!(count(&db), 201);
 }
+
+#[test]
+fn a_crash_between_two_tables_manifests_of_a_cutting_checkpoint_keeps_both_tables_rows() {
+    let _guard = stoolap::test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let before = dir.path().join("before");
+    let image = dir.path().join("image");
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    for table in ["a", "b"] {
+        db.execute(
+            &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"),
+            (),
+        )
+        .unwrap();
+        db.execute(
+            &format!("INSERT INTO {table} SELECT value, value FROM generate_series(1, 100)"),
+            (),
+        )
+        .unwrap();
+    }
+    // A reader keeps a later row hot, so this checkpoint writes both
+    // manifests without cutting the log, their log positions left at 0
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    let _ = reader.query_one::<i64, _>("SELECT COUNT(*) FROM b", ());
+    db.execute("INSERT INTO b VALUES (1000, 1000)", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    reader.execute("COMMIT", ()).unwrap();
+    db.execute(
+        "INSERT INTO b SELECT value, value FROM generate_series(2001, 2100)",
+        (),
+    )
+    .unwrap();
+    let (from, to) = (db_dir.clone(), before.clone());
+    stoolap::test_failpoints::after_checkpoint_managers_taken(move || crash_image(&from, &to));
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_manifests_persisted(move || crash_image(&from, &to));
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    drop((db, reader));
+    // The crash came after a's manifest and before b's
+    let manifest = |root: &Path| root.join("volumes").join("b").join("manifest.bin");
+    std::fs::copy(manifest(&before), manifest(&image)).unwrap();
+    let db = Database::open(&dsn(&image)).unwrap();
+    let rows = |table: &str| -> i64 {
+        db.query_one(&format!("SELECT COUNT(*) FROM {table}"), ())
+            .unwrap()
+    };
+    assert_eq!((rows("a"), rows("b")), (100, 201));
+}

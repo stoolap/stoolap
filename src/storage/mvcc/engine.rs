@@ -4583,11 +4583,14 @@ impl MVCCEngine {
             return Ok(Some(0));
         }
 
-        Ok(Some(if min_checkpoint_lsn == u64::MAX {
-            0
-        } else {
-            min_checkpoint_lsn
-        }))
+        // No later than the published boundary: a checkpoint publishes it once
+        // every manifest is written, so a crash between two manifests leaves
+        // one table's at the new boundary and another's behind it, or at 0
+        let published = crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
+            &pm.path().join("wal").join("checkpoint.meta"),
+        )
+        .map_or(0, |checkpoint| checkpoint.lsn);
+        Ok(Some(min_checkpoint_lsn.min(published)))
     }
 
     /// Load standalone volumes from the volumes/ directory.
