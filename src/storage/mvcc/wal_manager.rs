@@ -33,6 +33,10 @@ use crate::storage::{PersistenceConfig, SyncMode};
 /// Used to detect entry boundaries and partial writes
 const WAL_ENTRY_MAGIC: u32 = 0x454C4157;
 
+/// The smallest data portion a record has, its CRC not counted: txnID(8) +
+/// tableNameLen(2) + rowID(8) + op(1) + ts(8) + dataLen(4), as an abort marker
+const MIN_ENTRY_SIZE: usize = 31;
+
 /// Special transaction ID for marker entries (used after WAL truncation)
 pub const MARKER_TXN_ID: i64 = -1000;
 
@@ -496,8 +500,7 @@ impl WALEntry {
     /// - lsn, previous_lsn, flags: extracted from header by caller
     /// - data: data portion + CRC (4 bytes)
     pub fn decode(lsn: u64, previous_lsn: u64, flags: WalFlags, data: &[u8]) -> Result<Self> {
-        // Minimum size: txnID(8) + tableNameLen(2) + rowID(8) + op(1) + ts(8) + dataLen(4) + CRC(4) = 35
-        if data.len() < 35 {
+        if data.len() < MIN_ENTRY_SIZE + 4 {
             return Err(Error::internal(format!(
                 "data too short for WAL entry: {} bytes",
                 data.len()
@@ -2743,7 +2746,7 @@ impl<'a> WalRecords<'a> {
             let head = self.header();
             if head.magic == WAL_ENTRY_MAGIC
                 && head.header_size >= 32
-                && head.entry_size <= 64 * 1024 * 1024
+                && (MIN_ENTRY_SIZE..=64 * 1024 * 1024).contains(&head.entry_size)
             {
                 let len = head.header_size + head.entry_size + 4;
                 if self.fill(len)? {

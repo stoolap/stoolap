@@ -192,6 +192,24 @@ fn a_cut_last_record_commits_nothing_and_later_commits_stay() {
     later_sessions(dir.path(), with_new);
 }
 
+/// A record header cut after its LSNs, zeros after it, as a crash can leave
+/// a tail: a size of 0 and a CRC of 0, the CRC of nothing, make no record
+#[test]
+fn a_header_cut_before_its_size_with_zeros_after_it_is_no_record() {
+    let _serial = serial();
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    let wal = wal_file(dir.path());
+    let bytes = std::fs::read(&wal).unwrap();
+    let (start, _, _) = *records(&bytes).last().unwrap();
+    let mut file = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+    file.write_all(&bytes[start..start + 24]).unwrap();
+    file.write_all(&[0; 40]).unwrap();
+    drop(file);
+    reopen_and_write(dir.path(), &[1, 2, 3, 4, 5, 6]);
+}
+
 /// A record header after the last record, its body never written: it is
 /// no record, and the records written after it are read from their start
 #[test]
