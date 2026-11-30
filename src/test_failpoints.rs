@@ -1605,6 +1605,20 @@ pub(crate) fn segment_row_hot_checked() {
 }
 
 thread_local! {
+    static COLD_ROW_FETCHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next fetch of sealed rows by id has
+/// looked up one id and has more to look up
+pub fn after_cold_row_fetched(hook: impl FnOnce() + 'static) {
+    COLD_ROW_FETCHED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn cold_row_fetched() {
+    run_hook(&COLD_ROW_FETCHED_HOOK);
+}
+
+thread_local! {
     static DELETE_ROWS_SCANNED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 

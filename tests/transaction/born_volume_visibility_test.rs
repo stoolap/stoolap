@@ -282,6 +282,62 @@ fn a_fetch_by_id_returns_no_row_of_a_commit_in_flight() {
 }
 
 #[test]
+fn a_fetch_by_ids_across_the_commit_and_the_birth_retiring_reads_one_state() {
+    use stoolap::storage::traits::Engine;
+
+    let db = Database::open("memory://born_volume_fetch_across").unwrap();
+    setup(&db);
+    let stage = db
+        .engine()
+        .stage_born_volume_for_test("t", &born_rows())
+        .unwrap();
+    let (other, done) = (db.clone(), Rc::new(Cell::new(false)));
+    let flag = Rc::clone(&done);
+    stoolap::test_failpoints::after_cold_row_fetched(move || {
+        other.engine().complete_born_volume_for_test(stage);
+        assert!(!other.engine().retire_volume_births_for_test("t"));
+        flag.set(true);
+    });
+    let engine = db.engine();
+    let (_, token) = engine.get_version_store("t").unwrap().schema_and_token();
+    let rows = engine.fetch_rows_by_ids("t", &[101, 102], token).unwrap();
+    assert!(
+        done.get(),
+        "the commit did not complete between the two ids"
+    );
+    let seen: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    assert!(seen.is_empty(), "one fetch read two states: {seen:?}");
+}
+
+#[test]
+fn a_snapshot_reads_ids_of_one_volume_by_one_state() {
+    let db = Database::open("memory://born_volume_ids_one_state").unwrap();
+    setup(&db);
+    let stage = db
+        .engine()
+        .stage_born_volume_for_test("t", &born_rows())
+        .unwrap();
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    let (other, done) = (db.clone(), Rc::new(Cell::new(false)));
+    let flag = Rc::clone(&done);
+    stoolap::test_failpoints::after_segment_row_hot_checked(move || {
+        other.engine().complete_born_volume_for_test(stage);
+        other.engine().retire_volume_births_for_test("t");
+        flag.set(true);
+    });
+    let seen = answer(&reader, "SELECT id FROM t WHERE id IN (101, 102)");
+    assert!(done.get(), "the read took no sealed lookup by id");
+    assert!(
+        seen.is_empty() || seen.len() == 2,
+        "one read of two ids of one commit saw one: {seen:?}"
+    );
+    reader.execute("COMMIT", ()).unwrap();
+}
+
+#[test]
 fn a_column_retyped_after_the_commit_keeps_the_volume_from_an_older_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(

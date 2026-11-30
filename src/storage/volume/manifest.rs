@@ -3912,22 +3912,20 @@ impl SegmentManager {
         Ok(false)
     }
 
-    /// Get a cold row by row_id, normalized to the current schema.
-    /// After ALTER TABLE ADD COLUMN, cold volumes may have fewer columns.
-    /// This variant fills in defaults for missing columns.
-    /// Iterates newest-first so overlapping row_ids return the newest version.
-    /// Uses metadata-only search, reloads only the target cold volume if needed.
-    /// A volume whose publishing commit `cut` does not count holds no row yet
-    pub fn get_cold_row_normalized(
+    /// The cold rows of `row_ids`, normalized to the current schema, added to
+    /// `out`. After ALTER TABLE ADD COLUMN, cold volumes may have fewer columns;
+    /// the defaults fill them. The tombstones and volumes are taken once, so
+    /// every id answers for one state; newest-first, so an overlapping id
+    /// gives its newest copy. A volume whose publishing commit `cut` does not
+    /// count holds no row yet. Only the target cold volume is reloaded.
+    pub fn get_cold_rows_normalized(
         &self,
-        row_id: i64,
+        row_ids: impl IntoIterator<Item = i64>,
         needed: Option<&[bool]>,
         cut: &crate::storage::mvcc::registry::CommitCut,
-    ) -> crate::core::Result<Option<crate::core::Row>> {
+        out: &mut crate::core::RowVec,
+    ) -> crate::core::Result<()> {
         let ts = Arc::clone(&*self.tombstones.read());
-        if ts.contains_key(&row_id) {
-            return Ok(None);
-        }
         let (seg_ids, segments) = {
             let manifest = self.manifest.read();
             let seg_ids: Vec<(u64, i64, i64)> = manifest
@@ -3939,30 +3937,48 @@ impl SegmentManager {
             let segments = Arc::clone(&*self.segments.read());
             (seg_ids, segments)
         };
-        for (seg_id, min_id, max_id) in &seg_ids {
-            if row_id < *min_id || row_id > *max_id {
+        #[cfg(feature = "test-failpoints")]
+        let mut looked_up = false;
+        'ids: for row_id in row_ids {
+            #[cfg(feature = "test-failpoints")]
+            if std::mem::replace(&mut looked_up, true) {
+                crate::test_failpoints::cold_row_fetched();
+            }
+            if ts.contains_key(&row_id) {
                 continue;
             }
-            if let Some(cold) = segments.get(seg_id)
-                && cold.born.is_none_or(|seq| cut.sees(seq))
-                && let Some(idx) = cold.locate_authoritative(row_id)
-            {
-                let vol = if cold.volume.is_cold() {
-                    match self.ensure_volume(*seg_id)? {
-                        Some(v) => v,
-                        None => {
-                            // Segment removed by compaction — retry with fresh state.
-                            return self.get_cold_row_normalized_retry(row_id, needed, cut);
+            for (seg_id, min_id, max_id) in &seg_ids {
+                if row_id < *min_id || row_id > *max_id {
+                    continue;
+                }
+                if let Some(cold) = segments.get(seg_id)
+                    && cold.born.is_none_or(|seq| cut.sees(seq))
+                    && let Some(idx) = cold.locate_authoritative(row_id)
+                {
+                    let vol = if cold.volume.is_cold() {
+                        match self.ensure_volume(*seg_id)? {
+                            Some(v) => v,
+                            None => {
+                                // Segment removed by compaction, which takes no
+                                // born volume: retry with fresh state
+                                if let Some(row) =
+                                    self.get_cold_row_normalized_retry(row_id, needed, cut)?
+                                {
+                                    out.push((row_id, row));
+                                }
+                                continue 'ids;
+                            }
                         }
-                    }
-                } else {
-                    cold.volume.mark_accessed();
-                    Arc::clone(&cold.volume)
-                };
-                return Ok(Some(row_of(&vol, idx, &cold.mapping, needed)?));
+                    } else {
+                        cold.volume.mark_accessed();
+                        Arc::clone(&cold.volume)
+                    };
+                    out.push((row_id, row_of(&vol, idx, &cold.mapping, needed)?));
+                    continue 'ids;
+                }
             }
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Retry get_cold_row_normalized with a fresh consistent snapshot after compaction.

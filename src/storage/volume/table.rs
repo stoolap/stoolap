@@ -95,6 +95,9 @@ type ColdView = (
     Arc<Vec<(u64, super::manifest::ColdSegment)>>,
 );
 
+/// The cut and the cold snapshot a run of row lookups answers by
+type SegmentLookup = (CommitCut, super::manifest::ColdSnapshot);
+
 /// How many positions below `rows` have their bit set
 fn shown_count(bits: &[u64], rows: usize) -> u64 {
     let (full, tail) = (rows / 64, rows % 64);
@@ -5651,12 +5654,15 @@ impl SegmentedTable {
         &self,
         row_ids: &[i64],
         (filter, fallible, deadline): (&dyn Expression, bool, Deadline),
+        lookup: &SegmentLookup,
         buffer: &mut RowVec,
-        hot_ids: &mut Vec<i64>,
-        cached: &mut Option<(super::writer::RowReader, super::writer::ColumnMapping)>,
+        (hot_ids, cached): (
+            &mut Vec<i64>,
+            &mut Option<(super::writer::RowReader, super::writer::ColumnMapping)>,
+        ),
     ) -> Result<()> {
         for &row_id in row_ids {
-            match self.find_segment_row(row_id, deadline)? {
+            match self.find_segment_row_by(row_id, deadline, lookup)? {
                 Some(found) => {
                     let idx = found.idx;
                     if !cached
@@ -5699,13 +5705,16 @@ impl SegmentedTable {
         let mut hot_ids = Vec::new();
         let mut cached = None;
         let sealed = (read.0, read.1, deadline);
+        let lookup = self.segment_lookup();
         if TIMED {
             for ids in row_ids.chunks(CHARGE_BEAT) {
                 deadline.charge(DeadlineSite::StorageRead, ids.len())?;
-                self.sealed_rows_into(ids, sealed, buffer, &mut hot_ids, &mut cached)?;
+                let held = (&mut hot_ids, &mut cached);
+                self.sealed_rows_into(ids, sealed, &lookup, buffer, held)?;
             }
         } else {
-            self.sealed_rows_into(row_ids, sealed, buffer, &mut hot_ids, &mut cached)?;
+            let held = (&mut hot_ids, &mut cached);
+            self.sealed_rows_into(row_ids, sealed, &lookup, buffer, held)?;
         }
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::row_ids_classified();
@@ -5731,7 +5740,24 @@ impl SegmentedTable {
     }
 
     fn find_segment_row(&self, row_id: i64, deadline: Deadline) -> Result<Option<SegmentRow>> {
+        self.find_segment_row_by(row_id, deadline, &self.segment_lookup())
+    }
+
+    /// The cut and the cold state a run of row lookups reads by, taken once
+    /// so every id of the run answers for the same moment
+    fn segment_lookup(&self) -> SegmentLookup {
         let cut = self.read_cut();
+        (cut, self.segment_mgr.cold_snapshot())
+    }
+
+    /// `find_segment_row` by the cut and the volumes, newest first, and
+    /// tombstones of `lookup`
+    fn find_segment_row_by(
+        &self,
+        row_id: i64,
+        deadline: Deadline,
+        (cut, view): &SegmentLookup,
+    ) -> Result<Option<SegmentRow>> {
         // A hot version this transaction sees decides the row; a newer one it
         // does not see leaves the sealed copy to the tombstones below
         if self.hot.has_visible_row(row_id, deadline)? {
@@ -5740,11 +5766,8 @@ impl SegmentedTable {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::segment_row_hot_checked();
         // Check committed tombstones (snapshot-aware: newer tombstones are invisible)
-        {
-            let ts = self.segment_mgr.tombstone_set_arc();
-            if self.is_row_tombstoned(&ts, row_id, &cut) {
-                return Ok(None);
-            }
+        if self.is_row_tombstoned(&view.ts, row_id, cut) {
+            return Ok(None);
         }
         // Check pending tombstones for this transaction (no Vec clone)
         if self
@@ -5756,29 +5779,17 @@ impl SegmentedTable {
 
         // Metadata-only search: row_ids are in vol.meta (available even on cold volumes).
         // No ensure_columns needed — avoids reloading all cold segments for a point lookup.
-        // Atomic snapshot: hold manifest lock while cloning segments to prevent
-        // compaction from swapping the map between the two reads.
-        let (seg_ids, segs) = {
-            let manifest = self.segment_mgr.manifest();
-            let seg_ids: Vec<u64> = manifest
-                .segments
-                .iter()
-                .rev()
-                .map(|m| m.segment_id)
-                .collect();
-            let segs = self.segment_mgr.segments_raw();
-            (seg_ids, segs)
-        };
-        for &seg_id in &seg_ids {
-            let Some(cold) = segs.get(&seg_id) else {
+        for &seg_id in &view.seg_ids {
+            let Some(cold) = view.segs.get(&seg_id) else {
                 continue;
             };
-            if !self.shows_volume(cold, &cut) {
+            if !self.shows_volume(cold, cut) {
                 continue;
             }
             let Some(idx) = cold.locate_authoritative(row_id) else {
                 continue;
             };
+            let segs = Arc::clone(&view.segs);
             if cold.volume.is_cold() {
                 if let Some(volume) = self.segment_mgr.ensure_volume(seg_id)? {
                     return Ok(Some(SegmentRow {
@@ -5790,8 +5801,9 @@ impl SegmentedTable {
                 }
                 // ensure_volume returned None: compaction removed this
                 // segment. Row now lives in a newer compacted volume.
-                // Retry once with fresh manifest state.
-                return self.find_segment_row_retry(row_id, &cut);
+                // Retry once with fresh manifest state; compaction takes no
+                // born volume, so the row is one the cut sees in any map
+                return self.find_segment_row_retry(row_id, cut);
             }
             cold.volume.mark_accessed();
             let volume = Arc::clone(&cold.volume);
@@ -6323,9 +6335,10 @@ impl Table for SegmentedTable {
             let mut result = RowVec::with_capacity(row_ids.len());
             let mut hot_ids = Vec::new();
             let mut cached: Option<(super::writer::RowReader, super::writer::ColumnMapping)> = None;
+            let lookup = self.segment_lookup();
 
             for &row_id in row_ids {
-                match self.find_segment_row(row_id, Deadline::NONE)? {
+                match self.find_segment_row_by(row_id, Deadline::NONE, &lookup)? {
                     Some(found) => {
                         let idx = found.idx;
                         if !cached
@@ -6694,10 +6707,22 @@ impl Table for SegmentedTable {
         } else {
             view.ts.contains_key(&row_id)
         };
-        Ok(!tombstoned
-            && view
-                .volumes()
-                .any(|(_, cs)| cs.locate_authoritative(row_id).is_some()))
+        if tombstoned {
+            return Ok(false);
+        }
+        // A segment's id bounds never change, so the manifest's are its own
+        let bounds: Vec<(u64, i64, i64)> = (self.segment_mgr.manifest().segments.iter())
+            .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
+            .collect();
+        let outside = |seg_id: u64| {
+            bounds
+                .iter()
+                .find(|&&(id, _, _)| id == seg_id)
+                .is_some_and(|&(_, min, max)| row_id < min || row_id > max)
+        };
+        Ok(view
+            .volumes()
+            .any(|(seg_id, cs)| !outside(seg_id) && cs.locate_authoritative(row_id).is_some()))
     }
 
     fn has_visible_row(&self, row_id: i64, deadline: Deadline) -> Result<bool> {

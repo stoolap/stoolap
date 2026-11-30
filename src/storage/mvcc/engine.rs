@@ -9640,13 +9640,8 @@ impl MVCCEngine {
                         result.iter().map(|(id, _)| *id).collect();
                     // Only the volumes of complete commits hold committed rows
                     let cut = self.registry.commit_cut();
-                    for &rid in row_ids {
-                        if !found_ids.contains(&rid)
-                            && let Some(row) = mgr.get_cold_row_normalized(rid, needed, &cut)?
-                        {
-                            result.push((rid, row));
-                        }
-                    }
+                    let cold_ids = row_ids.iter().copied().filter(|id| !found_ids.contains(id));
+                    mgr.get_cold_rows_normalized(cold_ids, needed, &cut, &mut result)?;
                 }
                 if !mgr.is_destruction_in_progress()
                     && mgr.destructions_begun() == begun
