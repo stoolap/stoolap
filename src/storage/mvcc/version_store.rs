@@ -8117,11 +8117,15 @@ const FRESH_AFTER: usize = 256;
 
 /// New rows a transaction inserted where it saw none, written once since:
 /// one version each, no claim and no write set entry, in write order. A
-/// row written again moves out and leaves its slot empty
+/// row written again moves out and leaves its slot empty, until the empty
+/// slots outnumber the rows and the list closes up
 #[derive(Default)]
 struct FreshRows {
     rows: Vec<(i64, Option<RowVersion>)>,
     positions: I64Map<u32>,
+    /// The rows moved out into `local_versions`, still inserts where none
+    /// was seen, with no write set entry
+    moved: Vec<i64>,
 }
 
 impl FreshRows {
@@ -8142,7 +8146,24 @@ impl FreshRows {
 
     fn take(&mut self, row_id: i64) -> Option<RowVersion> {
         let at = self.positions.remove(row_id)? as usize;
-        self.rows[at].1.take()
+        let version = self.rows[at].1.take();
+        self.moved.push(row_id);
+        if self.rows.len() - self.positions.len() > self.positions.len() {
+            self.close_up();
+        }
+        version
+    }
+
+    /// Drops the empty slots, keeping the write order, and gives back the
+    /// room of the list and of the positions
+    fn close_up(&mut self) {
+        self.rows.retain(|(_, version)| version.is_some());
+        self.rows.shrink_to_fit();
+        let mut positions = I64Map::with_capacity(self.rows.len());
+        for (at, (row_id, _)) in self.rows.iter().enumerate() {
+            positions.insert(*row_id, at as u32);
+        }
+        self.positions = positions;
     }
 
     fn len(&self) -> usize {
@@ -8165,6 +8186,9 @@ impl FreshRows {
                 dropped.push(*row_id);
             }
             self.rows.pop();
+        }
+        if self.rows.capacity() > 2 * self.rows.len() {
+            self.close_up();
         }
     }
 }
@@ -8530,23 +8554,17 @@ impl TransactionVersionStore {
         }
     }
 
-    /// Moves a fresh `row_id` into `local_versions` with the write set
-    /// entry of a row inserted where none was seen, for a write to change
+    /// Moves a fresh `row_id` into `local_versions` for a write to change,
+    /// whether it was fresh. Its missing write set entry reads as the one
+    /// of a row inserted where none was seen; the commit checks it as such
     #[inline]
-    fn promote(&mut self, row_id: i64) {
+    fn promote(&mut self, row_id: i64) -> bool {
         let Some(version) = self.fresh.as_mut().and_then(|fresh| fresh.take(row_id)) else {
-            return;
+            return false;
         };
-        self.ensure_write_set().insert(
-            row_id,
-            WriteSetEntry {
-                read_version: None,
-                sealed: false,
-                shared: false,
-            },
-        );
         self.ensure_local_versions()
             .insert(row_id, smallvec![version]);
+        true
     }
 
     /// Marks `row_id` written, for keys built before the write
@@ -9220,7 +9238,20 @@ impl TransactionVersionStore {
     /// the version it replaces, so the commit removes the old keys from the
     /// indexes that keep sealed rows and a failed commit puts them back
     pub fn mark_sealed_original(&mut self, row_id: i64, old_row: Row) -> Result<(), Error> {
-        self.promote(row_id);
+        if self.promote(row_id) {
+            // Its write set entry, about to hold the original, checks it
+            if let Some(fresh) = self.fresh.as_mut() {
+                fresh.moved.pop();
+            }
+            self.ensure_write_set().insert(
+                row_id,
+                WriteSetEntry {
+                    read_version: None,
+                    sealed: false,
+                    shared: false,
+                },
+            );
+        }
         let Some(entry) = self.write_set.as_mut().and_then(|ws| ws.get_mut(row_id)) else {
             return Err(Error::internal(
                 "a sealed original needs the row's local version first",
@@ -9637,11 +9668,14 @@ impl TransactionVersionStore {
     /// transaction concurrently inserted the same row_id to prevent lost writes
     /// when explicit PK values are used.
     pub fn detect_conflicts_safe(&self) -> Result<(), Error> {
-        // A fresh row is an insert where none was seen, asked as one, a
-        // chunk under one hold of the parent's versions
+        // A fresh row, or one moved out of the fresh rows, is an insert where
+        // none was seen, asked as one, a chunk under one hold of the
+        // parent's versions
         if let Some(fresh) = self.fresh.as_ref() {
-            let mut chunk = Vec::with_capacity(fresh.len().min(4096));
-            let mut ids = fresh.iter().map(|(row_id, _)| row_id).peekable();
+            let mut chunk = Vec::with_capacity((fresh.len() + fresh.moved.len()).min(4096));
+            let mut ids = (fresh.iter().map(|(row_id, _)| row_id))
+                .chain(fresh.moved.iter().copied())
+                .peekable();
             while ids.peek().is_some() {
                 chunk.clear();
                 chunk.extend(ids.by_ref().take(4096));
@@ -9767,8 +9801,12 @@ impl TransactionVersionStore {
             } else {
                 // Multi-row path: the fresh rows' slots become the batch
                 let mut batch: Vec<(i64, RowVersion)> = match fresh {
-                    Some(FreshRows { rows, positions }) => {
-                        drop(positions);
+                    Some(FreshRows {
+                        rows,
+                        positions,
+                        moved,
+                    }) => {
+                        drop((positions, moved));
                         (rows.into_iter())
                             .filter_map(|(row_id, version)| Some((row_id, stamped(version?))))
                             .collect()
@@ -10451,6 +10489,13 @@ impl TransactionVersionStore {
             fresh.drop_after(timestamp, &mut dropped);
             if tracks {
                 restored.extend(dropped);
+            }
+            let versions = self.local_versions.as_ref();
+            fresh
+                .moved
+                .retain(|&row_id| versions.is_some_and(|all| all.contains_key(row_id)));
+            if fresh.len() == 0 && fresh.moved.is_empty() {
+                self.fresh = None;
             }
         }
         if let Some(indexes) = self.local_indexes.get_mut().as_deref_mut() {

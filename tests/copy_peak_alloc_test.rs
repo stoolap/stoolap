@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The peak heap of a COPY that loads its rows through the table, so the
-//! per-row cost of a bulk load's transaction cannot grow back.
+//! The peak heap of bulk loads through a transaction, so the per-row cost
+//! of their transaction cannot grow back.
 //!
 //! Under `test-filedb` a memory DSN opens a file database, whose large COPY
 //! writes volumes instead, so the peak means something else there.
@@ -32,30 +32,26 @@ static PEAK: AtomicI64 = AtomicI64::new(0);
 struct Counting;
 
 impl Counting {
-    fn grow(size: usize) {
-        let live = LIVE.fetch_add(size as i64, Ordering::Relaxed) + size as i64;
+    fn change(by: i64) {
+        let live = LIVE.fetch_add(by, Ordering::Relaxed) + by;
         PEAK.fetch_max(live, Ordering::Relaxed);
-    }
-
-    fn shrink(size: usize) {
-        LIVE.fetch_sub(size as i64, Ordering::Relaxed);
     }
 }
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        Self::grow(layout.size());
+        Self::change(layout.size() as i64);
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        Self::shrink(layout.size());
+        Self::change(-(layout.size() as i64));
         unsafe { System.dealloc(ptr, layout) }
     }
 
+    // Counted by the change, as a buffer grown in place is one buffer
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        Self::grow(new_size);
-        Self::shrink(layout.size());
+        Self::change(new_size as i64 - layout.size() as i64);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -92,4 +88,70 @@ fn a_copy_through_the_table_peaks_below_its_per_row_budget() {
         per_row <= 450,
         "a COPY of {ROWS} rows peaks at {per_row} bytes a row"
     );
+}
+
+#[test]
+fn a_transaction_updating_every_row_it_inserted_peaks_below_its_per_row_budget() {
+    let db = Database::open("memory://update_peak_alloc").unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, s TEXT)",
+        (),
+    )
+    .unwrap();
+    let base = LIVE.load(Ordering::Relaxed);
+    PEAK.store(base, Ordering::Relaxed);
+    db.execute("BEGIN", ()).unwrap();
+    db.execute(
+        &format!(
+            "INSERT INTO t SELECT value, value, 'name_' || CAST(value AS TEXT) \
+             FROM generate_series(1, {ROWS})"
+        ),
+        (),
+    )
+    .unwrap();
+    db.execute("UPDATE t SET n = n + 1", ()).unwrap();
+    db.execute("COMMIT", ()).unwrap();
+    let per_row = (PEAK.load(Ordering::Relaxed) - base) / ROWS;
+    eprintln!("peak heap of the insert and update: {per_row} bytes a row");
+    // 645 with every new row in a version map and a write set entry, 785
+    // with the dense list keeping the slots of the rows updated, 556 with
+    // them closed up and the moved rows checked without a write set entry
+    assert!(
+        per_row <= 600,
+        "inserting and updating {ROWS} rows peaks at {per_row} bytes a row"
+    );
+}
+
+#[test]
+fn a_rollback_to_a_savepoint_gives_back_the_room_of_the_rows_after_it() {
+    let db = Database::open("memory://savepoint_room_alloc").unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, s TEXT)",
+        (),
+    )
+    .unwrap();
+    let insert = |from: i64, to: i64| {
+        db.execute(
+            &format!(
+                "INSERT INTO t SELECT value, value, 'name_' || CAST(value AS TEXT) \
+                 FROM generate_series({from}, {to})"
+            ),
+            (),
+        )
+        .unwrap();
+    };
+    db.execute("BEGIN", ()).unwrap();
+    insert(1, 300);
+    db.execute("SAVEPOINT s", ()).unwrap();
+    let base = LIVE.load(Ordering::Relaxed);
+    insert(301, 300 + ROWS);
+    db.execute("ROLLBACK TO SAVEPOINT s", ()).unwrap();
+    let left = LIVE.load(Ordering::Relaxed) - base;
+    eprintln!("heap left by the rows rolled back: {left} bytes");
+    // 7.3 MB with the list's room kept, none with it given back
+    assert!(
+        left <= 256 * 1024,
+        "the rolled back rows leave {left} bytes"
+    );
+    db.execute("COMMIT", ()).unwrap();
 }

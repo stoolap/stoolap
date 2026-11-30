@@ -164,3 +164,38 @@ fn an_id_another_session_commits_first_fails_the_large_insert() {
     assert_eq!(scalar(&other, "SELECT COUNT(*) FROM t"), 1);
     assert_eq!(scalar(&other, "SELECT n FROM t WHERE id = 500"), 0);
 }
+
+#[test]
+fn an_updated_new_row_whose_id_another_session_commits_first_fails_the_commit() {
+    let db = open("large_insert_updated_conflict");
+    let other = db.clone();
+    db.execute("BEGIN", ()).unwrap();
+    insert(&db, 1, 600);
+    db.execute("UPDATE t SET n = -1 WHERE id = 500", ())
+        .unwrap();
+    other
+        .execute("INSERT INTO t VALUES (500, 0, 'other')", ())
+        .unwrap();
+    assert!(db.execute("COMMIT", ()).is_err());
+    assert_eq!(scalar(&other, "SELECT COUNT(*) FROM t"), 1);
+}
+
+#[test]
+fn an_updated_new_row_a_savepoint_took_back_leaves_its_id_to_another_session() {
+    let db = open("large_insert_updated_taken_back");
+    let other = db.clone();
+    db.execute("BEGIN", ()).unwrap();
+    insert(&db, 1, 300);
+    db.execute("SAVEPOINT s", ()).unwrap();
+    insert(&db, 301, 600);
+    db.execute("UPDATE t SET n = -1 WHERE id = 500", ())
+        .unwrap();
+    db.execute("ROLLBACK TO SAVEPOINT s", ()).unwrap();
+    other
+        .execute("INSERT INTO t VALUES (500, 0, 'other')", ())
+        .unwrap();
+    db.execute("COMMIT", ())
+        .unwrap_or_else(|e| panic!("the commit met a row it took back: {e}"));
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 301);
+    assert_eq!(scalar(&db, "SELECT n FROM t WHERE id = 500"), 0);
+}
