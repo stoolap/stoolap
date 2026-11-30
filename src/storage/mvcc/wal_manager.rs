@@ -2822,6 +2822,38 @@ impl WalIndex {
         self.records.capacity() * std::mem::size_of::<(u64, u64)>()
             + self.markers.capacity() * std::mem::size_of::<(u64, i64, bool)>()
     }
+
+    /// Adds a record, and its marker when it is one, growing the lists only
+    /// as far as `room` allows; false, the index unusable, when they do not fit
+    fn push_within(
+        &mut self,
+        record: (u64, u64),
+        marker: Option<(u64, i64, bool)>,
+        room: usize,
+    ) -> bool {
+        let markers = self.markers.capacity() * std::mem::size_of::<(u64, i64, bool)>();
+        if !push_within(&mut self.records, record, room.saturating_sub(markers)) {
+            return false;
+        }
+        let records = self.records.capacity() * std::mem::size_of::<(u64, u64)>();
+        marker.is_none_or(|marker| push_within(&mut self.markers, marker, room - records))
+    }
+}
+
+/// Pushes `item` onto `list`, whose capacity may take at most `room` bytes:
+/// a full list grows to twice its capacity or to what `room` holds, the
+/// smaller; false, nothing pushed, when not even one more item fits
+fn push_within<T>(list: &mut Vec<T>, item: T, room: usize) -> bool {
+    if list.len() == list.capacity() {
+        let fits = room / std::mem::size_of::<T>();
+        let grown = (list.capacity() * 2).max(64).min(fits);
+        if grown <= list.len() {
+            return false;
+        }
+        list.reserve_exact(grown - list.len());
+    }
+    list.push(item);
+    true
 }
 
 /// The transaction a commit or abort marker's body names, and whether the
@@ -2854,11 +2886,8 @@ fn scan_wal(
             marker(record.lsn, outcome);
         }
         if let Some(kept) = &mut index {
-            kept.records.push((record.start, record.lsn));
-            if let Some((txn_id, commits)) = outcome {
-                kept.markers.push((record.lsn, txn_id, commits));
-            }
-            if kept.bytes() > *room {
+            let marker = outcome.map(|(txn_id, commits)| (record.lsn, txn_id, commits));
+            if !kept.push_within((record.start, record.lsn), marker, *room) {
                 index = None;
             }
         }
@@ -3621,6 +3650,18 @@ mod tests {
         assert_eq!(scanned.index.map(|index| index.records.len()), Some(10));
         let unkept = scan_wal(&mut File::open(&path).unwrap(), &mut 0, |_, _| {}).unwrap();
         assert!(unkept.index.is_none(), "a scan without room keeps no index");
+        let ten = 10 * std::mem::size_of::<(u64, u64)>();
+        let mut exact = ten;
+        let fitted = scan_wal(&mut File::open(&path).unwrap(), &mut exact, |_, _| {}).unwrap();
+        assert!(
+            fitted.index.is_some(),
+            "an index that fits its room exactly is kept"
+        );
+        assert_eq!(exact, 0, "and takes all of it");
+        let mut short = ten - 1;
+        let unfitted = scan_wal(&mut File::open(&path).unwrap(), &mut short, |_, _| {}).unwrap();
+        assert!(unfitted.index.is_none(), "one byte short keeps none");
+        assert_eq!(short, ten - 1, "and takes nothing");
     }
 
     #[test]
