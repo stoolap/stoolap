@@ -338,9 +338,10 @@ impl PersistenceManager {
             Error::internal(format!("failed to create persistence directory: {}", e))
         })?;
 
-        // Initialize WAL with config (including fast sync settings)
+        // Initialize WAL with config (including fast sync settings); its
+        // last LSN is read by `start`, once the database lock is held
         let wal_path = path.join("wal");
-        let wal = WALManager::with_config(&wal_path, config.sync_mode, Some(config))?;
+        let wal = WALManager::with_config_unread(&wal_path, config.sync_mode, Some(config))?;
 
         // Get initial LSN from WAL
         let initial_lsn = wal.current_lsn();

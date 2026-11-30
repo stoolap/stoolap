@@ -1067,6 +1067,9 @@ pub struct WALManager {
     synced_position: AtomicU64,
     /// WAL file sequence number (for rotation)
     wal_sequence: AtomicU64,
+    /// The current file as `cut_torn_tail` read it, for the replay that
+    /// follows to use instead of reading it again
+    current_scan: Mutex<Option<(String, ScannedWal)>>,
 }
 
 impl WALManager {
@@ -1174,6 +1177,25 @@ impl WALManager {
         sync_mode: SyncMode,
         config: Option<&PersistenceConfig>,
     ) -> Result<Self> {
+        Self::open(path, sync_mode, config, true)
+    }
+
+    /// Like `with_config`, but leaves the current file's last LSN to
+    /// `cut_torn_tail`, which reads the file once the database lock is held
+    pub(crate) fn with_config_unread(
+        path: impl AsRef<Path>,
+        sync_mode: SyncMode,
+        config: Option<&PersistenceConfig>,
+    ) -> Result<Self> {
+        Self::open(path, sync_mode, config, false)
+    }
+
+    fn open(
+        path: impl AsRef<Path>,
+        sync_mode: SyncMode,
+        config: Option<&PersistenceConfig>,
+        read_current: bool,
+    ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
 
         // Create WAL directory if it doesn't exist
@@ -1229,10 +1251,11 @@ impl WALManager {
                 if let Ok(mut file) = OpenOptions::new().read(true).append(true).open(&wal_path) {
                     // Read only: another process may own the file until the
                     // engine's lock is taken, and `cut_torn_tail` runs then
-                    if let Ok((last_lsn, _)) = find_valid_end(&mut file)
-                        && last_lsn > initial_lsn
+                    if read_current
+                        && let Ok(scanned) = scan_wal(&mut file)
+                        && scanned.last_lsn > initial_lsn
                     {
-                        initial_lsn = last_lsn;
+                        initial_lsn = scanned.last_lsn;
                     }
                     wal_file = Some(file);
                 }
@@ -1312,6 +1335,7 @@ impl WALManager {
             current_file_position: AtomicU64::new(initial_file_position),
             synced_position: AtomicU64::new(initial_file_position),
             wal_sequence: AtomicU64::new(initial_sequence),
+            current_scan: Mutex::new(None),
         })
     }
 
@@ -1880,26 +1904,48 @@ impl WALManager {
         });
 
         // =====================================================
-        // Phase 1: Analysis - Identify transaction outcomes
-        // Only collect txn_ids, not full entries (memory efficient)
+        // Phase 1: Analysis - read each file through once, every record
+        // checked, and collect the transactions' outcomes
         // =====================================================
         let mut committed_txns: I64Set = I64Set::new();
         let mut aborted_txns: I64Set = I64Set::new();
         let mut last_lsn = from_lsn;
+        let read_error = |path: &Path, e: io::Error| {
+            Error::internal(format!("failed to read WAL file {:?}: {}", path, e))
+        };
 
-        for wal_path in &wal_files {
-            Self::scan_wal_for_txn_status(
-                wal_path,
-                from_lsn,
-                &mut committed_txns,
-                &mut aborted_txns,
-                &mut last_lsn,
-            )?;
+        let mut current_scan = self.current_scan.lock().take();
+        let mut scans = Vec::with_capacity(wal_files.len());
+        for wal_path in wal_files {
+            // The file `cut_torn_tail` read, nothing appended to it since
+            let reused = current_scan.take_if(|(name, scanned)| {
+                wal_path.file_name().is_some_and(|n| n == name.as_str())
+                    && fs::metadata(&wal_path).is_ok_and(|m| m.len() == scanned.valid_end)
+            });
+            let scanned = match reused {
+                Some((_, scanned)) => scanned,
+                None => {
+                    let Ok(mut file) = File::open(&wal_path) else {
+                        continue; // Skip files we can't open
+                    };
+                    scan_wal(&mut file).map_err(|e| read_error(&wal_path, e))?
+                }
+            };
+            for &(lsn, txn_id, commits) in &scanned.markers {
+                if lsn > from_lsn {
+                    match commits {
+                        true => committed_txns.insert(txn_id),
+                        false => aborted_txns.insert(txn_id),
+                    };
+                }
+            }
+            last_lsn = last_lsn.max(scanned.last_lsn);
+            scans.push((wal_path, scanned));
         }
 
         // =====================================================
-        // Phase 2: REDO - Re-read WAL and apply committed entries
-        // Streaming approach: read and apply one entry at a time
+        // Phase 2: REDO - apply the committed entries, read again at the
+        // offsets phase 1 found them whole
         // =====================================================
         let mut applied_count = 0u64;
         let mut skipped_count = 0u64;
@@ -1907,20 +1953,20 @@ impl WALManager {
         // new transaction taking one would commit the old one's records too
         let mut max_txn_id = 0i64;
 
-        for wal_path in &wal_files {
-            let mut file = match File::open(wal_path) {
+        for (wal_path, scanned) in scans {
+            let mut file = match File::open(&wal_path) {
                 Ok(f) => f,
                 Err(_) => continue,
             };
-            let read_error = |e: io::Error| {
-                Error::internal(format!("failed to read WAL file {:?}: {}", wal_path, e))
-            };
-            let mut records = WalRecords::new(&mut file).map_err(read_error)?;
-            while let Some(record) = records.next().map_err(read_error)? {
+            let mut records = WalRecords::new(&mut file).map_err(|e| read_error(&wal_path, e))?;
+            for &(offset, lsn) in &scanned.records {
                 // Skip entries at or before from_lsn
-                if record.lsn <= from_lsn {
+                if lsn <= from_lsn {
                     continue;
                 }
+                let record = records
+                    .record_at(offset)
+                    .map_err(|e| read_error(&wal_path, e))?;
                 match WALEntry::decode(
                     record.lsn,
                     record.previous_lsn,
@@ -1967,10 +2013,10 @@ impl WALManager {
                     }
                 }
             }
-            if records.damaged > 0 {
+            if scanned.damaged > 0 {
                 eprintln!(
                     "Warning: WAL file {:?} held {} damaged records; recovery read on past them",
-                    wal_path, records.damaged
+                    wal_path, scanned.damaged
                 );
             }
         }
@@ -1989,51 +2035,6 @@ impl WALManager {
         })
     }
 
-    /// Phase 1 helper: Scan a WAL file for transaction commit/abort status
-    ///
-    /// This function only extracts transaction IDs and their commit/abort markers,
-    /// without storing full entry data. This keeps memory usage minimal during
-    /// the analysis phase of two-phase recovery.
-    fn scan_wal_for_txn_status(
-        wal_path: &Path,
-        from_lsn: u64,
-        committed_txns: &mut I64Set,
-        aborted_txns: &mut I64Set,
-        last_lsn: &mut u64,
-    ) -> Result<()> {
-        let mut file = match File::open(wal_path) {
-            Ok(f) => f,
-            Err(_) => return Ok(()), // Skip files we can't open
-        };
-        let read_error = |e: io::Error| {
-            Error::internal(format!("failed to read WAL file {:?}: {}", wal_path, e))
-        };
-        let mut records = WalRecords::new(&mut file).map_err(read_error)?;
-        while let Some(record) = records.next().map_err(read_error)? {
-            if record.lsn <= from_lsn {
-                continue;
-            }
-            let is_commit = record.flags.contains(WalFlags::COMMIT_MARKER);
-            if (is_commit || record.flags.contains(WalFlags::ABORT_MARKER))
-                && records.body().len() >= 12
-            {
-                let mut txn_id = [0u8; 8];
-                txn_id.copy_from_slice(&records.body()[..8]);
-                let txn_id = i64::from_le_bytes(txn_id);
-                if is_commit {
-                    committed_txns.insert(txn_id);
-                } else {
-                    aborted_txns.insert(txn_id);
-                }
-            }
-            if record.lsn > *last_lsn {
-                *last_lsn = record.lsn;
-            }
-        }
-
-        Ok(())
-    }
-
     /// Drops the bytes after the last record of the current file that reads
     /// whole: a write a crash cut, which records appended after it would be
     /// read from inside. Run once the engine holds the database lock, before
@@ -2047,7 +2048,8 @@ impl WALManager {
         };
         let check_error =
             |e: io::Error| Error::internal(format!("failed to check WAL file {}: {}", name, e));
-        let (last_lsn, valid_end) = find_valid_end(file).map_err(check_error)?;
+        let scanned = scan_wal(file).map_err(check_error)?;
+        let (last_lsn, valid_end) = (scanned.last_lsn, scanned.valid_end);
         let len = file.metadata().map_err(check_error)?.len();
         if len > valid_end {
             // The append handle goes on at the new end
@@ -2069,10 +2071,12 @@ impl WALManager {
             self.synced_position.store(valid_end, Ordering::Release);
         }
         self.current_lsn.fetch_max(last_lsn, Ordering::AcqRel);
+        self.previous_lsn.fetch_max(last_lsn, Ordering::AcqRel);
         // What the file holds at open is durable
         for done in [&self.written_lsn, &self.synced_lsn, &self.buffered_lsn] {
             done.fetch_max(last_lsn, Ordering::AcqRel);
         }
+        *self.current_scan.lock() = Some((name, scanned));
         Ok(())
     }
 
@@ -2546,7 +2550,18 @@ struct WalRecordHead {
     flags: WalFlags,
     lsn: u64,
     previous_lsn: u64,
+    start: u64,
     end: u64,
+}
+
+/// The fixed fields of the header at a reader's position
+struct RawHeader {
+    magic: u32,
+    header_size: usize,
+    entry_size: usize,
+    flags: WalFlags,
+    lsn: u64,
+    previous_lsn: u64,
 }
 
 /// Reads a WAL file's records in order, each whole with its checksum. A
@@ -2585,6 +2600,25 @@ impl<'a> WalRecords<'a> {
     /// The data portion and CRC of the record last read
     fn body(&self) -> &[u8] {
         &self.buf[self.body.clone()]
+    }
+
+    /// The header at `start`, its 32 bytes buffered
+    fn header(&self) -> RawHeader {
+        let header = &self.buf[self.start..self.start + 32];
+        let word = |at: usize| {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&header[at..at + 8]);
+            u64::from_le_bytes(bytes)
+        };
+        RawHeader {
+            magic: u32::from_le_bytes([header[0], header[1], header[2], header[3]]),
+            header_size: u16::from_le_bytes([header[6], header[7]]) as usize,
+            entry_size: u32::from_le_bytes([header[24], header[25], header[26], header[27]])
+                as usize,
+            flags: WalFlags::from_byte(header[5]),
+            lsn: word(8),
+            previous_lsn: word(16),
+        }
     }
 
     /// Whether `need` bytes past `start` are buffered, read on until they
@@ -2640,29 +2674,24 @@ impl<'a> WalRecords<'a> {
             if !self.fill(32)? {
                 return Ok(None);
             }
-            let header = &self.buf[self.start..self.start + 32];
-            let word = |at: usize| {
-                let mut bytes = [0u8; 8];
-                bytes.copy_from_slice(&header[at..at + 8]);
-                u64::from_le_bytes(bytes)
-            };
-            let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-            let header_size = u16::from_le_bytes([header[6], header[7]]) as usize;
-            let entry_size =
-                u32::from_le_bytes([header[24], header[25], header[26], header[27]]) as usize;
-            let (flags, lsn, previous_lsn) = (WalFlags::from_byte(header[5]), word(8), word(16));
-            if magic == WAL_ENTRY_MAGIC && header_size >= 32 && entry_size <= 64 * 1024 * 1024 {
-                let len = header_size + entry_size + 4;
+            let head = self.header();
+            if head.magic == WAL_ENTRY_MAGIC
+                && head.header_size >= 32
+                && head.entry_size <= 64 * 1024 * 1024
+            {
+                let len = head.header_size + head.entry_size + 4;
                 if self.fill(len)? {
-                    let body = self.start + header_size..self.start + len;
+                    let body = self.start + head.header_size..self.start + len;
                     if record_checksum_holds(&self.buf[body.clone()]) {
+                        let start = self.base + self.start as u64;
                         self.body = body;
                         self.start += len;
                         return Ok(Some(WalRecordHead {
-                            flags,
-                            lsn,
-                            previous_lsn,
-                            end: self.base + self.start as u64,
+                            flags: head.flags,
+                            lsn: head.lsn,
+                            previous_lsn: head.previous_lsn,
+                            start,
+                            end: start + len as u64,
                         }));
                     }
                 }
@@ -2674,20 +2703,83 @@ impl<'a> WalRecords<'a> {
             }
         }
     }
+
+    /// The record at `offset`, which an earlier read of the file found
+    /// whole, so its checksum is not checked again. Offsets come in file order
+    fn record_at(&mut self, offset: u64) -> io::Result<WalRecordHead> {
+        let position = self.base + self.start as u64;
+        debug_assert!(offset >= position, "WAL record offsets in file order");
+        let ahead = offset - position;
+        if ahead <= (self.filled - self.start) as u64 {
+            self.start += ahead as usize;
+        } else {
+            self.file.seek(SeekFrom::Start(offset))?;
+            (self.base, self.start, self.filled) = (offset, 0, 0);
+        }
+        let gone = || {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("the record at offset {} is gone", offset),
+            )
+        };
+        if !self.fill(32)? {
+            return Err(gone());
+        }
+        let head = self.header();
+        let len = head.header_size + head.entry_size + 4;
+        if !self.fill(len)? {
+            return Err(gone());
+        }
+        self.body = self.start + head.header_size..self.start + len;
+        self.start += len;
+        Ok(WalRecordHead {
+            flags: head.flags,
+            lsn: head.lsn,
+            previous_lsn: head.previous_lsn,
+            start: offset,
+            end: offset + len as u64,
+        })
+    }
 }
 
-/// The last LSN of the records that read whole, and the offset just past
-/// the last of them: bytes after it are a write a crash cut, and a reopen
-/// appends at that offset rather than after them
-fn find_valid_end(file: &mut File) -> io::Result<(u64, u64)> {
+/// A WAL file read through once, every record checked: what the torn tail
+/// cut and both replay passes need of it
+struct ScannedWal {
+    /// The LSN of the last record that read whole, and the offset past it:
+    /// bytes after it are a write a crash cut
+    last_lsn: u64,
+    valid_end: u64,
+    /// Offset and LSN of each record that read whole, in file order
+    records: Vec<(u64, u64)>,
+    /// LSN, transaction id and whether it commits, of each commit or abort marker
+    markers: Vec<(u64, i64, bool)>,
+    /// Records passed over
+    damaged: u64,
+}
+
+fn scan_wal(file: &mut File) -> io::Result<ScannedWal> {
     let mut records = WalRecords::new(file)?;
-    let mut last_lsn = 0u64;
-    let mut valid_end = 0u64;
+    let mut scanned = ScannedWal {
+        last_lsn: 0,
+        valid_end: 0,
+        records: Vec::new(),
+        markers: Vec::new(),
+        damaged: 0,
+    };
     while let Some(record) = records.next()? {
-        last_lsn = last_lsn.max(record.lsn);
-        valid_end = record.end;
+        scanned.last_lsn = scanned.last_lsn.max(record.lsn);
+        scanned.valid_end = record.end;
+        scanned.records.push((record.start, record.lsn));
+        let commits = record.flags.contains(WalFlags::COMMIT_MARKER);
+        if (commits || record.flags.contains(WalFlags::ABORT_MARKER)) && records.body().len() >= 12
+        {
+            let mut txn_id = [0u8; 8];
+            txn_id.copy_from_slice(&records.body()[..8]);
+            (scanned.markers).push((record.lsn, i64::from_le_bytes(txn_id), commits));
+        }
     }
-    Ok((last_lsn, valid_end))
+    scanned.damaged = records.damaged;
+    Ok(scanned)
 }
 
 #[cfg(test)]
@@ -3394,7 +3486,7 @@ mod tests {
     }
 
     #[test]
-    fn test_find_valid_end() {
+    fn test_scan_wal_finds_the_valid_end() {
         let dir = tempdir().unwrap();
         let wal_path = dir.path().join("wal");
 
@@ -3430,9 +3522,46 @@ mod tests {
         wal_files.sort_by_key(|e| e.file_name());
 
         let path = wal_files.last().unwrap().path();
-        let (last_lsn, valid_end) = find_valid_end(&mut File::open(&path).unwrap()).unwrap();
-        assert_eq!(last_lsn, 10);
-        assert_eq!(valid_end, fs::metadata(&path).unwrap().len());
+        let scanned = scan_wal(&mut File::open(&path).unwrap()).unwrap();
+        assert_eq!(scanned.last_lsn, 10);
+        assert_eq!(scanned.valid_end, fs::metadata(&path).unwrap().len());
+        assert_eq!(scanned.records.len(), 10);
+    }
+
+    #[test]
+    fn a_replay_reads_the_records_appended_after_the_torn_tail_cut() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+        let insert =
+            |txn: i64| WALEntry::new(txn, "t".into(), txn, WALOperationType::Insert, vec![1]);
+        {
+            let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
+            for txn in 1..=3 {
+                wal.append_entry(insert(txn)).unwrap();
+                wal.write_commit_marker(txn).unwrap();
+            }
+            wal.close().unwrap();
+        }
+        let wal = WALManager::with_config_unread(&wal_path, SyncMode::Full, None).unwrap();
+        wal.cut_torn_tail().unwrap();
+        assert_eq!((wal.current_lsn(), wal.previous_lsn()), (6, 6));
+        wal.append_entry(insert(4)).unwrap();
+        wal.write_commit_marker(4).unwrap();
+
+        let mut rows = Vec::new();
+        wal.replay_two_phase(0, |entry| {
+            if !entry.is_commit_marker() {
+                rows.push(entry.row_id);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![1, 2, 3, 4],
+            "the record appended after the cut replays"
+        );
+        wal.close().unwrap();
     }
 
     #[test]
