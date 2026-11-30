@@ -1467,7 +1467,7 @@ impl MVCCEngine {
         // Initialize persistence manager if path is provided and persistence is enabled
         let mut persistence_error = None;
         let persistence = if !path.is_empty() && config.persistence.enabled {
-            match PersistenceManager::new(Some(Path::new(&path)), &config.persistence) {
+            match PersistenceManager::new_unread(Some(Path::new(&path)), &config.persistence) {
                 Ok(pm) => Some(pm),
                 Err(e) => {
                     persistence_error = Some(e);
