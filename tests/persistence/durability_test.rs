@@ -64,6 +64,8 @@ struct WalEntryInfo {
     data_offset: usize,
     /// Byte offset of the CRC32 (last 4 bytes of entry)
     crc_offset: usize,
+    /// Transaction id the data portion starts with; DDL records carry a negative one
+    txn_id: i64,
 }
 
 struct TestFixture {
@@ -159,6 +161,10 @@ fn find_entry_boundaries(data: &[u8]) -> Vec<WalEntryInfo> {
 
         let crc_offset = data_offset + entry_size;
 
+        let txn_id = match data.get(data_offset..data_offset + 8) {
+            Some(bytes) if entry_size >= 8 => i64::from_le_bytes(bytes.try_into().unwrap()),
+            _ => 0,
+        };
         entries.push(WalEntryInfo {
             offset: pos,
             total_size,
@@ -167,6 +173,7 @@ fn find_entry_boundaries(data: &[u8]) -> Vec<WalEntryInfo> {
             entry_size,
             data_offset,
             crc_offset,
+            txn_id,
         });
 
         pos += total_size;
@@ -208,12 +215,22 @@ fn remove_lock_file(db_path: &Path) {
     let _ = fs::remove_file(lock_file);
 }
 
-/// Create a database with known data, then close it.
+/// Create a database with known data, its rows left in the WAL: closed
+/// without a checkpoint, so recovery reads every row from the log.
 /// Each transaction is auto-committed (one INSERT per execute call).
 fn setup_test_db(num_txns: usize, rows_per_txn: usize) -> TestFixture {
+    create_test_db(num_txns, rows_per_txn, "?checkpoint_on_close=off")
+}
+
+/// `setup_test_db` closed with its checkpoint, which writes checkpoint.meta
+fn setup_test_db_checkpointed(num_txns: usize, rows_per_txn: usize) -> TestFixture {
+    create_test_db(num_txns, rows_per_txn, "")
+}
+
+fn create_test_db(num_txns: usize, rows_per_txn: usize, params: &str) -> TestFixture {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("test.db");
-    let dsn = format!("file://{}", db_path.display());
+    let dsn = format!("file://{}{}", db_path.display(), params);
 
     {
         let db = Database::open(&dsn).unwrap();
@@ -253,11 +270,12 @@ fn setup_test_db(num_txns: usize, rows_per_txn: usize) -> TestFixture {
     }
 }
 
-/// Create a database with large TEXT values (> 64 bytes) to trigger LZ4 compression
+/// Create a database with large TEXT values (> 64 bytes) to trigger LZ4
+/// compression, its rows left in the WAL as `setup_test_db` leaves them
 fn setup_test_db_large_rows(num_txns: usize, rows_per_txn: usize) -> TestFixture {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("test.db");
-    let dsn = format!("file://{}", db_path.display());
+    let dsn = format!("file://{}?checkpoint_on_close=off", db_path.display());
 
     {
         let db = Database::open(&dsn).unwrap();
@@ -523,31 +541,24 @@ fn test_sector_loss_first_page() {
     let mut data = fs::read(wal_path).unwrap();
 
     // Only corrupt if the file is large enough
-    if data.len() > 4096 {
-        zero_page(&mut data, 0);
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        data.len() > 4096,
+        "the WAL holds what the corruption targets"
+    );
+    zero_page(&mut data, 0);
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
 
-    // scan_for_magic should recover entries beyond page 0
-    // We might get 0 rows if DDL was on page 0, or partial recovery
-    let db = Database::open(&fixture.dsn).unwrap();
-    // Just verify it opens and is usable (table may or may not exist)
-    let result: Result<i64, _> = db.query_one("SELECT COUNT(*) FROM test_data", ());
-    if let Ok(count) = result {
-        // If table exists, verify DB is usable
-        let new_id = count + 10000;
-        db.execute(
-            &format!(
-                "INSERT INTO test_data (id, value, seq) VALUES ({}, 'post_recovery', 999)",
-                new_id
-            ),
-            (),
-        )
-        .unwrap();
-    }
-    // If table doesn't exist, that's also valid — DDL was on the zeroed page
+    // The table's CreateTable record was on the zeroed page: the log holds
+    // rows of a table it no longer names, and the open refuses
+    let error = Database::open(&fixture.dsn)
+        .err()
+        .expect("the open refuses rows of a table the log does not name");
+    assert!(
+        error.to_string().contains("table 'test_data' not found"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -627,11 +638,13 @@ fn test_bit_flip_magic_bytes() {
     let entries = find_entry_boundaries(&data);
 
     // Flip a bit in a middle entry's magic bytes
-    if entries.len() >= 3 {
-        let target = &entries[entries.len() / 2];
-        flip_bit(&mut data, target.offset, 0); // Flip bit 0 of first magic byte
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        entries.len() >= 3,
+        "the WAL holds what the corruption targets"
+    );
+    let target = &entries[entries.len() / 2];
+    flip_bit(&mut data, target.offset, 0); // Flip bit 0 of first magic byte
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // scan_for_magic skips the corrupted entry, recovers the rest
@@ -649,11 +662,13 @@ fn test_bit_flip_crc() {
     let entries = find_entry_boundaries(&data);
 
     // Flip a bit in a middle entry's CRC
-    if entries.len() >= 3 {
-        let target = &entries[entries.len() / 2];
-        flip_bit(&mut data, target.crc_offset, 3); // Flip bit 3 of CRC
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        entries.len() >= 3,
+        "the WAL holds what the corruption targets"
+    );
+    let target = &entries[entries.len() / 2];
+    flip_bit(&mut data, target.crc_offset, 3); // Flip bit 3 of CRC
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     verify_recovery_at_least(&fixture, "test_data", 0);
@@ -670,12 +685,14 @@ fn test_bit_flip_data_portion() {
     let entries = find_entry_boundaries(&data);
 
     // Flip a bit in the data portion of a middle entry
-    if entries.len() >= 3 {
-        let target = &entries[entries.len() / 2];
-        let data_mid = target.data_offset + target.entry_size / 2;
-        flip_bit(&mut data, data_mid, 5);
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        entries.len() >= 3,
+        "the WAL holds what the corruption targets"
+    );
+    let target = &entries[entries.len() / 2];
+    let data_mid = target.data_offset + target.entry_size / 2;
+    flip_bit(&mut data, data_mid, 5);
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // CRC mismatch -> entry skipped
@@ -694,12 +711,14 @@ fn test_bit_flip_entry_size() {
 
     // Flip a high bit in entry_size field of a middle entry
     // This causes wrong size reading, cascading to magic scan recovery
-    if entries.len() >= 3 {
-        let target = &entries[entries.len() / 2];
-        // entry_size is at offset +24 (4 bytes, little-endian)
-        flip_bit(&mut data, target.offset + 24, 7); // Flip bit 7 -> adds 128 to low byte
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        entries.len() >= 3,
+        "the WAL holds what the corruption targets"
+    );
+    let target = &entries[entries.len() / 2];
+    // entry_size is at offset +24 (4 bytes, little-endian)
+    flip_bit(&mut data, target.offset + 24, 7); // Flip bit 7 -> adds 128 to low byte
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     verify_recovery_at_least(&fixture, "test_data", 0);
@@ -717,12 +736,14 @@ fn test_bit_flip_flags_compressed() {
     let entries = find_entry_boundaries(&data);
 
     // Set the COMPRESSED flag on an uncompressed entry
-    if entries.len() >= 3 {
-        let target = &entries[entries.len() / 2];
-        // flags byte is at offset + 5
-        data[target.offset + 5] |= COMPRESSED_FLAG;
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        entries.len() >= 3,
+        "the WAL holds what the corruption targets"
+    );
+    let target = &entries[entries.len() / 2];
+    // flags byte is at offset + 5
+    data[target.offset + 5] |= COMPRESSED_FLAG;
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // LZ4 decompress fails on non-LZ4 data -> entry skipped
@@ -735,15 +756,13 @@ fn test_bit_flip_flags_compressed() {
 
 #[test]
 fn test_checkpoint_corrupt_magic() {
-    let fixture = setup_test_db(5, 3);
+    let fixture = setup_test_db_checkpointed(5, 3);
 
-    if let Some(cp_path) = find_checkpoint_file(&fixture.db_path) {
-        let mut data = fs::read(&cp_path).unwrap();
-        if data.len() >= 4 {
-            zero_range(&mut data, 0, 4); // Zero magic bytes
-            fs::write(&cp_path, &data).unwrap();
-        }
-    }
+    let cp_path = find_checkpoint_file(&fixture.db_path).expect("the close wrote checkpoint.meta");
+    let mut data = fs::read(&cp_path).unwrap();
+    assert!(data.len() >= 4, "checkpoint.meta holds a magic");
+    zero_range(&mut data, 0, 4); // Zero magic bytes
+    fs::write(&cp_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // Falls back to WAL file scan, full recovery
@@ -752,16 +771,14 @@ fn test_checkpoint_corrupt_magic() {
 
 #[test]
 fn test_checkpoint_corrupt_crc() {
-    let fixture = setup_test_db(5, 3);
+    let fixture = setup_test_db_checkpointed(5, 3);
 
-    if let Some(cp_path) = find_checkpoint_file(&fixture.db_path) {
-        let mut data = fs::read(&cp_path).unwrap();
-        if data.len() >= 4 {
-            let crc_offset = data.len() - 4;
-            flip_bit(&mut data, crc_offset, 0); // Flip bit in CRC
-            fs::write(&cp_path, &data).unwrap();
-        }
-    }
+    let cp_path = find_checkpoint_file(&fixture.db_path).expect("the close wrote checkpoint.meta");
+    let mut data = fs::read(&cp_path).unwrap();
+    assert!(data.len() >= 4, "checkpoint.meta holds a CRC");
+    let crc_offset = data.len() - 4;
+    flip_bit(&mut data, crc_offset, 0); // Flip bit in CRC
+    fs::write(&cp_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     verify_recovery_exact(&fixture, "test_data", 15);
@@ -769,14 +786,12 @@ fn test_checkpoint_corrupt_crc() {
 
 #[test]
 fn test_checkpoint_truncated() {
-    let fixture = setup_test_db(5, 3);
+    let fixture = setup_test_db_checkpointed(5, 3);
 
-    if let Some(cp_path) = find_checkpoint_file(&fixture.db_path) {
-        let data = fs::read(&cp_path).unwrap();
-        if data.len() > 10 {
-            fs::write(&cp_path, &data[..10]).unwrap(); // Truncate to 10 bytes
-        }
-    }
+    let cp_path = find_checkpoint_file(&fixture.db_path).expect("the close wrote checkpoint.meta");
+    let data = fs::read(&cp_path).unwrap();
+    assert!(data.len() > 10, "checkpoint.meta is longer than the cut");
+    fs::write(&cp_path, &data[..10]).unwrap(); // Truncate to 10 bytes
 
     remove_lock_file(&fixture.db_path);
     verify_recovery_exact(&fixture, "test_data", 15);
@@ -784,13 +799,12 @@ fn test_checkpoint_truncated() {
 
 #[test]
 fn test_checkpoint_zeroed() {
-    let fixture = setup_test_db(5, 3);
+    let fixture = setup_test_db_checkpointed(5, 3);
 
-    if let Some(cp_path) = find_checkpoint_file(&fixture.db_path) {
-        let data = fs::read(&cp_path).unwrap();
-        let zeroed = vec![0u8; data.len()];
-        fs::write(&cp_path, &zeroed).unwrap();
-    }
+    let cp_path = find_checkpoint_file(&fixture.db_path).expect("the close wrote checkpoint.meta");
+    let data = fs::read(&cp_path).unwrap();
+    let zeroed = vec![0u8; data.len()];
+    fs::write(&cp_path, &zeroed).unwrap();
 
     remove_lock_file(&fixture.db_path);
     verify_recovery_exact(&fixture, "test_data", 15);
@@ -798,11 +812,10 @@ fn test_checkpoint_zeroed() {
 
 #[test]
 fn test_checkpoint_deleted() {
-    let fixture = setup_test_db(5, 3);
+    let fixture = setup_test_db_checkpointed(5, 3);
 
-    if let Some(cp_path) = find_checkpoint_file(&fixture.db_path) {
-        fs::remove_file(&cp_path).unwrap();
-    }
+    let cp_path = find_checkpoint_file(&fixture.db_path).expect("the close wrote checkpoint.meta");
+    fs::remove_file(&cp_path).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // No checkpoint, scans WAL dir from LSN 0, full recovery
@@ -819,8 +832,8 @@ fn find_dml_data_entries(entries: &[WalEntryInfo]) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, e)| {
-            // Not a commit or abort marker
-            (e.flags & COMMIT_MARKER_FLAG) == 0 && (e.flags & 0x04) == 0
+            // Not a commit or abort marker, and not a DDL record
+            (e.flags & COMMIT_MARKER_FLAG) == 0 && (e.flags & 0x04) == 0 && e.txn_id >= 0
         })
         .map(|(i, _)| i)
         .collect()
@@ -848,12 +861,14 @@ fn test_first_data_entry_corrupt() {
     let dml_entries = find_dml_data_entries(&entries);
 
     // Corrupt the first DML entry's magic
-    if !dml_entries.is_empty() {
-        let idx = dml_entries[0];
-        let target = &entries[idx];
-        zero_range(&mut data, target.offset, 4); // Zero magic
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        !dml_entries.is_empty(),
+        "the WAL holds what the corruption targets"
+    );
+    let idx = dml_entries[0];
+    let target = &entries[idx];
+    zero_range(&mut data, target.offset, 4); // Zero magic
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // DDL (CREATE TABLE) must survive; first DML skipped, rest may recover
@@ -891,12 +906,14 @@ fn test_middle_entry_corrupt() {
     let entries = find_entry_boundaries(&data);
 
     // Zero the magic of a middle entry
-    if entries.len() >= 3 {
-        let mid_idx = entries.len() / 2;
-        let target = &entries[mid_idx];
-        zero_range(&mut data, target.offset, 4);
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        entries.len() >= 3,
+        "the WAL holds what the corruption targets"
+    );
+    let mid_idx = entries.len() / 2;
+    let target = &entries[mid_idx];
+    zero_range(&mut data, target.offset, 4);
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // scan_for_magic skips it, entries before/after recovered
@@ -915,12 +932,14 @@ fn test_commit_marker_destroyed() {
     let commit_entries = find_commit_entries(&entries);
 
     // Zero the last commit marker -> that transaction becomes "in-doubt" -> aborted
-    if !commit_entries.is_empty() {
-        let last_commit_idx = commit_entries[commit_entries.len() - 1];
-        let target = &entries[last_commit_idx];
-        zero_range(&mut data, target.offset, target.total_size);
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        !commit_entries.is_empty(),
+        "the WAL holds what the corruption targets"
+    );
+    let last_commit_idx = commit_entries[commit_entries.len() - 1];
+    let target = &entries[last_commit_idx];
+    zero_range(&mut data, target.offset, target.total_size);
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // The transaction whose commit marker was destroyed should be treated as aborted
@@ -941,14 +960,16 @@ fn test_data_entries_destroyed_commit_intact() {
 
     // Zero all DML entries for the last batch while keeping commit markers
     // (Zero magic of the last few DML entries)
-    if dml_entries.len() >= 3 {
-        // Zero last 3 DML entries
-        for &idx in &dml_entries[dml_entries.len() - 3..] {
-            let target = &entries[idx];
-            zero_range(&mut data, target.offset, 4); // Zero magic
-        }
-        fs::write(wal_path, &data).unwrap();
+    assert!(
+        dml_entries.len() >= 3,
+        "the WAL holds what the corruption targets"
+    );
+    // Zero last 3 DML entries
+    for &idx in &dml_entries[dml_entries.len() - 3..] {
+        let target = &entries[idx];
+        zero_range(&mut data, target.offset, 4); // Zero magic
     }
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // Commit marker found but data entries gone -> those rows won't be recovered
@@ -1064,17 +1085,19 @@ fn test_lsn_gap_in_sequence() {
     let data = fs::read(wal_path).unwrap();
     let entries = find_entry_boundaries(&data);
 
-    if entries.len() >= 5 {
-        let remove_idx = entries.len() / 2;
-        let target = &entries[remove_idx];
-        let before = &data[..target.offset];
-        let after = &data[target.offset + target.total_size..];
+    assert!(
+        entries.len() >= 5,
+        "the WAL holds what the corruption targets"
+    );
+    let remove_idx = entries.len() / 2;
+    let target = &entries[remove_idx];
+    let before = &data[..target.offset];
+    let after = &data[target.offset + target.total_size..];
 
-        let mut spliced = Vec::with_capacity(before.len() + after.len());
-        spliced.extend_from_slice(before);
-        spliced.extend_from_slice(after);
-        fs::write(wal_path, &spliced).unwrap();
-    }
+    let mut spliced = Vec::with_capacity(before.len() + after.len());
+    spliced.extend_from_slice(before);
+    spliced.extend_from_slice(after);
+    fs::write(wal_path, &spliced).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // Remaining entries have valid magic/CRC, should be recovered normally
@@ -1092,15 +1115,17 @@ fn test_duplicate_entry_in_wal() {
     let data = fs::read(wal_path).unwrap();
     let entries = find_entry_boundaries(&data);
 
-    if entries.len() >= 3 {
-        let dup_idx = entries.len() / 2;
-        let target = &entries[dup_idx];
-        let entry_bytes = &data[target.offset..target.offset + target.total_size];
+    assert!(
+        entries.len() >= 3,
+        "the WAL holds what the corruption targets"
+    );
+    let dup_idx = entries.len() / 2;
+    let target = &entries[dup_idx];
+    let entry_bytes = &data[target.offset..target.offset + target.total_size];
 
-        let mut new_data = data.clone();
-        new_data.extend_from_slice(entry_bytes);
-        fs::write(wal_path, &new_data).unwrap();
-    }
+    let mut new_data = data.clone();
+    new_data.extend_from_slice(entry_bytes);
+    fs::write(wal_path, &new_data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // Duplicate entry may cause PK conflict but recovery should still succeed
@@ -1113,11 +1138,10 @@ fn test_duplicate_entry_in_wal() {
 #[test]
 fn test_recovery_without_checkpoint() {
     // Delete checkpoint.meta entirely, keep WAL
-    let fixture = setup_test_db(5, 3);
+    let fixture = setup_test_db_checkpointed(5, 3);
 
-    if let Some(cp_path) = find_checkpoint_file(&fixture.db_path) {
-        fs::remove_file(&cp_path).unwrap();
-    }
+    let cp_path = find_checkpoint_file(&fixture.db_path).expect("the close wrote checkpoint.meta");
+    fs::remove_file(&cp_path).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // from_lsn=0, all entries replayed from WAL scan
@@ -1147,29 +1171,38 @@ fn test_corrupt_compressed_payload() {
         .map(|(i, _)| i)
         .collect();
 
-    if !compressed.is_empty() {
-        let target_idx = compressed[compressed.len() / 2];
-        let target = &entries[target_idx];
+    assert!(
+        !compressed.is_empty(),
+        "the WAL holds what the corruption targets"
+    );
+    let target_idx = compressed[compressed.len() / 2];
+    let target = &entries[target_idx];
 
-        // Flip bytes in the compressed payload, then recompute CRC
-        let data_mid = target.data_offset + target.entry_size / 2;
-        if data_mid < data.len() {
-            data[data_mid] ^= 0xFF;
-            data[data_mid.saturating_sub(1)] ^= 0xAA;
+    // Flip bytes in the compressed payload, then recompute CRC
+    let data_mid = target.data_offset + target.entry_size / 2;
+    if data_mid < data.len() {
+        data[data_mid] ^= 0xFF;
+        data[data_mid.saturating_sub(1)] ^= 0xAA;
 
-            // Recompute CRC over the data portion
-            let data_start = target.data_offset;
-            let data_end = target.crc_offset;
-            let new_crc = crc32fast::hash(&data[data_start..data_end]);
-            data[target.crc_offset..target.crc_offset + 4].copy_from_slice(&new_crc.to_le_bytes());
+        // Recompute CRC over the data portion
+        let data_start = target.data_offset;
+        let data_end = target.crc_offset;
+        let new_crc = crc32fast::hash(&data[data_start..data_end]);
+        data[target.crc_offset..target.crc_offset + 4].copy_from_slice(&new_crc.to_le_bytes());
 
-            fs::write(wal_path, &data).unwrap();
-        }
+        fs::write(wal_path, &data).unwrap();
     }
 
     remove_lock_file(&fixture.db_path);
-    // Valid CRC but LZ4 decompress fails -> entry skipped
-    verify_recovery_at_least(&fixture, "test_data", 0);
+    // Its checksum holds but its payload does not decompress: not torn,
+    // what it says is unknown, and the open refuses
+    let error = Database::open(&fixture.dsn)
+        .err()
+        .expect("the open refuses a record it cannot read");
+    assert!(
+        error.to_string().contains("cannot decode the WAL record"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1224,17 +1257,28 @@ fn test_clear_compressed_flag_on_compressed() {
         .map(|(i, _)| i)
         .collect();
 
-    if !compressed.is_empty() {
-        let target_idx = compressed[compressed.len() / 2];
-        let target = &entries[target_idx];
-        // Clear COMPRESSED flag
-        data[target.offset + 5] &= !COMPRESSED_FLAG;
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        !compressed.is_empty(),
+        "the WAL holds what the corruption targets"
+    );
+    let target_idx = compressed[compressed.len() / 2];
+    let target = &entries[target_idx];
+    // Clear COMPRESSED flag
+    data[target.offset + 5] &= !COMPRESSED_FLAG;
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
-    // Raw compressed bytes interpreted as row data -> deserialization fails -> entry skipped
-    verify_recovery_at_least(&fixture, "test_data", 0);
+    // The flag is outside the checksum: the record reads whole, its raw
+    // bytes do not apply as a row, and the open refuses
+    let error = Database::open(&fixture.dsn)
+        .err()
+        .expect("the open refuses a record it cannot apply");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot replay the Insert record"),
+        "{error}"
+    );
 }
 
 // ============================================================================
@@ -1252,18 +1296,22 @@ fn test_combined_torn_write_plus_bit_flip() {
     let entries = find_entry_boundaries(&data);
 
     // Bit flip in a middle entry
-    if entries.len() >= 5 {
-        let mid = entries.len() / 2;
-        let target = &entries[mid];
-        flip_bit(&mut data, target.data_offset + 5, 2);
-    }
+    assert!(
+        entries.len() >= 5,
+        "the WAL holds what the corruption targets"
+    );
+    let mid = entries.len() / 2;
+    let target = &entries[mid];
+    flip_bit(&mut data, target.data_offset + 5, 2);
 
     // Truncate the last entry
-    if entries.len() >= 2 {
-        let last = &entries[entries.len() - 1];
-        let truncate_at = last.offset + WAL_HEADER_SIZE / 2;
-        data.truncate(truncate_at);
-    }
+    assert!(
+        entries.len() >= 2,
+        "the WAL holds what the corruption targets"
+    );
+    let last = &entries[entries.len() - 1];
+    let truncate_at = last.offset + WAL_HEADER_SIZE / 2;
+    data.truncate(truncate_at);
 
     fs::write(wal_path, &data).unwrap();
 
@@ -1284,12 +1332,14 @@ fn test_many_transactions_last_commit_corrupt() {
     let commit_entries = find_commit_entries(&entries);
 
     // Corrupt the last commit marker
-    if !commit_entries.is_empty() {
-        let last_commit_idx = commit_entries[commit_entries.len() - 1];
-        let target = &entries[last_commit_idx];
-        zero_range(&mut data, target.offset, target.total_size);
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        !commit_entries.is_empty(),
+        "the WAL holds what the corruption targets"
+    );
+    let last_commit_idx = commit_entries[commit_entries.len() - 1];
+    let target = &entries[last_commit_idx];
+    zero_range(&mut data, target.offset, target.total_size);
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // 19 transactions should be recovered, last one treated as uncommitted
@@ -1522,14 +1572,16 @@ fn test_wal_magic_at_very_end_of_file() {
     assert!(!entries.is_empty());
 
     // Truncate to end of second-to-last entry, then append just magic bytes
-    if entries.len() >= 2 {
-        let second_to_last = &entries[entries.len() - 2];
-        let end_of_stl = second_to_last.offset + second_to_last.total_size;
-        data.truncate(end_of_stl);
-        // Append just the magic bytes (incomplete header)
-        data.extend_from_slice(&WAL_ENTRY_MAGIC.to_le_bytes());
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        entries.len() >= 2,
+        "the WAL holds what the corruption targets"
+    );
+    let second_to_last = &entries[entries.len() - 2];
+    let end_of_stl = second_to_last.offset + second_to_last.total_size;
+    data.truncate(end_of_stl);
+    // Append just the magic bytes (incomplete header)
+    data.extend_from_slice(&WAL_ENTRY_MAGIC.to_le_bytes());
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     verify_recovery_at_least(&fixture, "test_data", 0);
@@ -1552,12 +1604,14 @@ fn test_multiple_wal_files_one_corrupt() {
     } else {
         // Only one WAL file — corrupt the first page but leave the rest
         let mut data = fs::read(&wal_files[0]).unwrap();
-        if data.len() > 4096 {
-            // Corrupt middle portion, leave start and end intact
-            let mid = data.len() / 2;
-            zero_range(&mut data, mid, 100);
-            fs::write(&wal_files[0], &data).unwrap();
-        }
+        assert!(
+            data.len() > 4096,
+            "the WAL holds what the corruption targets"
+        );
+        // Corrupt middle portion, leave start and end intact
+        let mid = data.len() / 2;
+        zero_range(&mut data, mid, 100);
+        fs::write(&wal_files[0], &data).unwrap();
     }
 
     remove_lock_file(&fixture.db_path);
@@ -1612,12 +1666,14 @@ fn test_repeated_recovery_idempotent() {
     let entries = find_entry_boundaries(&data);
 
     // Corrupt a middle entry
-    if entries.len() >= 3 {
-        let mid = entries.len() / 2;
-        let target = &entries[mid];
-        flip_bit(&mut data, target.crc_offset, 0);
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        entries.len() >= 3,
+        "the WAL holds what the corruption targets"
+    );
+    let mid = entries.len() / 2;
+    let target = &entries[mid];
+    flip_bit(&mut data, target.crc_offset, 0);
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
 
@@ -1657,19 +1713,21 @@ fn test_concurrent_corruption_patterns() {
     let mut data = fs::read(wal_path).unwrap();
     let entries = find_entry_boundaries(&data);
 
-    if entries.len() >= 8 {
-        // Corruption 1: Flip bit in entry 2's CRC
-        let target1 = &entries[2];
-        flip_bit(&mut data, target1.crc_offset, 4);
+    assert!(
+        entries.len() >= 8,
+        "the WAL holds what the corruption targets"
+    );
+    // Corruption 1: Flip bit in entry 2's CRC
+    let target1 = &entries[2];
+    flip_bit(&mut data, target1.crc_offset, 4);
 
-        // Corruption 2: Zero magic of entry 4
-        let target2 = entries[4].clone();
-        zero_range(&mut data, target2.offset, 4);
+    // Corruption 2: Zero magic of entry 4
+    let target2 = entries[4].clone();
+    zero_range(&mut data, target2.offset, 4);
 
-        // Corruption 3: Flip compressed flag on entry 6
-        let target3 = &entries[6];
-        data[target3.offset + 5] |= COMPRESSED_FLAG;
-    }
+    // Corruption 3: Flip compressed flag on entry 6
+    let target3 = &entries[6];
+    data[target3.offset + 5] |= COMPRESSED_FLAG;
 
     fs::write(wal_path, &data).unwrap();
 
@@ -1709,16 +1767,18 @@ fn test_wal_entry_size_zero() {
     let mut data = fs::read(wal_path).unwrap();
     let entries = find_entry_boundaries(&data);
 
-    if entries.len() >= 3 {
-        let mid = entries.len() / 2;
-        let target = &entries[mid];
-        // Set entry_size (bytes 24-27) to 0
-        data[target.offset + 24] = 0;
-        data[target.offset + 25] = 0;
-        data[target.offset + 26] = 0;
-        data[target.offset + 27] = 0;
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        entries.len() >= 3,
+        "the WAL holds what the corruption targets"
+    );
+    let mid = entries.len() / 2;
+    let target = &entries[mid];
+    // Set entry_size (bytes 24-27) to 0
+    data[target.offset + 24] = 0;
+    data[target.offset + 25] = 0;
+    data[target.offset + 26] = 0;
+    data[target.offset + 27] = 0;
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // Size 0 means 0 data bytes + 4 CRC bytes = 4 bytes total.
@@ -1737,16 +1797,18 @@ fn test_wal_entry_size_very_large() {
     let mut data = fs::read(wal_path).unwrap();
     let entries = find_entry_boundaries(&data);
 
-    if entries.len() >= 3 {
-        let mid = entries.len() / 2;
-        let target = &entries[mid];
-        // Set entry_size to 0x10000000 (256MB) — exceeds 64MB sanity check
-        data[target.offset + 24] = 0;
-        data[target.offset + 25] = 0;
-        data[target.offset + 26] = 0;
-        data[target.offset + 27] = 0x10;
-        fs::write(wal_path, &data).unwrap();
-    }
+    assert!(
+        entries.len() >= 3,
+        "the WAL holds what the corruption targets"
+    );
+    let mid = entries.len() / 2;
+    let target = &entries[mid];
+    // Set entry_size to 0x10000000 (256MB) — exceeds 64MB sanity check
+    data[target.offset + 24] = 0;
+    data[target.offset + 25] = 0;
+    data[target.offset + 26] = 0;
+    data[target.offset + 27] = 0x10;
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // Sanity check triggers scan_for_magic, skips corrupted entry
