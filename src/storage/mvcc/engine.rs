@@ -95,20 +95,6 @@ struct ReplayLog {
     /// Each rename that did not apply, by LSN, old name and new name, until
     /// a later catalog record of the new name restates the table
     failed_renames: Vec<(u64, String, String, Error)>,
-    /// The volume files a TRUNCATE emptied, removed after the replay unless
-    /// a later attach took one
-    truncated: Vec<(u64, std::path::PathBuf)>,
-    /// Per segment manager, by its address since a rename moves it to
-    /// another name, the tombstones the replay added that its manifest did
-    /// not hold: a TRUNCATE or DROP the manifest reflects takes them back,
-    /// since they hid rows that went before the volumes it lists came
-    replayed_tombstones: KeyMap<usize, Vec<i64>>,
-}
-
-/// The key of `mgr` in `ReplayLog::replayed_tombstones`; a manager leaves
-/// the replay only by a DROP, which takes its entry out first
-fn replay_key(mgr: &Arc<crate::storage::volume::manifest::SegmentManager>) -> usize {
-    Arc::as_ptr(mgr) as usize
 }
 
 impl ReplayLog {
@@ -1268,6 +1254,9 @@ pub struct MVCCEngine {
     /// (exclusive, brief ~100ms) to create a quiet moment where all_hot_empty can
     /// be true. This enables WAL truncation under continuous writes.
     seal_fence: Arc<parking_lot::RwLock<()>>,
+    /// Volume loads whose rows are in the log ahead of their commit marker:
+    /// a checkpoint cuts the log only while there is none
+    volume_loads: Arc<AtomicUsize>,
     /// The open transactions that created a table, entered before the table
     /// is in `schemas`: the catalog copies wait until they end
     creating_txns: Arc<parking_lot::Mutex<KeySet<i64>>>,
@@ -1506,6 +1495,7 @@ impl MVCCEngine {
             checkpoint_mutex: Mutex::new(()),
             close_serial: Mutex::new(()),
             seal_fence: Arc::new(parking_lot::RwLock::new(())),
+            volume_loads: Arc::new(AtomicUsize::new(0)),
             creating_txns: Arc::new(parking_lot::Mutex::new(KeySet::default())),
             compaction_running: Arc::new(AtomicBool::new(false)),
             backfill_running: AtomicBool::new(false),
@@ -1596,12 +1586,11 @@ impl MVCCEngine {
                     .unwrap_or(false);
 
             let mut unreadable = Vec::new();
-            let mut unlisted = Vec::new();
             let replay_from_lsn = if let Some(lsn) = volume_lsn {
                 // New path: load manifests + volumes BEFORE WAL replay.
                 // Volumes must be loaded so is_row_id_in_volume() can check
                 // row_ids for idempotent INSERT during replay.
-                unreadable = self.load_standalone_volumes_no_schema_check(&mut unlisted);
+                unreadable = self.load_standalone_volumes_no_schema_check();
                 lsn
             } else if has_legacy_snapshots {
                 // Legacy path: load snapshots (creates schemas + version stores)
@@ -1622,8 +1611,7 @@ impl MVCCEngine {
             self.cleanup_stale_dv_files();
 
             // Replay WAL entries after the checkpoint/snapshot LSN
-            self.replay_wal(replay_from_lsn, &mut unlisted)?;
-            self.remove_unattached_volumes(unlisted);
+            self.replay_wal(replay_from_lsn)?;
             // A TRUNCATE or DROP replayed above may have retired a segment
             // whose file it removed, so the check follows the replay
             self.mark_unloaded_tables(&unreadable);
@@ -2350,12 +2338,7 @@ impl MVCCEngine {
     /// - Phase 2: Apply only entries from committed transactions
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
-    /// The volume files a replayed TRUNCATE emptied go to `unattached`
-    fn replay_wal(
-        &self,
-        from_lsn: u64,
-        unattached: &mut Vec<(u64, std::path::PathBuf)>,
-    ) -> Result<()> {
+    fn replay_wal(&self, from_lsn: u64) -> Result<()> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
             _ => return Ok(()),
@@ -2365,7 +2348,6 @@ impl MVCCEngine {
         // This ensures uncommitted transactions are NOT applied after a crash
         let mut log = ReplayLog::default();
         let result = pm.replay_two_phase(from_lsn, |entry| self.apply_wal_entry(entry, &mut log));
-        unattached.append(&mut log.truncated);
 
         match result {
             Ok(info) => {
@@ -2693,20 +2675,8 @@ impl MVCCEngine {
                     }
                 }
                 // The segments are set aside: a later rename to this name
-                // takes them back, else they go once the log is read. A
-                // manifest written after the drop is the table created
-                // again under the name, whose segments stay
-                let named = self.segment_managers.read().get(&table_name).cloned();
-                let recreated = named
-                    .as_ref()
-                    .is_some_and(|mgr| entry.lsn <= mgr.segments_lsn());
-                if let Some(mgr) = &named {
-                    let replayed = log.replayed_tombstones.remove(&replay_key(mgr));
-                    if recreated && let Some(ids) = replayed {
-                        mgr.remove_tombstones_for_rows(&ids.into_iter().collect());
-                    }
-                }
-                if !recreated && let Some(mgr) = self.segment_managers.write().remove(&table_name) {
+                // takes them back, else they go once the log is read
+                if let Some(mgr) = self.segment_managers.write().remove(&table_name) {
                     // A name the open gave moved files leaves them to their own
                     if mgr.table_name().as_str() == table_name {
                         log.dropped.push((table_name, mgr));
@@ -2836,11 +2806,6 @@ impl MVCCEngine {
                 // If the deleted row_id lives in a cold segment, add a tombstone
                 // so it is excluded from scans and point lookups.
                 if in_volume {
-                    if !mgr.is_tombstoned(entry.row_id) {
-                        (log.replayed_tombstones.entry(replay_key(&mgr)))
-                            .or_default()
-                            .push(entry.row_id);
-                    }
                     // Recovery tombstones get commit_seq=0, which is always visible
                     // to all new snapshots (any begin_seq > 0). This is correct:
                     // these tombstones were committed before the restart.
@@ -2901,57 +2866,25 @@ impl MVCCEngine {
                 let mut views = self.views.write();
                 views.remove(&name_lower);
             }
-            WALOperationType::AttachVolume => {
-                let field = |at: usize| {
-                    (entry.data.get(at..at + 8))
-                        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-                        .map(u64::from_le_bytes)
-                };
-                let (Some(segment_id), Some(schema_version)) = (field(0), field(8)) else {
-                    return Err(fail(Error::internal(
-                        "an attach record holds no volume id and schema version",
-                    )));
-                };
-                let table_name = entry.table_name.to_lowercase();
-                self.attach_recovered_volume(&table_name, segment_id, schema_version, entry.lsn)
-                    .map_err(fail)?;
-            }
             WALOperationType::TruncateTable => {
                 // Clear all data from the table
                 let table_name = entry.table_name.to_lowercase();
                 if let Ok(store) = self.get_version_store(&table_name) {
                     store.truncate_all().map_err(fail)?;
                 }
-                // Segments a manifest wrote after the truncate already
-                // reflect it, the loads committed after it among them
-                let named = self.segment_managers.read().get(&table_name).cloned();
-                let reflected = named
-                    .as_ref()
-                    .is_some_and(|mgr| entry.lsn <= mgr.segments_lsn());
-                if let Some(mgr) = &named {
-                    let replayed = log.replayed_tombstones.remove(&replay_key(mgr));
-                    if reflected && let Some(ids) = replayed {
-                        mgr.remove_tombstones_for_rows(&ids.into_iter().collect());
-                    }
-                }
                 // Clear segments (truncate removes everything)
-                if !reflected {
+                {
                     let mgrs = self.segment_managers.read();
                     if let Some(mgr) = mgrs.get(&table_name) {
                         mgr.clear();
                     }
                 }
-                // The files go after the replay: a load committed after the
-                // truncate attaches its own file later in the log
-                if !reflected
-                    && let Some(ref pm) = *self.persistence
+                // Delete standalone volume files from disk
+                if let Some(ref pm) = *self.persistence
                     && pm.is_enabled()
                 {
                     let vol_dir = pm.path().join("volumes");
-                    for path in crate::storage::volume::io::list_volumes(&vol_dir, &table_name) {
-                        log.truncated
-                            .push((parse_volume_id(&path).unwrap_or(0), path));
-                    }
+                    let _ = crate::storage::volume::io::delete_all_volumes(&vol_dir, &table_name);
                 }
             }
         }
@@ -3765,18 +3698,8 @@ impl MVCCEngine {
                 let new_table_name = renamed_to(data)
                     .ok_or_else(|| Error::internal("invalid RenameTable data: missing new name"))?;
 
-                // A manifest under the old name written after this rename,
-                // with the renamed table's files found under the new name, is
-                // a table created again under the old one: those files were
-                // moved then, and that table's stay where they are
-                let later = {
-                    let mgrs = self.segment_managers.read();
-                    mgrs.get(&table_name.to_lowercase())
-                        .is_some_and(|mgr| lsn <= mgr.segments_lsn())
-                        && mgrs.contains_key(&new_table_name.to_lowercase())
-                };
-                self.operations()
-                    .rename_table_moving(&table_name, &new_table_name, !later)?;
+                // Apply the RENAME TABLE using engine method
+                self.rename_table(&table_name, &new_table_name)?;
             }
             6 => {
                 // ClusterBy: count (u16) then column indices (u16 each)
@@ -4730,12 +4653,8 @@ impl MVCCEngine {
     /// Used during the new volume-only recovery path where volumes are loaded
     /// BEFORE WAL replay (which creates schemas). Volumes carry their own schema
     /// in the file format, so no external schema lookup is needed.
-    /// Returns each listed volume file that did not read, with its table;
-    /// each file no manifest lists goes to `unlisted`, for a replayed attach
-    fn load_standalone_volumes_no_schema_check(
-        &self,
-        unlisted: &mut Vec<(u64, std::path::PathBuf)>,
-    ) -> Vec<(String, String)> {
+    /// Returns each listed volume file that did not read, with its table.
+    fn load_standalone_volumes_no_schema_check(&self) -> Vec<(String, String)> {
         let mut unreadable = Vec::new();
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
@@ -4790,7 +4709,8 @@ impl MVCCEngine {
                     continue;
                 }
                 if !mgr.manifest_has_segment(stable_id) {
-                    unlisted.push((stable_id, path));
+                    let _ = std::fs::remove_file(&path);
+                    sides.retire_for(&path);
                     continue;
                 }
 
@@ -7107,8 +7027,9 @@ impl MVCCEngine {
 
     /// Whether the log up to now may go once the manifests are written:
     /// every committed row is in a volume, no table misses a listed volume
-    /// (a DELETE of a row only it holds is recorded nowhere else), and no
-    /// column type change is left without its manifest
+    /// (a DELETE of a row only it holds is recorded nowhere else), no
+    /// column type change is left without its manifest, and no volume load
+    /// has rows in the log ahead of its commit marker
     fn may_cut(&self) -> bool {
         let sealed = {
             let stores = self.version_stores.read();
@@ -7116,7 +7037,7 @@ impl MVCCEngine {
                 .values()
                 .all(|store| store.committed_row_count() == 0 && !store.is_cold_unavailable())
         };
-        sealed && !self.has_incomplete_change()
+        sealed && !self.has_incomplete_change() && self.volume_loads.load(Ordering::Acquire) == 0
     }
 
     /// Whether a table holds a column type change durable in the log whose
@@ -10979,13 +10900,25 @@ impl TransactionEngineOperations for EngineOperations {
         Ok(schemas.keys().cloned().collect())
     }
 
-    fn rename_table_moving(&self, old_name: &str, new_name: &str, files: bool) -> Result<()> {
+    fn rename_table(&self, old_name: &str, new_name: &str) -> Result<()> {
         let old_name_lower = old_name.to_lowercase();
         let new_name_lower = new_name.to_lowercase();
 
+        // A replay that finds files under both names: the rename moved this
+        // table's then, and a table created again under the old name has
+        // its own there. Both directories and their managers stay
+        let both_kept = self.loading_from_disk.load(Ordering::Acquire)
+            && (*self.persistence)
+                .as_ref()
+                .filter(|pm| pm.is_enabled())
+                .is_some_and(|pm| {
+                    let vol_dir = pm.path().join("volumes");
+                    vol_dir.join(&old_name_lower).exists() && vol_dir.join(&new_name_lower).exists()
+                });
+
         // Files under the new name are taken over only by a replay whose
         // open loaded them there, from a manager that holds no rows
-        let taken = files && {
+        let taken = !both_kept && {
             let mgrs = self.segment_managers.read();
             let moving = mgrs.get(&old_name_lower);
             match mgrs.get(&new_name_lower) {
@@ -11044,9 +10977,14 @@ impl TransactionEngineOperations for EngineOperations {
             retarget_fk_references(&mut schemas, &stores, &old_name_lower, &new_name_lower);
         }
 
+        if both_kept {
+            self.renamed(&old_name_lower, &new_name_lower);
+            return Ok(());
+        }
+
         // Move segment manager to new name and update its manifest table_name
         // (persist() uses manifest.table_name for the on-disk directory)
-        if files {
+        {
             let mut mgrs = self.segment_managers.write();
             if let Some(mgr) = mgrs.remove(&old_name_lower) {
                 mgrs.entry(new_name_lower.clone()).or_insert(mgr);
@@ -11059,15 +10997,11 @@ impl TransactionEngineOperations for EngineOperations {
             .filter(|pm| pm.is_enabled())
             .map(|pm| pm.path().join("volumes").join(&old_name_lower))
             .is_some_and(|old_dir| old_dir.exists());
-        if files
-            && !files_to_move
-            && let Some(mgr) = self.segment_managers.read().get(&new_name_lower)
-        {
+        if !files_to_move && let Some(mgr) = self.segment_managers.read().get(&new_name_lower) {
             mgr.rename(new_name_lower.as_str());
         }
         // Rename on-disk volume directory and tombstones
-        if files
-            && let Some(ref pm) = *self.persistence
+        if let Some(ref pm) = *self.persistence
             && pm.is_enabled()
         {
             let vol_dir = pm.path().join("volumes");

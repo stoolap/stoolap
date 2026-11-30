@@ -161,13 +161,7 @@ pub trait TransactionEngineOperations: Send + Sync {
     fn list_tables(&self) -> Result<Vec<String>>;
 
     /// Rename a table
-    fn rename_table(&self, old_name: &str, new_name: &str) -> Result<()> {
-        self.rename_table_moving(old_name, new_name, true)
-    }
-
-    /// Rename a table; with `files` false its catalog alone, for a replay
-    /// that finds the files under both names already where they belong
-    fn rename_table_moving(&self, old_name: &str, new_name: &str, files: bool) -> Result<()>;
+    fn rename_table(&self, old_name: &str, new_name: &str) -> Result<()>;
 
     /// Rollback table changes
     fn rollback_table(&self, txn_id: i64, table: &dyn Table);

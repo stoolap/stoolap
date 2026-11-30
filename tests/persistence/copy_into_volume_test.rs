@@ -618,32 +618,6 @@ fn a_copy_after_a_truncate_is_there_after_a_crash() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn a_copy_whose_manifest_failed_is_there_after_a_rename_and_a_crash() {
-    use std::sync::atomic::Ordering::Release;
-    use stoolap::test_failpoints::{FailpointGuard, MANIFEST_WRITE_FAIL};
-    let _guard = FailpointGuard::new();
-    let dir = tempfile::tempdir().unwrap();
-    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
-    let db_dir = dir.path().join("db");
-    let db = open(&db_dir);
-    db.execute(TABLE, ()).unwrap();
-    db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
-        .unwrap();
-    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    stoolap::test_failpoints::before_commit_marker(|| MANIFEST_WRITE_FAIL.store(true, Release));
-    db.execute(&copy_sql(&file), ()).unwrap();
-    MANIFEST_WRITE_FAIL.store(false, Release);
-    db.execute("ALTER TABLE t RENAME TO u", ()).unwrap();
-    let image = dir.path().join("image");
-    crash_image(&db_dir, &image);
-    drop(db);
-    let db = open(&image);
-    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM u"), ROWS + 1);
-    assert_eq!(scalar(&db, "SELECT SUM(n) FROM u"), ROWS * (ROWS + 1));
-}
-
-#[cfg(feature = "test-failpoints")]
-#[test]
 fn a_table_created_again_as_the_copy_began_takes_no_rows_checked_by_the_old_one() {
     let dir = tempfile::tempdir().unwrap();
     let file = csv(dir.path(), "rows.csv", 1..=ROWS);
@@ -794,32 +768,6 @@ fn a_point_read_while_the_copy_commits_does_not_read_its_rows() {
     assert_eq!(seen.lock().unwrap().take(), Some(Ok(1)));
 }
 
-#[cfg(feature = "test-failpoints")]
-#[test]
-fn the_manifest_is_one_an_older_build_refuses_before_any_attach_record() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
-    let db_dir = dir.path().join("db");
-    let db = open(&db_dir);
-    db.execute(TABLE, ()).unwrap();
-    db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
-        .unwrap();
-    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    let manifest = db_dir.join("volumes").join("t").join("manifest.bin");
-    let version = move || {
-        let data = std::fs::read(&manifest).unwrap();
-        u32::from_le_bytes(data[4..8].try_into().unwrap())
-    };
-    assert_eq!(version(), 8, "a table that took no load keeps V8");
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let into = std::sync::Arc::clone(&seen);
-    stoolap::test_failpoints::before_volume_load_publishes(move || {
-        *into.lock().unwrap() = Some(version());
-    });
-    db.execute(&copy_sql(&file), ()).unwrap();
-    assert_eq!(seen.lock().unwrap().take(), Some(9));
-}
-
 #[test]
 fn a_row_deleted_before_a_truncate_does_not_hide_the_copy_of_its_id() {
     let dir = tempfile::tempdir().unwrap();
@@ -919,63 +867,29 @@ fn a_point_read_in_a_transaction_while_the_copy_commits_does_not_read_its_rows()
     assert_eq!(seen.lock().unwrap().take(), Some(Ok(1)));
 }
 
-#[test]
-fn a_copy_that_writes_no_volume_leaves_the_manifest_v8() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = csv(dir.path(), "rows.csv", 1..=1000);
-    let db_dir = dir.path().join("db");
-    let db = open(&db_dir);
-    db.execute(TABLE, ()).unwrap();
-    db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
-        .unwrap();
-    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    db.execute(&copy_sql(&file), ()).unwrap();
-    assert!(db
-        .execute(&copy_sql(&dir.path().join("missing.csv")), ())
-        .is_err());
-    let data = std::fs::read(db_dir.join("volumes").join("t").join("manifest.bin")).unwrap();
-    assert_eq!(u32::from_le_bytes(data[4..8].try_into().unwrap()), 8);
-}
-
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn a_manifest_write_that_failed_before_the_first_volume_is_made_again() {
-    use std::sync::atomic::Ordering::Release;
-    use stoolap::test_failpoints::{FailpointGuard, MANIFEST_WRITE_FAIL};
-    let _guard = FailpointGuard::new();
+fn a_checkpoint_while_the_copy_is_logged_keeps_its_rows_in_the_log() {
     let dir = tempfile::tempdir().unwrap();
+    let file = csv(dir.path(), "rows.csv", 1..=ROWS);
     let db_dir = dir.path().join("db");
     let db = open(&db_dir);
     db.execute(TABLE, ()).unwrap();
     db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
         .unwrap();
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    MANIFEST_WRITE_FAIL.store(true, Release);
-    let first = csv(dir.path(), "first.csv", 1..=ROWS);
-    let loaded = db.execute(&copy_sql(&first), ());
-    MANIFEST_WRITE_FAIL.store(false, Release);
-    assert_eq!(loaded.unwrap(), ROWS);
-    assert_eq!(volume_rows(&db), 1, "a table not readied took volumes");
-    let manifest = db_dir.join("volumes").join("t").join("manifest.bin");
-    let version = |path: &Path| {
-        let data = std::fs::read(path).unwrap();
-        u32::from_le_bytes(data[4..8].try_into().unwrap())
-    };
-    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    assert_eq!(
-        version(&manifest),
-        8,
-        "a checkpoint wrote V9 for a table that took no volume"
-    );
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let into = std::sync::Arc::clone(&seen);
+    // The rows are in the log, not yet committed, when the checkpoint runs
+    let checkpointer = db.clone();
     stoolap::test_failpoints::before_volume_load_publishes(move || {
-        let data = std::fs::read(&manifest).unwrap();
-        *into.lock().unwrap() = Some(u32::from_le_bytes(data[4..8].try_into().unwrap()));
+        checkpointer.execute("PRAGMA CHECKPOINT", ()).unwrap();
     });
-    let second = csv(dir.path(), "second.csv", ROWS + 1..=2 * ROWS);
-    db.execute(&copy_sql(&second), ()).unwrap();
-    assert_eq!(seen.lock().unwrap().take(), Some(9));
+    db.execute(&copy_sql(&file), ()).unwrap();
+    let image = dir.path().join("image");
+    crash_image(&db_dir, &image);
+    drop(db);
+    let db = open(&image);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), ROWS + 1);
+    assert_eq!(scalar(&db, "SELECT SUM(n) FROM t"), ROWS * (ROWS + 1));
 }
 
 #[cfg(feature = "test-failpoints")]
