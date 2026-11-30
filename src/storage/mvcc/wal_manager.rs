@@ -1830,12 +1830,24 @@ impl WALManager {
     ///
     /// Memory optimization: Uses streaming approach with two passes over WAL files
     /// instead of loading all entries into memory. Only txn_id HashSets are kept.
-    pub fn replay_two_phase<F>(
+    pub fn replay_two_phase<F>(&self, from_lsn: u64, callback: F) -> Result<TwoPhaseRecoveryInfo>
+    where
+        F: FnMut(WALEntry) -> Result<()>,
+    {
+        self.replay_two_phase_planned(from_lsn, |_| Ok(()), callback)
+    }
+
+    /// `replay_two_phase`, handing `plan` the committed CREATE TABLE, DROP
+    /// TABLE and ALTER TABLE records in log order before any record is
+    /// applied
+    pub fn replay_two_phase_planned<P, F>(
         &self,
         from_lsn: u64,
+        plan: P,
         mut callback: F,
     ) -> Result<TwoPhaseRecoveryInfo>
     where
+        P: FnOnce(&[WALEntry]) -> Result<()>,
         F: FnMut(WALEntry) -> Result<()>,
     {
         // Flush buffer first
@@ -1886,6 +1898,7 @@ impl WALManager {
         let mut committed_txns: I64Set = I64Set::new();
         let mut aborted_txns: I64Set = I64Set::new();
         let mut last_lsn = from_lsn;
+        let mut catalog = Vec::new();
 
         for wal_path in &wal_files {
             Self::scan_wal_for_txn_status(
@@ -1894,8 +1907,12 @@ impl WALManager {
                 &mut committed_txns,
                 &mut aborted_txns,
                 &mut last_lsn,
+                &mut catalog,
             )?;
         }
+        catalog.retain(|entry: &WALEntry| committed_txns.contains(entry.txn_id));
+        plan(&catalog)?;
+        drop(catalog);
 
         // =====================================================
         // Phase 2: REDO - Re-read WAL and apply committed entries
@@ -1990,12 +2007,14 @@ impl WALManager {
     /// This function only extracts transaction IDs and their commit/abort markers,
     /// without storing full entry data. This keeps memory usage minimal during
     /// the analysis phase of two-phase recovery.
+    /// The table creations, drops and changes go to `catalog`, decoded.
     fn scan_wal_for_txn_status(
         wal_path: &Path,
         from_lsn: u64,
         committed_txns: &mut I64Set,
         aborted_txns: &mut I64Set,
         last_lsn: &mut u64,
+        catalog: &mut Vec<WALEntry>,
     ) -> Result<()> {
         let mut file = match File::open(wal_path) {
             Ok(f) => f,
@@ -2021,6 +2040,28 @@ impl WALManager {
                 } else {
                     aborted_txns.insert(txn_id);
                 }
+            }
+            // The operation byte follows the transaction id, the table name
+            // and the row id
+            let body = &records.body;
+            let operation = (body.get(8..10))
+                .map(|len| 10 + u16::from_le_bytes([len[0], len[1]]) as usize + 8)
+                .and_then(|at| body.get(at).copied())
+                .and_then(WALOperationType::from_u8);
+            if matches!(
+                operation,
+                Some(
+                    WALOperationType::CreateTable
+                        | WALOperationType::DropTable
+                        | WALOperationType::AlterTable
+                )
+            ) {
+                catalog.push(WALEntry::decode(
+                    record.lsn,
+                    record.previous_lsn,
+                    record.flags,
+                    body,
+                )?);
             }
             if record.lsn > *last_lsn {
                 *last_lsn = record.lsn;

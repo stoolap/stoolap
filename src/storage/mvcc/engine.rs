@@ -95,6 +95,9 @@ struct ReplayLog {
     /// Each rename that did not apply, by LSN, old name and new name, until
     /// a later catalog record of the new name restates the table
     failed_renames: Vec<(u64, String, String, Error)>,
+    /// By the LSN of the creation record that brings its table in, each
+    /// manager a replay by plan holds until then
+    pending: KeyMap<u64, Arc<crate::storage::volume::manifest::SegmentManager>>,
 }
 
 impl ReplayLog {
@@ -1257,11 +1260,9 @@ pub struct MVCCEngine {
     /// Volume loads whose rows are in the log ahead of their commit marker:
     /// a checkpoint cuts the log only while there is none
     volume_loads: Arc<AtomicUsize>,
-    /// The table names a rename the log still holds gave or took, which
-    /// take no volume load; cleared by a cut no rename came during
-    renamed_since_cut: Arc<parking_lot::Mutex<KeySet<String>>>,
-    /// Renames so far, for a cut to tell whether one came during it
-    renames: Arc<AtomicU64>,
+    /// Set while a replay places the managers by a plan of the log's
+    /// renames: a replayed rename then moves neither files nor managers' names
+    replay_by_plan: Arc<AtomicBool>,
     /// The open transactions that created a table, entered before the table
     /// is in `schemas`: the catalog copies wait until they end
     creating_txns: Arc<parking_lot::Mutex<KeySet<i64>>>,
@@ -1501,8 +1502,7 @@ impl MVCCEngine {
             close_serial: Mutex::new(()),
             seal_fence: Arc::new(parking_lot::RwLock::new(())),
             volume_loads: Arc::new(AtomicUsize::new(0)),
-            renamed_since_cut: Arc::new(parking_lot::Mutex::new(KeySet::default())),
-            renames: Arc::new(AtomicU64::new(0)),
+            replay_by_plan: Arc::new(AtomicBool::new(false)),
             creating_txns: Arc::new(parking_lot::Mutex::new(KeySet::default())),
             compaction_running: Arc::new(AtomicBool::new(false)),
             backfill_running: AtomicBool::new(false),
@@ -2354,7 +2354,26 @@ impl MVCCEngine {
         // Use two-phase recovery for crash consistency
         // This ensures uncommitted transactions are NOT applied after a crash
         let mut log = ReplayLog::default();
-        let result = pm.replay_two_phase(from_lsn, |entry| self.apply_wal_entry(entry, &mut log));
+        let planned = std::cell::RefCell::new(None);
+        let result = pm.replay_two_phase_planned(
+            from_lsn,
+            |catalog| {
+                *planned.borrow_mut() = self.plan_renamed_managers(catalog);
+                Ok(())
+            },
+            |entry| {
+                if let Some(pending) = planned.borrow_mut().take() {
+                    log.pending = pending;
+                }
+                self.apply_wal_entry(entry, &mut log)
+            },
+        );
+        self.replay_by_plan.store(false, Ordering::Release);
+        // A manager whose creation record never came keeps its own name
+        for (_, mgr) in log.pending.drain() {
+            let name = mgr.table_name().to_string();
+            self.segment_managers.write().entry(name).or_insert(mgr);
+        }
 
         match result {
             Ok(info) => {
@@ -2393,6 +2412,74 @@ impl MVCCEngine {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// When the log renames a table, places each manager the open loaded
+    /// under the name its directory has now, the name its table ends the
+    /// log with, where the replay finds that table: under the name it has
+    /// where the replay starts, or held for the creation record that brings
+    /// it in, which `catalog`, the committed table records in log order,
+    /// tells. Returns the held managers by that record's LSN, None when the
+    /// log renames no table and the managers stay as loaded
+    fn plan_renamed_managers(
+        &self,
+        catalog: &[crate::storage::mvcc::wal_manager::WALEntry],
+    ) -> Option<KeyMap<u64, Arc<crate::storage::volume::manifest::SegmentManager>>> {
+        enum Named {
+            Created(String),
+            Renamed(String, String),
+        }
+        let named: Vec<(u64, Named)> = (catalog.iter())
+            .filter_map(|entry| match entry.operation {
+                // Named as the replay of the record names the table
+                WALOperationType::CreateTable => (self.deserialize_schema(&entry.data).ok())
+                    .map(|(schema, _)| (entry.lsn, Named::Created(schema.table_name_lower))),
+                WALOperationType::AlterTable if entry.data.first() == Some(&ALTER_RENAME_TABLE) => {
+                    let new = renamed_to(&entry.data)?.to_lowercase();
+                    Some((
+                        entry.lsn,
+                        Named::Renamed(entry.table_name.to_lowercase(), new),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        if !named.iter().any(|(_, n)| matches!(n, Named::Renamed(..))) {
+            return None;
+        }
+        self.replay_by_plan.store(true, Ordering::Release);
+        let mut mgrs = self.segment_managers.write();
+        // The open may give one manager its directory's name and the name
+        // its manifest was written under: it is placed once, by the first
+        let mut loaded: Vec<_> = mgrs.drain().map(|(_, mgr)| mgr).collect();
+        loaded.sort_by_key(|mgr| Arc::as_ptr(mgr) as usize);
+        loaded.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let mut pending = KeyMap::default();
+        for mgr in loaded {
+            // Back through the log: the name it had before each rename that
+            // gave it its name, until the record that created it
+            let mut current = mgr.table_name().as_str().to_lowercase();
+            let mut created = None;
+            for (lsn, event) in named.iter().rev() {
+                match event {
+                    Named::Renamed(old, new) if *new == current => current = old.clone(),
+                    Named::Created(table) if *table == current => {
+                        created = Some(*lsn);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            match created {
+                Some(lsn) => {
+                    pending.insert(lsn, mgr);
+                }
+                None => {
+                    mgrs.entry(current).or_insert(mgr);
+                }
+            }
+        }
+        Some(pending)
     }
 
     /// Populate all indexes across all version stores in a single pass per table
@@ -2633,6 +2720,12 @@ impl MVCCEngine {
                     self.deserialize_schema(&entry.data).map_err(fail)?;
                 let table_name = schema.table_name_lower.clone();
                 log.settle_renames_to(&table_name);
+                // The manager a replay by plan held for this table
+                if let Some(mgr) = log.pending.remove(&entry.lsn) {
+                    self.segment_managers
+                        .write()
+                        .insert(table_name.clone(), mgr);
+                }
                 // A table that has a store is a checkpoint's catalog copy: its rows stay
                 if let Ok(store) = self.get_version_store(&table_name) {
                     if let Some(counter) = auto_increment {
@@ -2834,9 +2927,16 @@ impl MVCCEngine {
                 // directory free: the files under that name are its own
                 if entry.data.first() == Some(&ALTER_RENAME_TABLE) {
                     let new = renamed_to(&entry.data).unwrap_or_default().to_lowercase();
-                    if let Some(at) = log.dropped.iter().position(|(name, _)| *name == new) {
+                    let mut mgrs = self.segment_managers.write();
+                    if self.replay_by_plan.load(Ordering::Acquire) {
+                        // By plan, the manager under the old name is this
+                        // table's, also when the log does not name the table
+                        // yet and its catalog rename waits
+                        if let Some(mgr) = mgrs.remove(&entry.table_name.to_lowercase()) {
+                            mgrs.entry(new).or_insert(mgr);
+                        }
+                    } else if let Some(at) = log.dropped.iter().position(|(name, _)| *name == new) {
                         let (_, mgr) = log.dropped.swap_remove(at);
-                        let mut mgrs = self.segment_managers.write();
                         mgrs.entry(new).or_insert(mgr);
                     }
                 }
@@ -6911,12 +7011,6 @@ impl MVCCEngine {
         // and every record before them durable. The boundary is the LSN just
         // before them, so a recovery knows every table before any record
         // that names it. A failure leaves the boundary where it was.
-        // The renames are counted under the DDL guard a rename holds through
-        // its record, so every one counted lies before the boundary
-        let renames_before = {
-            let _ddl = self.ddl_guard();
-            self.renames.load(Ordering::Acquire)
-        };
         let copied_before = if self.may_cut() {
             self.rerecord_ddl_to_wal()?
         } else {
@@ -7002,18 +7096,9 @@ impl MVCCEngine {
         if checkpoint_lsn > 0
             && manifest_error.is_none()
             && let Some(ref pm) = *self.persistence
+            && let Err(e) = pm.truncate_wal(checkpoint_lsn)
         {
-            match pm.truncate_wal(checkpoint_lsn) {
-                Err(e) => eprintln!("Warning: Failed to truncate WAL: {}", e),
-                // The log holds no rename counted before the boundary now; the
-                // count is compared under the lock a rename counts under
-                Ok(()) => {
-                    let mut renamed = self.renamed_since_cut.lock();
-                    if self.renames.load(Ordering::Acquire) == renames_before {
-                        renamed.clear();
-                    }
-                }
-            }
+            eprintln!("Warning: Failed to truncate WAL: {}", e);
         }
 
         // A WAL any step above poisoned, its error swallowed or not, refuses every write
@@ -10242,10 +10327,8 @@ struct EngineOperations {
         Arc<RwLock<KeyMap<String, Arc<crate::storage::volume::manifest::SegmentManager>>>>,
     /// Seal fence for WAL truncation safety
     seal_fence: Arc<parking_lot::RwLock<()>>,
-    /// The engine's names a rename the log still holds gave or took
-    renamed_since_cut: Arc<parking_lot::Mutex<KeySet<String>>>,
-    /// The engine's count of renames
-    renames: Arc<AtomicU64>,
+    /// Whether the engine's replay places the managers by plan
+    replay_by_plan: Arc<AtomicBool>,
     /// The engine's open transactions that created a table
     creating_txns: Arc<parking_lot::Mutex<KeySet<i64>>>,
     /// Hot size limits shared with the engine
@@ -10379,8 +10462,7 @@ impl EngineOperations {
             loading_from_disk: Arc::clone(&engine.loading_from_disk),
             segment_managers: Arc::clone(&engine.segment_managers),
             seal_fence: Arc::clone(&engine.seal_fence),
-            renamed_since_cut: Arc::clone(&engine.renamed_since_cut),
-            renames: Arc::clone(&engine.renames),
+            replay_by_plan: Arc::clone(&engine.replay_by_plan),
             creating_txns: Arc::clone(&engine.creating_txns),
             hot_limits: Arc::clone(&engine.hot_limits),
             ddl: Arc::clone(&engine.ddl),
@@ -10663,11 +10745,13 @@ impl EngineOperations {
         Ok(())
     }
 
-    fn record_table_to_wal(&self, txn_id: i64, table: &MVCCTable) -> Result<()> {
+    /// Logs `table`'s pending versions under `table_name`, the name the
+    /// transaction found it by: its store keeps the name it was created
+    /// with, which a rename since does not change
+    fn record_table_to_wal(&self, txn_id: i64, table_name: &str, table: &MVCCTable) -> Result<()> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::table_wal_record_written();
         if let Some(pm) = self.persistence() {
-            let table_name = table.name();
             let pending = table.get_pending_versions();
 
             for (row_id, row_data, is_deleted, version_txn_id) in pending {
@@ -10936,18 +11020,15 @@ impl TransactionEngineOperations for EngineOperations {
     fn rename_table(&self, old_name: &str, new_name: &str) -> Result<()> {
         let old_name_lower = old_name.to_lowercase();
         let new_name_lower = new_name.to_lowercase();
-        // Both names take no volume load until the log no longer holds this
-        // rename: its replay moves directories by name. Counted under the
-        // set's lock, which a cut compares and clears under
-        {
-            let mut renamed = self.renamed_since_cut.lock();
-            renamed.extend([old_name_lower.clone(), new_name_lower.clone()]);
-            self.renames.fetch_add(1, Ordering::AcqRel);
-        }
+        // A replay by plan: the rename moved its directory when it ran, and
+        // each manager keeps the name of the directory it was loaded from;
+        // only the catalog and the manager's key move here
+        let by_plan = self.loading_from_disk.load(Ordering::Acquire)
+            && self.replay_by_plan.load(Ordering::Acquire);
 
         // Files under the new name are taken over only by a replay whose
         // open loaded them there, from a manager that holds no rows
-        let taken = {
+        let taken = !by_plan && {
             let mgrs = self.segment_managers.read();
             let moving = mgrs.get(&old_name_lower);
             match mgrs.get(&new_name_lower) {
@@ -11007,8 +11088,9 @@ impl TransactionEngineOperations for EngineOperations {
         }
 
         // Move segment manager to new name and update its manifest table_name
-        // (persist() uses manifest.table_name for the on-disk directory)
-        {
+        // (persist() uses manifest.table_name for the on-disk directory);
+        // a replay by plan moved it with the record
+        if !by_plan {
             let mut mgrs = self.segment_managers.write();
             if let Some(mgr) = mgrs.remove(&old_name_lower) {
                 mgrs.entry(new_name_lower.clone()).or_insert(mgr);
@@ -11021,11 +11103,15 @@ impl TransactionEngineOperations for EngineOperations {
             .filter(|pm| pm.is_enabled())
             .map(|pm| pm.path().join("volumes").join(&old_name_lower))
             .is_some_and(|old_dir| old_dir.exists());
-        if !files_to_move && let Some(mgr) = self.segment_managers.read().get(&new_name_lower) {
+        if !by_plan
+            && !files_to_move
+            && let Some(mgr) = self.segment_managers.read().get(&new_name_lower)
+        {
             mgr.rename(new_name_lower.as_str());
         }
         // Rename on-disk volume directory and tombstones
-        if let Some(ref pm) = *self.persistence
+        if !by_plan
+            && let Some(ref pm) = *self.persistence
             && pm.is_enabled()
         {
             let vol_dir = pm.path().join("volumes");
@@ -11289,7 +11375,9 @@ impl TransactionEngineOperations for EngineOperations {
             );
 
             // Record hot pending versions to WAL (after tombstone DELETEs)
-            if should_record_wal && let Err(e) = self.record_table_to_wal(txn_id, &table) {
+            if should_record_wal
+                && let Err(e) = self.record_table_to_wal(txn_id, table_name, &table)
+            {
                 commit_error = Some(e);
                 break;
             }
