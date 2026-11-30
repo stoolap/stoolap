@@ -83,6 +83,9 @@ pub struct ColdSegment {
     /// and released with the segment's last holder; absent for an
     /// uncovered volume
     pub side: Option<Arc<super::secondary::IndexFile>>,
+    /// The commit that published the volume's rows, which a read sees them
+    /// by; None once every reader sees them, as for a seal's volume
+    pub born: Option<i64>,
 }
 
 impl ColdSegment {
@@ -1873,6 +1876,8 @@ pub struct SegmentManager {
     volume_dir: Option<PathBuf>,
     /// Fast atomic flag: true if any segments are loaded.
     has_segments_flag: std::sync::atomic::AtomicBool,
+    /// True while a segment's `born` commit is one some reader may not see
+    has_unborn: std::sync::atomic::AtomicBool,
     /// Current eviction epoch. Updated by evict_idle_volumes.
     pub current_eviction_epoch: std::sync::atomic::AtomicU64,
     /// True when any segment in the map is cold (metadata only, needs reload).
@@ -1969,6 +1974,7 @@ impl SegmentManager {
             segments: RwLock::new(Arc::new(KeyMap::default())),
             volume_dir,
             has_segments_flag: std::sync::atomic::AtomicBool::new(false),
+            has_unborn: std::sync::atomic::AtomicBool::new(false),
             has_cold: std::sync::atomic::AtomicBool::new(false),
             unavailable: std::sync::OnceLock::new(),
             recluster_requested: std::sync::atomic::AtomicU64::new(1),
@@ -2013,6 +2019,7 @@ impl SegmentManager {
             segments: RwLock::new(Arc::new(KeyMap::default())),
             volume_dir,
             has_segments_flag: std::sync::atomic::AtomicBool::new(false),
+            has_unborn: std::sync::atomic::AtomicBool::new(false),
             has_cold: std::sync::atomic::AtomicBool::new(false),
             unavailable: std::sync::OnceLock::new(),
             recluster_requested: std::sync::atomic::AtomicU64::new(1),
@@ -2376,6 +2383,34 @@ impl SegmentManager {
     pub fn has_segments(&self) -> bool {
         self.has_segments_flag
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether a segment's rows may be hidden from some reader by the
+    /// commit that published them; the shortcuts over every volume stand
+    /// down while it is
+    pub fn has_unborn(&self) -> bool {
+        self.has_unborn.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Lets every segment published at or below `floor`, a commit each
+    /// reader sees, be read as a seal's volume is
+    pub(crate) fn retire_births(&self, floor: i64) {
+        if !self.has_unborn() {
+            return;
+        }
+        let mut segments = self.segments.write();
+        let retired = |cs: &ColdSegment| cs.born.is_some_and(|seq| seq <= floor);
+        if segments.values().any(retired) {
+            let mut map = (**segments).clone();
+            for cs in map.values_mut().filter(|cs| retired(cs)) {
+                cs.born = None;
+            }
+            *segments = Arc::new(map);
+        }
+        if segments.values().all(|cs| cs.born.is_none()) {
+            self.has_unborn
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Capture segment order, visibility, file owners and tombstones together.
@@ -3372,6 +3407,7 @@ impl SegmentManager {
                 dead: None,
                 file,
                 side,
+                born: None,
             };
             let seg_ids: Vec<u64> = manifest.segments.iter().map(|m| m.segment_id).collect();
             let bounds = segment_bounds(&manifest.segments);
@@ -3423,6 +3459,7 @@ impl SegmentManager {
         volumes: Vec<SealedEntry>,
         mut prepared: PreparedRegistration,
         schema: Option<&crate::core::Schema>,
+        born: Option<i64>,
     ) -> crate::core::Result<SealRegistration> {
         {
             let mut manifest = self.manifest.write();
@@ -3483,6 +3520,7 @@ impl SegmentManager {
                         dead,
                         file,
                         side,
+                        born,
                     },
                 );
             }
@@ -3498,6 +3536,10 @@ impl SegmentManager {
             // sees the generation that published it
             self.seal_generation
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+            if born.is_some() {
+                self.has_unborn
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             *segments = Arc::new(new_map);
         }
         #[cfg(any(test, feature = "test-failpoints"))]
@@ -3561,6 +3603,7 @@ impl SegmentManager {
                 dead,
                 file,
                 side,
+                born: None,
             };
             let mut segments = self.segments.write();
             let mut new_map = (**segments).clone();
@@ -4506,6 +4549,8 @@ impl SegmentManager {
         self.invalidate_count();
         self.has_segments_flag
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.has_unborn
+            .store(false, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::clear_before_generation();
         // Clearing takes rows away as much as a seal does, so a reader that
@@ -4702,6 +4747,7 @@ impl SegmentManager {
                         dead: None,
                         file: owner.0.clone(),
                         side: owner.1.clone(),
+                        born: None,
                     },
                 );
             }
@@ -4783,6 +4829,7 @@ impl SegmentManager {
                             dead: None,
                             file: owners[i].0.clone(),
                             side: owners[i].1.clone(),
+                            born: None,
                         },
                     );
                 }
@@ -5152,6 +5199,7 @@ mod tests {
             dead: dead.map(Arc::from),
             file: None,
             side: None,
+            born: None,
         }
     }
 
@@ -5964,7 +6012,9 @@ mod tests {
         let prepared = mgr.prepare_registration(std::slice::from_ref(&volume));
         let dead = (!dead.is_empty()).then(|| Arc::<[u32]>::from(dead));
         let entry = (id, volume, meta_for_ids(id, ids), None, None, dead);
-        assert!(mgr.register_sealed(vec![entry], prepared, None).is_ok());
+        assert!(mgr
+            .register_sealed(vec![entry], prepared, None, None)
+            .is_ok());
     }
 
     fn visible_positions(mgr: &SegmentManager, id: u64) -> Vec<usize> {
@@ -6081,7 +6131,10 @@ mod tests {
         let volume = volume_of(&[2, 3, 4]);
         let prepared = mgr.prepare_registration(std::slice::from_ref(&volume));
         let entry = (2, volume, meta_for_ids(2, &[2, 3, 4]), None, None, None);
-        let Ok(published) = mgr.register_sealed(vec![entry], prepared, None).unwrap() else {
+        let Ok(published) = mgr
+            .register_sealed(vec![entry], prepared, None, None)
+            .unwrap()
+        else {
             panic!("the registration was stale");
         };
         let hidden: Vec<&Vec<(i64, u32)>> = published.changes.iter().map(|c| &c.3).collect();
@@ -6316,6 +6369,7 @@ mod tests {
             vec![(id, volume, meta_for_ids(id, ids), None, None, None)],
             prepared,
             None,
+            None,
         )
         .is_ok()
     }
@@ -6444,7 +6498,8 @@ mod tests {
     fn a_stale_seal_registration_publishes_nothing_and_is_prepared_again() {
         let (mgr, entries, prepared) = stale_registration("register_prepared_stale");
         let before = published_visibility(&mgr);
-        let Err((entries, stale)) = mgr.register_sealed(entries, prepared, None).unwrap() else {
+        let Err((entries, stale)) = mgr.register_sealed(entries, prepared, None, None).unwrap()
+        else {
             panic!("a stale preparation is not published");
         };
         assert_eq!(published_visibility(&mgr), before, "nothing published");
@@ -6456,7 +6511,7 @@ mod tests {
         let volumes: Vec<Arc<FrozenVolume>> = entries.iter().map(|e| Arc::clone(&e.1)).collect();
         let prepared = mgr.prepare_registration(&volumes);
         assert!(
-            mgr.register_sealed(entries, prepared, None).is_ok(),
+            mgr.register_sealed(entries, prepared, None, None).is_ok(),
             "prepared again, it stands"
         );
         assert_eq!(published_visibility(&mgr), reference_visibility(&mgr));
