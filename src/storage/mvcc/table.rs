@@ -2211,9 +2211,7 @@ impl MVCCTable {
                 return Err(Error::primary_key_constraint(row_id));
             }
             txn_versions
-                .local_versions_ref()
-                .and_then(|versions| versions.get(row_id))
-                .and_then(|versions| versions.last())
+                .get_latest_local(row_id)
                 .is_some_and(|version| version.is_deleted())
         };
 

@@ -8111,6 +8111,98 @@ impl fmt::Debug for VersionStore {
     }
 }
 
+/// Rows a transaction writes into `local_versions` before new rows it
+/// inserts go into `FreshRows` instead
+const FRESH_AFTER: usize = 256;
+
+/// New rows a transaction inserted where it saw none, written once since:
+/// one version each, no claim and no write set entry, in write order. A
+/// row written again moves out and leaves its slot empty
+#[derive(Default)]
+struct FreshRows {
+    rows: Vec<(i64, Option<RowVersion>)>,
+    positions: I64Map<u32>,
+}
+
+impl FreshRows {
+    fn get(&self, row_id: i64) -> Option<&RowVersion> {
+        let at = *self.positions.get(row_id)? as usize;
+        self.rows[at].1.as_ref()
+    }
+
+    /// Takes `version` of `row_id` in, unless the slots run past `u32`
+    fn insert(&mut self, row_id: i64, version: RowVersion) -> Option<RowVersion> {
+        let Ok(at) = u32::try_from(self.rows.len()) else {
+            return Some(version);
+        };
+        self.positions.insert(row_id, at);
+        self.rows.push((row_id, Some(version)));
+        None
+    }
+
+    fn take(&mut self, row_id: i64) -> Option<RowVersion> {
+        let at = self.positions.remove(row_id)? as usize;
+        self.rows[at].1.take()
+    }
+
+    fn len(&self) -> usize {
+        self.positions.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (i64, &RowVersion)> {
+        (self.rows.iter()).filter_map(|(row_id, version)| Some((*row_id, version.as_ref()?)))
+    }
+
+    /// Drops the rows written after the write order `cut`, the tail of the
+    /// slots, adding their ids to `dropped`
+    fn drop_after(&mut self, cut: i64, dropped: &mut Vec<i64>) {
+        while let Some((row_id, version)) = self.rows.last() {
+            if version.as_ref().is_some_and(|v| v.create_time <= cut) {
+                break;
+            }
+            if version.is_some() {
+                self.positions.remove(*row_id);
+                dropped.push(*row_id);
+            }
+            self.rows.pop();
+        }
+    }
+}
+
+/// The rows a transaction holds, across `local_versions` and its fresh rows
+#[derive(Clone, Copy)]
+struct LocalRows<'a> {
+    versions: Option<&'a I64Map<VersionList>>,
+    fresh: Option<&'a FreshRows>,
+}
+
+impl<'a> LocalRows<'a> {
+    fn get(self, row_id: i64) -> Option<&'a [RowVersion]> {
+        if let Some(versions) = self.versions.and_then(|all| all.get(row_id)) {
+            return Some(versions.as_slice());
+        }
+        (self.fresh?.get(row_id)).map(std::slice::from_ref)
+    }
+
+    fn contains(self, row_id: i64) -> bool {
+        self.get(row_id).is_some()
+    }
+
+    fn len(self) -> usize {
+        self.versions.map_or(0, |all| all.len()) + self.fresh.map_or(0, FreshRows::len)
+    }
+
+    fn iter(self) -> impl Iterator<Item = (i64, &'a [RowVersion])> {
+        let versions = (self.versions.into_iter())
+            .flat_map(|all| all.iter())
+            .map(|(row_id, versions)| (row_id, versions.as_slice()));
+        let fresh = (self.fresh.into_iter())
+            .flat_map(FreshRows::iter)
+            .map(|(row_id, version)| (row_id, std::slice::from_ref(version)));
+        versions.chain(fresh)
+    }
+}
+
 /// Transaction-local version store for uncommitted changes
 pub struct TransactionVersionStore {
     /// Local versions for this transaction - stores version history per row for savepoint support
@@ -8118,6 +8210,9 @@ pub struct TransactionVersionStore {
     /// Lazily allocated on first write to avoid allocation overhead for read-only queries.
     /// Uses SmallVec<[RowVersion; 1]> to avoid heap allocation for single-version rows.
     local_versions: Option<I64Map<VersionList>>,
+    /// New rows past the first `FRESH_AFTER`, kept apart at a fraction of
+    /// a `local_versions` entry and its write set entry
+    fresh: Option<FreshRows>,
     /// Parent (shared) version store
     parent_store: Arc<VersionStore>,
     /// This transaction's ID
@@ -8410,6 +8505,7 @@ impl TransactionVersionStore {
         Self {
             // Lazy allocation - maps are created on first write
             local_versions: None,
+            fresh: None,
             parent_store,
             txn_id,
             write_set: None,
@@ -8423,6 +8519,34 @@ impl TransactionVersionStore {
             inserting: AtomicBool::new(false),
             local_indexes: Mutex::new(None),
         }
+    }
+
+    /// The rows the transaction holds
+    #[inline]
+    fn local_rows(&self) -> LocalRows<'_> {
+        LocalRows {
+            versions: self.local_versions.as_ref(),
+            fresh: self.fresh.as_ref(),
+        }
+    }
+
+    /// Moves a fresh `row_id` into `local_versions` with the write set
+    /// entry of a row inserted where none was seen, for a write to change
+    #[inline]
+    fn promote(&mut self, row_id: i64) {
+        let Some(version) = self.fresh.as_mut().and_then(|fresh| fresh.take(row_id)) else {
+            return;
+        };
+        self.ensure_write_set().insert(
+            row_id,
+            WriteSetEntry {
+                read_version: None,
+                sealed: false,
+                shared: false,
+            },
+        );
+        self.ensure_local_versions()
+            .insert(row_id, smallvec![version]);
     }
 
     /// Marks `row_id` written, for keys built before the write
@@ -8444,7 +8568,7 @@ impl TransactionVersionStore {
         columns: &[i32],
         key: &[&Value],
     ) -> Option<Vec<i64>> {
-        let local = self.local_versions.as_ref()?;
+        let local = self.local_rows();
         if local.len() < LOCAL_KEYS_FROM || self.bound.iter().any(|(held, _)| *held != layout) {
             return None;
         }
@@ -8522,7 +8646,10 @@ impl TransactionVersionStore {
     /// Enters `rows` under the keys of `indexes` their latest versions hold,
     /// and out of any other
     fn enter_row_keys(&mut self, rows: Vec<i64>, indexes: &[Arc<dyn Index>]) {
-        let local_versions = self.local_versions.as_ref();
+        let local = LocalRows {
+            versions: self.local_versions.as_ref(),
+            fresh: self.fresh.as_ref(),
+        };
         let Some(tracking) = self.tracking.as_deref_mut() else {
             return;
         };
@@ -8530,7 +8657,7 @@ impl TransactionVersionStore {
             let columns = index.column_ids();
             let keys = key_rows(&mut tracking.local_keys, columns);
             for &row_id in &rows {
-                let hash = (local_versions.and_then(|all| all.get(row_id)))
+                let hash = (local.get(row_id))
                     .and_then(|versions| versions.last())
                     .filter(|version| !version.is_deleted())
                     .and_then(|version| row_key_hash(&version.data, columns));
@@ -8605,9 +8732,11 @@ impl TransactionVersionStore {
             return;
         }
         self.unique_indexes();
-        let latest = (self.local_versions.as_ref())
-            .and_then(|versions| versions.get(row_id))
-            .and_then(|versions| versions.last());
+        let local = LocalRows {
+            versions: self.local_versions.as_ref(),
+            fresh: self.fresh.as_ref(),
+        };
+        let latest = (local.get(row_id)).and_then(|versions| versions.last());
         let old = match latest {
             Some(version) => (!version.is_deleted()).then_some(&version.data),
             None => (self.write_set.as_ref())
@@ -8660,7 +8789,10 @@ impl TransactionVersionStore {
     /// the keys their latest versions hold, so a later row of the statement
     /// meets them
     fn enter_noted_keys(&mut self) {
-        let local_versions = self.local_versions.as_ref();
+        let local = LocalRows {
+            versions: self.local_versions.as_ref(),
+            fresh: self.fresh.as_ref(),
+        };
         let Some(tracking) = self.tracking.as_deref_mut() else {
             return;
         };
@@ -8669,7 +8801,7 @@ impl TransactionVersionStore {
         };
         let every = tracking.changes_read_at != *read_at;
         for &(row_id, changed) in &tracking.key_changes[tracking.changes_entered..] {
-            let latest = (local_versions.and_then(|all| all.get(row_id)))
+            let latest = (local.get(row_id))
                 .and_then(|versions| versions.last())
                 .filter(|version| !version.is_deleted());
             for (at, index) in indexes.iter().enumerate() {
@@ -8793,13 +8925,16 @@ impl TransactionVersionStore {
     /// taken out, so each is passed once
     fn meet_or_enter(&mut self, columns: &[i32], values: &[Value], row_id: i64) -> Option<i64> {
         let hash = key_hash(values);
-        let local_versions = self.local_versions.as_ref();
+        let local = LocalRows {
+            versions: self.local_versions.as_ref(),
+            fresh: self.fresh.as_ref(),
+        };
         let tracking = self.tracking.as_deref_mut()?;
         let keys = key_rows(&mut tracking.local_keys, columns);
         let mut at = 0;
         let mut holder = None;
         while let Some(&held) = keys.by_hash.get(&hash).and_then(|rows| rows.get(at)) {
-            let version = (local_versions.and_then(|all| all.get(held)))
+            let version = (local.get(held))
                 .and_then(|versions| versions.last())
                 .filter(|version| !version.is_deleted())
                 .filter(|version| row_key_hash(&version.data, columns) == Some(hash));
@@ -8931,9 +9066,9 @@ impl TransactionVersionStore {
         }
     }
 
-    /// Read-only access to local versions for rollback cleanup.
-    pub fn local_versions_ref(&self) -> Option<&I64Map<VersionList>> {
-        self.local_versions.as_ref()
+    /// Every row the transaction holds with its versions, oldest first
+    pub fn local_lists(&self) -> impl Iterator<Item = (i64, &[RowVersion])> {
+        self.local_rows().iter()
     }
 
     /// Read-only access to write set for commit-time cold revalidation.
@@ -8997,6 +9132,7 @@ impl TransactionVersionStore {
 
     pub fn put(&mut self, row_id: i64, data: Row, is_delete: bool) -> Result<(), Error> {
         self.local_written(row_id);
+        self.promote(row_id);
         // Convert to Shared (Arc) storage immediately for efficient Arc sharing:
         // - get_arc() will return cheap Arc clones (no value cloning)
         // - into_arc() at commit time returns the existing Arc (no clone)
@@ -9040,6 +9176,19 @@ impl TransactionVersionStore {
                     .get_visible_version(row_id, self.txn_id.into());
                 let row_exists = read_version.is_some();
 
+                // A new row past the first ones needs neither entry; it
+                // changes no key a version held
+                if !row_exists
+                    && !is_delete
+                    && (self.local_versions.as_ref()).is_some_and(|lv| lv.len() >= FRESH_AFTER)
+                {
+                    let fresh = self.fresh.get_or_insert_with(FreshRows::default);
+                    match fresh.insert(row_id, rv) {
+                        None => return Ok(()),
+                        Some(back) => rv = back,
+                    }
+                }
+
                 self.ensure_write_set().insert(
                     row_id,
                     WriteSetEntry {
@@ -9071,6 +9220,7 @@ impl TransactionVersionStore {
     /// the version it replaces, so the commit removes the old keys from the
     /// indexes that keep sealed rows and a failed commit puts them back
     pub fn mark_sealed_original(&mut self, row_id: i64, old_row: Row) -> Result<(), Error> {
+        self.promote(row_id);
         let Some(entry) = self.write_set.as_mut().and_then(|ws| ws.get_mut(row_id)) else {
             return Err(Error::internal(
                 "a sealed original needs the row's local version first",
@@ -9095,6 +9245,7 @@ impl TransactionVersionStore {
         is_delete: bool,
     ) -> Result<(), Error> {
         self.local_written(row_id);
+        self.promote(row_id);
         // Convert to Shared (Arc) storage immediately for efficient Arc sharing
         let data = Row::from_arc(data.into_arc());
 
@@ -9157,10 +9308,9 @@ impl TransactionVersionStore {
     /// transaction's own versions still has the version read
     pub fn check_planned(&self, plan: &PlannedUpdate) -> Result<u64, Error> {
         let layout = self.layout_to_bind()?;
+        let local = self.local_rows();
         let latest = |row_id: i64| {
-            self.local_versions
-                .as_ref()
-                .and_then(|versions| versions.get(row_id))
+            (local.get(row_id))
                 .and_then(|versions| versions.last())
                 .map(|version| version.create_time)
         };
@@ -9199,6 +9349,7 @@ impl TransactionVersionStore {
         let txn_id = self.txn_id;
         for change in &mut plan.cold {
             self.local_written(change.row_id);
+            self.promote(change.row_id);
             let original = RowVersion {
                 txn_id: 0,
                 deleted_at_txn_id: 0,
@@ -9227,6 +9378,7 @@ impl TransactionVersionStore {
         }
         for (row_id, data, read) in plan.hot.drain(..) {
             self.local_written(row_id);
+            self.promote(row_id);
             let rv = RowVersion::new_with_timestamp(txn_id, Row::from_arc(data.into_arc()), now);
             // A version of this transaction is never a committed one
             if read.txn_id == txn_id {
@@ -9265,6 +9417,7 @@ impl TransactionVersionStore {
 
         for (row_id, data) in rows {
             self.local_written(row_id);
+            self.promote(row_id);
             // Check if we already have a local version
             let has_local = self
                 .local_versions
@@ -9333,6 +9486,7 @@ impl TransactionVersionStore {
 
         for (row_id, data, original_version) in rows {
             self.local_written(row_id);
+            self.promote(row_id);
             // Create deleted row version with pre-computed timestamp
             let mut rv = RowVersion::new_with_timestamp(self.txn_id, data, timestamp);
             rv.deleted_at_txn_id = self.txn_id;
@@ -9371,9 +9525,7 @@ impl TransactionVersionStore {
 
     /// Check if we have local changes for a row
     pub fn has_locally_seen(&self, row_id: i64) -> bool {
-        self.local_versions
-            .as_ref()
-            .is_some_and(|lv| lv.contains_key(row_id))
+        self.local_rows().contains(row_id)
     }
 
     /// True when the transaction claimed rows that already exist in the hot
@@ -9386,9 +9538,7 @@ impl TransactionVersionStore {
 
     /// Returns true if this transaction has any uncommitted local changes
     pub fn has_local_changes(&self) -> bool {
-        self.local_versions
-            .as_ref()
-            .is_some_and(|lv| !lv.is_empty())
+        self.local_rows().len() != 0
     }
 
     /// Whether the store holds rows or claims for a discard to let go
@@ -9398,7 +9548,7 @@ impl TransactionVersionStore {
 
     /// Returns the number of local changes (distinct row IDs)
     pub fn local_count(&self) -> usize {
-        self.local_versions.as_ref().map_or(0, |lv| lv.len())
+        self.local_rows().len()
     }
 
     /// Get the latest local version for a specific row, if any.
@@ -9411,7 +9561,7 @@ impl TransactionVersionStore {
     /// order `cut`: what a rollback to `cut` would leave of it
     #[inline]
     pub fn local_version_at(&self, row_id: i64, cut: i64) -> Option<&RowVersion> {
-        let versions = self.local_versions.as_ref()?.get(row_id)?;
+        let versions = self.local_rows().get(row_id)?;
         versions.iter().rev().find(|v| v.create_time <= cut)
     }
 
@@ -9447,13 +9597,10 @@ impl TransactionVersionStore {
 
     /// Each row's newest local version written at or before the write order `cut`
     pub fn iter_local_at(&self, cut: i64) -> impl Iterator<Item = (i64, &RowVersion)> {
-        self.local_versions
-            .iter()
-            .flat_map(|lv| lv.iter())
-            .filter_map(move |(k, versions)| {
-                let version = versions.iter().rev().find(|v| v.create_time <= cut);
-                version.map(|v| (k, v))
-            })
+        self.local_rows().iter().filter_map(move |(k, versions)| {
+            let version = versions.iter().rev().find(|v| v.create_time <= cut);
+            version.map(|v| (k, v))
+        })
     }
 
     /// Get a row, checking local versions first then parent store
@@ -9490,6 +9637,26 @@ impl TransactionVersionStore {
     /// transaction concurrently inserted the same row_id to prevent lost writes
     /// when explicit PK values are used.
     pub fn detect_conflicts_safe(&self) -> Result<(), Error> {
+        // A fresh row is an insert where none was seen, asked as one, a
+        // chunk under one hold of the parent's versions
+        if let Some(fresh) = self.fresh.as_ref() {
+            let mut chunk = Vec::with_capacity(fresh.len().min(4096));
+            let mut ids = fresh.iter().map(|(row_id, _)| row_id).peekable();
+            while ids.peek().is_some() {
+                chunk.clear();
+                chunk.extend(ids.by_ref().take(4096));
+                if let Some(row_id) = self.parent_store.has_any_visible_version(
+                    &chunk,
+                    self.txn_id.into(),
+                    Deadline::NONE,
+                )? {
+                    return Err(Error::internal(format!(
+                        "write conflict: row {} was concurrently inserted by another transaction",
+                        row_id
+                    )));
+                }
+            }
+        }
         let Some(write_set) = self.write_set.as_ref() else {
             return Ok(());
         };
@@ -9575,8 +9742,9 @@ impl TransactionVersionStore {
             version.create_time = stamp;
             version
         };
+        let fresh = self.fresh.take();
         if let Some(local_versions) = self.local_versions.as_mut() {
-            if local_versions.len() == 1 {
+            if local_versions.len() == 1 && fresh.is_none() {
                 // Single-row fast path: avoid Vec allocation
                 let single = local_versions
                     .drain()
@@ -9597,16 +9765,23 @@ impl TransactionVersionStore {
                     }
                 }
             } else {
-                // Multi-row path: collect into Vec
-                let mut batch: Vec<(i64, RowVersion)> = local_versions
-                    .drain()
-                    .filter_map(|(row_id, mut versions)| {
-                        versions.pop().map(|v| (row_id, stamped(v)))
-                    })
-                    .collect();
+                // Multi-row path: the fresh rows' slots become the batch
+                let mut batch: Vec<(i64, RowVersion)> = match fresh {
+                    Some(FreshRows { rows, positions }) => {
+                        drop(positions);
+                        (rows.into_iter())
+                            .filter_map(|(row_id, version)| Some((row_id, stamped(version?))))
+                            .collect()
+                    }
+                    None => Vec::new(),
+                };
+                batch.extend(local_versions.drain().filter_map(|(row_id, mut versions)| {
+                    versions.pop().map(|v| (row_id, stamped(v)))
+                }));
 
-                // Sort by row_id to ensure deterministic locking order
-                batch.sort_by_key(|(row_id, _)| *row_id);
+                // Sort by row_id to ensure deterministic locking order; the
+                // ids are distinct, so an unstable sort orders them the same
+                batch.sort_unstable_by_key(|(row_id, _)| *row_id);
 
                 match self.parent_store.add_versions_batch(batch, layout) {
                     Ok(applied) => self.applied.lock().extend(applied),
@@ -9655,11 +9830,8 @@ impl TransactionVersionStore {
     /// Returns an error if a unique constraint is violated.
     fn update_indexes_on_commit(&self) -> Result<(), Error> {
         // Early exit if no local changes
-        let Some(local_versions) = self.local_versions.as_ref() else {
-            return Ok(());
-        };
-
-        if local_versions.is_empty() {
+        let local = self.local_rows();
+        if local.len() == 0 {
             return Ok(());
         }
 
@@ -9676,7 +9848,7 @@ impl TransactionVersionStore {
 
         // FAST PATH: Single-row commit (most common case for auto-commit INSERT/UPDATE/DELETE)
         // Uses SmallVec to avoid heap allocation for 1-2 column indexes
-        if local_versions.len() == 1 {
+        if local.len() == 1 && self.fresh.is_none() {
             return self.update_indexes_single_row(&indexes, &identities);
         }
 
@@ -9695,7 +9867,7 @@ impl TransactionVersionStore {
         let mut membership = false;
 
         // Collect index updates for each row
-        for (row_id, versions) in local_versions.iter() {
+        for (row_id, versions) in local.iter() {
             // Get the latest version for this row (last in the list)
             let Some(new_version) = versions.last() else {
                 continue;
@@ -10274,6 +10446,13 @@ impl TransactionVersionStore {
                 !versions.is_empty()
             });
         }
+        if let Some(fresh) = self.fresh.as_mut() {
+            let mut dropped = Vec::new();
+            fresh.drop_after(timestamp, &mut dropped);
+            if tracks {
+                restored.extend(dropped);
+            }
+        }
         if let Some(indexes) = self.local_indexes.get_mut().as_deref_mut() {
             indexes.dirty.extend(restored.iter().copied());
         }
@@ -10284,18 +10463,16 @@ impl TransactionVersionStore {
         // A layout no surviving row was written under is not the
         // transaction's any more
         self.bound.retain(|(_, first)| *first <= timestamp);
+        let local = LocalRows {
+            versions: self.local_versions.as_ref(),
+            fresh: self.fresh.as_ref(),
+        };
         let Some(write_set) = self.write_set.as_mut() else {
             return;
         };
         let mut released: Vec<i64> = write_set
             .keys()
-            .filter(|&row_id| {
-                !self
-                    .local_versions
-                    .as_ref()
-                    .is_some_and(|versions| versions.contains_key(row_id))
-                    && pending.binary_search(&row_id).is_err()
-            })
+            .filter(|&row_id| !local.contains(row_id) && pending.binary_search(&row_id).is_err())
             .collect();
         for &row_id in &released {
             write_set.remove(row_id);
@@ -10333,10 +10510,7 @@ impl TransactionVersionStore {
     /// entry, while no other claim of the transaction met it and no local
     /// version of the row was written
     pub fn release_external_claim(&mut self, row_id: i64) {
-        let written = self
-            .local_versions
-            .as_ref()
-            .is_some_and(|versions| versions.contains_key(row_id));
+        let written = self.local_rows().contains(row_id);
         let Some(write_set) = self.write_set.as_mut() else {
             return;
         };
@@ -10391,6 +10565,7 @@ impl TransactionVersionStore {
         // Return maps to the pool for reuse by future transactions.
         // This reduces allocation overhead from ~5.5KB per transaction to near zero
         // for bulk insert workloads where many short-lived transactions are created.
+        self.fresh = None;
         if let Some(map) = self.local_versions.take() {
             return_version_list_map(map);
         }
@@ -10410,10 +10585,7 @@ impl fmt::Debug for TransactionVersionStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TransactionVersionStore")
             .field("txn_id", &self.txn_id)
-            .field(
-                "local_version_count",
-                &self.local_versions.as_ref().map_or(0, |lv| lv.len()),
-            )
+            .field("local_version_count", &self.local_count())
             .field(
                 "write_set_count",
                 &self.write_set.as_ref().map_or(0, |ws| ws.len()),
