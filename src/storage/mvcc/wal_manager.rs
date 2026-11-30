@@ -1252,7 +1252,7 @@ impl WALManager {
                     // Read only: another process may own the file until the
                     // engine's lock is taken, and `cut_torn_tail` runs then
                     if read_current
-                        && let Ok(scanned) = scan_wal(&mut file)
+                        && let Ok(scanned) = scan_wal(&mut file, &mut 0, |_, _| {})
                         && scanned.last_lsn > initial_lsn
                     {
                         initial_lsn = scanned.last_lsn;
@@ -1852,11 +1852,22 @@ impl WALManager {
     /// This ensures that after a crash, only committed transactions are visible.
     /// Uncommitted transactions (those without a COMMIT_MARKER) are discarded.
     ///
-    /// Memory optimization: Uses streaming approach with two passes over WAL files
-    /// instead of loading all entries into memory. Only txn_id HashSets are kept.
-    pub fn replay_two_phase<F>(
+    /// Memory optimization: the first pass keeps where each file's records
+    /// lie and its markers, up to `WAL_INDEX_BYTES` in all; a file past that
+    /// is read through again in each pass, every record checked.
+    pub fn replay_two_phase<F>(&self, from_lsn: u64, callback: F) -> Result<TwoPhaseRecoveryInfo>
+    where
+        F: FnMut(WALEntry) -> Result<()>,
+    {
+        self.replay_within(from_lsn, WAL_INDEX_BYTES, callback)
+    }
+
+    /// `replay_two_phase`, keeping at most `room` bytes of record offsets
+    /// and markers across the files
+    fn replay_within<F>(
         &self,
         from_lsn: u64,
+        room: usize,
         mut callback: F,
     ) -> Result<TwoPhaseRecoveryInfo>
     where
@@ -1914,7 +1925,22 @@ impl WALManager {
             Error::internal(format!("failed to read WAL file {:?}: {}", path, e))
         };
 
+        // The scan `cut_torn_tail` kept counts against the room from the start
         let mut current_scan = self.current_scan.lock().take();
+        let mut room = match &current_scan {
+            Some((_, scanned)) => {
+                room.saturating_sub(scanned.index.as_ref().map_or(0, WalIndex::bytes))
+            }
+            None => room,
+        };
+        let mut outcome = |lsn: u64, (txn_id, commits): (i64, bool)| {
+            if lsn > from_lsn {
+                match commits {
+                    true => committed_txns.insert(txn_id),
+                    false => aborted_txns.insert(txn_id),
+                };
+            }
+        };
         let mut scans = Vec::with_capacity(wal_files.len());
         for wal_path in wal_files {
             // The file `cut_torn_tail` read, nothing appended to it since
@@ -1923,35 +1949,92 @@ impl WALManager {
                     && fs::metadata(&wal_path).is_ok_and(|m| m.len() == scanned.valid_end)
             });
             let scanned = match reused {
-                Some((_, scanned)) => scanned,
+                // Its markers are in the scan, or read again past the room
+                Some((_, scanned)) => {
+                    match &scanned.index {
+                        Some(index) => {
+                            for &(lsn, txn_id, commits) in &index.markers {
+                                outcome(lsn, (txn_id, commits));
+                            }
+                        }
+                        None => {
+                            let mut file =
+                                File::open(&wal_path).map_err(|e| read_error(&wal_path, e))?;
+                            let mut records =
+                                WalRecords::new(&mut file).map_err(|e| read_error(&wal_path, e))?;
+                            while let Some(record) =
+                                records.next().map_err(|e| read_error(&wal_path, e))?
+                            {
+                                if let Some(marker) = marker_of(record.flags, records.body()) {
+                                    outcome(record.lsn, marker);
+                                }
+                            }
+                        }
+                    }
+                    scanned
+                }
                 None => {
                     let Ok(mut file) = File::open(&wal_path) else {
                         continue; // Skip files we can't open
                     };
-                    scan_wal(&mut file).map_err(|e| read_error(&wal_path, e))?
+                    scan_wal(&mut file, &mut room, &mut outcome)
+                        .map_err(|e| read_error(&wal_path, e))?
                 }
             };
-            for &(lsn, txn_id, commits) in &scanned.markers {
-                if lsn > from_lsn {
-                    match commits {
-                        true => committed_txns.insert(txn_id),
-                        false => aborted_txns.insert(txn_id),
-                    };
-                }
-            }
             last_lsn = last_lsn.max(scanned.last_lsn);
             scans.push((wal_path, scanned));
         }
 
         // =====================================================
         // Phase 2: REDO - apply the committed entries, read again at the
-        // offsets phase 1 found them whole
+        // offsets phase 1 found them whole, or read through again past the room
         // =====================================================
         let mut applied_count = 0u64;
         let mut skipped_count = 0u64;
         // Every transaction id a whole record carries, committed or not: a
         // new transaction taking one would commit the old one's records too
         let mut max_txn_id = 0i64;
+        let mut apply = |wal_path: &Path, record: &WalRecordHead, body: &[u8]| -> Result<()> {
+            // Skip entries at or before from_lsn
+            if record.lsn <= from_lsn {
+                return Ok(());
+            }
+            let entry = match WALEntry::decode(record.lsn, record.previous_lsn, record.flags, body)
+            {
+                Ok(entry) => entry,
+                // Its checksum held: what it says is unknown, not torn
+                Err(e) => {
+                    return Err(Error::internal(format!(
+                        "cannot decode the WAL record at LSN {} in {:?}: {}",
+                        record.lsn, wal_path, e
+                    )));
+                }
+            };
+            max_txn_id = max_txn_id.max(entry.txn_id);
+            // Skip rotation/snapshot markers (internal WAL management), and
+            // abort markers: aborted transactions don't need processing
+            if entry.is_marker_entry() || entry.is_abort_marker() {
+                return Ok(());
+            }
+            // For commit markers: pass to callback so registry can be updated
+            // This is crucial for visibility - without this, committed data is invisible
+            if entry.is_commit_marker() {
+                if committed_txns.contains(entry.txn_id) {
+                    callback(entry)?;
+                }
+                return Ok(());
+            }
+            // Apply only committed transactions' data entries
+            if committed_txns.contains(entry.txn_id) {
+                callback(entry)?;
+                applied_count += 1;
+            } else {
+                // Transaction is aborted or in-doubt (no commit marker)
+                // Treat in-doubt as aborted for safety
+                skipped_count += 1;
+            }
+            Ok(())
+        };
 
         for (wal_path, scanned) in scans {
             let mut file = match File::open(&wal_path) {
@@ -1959,57 +2042,21 @@ impl WALManager {
                 Err(_) => continue,
             };
             let mut records = WalRecords::new(&mut file).map_err(|e| read_error(&wal_path, e))?;
-            for &(offset, lsn) in &scanned.records {
-                // Skip entries at or before from_lsn
-                if lsn <= from_lsn {
-                    continue;
-                }
-                let record = records
-                    .record_at(offset)
-                    .map_err(|e| read_error(&wal_path, e))?;
-                match WALEntry::decode(
-                    record.lsn,
-                    record.previous_lsn,
-                    record.flags,
-                    records.body(),
-                ) {
-                    Ok(entry) => {
-                        max_txn_id = max_txn_id.max(entry.txn_id);
-                        // Skip rotation/snapshot markers (internal WAL management)
-                        if entry.is_marker_entry() {
+            match &scanned.index {
+                Some(index) => {
+                    for &(offset, lsn) in &index.records {
+                        if lsn <= from_lsn {
                             continue;
                         }
-
-                        // Skip abort markers entirely - aborted transactions don't need processing
-                        if entry.is_abort_marker() {
-                            continue;
-                        }
-
-                        // For commit markers: pass to callback so registry can be updated
-                        // This is crucial for visibility - without this, committed data is invisible
-                        if entry.is_commit_marker() {
-                            if committed_txns.contains(entry.txn_id) {
-                                callback(entry)?;
-                            }
-                            continue;
-                        }
-
-                        // Apply only committed transactions' data entries
-                        if committed_txns.contains(entry.txn_id) {
-                            callback(entry)?;
-                            applied_count += 1;
-                        } else {
-                            // Transaction is aborted or in-doubt (no commit marker)
-                            // Treat in-doubt as aborted for safety
-                            skipped_count += 1;
-                        }
+                        let record = records
+                            .record_at(offset)
+                            .map_err(|e| read_error(&wal_path, e))?;
+                        apply(&wal_path, &record, records.body())?;
                     }
-                    // Its checksum held: what it says is unknown, not torn
-                    Err(e) => {
-                        return Err(Error::internal(format!(
-                            "cannot decode the WAL record at LSN {} in {:?}: {}",
-                            record.lsn, wal_path, e
-                        )));
+                }
+                None => {
+                    while let Some(record) = records.next().map_err(|e| read_error(&wal_path, e))? {
+                        apply(&wal_path, &record, records.body())?;
                     }
                 }
             }
@@ -2048,7 +2095,8 @@ impl WALManager {
         };
         let check_error =
             |e: io::Error| Error::internal(format!("failed to check WAL file {}: {}", name, e));
-        let scanned = scan_wal(file).map_err(check_error)?;
+        let mut room = WAL_INDEX_BYTES;
+        let scanned = scan_wal(file, &mut room, |_, _| {}).map_err(check_error)?;
         let (last_lsn, valid_end) = (scanned.last_lsn, scanned.valid_end);
         let len = file.metadata().map_err(check_error)?.len();
         if len > valid_end {
@@ -2544,6 +2592,10 @@ fn shorten_wal_file(_file: &File, path: &Path, len: u64) -> io::Result<()> {
 /// Bytes a WAL reader asks its file for at a time
 const WAL_READ_CHUNK: usize = 1 << 20;
 
+/// Bytes of record offsets and markers a replay keeps across the files it
+/// reads; a file past them is read through again in each pass
+const WAL_INDEX_BYTES: usize = 64 << 20;
+
 /// Where a WAL record read whole lies and what its header says; its body
 /// is the reader's
 struct WalRecordHead {
@@ -2749,37 +2801,77 @@ struct ScannedWal {
     /// bytes after it are a write a crash cut
     last_lsn: u64,
     valid_end: u64,
+    /// Records passed over
+    damaged: u64,
+    /// None when keeping it would have passed the room the scan was given
+    index: Option<WalIndex>,
+}
+
+/// Where a scanned file's records lie, and its commit and abort markers
+#[derive(Default)]
+struct WalIndex {
     /// Offset and LSN of each record that read whole, in file order
     records: Vec<(u64, u64)>,
     /// LSN, transaction id and whether it commits, of each commit or abort marker
     markers: Vec<(u64, i64, bool)>,
-    /// Records passed over
-    damaged: u64,
 }
 
-fn scan_wal(file: &mut File) -> io::Result<ScannedWal> {
+impl WalIndex {
+    /// The bytes its lists hold
+    fn bytes(&self) -> usize {
+        self.records.capacity() * std::mem::size_of::<(u64, u64)>()
+            + self.markers.capacity() * std::mem::size_of::<(u64, i64, bool)>()
+    }
+}
+
+/// The transaction a commit or abort marker's body names, and whether the
+/// marker commits it; None for any other record
+fn marker_of(flags: WalFlags, body: &[u8]) -> Option<(i64, bool)> {
+    let commits = flags.contains(WalFlags::COMMIT_MARKER);
+    if !(commits || flags.contains(WalFlags::ABORT_MARKER)) || body.len() < 12 {
+        return None;
+    }
+    let mut txn_id = [0u8; 8];
+    txn_id.copy_from_slice(&body[..8]);
+    Some((i64::from_le_bytes(txn_id), commits))
+}
+
+/// Reads `file` through, keeping its index while it fits in `room`, which
+/// it then takes from, and handing each marker's LSN and outcome to `marker`
+fn scan_wal(
+    file: &mut File,
+    room: &mut usize,
+    mut marker: impl FnMut(u64, (i64, bool)),
+) -> io::Result<ScannedWal> {
     let mut records = WalRecords::new(file)?;
-    let mut scanned = ScannedWal {
-        last_lsn: 0,
-        valid_end: 0,
-        records: Vec::new(),
-        markers: Vec::new(),
-        damaged: 0,
-    };
+    let mut index = Some(WalIndex::default());
+    let (mut last_lsn, mut valid_end) = (0, 0);
     while let Some(record) = records.next()? {
-        scanned.last_lsn = scanned.last_lsn.max(record.lsn);
-        scanned.valid_end = record.end;
-        scanned.records.push((record.start, record.lsn));
-        let commits = record.flags.contains(WalFlags::COMMIT_MARKER);
-        if (commits || record.flags.contains(WalFlags::ABORT_MARKER)) && records.body().len() >= 12
-        {
-            let mut txn_id = [0u8; 8];
-            txn_id.copy_from_slice(&records.body()[..8]);
-            (scanned.markers).push((record.lsn, i64::from_le_bytes(txn_id), commits));
+        last_lsn = last_lsn.max(record.lsn);
+        valid_end = record.end;
+        let outcome = marker_of(record.flags, records.body());
+        if let Some(outcome) = outcome {
+            marker(record.lsn, outcome);
+        }
+        if let Some(kept) = &mut index {
+            kept.records.push((record.start, record.lsn));
+            if let Some((txn_id, commits)) = outcome {
+                kept.markers.push((record.lsn, txn_id, commits));
+            }
+            if kept.bytes() > *room {
+                index = None;
+            }
         }
     }
-    scanned.damaged = records.damaged;
-    Ok(scanned)
+    if let Some(kept) = &index {
+        *room -= kept.bytes();
+    }
+    Ok(ScannedWal {
+        last_lsn,
+        valid_end,
+        damaged: records.damaged,
+        index,
+    })
 }
 
 #[cfg(test)]
@@ -3522,10 +3614,75 @@ mod tests {
         wal_files.sort_by_key(|e| e.file_name());
 
         let path = wal_files.last().unwrap().path();
-        let scanned = scan_wal(&mut File::open(&path).unwrap()).unwrap();
+        let mut room = WAL_INDEX_BYTES;
+        let scanned = scan_wal(&mut File::open(&path).unwrap(), &mut room, |_, _| {}).unwrap();
         assert_eq!(scanned.last_lsn, 10);
         assert_eq!(scanned.valid_end, fs::metadata(&path).unwrap().len());
-        assert_eq!(scanned.records.len(), 10);
+        assert_eq!(scanned.index.map(|index| index.records.len()), Some(10));
+        let unkept = scan_wal(&mut File::open(&path).unwrap(), &mut 0, |_, _| {}).unwrap();
+        assert!(unkept.index.is_none(), "a scan without room keeps no index");
+    }
+
+    #[test]
+    fn a_replay_past_its_room_reads_the_files_through_again() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+        let config = PersistenceConfig {
+            wal_max_size: 300,
+            ..Default::default()
+        };
+        let insert = |txn: i64, row: i64| {
+            WALEntry::new(txn, "t".into(), row, WALOperationType::Insert, vec![1])
+        };
+        {
+            let wal = WALManager::with_config(&wal_path, SyncMode::Full, Some(&config)).unwrap();
+            for txn in 1..=6 {
+                wal.append_entry(insert(txn, txn * 10)).unwrap();
+                wal.append_entry(insert(txn, txn * 10 + 1)).unwrap();
+                match txn {
+                    3 => wal.write_abort_marker(txn).map(|_| ()).unwrap(),
+                    5 => {}
+                    _ => wal.write_commit_marker(txn).map(|_| ()).unwrap(),
+                }
+                wal.maybe_rotate().unwrap();
+            }
+            wal.close().unwrap();
+        }
+        assert!(
+            wal_file_names(&wal_path).len() > 2,
+            "the log spans several files"
+        );
+
+        let replay = |room: usize, drop_kept: bool| {
+            let wal =
+                WALManager::with_config_unread(&wal_path, SyncMode::Full, Some(&config)).unwrap();
+            wal.cut_torn_tail().unwrap();
+            if drop_kept && let Some((_, scanned)) = wal.current_scan.lock().as_mut() {
+                scanned.index = None;
+            }
+            let mut rows = Vec::new();
+            wal.replay_within(0, room, |entry| {
+                if !entry.is_commit_marker() {
+                    rows.push(entry.row_id);
+                }
+                Ok(())
+            })
+            .unwrap();
+            wal.close().unwrap();
+            rows
+        };
+        for (room, drop_kept) in [
+            (WAL_INDEX_BYTES, false),
+            (0, false),
+            (64, false),
+            (WAL_INDEX_BYTES, true),
+        ] {
+            assert_eq!(
+                replay(room, drop_kept),
+                vec![10, 11, 20, 21, 40, 41, 60, 61],
+                "room {room}, the kept scan's index dropped: {drop_kept}"
+            );
+        }
     }
 
     #[test]

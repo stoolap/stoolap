@@ -319,6 +319,16 @@ pub struct PersistenceManager {
 impl PersistenceManager {
     /// Create a new persistence manager
     pub fn new(path: Option<&Path>, config: &PersistenceConfig) -> Result<Self> {
+        Self::open(path, config, true)
+    }
+
+    /// Like `new`, but leaves the WAL's last LSN to `start`, which reads it
+    /// once the database lock is held; nothing may be written before `start`
+    pub(crate) fn new_unread(path: Option<&Path>, config: &PersistenceConfig) -> Result<Self> {
+        Self::open(path, config, false)
+    }
+
+    fn open(path: Option<&Path>, config: &PersistenceConfig, read_current: bool) -> Result<Self> {
         // Memory-only mode if no path provided
         if path.is_none() || !config.enabled {
             return Ok(Self {
@@ -338,10 +348,12 @@ impl PersistenceManager {
             Error::internal(format!("failed to create persistence directory: {}", e))
         })?;
 
-        // Initialize WAL with config (including fast sync settings); its
-        // last LSN is read by `start`, once the database lock is held
+        // Initialize WAL with config (including fast sync settings)
         let wal_path = path.join("wal");
-        let wal = WALManager::with_config_unread(&wal_path, config.sync_mode, Some(config))?;
+        let wal = match read_current {
+            true => WALManager::with_config(&wal_path, config.sync_mode, Some(config)),
+            false => WALManager::with_config_unread(&wal_path, config.sync_mode, Some(config)),
+        }?;
 
         // Get initial LSN from WAL
         let initial_lsn = wal.current_lsn();
@@ -1144,6 +1156,34 @@ mod tests {
         // Record commit
         pm.record_commit(1).unwrap();
         assert_eq!(pm.current_lsn(), 4);
+    }
+
+    #[test]
+    fn a_reopened_manager_writes_on_after_the_last_lsn_without_start() {
+        let dir = tempdir().unwrap();
+        let config = PersistenceConfig {
+            enabled: true,
+            sync_mode: SyncMode::Full,
+            ..Default::default()
+        };
+        let version = RowVersion::new(1, Row::from_values(vec![Value::Integer(1)]));
+        {
+            let pm = PersistenceManager::new(Some(dir.path()), &config).unwrap();
+            pm.record_dml_operation(1, "t", 1, WALOperationType::Insert, &version)
+                .unwrap();
+            pm.record_commit(1).unwrap();
+            pm.stop().unwrap();
+        }
+        let pm = PersistenceManager::new(Some(dir.path()), &config).unwrap();
+        assert_eq!(pm.current_lsn(), 2);
+        let lsn = pm
+            .record_dml_operation(2, "t", 2, WALOperationType::Insert, &version)
+            .unwrap();
+        assert_eq!(
+            lsn,
+            Some(3),
+            "the next record follows the log, not its start"
+        );
     }
 
     #[test]
