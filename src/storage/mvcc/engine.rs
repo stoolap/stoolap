@@ -191,10 +191,7 @@ impl RecheckKeys {
         let store = txn_store.read();
         #[cfg(feature = "test-failpoints")]
         let _held = crate::test_failpoints::RecheckStoreLock::enter();
-        let Some(local) = store.local_versions_ref() else {
-            return Ok(());
-        };
-        for (row_id, versions) in local.iter() {
+        for (row_id, versions) in store.local_lists() {
             let Some(version) = versions.last() else {
                 continue;
             };
