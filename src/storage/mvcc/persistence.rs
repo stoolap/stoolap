@@ -514,6 +514,16 @@ impl PersistenceManager {
         wal.checkpoint_cut()
     }
 
+    /// Starts the file a checkpoint's catalog copies go into; see
+    /// `WALManager::start_file_for_checkpoint`.
+    pub fn start_file_for_checkpoint(&self) -> Result<()> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
+        wal.start_file_for_checkpoint()
+    }
+
     /// Publish the cut as the recovery boundary.
     pub fn publish_checkpoint(&self, checkpoint_lsn: u64) -> Result<()> {
         if !self.is_enabled() {
