@@ -47,6 +47,7 @@ mod pragma_restore_test;
 mod read_only_close_test;
 mod recovery_reseal_test;
 mod registry_close_test;
+mod replay_recreated_table_test;
 mod retype_fixture_test;
 mod rowid_fixture_test;
 mod snapshot_recovery_test;

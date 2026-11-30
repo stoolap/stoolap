@@ -97,7 +97,17 @@ struct ReplayLog {
     failed_renames: Vec<(u64, String, String, Error)>,
     /// Whether a record other than a catalog record was applied
     changed: bool,
+    /// The table the last data record named, as the record spells it, with
+    /// its store and segment manager; let go at any catalog record
+    table: Option<ReplayTable>,
 }
+
+/// A table's name as a log record spells it, its store and its segment manager
+type ReplayTable = (
+    String,
+    Arc<VersionStore>,
+    Arc<crate::storage::volume::manifest::SegmentManager>,
+);
 
 /// The WAL LSN and the id counters the files last held in full
 struct Settled {
@@ -2660,6 +2670,16 @@ impl MVCCEngine {
                     | WALOperationType::CreateView
                     | WALOperationType::Commit
             );
+        if !matches!(
+            entry.operation,
+            WALOperationType::Insert
+                | WALOperationType::Update
+                | WALOperationType::Delete
+                | WALOperationType::Commit
+                | WALOperationType::Rollback
+        ) {
+            log.table = None;
+        }
         match entry.operation {
             WALOperationType::CreateTable => {
                 let (schema, auto_increment) =
@@ -2799,9 +2819,7 @@ impl MVCCEngine {
             WALOperationType::Insert | WALOperationType::Update => {
                 // Deserialize row version and apply to version store.
                 let row_version = deserialize_row_version(&entry.data).map_err(fail)?;
-                let table_name = entry.table_name.to_lowercase();
-                let store = self.get_version_store(&table_name).map_err(fail)?;
-                let mgr = self.get_or_create_segment_manager(&table_name);
+                let (_, store, mgr) = self.replay_table(log, &entry.table_name).map_err(fail)?;
                 let in_volume = mgr.is_row_id_in_volume(entry.row_id)?;
 
                 if in_volume {
@@ -2838,9 +2856,7 @@ impl MVCCEngine {
             }
             WALOperationType::Delete => {
                 // For deletes, mark the row as deleted in the hot store.
-                let table_name = entry.table_name.to_lowercase();
-                let store = self.get_version_store(&table_name).map_err(fail)?;
-                let mgr = self.get_or_create_segment_manager(&table_name);
+                let (_, store, mgr) = self.replay_table(log, &entry.table_name).map_err(fail)?;
                 let in_volume = mgr.is_row_id_in_volume(entry.row_id)?;
                 store.mark_deleted(entry.row_id, entry.txn_id);
                 // If the deleted row_id lives in a cold segment, add a tombstone
@@ -2930,6 +2946,25 @@ impl MVCCEngine {
         }
 
         Ok(())
+    }
+
+    /// The store and segment manager of the table a data record names, kept
+    /// in `log` across the records that name the same table
+    fn replay_table<'a>(
+        &self,
+        log: &'a mut ReplayLog,
+        table_name: &str,
+    ) -> Result<&'a ReplayTable> {
+        let table = match log.table.take() {
+            Some(table) if table.0 == table_name => table,
+            _ => {
+                let lower = table_name.to_lowercase();
+                let store = self.get_version_store(&lower)?;
+                let mgr = self.get_or_create_segment_manager(&lower);
+                (table_name.to_string(), store, mgr)
+            }
+        };
+        Ok(log.table.insert(table))
     }
 
     /// Deserialize a schema from binary format (WAL format), with the id
