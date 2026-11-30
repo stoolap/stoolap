@@ -9712,18 +9712,25 @@ impl Engine for MVCCEngine {
         if let Some(rows) = self.fetch_rows_by_ids_settled(table_name, row_ids, token, None)? {
             return Ok(rows);
         }
-        // A commit published to the table across the read: one snapshot
-        // reads the rows, none of them half updated
-        let mut tx = self.begin_transaction_with_level(IsolationLevel::SnapshotIsolation)?;
-        let table = tx.get_table(table_name)?;
+        // A commit published to the table across the read: the commits
+        // complete now, one registered view for the hot rows and the sealed
+        use crate::storage::traits::transaction::StatementTable;
+        let view = self.registry.capture_view();
+        let deadline = crate::common::deadline::Deadline::NONE;
+        if let Some(rows) = self.fetch_hot_rows_at(table_name, row_ids, token, &view, deadline)? {
+            view.held()?;
+            return Ok(rows);
+        }
+        let mut tx = self.begin_transaction()?;
+        let table = tx.get_read_table_at(table_name, Some(&view), TableUse::Read)?;
         if table.layout_token() != token {
             return Err(Error::SchemaChanged {
                 table: table_name.to_string(),
             });
         }
         let every = crate::storage::expression::ConstBoolExpr::true_expr();
-        let rows =
-            table.fetch_rows_by_ids(row_ids, &every, crate::common::deadline::Deadline::NONE)?;
+        let rows = table.fetch_rows_by_ids(row_ids, &every, deadline)?;
+        view.held()?;
         drop(table);
         tx.rollback()?;
         Ok(rows)

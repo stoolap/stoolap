@@ -133,3 +133,61 @@ fn a_hot_row_the_first_seal_moves_across_the_fetch_is_found() {
         "row 1, before or after the seal"
     );
 }
+
+#[test]
+fn a_commit_completing_inside_the_fallback_read_is_seen_whole_or_not_at_all() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const WATCHDOG: Duration = Duration::from_secs(60);
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.path().display()
+    ))
+    .unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10)", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let (published_tx, published_rx) = mpsc::channel();
+    let (finish_tx, finish_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let writer = db.clone();
+    let commit = std::thread::spawn(move || {
+        let mut tx = writer.begin().unwrap();
+        tx.execute("DELETE FROM t WHERE id = 1", ()).unwrap();
+        tx.execute("INSERT INTO t VALUES (2, 20)", ()).unwrap();
+        fp::before_commit_visible(move || {
+            published_tx.send(()).unwrap();
+            finish_rx.recv_timeout(WATCHDOG).unwrap();
+        });
+        tx.commit().unwrap();
+        done_tx.send(()).unwrap();
+    });
+    published_rx.recv_timeout(WATCHDOG).unwrap();
+    // The fetch meets the commit published and not visible, reads through
+    // a view, and the commit completes once the sealed ids are classified
+    let completed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let noted = std::rc::Rc::clone(&completed);
+    fp::after_row_ids_classified(move || {
+        finish_tx.send(()).unwrap();
+        done_rx.recv_timeout(WATCHDOG).unwrap();
+        noted.set(true);
+    });
+    let engine = db.engine();
+    let (_, token) = engine.get_version_store("t").unwrap().schema_and_token();
+    let rows = engine.fetch_rows_by_ids("t", &[1, 2], token).unwrap();
+    assert!(completed.get(), "the commit completed inside the read");
+    commit.join().unwrap();
+    let mut rows: Vec<(i64, Value)> = rows
+        .iter()
+        .map(|(id, row)| (*id, row.get(1).unwrap().clone()))
+        .collect();
+    rows.sort_by_key(|(id, _)| *id);
+    assert!(
+        rows == [(1, Value::Integer(10))] || rows == [(2, Value::Integer(20))],
+        "{rows:?}: row 1 before the commit, or row 2 after it"
+    );
+}

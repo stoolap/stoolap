@@ -291,22 +291,24 @@ fn a_fetch_by_ids_across_the_commit_and_the_birth_retiring_reads_one_state() {
         .engine()
         .stage_born_volume_for_test("t", &born_rows())
         .unwrap();
-    let other = db.clone();
-    stoolap::test_failpoints::after_cold_row_fetched(move || {
+    // The fetch meets the commit in flight and reads through a view, the
+    // commit completing once the view's sealed ids are classified
+    let (other, done) = (db.clone(), Rc::new(Cell::new(false)));
+    let flag = Rc::clone(&done);
+    stoolap::test_failpoints::after_row_ids_classified(move || {
         other.engine().complete_born_volume_for_test(stage);
-        assert!(!other.engine().retire_volume_births_for_test("t"));
+        assert!(
+            other.engine().retire_volume_births_for_test("t"),
+            "the fetch's view, taken before the commit, did not keep the birth"
+        );
+        flag.set(true);
     });
     let engine = db.engine();
     let (_, token) = engine.get_version_store("t").unwrap().schema_and_token();
     let rows = engine.fetch_rows_by_ids("t", &[101, 102], token).unwrap();
-    // A fetch that met the commit in flight read a snapshot and left the hook
-    stoolap::test_failpoints::after_cold_row_fetched(|| {});
-    let mut seen: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-    seen.sort_unstable();
-    assert!(
-        seen.is_empty() || seen == [101, 102],
-        "one fetch read two states: {seen:?}"
-    );
+    assert!(done.get(), "the commit did not complete inside the read");
+    let seen: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    assert!(seen.is_empty(), "one fetch read two states: {seen:?}");
 }
 
 #[test]
