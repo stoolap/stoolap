@@ -19,9 +19,9 @@
 
 use std::sync::Arc;
 
-use stoolap::core::{Result, Row, RowVec, Value};
+use stoolap::core::{Result, Row, Value};
 use stoolap::functions::global_registry;
-use stoolap::functions::tvf::TableValuedFunction;
+use stoolap::functions::tvf::{HeldRows, TableValuedFunction, TvfRows};
 use stoolap::Database;
 
 /// One row, `n` = 1 and `v` = 99, its columns swapped when `.0`
@@ -39,15 +39,13 @@ impl TableValuedFunction for MyRows {
         }
     }
 
-    fn generate(&self, _args: &[Value], _limit: Option<usize>) -> Result<RowVec> {
+    fn generate(&self, _args: &[Value], _limit: Option<usize>) -> Result<Box<dyn TvfRows>> {
         let (n, v) = (Value::Integer(1), Value::Integer(99));
         let values = match self.0 {
             false => vec![n, v],
             true => vec![v, n],
         };
-        let mut rows = RowVec::new();
-        rows.push((0, Row::from_values(values)));
-        Ok(rows)
+        Ok(Box::new(HeldRows::new(vec![Row::from_values(values)])))
     }
 }
 

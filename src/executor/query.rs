@@ -772,6 +772,78 @@ use crate::optimizer::bloom::BloomFilterBuilder;
 use crate::planner::join::{IndexProbe, LimitHash};
 use crate::storage::volume::side_index::{resolve_known, Domain, Resolved};
 
+/// A table function's rows as a result: each made when it is read, into
+/// the row the one before it left, and charged against the deadline
+struct FunctionRows {
+    columns: Vec<String>,
+    /// None once the result is closed
+    made: Option<Box<dyn crate::functions::tvf::TvfRows>>,
+    row: Row,
+    deadline: Deadline,
+    unpaid: usize,
+    error: Option<Error>,
+}
+
+impl FunctionRows {
+    fn new(
+        columns: Vec<String>,
+        made: Box<dyn crate::functions::tvf::TvfRows>,
+        deadline: Deadline,
+    ) -> Self {
+        Self {
+            columns,
+            made: Some(made),
+            row: Row::new(),
+            deadline,
+            unpaid: 0,
+            error: None,
+        }
+    }
+}
+
+impl QueryResult for FunctionRows {
+    fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    fn next(&mut self) -> bool {
+        let Some(made) = self.made.as_mut() else {
+            return false;
+        };
+        let next = (self.deadline)
+            .charge_one(DeadlineSite::Tvf, &mut self.unpaid)
+            .and_then(|()| made.next_into(&mut self.row));
+        match next {
+            Ok(made) => {
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::tvf_rows_generated(usize::from(made));
+                made
+            }
+            Err(error) => {
+                self.error = Some(error);
+                false
+            }
+        }
+    }
+
+    fn row(&self) -> &Row {
+        &self.row
+    }
+
+    fn take_row(&mut self) -> Row {
+        std::mem::take(&mut self.row)
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.made = None;
+        Ok(())
+    }
+
+    fn last_error(&mut self) -> Option<Error> {
+        self.error.take()
+    }
+}
+
 /// The layout an ORDER BY or DISTINCT ON projection produces
 pub(super) struct OrderByProjection<'e> {
     pub(super) col_index_map_lower: StringMap<usize>,
@@ -2937,9 +3009,10 @@ impl Executor {
         Some(limit.saturating_add(counts.offset))
     }
 
-    /// The rows and columns a TVF source gives a statement whose WHERE is
-    /// `where_clause`: none when it holds for no row, else the range its
-    /// conjuncts on the TVF's column allow, up to `limit`
+    /// The rows, made as they are read, and columns a TVF source gives a
+    /// statement whose WHERE is `where_clause`: none when it holds for no
+    /// row, else the range its conjuncts on the TVF's column allow, up to
+    /// `limit`
     pub(super) fn tvf_rows(
         &self,
         tvf_source: &FunctionTableSource,
@@ -2947,13 +3020,16 @@ impl Executor {
         where_clause: Option<&Expression>,
         limit: Option<usize>,
         ctx: &ExecutionContext,
-    ) -> Result<(RowVec, Vec<String>)> {
+    ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
         // Short-circuit: if WHERE is a constant-false expression (e.g., 1=0),
         // skip TVF generation entirely and return empty result.
         if let Some(where_clause) = where_clause
             && true_for_no_row(where_clause, ctx, global_registry())
         {
-            return Ok((RowVec::new(), Self::tvf_columns(tvf_source)?));
+            let columns = Self::tvf_columns(tvf_source)?;
+            let none = Box::new(crate::functions::tvf::HeldRows::new(Vec::new()));
+            let rows = FunctionRows::new(columns.clone(), none, ctx.deadline_of_call());
+            return Ok((Box::new(rows), columns));
         }
 
         // Extract range bounds from WHERE clause to narrow TVF generation range.
@@ -3072,7 +3148,7 @@ impl Executor {
         ctx: &ExecutionContext,
         limit: Option<usize>,
         range_hint: Option<Resolved>,
-    ) -> Result<(RowVec, Vec<String>)> {
+    ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
         let tvf = Self::tvf_of(tvf_source)?;
 
         let mut arg_values = match arguments {
@@ -3098,12 +3174,10 @@ impl Executor {
             tvf.narrow(&mut arg_values, low, high);
         }
 
-        let result_rows = tvf.generate(&arg_values, limit)?;
-        #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::tvf_rows_generated(result_rows.len());
-        ctx.charge(DeadlineSite::Tvf, result_rows.len())?;
-
-        Ok((result_rows, Self::tvf_source_columns(tvf_source, &*tvf)))
+        let made = tvf.generate(&arg_values, limit)?;
+        let columns = Self::tvf_source_columns(tvf_source, &*tvf);
+        let rows = FunctionRows::new(columns.clone(), made, ctx.deadline_of_call());
+        Ok((Box::new(rows), columns))
     }
 
     /// Execute SELECT without FROM (expressions only)

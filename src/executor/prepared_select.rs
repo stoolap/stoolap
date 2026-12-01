@@ -12150,14 +12150,14 @@ impl Executor {
         let rows = match (source, limit) {
             (BlockSource::Function(function, range, _), Some(limit)) => {
                 let first = Some(limit.saturating_add(offset));
-                let (rows, columns) =
+                let (mut rows, columns) =
                     self.tvf_rows(function, None, range.as_deref(), first, ctx)?;
                 if !source_fits(&columns, schema) {
                     return Err(Error::SchemaChanged {
                         table: name.to_string(),
                     });
                 }
-                let mut rows = rows.into_vec();
+                let mut rows = result_rows(&mut *rows).collect::<Result<Vec<_>>>()?;
                 rows.drain(..offset.min(rows.len()));
                 Ok(rows)
             }
@@ -13358,8 +13358,9 @@ impl Executor {
                     let offset = offset.as_deref().map(|o| row_count(o, ctx, "OFFSET"));
                     Some(limit.saturating_add(offset.transpose().ok()?.unwrap_or(0)))
                 });
-                let (rows, columns) =
+                let (mut rows, columns) =
                     self.tvf_rows(function, None, range.as_deref(), first, ctx)?;
+                let rows = result_rows(&mut *rows).collect::<Result<RowVec>>()?;
                 (columns, rows)
             }
         };
@@ -13773,7 +13774,7 @@ impl Executor {
                 }
                 let (rows, columns) =
                     self.tvf_rows(function, None, stmt.where_clause.as_deref(), first, ctx)?;
-                (Some(StatementSource::Rows(columns, rows)), Some(scope))
+                (Some(StatementSource::Stream(columns, rows)), Some(scope))
             }
             None => {
                 let mut row = RowVec::with_capacity(1);
@@ -13928,7 +13929,7 @@ impl Executor {
             (StatementSource::Function(names, function), Some([arguments])) => {
                 let where_clause = stmt.where_clause.as_deref();
                 let rows = run.function_rows(function, arguments, where_clause, None, ctx)?;
-                StatementSource::Rows(names, rows)
+                StatementSource::Stream(names, rows)
             }
             (StatementSource::Function(..), _) => {
                 return Err(Error::internal(
@@ -14518,7 +14519,7 @@ impl Executor {
             (StatementSource::Function(columns, function), Some([arguments])) => {
                 let where_clause = stmt.where_clause.as_deref();
                 let rows = runner.function_rows(function, arguments, where_clause, first, ctx)?;
-                StatementSource::Rows(columns, rows)
+                StatementSource::Stream(columns, rows)
             }
             (source, _) => source,
         };
@@ -15031,11 +15032,11 @@ impl SourceRow for &Row {
 /// What a prepared statement reads its rows from
 enum StatementSource<'s> {
     Table(Box<dyn Table>),
-    /// Columns and rows read once: a table function's, or a stream's whose
-    /// statement's subqueries ask how many rows it reads
+    /// Columns and rows read once: a stream's whose statement's subqueries
+    /// ask how many rows it reads
     Rows(Vec<String>, RowVec),
-    /// A view's or a derived table's columns and rows, read as the WHERE
-    /// reads them
+    /// A view's, a derived table's or a table function's columns and rows,
+    /// read as the WHERE reads them
     Stream(Vec<String>, Box<dyn QueryResult>),
     /// A VALUES list's columns and rows, each evaluated as the WHERE reads it
     Values(Vec<String>, &'s ValuesTableSource),
@@ -15928,8 +15929,8 @@ impl<'a> PreparedRunner<'a> {
         Ok(Row::from_values(values))
     }
 
-    /// The rows of `function`, whose arguments are `programs`, as the
-    /// statement's WHERE and `first` let its read cut them
+    /// The rows of `function`, whose arguments are `programs`, made as they
+    /// are read, as the statement's WHERE and `first` let its read cut them
     fn function_rows(
         &self,
         function: &FunctionTableSource,
@@ -15937,7 +15938,7 @@ impl<'a> PreparedRunner<'a> {
         where_clause: Option<&Expression>,
         first: Option<usize>,
         ctx: &ExecutionContext,
-    ) -> Result<RowVec> {
+    ) -> Result<Box<dyn QueryResult>> {
         // Computed only where the WHERE lets the function give a row
         let arguments = || self.source_row(programs).map(Row::into_values);
         let (rows, _) =

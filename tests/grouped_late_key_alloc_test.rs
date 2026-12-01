@@ -71,6 +71,8 @@ fn allocations(groups: i64, sql: &str) -> usize {
     let query = db.prepare(sql).unwrap();
     let run = || query.query(()).unwrap().count();
     assert_eq!(run(), groups as usize, "{sql}");
+    // The thread's pooled row buffers settle after a second run
+    run();
     let before = ALLOCATIONS.with(Cell::get);
     run();
     ALLOCATIONS.with(Cell::get) - before
