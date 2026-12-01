@@ -15,6 +15,7 @@
 //! Tests for PRAGMA RESTORE behavior with volume-backed data.
 //! Verifies that restore correctly handles volumes, indexes, and data.
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 fn query_i64(db: &Database, sql: &str) -> i64 {
@@ -360,8 +361,11 @@ fn test_restore_removes_volume_files() {
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
 
     // Verify volumes exist
-    let vol_dir = db_dir.join("volumes").join("t");
-    assert!(vol_dir.exists(), "volumes/t should exist before restore");
+    let vol_dir = table_dir_named(&db_dir.join("volumes"), "t").unwrap();
+    assert!(
+        vol_dir.exists(),
+        "t's volume directory should exist before restore"
+    );
 
     // Add more data and checkpoint again
     for i in 100..200 {
@@ -375,10 +379,15 @@ fn test_restore_removes_volume_files() {
     db.execute("PRAGMA RESTORE", ()).unwrap();
     assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM t"), 100);
 
-    // Volumes should still exist (restore checkpoints after loading)
+    // A restored table takes a new id, its volumes a new directory
+    let restored = table_dir_named(&db_dir.join("volumes"), "t").unwrap();
+    assert_ne!(
+        restored, vol_dir,
+        "the restored table kept its old directory"
+    );
     assert!(
-        db_dir.join("volumes").exists(),
-        "volumes/ should exist after restore (checkpoint recreates them)"
+        !vol_dir.exists(),
+        "the restore left the old volume directory"
     );
 
     db.close().unwrap();

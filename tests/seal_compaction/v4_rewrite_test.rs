@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use stoolap::storage::volume::io::{read_volume_from_disk, write_volume_to_disk_v4};
-use stoolap::storage::volume::manifest::TableManifest;
+use stoolap::storage::volume::manifest::{table_dir_named, TableId, TableManifest};
 use stoolap::Database;
 
 const VOLUME_ROWS: i64 = 65_536;
@@ -27,8 +27,14 @@ fn dsn(dir: &Path) -> String {
     )
 }
 
+/// The name of table t's directory under `volumes/`
+fn t_dir(dir: &Path) -> String {
+    let table_dir = table_dir_named(&dir.join("volumes"), "t").unwrap();
+    table_dir.file_name().unwrap().to_str().unwrap().to_string()
+}
+
 fn volume_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("volumes").join("t"))
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("volumes").join(t_dir(dir)))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "vol"))
@@ -91,14 +97,15 @@ fn compaction_rewrites_one_v4_volume_per_cycle_as_v5() {
 
     // The same volumes in the format written before V5
     let volumes = dir.join("volumes");
+    let t_dir = t_dir(&dir);
     for path in volume_files(&dir) {
         let name = path.file_stem().unwrap().to_str().unwrap();
         let id = u64::from_str_radix(name.trim_start_matches("vol_"), 16).unwrap();
         let volume = read_volume_from_disk(&path).unwrap();
-        write_volume_to_disk_v4(&volumes, "t", id, &volume).unwrap();
+        write_volume_to_disk_v4(&volumes, &t_dir, id, &volume).unwrap();
     }
     // A manifest of that time recorded no V5 file identities
-    let manifest_path = volumes.join("t").join("manifest.bin");
+    let manifest_path = volumes.join(&t_dir).join("manifest.bin");
     let stored = TableManifest::deserialize(&std::fs::read(&manifest_path).unwrap()).unwrap();
     let mut manifest = stored.manifest;
     manifest.identities.clear();
@@ -154,7 +161,9 @@ fn registered(dir: &Path, layout: &[(i64, i64, i64, bool)]) {
         .column("s", DataType::Text, true, false)
         .build();
     let volumes = dir.join("volumes");
-    let manager = SegmentManager::new("t", Some(volumes.clone()));
+    let t_dir = t_dir(dir);
+    let table_id = TableId::parse(&t_dir).unwrap();
+    let manager = SegmentManager::with_id("t", table_id, Some(volumes.clone()));
     for &(id, first, last, v4) in layout {
         let mut builder = VolumeBuilder::new(&schema);
         for row in first..=last {
@@ -163,9 +172,9 @@ fn registered(dir: &Path, layout: &[(i64, i64, i64, bool)]) {
         }
         let volume = builder.finish().unwrap();
         let path = if v4 {
-            write_volume_to_disk_v4(&volumes, "t", id as u64, &volume).unwrap()
+            write_volume_to_disk_v4(&volumes, &t_dir, id as u64, &volume).unwrap()
         } else {
-            write_volume_to_disk(&volumes, "t", id as u64, &volume).unwrap()
+            write_volume_to_disk(&volumes, &t_dir, id as u64, &volume).unwrap()
         };
         manager
             .register_segment(

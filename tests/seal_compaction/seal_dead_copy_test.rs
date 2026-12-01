@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use stoolap::storage::volume::manifest::{StoredManifest, TableManifest};
+use stoolap::storage::volume::manifest::{table_dir_named, StoredManifest, TableManifest};
 use stoolap::Database;
 
 fn open(dir: &Path) -> Database {
@@ -79,7 +79,8 @@ fn seal_while(
 }
 
 fn manifest_of(dir: &Path) -> StoredManifest {
-    TableManifest::read_from_disk(&dir.join("volumes").join("t").join("manifest.bin")).unwrap()
+    let table_dir = table_dir_named(&dir.join("volumes"), "t").unwrap();
+    TableManifest::read_from_disk(&table_dir.join("manifest.bin")).unwrap()
 }
 
 fn dead_copies_on_disk(dir: &Path) -> usize {

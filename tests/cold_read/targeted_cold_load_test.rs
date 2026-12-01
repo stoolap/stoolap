@@ -316,15 +316,17 @@ fn unique_candidates_in_seven_volumes_load_at_the_statement_end_with_one_map_cop
 #[test]
 fn a_captured_load_keeps_the_unique_index_the_cold_entry_built() {
     use std::sync::Arc;
-    use stoolap::storage::volume::{io, manifest::SegmentManager};
+    use stoolap::storage::volume::{io, manifest::table_dir_named, manifest::SegmentManager};
     let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let _db = cold_table(dir.path(), 1);
     let volume_dir = dir.path().join("volumes");
-    let mgr = SegmentManager::load_from_disk("t", &volume_dir)
+    let table_dir = table_dir_named(&volume_dir, "t").unwrap();
+    let t_dir = table_dir.file_name().unwrap().to_str().unwrap();
+    let mgr = SegmentManager::load_from_disk(t_dir, &volume_dir)
         .unwrap()
         .unwrap();
-    let vol = io::read_volume_from_disk(&io::list_volumes(&volume_dir.join("t"))[0]).unwrap();
+    let vol = io::read_volume_from_disk(&io::list_volumes(&table_dir)[0]).unwrap();
     vol.prebuild_unique_index(&[1]).unwrap();
     let built = Arc::clone(vol.unique_indices.read().get(&vec![1]).unwrap());
     let seg_id = mgr.manifest().segments[0].segment_id;

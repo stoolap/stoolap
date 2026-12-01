@@ -21,9 +21,15 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::storage::volume::secondary::IndexFile;
 use stoolap::storage::volume::side_index::Capability;
 use stoolap::Database;
+
+/// The directory of `table`'s files, empty when it has none
+fn table_dir(dir: &Path, table: &str) -> std::path::PathBuf {
+    table_dir_named(&dir.join("volumes"), table).unwrap_or_default()
+}
 
 /// The budgets and counters are process-wide, so the tests run one at a
 /// time whatever the runner does.
@@ -75,7 +81,7 @@ fn seal_rows(db: &Database, from: i64, rows: i64) {
 /// The file stems in a table's volume directory with `ext`
 fn files(dir: &Path, table: &str, ext: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    if let Ok(entries) = std::fs::read_dir(dir.join("volumes").join(table)) {
+    if let Ok(entries) = std::fs::read_dir(table_dir(dir, table)) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some(ext) {
@@ -92,7 +98,7 @@ fn files(dir: &Path, table: &str, ext: &str) -> BTreeSet<String> {
 }
 
 fn leftovers(dir: &Path, table: &str) -> Vec<String> {
-    std::fs::read_dir(dir.join("volumes").join(table))
+    std::fs::read_dir(table_dir(dir, table))
         .map(|entries| {
             entries
                 .flatten()
@@ -122,11 +128,7 @@ fn index_stat(db: &Database, ledger: &str, column: &str) -> i64 {
 }
 
 fn side_of(dir: &Path, table: &str, stem: &str) -> IndexFile {
-    IndexFile::open(
-        &dir.join("volumes").join(table).join(format!("{stem}.sidx")),
-        1,
-    )
-    .unwrap()
+    IndexFile::open(&table_dir(dir, table).join(format!("{stem}.sidx")), 1).unwrap()
 }
 
 #[test]
@@ -268,14 +270,18 @@ fn drop_table_truncate_and_rename_take_the_side_files_with_their_volumes() {
     create(&db);
     seal_rows(&db, 1, 2_000);
     assert_eq!(files(dir.path(), "t", "sidx").len(), 1);
+    let (table_files, sides) = (table_dir(dir.path(), "t"), files(dir.path(), "t", "sidx"));
     db.execute("ALTER TABLE t RENAME TO t2", ()).unwrap();
-    assert!(files(dir.path(), "t", "sidx").is_empty());
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     assert_eq!(
-        files(dir.path(), "t2", "sidx"),
-        files(dir.path(), "t2", "vol"),
-        "the rename moved the side file with the volume"
+        table_dir(dir.path(), "t2"),
+        table_files,
+        "the rename left the files in the table's directory"
     );
+    assert_eq!(files(dir.path(), "t2", "sidx"), sides);
     db.execute("ALTER TABLE t2 RENAME TO t", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    assert_eq!(files(dir.path(), "t", "sidx"), sides);
     db.execute("TRUNCATE TABLE t", ()).unwrap();
     assert!(
         files(dir.path(), "t", "sidx").is_empty(),
@@ -284,10 +290,13 @@ fn drop_table_truncate_and_rename_take_the_side_files_with_their_volumes() {
     seal_rows(&db, 1, 2_000);
     assert_eq!(files(dir.path(), "t", "sidx").len(), 1);
     db.execute("DROP TABLE t", ()).unwrap();
-    assert!(
-        files(dir.path(), "t", "sidx").is_empty(),
-        "DROP TABLE removed the side files"
-    );
+    let sides: Vec<_> = std::fs::read_dir(&table_files)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sidx"))
+        .collect();
+    assert!(sides.is_empty(), "DROP TABLE left the side files {sides:?}");
     db.close().unwrap();
 }
 
@@ -318,11 +327,7 @@ fn reopen_attaches_the_side_files_and_leaves_one_it_cannot_read_in_place() {
     // stays where it is (a failed open does not show it is bad), the other
     // is attached
     let broken = sides.iter().next().unwrap().clone();
-    let broken_path = dir
-        .path()
-        .join("volumes")
-        .join("t")
-        .join(format!("{broken}.sidx"));
+    let broken_path = table_dir(dir.path(), "t").join(format!("{broken}.sidx"));
     let bytes = std::fs::read(&broken_path).unwrap();
     std::fs::write(&broken_path, &bytes[..bytes.len() - 7]).unwrap();
     let db = open(dir.path(), "");
@@ -975,11 +980,7 @@ fn a_replayed_drop_discards_the_side_file_it_left_behind() {
     create(&db);
     seal_rows(&db, 1, 700);
     let stem = files(dir.path(), "t", "sidx").into_iter().next().unwrap();
-    let path = dir
-        .path()
-        .join("volumes")
-        .join("t")
-        .join(format!("{stem}.sidx"));
+    let path = table_dir(dir.path(), "t").join(format!("{stem}.sidx"));
     let kept = std::fs::read(&path).unwrap();
 
     db.execute("DROP INDEX idx_t_k ON t", ()).unwrap();

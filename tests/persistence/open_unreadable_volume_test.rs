@@ -17,6 +17,7 @@
 //! statement after the open instead of answering without those rows; the
 //! other tables of the database answer as before.
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 const ROWS: i64 = 2_000;
@@ -54,7 +55,8 @@ fn fill(db: &Database) {
 }
 
 fn volume_files(db_dir: &std::path::Path, table: &str) -> Vec<std::path::PathBuf> {
-    let mut volumes: Vec<_> = std::fs::read_dir(db_dir.join("volumes").join(table))
+    let table_dir = table_dir_named(&db_dir.join("volumes"), table).unwrap();
+    let mut volumes: Vec<_> = std::fs::read_dir(table_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "vol"))
@@ -161,7 +163,8 @@ fn test_a_listed_volume_that_does_not_read_makes_its_table_unavailable() {
 fn test_a_listed_volume_replaced_by_another_file_makes_its_table_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let (dsn, volumes) = sealed(dir.path(), "replaced_volume");
-    let other = std::fs::read_dir(volumes[0].parent().unwrap().with_file_name("u"))
+    let volume_dir = volumes[0].parent().unwrap().parent().unwrap();
+    let other = std::fs::read_dir(table_dir_named(volume_dir, "u").unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension().is_some_and(|ext| ext == "vol"))
@@ -175,7 +178,8 @@ fn test_a_listed_volume_replaced_by_another_file_makes_its_table_unavailable() {
 fn test_a_file_swapped_under_an_evicted_volume_keeps_the_recorded_identity() {
     let dir = tempfile::tempdir().unwrap();
     let (dsn, volumes) = sealed(dir.path(), "swapped_after_eviction");
-    let other = std::fs::read_dir(volumes[0].parent().unwrap().with_file_name("u"))
+    let volume_dir = volumes[0].parent().unwrap().parent().unwrap();
+    let other = std::fs::read_dir(table_dir_named(volume_dir, "u").unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| path.extension().is_some_and(|ext| ext == "vol"))
@@ -501,7 +505,7 @@ fn test_no_compaction_of_an_unavailable_table_drops_a_tombstone() {
     let db = Database::open(&no_close_checkpoint).unwrap();
     db.execute("DELETE FROM t WHERE id = 5", ()).unwrap();
     db.close().unwrap();
-    let full = std::fs::read_dir(db_dir.join("volumes").join("t"))
+    let full = std::fs::read_dir(table_dir_named(&db_dir.join("volumes"), "t").unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "vol"))

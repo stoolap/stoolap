@@ -19,6 +19,7 @@
 #![cfg(feature = "test-failpoints")]
 
 use stoolap::storage::volume::io::rewrite_volume_with_group_rows;
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 const ROWS: i64 = 150_000;
@@ -64,7 +65,7 @@ fn sealed(dir: &std::path::Path, group_rows: usize) -> String {
         db.execute("PRAGMA CHECKPOINT", ()).unwrap();
         db.close().unwrap();
     }
-    let volumes: Vec<_> = std::fs::read_dir(dir.join("volumes").join("t"))
+    let volumes: Vec<_> = std::fs::read_dir(table_dir_named(&dir.join("volumes"), "t").unwrap())
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|x| x == "vol"))

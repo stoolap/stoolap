@@ -18,6 +18,7 @@
 use std::sync::Mutex;
 
 use stoolap::core::{DataType, Value};
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 /// The read counters are process-wide
@@ -267,7 +268,8 @@ fn text_entries_record_their_kind_and_composites_hold_none() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let sides: Vec<_> = std::fs::read_dir(dir.path().join("volumes").join("t"))
+    let table_dir = table_dir_named(&dir.path().join("volumes"), "t").unwrap();
+    let sides: Vec<_> = std::fs::read_dir(table_dir)
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
@@ -418,7 +420,7 @@ fn a_key_longer_than_a_page_leaves_its_index_unsupported_and_not_rebuilt() {
     }
     db.execute("COMMIT", ()).unwrap();
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    let side = std::fs::read_dir(dir.path().join("volumes").join("t"))
+    let side = std::fs::read_dir(table_dir_named(&dir.path().join("volumes"), "t").unwrap())
         .unwrap()
         .flatten()
         .map(|entry| entry.path())

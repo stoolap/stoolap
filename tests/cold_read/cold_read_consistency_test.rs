@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use stoolap::core::{RowVec, Value};
 use stoolap::storage::traits::Engine;
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 const ROWS: i64 = 2_000;
@@ -371,6 +372,7 @@ fn dropping_a_pinned_table_leaves_no_manifest_naming_its_rows() {
     assert_eq!(db.engine().cold_volumes_for_test("t"), (1, 1));
     let old_names = vol_files(dir.path());
     let root = dir.path().to_path_buf();
+    let old_dir = table_dir_named(&root.join("volumes"), "t").unwrap();
     let other = db.clone();
     stoolap::test_failpoints::after_cold_volumes_taken(move || {
         other.execute("DROP TABLE t", ()).unwrap();
@@ -380,7 +382,7 @@ fn dropping_a_pinned_table_leaves_no_manifest_naming_its_rows() {
         other.execute("PRAGMA CHECKPOINT", ()).unwrap();
         assert!(old_names.is_subset(&vol_files(&root)));
         assert!(
-            !root.join("volumes/t/manifest.bin").exists(),
+            !old_dir.join("manifest.bin").exists(),
             "recovery must not discover pinned, dropped rows"
         );
     });
@@ -480,11 +482,16 @@ fn destructive_ddl_keeps_captured_files_without_restoring_them_on_reopen() {
     }
 }
 
-/// The volume files the table has on disk.
+/// The volume files on disk, of every table directory
 fn vol_files(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
     let mut names = std::collections::BTreeSet::new();
-    if let Ok(entries) = std::fs::read_dir(dir.join("volumes").join("t")) {
-        for entry in entries.flatten() {
+    let tables = std::fs::read_dir(dir.join("volumes")).into_iter().flatten();
+    for table in tables.flatten() {
+        for entry in std::fs::read_dir(table.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             if let Some(name) = entry.file_name().to_str()
                 && name.ends_with(".vol")
             {

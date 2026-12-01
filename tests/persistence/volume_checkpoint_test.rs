@@ -21,7 +21,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use stoolap::storage::volume::manifest::TableManifest;
+use stoolap::storage::volume::manifest::{table_dir_named, TableManifest};
 use stoolap::{Database, IsolationLevel};
 
 // ---------------------------------------------------------------------------
@@ -73,7 +73,9 @@ fn count_rows(db: &Database, sql: &str) -> i64 {
 }
 
 fn list_volume_files(db_path: &Path, table: &str) -> Vec<PathBuf> {
-    let table_dir = db_path.join("volumes").join(table);
+    let Some(table_dir) = table_dir_named(&db_path.join("volumes"), table) else {
+        return Vec::new();
+    };
     let mut files: Vec<PathBuf> = match fs::read_dir(&table_dir) {
         Ok(entries) => entries
             .filter_map(|e| e.ok())
@@ -87,7 +89,9 @@ fn list_volume_files(db_path: &Path, table: &str) -> Vec<PathBuf> {
 }
 
 fn read_manifest(db_path: &Path, table: &str) -> TableManifest {
-    let path = db_path.join("volumes").join(table).join("manifest.bin");
+    let path = table_dir_named(&db_path.join("volumes"), table)
+        .unwrap()
+        .join("manifest.bin");
     TableManifest::read_from_disk(&path).unwrap().manifest
 }
 

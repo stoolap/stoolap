@@ -17,6 +17,7 @@
 
 use std::path::Path;
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 fn dsn(dir: &Path) -> String {
@@ -41,7 +42,7 @@ fn crash_image(from: &Path, to: &Path) {
 }
 
 fn volumes(dir: &Path) -> usize {
-    std::fs::read_dir(dir.join("volumes").join("t"))
+    std::fs::read_dir(table_dir_named(&dir.join("volumes"), "t").unwrap())
         .unwrap()
         .filter(|e| {
             e.as_ref()

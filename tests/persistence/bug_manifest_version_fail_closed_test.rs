@@ -18,6 +18,7 @@
 //! and the orphan reaper could then delete the table's intact .vol files.
 //! Opening must fail closed instead.
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 #[test]
@@ -38,7 +39,9 @@ fn test_open_fails_closed_on_unsupported_manifest_version() {
 
     // Simulate a manifest written by a newer format: bump the version u32
     // at byte offset 4 (after the 4-byte magic) to 99.
-    let manifest = db_dir.join("volumes").join("t").join("manifest.bin");
+    let manifest = table_dir_named(&db_dir.join("volumes"), "t")
+        .unwrap()
+        .join("manifest.bin");
     let mut bytes = std::fs::read(&manifest).unwrap();
     bytes[4..8].copy_from_slice(&99u32.to_le_bytes());
     std::fs::write(&manifest, &bytes).unwrap();

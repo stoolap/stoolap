@@ -17,6 +17,7 @@
 
 use std::path::Path;
 
+use stoolap::storage::volume::manifest::{table_dir_named, TableManifest};
 use stoolap::Database;
 
 fn dsn(dir: &Path) -> String {
@@ -92,6 +93,7 @@ fn a_copying_alter_over_a_table_on_disk_keeps_its_rows_after_reopen() {
             "INSERT INTO t VALUES (1, 1), (2, 2)",
         ],
     );
+    let t_dir = table_dir_named(&dir.path().join("volumes"), "t").unwrap();
     run(
         dir.path(),
         &[
@@ -111,10 +113,7 @@ fn a_copying_alter_over_a_table_on_disk_keeps_its_rows_after_reopen() {
         );
         db.close().unwrap();
     }
-    assert!(
-        !dir.path().join("volumes").join("bak").exists(),
-        "the dropped table left its directory"
-    );
+    assert!(!t_dir.exists(), "the dropped table left its directory");
 }
 
 #[test]
@@ -220,9 +219,14 @@ fn a_manifest_a_dropped_table_left_behind_opens_with_the_rows_the_log_kept() {
         ],
     );
     run(dir.path(), &["TRUNCATE TABLE s"]);
-    // An emptied manifest of an earlier checkpoint, as a drop wrote one
-    // before drops removed it
-    let stale = std::fs::read(volumes.join("s").join("manifest.bin")).unwrap();
+    // An emptied manifest of an earlier checkpoint, as a drop of a table
+    // without an id wrote one before drops removed it
+    let s_dir = table_dir_named(&volumes, "s").unwrap();
+    let mut stale = TableManifest::read_from_disk(&s_dir.join("manifest.bin"))
+        .unwrap()
+        .manifest;
+    stale.table_id = None;
+    let stale = stale.serialize(&Default::default()).unwrap();
     // The drop as a crash leaves it, its records still in the log: a close
     // checkpoints them and removes the file they are in
     let crash_dir = tempfile::tempdir().unwrap();
@@ -273,6 +277,7 @@ mod failpoints {
                 "INSERT INTO t VALUES (1, 1)",
             ],
         );
+        let t_dir = table_dir_named(&dir.path().join("volumes"), "t").unwrap();
         let db = Database::open(&dsn(dir.path())).unwrap();
         let other = db.clone();
         fp::after_checkpoint_managers_taken(move || {
@@ -280,7 +285,7 @@ mod failpoints {
         });
         db.execute("PRAGMA CHECKPOINT", ()).unwrap();
         assert!(
-            !dir.path().join("volumes").join("t").exists(),
+            !t_dir.exists(),
             "the checkpoint wrote the dropped table's manifest again"
         );
     }

@@ -19,6 +19,7 @@
 use std::sync::Mutex;
 
 use stoolap::core::{DataType, Value};
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 /// The read counters are process-wide
@@ -363,7 +364,8 @@ fn a_float_entry_holds_no_nan_and_records_its_domain() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), true);
     let identity = db.engine().index_identity("t", "t_f").unwrap();
-    let sides: Vec<_> = std::fs::read_dir(dir.path().join("volumes").join("t"))
+    let table_dir = table_dir_named(&dir.path().join("volumes"), "t").unwrap();
+    let sides: Vec<_> = std::fs::read_dir(table_dir)
         .unwrap()
         .flatten()
         .map(|entry| entry.path())
@@ -471,7 +473,7 @@ fn float_entry_recorded(db: &Database, dir: &std::path::Path, table: &str, index
     use stoolap::storage::volume::secondary::IndexFile;
     use stoolap::storage::volume::side_index::Domain;
     let identity = db.engine().index_identity(table, index).unwrap();
-    std::fs::read_dir(dir.join("volumes").join(table))
+    std::fs::read_dir(table_dir_named(&dir.join("volumes"), table).unwrap())
         .unwrap()
         .flatten()
         .map(|entry| entry.path())

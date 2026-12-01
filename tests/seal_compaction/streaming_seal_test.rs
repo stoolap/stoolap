@@ -15,6 +15,7 @@
 //! A sealed volume is written to its file a row group at a time and is
 //! published over that file, as a compaction output is.
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 /// (segment id, tier, rows, resident bytes) of every volume of `t`
@@ -68,10 +69,8 @@ fn a_sealed_volume_is_published_over_its_file_and_a_unique_insert_reads_no_colum
         // 65,536 rows alone would be 589,824 bytes
         assert!(*bytes < 2_000_000, "{sealed:?}");
     }
-    assert!(!dir
-        .path()
-        .join("volumes")
-        .join("t")
+    assert!(!table_dir_named(&dir.path().join("volumes"), "t")
+        .unwrap()
         .read_dir()
         .unwrap()
         .flatten()
@@ -103,7 +102,8 @@ fn a_sealed_volume_is_published_over_its_file_and_a_unique_insert_reads_no_colum
 
 /// (rows, rows per group) of every volume file of table `w`
 fn group_sizes(dir: &std::path::Path) -> Vec<(usize, usize)> {
-    let mut sizes: Vec<(usize, usize)> = std::fs::read_dir(dir.join("volumes").join("w"))
+    let table_dir = table_dir_named(&dir.join("volumes"), "w").unwrap();
+    let mut sizes: Vec<(usize, usize)> = std::fs::read_dir(table_dir)
         .unwrap()
         .flatten()
         .map(|e| e.path())

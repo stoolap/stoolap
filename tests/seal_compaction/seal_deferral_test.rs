@@ -19,6 +19,7 @@
 
 use std::sync::atomic::Ordering;
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::test_failpoints::{FailpointGuard, SEAL_REGISTRATION_STALE_ROUNDS};
 use stoolap::Database;
 
@@ -55,7 +56,10 @@ fn table_with_hot_rows(dir: &tempfile::TempDir) -> Database {
 
 /// The volume and side files on disk
 fn files(dir: &tempfile::TempDir, ext: &str) -> usize {
-    std::fs::read_dir(dir.path().join("volumes").join("t"))
+    let Some(table_dir) = table_dir_named(&dir.path().join("volumes"), "t") else {
+        return 0;
+    };
+    std::fs::read_dir(table_dir)
         .map(|entries| {
             entries
                 .filter_map(|e| e.ok())

@@ -113,7 +113,7 @@ Cold volumes are the primary persistence mechanism. Each table is logically: **H
 
 The background checkpoint thread periodically seals hot buffer rows into cold segments:
 
-1. **Seal**: When a table accumulates enough committed rows in hot (100K for first seal, 10K incremental), the rows are written to a columnar `.vol` file in `volumes/<table>/`
+1. **Seal**: When a table accumulates enough committed rows in hot (100K for first seal, 10K incremental), the rows are written to a columnar `.vol` file in the table's directory under `volumes/`
 2. **Remove from hot**: Sealed rows are removed from the B-tree and hot indexes
 3. **Register segment**: The new cold segment is registered in the segment manager
 4. **Persist manifest**: The manifest (volume list, tombstones, checkpoint LSN) is written to disk
@@ -189,7 +189,7 @@ Frozen volumes store data column by column with multiple query acceleration tech
 ```
 /path/to/database/
   volumes/
-    table_name/
+    0123456789abcdef0123456789abcdef/   # One table, named by its id
       vol_00064d50e5946141.vol    # Sealed cold segment
       vol_00064d50e5946141.sidx   # Secondary index side file of that segment
       manifest.bin                # Segment metadata (volumes, tombstones, checkpoint LSN)
@@ -197,7 +197,9 @@ Frozen volumes store data column by column with multiple query acceleration tech
 
 Volume files are written in the V5 format. A 16-byte header is followed by the column blocks, laid out row group by row group, then the metadata sections (columns, row groups, dictionary, row ids, zone maps, bloom filters, statistics, and for a volume whose row ids do not ascend, as a clustered table's do not, the positions in row id order), a section table and a fixed 32-byte footer that locates the table. Every section and every block carries its own CRC-32C. Every row group of a volume but its last holds the same number of rows, a power of two. The writer decides it as the first group fills: at 1,024 rows and at each doubling up to 65,536, it measures the widest column's decoded block, and when the next doubling would take it past 8 MiB, that row count is the volume's group size; otherwise the groups hold 65,536 rows. Narrow rows keep 65,536 rows a group whatever their number of columns; a JSON column of about 3 KB a row gives 2,048. Opening a volume reads the footer, the section table and the sections, and checks each of their checksums. Two parts wait for their first use. A column's bloom filter is read from the file and checked on the first equality probe of that column; the open reads only the filters' directory, which carries a checksum of its own. A volume that a seal or a compaction has just written keeps no filter in memory either: its filters are read from its file the same way. Filters no probe has used for three eviction passes of an idle volume are let go, and read again on the next probe. A text column's dictionary entries are built on the column's first use, from text the open has already read and checked. A volume's positions in row id order are read and checked on its first lookup by row id; a reader that finds them missing or not matching sorts the row ids instead. A block is checked each time it is read from the file. A damaged footer, section table or section makes the volume's table unavailable at open. A damaged block fails the statements that read it, with an error naming the volume file, the column and the row group, and a damaged bloom filter fails the statements that probe it; neither is skipped to answer without its rows, and the table stays open for the statements that do not need them. `PRAGMA VERIFY` reads and checks every volume file whole, past the decoded row group cache, and reports each one as ok, damaged or unreadable without changing anything. Bloom filters are serialized alongside the volume data (no rebuild on load).
 
-Volume files written before V5 (the V4 format, with one CRC32 over the whole file checked at open) remain readable. Compaction rewrites them as V5 in the background, one V4 volume per table in each cycle on top of its other work, so a database moves to V5 over its first cycles after the upgrade without a separate step. Earlier versions of Stoolap cannot read V5 files or V8 manifests. Once this version has written a manifest, which its first checkpoint does, an earlier version refuses to open the database with an error that names the manifest version. Copy the database directory before upgrading if you may need to go back.
+Each table gets a random 128-bit id when it is created, and its directory under `volumes/` is named by the id. `CREATE TABLE` makes the directory and an empty `manifest.bin` durable before it writes its log record, and the record and every checkpoint's copy of the catalog carry the id. `ALTER TABLE ... RENAME TO` changes the catalog only: the files stay where they are, and the manifest records the new name at the next checkpoint. A table created by an earlier version keeps the directory named after the table.
+
+Volume files written before V5 (the V4 format, with one CRC32 over the whole file checked at open) remain readable. Compaction rewrites them as V5 in the background, one V4 volume per table in each cycle on top of its other work, so a database moves to V5 over its first cycles after the upgrade without a separate step. Manifests are written as version 9, which records the table's id; versions 6 to 8 remain readable. Earlier versions of Stoolap cannot read V5 files or version 9 manifests. Once this version has written a manifest, which its first `CREATE TABLE` or checkpoint does, an earlier version refuses to open the database with an error that names the manifest version. Copy the database directory before upgrading if you may need to go back.
 
 ### Secondary Index Side Files
 
@@ -320,7 +322,7 @@ The database lock file (`db.lock`) uses OS-level file locking (flock) to prevent
 
 When opening a database, Stoolap performs recovery automatically:
 
-1. **Load Manifests + Volumes**: For each table, load manifest.bin and cold volumes from `volumes/<table>/`
+1. **Load Manifests + Volumes**: For each table directory under `volumes/`, load manifest.bin and its cold volumes; the replay of the `CREATE TABLE` record that carries a directory's id gives it to its table
 2. **Migrate Legacy Snapshots** (v0.3.7 only): If no table has a manifest and `snapshots/` holds table snapshots but no backup files (`ddl-*.bin`, `manifest-*.json`), automatic migration runs (see below)
 3. **Replay WAL**: Apply operations logged after the checkpoint LSN
    - INSERT with row_id already in a volume: skip (idempotent)
@@ -465,7 +467,7 @@ A persistent database creates this directory structure:
     wal_NNNNNN.log                     # WAL segment files
     checkpoint.meta                    # WAL truncation metadata
   volumes/
-    table_name/
+    <table id>/
       vol_XXXXXXXXXXXXXXXX.vol         # Sealed cold segment
       manifest.bin                     # Segment metadata (volumes, tombstones, checkpoint LSN)
   snapshots/                           # Created by PRAGMA SNAPSHOT (backup)
@@ -492,6 +494,10 @@ A volume that the manifest lists holds rows that exist nowhere else once the WAL
 ```bash
 stoolap -d "file:///path/to/db" --reset-volumes --restore
 ```
+
+### Missing Manifest
+
+A table created with an id has a `manifest.bin` from its creation on. If, after the WAL is replayed, a table the catalog holds has no manifest in its directory, or no directory, its sealed rows are gone, and the open fails with an error that names the table and the path instead of opening the table empty. The volume files left in the directory are kept. Recover with `--reset-volumes --restore` from a snapshot as above.
 
 ### Disk Full
 

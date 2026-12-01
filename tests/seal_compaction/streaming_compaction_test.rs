@@ -16,6 +16,7 @@
 //! published over that file: its columns are read a group at a time, and
 //! the first unique INSERT after the compaction reads no column whole.
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 /// (segment id, tier, rows, resident bytes) of every volume of `t`
@@ -80,10 +81,8 @@ fn a_compaction_output_is_published_over_its_file_and_a_unique_insert_reads_no_c
         // 65,536 rows alone would be 589,824 bytes
         assert!(*bytes < 2_000_000, "{after:?}");
     }
-    assert!(!dir
-        .path()
-        .join("volumes")
-        .join("t")
+    assert!(!table_dir_named(&dir.path().join("volumes"), "t")
+        .unwrap()
         .read_dir()
         .unwrap()
         .flatten()

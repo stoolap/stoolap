@@ -22,7 +22,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
+
+/// The directory of `table`'s files, empty when it has none
+fn table_dir(dir: &Path, table: &str) -> std::path::PathBuf {
+    table_dir_named(&dir.join("volumes"), table).unwrap_or_default()
+}
 
 /// The budgets and counters are process-wide, so the tests run one at a
 /// time whatever the runner does.
@@ -147,7 +153,7 @@ fn served(db: &Database, low: i64, high: i64) -> (i64, i64) {
 /// generation is named `vol_<id>.g<generation>.sidx`
 fn files(dir: &Path, table: &str, ext: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    if let Ok(entries) = std::fs::read_dir(dir.join("volumes").join(table)) {
+    if let Ok(entries) = std::fs::read_dir(table_dir(dir, table)) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some(ext) {
@@ -160,7 +166,7 @@ fn files(dir: &Path, table: &str, ext: &str) -> BTreeSet<String> {
 
 /// The side files beside `table`'s volumes, by name
 fn side_names(dir: &Path, table: &str) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir.join("volumes").join(table))
+    let mut names: Vec<String> = std::fs::read_dir(table_dir(dir, table))
         .map(|entries| {
             entries
                 .flatten()
@@ -175,7 +181,7 @@ fn side_names(dir: &Path, table: &str) -> Vec<String> {
 }
 
 fn leftovers(dir: &Path, table: &str) -> Vec<String> {
-    std::fs::read_dir(dir.join("volumes").join(table))
+    std::fs::read_dir(table_dir(dir, table))
         .map(|entries| {
             entries
                 .flatten()
@@ -258,7 +264,7 @@ fn a_side_file_that_does_not_open_is_replaced_by_a_pass() {
         seal_volumes(&db, 2);
         db.close().unwrap();
     }
-    let table_dir = dir.path().join("volumes").join("t");
+    let table_dir = table_dir(dir.path(), "t");
     let mut sides: Vec<_> = std::fs::read_dir(&table_dir)
         .unwrap()
         .flatten()
@@ -301,7 +307,7 @@ fn a_side_file_of_an_older_format_is_rebuilt_after_the_volumes_with_none() {
         seal_volumes(&db, 3);
         db.close().unwrap();
     }
-    let table_dir = dir.path().join("volumes").join("t");
+    let table_dir = table_dir(dir.path(), "t");
     let version_of = |path: &Path| IndexFile::open(path, 1).unwrap().version();
     let mut sides: Vec<_> = std::fs::read_dir(&table_dir)
         .unwrap()
@@ -368,9 +374,7 @@ fn a_side_file_of_an_older_format_is_rebuilt_after_the_volumes_with_none() {
 #[cfg(feature = "test-failpoints")]
 fn all_legacy(dir: &Path, table: &str) {
     for name in side_names(dir, table) {
-        stoolap::storage::volume::secondary::rewrite_as_legacy(
-            &dir.join("volumes").join(table).join(name),
-        );
+        stoolap::storage::volume::secondary::rewrite_as_legacy(&table_dir(dir, table).join(name));
     }
 }
 
@@ -614,7 +618,7 @@ fn a_built_file_left_unattached_is_attached_at_reopen() {
         db.close().unwrap();
     }
     // The file the pass would have written: position i holds row i + 1
-    let table_dir = dir.path().join("volumes").join("t");
+    let table_dir = table_dir(dir.path(), "t");
     let volume = std::fs::read_dir(&table_dir)
         .unwrap()
         .flatten()
@@ -976,11 +980,7 @@ fn a_failing_volume_does_not_starve_the_newer_ones() {
     let mut vols: Vec<String> = files(dir.path(), "t", "vol").into_iter().collect();
     vols.sort();
     // The oldest volume cannot be read: its build fails
-    let blocked = dir
-        .path()
-        .join("volumes")
-        .join("t")
-        .join(format!("{}.vol", vols[0]));
+    let blocked = table_dir(dir.path(), "t").join(format!("{}.vol", vols[0]));
     readable(&blocked, false);
     let first = backfill(&db, Some(1));
     assert_eq!(
@@ -1022,7 +1022,7 @@ fn a_failing_volume_with_no_side_file_does_not_starve_a_file_missing_an_index() 
     let db = open(dir.path(), "");
     // t's current file covers k, not the index on v created now
     db.execute("CREATE INDEX idx_t_v ON t(v)", ()).unwrap();
-    let a_volume = std::fs::read_dir(dir.path().join("volumes").join("a"))
+    let a_volume = std::fs::read_dir(table_dir(dir.path(), "a"))
         .unwrap()
         .flatten()
         .map(|e| e.path())
@@ -1063,7 +1063,7 @@ fn a_failing_volume_does_not_starve_another_table() {
     db.execute("CREATE INDEX idx_t_k ON t(k)", ()).unwrap();
     db.close().unwrap();
     let db = open(dir.path(), "");
-    let a_volume = std::fs::read_dir(dir.path().join("volumes").join("a"))
+    let a_volume = std::fs::read_dir(table_dir(dir.path(), "a"))
         .unwrap()
         .flatten()
         .map(|e| e.path())
@@ -1188,7 +1188,7 @@ fn dropping_a_table_takes_every_generation_of_its_side_files() {
         "the replacement carries its generation: {names:?}"
     );
     // A generation-named file whose volume is gone, beside the live one
-    let table_dir = dir.path().join("volumes").join("t");
+    let table_dir = table_dir(dir.path(), "t");
     std::fs::copy(
         table_dir.join(&names[0]),
         table_dir.join("vol_0000000000000009.g7.sidx"),
@@ -1196,10 +1196,10 @@ fn dropping_a_table_takes_every_generation_of_its_side_files() {
     .unwrap();
     assert_eq!(side_names(dir.path(), "t").len(), 2);
     db.execute("DROP TABLE t", ()).unwrap();
-    assert!(
-        side_names(dir.path(), "t").is_empty(),
-        "{:?}",
-        side_names(dir.path(), "t")
-    );
-    assert!(files(dir.path(), "t", "vol").is_empty());
+    let left: Vec<_> = std::fs::read_dir(&table_dir)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "DROP TABLE left {left:?}");
 }

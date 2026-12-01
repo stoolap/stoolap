@@ -19,6 +19,7 @@
 
 use std::path::Path;
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::test_failpoints::{self, FailpointGuard};
 use stoolap::Database;
 
@@ -39,7 +40,8 @@ fn ids(db: &Database) -> Vec<i64> {
 
 /// The ids the volume files of table `t` are named after, in order
 fn volume_ids(dir: &Path) -> Vec<u64> {
-    let mut ids: Vec<u64> = std::fs::read_dir(dir.join("volumes").join("t"))
+    let table_dir = table_dir_named(&dir.join("volumes"), "t").unwrap();
+    let mut ids: Vec<u64> = std::fs::read_dir(table_dir)
         .unwrap()
         .filter_map(|entry| {
             let name = entry.unwrap().file_name().into_string().unwrap();
@@ -92,9 +94,9 @@ fn a_seal_after_a_restart_takes_an_id_above_every_file_named_after_one() {
     sealed_then_restarted(dir.path());
     // A side file left behind by a volume that is gone
     let left = CLOCK + 7;
-    let stray = dir
-        .path()
-        .join(format!("volumes/t/vol_{left:016x}.g2.sidx"));
+    let stray = table_dir_named(&dir.path().join("volumes"), "t")
+        .unwrap()
+        .join(format!("vol_{left:016x}.g2.sidx"));
     std::fs::write(&stray, b"left behind").unwrap();
 
     let db = open(dir.path());

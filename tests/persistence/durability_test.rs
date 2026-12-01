@@ -25,6 +25,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 use tempfile::{tempdir, TempDir};
 
@@ -2594,10 +2595,9 @@ fn test_explicit_txn_interleaved_corruption() {
 
 /// Find volume files (.vol) for a given table
 fn find_volume_files(db_path: &Path, table: &str) -> Vec<PathBuf> {
-    let vol_dir = db_path.join("volumes").join(table);
-    if !vol_dir.exists() {
+    let Some(vol_dir) = table_dir_named(&db_path.join("volumes"), table) else {
         return Vec::new();
-    }
+    };
     let mut files: Vec<PathBuf> = fs::read_dir(&vol_dir)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -2613,12 +2613,7 @@ fn find_volume_files(db_path: &Path, table: &str) -> Vec<PathBuf> {
 
 /// Find manifest.bin for a given table
 fn find_manifest_file(db_path: &Path, table: &str) -> Option<PathBuf> {
-    let path = db_path.join("volumes").join(table).join("manifest.bin");
-    if path.exists() {
-        Some(path)
-    } else {
-        None
-    }
+    table_dir_named(&db_path.join("volumes"), table).map(|dir| dir.join("manifest.bin"))
 }
 
 /// Setup a database, checkpoint to seal data into volumes, then add more data in WAL
@@ -2827,35 +2822,28 @@ fn test_manifest_corrupt_with_valid_volumes() {
 
 #[test]
 fn test_manifest_deleted() {
-    // Delete manifest.bin entirely. Volume files exist but won't be discovered.
+    // A table created with an id has its manifest from its creation on:
+    // without it the open refuses, and keeps the volumes it cannot place
     let (fixture, _) = setup_db_with_volumes();
-
-    if let Some(manifest_path) = find_manifest_file(&fixture.db_path, "vol_test") {
-        fs::remove_file(&manifest_path).unwrap();
-    }
-
+    let vols = find_volume_files(&fixture.db_path, "vol_test");
+    assert!(!vols.is_empty(), "Should have volume files");
+    fs::remove_file(find_manifest_file(&fixture.db_path, "vol_test").unwrap()).unwrap();
     remove_lock_file(&fixture.db_path);
 
-    let db = Database::open(&fixture.dsn).unwrap();
-    let result: Result<i64, _> = db.query_one("SELECT COUNT(*) FROM vol_test", ());
-
-    match result {
-        Ok(count) => {
-            assert!(count >= 0, "Should have non-negative row count");
-        }
-        Err(_) => {
-            // Acceptable: without manifest, volumes are orphaned
-        }
-    }
-
-    // The manifest-less volumes may be the only copy of the data; the
-    // open must never reap them.
-    drop(db);
-    let vols_after = find_volume_files(&fixture.db_path, "vol_test");
+    let error = match Database::open(&fixture.dsn) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("an open without a table's manifest must fail"),
+    };
     assert!(
-        !vols_after.is_empty(),
-        ".vol files must survive an open with a missing manifest"
+        error.contains("vol_test") && error.contains("manifest"),
+        "{error}"
     );
+    for vol in &vols {
+        assert!(
+            vol.exists(),
+            ".vol files must survive an open with a missing manifest"
+        );
+    }
 }
 
 #[test]
@@ -2895,8 +2883,9 @@ fn test_manifest_metadata_error_fails_before_wal_replay() {
         Ok(_) => panic!("manifest metadata errors must fail opening"),
     };
     let message = error.to_string();
+    let table_dir = manifest.parent().unwrap().file_name().unwrap();
     assert!(
-        message.contains("manifest") && message.contains("vol_test"),
+        message.contains("manifest") && message.contains(table_dir.to_str().unwrap()),
         "{message}"
     );
     fs::remove_file(&manifest).unwrap();
@@ -3355,7 +3344,7 @@ fn test_checkpoint_leftover_tmp_volume_cleaned_up() {
     remove_lock_file(&db_path);
 
     // Create a fake .vol.tmp leftover (simulates crashed seal)
-    let vol_dir = db_path.join("volumes").join("cleanup_test");
+    let vol_dir = table_dir_named(&db_path.join("volumes"), "cleanup_test").unwrap();
     if vol_dir.exists() {
         fs::write(
             vol_dir.join("vol_ffffffffffffffff.vol.tmp"),
@@ -4217,8 +4206,8 @@ fn test_manifest_corrupt_checkpoint_lsn() {
 
 #[test]
 fn test_manifest_deleted_volumes_exist() {
-    // Delete manifest.bin entirely, but .vol files remain on disk.
-    // Without manifest, volumes are orphaned. Recovery relies on WAL.
+    // Delete manifest.bin entirely, but .vol files remain on disk: the
+    // open refuses the table it cannot place, and keeps its volumes
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("test.db");
     let dsn = format!("file://{}?checkpoint_on_close=off", db_path.display());
@@ -4247,27 +4236,22 @@ fn test_manifest_deleted_volumes_exist() {
     // Verify volumes exist before deleting manifest
     let vol_files = find_volume_files(&db_path, "meta_del");
     assert!(!vol_files.is_empty(), "Should have volume files");
+    fs::remove_file(find_manifest_file(&db_path, "meta_del").unwrap()).unwrap();
 
-    // Delete manifest.bin
-    if let Some(manifest_path) = find_manifest_file(&db_path, "meta_del") {
-        fs::remove_file(&manifest_path).unwrap();
-    }
-
-    // Recovery should handle missing manifest
-    let db = Database::open(&dsn).unwrap();
-    let result: Result<i64, _> = db.query_one("SELECT COUNT(*) FROM meta_del", ());
-    if let Ok(count) = result {
-        assert!(count >= 0, "Should have non-negative count");
-    }
-
-    // The manifest-less volumes may be the only copy of the data; the
-    // open must never reap them.
-    drop(db);
-    let vols_after = find_volume_files(&db_path, "meta_del");
+    let error = match Database::open(&dsn) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("an open without a table's manifest must fail"),
+    };
     assert!(
-        !vols_after.is_empty(),
-        ".vol files must survive an open with a missing manifest"
+        error.contains("meta_del") && error.contains("manifest"),
+        "{error}"
     );
+    for vol in &vol_files {
+        assert!(
+            vol.exists(),
+            ".vol files must survive an open with a missing manifest"
+        );
+    }
 }
 
 #[test]
@@ -4348,8 +4332,7 @@ fn test_crash_leftover_tmp_volume_file() {
         }
 
         // Create a leftover .vol.tmp file in the volume directory
-        let vol_dir = db_path.join("volumes").join("tmp_test");
-        let _ = fs::create_dir_all(&vol_dir);
+        let vol_dir = table_dir_named(&db_path.join("volumes"), "tmp_test").unwrap();
         fs::write(
             vol_dir.join("vol_ffffffffffffffff.vol.tmp"),
             b"leftover garbage data from crashed seal write",

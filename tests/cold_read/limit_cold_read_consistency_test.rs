@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 use stoolap::core::RowVec;
 use stoolap::storage::expression::{ComparisonExpr, Expression};
 use stoolap::storage::traits::{Engine, Table};
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 fn fixture() -> (tempfile::TempDir, Database) {
@@ -47,7 +48,7 @@ fn fixture() -> (tempfile::TempDir, Database) {
 }
 
 fn volume_files(dir: &std::path::Path) -> BTreeSet<std::path::PathBuf> {
-    std::fs::read_dir(dir.join("volumes/t"))
+    std::fs::read_dir(table_dir_named(&dir.join("volumes"), "t").unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "vol"))

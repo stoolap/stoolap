@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A TRUNCATE the log replays for a name the open gave to another table's
-//! moved files leaves those files on disk. Which rows that table reads
-//! there is #1279's: the replay names tables, not their files
+//! A TRUNCATE the log replays for an earlier table of a name another table
+//! was renamed to leaves that table's files and rows alone
 
 use std::path::Path;
 
@@ -33,21 +32,24 @@ fn crash_image(from: &Path, to: &Path) {
     }
 }
 
-fn volumes(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| name.ends_with(".vol"))
-                .collect()
-        })
-        .unwrap_or_default();
+/// The volume files under every table directory
+fn volumes(db_dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for table_dir in std::fs::read_dir(db_dir.join("volumes")).unwrap() {
+        let table_dir = table_dir.unwrap().path();
+        for file in std::fs::read_dir(&table_dir).into_iter().flatten() {
+            let name = file.unwrap().file_name().to_string_lossy().into_owned();
+            if name.ends_with(".vol") {
+                names.push(name);
+            }
+        }
+    }
     names.sort();
     names
 }
 
 #[test]
-fn a_replayed_truncate_of_an_earlier_table_leaves_the_files_moved_under_its_name() {
+fn a_replayed_truncate_of_an_earlier_table_leaves_the_renamed_tables_files_and_rows() {
     let dir = tempfile::tempdir().unwrap();
     let image = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
@@ -72,16 +74,25 @@ fn a_replayed_truncate_of_an_earlier_table_leaves_the_files_moved_under_its_name
     db.execute("INSERT INTO a VALUES (30, 30)", ()).unwrap();
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     db.execute("ALTER TABLE a RENAME TO c", ()).unwrap();
-    let moved = volumes(&dir.path().join("volumes").join("c"));
-    assert!(!moved.is_empty(), "the rename moved no volume");
+    let moved = volumes(dir.path());
+    assert!(!moved.is_empty(), "table c has no volume");
     crash_image(dir.path(), image.path());
     reader.execute("ROLLBACK", ()).unwrap();
     drop(reader);
     db.close().unwrap();
 
-    let _reopened = Database::open(&format!("file://{}", image.path().display())).unwrap();
-    let kept = volumes(&image.path().join("volumes").join("c"));
+    let reopened = Database::open(&format!("file://{}", image.path().display())).unwrap();
+    let kept = volumes(image.path());
     for file in &moved {
         assert!(kept.contains(file), "the open removed {file} of table c");
     }
+    let rows: Vec<(i64, i64)> = reopened
+        .query("SELECT id, v FROM c ORDER BY id", ())
+        .unwrap()
+        .map(|row| {
+            let row = row.unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        })
+        .collect();
+    assert_eq!(rows, vec![(10, 10), (20, 20), (30, 30)]);
 }

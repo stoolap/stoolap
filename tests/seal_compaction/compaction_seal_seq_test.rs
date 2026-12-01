@@ -19,11 +19,14 @@
 
 use std::path::Path;
 
-use stoolap::storage::volume::manifest::SegmentManager;
+use stoolap::storage::volume::manifest::{table_dir_named, SegmentManager};
 use stoolap::Database;
 
 fn seal_seqs(dir: &Path) -> Vec<u64> {
-    let mgr = SegmentManager::load_from_disk("t", &dir.join("volumes"))
+    let volumes = dir.join("volumes");
+    let table_dir = table_dir_named(&volumes, "t").unwrap();
+    let name = table_dir.file_name().unwrap().to_str().unwrap();
+    let mgr = SegmentManager::load_from_disk(name, &volumes)
         .unwrap()
         .unwrap();
 

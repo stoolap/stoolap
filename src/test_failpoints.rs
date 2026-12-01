@@ -1653,7 +1653,8 @@ thread_local! {
 
 /// Run once on this thread when its next table rename has moved the
 /// directory, before the table takes its new name: the window in which the
-/// old name and the new directory disagree
+/// old name and the new directory disagree. A table with an id moves no
+/// directory: it runs once the rename is made, before its record
 pub fn in_rename_after_the_move(hook: impl FnOnce() + 'static) {
     RENAME_MOVED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
