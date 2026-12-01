@@ -25,6 +25,7 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::core::{DataType, Error, Result, Schema, SchemaColumn};
+use crate::storage::lz4::{decompress_size_prepended, PrefixedCompressor};
 use crate::storage::mvcc::persistence::{deserialize_row_version, serialize_row_version};
 use crate::storage::mvcc::version_store::RowVersion;
 
@@ -793,6 +794,8 @@ pub struct SnapshotWriter {
     file_hasher: crc32fast::Hasher,
     /// Offset where row data starts (after header and schema)
     row_data_start: u64,
+    /// LZ4 compressor and output buffer, reused for every row
+    compressor: PrefixedCompressor,
 }
 
 impl SnapshotWriter {
@@ -845,6 +848,7 @@ impl SnapshotWriter {
             data_hasher: crc32fast::Hasher::new(),
             file_hasher,
             row_data_start: 0, // Will be set after schema is written
+            compressor: PrefixedCompressor::new(),
         })
     }
 
@@ -906,15 +910,13 @@ impl SnapshotWriter {
             .insert(version.txn_id, version.create_time);
 
         // Try compression for larger rows
-        let (payload, is_compressed) = if row_bytes.len() >= ROW_COMPRESSION_THRESHOLD {
-            let compressed = lz4_flex::compress_prepend_size(&row_bytes);
-            if compressed.len() < row_bytes.len() {
-                (compressed, true)
-            } else {
-                (row_bytes, false)
-            }
-        } else {
-            (row_bytes, false)
+        let packed = match row_bytes.len() >= ROW_COMPRESSION_THRESHOLD {
+            true => self.compressor.compress(&row_bytes),
+            false => None,
+        };
+        let (payload, is_compressed): (&[u8], bool) = match packed {
+            Some(packed) if packed.len() < row_bytes.len() => (packed, true),
+            _ => (&row_bytes, false),
         };
 
         // Write length prefix with compression flag in MSB
@@ -930,18 +932,20 @@ impl SnapshotWriter {
 
         // Update data checksum with length prefix and row data
         self.data_hasher.update(&len_bytes);
-        self.data_hasher.update(&payload);
+        self.data_hasher.update(payload);
 
         // Update file hasher for incremental CRC (same data)
         self.file_hasher.update(&len_bytes);
-        self.file_hasher.update(&payload);
+        self.file_hasher.update(payload);
 
         // Write row data
         self.file
-            .write_all(&payload)
+            .write_all(payload)
             .map_err(|e| Error::internal(format!("failed to write row: {}", e)))?;
 
         self.data_offset += 4 + payload.len() as u64;
+        // Lets the buffer go after an outsized row
+        self.compressor.trim();
         self.row_count += 1;
 
         Ok(())
@@ -1290,7 +1294,7 @@ impl SnapshotReader {
 
         // Decompress if needed
         let row_bytes = if is_compressed {
-            lz4_flex::decompress_size_prepended(&row_data)
+            decompress_size_prepended(&row_data)
                 .map_err(|e| Error::internal(format!("failed to decompress row data: {}", e)))?
         } else {
             row_data

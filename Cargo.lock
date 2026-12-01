@@ -2306,12 +2306,38 @@ dependencies = [
 ]
 
 [[package]]
-name = "lz4_flex"
-version = "0.13.0"
+name = "lz4rip"
+version = "0.12.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db9a0d582c2874f68138a16ce1867e0ffde6c0bb0a0df85e1f36d04146db488a"
+checksum = "9da9cffaa78e8733d5420119465e69efe1511a344a29a2a8a36db761ee3e0d76"
 dependencies = [
- "twox-hash",
+ "lz4rip-core",
+ "lz4rip-decode",
+ "lz4rip-encode",
+]
+
+[[package]]
+name = "lz4rip-core"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "341823aaedbbb5b60c39cd8744fcb44f23f3aca685594558787f31fb132659c7"
+
+[[package]]
+name = "lz4rip-decode"
+version = "0.11.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12583229fa0dfa787d38bf761b02863f6fe1c79169c840729609d545cab117c4"
+dependencies = [
+ "lz4rip-core",
+]
+
+[[package]]
+name = "lz4rip-encode"
+version = "0.10.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3556f79da64036aa84114fa4f670646ea3b1e721786678ba25eaf030d1decf7"
+dependencies = [
+ "lz4rip-core",
 ]
 
 [[package]]
@@ -3508,7 +3534,7 @@ dependencies = [
  "hf-hub",
  "libc",
  "lru",
- "lz4_flex",
+ "lz4rip",
  "md-5",
  "memchr",
  "parking_lot",
@@ -3968,12 +3994,6 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
-
-[[package]]
-name = "twox-hash"
-version = "2.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ea3136b675547379c4bd395ca6b938e5ad3c3d20fad76e7fe85f9e0d011419c"
 
 [[package]]
 name = "typed-path"

@@ -215,7 +215,7 @@ fn serialize_v4_opts(
 
     // 1. Serialize + compress metadata
     let meta_raw = serialize_volume_metadata(vol)?;
-    let meta_compressed = lz4_flex::compress_prepend_size(&meta_raw);
+    let meta_compressed = crate::storage::lz4::compress_prepend_size(&meta_raw);
     drop(meta_raw);
 
     // 2. Build CompressedBlockStore (compresses all column blocks when enabled)
@@ -349,7 +349,7 @@ fn read_volume_v4(
     crc_read!(&mut meta_compressed);
 
     // Parse prepended uncompressed size (4 bytes LE), then decompress_into
-    // to avoid lz4_flex::decompress_size_prepended allocating a fresh Vec.
+    // into a buffer of exactly that size.
     let meta_raw = if meta_compressed.len() >= 4 {
         let uncomp_size = u32::from_le_bytes(meta_compressed[..4].try_into().unwrap()) as usize;
         // Each LZ4 length-extension byte adds at most 255 output bytes.
@@ -359,7 +359,7 @@ fn read_volume_v4(
             return Err(inv("metadata LZ4 size exceeds possible expansion"));
         }
         let mut buf = vec![0u8; uncomp_size];
-        let decoded = lz4_flex::decompress_into(&meta_compressed[4..], &mut buf)
+        let decoded = lz4rip::decompress_into(&meta_compressed[4..], &mut buf)
             .map_err(|e| inv(&format!("metadata LZ4: {}", e)))?;
         if decoded != uncomp_size {
             return Err(inv("metadata LZ4 decoded length mismatch"));

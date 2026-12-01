@@ -33,9 +33,11 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, Vec<u8>) {
 
 fn replace_metadata(bytes: &mut Vec<u8>, edit: impl FnOnce(&mut Vec<u8>)) {
     let len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
-    let mut metadata = lz4_flex::decompress_size_prepended(&bytes[20..20 + len]).unwrap();
+    let size = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+    let mut metadata = lz4rip::decompress(&bytes[24..20 + len], size).unwrap();
     edit(&mut metadata);
-    let compressed = lz4_flex::compress_prepend_size(&metadata);
+    let mut compressed = (metadata.len() as u32).to_le_bytes().to_vec();
+    compressed.extend_from_slice(&lz4rip::compress(&metadata));
     bytes[16..20].copy_from_slice(&(compressed.len() as u32).to_le_bytes());
     bytes.splice(20..20 + len, compressed);
 }

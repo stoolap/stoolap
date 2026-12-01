@@ -422,15 +422,15 @@ fn range_scan_without_group_metadata_preserves_matching_rows() {
 
 #[test]
 fn whole_column_rejects_incorrect_lz4_output_length() {
-    let store = store(lz4_flex::compress(&[0; 17]), 18, DataType::Integer);
+    let store = store(lz4rip::compress(&[0; 17]), 18, DataType::Integer);
     assert_column_error(&store, 0, ErrorKind::InvalidData);
 }
 
 #[test]
 fn whole_column_rejects_late_short_lz4_output() {
     let store = two_group_store(
-        lz4_flex::compress(&[0; 18]),
-        lz4_flex::compress(&[0; 17]),
+        lz4rip::compress(&[0; 18]),
+        lz4rip::compress(&[0; 17]),
         vec![18, 18],
         DataType::Integer,
     );
@@ -451,7 +451,7 @@ fn whole_column_rejects_late_trailing_payload() {
             let store = two_group_store(
                 raw.clone(),
                 if compressed {
-                    lz4_flex::compress(&trailing)
+                    lz4rip::compress(&trailing)
                 } else {
                     trailing.clone()
                 },
@@ -594,7 +594,7 @@ fn integer_group_rejects_trailing_payload() {
 #[test]
 fn group_rejects_incorrect_decoded_length() {
     let raw = vec![0; 18];
-    let store = store(lz4_flex::compress(&raw), raw.len() + 1, DataType::Integer);
+    let store = store(lz4rip::compress(&raw), raw.len() + 1, DataType::Integer);
     let outcome = catch_unwind(AssertUnwindSafe(|| store.group_column(0, 0)));
     assert!(outcome.is_ok(), "group access panicked");
     let error = outcome
@@ -607,7 +607,7 @@ fn group_rejects_incorrect_decoded_length() {
 #[test]
 fn bytes_group_rejects_incorrect_lz4_output_length() {
     let raw = bytes_block(2);
-    let store = store(lz4_flex::compress(&raw), raw.len() + 1, DataType::Json);
+    let store = store(lz4rip::compress(&raw), raw.len() + 1, DataType::Json);
     let error = store.group_column(0, 0).err().unwrap();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
     assert!(error.to_string().contains("LZ4 decoded length"));
