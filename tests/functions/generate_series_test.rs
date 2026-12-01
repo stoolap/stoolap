@@ -1185,6 +1185,15 @@ fn a_series_past_the_row_cap_is_refused_not_cut_short() {
     ] {
         assert_eq!(collect_i64(&db, sql), vec![1], "{sql}");
     }
+    // A start outside the TIMESTAMP range ends the series at its first value
+    assert_eq!(
+        collect_i64(
+            &db,
+            "SELECT COUNT(*) FROM generate_series('9999-12-31T23:00:00-01:00', \
+             '9999-12-31T23:59:00', '-1 microsecond')"
+        ),
+        vec![0]
+    );
 }
 
 #[test]

@@ -213,10 +213,11 @@ impl GenerateSeriesFunction {
             return Ok(Box::new(HeldRows::new(Vec::new())));
         }
 
-        // The values run one way, so a series past the cap has the value past
-        // it in range, and fails before it is read
-        let past_cap = MAX_TVF_ROWS as i64;
-        if Steps::timestamp_at(start, stop, step, direction, past_cap).is_some() {
+        // The values run one way, so a series past the cap has its first value
+        // and the value past the cap in range, and fails before it is read; a
+        // start outside the TIMESTAMP range gives no value
+        let holds = |k| Steps::timestamp_at(start, stop, step, direction, k).is_some();
+        if holds(0) && holds(MAX_TVF_ROWS as i64) {
             Self::stops_at(MAX_TVF_ROWS, limit)?;
         }
         let steps = Steps::Timestamp {
