@@ -27,12 +27,12 @@ use super::TABLE_IDS_FILE;
 
 const MAGIC: &[u8; 8] = b"STLTIDS1";
 
-/// The id given to each table from before ids, by the table's name and the
-/// name its directory had, and the log's last LSN when they were given:
-/// the log from the boundary to it holds catalog copies alone
+/// The id given to each table from before ids, by the name of the table
+/// and of its directory, and the log's last LSN when they were given: the
+/// log from the boundary to it holds catalog copies alone
 pub(super) struct Journal {
     last_lsn: u64,
-    tables: Vec<(String, String, TableId)>,
+    tables: Vec<(String, TableId)>,
 }
 
 fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
@@ -41,7 +41,7 @@ fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
 
 /// Makes the entries of directory `path` durable; Windows flushes them
 /// with the files and opens no directory for a sync
-fn sync_dir(path: &Path) -> Result<()> {
+pub(super) fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(not(windows))]
     (std::fs::File::open(path).and_then(|dir| dir.sync_all()))
         .map_err(|e| io_error("sync", path, e))?;
@@ -51,11 +51,10 @@ fn sync_dir(path: &Path) -> Result<()> {
 }
 
 impl Journal {
-    /// A new id for each table in `tables`, given as its name and the name
-    /// of its directory
-    pub(super) fn new(last_lsn: u64, tables: Vec<(String, String)>) -> Self {
-        let tables = (tables.into_iter())
-            .map(|(name, dir)| (name, dir, TableId::generate()))
+    /// A new id for each table in `names`
+    pub(super) fn new(last_lsn: u64, names: Vec<String>) -> Self {
+        let tables = (names.into_iter())
+            .map(|name| (name, TableId::generate()))
             .collect();
         Self { last_lsn, tables }
     }
@@ -70,8 +69,8 @@ impl Journal {
 
     /// The id given to table `name`
     pub(super) fn id_of(&self, name: &str) -> Option<TableId> {
-        let found = self.tables.iter().find(|(table, ..)| table == name);
-        found.map(|(.., id)| *id)
+        let found = self.tables.iter().find(|(table, _)| table == name);
+        found.map(|(_, id)| *id)
     }
 
     /// The journal in `db_dir`, None when it has none
@@ -105,13 +104,10 @@ impl Journal {
         let count = u32::from_le_bytes(take(4)?.try_into().map_err(|_| damaged())?);
         let mut tables = Vec::new();
         for _ in 0..count {
-            let mut text = || -> Result<String> {
-                let len = u16::from_le_bytes(take(2)?.try_into().map_err(|_| damaged())?);
-                String::from_utf8(take(len as usize)?.to_vec()).map_err(|_| damaged())
-            };
-            let (name, dir) = (text()?, text()?);
+            let len = u16::from_le_bytes(take(2)?.try_into().map_err(|_| damaged())?);
+            let name = String::from_utf8(take(len as usize)?.to_vec()).map_err(|_| damaged())?;
             let bits = u128::from_le_bytes(take(16)?.try_into().map_err(|_| damaged())?);
-            tables.push((name, dir, TableId::from_bits(bits).ok_or_else(damaged)?));
+            tables.push((name, TableId::from_bits(bits).ok_or_else(damaged)?));
         }
         Ok(Some(Self { last_lsn, tables }))
     }
@@ -121,13 +117,11 @@ impl Journal {
         let mut bytes = MAGIC.to_vec();
         bytes.extend_from_slice(&self.last_lsn.to_le_bytes());
         bytes.extend_from_slice(&(self.tables.len() as u32).to_le_bytes());
-        for (name, dir, id) in &self.tables {
-            for text in [name, dir] {
-                let len = u16::try_from(text.len())
-                    .map_err(|_| Error::internal(format!("table name '{}' is too long", text)))?;
-                bytes.extend_from_slice(&len.to_le_bytes());
-                bytes.extend_from_slice(text.as_bytes());
-            }
+        for (name, id) in &self.tables {
+            let len = u16::try_from(name.len())
+                .map_err(|_| Error::internal(format!("table name '{}' is too long", name)))?;
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(name.as_bytes());
             bytes.extend_from_slice(&id.to_bits().to_le_bytes());
         }
         bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
@@ -145,9 +139,9 @@ impl Journal {
         sync_dir(db_dir)
     }
 
-    /// Each table with the name its directory had and the id given to it
-    pub(super) fn tables(&self) -> impl Iterator<Item = (&str, &str, TableId)> {
-        (self.tables.iter()).map(|(name, dir, id)| (name.as_str(), dir.as_str(), *id))
+    /// Each table with the id given to it
+    pub(super) fn tables(&self) -> impl Iterator<Item = (&str, TableId)> {
+        self.tables.iter().map(|(name, id)| (name.as_str(), *id))
     }
 
     pub(super) fn remove(db_dir: &Path) -> Result<()> {
@@ -159,11 +153,11 @@ impl Journal {
         }
     }
 
-    /// Moves each table's directory under `vol_dir` to its id and writes
-    /// the id into its manifest; a step found done is passed by
+    /// Moves each table's directory under `vol_dir` from its name to its id
+    /// and writes the id into its manifest; a step found done is passed by
     pub(super) fn apply(&self, vol_dir: &Path) -> Result<()> {
-        for (name, dir, id) in &self.tables {
-            let (named, by_id) = (vol_dir.join(dir), vol_dir.join(id.to_string()));
+        for (name, id) in &self.tables {
+            let (named, by_id) = (vol_dir.join(name), vol_dir.join(id.to_string()));
             if !named.is_dir() {
                 continue;
             }
@@ -185,7 +179,7 @@ impl Journal {
         if vol_dir.is_dir() {
             sync_dir(vol_dir)?;
         }
-        for (name, _, id) in &self.tables {
+        for (name, id) in &self.tables {
             let path = vol_dir.join(id.to_string()).join("manifest.bin");
             if !path.exists() {
                 continue;

@@ -452,12 +452,87 @@ fn a_table_whose_directory_has_another_name_moves_with_its_files() {
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_table_whose_directory_has_another_name_moves_with_its_files_after_a_crash() {
+    use stoolap::test_failpoints as failpoints;
+    for step in ["first manifests written", "ids written"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_dir, image) = (dir.path().join("db"), dir.path().join("image"));
+        directory_under_another_name(&db_dir);
+        let (from, to) = (db_dir.clone(), image.clone());
+        let crash = move || crash_image(&from, &to);
+        match step {
+            "ids written" => failpoints::after_table_ids_written(crash),
+            _ => failpoints::after_checkpoint_manifests_persisted(crash),
+        }
+        Database::open(&dsn(&db_dir)).unwrap().close().unwrap();
+        assert!(image.exists(), "{step}: the step was not reached");
+        assert_moved_from_another_name(&image, step);
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_table_under_another_name_keeps_its_rows_when_the_open_seals_logged_rows_first() {
     let dir = tempfile::tempdir().unwrap();
     let (db_dir, image) = (dir.path().join("db"), dir.path().join("image"));
-    directory_under_another_name(&db_dir);
+    fixture("logged_beside_sealed", &db_dir);
+    let volumes = db_dir.join("volumes");
+    std::fs::rename(volumes.join("s"), volumes.join("r")).unwrap();
     let (from, to) = (db_dir.clone(), image.clone());
-    stoolap::test_failpoints::after_table_ids_written(move || crash_image(&from, &to));
+    stoolap::test_failpoints::after_checkpoint_manifests_persisted(move || crash_image(&from, &to));
     Database::open(&dsn(&db_dir)).unwrap().close().unwrap();
-    assert!(image.exists(), "no ids were written");
-    assert_moved_from_another_name(&image, "moved by the open after a crash");
+    assert!(image.exists(), "the open took no checkpoint");
+
+    let sealed: Vec<(i64, i64)> = (1..=100).map(|v| (v, v)).collect();
+    for round in ["the open", "the reopen"] {
+        let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("{round}: {e}"));
+        assert_eq!(
+            rows(&db, "SELECT id, n FROM s ORDER BY id"),
+            sealed,
+            "{round}"
+        );
+        assert_eq!(rows(&db, "SELECT id, n FROM h"), vec![(1, 1)], "{round}");
+        let dirs = table_dirs(&image);
+        assert!(
+            dirs.len() == 2 && dirs.iter().all(|dir| dir.len() == 32),
+            "{round}: {dirs:?}"
+        );
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn a_directory_in_the_way_of_a_table_under_another_name_refuses_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("logged_beside_sealed", dir.path());
+    let volumes = dir.path().join("volumes");
+    std::fs::rename(volumes.join("s"), volumes.join("r")).unwrap();
+    std::fs::create_dir(volumes.join("s")).unwrap();
+    let manifest = std::fs::read(volumes.join("r").join("manifest.bin")).unwrap();
+
+    let error = match Database::open(&dsn(dir.path())) {
+        Ok(_) => panic!("the open succeeded with a directory in the way"),
+        Err(e) => e.to_string(),
+    };
+    for path in [volumes.join("r"), volumes.join("s")] {
+        let path = path.display().to_string();
+        assert!(error.contains(&path), "{path} is not named: {error}");
+    }
+    assert_eq!(
+        std::fs::read(volumes.join("r").join("manifest.bin")).unwrap(),
+        manifest,
+        "the refused open wrote the manifest"
+    );
+
+    std::fs::remove_dir(volumes.join("s")).unwrap();
+    let sealed: Vec<(i64, i64)> = (1..=100).map(|v| (v, v)).collect();
+    for round in ["the open", "the reopen"] {
+        let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("{round}: {e}"));
+        assert_eq!(
+            rows(&db, "SELECT id, n FROM s ORDER BY id"),
+            sealed,
+            "{round}"
+        );
+        assert_eq!(rows(&db, "SELECT id, n FROM h"), vec![(1, 1)], "{round}");
+        db.close().unwrap();
+    }
 }

@@ -1778,6 +1778,11 @@ impl MVCCEngine {
             // A TRUNCATE or DROP replayed above may have retired a segment
             // whose file it removed, so the check follows the replay
             self.mark_unloaded_tables(&unreadable);
+            // A table whose files a rename cut short left under another
+            // name gets them back before a manifest is written there
+            if given.is_none() {
+                self.name_table_directories(&pm.path().join("volumes"))?;
+            }
 
             // History opens at the recovered state, above every sequence
             // a volume or a tombstone kept from earlier runs
@@ -1894,6 +1899,7 @@ impl MVCCEngine {
         for name in &names {
             self.get_or_create_segment_manager(name);
         }
+        let vol_dir = pm.path().join("volumes");
         self.checkpoint_cycle_inner(true)?;
         if !self.files_settled(pm) {
             eprintln!(
@@ -1902,39 +1908,71 @@ impl MVCCEngine {
             );
             return Ok(());
         }
-        // A rename an older build cut short left a table in a directory
-        // of another name: each goes by where its manager holds its files
-        let tables = (names.into_iter())
-            .map(|name| {
-                let dir = self.table_dir(pm, &name);
-                let dir = dir
-                    .file_name()
-                    .map(|dir| dir.to_string_lossy().into_owned());
-                (name.clone(), dir.unwrap_or(name))
-            })
-            .collect();
-        let ids = table_ids::Journal::new(pm.current_lsn(), tables);
+        // The directories the checkpoint made are durable before the ids
+        table_ids::sync_dir(&vol_dir)?;
+        let ids = table_ids::Journal::new(pm.current_lsn(), names);
         ids.write(pm.path())?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::table_ids_written();
-        ids.apply(&pm.path().join("volumes"))?;
+        ids.apply(&vol_dir)?;
         {
-            let mut mgrs = self.segment_managers.write();
-            for (name, dir, id) in ids.tables() {
-                let Some(mgr) = mgrs.get(name).cloned() else {
-                    continue;
-                };
-                mgr.give_id(id);
-                // Its directory's name stands for the table no longer
-                if dir != name {
-                    mgr.rename(name);
-                    if mgrs.get(dir).is_some_and(|held| Arc::ptr_eq(held, &mgr)) {
-                        mgrs.remove(dir);
-                    }
+            let mgrs = self.segment_managers.read();
+            for (name, id) in ids.tables() {
+                if let Some(mgr) = mgrs.get(name) {
+                    mgr.give_id(id);
                 }
             }
         }
         self.settle_table_ids(pm, ids.last_lsn())
+    }
+
+    /// Moves the files a rename of an older build left under another name,
+    /// cut short before its record, back under their table's name, before
+    /// a manifest is written under the other. A directory in the way of
+    /// one refuses the open
+    fn name_table_directories(&self, vol_dir: &std::path::Path) -> Result<()> {
+        use crate::storage::volume::writer::VolumeFile;
+        let misnamed: Vec<_> = {
+            let schemas = self.schemas.read();
+            let mgrs = self.segment_managers.read();
+            let held = |name: &String| mgrs.get(name).cloned().map(|mgr| (name.clone(), mgr));
+            (schemas.keys().filter_map(held))
+                .filter(|(name, mgr)| {
+                    mgr.table_id().is_none() && mgr.table_name().as_str() != name.as_str()
+                })
+                .collect()
+        };
+        for (name, mgr) in misnamed {
+            let held = mgr.table_name();
+            let (from, to) = (vol_dir.join(held.as_str()), vol_dir.join(&name));
+            if to.exists() {
+                return Err(Error::internal(format!(
+                    "the files of table '{}' are in {}, where a rename that did not finish \
+                     left them, and {} is in the way (refusing to open: a checkpoint would \
+                     part the table from its files; remove the directory that is not the \
+                     table's)",
+                    name,
+                    from.display(),
+                    to.display()
+                )));
+            }
+            mgr.rename_with(&name, || {
+                VolumeFile::relocate(&from, &to, || std::fs::rename(&from, &to))
+            })
+            .map_err(|e| {
+                Error::internal(format!(
+                    "failed to move {} to {}: {}",
+                    from.display(),
+                    to.display(),
+                    e
+                ))
+            })?;
+            let mut mgrs = self.segment_managers.write();
+            if (mgrs.get(held.as_str())).is_some_and(|other| Arc::ptr_eq(other, &mgr)) {
+                mgrs.remove(held.as_str());
+            }
+        }
+        Ok(())
     }
 
     /// Cuts the log past the catalog copies from before the ids, and removes

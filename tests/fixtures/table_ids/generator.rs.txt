@@ -26,4 +26,33 @@ fn main() {
         db.execute(sql, ()).unwrap();
     }
     db.close().unwrap();
+
+    // The files as a crash leaves them, copied while the database is open
+    let open = format!("{out}/logged_beside_sealed.open");
+    let db = Database::open(&format!("file://{open}")).unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO s SELECT value, value FROM generate_series(1, 100)",
+        "PRAGMA CHECKPOINT",
+        "CREATE TABLE h (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO h VALUES (1, 1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    copy_dir(open.as_ref(), format!("{out}/logged_beside_sealed").as_ref());
+    db.close().unwrap();
+    std::fs::remove_dir_all(&open).unwrap();
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else if entry.file_name() != "db.lock" {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }

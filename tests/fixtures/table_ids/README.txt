@@ -18,3 +18,8 @@ db.lock files were left out.
    n INTEGER) with a unique index e_n on n and no row; view low of the rows
    of s with n <= 3. Its files are in volumes/s/ and volumes/e/, the
    latter a manifest alone.
+
+3. logged_beside_sealed: table s as in 1, sealed by a checkpoint, then
+   table h (id INTEGER PRIMARY KEY, n INTEGER) with the row (1, 1), which
+   the log alone holds; the files as they stood while the database was
+   open, as a crash leaves them.
