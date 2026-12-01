@@ -16,11 +16,11 @@ checkout of its build and run as
   checkpoint, so it was run until the log held a row of a copied table
   between two catalog copies; attempt 2 of a run did.
 - generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12,
-  16, 22, 23, 26, 27, 29, 30 and 32.
+  16, 22, 23, 26, 27, 29, 30, 32, 34 and 35.
 - generator_v0_4_2_counter.rs.txt, release v0.4.2, without the feature, on
   unix: fixture 17.
 - generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixtures
-  18, 21, 24, 25 and 31.
+  18, 21, 24, 25, 31 and 33.
 
 db.lock files were left out. Every database of v0.4.0 and later is opened
 with checkpoint_interval=3600, so no background checkpoint runs; v0.3.7 has
@@ -203,3 +203,15 @@ for.
 32. indexed_then_renamed: a first snapshot cut short as in fixture 22, of
     table a (rows 1 to 10) with a unique index a_n on a (n), then renamed
     to c.
+
+33. index_copy_cut_short_after_a_rotation: fixture 25 with rows 1 to 200 in
+    b, written with wal_max_size=4096, so that v0.4.0 rotated the log into
+    files named wal_ before the checkpoint.
+
+34. renamed_then_its_name_taken: a first snapshot cut short as in fixture
+    22, of table a holding (1, 1) renamed to b, and a new table a holding
+    (5, 5).
+
+35. generated_id_then_deleted: a first snapshot cut short as in fixture 22,
+    of table s with an AUTO_INCREMENT key, whose one row, given id 1, was
+    deleted.

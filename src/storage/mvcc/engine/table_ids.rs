@@ -20,6 +20,7 @@ use super::{renamed_to, MVCCEngine, PersistenceManager, ALTER_MODIFY_COLUMN, ALT
 use crate::common::KeyMap;
 use crate::core::{Error, Result};
 use crate::storage::mvcc::persistence::IndexMetadata;
+use crate::storage::mvcc::snapshot::SnapshotReader;
 use crate::storage::mvcc::wal_manager::WALOperationType;
 use crate::storage::volume::manifest::{sync_dir, TableId, TableManifest};
 use std::io::Write;
@@ -135,6 +136,8 @@ struct LoggedTable {
     /// The LSN of the record that created it, None for a table the log
     /// names before any record creates it
     created_at: Option<u64>,
+    /// The time that record was written at, in nanoseconds
+    created_time: i64,
     /// The LSN of the first record that creates it, where a replay makes
     /// its store
     record: Option<u64>,
@@ -462,14 +465,74 @@ struct Catalog {
 }
 
 /// Records a replay passes by for a table loaded from the file of a first
-/// snapshot: those of a name from `from` to `until`, the file's LSN at the
-/// latest. An index record after `indexes_after` is applied instead, to
-/// `table`, since a snapshot file holds no index
+/// snapshot, those of a name from `from` to `until`, the file's LSN at the
+/// latest: the file holds what they tell. One from before `created`, the
+/// time the file's schema was made, is of an earlier table of the name
 pub(super) struct Passed {
     pub(super) from: u64,
     pub(super) until: u64,
-    pub(super) indexes_after: u64,
+    pub(super) created: i64,
     pub(super) table: String,
+}
+
+/// How an open reads a first snapshot without its metadata
+#[derive(Default)]
+pub(super) struct SnapshotPlan {
+    /// The tables read from the log alone, their files left unread
+    pub(super) from_log: Vec<String>,
+    /// The records passed by for the tables loaded from their files, by
+    /// lowercase table name
+    pub(super) passed: KeyMap<String, Vec<Passed>>,
+    /// The transactions that wrote such a record and committed after the
+    /// file's LSN: the file does not hold their rows
+    pub(super) in_flight: Vec<i64>,
+}
+
+/// The transactions with a row record that `passed` covers and a commit
+/// record after the range it lies in
+fn in_flight(pm: &PersistenceManager, passed: &KeyMap<String, Vec<Passed>>) -> Result<Vec<i64>> {
+    let mut open: Vec<(i64, u64)> = Vec::new();
+    pm.replay_two_phase_after(0, |entry| {
+        match entry.operation {
+            WALOperationType::Insert | WALOperationType::Update | WALOperationType::Delete => {
+                let name = entry.table_name.to_lowercase();
+                let until = (passed.get(name.as_str()).into_iter().flatten())
+                    .filter(|range| range.from <= entry.lsn && entry.lsn <= range.until)
+                    .map(|range| range.until)
+                    .max();
+                if let Some(until) = until {
+                    open.push((entry.txn_id, until));
+                }
+            }
+            WALOperationType::Commit => {
+                open.retain(|(txn, until)| *txn != entry.txn_id || entry.lsn > *until);
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    open.sort_unstable();
+    open.dedup_by_key(|(txn, _)| *txn);
+    Ok(open.into_iter().map(|(txn, _)| txn).collect())
+}
+
+/// Each table of `snapshot_dir` whose newest snapshot file can be read,
+/// with the time its schema was made and the file's LSN
+pub(super) fn snapshot_files(snapshot_dir: &Path) -> Result<Vec<(String, i64, u64)>> {
+    let mut files = Vec::new();
+    for table in snapshot_tables(snapshot_dir)? {
+        let dir = snapshot_dir.join(&table);
+        let newest = (MVCCEngine::find_snapshots_newest_first(&dir))
+            .map_err(|e| io_error("read", &dir, e))?
+            .into_iter()
+            .next();
+        let Some(reader) = newest.and_then(|path| SnapshotReader::open(path).ok()) else {
+            continue;
+        };
+        let created = reader.schema().created_at.timestamp_nanos_opt();
+        files.push((table, created.unwrap_or(i64::MAX), reader.source_lsn()));
+    }
+    Ok(files)
 }
 
 impl Catalog {
@@ -481,6 +544,7 @@ impl Catalog {
         }
         self.tables.push(LoggedTable {
             created_at: None,
+            created_time: 0,
             record: None,
             dropped_at: None,
             before_ids: None,
@@ -572,6 +636,20 @@ impl Catalog {
     }
 }
 
+/// What an open found before it chose where its replay starts
+pub(super) struct Found<'a> {
+    /// The table directories named after their tables
+    pub(super) named: &'a [NamedDir],
+    /// The boundaries manifests hold
+    pub(super) confirmed: &'a [u64],
+    /// The boundary checkpoint.meta holds, 0 for none
+    pub(super) published: u64,
+    /// The LSN the oldest log file follows
+    pub(super) log_start: u64,
+    /// Whether table_ids.bin binds tables from before ids
+    pub(super) bound: bool,
+}
+
 impl MVCCEngine {
     /// The LSN a replay asked to start after `from_lsn` starts after: the
     /// latest of `confirmed`, the boundaries manifests hold, of `published`
@@ -582,12 +660,16 @@ impl MVCCEngine {
     pub(super) fn replay_covering(
         &self,
         pm: &PersistenceManager,
-        named: &[NamedDir],
-        confirmed: &[u64],
-        published: u64,
+        found: &Found,
         from_lsn: u64,
-        log_start: u64,
     ) -> Result<u64> {
+        let Found {
+            named,
+            confirmed,
+            published,
+            log_start,
+            bound,
+        } = *found;
         // Every manifest is written after the catalog copies of its boundary
         let settled = log_start >= from_lsn || confirmed.contains(&from_lsn);
         let unbounded = unbounded_with_volumes(named).next().is_some();
@@ -595,6 +677,11 @@ impl MVCCEngine {
             return Ok(from_lsn);
         }
         let log = self.read_catalog(pm, 0)?;
+        // A record carries an id once the binding is durable, and the binding
+        // goes once this format, which copies first, published its cut
+        if !bound && log.tables.iter().any(|table| table.carries_id) {
+            return Ok(from_lsn);
+        }
         let mut needed = from_lsn;
         for dir in unbounded_with_volumes(named) {
             // A table that took an id has its files elsewhere
@@ -631,43 +718,66 @@ impl MVCCEngine {
         })
     }
 
-    /// The records a replay of the whole log passes by after the tables
-    /// of a first snapshot whose metadata was never written were `loaded`
-    /// from their files, each with its file's LSN, by lowercase table name
+    /// How the tables of a first snapshot whose metadata was never written
+    /// come back, the log holding every record. `files` gives each table
+    /// with a readable file, the time its schema was made and the file's LSN
     pub(super) fn plan_uncommitted_snapshot(
         &self,
         pm: &PersistenceManager,
-        loaded: &[(String, u64)],
-    ) -> Result<KeyMap<String, Vec<Passed>>> {
+        files: &[(String, i64, u64)],
+    ) -> Result<SnapshotPlan> {
         let log = self.read_catalog(pm, 0)?;
-        let mut plan: KeyMap<String, Vec<Passed>> = KeyMap::default();
-        for (name, lsn) in loaded {
-            let (name, lsn) = (name.to_lowercase(), *lsn);
-            // The index records of an earlier table of the name end at its drop
-            let dropped = (log.tables.iter())
-                .filter(|table| table.last_name() == name)
-                .filter_map(|table| table.dropped_at.filter(|&at| at <= lsn))
-                .max();
-            plan.entry(name.clone()).or_default().push(Passed {
+        let mut plan = SnapshotPlan::default();
+        for (name, created, lsn) in files {
+            let (name, created, lsn) = (name.to_lowercase(), *created, *lsn);
+            let known =
+                (log.tables.iter()).find_map(|table| Some((table, table.called_at(lsn, &name)?)));
+            // The log's table of the name is the file's when its creating
+            // record was written after the file's schema was made
+            if known.is_some_and(|(table, _)| {
+                table.created_at.is_some() && created <= table.created_time
+            }) {
+                plan.from_log.push(name);
+                continue;
+            }
+            // v0.3.7 logs no record for a table a transaction creates or drops
+            let moved = log.tables.iter().find(|table| {
+                table.created_at.is_some()
+                    && table.dropped_at.is_none_or(|dropped| dropped > lsn)
+                    && table.called_at(lsn, &name).is_none()
+                    && (table.names.iter()).any(|(from, held)| *from <= lsn && *held == name)
+            });
+            if let Some(moved) = moved {
+                return Err(Error::internal(format!(
+                    "the snapshot of table '{name}' is of a table no log record creates, and \
+                     the log's table '{}' had that name before it: the log cannot be replayed \
+                     beside the snapshot (refusing to open)",
+                    moved.last_name()
+                )));
+            }
+            plan.passed.entry(name.clone()).or_default().push(Passed {
                 from: 0,
                 until: lsn,
-                indexes_after: dropped.unwrap_or(0),
+                created,
                 table: name.clone(),
             });
-            // The table the log calls so at the file's LSN had other names
-            let renamed =
-                (log.tables.iter()).find_map(|table| Some((table, table.called_at(lsn, &name)?)));
-            let Some((table, at)) = renamed else {
+            let Some((table, at)) = known else {
                 continue;
             };
             for (i, (from, earlier)) in table.names[..at].iter().enumerate() {
-                plan.entry(earlier.clone()).or_default().push(Passed {
-                    from: *from,
-                    until: table.names[i + 1].0,
-                    indexes_after: from.saturating_sub(1),
-                    table: name.clone(),
-                });
+                plan.passed
+                    .entry(earlier.clone())
+                    .or_default()
+                    .push(Passed {
+                        from: *from,
+                        until: table.names[i + 1].0,
+                        created,
+                        table: name.clone(),
+                    });
             }
+        }
+        if !plan.passed.is_empty() {
+            plan.in_flight = in_flight(pm, &plan.passed)?;
         }
         Ok(plan)
     }
@@ -695,6 +805,7 @@ impl MVCCEngine {
                             log.live.insert(name.clone(), log.tables.len());
                             log.tables.push(LoggedTable {
                                 created_at: Some(entry.lsn),
+                                created_time: entry.timestamp,
                                 record: Some(entry.lsn),
                                 dropped_at: None,
                                 before_ids,

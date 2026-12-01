@@ -1110,6 +1110,69 @@ fn an_index_whose_copy_a_checkpoint_did_not_reach_holds_after_a_column_was_added
     );
 }
 
+#[test]
+fn an_index_whose_copy_a_checkpoint_did_not_reach_holds_after_a_log_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("index_copy_cut_short_after_a_rotation", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 200));
+    assert!(
+        db.execute("INSERT INTO b VALUES (1000, 5)", ()).is_err(),
+        "the unique index is gone"
+    );
+}
+
+#[test]
+fn a_first_snapshot_s_table_keeps_its_rows_beside_the_table_that_took_its_name() {
+    for cut_short in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        fixture("renamed_then_its_name_taken", dir.path());
+        if cut_short {
+            for entry in std::fs::read_dir(dir.path().join("snapshots/b")).unwrap() {
+                let path = entry.unwrap().path();
+                std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
+            }
+        }
+        let db = Database::open(&dsn(dir.path()))
+            .unwrap_or_else(|e| panic!("cut short {cut_short}: the open failed: {e}"));
+        assert_eq!(
+            rows(&db, "SELECT id, n FROM b ORDER BY id"),
+            vec![(1, 1)],
+            "cut short {cut_short}"
+        );
+        assert_eq!(
+            rows(&db, "SELECT id, n FROM a ORDER BY id"),
+            vec![(5, 5)],
+            "cut short {cut_short}"
+        );
+    }
+}
+
+#[test]
+fn a_generated_id_deleted_before_a_first_snapshot_is_not_given_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("generated_id_then_deleted", dir.path());
+    db.execute("INSERT INTO s (n) VALUES (20)", ()).unwrap();
+    assert_eq!(rows(&db, "SELECT id, n FROM s ORDER BY id"), vec![(2, 20)]);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_migration_whose_cut_was_published_reopens_beside_volumes_without_a_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("manifests_cut_short", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_published(move || crash_image(&from, &to));
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert!(image.exists(), "the open published no checkpoint");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
+}
+
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_binding_beside_an_unreadable_checkpoint_boundary_refuses_the_open() {
