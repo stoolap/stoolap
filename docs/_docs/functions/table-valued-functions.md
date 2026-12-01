@@ -308,6 +308,6 @@ ORDER BY x, y;
 - **Direction mismatch**: If the step goes in the opposite direction from start to stop (e.g., `generate_series(1, 5, -1)`), an empty result is returned. This follows PostgreSQL behavior.
 - **Zero step**: A step of zero is an error.
 - **Rows made as they are read**: The series makes each row when the query reads it and holds none of them, so `COUNT(*)`, `SUM(value)` or a `WHERE` over a long series holds only the rows the query keeps.
-- **Safety limit**: A call generates at most 10,000,000 rows. A series longer than that is an error, never a shorter answer, unless the query needs fewer rows: a `LIMIT` the query can hand to the series, a `WHERE` range on its value, or a `WHERE` that keeps no row. An integer series fails before its first row; a float or timestamp series fails when it reaches the limit, after the rows before it were read.
+- **Safety limit**: A call generates at most 10,000,000 rows. A series longer than that is an error before its first row, never a shorter answer, unless the query needs fewer rows: a `LIMIT` the query can hand to the series, a `WHERE` range on its value, or a `WHERE` that keeps no row.
 - **Case insensitive**: `GENERATE_SERIES`, `generate_series`, and `Generate_Series` all work.
 - **Calendar months**: A `month` or `year` step moves the calendar. Each value is the start moved by a whole number of steps, so a day clamped in a short month does not carry over to the next value.

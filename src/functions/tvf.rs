@@ -213,6 +213,12 @@ impl GenerateSeriesFunction {
             return Ok(Box::new(HeldRows::new(Vec::new())));
         }
 
+        // The values run one way, so a series past the cap has the value past
+        // it in range, and fails before it is read
+        let past_cap = MAX_TVF_ROWS as i64;
+        if Steps::timestamp_at(start, stop, step, direction, past_cap).is_some() {
+            Self::stops_at(MAX_TVF_ROWS, limit)?;
+        }
         let steps = Steps::Timestamp {
             start,
             stop,
@@ -251,6 +257,11 @@ impl GenerateSeriesFunction {
             return Ok(Box::new(HeldRows::new(Vec::new())));
         }
 
+        // The values run one way, so a series past the cap has the value past
+        // it in range, and fails before it is read
+        if Steps::float_at(start, stop, step, MAX_TVF_ROWS).is_some() {
+            Self::stops_at(MAX_TVF_ROWS, limit)?;
+        }
         let steps = Steps::Float {
             start,
             stop,
@@ -305,16 +316,7 @@ impl Steps {
                 step,
                 i,
             } => {
-                let current = *start + (*i as f64) * *step;
-                // Allow small epsilon for floating-point comparison
-                let past = if *step > 0.0 {
-                    current > *stop + step.abs() * 1e-10
-                } else {
-                    current < *stop - step.abs() * 1e-10
-                };
-                if past {
-                    return None;
-                }
+                let current = Self::float_at(*start, *stop, *step, *i)?;
                 *i += 1;
                 Some(Value::Float(current))
             }
@@ -325,15 +327,36 @@ impl Steps {
                 direction,
                 k,
             } => {
-                let offset = step.times(*k)?;
-                let current = interval::shift(*start, offset, false).ok()?;
-                if (*direction > 0 && current > *stop) || (*direction < 0 && current < *stop) {
-                    return None;
-                }
+                let current = Self::timestamp_at(*start, *stop, *step, *direction, *k)?;
                 *k += 1;
                 Some(Value::Timestamp(current))
             }
         }
+    }
+
+    /// Value `i` of a float series, None past its stop
+    fn float_at(start: f64, stop: f64, step: f64, i: usize) -> Option<f64> {
+        let current = start + (i as f64) * step;
+        // Allow small epsilon for floating-point comparison
+        let past = if step > 0.0 {
+            current > stop + step.abs() * 1e-10
+        } else {
+            current < stop - step.abs() * 1e-10
+        };
+        (!past).then_some(current)
+    }
+
+    /// Value `k` of a timestamp series, None past its stop or the TIMESTAMP range
+    fn timestamp_at(
+        start: DateTime<Utc>,
+        stop: DateTime<Utc>,
+        step: Interval,
+        direction: i64,
+        k: i64,
+    ) -> Option<DateTime<Utc>> {
+        let current = interval::shift(start, step.times(k)?, false).ok()?;
+        let past = (direction > 0 && current > stop) || (direction < 0 && current < stop);
+        (!past).then_some(current)
     }
 }
 

@@ -1145,6 +1145,11 @@ fn a_series_past_the_row_cap_is_refused_not_cut_short() {
         "SELECT COUNT(*) FROM generate_series(1, 10000001)",
         "SELECT COUNT(*) FROM generate_series(20000000, 1)",
         "SELECT value FROM generate_series(1, 20000000) ORDER BY value DESC LIMIT 1",
+        "SELECT value FROM generate_series(1.0, 10000001.0) WHERE ABS(value) = 2 LIMIT 1",
+        "SELECT value FROM generate_series(10000001.0, 1.0) WHERE ABS(value) = 2 LIMIT 1",
+        "SELECT value FROM generate_series(TIMESTAMP '2000-01-01', \
+         TIMESTAMP '2000-01-01' + INTERVAL '10000000 seconds', '1 second') \
+         WHERE value = TIMESTAMP '2000-01-01 00:00:01' LIMIT 1",
     ] {
         let got = db
             .query(sql, ())
@@ -1171,6 +1176,15 @@ fn a_series_past_the_row_cap_is_refused_not_cut_short() {
         ),
         vec![9]
     );
+    // A float and a timestamp series of exactly the cap's length are read
+    for sql in [
+        "SELECT 1 FROM generate_series(1.0, 10000000.0) WHERE ABS(value) = 2 LIMIT 1",
+        "SELECT 1 FROM generate_series(TIMESTAMP '2000-01-01', \
+         TIMESTAMP '2000-01-01' + INTERVAL '9999999 seconds', '1 second') \
+         WHERE value = TIMESTAMP '2000-01-01 00:00:01' LIMIT 1",
+    ] {
+        assert_eq!(collect_i64(&db, sql), vec![1], "{sql}");
+    }
 }
 
 #[test]
