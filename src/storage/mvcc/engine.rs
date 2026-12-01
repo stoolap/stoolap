@@ -1361,6 +1361,9 @@ pub struct MVCCEngine {
     /// What the files last held in full, None before any; a close that
     /// finds it unchanged has nothing to checkpoint
     settled: Mutex<Option<Settled>>,
+    /// The ids an open gave tables from before ids, until a cut carrying
+    /// them is published
+    unpublished_ids: Mutex<Option<table_ids::Binding>>,
     /// Hot size limits and the seal request they raise, shared with commits
     hot_limits: Arc<HotLimits>,
     /// Prevents concurrent checkpoint cycles (background thread vs PRAGMA SNAPSHOT).
@@ -1631,6 +1634,7 @@ impl MVCCEngine {
             segment_managers: Arc::new(RwLock::new(KeyMap::default())),
             force_seal_all: AtomicBool::new(false),
             settled: Mutex::new(None),
+            unpublished_ids: Mutex::new(None),
             hot_limits,
             checkpoint_mutex: Mutex::new(()),
             close_serial: Mutex::new(()),
@@ -1694,34 +1698,49 @@ impl MVCCEngine {
                 self.load_manifests_from_volumes(&mut log.unclaimed, &mut named)?;
             let vol_dir = pm.path().join("volumes");
 
-            // Legacy snapshots: a database from before volumes whose
-            // migration has not published its cut. Its binding, written
-            // before the migration makes a file, tells the files an
-            // interrupted one made, which go. Backups PRAGMA SNAPSHOT wrote
-            // are not one
+            // Legacy snapshots: a database from before volumes, whose
+            // migration writes its binding before it makes a file. Until the
+            // binding's cut is published, an open migrates the snapshots
+            // again, and removes the files an interrupted one made. Backups
+            // PRAGMA SNAPSHOT wrote are not one
             let mut binding = table_ids::Binding::read(pm.path())?;
-            // A cut is done once its boundary is published, which follows
-            // every manifest it writes
             let published = crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
                 &pm.path().join("wal").join("checkpoint.meta"),
             )
             .map_or(0, |meta| meta.lsn);
-            let cut_published = published > 0
-                && ((log.unclaimed.values()).any(|mgr| mgr.manifest().checkpoint_lsn == published)
-                    || named.iter().any(|dir| dir.checkpoint_lsn == published));
-            let has_legacy_snapshots = !cut_published
-                && (volume_lsn.is_none() || binding.as_ref().is_some_and(|b| b.has_snapshots()))
-                && snapshot_dir.exists()
-                && !super::snapshot::holds_backups(&snapshot_dir)
-                && std::fs::read_dir(&snapshot_dir)
-                    .ok()
-                    .map(|entries| {
-                        entries
-                            .flatten()
-                            .any(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
-                    })
-                    .unwrap_or(false);
+            // Once the cut that carries the ids is published, the log before
+            // it may be partly gone and the open is one like any other
+            if binding
+                .as_ref()
+                .is_some_and(|ids| ids.cut_published(published))
+            {
+                table_ids::Binding::remove(pm.path())?;
+                binding = None;
+            }
+            let has_legacy_snapshots = match &binding {
+                Some(ids) => ids.has_snapshots(),
+                None => {
+                    volume_lsn.is_none()
+                        && snapshot_dir.exists()
+                        && !super::snapshot::holds_backups(&snapshot_dir)
+                        && std::fs::read_dir(&snapshot_dir)
+                            .ok()
+                            .map(|entries| {
+                                entries
+                                    .flatten()
+                                    .any(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+                            })
+                            .unwrap_or(false)
+                }
+            };
             if has_legacy_snapshots {
+                if !snapshot_dir.exists() {
+                    return Err(Error::internal(format!(
+                        "{} binds the tables of {}, which is gone (refusing to open)",
+                        table_ids::BINDING_FILE,
+                        snapshot_dir.display()
+                    )));
+                }
                 if binding.is_none() {
                     let ids = table_ids::Binding::for_snapshots(&snapshot_dir);
                     ids.write(pm.path())?;
@@ -1734,6 +1753,16 @@ impl MVCCEngine {
                     volume_lsn = None;
                 }
             }
+            // The points a replay may start after: published boundaries, which
+            // catalog copies follow
+            let boundaries = |log: &ReplayLog, named: &[table_ids::NamedDir]| -> Vec<u64> {
+                (log.unclaimed.values())
+                    .map(|mgr| mgr.manifest().checkpoint_lsn)
+                    .chain(named.iter().map(|dir| dir.checkpoint_lsn))
+                    .chain([published])
+                    .filter(|&lsn| lsn > 0)
+                    .collect()
+            };
 
             // Tables from before ids take ids as bound before a directory
             // moves or a record carries one; a replay continuing them starts
@@ -1745,7 +1774,13 @@ impl MVCCEngine {
                 && let Some(lsn) = volume_lsn
                 && table_ids::needs_owners(&named, log_start)
             {
-                let from = table_ids::replay_covering(&named, pm.replay_start(lsn)?, log_start);
+                let from = self.replay_covering(
+                    pm,
+                    &named,
+                    &boundaries(&log, &named),
+                    pm.replay_start(lsn)?,
+                    log_start,
+                )?;
                 let mut resolved = self.bind_named_dirs(pm, from, log_start, &named)?;
                 if !resolved.is_empty() {
                     resolved.set_replay_from(from);
@@ -1813,7 +1848,13 @@ impl MVCCEngine {
                 unreadable = self.load_standalone_volumes_no_schema_check(&log.unclaimed);
                 match binding.replay_from() {
                     Some(from) => from,
-                    None => table_ids::replay_covering(&named, pm.replay_start(lsn)?, log_start),
+                    None => self.replay_covering(
+                        pm,
+                        &named,
+                        &boundaries(&log, &named),
+                        pm.replay_start(lsn)?,
+                        log_start,
+                    )?,
                 }
             } else {
                 pm.replay_start(0)?
@@ -1844,6 +1885,9 @@ impl MVCCEngine {
                 binding.write(pm.path())?;
             }
             let bound = bound || grew;
+            if bound {
+                *self.unpublished_ids.lock() = Some(binding.clone());
+            }
             let before_ids = replayed.before_ids;
             if replayed.settled && !has_legacy_snapshots && !before_ids {
                 let counters = (self.version_stores.read().values())
@@ -1951,6 +1995,7 @@ impl MVCCEngine {
                     }
                 }
                 if bound {
+                    self.unpublished_ids.lock().take();
                     table_ids::Binding::remove(pm.path())?;
                 }
                 self.loading_from_disk.store(true, Ordering::Release);
@@ -2160,13 +2205,11 @@ impl MVCCEngine {
         let mut complete = true;
 
         // Find and load table snapshots
-        let table_dirs = match std::fs::read_dir(&snapshot_dir) {
-            Ok(entries) => entries,
-            Err(_) => return Ok((0, false)),
-        };
-
-        for entry in table_dirs.flatten() {
-            if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+        // A listing that cannot be read fails the load: a table it hides
+        // would be taken for one without snapshots
+        for entry in std::fs::read_dir(&snapshot_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
                 continue;
             }
 
@@ -2175,7 +2218,7 @@ impl MVCCEngine {
             // Find snapshot files newest-first and try each until one loads.
             // This provides fallback: if the latest snapshot is corrupted,
             // we can load the previous one and replay WAL from its LSN.
-            let snapshot_paths = Self::find_snapshots_newest_first(&entry.path());
+            let snapshot_paths = Self::find_snapshots_newest_first(&entry.path())?;
             let mut loaded = snapshot_paths.is_empty();
             for snapshot_path in &snapshot_paths {
                 let vol_path = snapshot_path.with_extension("vol");
@@ -2252,26 +2295,24 @@ impl MVCCEngine {
 
     /// Find snapshot files in a directory, sorted newest-first.
     /// Returns all snapshot-*.bin files so the caller can try fallbacks if the latest is corrupt.
-    fn find_snapshots_newest_first(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut snapshots: Vec<std::path::PathBuf> = match std::fs::read_dir(dir) {
-            Ok(entries) => entries
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| n.starts_with("snapshot-") && n.ends_with(".bin"))
-                        .unwrap_or(false)
-                })
-                .collect(),
-            Err(_) => return Vec::new(),
-        };
+    fn find_snapshots_newest_first(
+        dir: &std::path::Path,
+    ) -> std::io::Result<Vec<std::path::PathBuf>> {
+        let mut snapshots = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if (path.file_name().and_then(|n| n.to_str()))
+                .is_some_and(|n| n.starts_with("snapshot-") && n.ends_with(".bin"))
+            {
+                snapshots.push(path);
+            }
+        }
 
         // Sort by name (timestamp in filename) then reverse for newest-first
         snapshots.sort();
         snapshots.reverse();
 
-        snapshots
+        Ok(snapshots)
     }
 
     /// Load a single table's snapshot from disk, as a table with the id
@@ -6874,7 +6915,7 @@ impl MVCCEngine {
                 continue;
             }
 
-            let paths = Self::find_snapshots_newest_first(&entry.path());
+            let paths = Self::find_snapshots_newest_first(&entry.path()).unwrap_or_default();
 
             if let Some(ts) = timestamp {
                 let target = format!("snapshot-{}.bin", ts);
@@ -7369,7 +7410,18 @@ impl MVCCEngine {
             && manifest_error.is_none()
             && let Some(ref pm) = *self.persistence
         {
-            pm.publish_checkpoint(checkpoint_lsn)?;
+            // Ids from before ids are kept until this cut, whose copies carry
+            // them: the binding names it first, so an open after a crash finds
+            // which side of the publication it fell
+            let unpublished = self.unpublished_ids.lock().take();
+            if let Some(mut ids) = unpublished {
+                ids.set_cut_at(checkpoint_lsn);
+                ids.write(pm.path())?;
+                pm.publish_checkpoint(checkpoint_lsn)?;
+                table_ids::Binding::remove(pm.path())?;
+            } else {
+                pm.publish_checkpoint(checkpoint_lsn)?;
+            }
         }
 
         // Step 5: Truncate WAL BEFORE compaction.

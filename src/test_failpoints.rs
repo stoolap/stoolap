@@ -391,6 +391,23 @@ pub(crate) fn wal_swap_starting() {
 }
 
 thread_local! {
+    static OLD_WAL_REMOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when a truncation next removes a log file, before
+/// it removes the next
+pub fn after_old_wal_file_removed(hook: impl FnOnce() + 'static) {
+    OLD_WAL_REMOVED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn old_wal_file_removed() {
+    let hook = OLD_WAL_REMOVED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
     static MAINTENANCE_SCHEMA_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
@@ -4284,6 +4301,7 @@ pub fn reset_all() {
     VERSION_ROOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAL_SYNC_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAL_SWAP_HOOK.with(|slot| *slot.borrow_mut() = None);
+    OLD_WAL_REMOVED_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAL_SWAPPED_HOOK.with(|slot| *slot.borrow_mut() = None);
     RECORD_BUFFERED_HOOK.with(|slot| *slot.borrow_mut() = None);
     FAILURE_CLEANUP_HOOK.with(|slot| *slot.borrow_mut() = None);

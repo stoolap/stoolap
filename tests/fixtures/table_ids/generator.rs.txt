@@ -169,6 +169,27 @@ fn main() {
     run(&db, &["PRAGMA CHECKPOINT"]);
     db.close().unwrap();
 
+    let dir = work.join("rotated_after_cut");
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600&wal_max_size=2048",
+        dir.display()
+    ))
+    .unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+            "PRAGMA CHECKPOINT",
+            "CREATE TABLE c (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO c SELECT value, value FROM generate_series(1, 50)",
+            "INSERT INTO c SELECT value, value FROM generate_series(51, 100)",
+            "INSERT INTO a SELECT value, value FROM generate_series(101, 150)",
+        ],
+    );
+    crash_image(&dir, &out.join("rotated_after_cut"));
+    db.close().unwrap();
+
     std::fs::remove_dir_all(&work).unwrap();
     let _ = std::fs::remove_file(out.join("sealed_before_ids/db.lock"));
 }

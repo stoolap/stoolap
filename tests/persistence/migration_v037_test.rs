@@ -1645,3 +1645,64 @@ fn test_migration_v037_files_of_an_interrupted_migration_that_stay_fail_the_open
     let db = Database::open(&dsn).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
     assert_v037_rows(&db);
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn test_migration_v037_a_crash_in_the_checkpoint_after_its_cut_keeps_the_migrated_rows() {
+    use stoolap::test_failpoints::{self, FailpointGuard};
+
+    let _failpoints = FailpointGuard::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_dir = tmp.path().join("db");
+    let image = tmp.path().join("image");
+    copy_v037db(&db_dir);
+    // A snapshot that does not read keeps snapshots/ past the cut
+    for entry in std::fs::read_dir(db_dir.join("snapshots/documents")).unwrap() {
+        std::fs::write(entry.unwrap().path(), b"not a snapshot").unwrap();
+    }
+    let (from, to) = (db_dir.clone(), image.clone());
+    test_failpoints::after_checkpoint_manifests_persisted(move || {
+        test_failpoints::after_checkpoint_manifests_persisted(move || {
+            copy_dir_recursive(&from, &to)
+        })
+    });
+    let db = Database::open(&format!("file://{}", db_dir.display())).unwrap();
+    db.close().unwrap();
+    assert!(image.exists(), "the open ran no second checkpoint");
+
+    let db = Database::open(&format!("file://{}", image.display()))
+        .unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_v037_rows(&db);
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM events"), 53);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_migration_v037_a_snapshot_directory_that_cannot_be_listed_fails_the_open() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_dir = tmp.path().join("db");
+    copy_v037db(&db_dir);
+    let documents = db_dir.join("snapshots/documents");
+    std::fs::set_permissions(&documents, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&documents).is_ok() {
+        // Permissions do not hold this user back
+        std::fs::set_permissions(&documents, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let dsn = format!("file://{}", db_dir.display());
+    let hidden = Database::open(&dsn);
+    std::fs::set_permissions(&documents, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        hidden.is_err(),
+        "the open went on without the snapshots of documents"
+    );
+    drop(hidden);
+    assert!(documents.exists());
+
+    let db = Database::open(&dsn).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM documents"), 8);
+    assert_v037_rows(&db);
+}

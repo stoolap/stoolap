@@ -8,15 +8,17 @@ checkout of its build and run as
 
     cargo run --features test-failpoints --example table_ids_fixture -- <out>
 
-- generator.rs.txt, commit f2257625: fixtures 1 to 4, 6 to 8 and 10.
-- generator_v0_5_1.rs.txt, release v0.5.1: fixtures 5 and 11.
+- generator.rs.txt, commit f2257625: fixtures 1 to 4, 6 to 8, 10 and 14.
+- generator_v0_5_1.rs.txt, release v0.5.1: fixtures 5, 11 and 13.
 - generator_v0_4_2.rs.txt, release v0.4.2, without the feature and with an
   attempt number after <out>: fixture 9. Its writer thread races the
   checkpoint, so it was run until the log held a row of a copied table
   between two catalog copies; attempt 2 of a run did.
+- generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixture 12.
 
-db.lock files were left out. Every database is opened with
-checkpoint_interval=3600, so no background checkpoint runs.
+db.lock files were left out. Every database but fixture 12 is opened with
+checkpoint_interval=3600, so no background checkpoint runs; v0.3.7 has no
+checkpoint, and its generator writes no snapshot but the one it asks for.
 
 1. sealed_before_ids: table s (id INTEGER PRIMARY KEY, n INTEGER), rows
    (1, 1) to (100, 100) sealed by a checkpoint, then closed. Its files are
@@ -74,3 +76,20 @@ checkpoint_interval=3600, so no background checkpoint runs.
     a's manifest without a boundary. A crash image taken during a second
     checkpoint of v0.5.1, after it published its boundary and before it
     wrote any manifest: the boundary lies past the rows of a's volumes.
+
+12. snapshot_at_the_log_end: tables a (id INTEGER PRIMARY KEY, n INTEGER,
+    rows 1 to 100) and b (rows 1 to 50), no other index, then a snapshot of
+    v0.3.7 and a close. The snapshot's LSN is the log's last record and the
+    published checkpoint, so a migration's cut takes that boundary again.
+
+13. straddled_then_unbounded: table a, rows 1 to 100 and then 101 to 150,
+    each sealed by a checkpoint of v0.5.1 that cut the log; table b created
+    after, rows 1 to 50, then (1000, 1000) while a snapshot reader was open,
+    so a checkpoint sealed rows 1 to 50 and wrote b's manifest without a
+    boundary; a crash image taken then. The oldest log file starts with rows
+    of a and holds a's catalog copy after them, past the first cut.
+
+14. rotated_after_cut: table a, rows 1 to 100 sealed by a checkpoint, then
+    with wal_max_size=2048 a table c created with rows 1 to 50 and 51 to 100
+    and rows 101 to 150 into a, and a crash image taken. The log rotated
+    between them: c is created in the oldest file and gets rows in the next.

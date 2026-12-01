@@ -58,16 +58,10 @@ pub(super) fn needs_owners(named: &[NamedDir], log_start: u64) -> bool {
     named.iter().any(|dir| dir.holds_rows_beyond(log_start))
 }
 
-/// The LSN a replay of a log whose records lie above `log_start` must start
-/// after, for one asked to start after `from_lsn`: the rows of a directory
-/// without a boundary are in the log, but may lie before a boundary another
-/// checkpoint published
-pub(super) fn replay_covering(named: &[NamedDir], from_lsn: u64, log_start: u64) -> u64 {
-    if (named.iter()).any(|dir| dir.checkpoint_lsn == 0 && dir.holds_volumes) {
-        from_lsn.min(log_start)
-    } else {
-        from_lsn
-    }
+/// The directories without a boundary that list volumes: the rows they hold
+/// are in the log, from the record that created their table on
+fn unbounded_with_volumes(named: &[NamedDir]) -> impl Iterator<Item = &NamedDir> {
+    (named.iter()).filter(|dir| dir.checkpoint_lsn == 0 && dir.holds_volumes)
 }
 
 /// Where a table from before ids comes from, keyed so a later open finds
@@ -92,6 +86,9 @@ pub(super) struct Binding {
     /// The LSN the replay that gave them started after: a later open
     /// finds the records the ids are keyed by only from there
     replay_from: Option<u64>,
+    /// The boundary of the cut carrying the ids; once it is the published
+    /// one, the log before it may be gone and the ids are no longer needed
+    cut_at: Option<u64>,
 }
 
 /// A table the log names, from the first record that does
@@ -105,6 +102,8 @@ struct LoggedTable {
     dropped_at: Option<u64>,
     /// Created by a record without an id, None until a record says
     before_ids: Option<bool>,
+    /// The LSN of its first row record
+    first_row: Option<u64>,
     /// Each name it took, from the LSN it took it at; 0 for its name
     /// before the log's records
     names: Vec<(u64, String)>,
@@ -157,6 +156,17 @@ impl Binding {
         self.replay_from = Some(lsn);
     }
 
+    /// Whether the cut that carries the ids is the published boundary
+    pub(super) fn cut_published(&self, published: u64) -> bool {
+        self.cut_at.is_some_and(|lsn| lsn == published)
+    }
+
+    /// Names the boundary of the cut about to carry the ids, written once
+    /// every manifest holds it and before it is published
+    pub(super) fn set_cut_at(&mut self, lsn: u64) {
+        self.cut_at = Some(lsn);
+    }
+
     /// The id of the table a record at `lsn` creates
     pub(super) fn id_created_at(&self, lsn: u64) -> Option<TableId> {
         self.tables.iter().find_map(|(source, id)| match source {
@@ -187,7 +197,7 @@ impl Binding {
         .collect();
         Self {
             tables,
-            replay_from: None,
+            ..Self::default()
         }
     }
 
@@ -240,6 +250,8 @@ impl Binding {
         };
         let replay_from = u64::from_le_bytes(take(8)?.try_into().map_err(|_| corrupt())?);
         let replay_from = (replay_from != u64::MAX).then_some(replay_from);
+        let cut_at = u64::from_le_bytes(take(8)?.try_into().map_err(|_| corrupt())?);
+        let cut_at = (cut_at != 0).then_some(cut_at);
         let count = u32::from_le_bytes(take(4)?.try_into().map_err(|_| corrupt())?);
         let mut tables = Vec::with_capacity(count as usize);
         for _ in 0..count {
@@ -273,6 +285,7 @@ impl Binding {
         Ok(Some(Self {
             tables,
             replay_from,
+            cut_at,
         }))
     }
 
@@ -281,6 +294,7 @@ impl Binding {
     pub(super) fn write(&self, db_dir: &Path) -> Result<()> {
         let mut bytes = BINDING_MAGIC.to_vec();
         bytes.extend_from_slice(&self.replay_from.unwrap_or(u64::MAX).to_le_bytes());
+        bytes.extend_from_slice(&self.cut_at.unwrap_or(0).to_le_bytes());
         bytes.extend_from_slice(&(self.tables.len() as u32).to_le_bytes());
         for (source, id) in &self.tables {
             let (kind, lsn, name) = match source {
@@ -398,6 +412,7 @@ impl Catalog {
             record: None,
             dropped_at: None,
             before_ids: None,
+            first_row: None,
             names: vec![(0, name.to_string())],
         });
         self.live.insert(name.to_string(), self.tables.len() - 1);
@@ -424,18 +439,45 @@ impl Catalog {
 }
 
 impl MVCCEngine {
-    /// The table from before ids each directory of `named` belongs to, read
-    /// from the log the replay reads, records above `from_lsn`, before any
-    /// file moves; `log_start` is the LSN the log's oldest file follows.
-    /// A directory belongs to a table that may have lived at its manifest's
-    /// boundary and was called by the written name since
-    pub(super) fn bind_named_dirs(
+    /// The LSN a replay asked to start after `from_lsn` starts after. The
+    /// rows of a directory without a boundary are in the log, possibly
+    /// before a boundary another checkpoint published; the replay then
+    /// starts at the latest point before its table's first row whose tables
+    /// the log knows: one of `boundaries`, or 0 for a log from its start
+    pub(super) fn replay_covering(
         &self,
         pm: &PersistenceManager,
+        named: &[NamedDir],
+        boundaries: &[u64],
         from_lsn: u64,
         log_start: u64,
-        named: &[NamedDir],
-    ) -> Result<Binding> {
+    ) -> Result<u64> {
+        if unbounded_with_volumes(named).next().is_none() {
+            return Ok(from_lsn);
+        }
+        let log = self.read_catalog(pm, 0)?;
+        let mut start = from_lsn;
+        for dir in unbounded_with_volumes(named) {
+            let Some(first_row) = (log.tables.iter())
+                .filter(|table| table.dropped_at.is_none() && table.last_name() == dir.dir)
+                .find_map(|table| table.first_row)
+            else {
+                continue;
+            };
+            // With none, its rows lie before a cut that sealed or deleted them
+            if let Some(below) = (boundaries.iter().copied())
+                .chain((log_start == 0).then_some(0))
+                .filter(|&lsn| lsn < first_row)
+                .max()
+            {
+                start = start.min(below);
+            }
+        }
+        Ok(start)
+    }
+
+    /// The tables the log's records after `from_lsn` tell
+    fn read_catalog(&self, pm: &PersistenceManager, from_lsn: u64) -> Result<Catalog> {
         let mut log = Catalog::default();
         pm.replay_two_phase_after(from_lsn, |entry| {
             let name = entry.table_name.to_lowercase();
@@ -457,6 +499,7 @@ impl MVCCEngine {
                                 record: Some(entry.lsn),
                                 dropped_at: None,
                                 before_ids,
+                                first_row: None,
                                 names: vec![(entry.lsn, name)],
                             });
                         }
@@ -476,10 +519,11 @@ impl MVCCEngine {
                         log.live.insert(new, at);
                     }
                 }
-                WALOperationType::Insert
-                | WALOperationType::Update
-                | WALOperationType::Delete
-                | WALOperationType::TruncateTable
+                WALOperationType::Insert | WALOperationType::Update | WALOperationType::Delete => {
+                    let at = log.named(&name);
+                    log.tables[at].first_row.get_or_insert(entry.lsn);
+                }
+                WALOperationType::TruncateTable
                 | WALOperationType::AlterTable
                 | WALOperationType::CreateIndex
                 | WALOperationType::DropIndex => {
@@ -489,7 +533,22 @@ impl MVCCEngine {
             }
             Ok(())
         })?;
+        Ok(log)
+    }
 
+    /// The table from before ids each directory of `named` belongs to, read
+    /// from the log the replay reads, records above `from_lsn`, before any
+    /// file moves; `log_start` is the LSN the log's oldest file follows.
+    /// A directory belongs to a table that may have lived at its manifest's
+    /// boundary and was called by the written name since
+    pub(super) fn bind_named_dirs(
+        &self,
+        pm: &PersistenceManager,
+        from_lsn: u64,
+        log_start: u64,
+        named: &[NamedDir],
+    ) -> Result<Binding> {
+        let log = self.read_catalog(pm, from_lsn)?;
         let mut owned: KeyMap<usize, &NamedDir> = KeyMap::default();
         let mut binding = Binding::default();
         for dir in named.iter().filter(|dir| dir.checkpoint_lsn > 0) {

@@ -552,3 +552,60 @@ fn rows_sealed_without_a_boundary_before_a_published_one_keep() {
         "after reopening"
     );
 }
+
+#[test]
+fn a_table_sealed_without_a_boundary_after_a_straddled_cut_opens_with_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = series(1, 50);
+    b.push((1000, 1000));
+    let db = open_fixture("straddled_then_unbounded", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 150));
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), b);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_snapshot_migration_that_crashed_between_manifests_of_a_cut_at_the_old_boundary_migrates_again()
+{
+    use stoolap::test_failpoints;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("snapshot_at_the_log_end", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    test_failpoints::after_checkpoint_managers_taken(move || {
+        test_failpoints::after_manifest_captured(move || {
+            test_failpoints::after_manifest_captured(move || crash_image(&from, &to))
+        })
+    });
+    let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    db.close().unwrap();
+    assert!(image.join("snapshots").exists(), "no crash image taken");
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_open_that_crashed_while_its_cut_removed_log_files_replays_from_the_cut() {
+    use stoolap::test_failpoints;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("rotated_after_cut", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    test_failpoints::after_checkpoint_manifests_persisted(move || {
+        test_failpoints::after_old_wal_file_removed(move || crash_image(&from, &to))
+    });
+    let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    db.close().unwrap();
+    assert!(image.exists(), "the cut removed no log file");
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 150));
+    assert_eq!(rows(&db, "SELECT id, n FROM c ORDER BY id"), series(1, 100));
+}
