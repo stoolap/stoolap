@@ -41,6 +41,7 @@ mod registered_function_test;
 mod scalar_function_test;
 mod scalar_functions_extended_test;
 mod string_boundary_test;
+mod table_function_close_test;
 mod text_form_rule_test;
 mod time_functions_test;
 mod time_trunc_rounding_rule_test;

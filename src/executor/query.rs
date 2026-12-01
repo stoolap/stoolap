@@ -776,7 +776,8 @@ use crate::storage::volume::side_index::{resolve_known, Domain, Resolved};
 /// the row the one before it left, and charged against the deadline
 struct FunctionRows {
     columns: Vec<String>,
-    made: Box<dyn crate::functions::tvf::TvfRows>,
+    /// None once the result is closed
+    made: Option<Box<dyn crate::functions::tvf::TvfRows>>,
     row: Row,
     deadline: Deadline,
     unpaid: usize,
@@ -791,7 +792,7 @@ impl FunctionRows {
     ) -> Self {
         Self {
             columns,
-            made,
+            made: Some(made),
             row: Row::new(),
             deadline,
             unpaid: 0,
@@ -806,9 +807,12 @@ impl QueryResult for FunctionRows {
     }
 
     fn next(&mut self) -> bool {
+        let Some(made) = self.made.as_mut() else {
+            return false;
+        };
         let next = (self.deadline)
             .charge_one(DeadlineSite::Tvf, &mut self.unpaid)
-            .and_then(|()| self.made.next_into(&mut self.row));
+            .and_then(|()| made.next_into(&mut self.row));
         match next {
             Ok(made) => {
                 #[cfg(feature = "test-failpoints")]
@@ -828,6 +832,11 @@ impl QueryResult for FunctionRows {
 
     fn take_row(&mut self) -> Row {
         std::mem::take(&mut self.row)
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.made = None;
+        Ok(())
     }
 
     fn last_error(&mut self) -> Option<Error> {
