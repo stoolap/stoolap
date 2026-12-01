@@ -92,20 +92,12 @@ pub fn cluster_order(schema: &Schema, a: &(i64, Row), b: &(i64, Row)) -> Orderin
 fn seal_chunk(
     schema: &Schema,
     rows: &[(i64, Row)],
-    volume_dir: &std::path::Path,
-    table_name: &str,
+    table_dir: &std::path::Path,
     compress: bool,
     unique_sets: &[Vec<usize>],
 ) -> Result<(Arc<FrozenVolume>, std::path::PathBuf, u64)> {
     let volume_id = io::next_volume_id();
-    let mut writer = VolumeFileWriter::new(
-        volume_dir,
-        table_name,
-        volume_id,
-        schema,
-        rows.len(),
-        compress,
-    )?;
+    let mut writer = VolumeFileWriter::new(table_dir, volume_id, schema, rows.len(), compress)?;
     // A clustered table's rows arrive in key order, which the caller decided
     if !schema.cluster_key.is_empty() {
         writer.allow_any_row_order();
@@ -129,8 +121,7 @@ fn seal_chunk(
 pub fn seal_and_persist_multi(
     schema: &Schema,
     rows: &[(i64, Row)],
-    volume_dir: &std::path::Path,
-    table_name: &str,
+    table_dir: &std::path::Path,
     compress: bool,
     target_rows: usize,
     unique_sets: &[Vec<usize>],
@@ -145,7 +136,7 @@ pub fn seal_and_persist_multi(
 
     let mut results = Vec::new();
     for chunk in rows.chunks(chunk_size) {
-        let sealed = seal_chunk(schema, chunk, volume_dir, table_name, compress, unique_sets);
+        let sealed = seal_chunk(schema, chunk, table_dir, compress, unique_sets);
         match sealed {
             Ok(entry) => results.push(entry),
             Err(e) => {
@@ -243,9 +234,8 @@ mod tests {
             ),
         ];
 
-        let vol_dir = dir.path().join("volumes");
-        let mut sealed =
-            seal_and_persist_multi(&schema, &rows, &vol_dir, "test_table", true, 0, &[]).unwrap();
+        let table_dir = dir.path().join("volumes").join("test_table");
+        let mut sealed = seal_and_persist_multi(&schema, &rows, &table_dir, true, 0, &[]).unwrap();
         let (volume, path, _vol_id) = sealed.pop().unwrap();
 
         assert_eq!(volume.meta.row_count, 2);

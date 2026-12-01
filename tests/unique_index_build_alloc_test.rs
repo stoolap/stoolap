@@ -67,7 +67,7 @@ fn second_group_allocations(width: usize, indexed: bool) -> usize {
     let none = vec![false; rows];
     let all = vec![true; rows];
     let dir = tempfile::tempdir().unwrap();
-    let mut writer = VolumeFileWriter::new(dir.path(), "t", 1, &schema, rows, false).unwrap();
+    let mut writer = VolumeFileWriter::new(&dir.path().join("t"), 1, &schema, rows, false).unwrap();
     if indexed {
         writer.index_unique_sets(vec![(1..=width).collect()]);
     }

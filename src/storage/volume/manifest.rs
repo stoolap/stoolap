@@ -2459,13 +2459,16 @@ impl SegmentManager {
         (bounds, segs, ts)
     }
 
+    /// The directory of the table's files, None for a memory-only database
+    pub fn table_dir(&self) -> Option<PathBuf> {
+        let dir = self.volume_dir.as_ref()?;
+        Some(dir.join(self.table_name.read().as_str()))
+    }
+
     /// Resolve a file owner while table renames are excluded.
     pub(crate) fn file_of(&self, seg_id: u64) -> Option<Arc<super::writer::VolumeFile>> {
-        let dir = self.volume_dir.as_ref()?;
         let _reload = self.reloading.lock();
-        let path = dir
-            .join(self.table_name.read().as_str())
-            .join(format!("vol_{:016x}.vol", seg_id));
+        let path = self.table_dir()?.join(format!("vol_{:016x}.vol", seg_id));
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::volume_file_path_resolved();
         Some(super::writer::VolumeFile::shared(&path))
@@ -4498,12 +4501,10 @@ impl SegmentManager {
         let _persisting = self.persisting.lock();
         self.retired
             .store(true, std::sync::atomic::Ordering::Release);
-        let Some(ref vol_dir) = self.volume_dir else {
+        let Some(table_dir) = self.table_dir() else {
             return Ok(());
         };
-        let path = vol_dir
-            .join(self.table_name().as_str())
-            .join("manifest.bin");
+        let path = table_dir.join("manifest.bin");
         match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(
                 crate::core::Error::internal(format!("failed to remove {:?}: {}", path, e)),
@@ -5018,18 +5019,17 @@ impl SegmentManager {
                 if let Some(owner) = owner {
                     return owner.load();
                 }
-                let vol_dir =
-                    self.volume_dir
-                        .as_ref()
-                        .ok_or_else(|| crate::core::Error::Internal {
-                            message: format!(
+                let table_dir = self
+                    .table_dir()
+                    .ok_or_else(|| crate::core::Error::Internal {
+                        message: format!(
                             "table '{}': cold segment {} has no volume directory to reload from",
                             self.table_name.read(),
                             seg_id
                         ),
-                        })?;
+                    })?;
                 let filename = format!("vol_{:016x}.vol", seg_id);
-                let full_path = vol_dir.join(self.table_name.read().as_str()).join(filename);
+                let full_path = table_dir.join(filename);
                 super::writer::VolumeFile::shared(&full_path).load()
             }
         }

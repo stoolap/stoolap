@@ -105,8 +105,13 @@ pub fn write_volume_to_disk(
     }
     let schema = schema.build();
     let rows = volume.meta.row_count;
-    let mut writer =
-        super::output::VolumeFileWriter::new(dir, table_name, volume_id, &schema, rows, true)?;
+    let mut writer = super::output::VolumeFileWriter::new(
+        &dir.join(table_name),
+        volume_id,
+        &schema,
+        rows,
+        true,
+    )?;
     writer.allow_any_row_order();
     let ids = volume.row_ids()?;
     for (idx, row_id) in ids.iter().enumerate() {
@@ -839,10 +844,9 @@ fn verify_v5(
     Ok(blocks)
 }
 
-/// List all volume files for a table, sorted by volume ID (oldest first).
-pub fn list_volumes(dir: &Path, table_name: &str) -> Vec<PathBuf> {
-    let table_dir = dir.join(table_name);
-    let mut volumes: Vec<PathBuf> = match std::fs::read_dir(&table_dir) {
+/// List all volume files in a table's directory, sorted by volume ID (oldest first).
+pub fn list_volumes(table_dir: &Path) -> Vec<PathBuf> {
+    let mut volumes: Vec<PathBuf> = match std::fs::read_dir(table_dir) {
         Ok(entries) => entries
             .filter_map(|e| e.ok())
             .map(|e| e.path())
@@ -859,13 +863,12 @@ pub fn list_volumes(dir: &Path, table_name: &str) -> Vec<PathBuf> {
     volumes
 }
 
-/// Delete all volumes for a table, and the side files beside them.
-pub fn delete_all_volumes(dir: &Path, table_name: &str) -> Result<()> {
-    let paths = list_volumes(dir, table_name);
-    let table_dir = dir.join(table_name);
+/// Delete all volumes in a table's directory, and the side files beside them.
+pub fn delete_all_volumes(table_dir: &Path) -> Result<()> {
+    let paths = list_volumes(table_dir);
     // The side files, of every generation, read once; those whose volume
     // is already gone go the same way
-    let sides = super::secondary::SideFiles::in_dir(&table_dir);
+    let sides = super::secondary::SideFiles::in_dir(table_dir);
     for path in paths {
         super::writer::VolumeFile::retire_path(&path).map_err(|e| {
             crate::core::Error::internal(format!("failed to delete volume {:?}: {}", path, e))
@@ -873,7 +876,7 @@ pub fn delete_all_volumes(dir: &Path, table_name: &str) -> Result<()> {
     }
     sides.retire_all();
     // Remove the table directory if empty
-    let _ = std::fs::remove_dir(&table_dir); // OK if not empty
+    let _ = std::fs::remove_dir(table_dir); // OK if not empty
     Ok(())
 }
 
@@ -993,7 +996,7 @@ mod tests {
             write_volume_to_disk(dir.path(), "my_table", i as u64, &vol).unwrap();
         }
 
-        let paths = list_volumes(dir.path(), "my_table");
+        let paths = list_volumes(&dir.path().join("my_table"));
         assert_eq!(paths.len(), 3);
     }
 
@@ -1009,9 +1012,10 @@ mod tests {
         let vol = builder.finish().unwrap();
         write_volume_to_disk(dir.path(), "t", 1, &vol).unwrap();
 
-        assert_eq!(list_volumes(dir.path(), "t").len(), 1);
-        delete_all_volumes(dir.path(), "t").unwrap();
-        assert_eq!(list_volumes(dir.path(), "t").len(), 0);
+        let table_dir = dir.path().join("t");
+        assert_eq!(list_volumes(&table_dir).len(), 1);
+        delete_all_volumes(&table_dir).unwrap();
+        assert_eq!(list_volumes(&table_dir).len(), 0);
     }
 
     #[test]
