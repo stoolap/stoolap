@@ -91,14 +91,16 @@ fn a_column_this_build_made_a_timestamp_is_cast_again_without_a_leap_second() {
     let dir = tempfile::tempdir().unwrap();
     let live = dir.path().join("live");
     let db = Database::open(&format!("file://{}", live.display())).unwrap();
+    // The checkpoint seals row 1 of t; every change after it is in the log
+    // alone, so the copy casts a's column again
     for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+        "PRAGMA CHECKPOINT",
         "CREATE TABLE a (id INTEGER PRIMARY KEY, s TEXT)",
         "INSERT INTO a VALUES (1, '2016-12-31 23:59:60.5')",
         "ALTER TABLE a MODIFY COLUMN s TIMESTAMP",
         "ALTER TABLE a MODIFY COLUMN s TEXT",
-        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
-        "INSERT INTO t VALUES (1)",
-        "PRAGMA CHECKPOINT",
         "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2016-12-31 23:59:60.5'",
         "ALTER TABLE t MODIFY COLUMN ts TIMESTAMP NOT NULL",
         "ALTER TABLE t MODIFY COLUMN ts TEXT",
