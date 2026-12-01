@@ -19,6 +19,7 @@
 
 use std::path::Path;
 
+use stoolap::storage::volume::manifest::{table_dir_named, TableManifest};
 use stoolap::Database;
 
 fn dsn(dir: &Path) -> String {
@@ -121,7 +122,9 @@ fn a_crash_between_two_tables_manifests_of_a_cutting_checkpoint_keeps_both_table
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     drop((db, reader));
     // The crash came after a's manifest and before b's
-    let manifest = |root: &Path| root.join("volumes").join("b").join("manifest.bin");
+    let b = table_dir_named(&before.join("volumes"), "b").unwrap();
+    let b = b.file_name().unwrap();
+    let manifest = |root: &Path| root.join("volumes").join(b).join("manifest.bin");
     std::fs::copy(manifest(&before), manifest(&image)).unwrap();
     let db = Database::open(&dsn(&image)).unwrap();
     let rows = |table: &str| -> i64 {
@@ -152,7 +155,7 @@ fn a_lost_checkpoint_meta_leaves_the_replay_at_the_manifests_boundary() {
 }
 
 #[test]
-fn a_lost_checkpoint_meta_beside_a_table_without_a_manifest_keeps_every_table() {
+fn a_lost_checkpoint_meta_beside_a_table_without_a_boundary_keeps_every_table() {
     let dir = tempfile::tempdir().unwrap();
     let db_dir = dir.path().join("db");
     let image = dir.path().join("image");
@@ -170,12 +173,12 @@ fn a_lost_checkpoint_meta_beside_a_table_without_a_manifest_keeps_every_table() 
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     db.execute("UPDATE t SET n = 20 WHERE id = 2", ()).unwrap();
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    // A COPY into a new table leaves its directory without a manifest
+    // A COPY into a new table leaves its manifest without a log boundary
     db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, n INTEGER)", ())
         .unwrap();
     db.execute(&format!("COPY u FROM '{}'", csv.display()), ())
         .unwrap();
-    assert!(image_has_no_manifest(&db_dir, "u"));
+    assert!(image_has_no_boundary(&db_dir, "u"));
     crash_image(&db_dir, &image);
     drop(db);
     std::fs::remove_file(image.join("wal").join("checkpoint.meta")).unwrap();
@@ -185,7 +188,8 @@ fn a_lost_checkpoint_meta_beside_a_table_without_a_manifest_keeps_every_table() 
     assert_eq!((n, rows), (20, 65_536));
 }
 
-fn image_has_no_manifest(db_dir: &Path, table: &str) -> bool {
-    let table_dir = db_dir.join("volumes").join(table);
-    table_dir.is_dir() && !table_dir.join("manifest.bin").exists()
+fn image_has_no_boundary(db_dir: &Path, table: &str) -> bool {
+    let table_dir = table_dir_named(&db_dir.join("volumes"), table).unwrap();
+    let stored = TableManifest::read_from_disk(&table_dir.join("manifest.bin")).unwrap();
+    stored.manifest.checkpoint_lsn == 0
 }

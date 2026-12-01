@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use stoolap::storage::traits::Engine;
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::test_failpoints::{self as fp, FailpointGuard};
 use stoolap::Database;
 
@@ -80,7 +81,10 @@ fn crash_image(from: &Path, to: &Path) {
 
 /// The volume files of table `t`
 fn volume_files(dir: &Path) -> BTreeSet<PathBuf> {
-    match std::fs::read_dir(dir.join("volumes/t")) {
+    let Some(table_dir) = table_dir_named(&dir.join("volumes"), "t") else {
+        return BTreeSet::new();
+    };
+    match std::fs::read_dir(table_dir) {
         Ok(entries) => entries
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "vol"))

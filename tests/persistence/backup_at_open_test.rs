@@ -95,8 +95,10 @@ fn a_table_named_like_a_backup_file_opens_a_database_from_before_volumes() {
             .unwrap();
         db.execute("PRAGMA SNAPSHOT", ()).unwrap();
         db.close().unwrap();
-        // The shape a build before volumes left: table snapshots, no backup files
+        // The shape a build before volumes left: table snapshots, no backup
+        // files, and no log record carrying a table id
         std::fs::remove_dir_all(dir.path().join("volumes")).unwrap();
+        std::fs::remove_dir_all(dir.path().join("wal")).unwrap();
         for entry in std::fs::read_dir(dir.path().join("snapshots")).unwrap() {
             let entry = entry.unwrap();
             let file = entry.file_name().into_string().unwrap();

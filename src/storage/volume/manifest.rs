@@ -253,7 +253,9 @@ impl ColdSnapshot {
 
 // Manifest file magic: "STMF" (SToolap ManiFest)
 const MANIFEST_MAGIC: [u8; 4] = *b"STMF";
-const MANIFEST_VERSION: u32 = 8;
+const MANIFEST_VERSION: u32 = 9;
+/// The last version without the table's id, still read
+const MANIFEST_VERSION_V8: u32 = 8;
 /// The last version without file identities and with a CRC-32 IEEE, still read
 const MANIFEST_VERSION_V7: u32 = 7;
 /// The last version without dead copies, still read
@@ -266,10 +268,48 @@ const SEGMENT_ENTRY_V8: usize = SEGMENT_FIELDS_V7 + 24;
 
 /// The manifest's checksum: CRC-32C from V8, CRC-32 IEEE before
 fn manifest_crc(version: u32, payload: &[u8]) -> u32 {
-    if version >= MANIFEST_VERSION {
+    if version >= MANIFEST_VERSION_V8 {
         crc32c::crc32c(payload)
     } else {
         crc32fast::hash(payload)
+    }
+}
+
+/// A table's identity, given once when the table is created; its files
+/// live in the directory named after it, whatever the table is called
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TableId(std::num::NonZeroU128);
+
+impl TableId {
+    /// A new random id
+    pub fn generate() -> Self {
+        let bits = std::num::NonZeroU128::new(rand::random::<u128>());
+        Self(bits.unwrap_or(std::num::NonZeroU128::MIN))
+    }
+
+    /// The id with these bits, None for zero
+    pub fn from_bits(bits: u128) -> Option<Self> {
+        std::num::NonZeroU128::new(bits).map(Self)
+    }
+
+    pub fn to_bits(self) -> u128 {
+        self.0.get()
+    }
+
+    /// The id a directory name spells, as `Display` writes it
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.len() != 32 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        u128::from_str_radix(name, 16)
+            .ok()
+            .and_then(Self::from_bits)
+    }
+}
+
+impl std::fmt::Display for TableId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", self.0.get())
     }
 }
 
@@ -306,6 +346,9 @@ pub struct SegmentMeta {
 pub struct TableManifest {
     /// Table name.
     pub table_name: SmartString,
+    /// The table's id (V9); None for a table created before ids, whose
+    /// directory is named after the table
+    pub table_id: Option<TableId>,
     /// Live segments (ordered by segment_id, oldest first).
     pub segments: Vec<SegmentMeta>,
     /// Next segment ID to assign.
@@ -335,6 +378,7 @@ impl TableManifest {
     pub fn new(table_name: &str) -> Self {
         Self {
             table_name: SmartString::from(table_name),
+            table_id: None,
             segments: Vec::new(),
             next_segment_id: 1,
             checkpoint_lsn: 0,
@@ -380,6 +424,7 @@ impl TableManifest {
         let name_bytes = self.table_name.as_bytes();
         buf.write_all(&(name_bytes.len() as u32).to_le_bytes())?;
         buf.write_all(name_bytes)?;
+        buf.write_all(&self.table_id.map_or(0, TableId::to_bits).to_le_bytes())?;
 
         // Segments
         buf.write_all(&(self.segments.len() as u32).to_le_bytes())?;
@@ -519,6 +564,18 @@ impl TableManifest {
         let table_name = std::str::from_utf8(&data[pos..pos + name_len])
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         pos += name_len;
+        let table_id = if version >= MANIFEST_VERSION {
+            let bytes = data.get(pos..pos + 16).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "manifest truncated at table id")
+            })?;
+            pos += 16;
+            bytes
+                .try_into()
+                .ok()
+                .and_then(|bytes| TableId::from_bits(u128::from_le_bytes(bytes)))
+        } else {
+            None
+        };
 
         // Segments: fixed fields, from V8 behind their own length, then the
         // variable-length path
@@ -526,7 +583,7 @@ impl TableManifest {
         let mut segments = Vec::with_capacity(seg_count);
         let mut identities = KeyMap::default();
         for _ in 0..seg_count {
-            let entry = if version >= MANIFEST_VERSION {
+            let entry = if version >= MANIFEST_VERSION_V8 {
                 read_u32(data, &mut pos)? as usize
             } else {
                 SEGMENT_FIELDS_V7
@@ -708,6 +765,7 @@ impl TableManifest {
         Ok(StoredManifest {
             manifest: Self {
                 table_name: SmartString::from(table_name),
+                table_id,
                 segments,
                 next_segment_id,
                 checkpoint_lsn,
@@ -782,6 +840,27 @@ impl TableManifest {
 pub struct StoredManifest {
     pub manifest: TableManifest,
     pub tombstones: Vec<(i64, u64)>,
+}
+
+/// Makes the entries of directory `path` durable; Windows flushes them
+/// with the files and opens no directory for a sync
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    std::fs::File::open(path)?.sync_all()?;
+    #[cfg(windows)]
+    let _ = path;
+    Ok(())
+}
+
+/// The directory under `volume_dir` whose manifest is of table
+/// `table_name`, as the manifest was last written: a table created with an
+/// id keeps its files under the id, not its name
+pub fn table_dir_named(volume_dir: &Path, table_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(volume_dir).ok()?;
+    entries.flatten().map(|entry| entry.path()).find(|dir| {
+        TableManifest::read_from_disk(&dir.join("manifest.bin"))
+            .is_ok_and(|stored| stored.manifest.table_name.eq_ignore_ascii_case(table_name))
+    })
 }
 
 #[cfg(test)]
@@ -1979,6 +2058,9 @@ pub struct SegmentManager {
     /// definition; never taken back, so work prepared before one never
     /// publishes after it
     definition_epoch: std::sync::atomic::AtomicU64,
+    /// The table's id, naming its directory; None for a table created
+    /// before ids, whose directory is named after it
+    table_id: Option<TableId>,
 }
 
 impl SegmentManager {
@@ -2016,7 +2098,16 @@ impl SegmentManager {
             cleanups_open: std::sync::atomic::AtomicUsize::new(0),
             cleanups_done: std::sync::atomic::AtomicU64::new(0),
             shortcut_trusted: std::sync::atomic::AtomicBool::new(true),
+            table_id: None,
         }
+    }
+
+    /// A manager for table `table_name` created now with id `table_id`
+    pub fn with_id(table_name: &str, table_id: TableId, volume_dir: Option<PathBuf>) -> Self {
+        let mut mgr = Self::new(table_name, volume_dir);
+        mgr.table_id = Some(table_id);
+        mgr.manifest.get_mut().table_id = Some(table_id);
+        mgr
     }
 
     /// Create from a manifest loaded from disk. Its tombstone list becomes
@@ -2027,6 +2118,7 @@ impl SegmentManager {
             tombstones,
         } = stored;
         let table_name = manifest.table_name.clone();
+        let table_id = manifest.table_id;
         let tombstone_map: KeyMap<i64, u64> = tombstones.into_iter().collect();
         let trusted = tombstone_map.is_empty();
         Self {
@@ -2061,12 +2153,18 @@ impl SegmentManager {
             cleanups_open: std::sync::atomic::AtomicUsize::new(0),
             cleanups_done: std::sync::atomic::AtomicU64::new(0),
             shortcut_trusted: std::sync::atomic::AtomicBool::new(trusted),
+            table_id,
         }
     }
 
     /// Get the table name.
     pub fn table_name(&self) -> SmartString {
         self.table_name.read().clone()
+    }
+
+    /// The table's id; None for a table created before ids
+    pub fn table_id(&self) -> Option<TableId> {
+        self.table_id
     }
 
     pub(crate) fn schema_generation(&self) -> u64 {
@@ -2462,7 +2560,40 @@ impl SegmentManager {
     /// The directory of the table's files, None for a memory-only database
     pub fn table_dir(&self) -> Option<PathBuf> {
         let dir = self.volume_dir.as_ref()?;
-        Some(dir.join(self.table_name.read().as_str()))
+        Some(self.dir_in(dir, self.table_name.read().as_str()))
+    }
+
+    /// The table's directory under `volume_dir`: its id's, or `table_name`'s
+    /// for a table created before ids
+    fn dir_in(&self, volume_dir: &Path, table_name: &str) -> PathBuf {
+        match self.table_id {
+            Some(id) => volume_dir.join(id.to_string()),
+            None => volume_dir.join(table_name),
+        }
+    }
+
+    /// Makes the directory of a table created now, which no other table
+    /// had, and its empty manifest durable, with the directory's entry:
+    /// from then on a table whose record carries the id has a manifest
+    pub fn create_files(&self) -> Result<()> {
+        let (Some(volume_dir), Some(table_dir)) = (self.volume_dir.as_ref(), self.table_dir())
+        else {
+            return Ok(());
+        };
+        let fail = |what: &str, path: &Path, e: std::io::Error| {
+            crate::core::Error::internal(format!("failed to {what} {}: {e}", path.display()))
+        };
+        let new_root = !volume_dir
+            .try_exists()
+            .map_err(|e| fail("read", volume_dir, e))?;
+        std::fs::create_dir_all(volume_dir).map_err(|e| fail("create", volume_dir, e))?;
+        std::fs::create_dir(&table_dir).map_err(|e| fail("create", &table_dir, e))?;
+        self.persist_manifest_only()?;
+        sync_dir(volume_dir).map_err(|e| fail("sync", volume_dir, e))?;
+        if new_root && let Some(root) = volume_dir.parent() {
+            sync_dir(root).map_err(|e| fail("sync", root, e))?;
+        }
+        Ok(())
     }
 
     /// Resolve a file owner while table renames are excluded.
@@ -4484,7 +4615,7 @@ impl SegmentManager {
                 "failpoint: manifest write failed",
             ));
         }
-        let table_dir = vol_dir.join(manifest.table_name.as_str());
+        let table_dir = self.dir_in(vol_dir, manifest.table_name.as_str());
         std::fs::create_dir_all(&table_dir).map_err(|e| {
             crate::core::Error::internal(format!("failed to create table dir: {}", e))
         })?;
@@ -5474,6 +5605,7 @@ mod tests {
         let mut m = TableManifest::new("my_table");
         m.next_segment_id = 5;
         m.checkpoint_lsn = 42;
+        m.table_id = TableId::from_bits(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
         let tombstones: KeyMap<i64, u64> = [(10, 0), (20, 3), (30, 0)].into_iter().collect();
         m.add_segment(SegmentMeta {
             segment_id: 1,
@@ -5503,6 +5635,7 @@ mod tests {
         } = TableManifest::deserialize(&data).unwrap();
 
         assert_eq!(loaded.table_name.as_str(), "my_table");
+        assert_eq!(loaded.table_id, m.table_id);
         assert_eq!(loaded.next_segment_id, 5);
         assert_eq!(loaded.checkpoint_lsn, 42);
         assert_eq!(loaded.segments.len(), 2);
@@ -6284,7 +6417,7 @@ mod tests {
     }
 
     #[test]
-    fn a_v8_manifest_keeps_file_identities_and_its_dead_copies() {
+    fn a_manifest_keeps_file_identities_and_its_dead_copies() {
         let identity = super::super::writer::FileIdentity {
             len: 4096,
             nonce: 0x0123_4567_89ab_cdef,
@@ -6296,7 +6429,7 @@ mod tests {
         m.identities.insert(1, identity);
         m.dead_copies.insert(1, Arc::from(vec![0u32, 2]));
         let bytes = m.serialize(&KeyMap::default()).unwrap();
-        assert_eq!(&bytes[4..8], &8u32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &MANIFEST_VERSION.to_le_bytes());
         let back = TableManifest::deserialize(&bytes).unwrap().manifest;
         assert_eq!(back.identities.get(&1), Some(&identity));
         assert_eq!(back.identities.get(&2), None, "no identity was recorded");
@@ -6308,12 +6441,31 @@ mod tests {
     }
 
     #[test]
+    fn a_v8_manifest_reads_without_a_table_id() {
+        let mut m = TableManifest::new("t");
+        m.table_id = TableId::from_bits(5);
+        m.add_segment(meta_for_ids(1, &[1, 2, 3]));
+        let bytes = m.serialize(&KeyMap::default()).unwrap();
+        // The id follows the header and the name
+        let at = 4 + 4 + 8 + 8 + 4 + 1;
+        let mut v8 = bytes[..at].to_vec();
+        v8.extend_from_slice(&bytes[at + 16..bytes.len() - 4]);
+        v8[4..8].copy_from_slice(&MANIFEST_VERSION_V8.to_le_bytes());
+        let crc = crc32c::crc32c(&v8);
+        v8.extend_from_slice(&crc.to_le_bytes());
+        let back = TableManifest::deserialize(&v8).unwrap().manifest;
+        assert_eq!(back.table_id, None);
+        assert_eq!(back.segments[0].max_row_id, 3);
+    }
+
+    #[test]
     fn a_v8_entry_skips_fields_a_later_writer_appended() {
         let mut m = TableManifest::new("t");
         m.add_segment(meta_for_ids(1, &[1, 2, 3]));
         let bytes = m.serialize(&KeyMap::default()).unwrap();
-        // The entry length sits after the header, the name and the count
-        let at = 4 + 4 + 8 + 8 + 4 + 1 + 4;
+        // The entry length sits after the header, the name, the table id
+        // and the count
+        let at = 4 + 4 + 8 + 8 + 4 + 1 + 16 + 4;
         let mut longer = bytes[..bytes.len() - 4].to_vec();
         longer[at..at + 4].copy_from_slice(&((SEGMENT_ENTRY_V8 + 8) as u32).to_le_bytes());
         let path_at = at + 4 + SEGMENT_ENTRY_V8;
@@ -6325,12 +6477,12 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_newer_than_v8_or_with_a_v7_checksum_is_refused() {
+    fn a_manifest_newer_than_this_build_or_with_a_v7_checksum_is_refused() {
         let mut m = TableManifest::new("t");
         m.add_segment(meta_for_ids(1, &[1, 2, 3]));
         let bytes = m.serialize(&KeyMap::default()).unwrap();
         let mut payload = bytes[..bytes.len() - 4].to_vec();
-        payload[4..8].copy_from_slice(&9u32.to_le_bytes());
+        payload[4..8].copy_from_slice(&(MANIFEST_VERSION + 1).to_le_bytes());
         let crc = crc32c::crc32c(&payload);
         payload.extend_from_slice(&crc.to_le_bytes());
         assert!(TableManifest::deserialize(&payload).is_err());

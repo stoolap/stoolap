@@ -19,6 +19,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 /// Rows past the threshold a COPY writes volumes at
@@ -87,7 +88,10 @@ fn crash_image(from: &Path, to: &Path) {
 
 /// The volume files of table t
 fn volume_files(dir: &Path) -> usize {
-    std::fs::read_dir(dir.join("volumes").join("t"))
+    let Some(table_dir) = table_dir_named(&dir.join("volumes"), "t") else {
+        return 0;
+    };
+    std::fs::read_dir(table_dir)
         .map(|entries| {
             entries
                 .filter(|e| e.as_ref().unwrap().path().extension() == Some("vol".as_ref()))
@@ -377,7 +381,8 @@ fn a_copy_compacted_before_its_log_was_cut_attaches_no_second_time() {
     reader.execute("COMMIT", ()).unwrap();
     assert!(!db.engine().retire_volume_births_for_test("t"));
     let before = dir.path().join("before");
-    crash_image(&db_dir.join("volumes").join("t"), &before);
+    let t_dir = table_dir_named(&db_dir.join("volumes"), "t").unwrap();
+    crash_image(&t_dir, &before);
     db.engine().compact_for_test().unwrap();
     let compacted = segment_ids(&db);
     assert!(
@@ -389,7 +394,8 @@ fn a_copy_compacted_before_its_log_was_cut_attaches_no_second_time() {
     crash_image(&db_dir, &image);
     for entry in std::fs::read_dir(&before).unwrap() {
         let entry = entry.unwrap();
-        let target = image.join("volumes").join("t").join(entry.file_name());
+        let target =
+            (image.join("volumes").join(t_dir.file_name().unwrap())).join(entry.file_name());
         if entry.path().extension() == Some("vol".as_ref()) && !target.exists() {
             std::fs::copy(entry.path(), target).unwrap();
         }

@@ -17,10 +17,12 @@
 //! a volume just under the target is not rewritten for one seal's worth
 //! of rows, and the small volumes merge among themselves while it waits.
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 fn volume_files(dir: &std::path::Path, table: &str) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir.join("volumes").join(table))
+    let table_dir = table_dir_named(&dir.join("volumes"), table).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(table_dir)
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())

@@ -17,6 +17,7 @@
 //! so after a reopen.
 
 use stoolap::core::{DataType, Value};
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 fn open(dir: &std::path::Path) -> Database {
@@ -183,7 +184,8 @@ fn a_not_null_column_refuses_a_type_some_value_cannot_take() {
 /// order, read from disk
 fn keys_on_disk(dir: &std::path::Path, column: usize) -> Vec<Vec<Value>> {
     use stoolap::storage::volume::io::read_volume_from_disk;
-    let mut paths: Vec<_> = std::fs::read_dir(dir.join("volumes").join("t"))
+    let table_dir = table_dir_named(&dir.join("volumes"), "t").unwrap();
+    let mut paths: Vec<_> = std::fs::read_dir(table_dir)
         .unwrap()
         .flatten()
         .map(|e| e.path())

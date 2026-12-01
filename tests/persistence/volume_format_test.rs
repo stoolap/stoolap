@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 #[test]
@@ -32,7 +33,8 @@ fn test_keys_up_to_the_largest_integer_survive_a_checkpoint_and_reopen() {
     db.close().unwrap();
     drop(db);
     for table in ["one", "run"] {
-        let volumes = std::fs::read_dir(dir.path().join("largest_key/volumes").join(table))
+        let table_dir = table_dir_named(&dir.path().join("largest_key/volumes"), table).unwrap();
+        let volumes = std::fs::read_dir(table_dir)
             .unwrap()
             .filter(|e| {
                 e.as_ref()

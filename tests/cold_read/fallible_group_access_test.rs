@@ -1305,7 +1305,9 @@ fn late_compaction_failure_removes_output_and_preserves_original_volumes() {
     use stoolap::storage::mvcc::MVCCEngine;
     use stoolap::storage::traits::Engine;
     use stoolap::storage::volume::io::{read_volume_from_disk, write_volume_to_disk_v4};
-    use stoolap::storage::volume::manifest::{SegmentManager, SegmentMeta, TableManifest};
+    use stoolap::storage::volume::manifest::{
+        table_dir_named, SegmentManager, SegmentMeta, TableManifest,
+    };
     use stoolap::storage::volume::writer::VolumeBuilder;
     let dir = tempfile::tempdir().unwrap();
     let schema = SchemaBuilder::new("group_access")
@@ -1318,8 +1320,11 @@ fn late_compaction_failure_removes_output_and_preserves_original_volumes() {
     engine.close_engine().unwrap();
     drop(engine);
     let volume_dir = dir.path().join("volumes");
-    let table_dir = volume_dir.join("group_access");
-    let manager = SegmentManager::new("group_access", Some(volume_dir.clone()));
+    let table_dir = table_dir_named(&volume_dir, "group_access").unwrap();
+    let t_dir = table_dir.file_name().unwrap().to_str().unwrap();
+    let manager = SegmentManager::load_from_disk(t_dir, &volume_dir)
+        .unwrap()
+        .unwrap();
     let mut good_last_file = Vec::new();
     let mut last_path = std::path::PathBuf::new();
     // The oversized volume splits into outputs of 65,536 rows, the first
@@ -1332,8 +1337,7 @@ fn late_compaction_failure_removes_output_and_preserves_original_volumes() {
             builder.add_row(row_id, &Row::from_values(vec![Value::Integer(row_id); 2]));
         }
         let volume = builder.finish().unwrap();
-        let path =
-            write_volume_to_disk_v4(&volume_dir, "group_access", volume_id, &volume).unwrap();
+        let path = write_volume_to_disk_v4(&volume_dir, t_dir, volume_id, &volume).unwrap();
         if volume_id == 2 {
             good_last_file = std::fs::read(&path).unwrap();
             let meta_len = u32::from_le_bytes(good_last_file[16..20].try_into().unwrap()) as usize;
@@ -1495,7 +1499,11 @@ fn seal_prebuild_schema_mismatch_removes_output_and_keeps_hot_rows() {
     );
     assert!(engine.volume_stats().is_empty());
     assert_eq!(store.committed_row_count(), 2);
-    let table_dir = dir.path().join("volumes/group_access");
+    let table_dir = stoolap::storage::volume::manifest::table_dir_named(
+        &dir.path().join("volumes"),
+        "group_access",
+    )
+    .unwrap();
     assert!(volume_files(&table_dir).is_empty());
     store.remove_index("extra_unique");
     *store.schema_mut() = original_schema;
@@ -1510,8 +1518,13 @@ fn seal_write_failure_is_reported_and_can_be_retried() {
     use stoolap::storage::traits::Engine;
     let dir = tempfile::tempdir().unwrap();
     let engine = hot_maintenance_engine(dir.path());
-    let table_dir = dir.path().join("volumes/group_access");
-    std::fs::create_dir_all(table_dir.parent().unwrap()).unwrap();
+    let table_dir = stoolap::storage::volume::manifest::table_dir_named(
+        &dir.path().join("volumes"),
+        "group_access",
+    )
+    .unwrap();
+    let saved = table_dir.with_extension("saved");
+    std::fs::rename(&table_dir, &saved).unwrap();
     std::fs::write(&table_dir, b"blocked directory").unwrap();
     assert!(
         engine.force_checkpoint_cycle().is_err(),
@@ -1525,6 +1538,7 @@ fn seal_write_failure_is_reported_and_can_be_retried() {
         2
     );
     std::fs::remove_file(&table_dir).unwrap();
+    std::fs::rename(&saved, &table_dir).unwrap();
     engine.force_checkpoint_cycle().unwrap();
     assert_eq!(volume_files(&table_dir).len(), 1);
     engine.close_engine().unwrap();

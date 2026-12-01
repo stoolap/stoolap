@@ -15,6 +15,7 @@
 //! A clustered volume's file holds its positions in row id order, so the
 //! first lookup by id after a reopen reads them instead of sorting the ids.
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 /// A closed file database whose table `t`, clustered by a key that cycles
@@ -37,7 +38,7 @@ fn clustered(dir: &std::path::Path) -> (String, std::path::PathBuf) {
     }
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     db.close().unwrap();
-    let volume = std::fs::read_dir(dir.join("volumes").join("t"))
+    let volume = std::fs::read_dir(table_dir_named(&dir.join("volumes"), "t").unwrap())
         .unwrap()
         .map(|e| e.unwrap().path())
         .find(|p| p.extension().is_some_and(|x| x == "vol"))

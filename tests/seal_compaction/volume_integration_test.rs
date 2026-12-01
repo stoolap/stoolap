@@ -16,6 +16,7 @@
 //!
 //! Tests the full lifecycle: insert → close → reopen (volume) → query → update → verify.
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 fn query_i64(db: &Database, sql: &str) -> i64 {
@@ -135,10 +136,9 @@ fn has_vol_file(dir: &std::path::Path, db_name: &str) -> bool {
 }
 
 fn has_standalone_volume(dir: &std::path::Path, db_name: &str, table_name: &str) -> bool {
-    let vol_dir = dir.join(db_name).join("volumes").join(table_name);
-    if !vol_dir.exists() {
+    let Some(vol_dir) = table_dir_named(&dir.join(db_name).join("volumes"), table_name) else {
         return false;
-    }
+    };
     std::fs::read_dir(&vol_dir)
         .into_iter()
         .flatten()

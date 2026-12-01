@@ -283,7 +283,8 @@ fn count(db: &Database) -> i64 {
 
 /// The committed tombstones the table's manifest holds on disk
 fn tombstones_on_disk(dir: &std::path::Path) -> Vec<(i64, u64)> {
-    let path = dir.join("volumes").join("t").join("manifest.bin");
+    let table_dir = stoolap::storage::volume::manifest::table_dir_named(&dir.join("volumes"), "t");
+    let path = table_dir.unwrap().join("manifest.bin");
     let mut on_disk = stoolap::storage::volume::manifest::TableManifest::read_from_disk(&path)
         .unwrap()
         .tombstones;

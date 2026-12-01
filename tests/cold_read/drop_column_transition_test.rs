@@ -19,6 +19,7 @@
 //! reads and writes the whole old table or the whole new one.
 
 use stoolap::core::Error;
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
 fn ids(db: &Database, sql: &str) -> Vec<i64> {
@@ -518,7 +519,8 @@ fn a_refused_commit_across_a_drop_leaves_the_indexes_whole_on_file() {
 // --- Side files across a replayed drop --------------------------------------
 
 fn side_files(dir: &tempfile::TempDir) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir.path().join("volumes").join("t"))
+    let table_dir = table_dir_named(&dir.path().join("volumes"), "t").unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(table_dir)
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().to_string())

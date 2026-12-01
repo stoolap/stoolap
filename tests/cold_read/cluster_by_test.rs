@@ -18,6 +18,7 @@
 
 use stoolap::core::{DataType, Row, SchemaBuilder, Value};
 use stoolap::storage::traits::Engine;
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::storage::volume::seal::seal_rows;
 use stoolap::Database;
 
@@ -220,7 +221,8 @@ fn sealed_volumes(
     key: &[usize],
 ) -> Vec<Vec<(i64, Vec<Value>)>> {
     use stoolap::storage::volume::io::read_volume_from_disk;
-    let mut paths: Vec<_> = std::fs::read_dir(dir.join("volumes").join(table))
+    let table_dir = table_dir_named(&dir.join("volumes"), table).unwrap();
+    let mut paths: Vec<_> = std::fs::read_dir(table_dir)
         .unwrap()
         .flatten()
         .map(|e| e.path())
@@ -791,7 +793,8 @@ fn a_checkpoint_waits_for_the_ddl_guard_before_re_recording_the_catalog() {
 
 /// The volume files of `table` under `dir`, by name
 fn volume_files(dir: &std::path::Path, table: &str) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir.join("volumes").join(table))
+    let table_dir = table_dir_named(&dir.join("volumes"), table).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(table_dir)
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
