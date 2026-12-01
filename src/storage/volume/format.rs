@@ -1187,6 +1187,9 @@ pub(crate) struct VolumeMetadata {
     pub row_id_column: Option<usize>,
     /// `VolumeMeta::legacy_timestamps`
     pub legacy_timestamps: Vec<usize>,
+    /// TIMESTAMP columns whose cells are nanoseconds, which the block store
+    /// turns into stored words as it decodes them
+    pub nanos_cells: Vec<usize>,
 }
 
 /// The columns among `nanos`, those whose cells are nanoseconds since the
@@ -1612,9 +1615,11 @@ pub(crate) fn deserialize_volume_metadata(data: &[u8]) -> io::Result<VolumeMetad
     }
 
     let column_name_map = name_map(&column_names);
-    // Every V4 TIMESTAMP column holds nanoseconds
-    let timestamps = (0..col_type_tags.len()).filter(|&i| col_type_tags[i] == COL_TIMESTAMP);
-    let legacy_timestamps = legacy_timestamps(timestamps, &zone_maps);
+    // A V4 cell is nanoseconds whatever its bounds say: builds before 0.5.0 wrote some wrong
+    let nanos_cells: Vec<usize> = (0..col_type_tags.len())
+        .filter(|&i| col_type_tags[i] == COL_TIMESTAMP)
+        .collect();
+    let legacy_timestamps = legacy_timestamps(nanos_cells.iter().copied(), &zone_maps);
 
     Ok(VolumeMetadata {
         row_count,
@@ -1637,6 +1642,7 @@ pub(crate) fn deserialize_volume_metadata(data: &[u8]) -> io::Result<VolumeMetad
         column_name_map,
         row_id_column: None,
         legacy_timestamps,
+        nanos_cells,
     })
 }
 
@@ -2158,6 +2164,7 @@ pub(crate) fn v5_metadata_from_sections(
             row_groups,
             column_name_map,
             row_id_column,
+            nanos_cells: legacy_timestamps.clone(),
             legacy_timestamps,
         },
         bounds,

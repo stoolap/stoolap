@@ -1497,8 +1497,9 @@ pub(crate) fn timestamp_computable(t: &DateTime<Utc>) -> bool {
 /// outside 1680-01-01 to 2254-01-01, is a whole number of microseconds
 #[inline]
 pub fn timestamp_fits(t: &DateTime<Utc>) -> bool {
-    // A year inside the window fits whole; only a far year takes the code
-    (1680..=2253).contains(&chrono::Datelike::year(&t.naive_utc()))
+    // A year inside the window fits whole; a far year or a leap second takes the code
+    ((1680..=2253).contains(&chrono::Datelike::year(&t.naive_utc()))
+        && t.timestamp_subsec_nanos() < 1_000_000_000)
         || far_timestamp_code(t).is_some()
 }
 
@@ -1591,23 +1592,15 @@ fn far_timestamp_code_of_nanos(nanos: i64) -> i64 {
     edge + (micros.div_euclid(1_000_000) - edge_secs) * 1_000_000 + micros.rem_euclid(1_000_000)
 }
 
-/// The word a seal stores for `t`: `timestamp_code`, and for a time a build
-/// from before the wider range left in the log with digits below a
-/// microsecond outside the window, the word its files read as. No write of
-/// this build gives a table such a time
-#[inline]
-pub(crate) fn timestamp_code_sealed(t: &DateTime<Utc>) -> Result<i64> {
-    match timestamp_code(t) {
-        Some(code) => Ok(code),
-        None => older_timestamp_code(t),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn older_timestamp_code(t: &DateTime<Utc>) -> Result<i64> {
-    t.timestamp_nanos_opt()
-        .map(timestamp_code_of_nanos)
+/// `t` as a table stores it. A time a build from before the wider range
+/// held with digits below a microsecond outside the window, which no write
+/// of this build gives a table, becomes its whole microseconds, as its
+/// cells in that build's files read
+pub(crate) fn timestamp_sealed(t: &DateTime<Utc>) -> Result<DateTime<Utc>> {
+    let older = || t.timestamp_nanos_opt().map(timestamp_code_of_nanos);
+    timestamp_code(t)
+        .or_else(older)
+        .map(timestamp_of_code)
         .ok_or_else(|| timestamp_store_error(t))
 }
 
@@ -2112,6 +2105,73 @@ mod tests {
             ),
         ] {
             assert_eq!(timestamp_code(&leap), timestamp_code(&next), "{leap}");
+        }
+    }
+
+    /// Second 59 with `nanos` of 1,000,000,000 or more is a leap second
+    fn utc_at(date: (i32, u32, u32), time: (u32, u32, u32), nanos: u32) -> DateTime<Utc> {
+        NaiveDate::from_ymd_opt(date.0, date.1, date.2)
+            .unwrap()
+            .and_hms_nano_opt(time.0, time.1, time.2, nanos)
+            .unwrap()
+            .and_utc()
+    }
+
+    #[test]
+    fn a_time_fits_exactly_when_it_has_a_stored_word() {
+        let last = (23, 59, 59);
+        for (date, time, nanos, fits) in [
+            ((1679, 12, 31), last, 999_999_999, false),
+            ((1679, 12, 31), last, 1_000_000_001, true),
+            ((1680, 1, 1), (0, 0, 0), 1, true),
+            ((2016, 12, 31), last, 1_500_000_000, true),
+            ((2253, 12, 31), last, 999_999_999, true),
+            ((2253, 12, 31), last, 1_000_000_000, true),
+            ((2253, 12, 31), last, 1_000_001_000, true),
+            ((2253, 12, 31), last, 1_000_000_001, false),
+            ((2254, 1, 1), (0, 0, 0), 1, false),
+            ((9999, 12, 31), last, 999_999_000, true),
+            ((9999, 12, 31), last, 1_000_000_000, false),
+        ] {
+            let t = utc_at(date, time, nanos);
+            assert_eq!(timestamp_fits(&t), fits, "{t}");
+            assert_eq!(timestamp_code(&t).is_some(), fits, "{t}");
+        }
+    }
+
+    #[test]
+    fn an_older_builds_time_is_sealed_as_its_whole_microseconds() {
+        let last = (23, 47, 16);
+        for (older, sealed) in [
+            (
+                utc_at((2262, 4, 11), last, 854_775_807),
+                utc_at((2262, 4, 11), last, 854_775_000),
+            ),
+            (
+                utc_at((1677, 9, 21), (0, 12, 43), 145_224_192),
+                utc_at((1677, 9, 21), (0, 12, 43), 145_224_000),
+            ),
+            (
+                utc_at((2253, 12, 31), (23, 59, 59), 1_000_000_001),
+                utc_at((2254, 1, 1), (0, 0, 0), 0),
+            ),
+            (
+                utc_at((2024, 5, 6), (7, 8, 9), 123_456_789),
+                utc_at((2024, 5, 6), (7, 8, 9), 123_456_789),
+            ),
+            (
+                utc_at((1453, 5, 29), (10, 0, 0), 123_456_000),
+                utc_at((1453, 5, 29), (10, 0, 0), 123_456_000),
+            ),
+        ] {
+            assert_eq!(timestamp_sealed(&older).ok(), Some(sealed), "{older}");
+        }
+        // No build held these in a table
+        for t in [
+            utc_at((1453, 5, 29), (10, 0, 0), 1),
+            utc_at((9999, 12, 31), (23, 59, 59), 999_999_999),
+        ] {
+            assert!(timestamp_sealed(&t).is_err(), "{t}");
         }
     }
 

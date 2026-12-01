@@ -1,0 +1,51 @@
+//! Writes V4 volumes as v0.4.2 left them: a TIMESTAMP column whose bounds
+//! that build wrote wrong, and columns whose type changed after they were
+//! sealed, which it did not rewrite
+use stoolap::Database;
+
+const SEAL: &str = "PRAGMA CHECKPOINT";
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let databases: [(&str, &[&str]); 3] = [
+        (
+            "v4_wrapped_bounds",
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+                "INSERT INTO t VALUES (1, '1600-01-01'), (2, '1679-01-01 00:00:00.000000001'), \
+                 (3, '2200-01-01'), (4, '1679-06-01')",
+                SEAL,
+            ],
+        ),
+        (
+            "v4_timestamp_now_text",
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, k TIMESTAMP)",
+                "INSERT INTO t VALUES (1, '2254-01-01 00:00:00.000000001'), (2, '2024-01-01')",
+                SEAL,
+                "ALTER TABLE t MODIFY COLUMN k TEXT",
+            ],
+        ),
+        (
+            "v4_text_now_timestamp",
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT)",
+                "INSERT INTO t VALUES (1, '2254-01-01 00:00:00.000000001'), (2, '2024-01-01')",
+                SEAL,
+                "ALTER TABLE t MODIFY COLUMN k TIMESTAMP",
+            ],
+        ),
+    ];
+    for (name, statements) in databases {
+        let dsn = format!("file://{out}/{name}?checkpoint_interval=3600&compact_threshold=1000");
+        let db = Database::open(&dsn).unwrap();
+        for sql in statements {
+            db.execute(sql, ()).unwrap_or_else(|e| panic!("{name}: {sql}: {e}"));
+        }
+        for row in db.query("SELECT * FROM t ORDER BY id", ()).unwrap() {
+            let row = row.unwrap();
+            println!("{name}: {:?} {:?}", row.get_value(0), row.get_value(1));
+        }
+        db.close().unwrap();
+    }
+}

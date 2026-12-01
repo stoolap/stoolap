@@ -95,6 +95,9 @@ struct Handle<'a> {
     /// By the input's physical column; None for a column the plan does
     /// not read
     columns: Vec<Option<Cell<'a>>>,
+    /// By the input's physical column: the group's cells as an older build's
+    /// file holds them, nanoseconds, with the group's first row
+    nanos: Vec<Option<(Vec<i64>, usize)>>,
     /// The decoded bytes the handle holds on its own, apart from the cache
     held_bytes: usize,
     used: bool,
@@ -291,6 +294,9 @@ pub struct Transfer<'a> {
     /// When on, each cast TIMESTAMP no volume can store is written NULL,
     /// its row id and time noted here; when off, it fails the transfer
     nulled: Option<Vec<(i64, DateTime<Utc>)>>,
+    /// Set when the casts finish a change an older build made
+    /// (`finish_older_casts`): whether one changed a time by it
+    older: Option<bool>,
 }
 
 /// The row group of `inputs[input]` that holds `row`
@@ -383,7 +389,33 @@ impl<'a> Transfer<'a> {
             held_bytes: 0,
             peak_held_bytes: 0,
             nulled: None,
+            older: None,
         })
+    }
+
+    /// Casts as the build that changed the column's type would have: a
+    /// TIMESTAMP its file holds in nanoseconds is read with them, and a time
+    /// it stored that a table now holds in microseconds is cast to those
+    pub fn finish_older_casts(&mut self) {
+        self.older.get_or_insert(false);
+    }
+
+    /// Whether a cast gave a time the form `finish_older_casts` describes
+    pub fn changed_older_time(&self) -> bool {
+        self.older == Some(true)
+    }
+
+    /// Whether `physical` of `input` is a TIMESTAMP read into another type
+    fn leaves_timestamp(&self, input: usize, physical: usize) -> bool {
+        let held = self.inputs[input].1.meta.column_types.get(physical);
+        held == Some(&DataType::Timestamp)
+            && self.plans[input]
+                .iter()
+                .zip(&self.types)
+                .any(|(source, &target)| {
+                    matches!(source, Source::Column(at) if *at == physical)
+                        && target != DataType::Timestamp
+                })
     }
 
     /// Writes each cast TIMESTAMP no volume can store as NULL from now on,
@@ -454,6 +486,7 @@ impl<'a> Transfer<'a> {
                 &mut self.default_ids,
                 &mut self.scratch[column],
                 &mut self.nulled,
+                &mut self.older,
                 sink,
             )?;
         }
@@ -565,8 +598,18 @@ impl<'a> Transfer<'a> {
     fn open_handle(&mut self, input: usize, group: usize) -> Result<Handle<'a>> {
         let volume = &self.inputs[input].1;
         let mut columns = Vec::with_capacity(self.needed[input].len());
+        let mut nanos = Vec::with_capacity(self.needed[input].len());
         let mut held_bytes = 0;
         for (physical, &needed) in self.needed[input].iter().enumerate() {
+            let exact = match volume.columns.compressed_store() {
+                Some(store)
+                    if needed && self.older.is_some() && self.leaves_timestamp(input, physical) =>
+                {
+                    store.group_nanos(physical, group)?
+                }
+                _ => None,
+            };
+            nanos.push(exact.map(|cells| (cells, group * volume.meta.group_rows)));
             if !needed {
                 columns.push(None);
                 continue;
@@ -587,6 +630,7 @@ impl<'a> Transfer<'a> {
             input,
             group,
             columns,
+            nanos,
             held_bytes,
             used: true,
             last_used: self.position,
@@ -607,6 +651,7 @@ fn gather(
     default_ids: &mut [Vec<Option<u32>>],
     scratch: &mut Scratch,
     nulled: &mut Option<Vec<(i64, DateTime<Utc>)>>,
+    older: &mut Option<bool>,
     builder: &mut impl TypedSink,
 ) -> Result<()> {
     for (&(row_id, input, row), &handle) in refs.iter().zip(ref_handle) {
@@ -738,7 +783,25 @@ fn gather(
             // column's type changed after the input was sealed): the cell
             // goes through its value, cast to the output's type
             (scratch, source) => {
-                let value = source.get_value(local).coerce_to_type(data_type);
+                let exact = handle.nanos.get(physical).and_then(Option::as_ref);
+                let held = match (source.get_value(local), exact) {
+                    (Value::Timestamp(_), Some((nanos, start))) => {
+                        let cell = row.checked_sub(*start).and_then(|at| nanos.get(at));
+                        let nanos = cell.ok_or_else(|| {
+                            Error::internal("an older volume's group holds fewer cells than rows")
+                        })?;
+                        Value::Timestamp(DateTime::from_timestamp_nanos(*nanos))
+                    }
+                    (held, _) => held,
+                };
+                let mut value = held.coerce_to_type(data_type);
+                if let (Some(changed), Value::Timestamp(t)) = (older.as_mut(), &value)
+                    && !crate::core::value::timestamp_fits(t)
+                    && let Ok(sealed) = crate::core::value::timestamp_sealed(t)
+                {
+                    *changed = true;
+                    value = Value::Timestamp(sealed);
+                }
                 if let (Some(nulled), Value::Timestamp(t)) = (nulled.as_mut(), &value)
                     && !crate::core::value::timestamp_fits(t)
                 {

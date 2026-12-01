@@ -1,0 +1,80 @@
+//! Writes databases whose TIMESTAMP values a later build stores in another
+//! form: times one nanosecond apart outside 1680-01-01 to 2254-01-01 under
+//! UNIQUE and CHECK, such a time as a column's default, and a leap second
+//! on the window's last second
+use stoolap::Database;
+
+const KEYS: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP UNIQUE)";
+const FIRST: &str = "INSERT INTO t VALUES (1, '2254-01-01 00:00:00.000000001')";
+const SECOND: &str = "INSERT INTO t VALUES (2, '2254-01-01 00:00:00.000000002')";
+const CHECKED: &str =
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP CHECK (ts > TIMESTAMP '2260-01-01'))";
+const PASSING: &str = "INSERT INTO t VALUES (1, '2260-01-01 00:00:00.000000001')";
+const SEAL: &str = "PRAGMA CHECKPOINT";
+
+fn open(out: &str, name: &str) -> Database {
+    let dsn = format!("file://{out}/{name}?checkpoint_interval=3600&compact_threshold=1000");
+    Database::open(&dsn).unwrap()
+}
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let sealed: [(&str, &[&str]); 5] = [
+        ("unique_sealed", &[KEYS, FIRST, SECOND, SEAL]),
+        ("unique_two_volumes", &[KEYS, FIRST, SEAL, SECOND, SEAL]),
+        ("check_sealed", &[CHECKED, PASSING, SEAL]),
+        (
+            "default_sealed",
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+                "INSERT INTO t VALUES (1)",
+                SEAL,
+                "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2254-01-01 00:00:00.000000001'",
+                "INSERT INTO t (id) VALUES (2)",
+                SEAL,
+            ],
+        ),
+        (
+            "indexed_sealed",
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+                "CREATE INDEX t_ts ON t (ts)",
+                "INSERT INTO t VALUES (1, '2254-01-02'), (2, '2024-01-01'), (3, '2254-01-03 00:00:00.000000007')",
+                SEAL,
+            ],
+        ),
+    ];
+    for (name, statements) in sealed {
+        let db = open(&out, name);
+        for sql in statements {
+            db.execute(sql, ()).unwrap_or_else(|e| panic!("{name}: {sql}: {e}"));
+        }
+        db.close().unwrap();
+    }
+    // The rest end with rows in the log alone, the process gone unclosed
+    let logged: [(&str, &[&str]); 4] = [
+        ("unique_logged", &[KEYS, FIRST, SECOND]),
+        ("unique_sealed_and_logged", &[KEYS, FIRST, SEAL, SECOND]),
+        ("check_logged", &[CHECKED, PASSING]),
+        (
+            "leap_edge_logged",
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+                "INSERT INTO t VALUES (1, '2253-12-31 23:59:60.000000001'), \
+                 (2, '2253-12-31 23:59:60.5'), (3, '2016-12-31 23:59:60.5')",
+            ],
+        ),
+    ];
+    for (name, statements) in logged {
+        let db = open(&out, name);
+        for sql in statements {
+            db.execute(sql, ()).unwrap_or_else(|e| panic!("{name}: {sql}: {e}"));
+        }
+        for row in db.query("SELECT id, ts FROM t ORDER BY id", ()).unwrap() {
+            let row = row.unwrap();
+            println!("{name}: {:?} {:?}", row.get_value(0), row.get_value(1));
+        }
+        std::mem::forget(db);
+    }
+    std::process::exit(0);
+}

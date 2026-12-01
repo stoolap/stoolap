@@ -1779,13 +1779,12 @@ impl MVCCEngine {
             // Populate pre-computed default_value from default_expr for schema evolution.
             // Neither snapshots nor WAL persist the cached default_value, so old rows
             // read via normalize_row_to_schema would get NULL instead of the column default.
-            self.populate_schema_defaults();
+            let older_defaults = self.populate_schema_defaults();
 
             self.note_reserved_names();
 
-            // A volume an older build left holding a column in another
-            // type than the schema's is rewritten before any mapping
-            self.repair_retyped_volumes()?;
+            // What an older build left in another type or form is brought to this one's
+            self.repair_retyped_volumes(&older_defaults)?;
 
             // Recompute cold volume column mappings now that schemas have
             // default_value populated. Volumes loaded from disk had identity
@@ -2795,29 +2794,49 @@ impl MVCCEngine {
     /// string `default_expr` is stored). After recovery, `normalize_row_to_schema` uses
     /// `default_value` for schema-evolved rows (ALTER TABLE ADD COLUMN). Without this,
     /// old rows would get NULL instead of the configured DEFAULT.
-    fn populate_schema_defaults(&self) {
+    ///
+    /// A TIMESTAMP default of an older build's takes `timestamp_sealed`'s
+    /// form; the columns where one did are returned by table.
+    fn populate_schema_defaults(&self) -> KeyMap<String, Vec<usize>> {
+        use crate::core::value::{timestamp_fits, timestamp_sealed};
+        let mut older = KeyMap::default();
         let stores = self.version_stores.read();
-        for store in stores.values() {
+        for (table, store) in stores.iter() {
             let mut schema_guard = store.schema_mut();
             let needs_update = schema_guard
                 .columns
                 .iter()
                 .any(|col| col.default_value.is_none() && col.default_expr.is_some());
-            if !needs_update {
+            if needs_update {
+                let schema = CompactArc::make_mut(&mut *schema_guard);
+                for col in &mut schema.columns {
+                    if col.default_value.is_none()
+                        && let Some(ref expr) = col.default_expr
+                    {
+                        // Backward-compat fallback for WAL/snapshots written before
+                        // default_value persistence was added. Only handles simple
+                        // literals (integers, floats, booleans, strings, NULL).
+                        // Non-deterministic expressions (NOW(), CURRENT_TIMESTAMP)
+                        // cannot be recovered here — they require the new format.
+                        col.default_value = try_parse_default_literal(expr, col.data_type, false);
+                    }
+                }
+            }
+            let sealed: Vec<(usize, Value)> = (schema_guard.columns.iter().enumerate())
+                .filter_map(|(at, col)| match &col.default_value {
+                    Some(Value::Timestamp(t)) if !timestamp_fits(t) => {
+                        Some((at, Value::Timestamp(timestamp_sealed(t).ok()?)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if sealed.is_empty() {
                 continue;
             }
             let schema = CompactArc::make_mut(&mut *schema_guard);
-            for col in &mut schema.columns {
-                if col.default_value.is_none()
-                    && let Some(ref expr) = col.default_expr
-                {
-                    // Backward-compat fallback for WAL/snapshots written before
-                    // default_value persistence was added. Only handles simple
-                    // literals (integers, floats, booleans, strings, NULL).
-                    // Non-deterministic expressions (NOW(), CURRENT_TIMESTAMP)
-                    // cannot be recovered here — they require the new format.
-                    col.default_value = try_parse_default_literal(expr, col.data_type, false);
-                }
+            older.insert(table.clone(), sealed.iter().map(|(at, _)| *at).collect());
+            for (at, value) in sealed {
+                schema.columns[at].default_value = Some(value);
             }
         }
         drop(stores);
@@ -2828,6 +2847,7 @@ impl MVCCEngine {
         for (name, store) in stores.iter() {
             schemas.insert(name.clone(), store.schema().clone());
         }
+        older
     }
 
     /// Apply a single WAL entry during recovery
@@ -7244,8 +7264,13 @@ impl MVCCEngine {
         }
 
         // Populate default values from DEFAULT expressions
-        self.populate_schema_defaults();
+        let older_defaults = self.populate_schema_defaults();
         self.note_reserved_names();
+        // The rows of a backup an older build wrote take this build's form
+        if let Err(error) = self.repair_retyped_volumes(&older_defaults) {
+            self.registry.start_accepting_transactions();
+            return Err(error);
+        }
 
         // Sync auto-increment counters from segment managers.
         // Without this, tables loaded as volumes would have stale counters
@@ -7501,18 +7526,18 @@ impl MVCCEngine {
         manifest_error.map_or(Ok(()), Err)
     }
 
-    /// Rewrites every table's volumes that hold a column in another type
-    /// than its schema's, the table validated first; called at open once the
-    /// log is replayed
-    fn repair_retyped_volumes(&self) -> Result<()> {
+    /// Brings every table to the form this build holds it in
+    /// (`retype::repair_retyped_volumes`), the table validated first; called
+    /// once the log is replayed or a backup's rows are loaded.
+    /// `older_defaults` is what `populate_schema_defaults` returned
+    fn repair_retyped_volumes(&self, older_defaults: &KeyMap<String, Vec<usize>>) -> Result<()> {
         // A table missing a listed volume is repaired at the open that has it
-        let tables: Vec<String> = self
-            .segment_managers
-            .read()
-            .iter()
-            .filter(|(_, mgr)| !mgr.is_unavailable())
-            .map(|(table, _)| table.clone())
-            .collect();
+        let tables: Vec<String> = {
+            let mgrs = self.segment_managers.read();
+            let unavailable = |table: &String| mgrs.get(table).is_some_and(|m| m.is_unavailable());
+            let stores = self.version_stores.read();
+            stores.keys().filter(|t| !unavailable(t)).cloned().collect()
+        };
         let _ddl = self.ddl_guard();
         let shared = retype::Shared {
             version_stores: &self.version_stores,
@@ -7525,7 +7550,8 @@ impl MVCCEngine {
             leap_seconds: false,
         };
         for table in tables {
-            retype::repair_retyped_volumes(&shared, &table)?;
+            let defaults = older_defaults.get(&table).map_or(&[][..], Vec::as_slice);
+            retype::repair_retyped_volumes(&shared, &table, defaults)?;
         }
         Ok(())
     }
