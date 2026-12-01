@@ -1532,6 +1532,24 @@ pub fn timestamp_nanos(t: &DateTime<Utc>) -> Result<i64> {
         .ok_or_else(|| timestamp_range_error(t))
 }
 
+/// The word a volume stores for `t`, which its zone maps, bloom filters and
+/// side index keys hold too; None when `t` has none
+#[inline]
+pub(crate) fn timestamp_code(t: &DateTime<Utc>) -> Option<i64> {
+    t.timestamp_nanos_opt()
+}
+
+/// `timestamp_code`, or the error [`timestamp_in_range`] raises
+pub(crate) fn timestamp_code_checked(t: &DateTime<Utc>) -> Result<i64> {
+    timestamp_code(t).ok_or_else(|| timestamp_range_error(t))
+}
+
+/// The time the stored word `code` stands for
+#[inline]
+pub(crate) fn timestamp_of_code(code: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_nanos(code)
+}
+
 fn timestamp_range_error(t: &DateTime<Utc>) -> Error {
     Error::Type(format!(
         "TIMESTAMP {t} is outside the range 1677-09-21 00:12:43.145224192 to \

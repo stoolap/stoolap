@@ -225,7 +225,7 @@ impl Scratch {
             }
             Scratch::TimestampNanos(values, nulls) => {
                 values.push(match value {
-                    Value::Timestamp(ts) => crate::core::value::timestamp_nanos(ts)?,
+                    Value::Timestamp(ts) => crate::core::value::timestamp_code_checked(ts)?,
                     _ => 0,
                 });
                 nulls.push(false);

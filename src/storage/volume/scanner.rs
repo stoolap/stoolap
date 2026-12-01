@@ -283,7 +283,9 @@ impl VolumeScanner {
     ) -> Option<(usize, i64, bool)> {
         let target = match (bound, self.volume.columns.data_type(col_idx)) {
             (Value::Integer(v), crate::core::DataType::Integer) => *v,
-            (Value::Timestamp(dt), crate::core::DataType::Timestamp) => dt.timestamp_nanos_opt()?,
+            (Value::Timestamp(dt), crate::core::DataType::Timestamp) => {
+                crate::core::value::timestamp_code(dt)?
+            }
             _ => return None,
         };
         Some((col_idx, target, ascending))
@@ -987,10 +989,10 @@ impl VolumeScanner {
                 (Value::Integer(v), crate::core::DataType::Integer) => TypedTarget::Int64(*v),
                 (Value::Float(v), crate::core::DataType::Float) => TypedTarget::Float64(*v),
                 (Value::Boolean(v), crate::core::DataType::Boolean) => TypedTarget::Bool(*v),
-                // A bound nanoseconds cannot hold is left to the filter
+                // A bound with no stored word is left to the filter
                 (Value::Timestamp(dt), crate::core::DataType::Timestamp) => {
-                    match dt.timestamp_nanos_opt() {
-                        Some(nanos) => TypedTarget::Int64(nanos),
+                    match crate::core::value::timestamp_code(dt) {
+                        Some(code) => TypedTarget::Int64(code),
                         None => continue,
                     }
                 }

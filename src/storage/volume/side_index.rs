@@ -485,8 +485,8 @@ pub fn resolve(domain: Domain, op: Operator, value: &Value) -> Resolved {
     match (domain, value) {
         (Domain::Integer, Value::Integer(i)) => exact(*i),
         (Domain::Integer, Value::Float(f)) => integer_against_float(op, *f),
-        (Domain::Timestamp, Value::Timestamp(ts)) => match ts.timestamp_nanos_opt() {
-            Some(nanos) => exact(nanos),
+        (Domain::Timestamp, Value::Timestamp(ts)) => match crate::core::value::timestamp_code(ts) {
+            Some(code) => exact(code),
             None => Resolved::Fallback,
         },
         (Domain::Float, Value::Float(f)) if f.is_nan() => Resolved::Fallback,
