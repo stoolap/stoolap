@@ -1,0 +1,16 @@
+// Writes the fixture databases of tests/fixtures/table_ids into the
+// directory given as the only argument
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("output directory");
+    let db = Database::open(&format!("file://{out}/sealed_before_ids")).unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO s SELECT value, value FROM generate_series(1, 100)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
+}

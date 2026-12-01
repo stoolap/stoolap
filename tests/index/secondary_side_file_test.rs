@@ -290,10 +290,13 @@ fn drop_table_truncate_and_rename_take_the_side_files_with_their_volumes() {
     seal_rows(&db, 1, 2_000);
     assert_eq!(files(dir.path(), "t", "sidx").len(), 1);
     db.execute("DROP TABLE t", ()).unwrap();
-    assert!(
-        files(dir.path(), "t", "sidx").is_empty(),
-        "DROP TABLE removed the side files"
-    );
+    let sides: Vec<_> = std::fs::read_dir(&table_files)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "sidx"))
+        .collect();
+    assert!(sides.is_empty(), "DROP TABLE left the side files {sides:?}");
     db.close().unwrap();
 }
 

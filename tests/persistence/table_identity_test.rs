@@ -184,3 +184,97 @@ fn a_table_whose_directory_is_gone_refuses_the_open() {
         "the error names neither the table nor its manifest: {error}"
     );
 }
+
+/// The volume files in `table_dir`
+fn volume_files(table_dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(table_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "vol"))
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn a_replayed_truncate_of_a_table_whose_manifest_is_gone_keeps_its_volumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO t SELECT value, value FROM generate_series(1, 100)",
+        "PRAGMA CHECKPOINT",
+        "TRUNCATE TABLE t",
+        "INSERT INTO t SELECT value, value FROM generate_series(101, 200)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // A reader keeps a later row hot, so the checkpoint seals the rows
+    // written after the TRUNCATE and the log keeps its record
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    assert_eq!(count(&reader, "t"), 100);
+    db.execute("INSERT INTO t VALUES (1000, 1000)", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    crash_image(&db_dir, &image);
+    reader.execute("ROLLBACK", ()).unwrap();
+    drop(reader);
+    db.close().unwrap();
+
+    let table_dir = only_table_dir(&image);
+    let volumes = volume_files(&table_dir);
+    assert!(!volumes.is_empty(), "the checkpoint sealed no volume");
+    std::fs::remove_file(table_dir.join("manifest.bin")).unwrap();
+    let error = refused(&image);
+    assert!(
+        error.contains("'t'") && error.contains("manifest"),
+        "the error names neither the table nor its manifest: {error}"
+    );
+    for volume in &volumes {
+        assert!(volume.exists(), "the refused open removed {volume:?}");
+    }
+}
+
+/// A copy of a fixture database a build from before table ids wrote
+fn fixture(name: &str, to: &Path) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/table_ids");
+    crash_image(&fixtures.join(name), to);
+}
+
+#[test]
+fn a_table_from_before_ids_renamed_to_a_name_a_new_table_gave_up_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("sealed_before_ids", &db_dir);
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "DROP TABLE t",
+        "ALTER TABLE s RENAME TO t",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // A reader keeps a later row hot, so the checkpoint writes the
+    // manifest under the new name and the log keeps the records above
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    assert_eq!(count(&reader, "t"), 100);
+    db.execute("INSERT INTO t VALUES (1000, 1000)", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    crash_image(&db_dir, &image);
+    reader.execute("ROLLBACK", ()).unwrap();
+    drop(reader);
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    let mut expected: Vec<(i64, i64)> = (1..=100).map(|v| (v, v)).collect();
+    expected.push((1000, 1000));
+    assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), expected);
+}

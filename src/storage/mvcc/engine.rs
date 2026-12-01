@@ -3030,8 +3030,7 @@ impl MVCCEngine {
             WALOperationType::AlterTable => {
                 // A rename to a name the log dropped before it found the
                 // directory free: the files under that name are its own. A
-                // table with an id takes the name alone, and a manager of an
-                // older table left under it is a dropped table's
+                // table with an id takes the name alone
                 if entry.data.first() == Some(&ALTER_RENAME_TABLE) {
                     let new = renamed_to(&entry.data).unwrap_or_default().to_lowercase();
                     let old = entry.table_name.to_lowercase();
@@ -3039,16 +3038,7 @@ impl MVCCEngine {
                         .is_some_and(|mgr| mgr.table_id().is_some());
                     let named = self.schemas.read().contains_key(&new);
                     if by_id && !named {
-                        let mut mgrs = self.segment_managers.write();
-                        let left = (mgrs.get(&new))
-                            .filter(|left| left.table_id().is_none())
-                            .cloned();
-                        if let Some(left) = left {
-                            mgrs.remove(&new);
-                            if !mgrs.values().any(|mgr| Arc::ptr_eq(mgr, &left)) {
-                                log.dropped.push((new, left));
-                            }
-                        }
+                        self.set_aside_older_manager(log, &new);
                     } else if !by_id
                         && let Some(at) = (log.dropped.iter())
                             .position(|(name, mgr)| *name == new && mgr.table_id().is_none())
@@ -3105,9 +3095,13 @@ impl MVCCEngine {
                 // Delete standalone volume files from disk: a table with an id
                 // from its own directory, another from the directory of the
                 // record's name, as the manager under that name may be one the
-                // open gave to another table's moved files
+                // open gave to another table's moved files. A table whose
+                // manifest the open did not find keeps them: the open refuses it
+                let lost = (mgr.as_ref().and_then(|mgr| mgr.table_id()))
+                    .is_some_and(|id| log.lost.contains(&id));
                 if let Some(ref pm) = *self.persistence
                     && pm.is_enabled()
+                    && !lost
                 {
                     let table_dir = (mgr.filter(|mgr| mgr.table_id().is_some()))
                         .and_then(|mgr| mgr.table_dir())
@@ -3158,9 +3152,28 @@ impl MVCCEngine {
         if mgr.table_name().as_str() != table_name {
             mgr.rename(table_name);
         }
+        self.set_aside_older_manager(log, table_name);
         self.segment_managers
             .write()
             .insert(table_name.to_string(), mgr);
+    }
+
+    /// Sets aside the manager of a table from before ids that `name` holds,
+    /// as a table with an id takes the name: a later rename to the name
+    /// takes it back, else it goes with the dropped tables once the log is
+    /// read. One another name still holds stays with it
+    fn set_aside_older_manager(&self, log: &mut ReplayLog, name: &str) {
+        let mut mgrs = self.segment_managers.write();
+        let Some(older) = (mgrs.get(name))
+            .filter(|mgr| mgr.table_id().is_none())
+            .cloned()
+        else {
+            return;
+        };
+        mgrs.remove(name);
+        if !mgrs.values().any(|mgr| Arc::ptr_eq(mgr, &older)) {
+            log.dropped.push((name.to_string(), older));
+        }
     }
 
     /// Deserialize a schema from binary format (WAL format), with the table

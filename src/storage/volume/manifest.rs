@@ -2573,8 +2573,10 @@ impl SegmentManager {
     }
 
     /// Makes the directory of a table created now, which no other table
-    /// had, and its empty manifest durable, with the directory's entry:
-    /// from then on a table whose record carries the id has a manifest
+    /// had, and its empty manifest durable, with the directory's entry and
+    /// the entry of `volumes/`, which an earlier attempt may have made
+    /// without syncing: from then on a table whose record carries the id
+    /// has a manifest
     pub fn create_files(&self) -> Result<()> {
         let (Some(volume_dir), Some(table_dir)) = (self.volume_dir.as_ref(), self.table_dir())
         else {
@@ -2583,14 +2585,11 @@ impl SegmentManager {
         let fail = |what: &str, path: &Path, e: std::io::Error| {
             crate::core::Error::internal(format!("failed to {what} {}: {e}", path.display()))
         };
-        let new_root = !volume_dir
-            .try_exists()
-            .map_err(|e| fail("read", volume_dir, e))?;
         std::fs::create_dir_all(volume_dir).map_err(|e| fail("create", volume_dir, e))?;
         std::fs::create_dir(&table_dir).map_err(|e| fail("create", &table_dir, e))?;
         self.persist_manifest_only()?;
         sync_dir(volume_dir).map_err(|e| fail("sync", volume_dir, e))?;
-        if new_root && let Some(root) = volume_dir.parent() {
+        if let Some(root) = volume_dir.parent() {
             sync_dir(root).map_err(|e| fail("sync", root, e))?;
         }
         Ok(())

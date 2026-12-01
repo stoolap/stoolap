@@ -1196,10 +1196,10 @@ fn dropping_a_table_takes_every_generation_of_its_side_files() {
     .unwrap();
     assert_eq!(side_names(dir.path(), "t").len(), 2);
     db.execute("DROP TABLE t", ()).unwrap();
-    assert!(
-        side_names(dir.path(), "t").is_empty(),
-        "{:?}",
-        side_names(dir.path(), "t")
-    );
-    assert!(files(dir.path(), "t", "vol").is_empty());
+    let left: Vec<_> = std::fs::read_dir(&table_dir)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "DROP TABLE left {left:?}");
 }

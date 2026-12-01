@@ -1,0 +1,14 @@
+A database written by a build from before table ids, read by
+tests/persistence/table_identity_test.rs. The current build cannot write
+it: every table it creates gets an id and a directory named by the id.
+
+Generator: commit f2257625, program generator.rs.txt placed at
+examples/table_ids_fixture.rs and run as
+
+    cargo run --example table_ids_fixture -- <out>
+
+db.lock files were left out.
+
+1. sealed_before_ids: table s (id INTEGER PRIMARY KEY, n INTEGER), rows
+   (1, 1) to (100, 100) sealed by a checkpoint, then closed. Its files are
+   in volumes/s/, named after the table, and no log record carries an id.
