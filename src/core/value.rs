@@ -678,9 +678,12 @@ impl Value {
             return Value::Null(target_type);
         }
 
-        // Same type - no conversion needed
+        // Same type: the value as it is, a TIMESTAMP without its leap second
         if self.data_type() == target_type {
-            return self.clone();
+            return match self {
+                Value::Timestamp(t) => Value::Timestamp(without_leap_second(*t)),
+                same => same.clone(),
+            };
         }
 
         match target_type {
@@ -809,6 +812,20 @@ impl Value {
         }
     }
 
+    /// `coerce_to_type` for a change the log replays. `leap_seconds` says
+    /// the build that logged it kept a leap second in a TIMESTAMP, so a text
+    /// with second 60 becomes one and a TIMESTAMP that holds one keeps it,
+    /// as they did when the change was made
+    pub(crate) fn coerce_to_type_logged(&self, target_type: DataType, leap_seconds: bool) -> Value {
+        match (leap_seconds, target_type, self) {
+            (true, DataType::Timestamp, Value::Text(s)) => parse_timestamp_keeping_leap(s)
+                .map(Value::Timestamp)
+                .unwrap_or(Value::Null(target_type)),
+            (true, DataType::Timestamp, Value::Timestamp(_)) => self.clone(),
+            _ => self.coerce_to_type(target_type),
+        }
+    }
+
     /// `try_coerce_to_type`, consuming self
     #[inline]
     pub fn try_into_coerce_to_type(self, target_type: DataType) -> Result<Value> {
@@ -829,9 +846,12 @@ impl Value {
             return Value::Null(target_type);
         }
 
-        // Same type - no conversion needed, return self directly
+        // Same type: self as it is, a TIMESTAMP without its leap second
         if self.data_type() == target_type {
-            return self;
+            return match self {
+                Value::Timestamp(t) => Value::Timestamp(without_leap_second(t)),
+                same => same,
+            };
         }
 
         match target_type {
@@ -1416,6 +1436,57 @@ pub fn parse_timestamp(s: &str) -> Result<DateTime<Utc>> {
     }
 }
 
+thread_local! {
+    /// Set while `parse_timestamp_keeping_leap` reads a text on this thread
+    static KEEP_LEAP_SECOND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `parse_timestamp` as a build from before a TIMESTAMP held no leap second
+/// read `s`: second 60 stays one. Only for a change such a build logged.
+/// The fold alone asks, when it meets a leap second, so no other read pays
+#[cold]
+pub(crate) fn parse_timestamp_keeping_leap(s: &str) -> Result<DateTime<Utc>> {
+    struct Kept;
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            KEEP_LEAP_SECOND.set(false);
+        }
+    }
+    KEEP_LEAP_SECOND.set(true);
+    let _kept = Kept;
+    parse_timestamp(s)
+}
+
+/// `t` with a leap second read as the next minute plus its fraction: the
+/// instant its seconds and nanoseconds since the epoch name together
+#[inline(always)]
+pub(crate) fn without_leap_second(t: DateTime<Utc>) -> DateTime<Utc> {
+    match t.timestamp_subsec_nanos() < 1_000_000_000 {
+        true => t,
+        false => leap_second_folded(t),
+    }
+}
+
+/// `without_leap_second` of a time read with no zone, which only the fold
+/// can carry out of years 0000 to 9999: None when it does
+#[inline(always)]
+fn leap_second_read(t: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    match t.timestamp_subsec_nanos() < 1_000_000_000 {
+        true => Some(t),
+        false => Some(leap_second_folded(t)).filter(timestamp_computable),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn leap_second_folded(t: DateTime<Utc>) -> DateTime<Utc> {
+    if KEEP_LEAP_SECOND.get() {
+        return t;
+    }
+    let nanos = t.timestamp_subsec_nanos() - 1_000_000_000;
+    DateTime::from_timestamp(t.timestamp() + 1, nanos).unwrap_or(t)
+}
+
 /// Whether `t` lies in years 0000 to 9999 UTC, the range a TIMESTAMP is
 /// computed in and its text form writes
 pub(crate) fn timestamp_computable(t: &DateTime<Utc>) -> bool {
@@ -1517,7 +1588,8 @@ fn zone_written(s: &str) -> bool {
     }
 }
 
-/// `parse_timestamp` through chrono's parser, one format after another
+/// `parse_timestamp` through chrono's parser, one format after another.
+/// Second 60 reads as the next minute plus its fraction
 fn parse_timestamp_formats(s: &str) -> Result<DateTime<Utc>> {
     #[cfg(test)]
     TS_FORMAT_PARSES.with(|count| count.set(count.get() + 1));
@@ -1531,13 +1603,16 @@ fn parse_timestamp_formats(s: &str) -> Result<DateTime<Utc>> {
                 // In UTC the zone can move the year out of the range
                 if let Some(t) = DateTime::parse_from_str(s, format)
                     .ok()
-                    .map(|t| t.with_timezone(&Utc))
+                    .map(|t| without_leap_second(t.with_timezone(&Utc)))
                     .filter(timestamp_computable)
                 {
                     return Ok(t);
                 }
-            } else if let Ok(ndt) = NaiveDateTime::parse_from_str(s, format) {
-                return Ok(Utc.from_utc_datetime(&ndt));
+            } else if let Some(t) = NaiveDateTime::parse_from_str(s, format)
+                .ok()
+                .and_then(|ndt| leap_second_read(Utc.from_utc_datetime(&ndt)))
+            {
+                return Ok(t);
             }
         }
         for format in DATE_FORMATS {
@@ -1549,7 +1624,8 @@ fn parse_timestamp_formats(s: &str) -> Result<DateTime<Utc>> {
     // A time of day alone is read on 1970-01-01, the same whenever it is read
     for format in TIME_FORMATS {
         if let Ok(time) = NaiveTime::parse_from_str(s, format) {
-            return Ok(Utc.from_utc_datetime(&NaiveDate::default().and_time(time)));
+            let t = Utc.from_utc_datetime(&NaiveDate::default().and_time(time));
+            return Ok(without_leap_second(t));
         }
     }
     Err(Error::parse(format!("invalid timestamp format: {}", s)))

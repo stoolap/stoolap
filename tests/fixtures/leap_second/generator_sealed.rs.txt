@@ -1,0 +1,26 @@
+//! Writes a database whose log changes a column added with a leap second
+//! as its default, over a row sealed before the column was added, as builds
+//! from before a TIMESTAMP held no leap second wrote it, and prints what
+//! that build reads
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    // sealed_row_default: row 1 is sealed, the three changes are in the log
+    let db =
+        Database::open(&format!("file://{out}/sealed_row_default?checkpoint_interval=3600")).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2016-12-31 23:59:60.5'",
+        "ALTER TABLE t MODIFY COLUMN ts TIMESTAMP NOT NULL",
+        "ALTER TABLE t MODIFY COLUMN ts TEXT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    for row in db.query("SELECT ts FROM t", ()).unwrap() {
+        println!("SELECT ts FROM t: {:?}", row.unwrap().get::<String>(0).unwrap());
+    }
+    std::process::exit(0);
+}
