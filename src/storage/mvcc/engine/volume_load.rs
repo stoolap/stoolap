@@ -79,7 +79,6 @@ impl VolumeLoad {
             let volume_id = next_volume_id();
             let writer = VolumeFileWriter::new(
                 &self.dir,
-                &self.table,
                 volume_id,
                 &self.schema,
                 self.volume_rows,
@@ -187,10 +186,14 @@ impl MVCCEngine {
     ) -> Result<Option<VolumeLoad>> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::volume_load_beginning();
-        let pm = match self.persistence.as_ref() {
-            Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok(None),
-        };
+        if !self
+            .persistence
+            .as_ref()
+            .as_ref()
+            .is_some_and(|pm| pm.is_enabled())
+        {
+            return Ok(None);
+        }
         let table = table.to_lowercase();
         let store = self.get_version_store(&table)?;
         // The handle's schema is its store's, so the same schema is the same
@@ -206,6 +209,9 @@ impl MVCCEngine {
             return Ok(None);
         }
         let mgr = self.get_or_create_segment_manager(&table);
+        let Some(dir) = mgr.table_dir() else {
+            return Ok(None);
+        };
         let generation = mgr.schema_generation();
         if generation & 1 != 0 {
             return Ok(None);
@@ -253,7 +259,7 @@ impl MVCCEngine {
             registry: Arc::clone(&self.registry),
             txn_id,
             loads: Some(Arc::clone(&self.volume_loads)),
-            dir: pm.path().join("volumes"),
+            dir,
             compress,
             volume_rows,
             writer: None,

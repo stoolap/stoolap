@@ -324,7 +324,7 @@ fn a_captured_load_keeps_the_unique_index_the_cold_entry_built() {
     let mgr = SegmentManager::load_from_disk("t", &volume_dir)
         .unwrap()
         .unwrap();
-    let vol = io::read_volume_from_disk(&io::list_volumes(&volume_dir, "t")[0]).unwrap();
+    let vol = io::read_volume_from_disk(&io::list_volumes(&volume_dir.join("t"))[0]).unwrap();
     vol.prebuild_unique_index(&[1]).unwrap();
     let built = Arc::clone(vol.unique_indices.read().get(&vec![1]).unwrap());
     let seg_id = mgr.manifest().segments[0].segment_id;

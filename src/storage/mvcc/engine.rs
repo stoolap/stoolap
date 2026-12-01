@@ -1382,12 +1382,14 @@ fn remove_dropped_table_files(
     let Some(pm) = persistence.as_ref().filter(|pm| pm.is_enabled()) else {
         return Ok(());
     };
-    let vol_dir = pm.path().join("volumes");
-    let _ = crate::storage::volume::io::delete_all_volumes(&vol_dir, table_name);
+    let table_dir = mgr
+        .and_then(|mgr| mgr.table_dir())
+        .unwrap_or_else(|| pm.path().join("volumes").join(table_name));
+    let _ = crate::storage::volume::io::delete_all_volumes(&table_dir);
     if let Some(mgr) = mgr {
         mgr.retire()?;
     }
-    let _ = std::fs::remove_dir(vol_dir.join(table_name));
+    let _ = std::fs::remove_dir(&table_dir);
     Ok(())
 }
 
@@ -2237,10 +2239,8 @@ impl MVCCEngine {
                 "the snapshot volume of table {table_name} could not be promoted to volumes/"
             )));
         };
-        let path = pm
-            .path()
-            .join("volumes")
-            .join(table_name)
+        let path = self
+            .table_dir(pm, table_name)
             .join(format!("vol_{:016x}.vol", volume_id));
         let volume = crate::storage::volume::io::read_volume_from_disk(&path)?;
         self.register_volume_with_id(table_name, Arc::new(volume), volume_id)
@@ -2282,8 +2282,7 @@ impl MVCCEngine {
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let vol_dir = pm.path().join("volumes");
-        let table_vol_dir = vol_dir.join(table_name);
+        let table_vol_dir = self.table_dir(pm, table_name);
         if let Some(volume_id) = marked
             && table_vol_dir
                 .join(format!("vol_{:016x}.vol", volume_id))
@@ -2922,12 +2921,14 @@ impl MVCCEngine {
                         mgr.clear();
                     }
                 }
-                // Delete standalone volume files from disk
+                // Delete standalone volume files from disk, from the directory of
+                // the record's name: the manager under that name may be one the
+                // open gave to another table's moved files
                 if let Some(ref pm) = *self.persistence
                     && pm.is_enabled()
                 {
-                    let vol_dir = pm.path().join("volumes");
-                    let _ = crate::storage::volume::io::delete_all_volumes(&vol_dir, &table_name);
+                    let table_dir = pm.path().join("volumes").join(&table_name);
+                    let _ = crate::storage::volume::io::delete_all_volumes(&table_dir);
                 }
             }
         }
@@ -4399,26 +4400,35 @@ impl MVCCEngine {
         get_or_create_segment_manager(&self.segment_managers, &self.persistence, table_name)
     }
 
+    /// The directory of `table_name`'s files: its manager's, or the one
+    /// named after the table when it has none
+    fn table_dir(&self, pm: &PersistenceManager, table_name: &str) -> std::path::PathBuf {
+        let mgr = self.segment_managers.read().get(table_name).cloned();
+        mgr.and_then(|mgr| mgr.table_dir())
+            .unwrap_or_else(|| pm.path().join("volumes").join(table_name))
+    }
+
     /// Clean up stale .dv files from disk left over by previous versions.
     /// In the new design, delete vectors are no longer used. Hot versions
     /// shadow cold versions via skip sets at scan time.
     fn cleanup_stale_dv_files(&self) {
-        let pm = match self.persistence.as_ref() {
-            Some(pm) if pm.is_enabled() => pm,
-            _ => return,
-        };
+        if !self
+            .persistence
+            .as_ref()
+            .as_ref()
+            .is_some_and(|pm| pm.is_enabled())
+        {
+            return;
+        }
 
-        let vol_dir = pm.path().join("volumes");
-
-        // Collect table names under read lock, then process without holding it
-        let table_names: Vec<String> = {
+        // Collect table directories under read lock, then process without holding it
+        let table_dirs: Vec<std::path::PathBuf> = {
             let mgrs = self.segment_managers.read();
-            mgrs.keys().cloned().collect()
+            mgrs.values().filter_map(|mgr| mgr.table_dir()).collect()
         };
 
-        for table_name in &table_names {
-            let table_dir = vol_dir.join(table_name);
-            if let Ok(entries) = std::fs::read_dir(&table_dir) {
+        for table_dir in &table_dirs {
+            if let Ok(entries) = std::fs::read_dir(table_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.extension().and_then(|e| e.to_str()) == Some("dv") {
@@ -4663,7 +4673,8 @@ impl MVCCEngine {
                 }
             }
 
-            let paths = crate::storage::volume::io::list_volumes(&vol_dir, &table_name);
+            let table_dir = vol_dir.join(&table_name);
+            let paths = crate::storage::volume::io::list_volumes(&table_dir);
             if paths.is_empty() {
                 continue;
             }
@@ -4677,8 +4688,7 @@ impl MVCCEngine {
             )> = Vec::new();
 
             // The table's side files, read once for every volume
-            let sides =
-                crate::storage::volume::secondary::SideFiles::in_dir(&vol_dir.join(&table_name));
+            let sides = crate::storage::volume::secondary::SideFiles::in_dir(&table_dir);
             for path in paths {
                 let volume_id = parse_volume_id(&path);
                 let volume = match crate::storage::volume::io::read_volume_from_disk(&path) {
@@ -4763,16 +4773,16 @@ impl MVCCEngine {
             // manifest (these files may be the only copy). An empty manager
             // would treat every segment as an orphan and delete it, so leave
             // the files untouched instead.
-            if !vol_dir.join(&table_name).join("manifest.bin").exists() {
+            let table_dir = vol_dir.join(&table_name);
+            if !table_dir.join("manifest.bin").exists() {
                 continue;
             }
 
             // A manifest whose every file is gone still lists their segments
-            let paths = crate::storage::volume::io::list_volumes(&vol_dir, &table_name);
+            let paths = crate::storage::volume::io::list_volumes(&table_dir);
 
             let mgr = self.get_or_create_segment_manager(&table_name);
-            let sides =
-                crate::storage::volume::secondary::SideFiles::in_dir(&vol_dir.join(&table_name));
+            let sides = crate::storage::volume::secondary::SideFiles::in_dir(&table_dir);
             for path in paths {
                 let volume_id = parse_volume_id(&path);
                 let stable_id = volume_id.unwrap_or(0);
@@ -7813,10 +7823,14 @@ impl MVCCEngine {
     }
 
     fn compact_volumes(&self) -> Result<()> {
-        let pm = match self.persistence.as_ref() {
-            Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok(()),
-        };
+        if !self
+            .persistence
+            .as_ref()
+            .as_ref()
+            .is_some_and(|pm| pm.is_enabled())
+        {
+            return Ok(());
+        }
 
         let (compact_threshold, target_volume_rows) = {
             let c = self.config.read();
@@ -8325,8 +8339,9 @@ impl MVCCEngine {
                     continue;
                 }
 
-                let vol_dir = pm.path().join("volumes");
-                let vol_table_dir = vol_dir.join(table_name);
+                let Some(vol_table_dir) = mgr.table_dir() else {
+                    continue;
+                };
                 // A file read by a volume some reader may still hold is
                 // removed when the last holder lets go; the others now
                 let old_filenames: KeySet<String> = volumes
@@ -8355,7 +8370,9 @@ impl MVCCEngine {
 
             // Build compacted volumes, splitting at target_volume_rows boundary.
             // Only one Row is materialized at a time, avoiding O(N) memory.
-            let vol_dir = pm.path().join("volumes");
+            let Some(vol_table_dir) = mgr.table_dir() else {
+                continue;
+            };
             let compress = self.config.read().persistence.volume_compression;
 
             // The merged volumes hold their rows in row id order, or in key
@@ -8557,8 +8574,7 @@ impl MVCCEngine {
             'prepare: for chunk in live_refs.chunks(chunk_size) {
                 let compact_vol_id = crate::storage::volume::io::next_volume_id();
                 let mut writer = match crate::storage::volume::output::VolumeFileWriter::new(
-                    &vol_dir,
-                    table_name,
+                    &vol_table_dir,
                     compact_vol_id,
                     &schema,
                     chunk.len(),
@@ -8629,7 +8645,6 @@ impl MVCCEngine {
             if prepare_error.is_some() || new_volumes.is_empty() {
                 // Clean up any volumes we did write before failure, and
                 // their side files
-                let vol_table_dir = vol_dir.join(table_name);
                 drop(new_sides);
                 for (vid, _, _) in &new_volumes {
                     let fname = format!("vol_{:016x}.vol", vid);
@@ -8670,7 +8685,6 @@ impl MVCCEngine {
                     drop(ddl);
                     let (volumes, _, sides) = prepared.into_parts();
                     drop(sides);
-                    let vol_table_dir = vol_dir.join(table_name);
                     for (vid, _, _) in &volumes {
                         let path = vol_table_dir.join(format!("vol_{:016x}.vol", vid));
                         let _ = std::fs::remove_file(&path);
@@ -8753,7 +8767,6 @@ impl MVCCEngine {
             }
 
             // Now safe to delete old volume files + stale .dv files.
-            let vol_table_dir = vol_dir.join(table_name);
             // A file read by a volume some reader may still hold is removed
             // when the last holder lets go; the others now
             let old_filenames: KeySet<String> = volumes
@@ -8819,10 +8832,14 @@ impl MVCCEngine {
         let seal_incremental_threshold = bounded(SEAL_INCREMENTAL_THRESHOLD);
         let target_volume_rows = self.config.read().persistence.target_volume_rows;
 
-        let pm = match self.persistence.as_ref() {
-            Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok(()),
-        };
+        if !self
+            .persistence
+            .as_ref()
+            .as_ref()
+            .is_some_and(|pm| pm.is_enabled())
+        {
+            return Ok(());
+        }
 
         // Snapshot-safe seal: cutoff is computed per-table (below) to minimize
         // the TOCTOU window between the check and extraction.
@@ -8999,7 +9016,9 @@ impl MVCCEngine {
                 all_rows.sort_by(|a, b| crate::storage::volume::seal::cluster_order(&schema, a, b));
             }
 
-            let vol_dir = pm.path().join("volumes");
+            let Some(table_dir) = mgr.table_dir() else {
+                continue;
+            };
 
             // Build volumes from rows, splitting at target_volume_rows boundary.
             let compress = self.config.read().persistence.volume_compression;
@@ -9013,8 +9032,7 @@ impl MVCCEngine {
             let sealed_volumes = crate::storage::volume::seal::seal_and_persist_multi(
                 &schema,
                 &all_rows,
-                &vol_dir,
-                &table_name,
+                &table_dir,
                 compress,
                 target_volume_rows,
                 &unique_sets,
@@ -9686,8 +9704,8 @@ impl Engine for MVCCEngine {
         if let Some(ref pm) = *self.persistence
             && pm.is_enabled()
         {
-            let vol_dir = pm.path().join("volumes");
-            let _ = crate::storage::volume::io::delete_all_volumes(&vol_dir, &table_lower);
+            let table_dir = self.table_dir(pm, &table_lower);
+            let _ = crate::storage::volume::io::delete_all_volumes(&table_dir);
             let snapshot_dir = pm.path().join("snapshots");
             let ts_path = snapshot_dir.join(&table_lower).join("tombstones.dat");
             let _ = std::fs::remove_file(ts_path);
@@ -12951,7 +12969,7 @@ mod tests {
         engine.force_checkpoint_cycle().unwrap();
         let vol_dir = db_path.join("volumes");
         assert!(
-            !crate::storage::volume::io::list_volumes(&vol_dir, "items").is_empty(),
+            !crate::storage::volume::io::list_volumes(&vol_dir.join("items")).is_empty(),
             "expected sealed standalone volume after checkpoint cycle"
         );
 

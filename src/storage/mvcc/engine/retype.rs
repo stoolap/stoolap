@@ -465,7 +465,9 @@ fn prepare_cold(
     let Some(pm) = shared.persistence.as_ref() else {
         return Ok(ColdCast::default());
     };
-    let dir = pm.path().join("volumes");
+    let Some(dir) = mgr.table_dir() else {
+        return Ok(ColdCast::default());
+    };
     let (dropped, renames, metas) = {
         let manifest = mgr.manifest();
         (
@@ -549,7 +551,6 @@ fn prepare_cold(
             }
             let rewrite = rewrite_volume(
                 &dir,
-                table,
                 schema,
                 (seg_id, &source),
                 |i| segment.is_dead(i),
@@ -585,8 +586,7 @@ fn prepare_cold(
 /// authority kept in its physical order, the column cast to `schema`
 #[allow(clippy::too_many_arguments)]
 fn rewrite_volume(
-    dir: &std::path::Path,
-    table: &str,
+    table_dir: &std::path::Path,
     schema: &Schema,
     (seg_id, source): (u64, &Arc<FrozenVolume>),
     is_dead: impl Fn(usize) -> bool,
@@ -617,8 +617,7 @@ fn rewrite_volume(
     transfer.null_unstorable_casts();
     let id = crate::storage::volume::io::next_volume_id();
     let mut output = crate::storage::volume::output::VolumeFileWriter::new(
-        dir,
-        table,
+        table_dir,
         id,
         schema,
         refs.len(),

@@ -236,18 +236,16 @@ impl TypedSink for VolumeFileWriter {
 }
 
 impl VolumeFileWriter {
-    /// A writer for `dir/table_name/vol_<id>.vol`, sized for
-    /// `expected_rows` (the bloom filters take it)
+    /// A writer for `table_dir/vol_<id>.vol`, sized for `expected_rows`
+    /// (the bloom filters take it)
     pub fn new(
-        dir: &Path,
-        table_name: &str,
+        table_dir: &Path,
         volume_id: u64,
         schema: &Schema,
         expected_rows: usize,
         compress: bool,
     ) -> Result<Self> {
-        let table_dir = dir.join(table_name);
-        std::fs::create_dir_all(&table_dir)
+        std::fs::create_dir_all(table_dir)
             .map_err(|e| io_error("failed to create volume dir", e))?;
         let final_path =
             table_dir.join(format!("vol_{:016x}.{}", volume_id, super::io::VOLUME_EXT));
@@ -962,7 +960,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut writer =
-            VolumeFileWriter::new(dir.path(), "t", 7, schema, rows as usize, true).unwrap();
+            VolumeFileWriter::new(&dir.path().join("t"), 7, schema, rows as usize, true).unwrap();
         writer.index_unique_sets(sets);
         let columns: Vec<&ColumnData> = (0..schema.columns.len())
             .map(|c| by_rows.columns.get(c).unwrap())
@@ -1146,7 +1144,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut writer =
-            VolumeFileWriter::new(dir.path(), "t", 9, &schema, rows as usize, true).unwrap();
+            VolumeFileWriter::new(&dir.path().join("t"), 9, &schema, rows as usize, true).unwrap();
         let ids: Vec<i64> = by_rows.row_ids().unwrap().iter().collect();
         let (id_col, name_col) = (
             by_rows.columns.get(0).unwrap(),
@@ -1225,7 +1223,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let schema = schema();
         let dir = tempfile::tempdir().unwrap();
-        let mut writer = VolumeFileWriter::new(dir.path(), "t", 13, &schema, 10, true).unwrap();
+        let mut writer =
+            VolumeFileWriter::new(&dir.path().join("t"), 13, &schema, 10, true).unwrap();
         // The file being written is writable but not readable: the writer
         // writes it, renames it, and cannot open it to read
         let tmp = writer.path().with_extension("blocks.tmp");
@@ -1346,7 +1345,8 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         assert!(read_volume_from_disk(&path).is_err());
 
-        let mut writer = VolumeFileWriter::new(dir.path(), "t", 11, &schema, 10, true).unwrap();
+        let mut writer =
+            VolumeFileWriter::new(&dir.path().join("t"), 11, &schema, 10, true).unwrap();
         let ids = [1i64, 2];
         let nulls = [false, false];
         let n = [5i64, 6];
@@ -1425,7 +1425,7 @@ mod tests {
         let b_nulls: Vec<bool> = (0..UNIQUE_ROWS).map(b_null).collect();
         let dir = tempfile::tempdir().unwrap();
         let mut writer =
-            VolumeFileWriter::new(dir.path(), "t", 15, &schema, UNIQUE_ROWS, true).unwrap();
+            VolumeFileWriter::new(&dir.path().join("t"), 15, &schema, UNIQUE_ROWS, true).unwrap();
         writer.index_unique_sets(vec![set.clone()]);
         let mut grown = Vec::new();
         for start in (0..UNIQUE_ROWS).step_by(4_096) {
@@ -1511,7 +1511,7 @@ mod tests {
         let doc = |i: i64| format!("{{\"i\":{i},\"k\":\"{}\"}}", "x".repeat(bytes));
         let dir = tempfile::tempdir().unwrap();
         let mut writer =
-            VolumeFileWriter::new(dir.path(), "t", 21, &schema, rows as usize, true).unwrap();
+            VolumeFileWriter::new(&dir.path().join("t"), 21, &schema, rows as usize, true).unwrap();
         match batch {
             None => {
                 for i in 0..rows {
@@ -1653,7 +1653,8 @@ mod tests {
         for (odd, want) in [(None, Some(0)), (Some(rows - 7), None), (Some(3), None)] {
             let dir = tempfile::tempdir().unwrap();
             let mut writer =
-                VolumeFileWriter::new(dir.path(), "t", 1, &schema, rows as usize, true).unwrap();
+                VolumeFileWriter::new(&dir.path().join("t"), 1, &schema, rows as usize, true)
+                    .unwrap();
             for i in 0..rows {
                 let mut cells = row(i);
                 if Some(i) == odd {

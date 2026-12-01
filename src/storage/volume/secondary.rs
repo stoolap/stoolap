@@ -7211,7 +7211,8 @@ mod tests {
         let keys: Vec<i64> = ids.iter().map(|i| (i * 104_729) % 65_521).collect();
         let nulls = vec![false; rows];
         let mut writer =
-            super::super::output::VolumeFileWriter::new(dir, "t", 1, &schema, rows, true).unwrap();
+            super::super::output::VolumeFileWriter::new(&dir.join("t"), 1, &schema, rows, true)
+                .unwrap();
         writer
             .append_typed(
                 &ids,
@@ -7315,7 +7316,8 @@ mod tests {
         let flags: Vec<bool> = ids.iter().map(|i| i % 1000 == 7).collect();
         let nulls = vec![false; rows];
         let mut writer =
-            super::super::output::VolumeFileWriter::new(dir, "t", 1, &schema, rows, true).unwrap();
+            super::super::output::VolumeFileWriter::new(&dir.join("t"), 1, &schema, rows, true)
+                .unwrap();
         let int = |values| TypedCells::Int64 {
             values,
             nulls: &nulls,

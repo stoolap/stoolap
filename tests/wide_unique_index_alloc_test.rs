@@ -72,7 +72,7 @@ fn appending(sets: Vec<Vec<usize>>) -> usize {
     let ids: Vec<i64> = (0..ROWS as i64).collect();
     let nulls = vec![false; ROWS];
     let dir = tempfile::tempdir().unwrap();
-    let mut writer = VolumeFileWriter::new(dir.path(), "t", 1, &schema, ROWS, true).unwrap();
+    let mut writer = VolumeFileWriter::new(&dir.path().join("t"), 1, &schema, ROWS, true).unwrap();
     writer.index_unique_sets(sets);
     let before = allocations();
     for start in (0..ROWS).step_by(BATCH) {
