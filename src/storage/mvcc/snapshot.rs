@@ -944,6 +944,8 @@ impl SnapshotWriter {
             .map_err(|e| Error::internal(format!("failed to write row: {}", e)))?;
 
         self.data_offset += 4 + payload.len() as u64;
+        // Lets the buffer go after an outsized row
+        self.compressor.trim();
         self.row_count += 1;
 
         Ok(())

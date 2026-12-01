@@ -64,7 +64,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 
 # Compression
-lz4rip = { version = "0.12.11", default-features = false, features = ["std"] }
+lz4rip = { version = "0.12.12", default-features = false, features = ["std"] }
 
 # Test support
 tempfile = { version = "3.9", optional = true }

@@ -215,8 +215,7 @@ fn serialize_v4_opts(
 
     // 1. Serialize + compress metadata
     let meta_raw = serialize_volume_metadata(vol)?;
-    let meta_compressed = crate::storage::lz4::compress_prepend_size(&meta_raw)
-        .map_err(|e| std::io::Error::other(format!("metadata LZ4: {e}")))?;
+    let meta_compressed = crate::storage::lz4::compress_prepend_size(&meta_raw);
     drop(meta_raw);
 
     // 2. Build CompressedBlockStore (compresses all column blocks when enabled)

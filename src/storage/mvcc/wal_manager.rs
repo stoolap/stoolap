@@ -153,7 +153,6 @@ impl WalFlags {
     }
 
     /// Clear a flag
-    #[cfg(test)]
     pub fn clear(&mut self, flag: WalFlags) {
         self.0 &= !flag.0;
     }
@@ -393,10 +392,14 @@ impl WALEntry {
         // Version (1 byte)
         buf.push(WAL_FORMAT_VERSION);
 
-        // Flags (1 byte) - set COMPRESSED if using compression
+        // Flags (1 byte) - COMPRESSED exactly when `payload` is compressed, so
+        // a decoded entry written back raw does not keep the flag it was read
+        // with
         let mut flags = self.flags;
         if use_compression {
             flags.set(WalFlags::COMPRESSED);
+        } else {
+            flags.clear(WalFlags::COMPRESSED);
         }
         buf.push(flags.as_byte());
 
@@ -3002,6 +3005,40 @@ mod tests {
         let flags = WalFlags::from_byte(encoded[5]);
         let decoded = WALEntry::decode(0, 0, flags, &encoded[32..]).unwrap();
         assert!(decoded.data == data, "the data read back differs");
+    }
+
+    #[test]
+    fn a_compressed_record_written_back_raw_clears_the_compressed_flag() {
+        // Bytes LZ4 cannot shrink, stored compressed (as another encoder may
+        // have stored them), so writing the decoded entry back takes the raw
+        // fallback
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        let data: Vec<u8> = (0..300)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let packed = crate::storage::lz4::compress_prepend_size(&data);
+        let entry = WALEntry::new(1, "t".to_string(), 2, WALOperationType::Insert, Vec::new());
+        let stored = entry.encode_payload(&packed, true);
+        let read = WALEntry::decode(0, 0, WalFlags::from_byte(stored[5]), &stored[32..]).unwrap();
+        assert!(read.flags.contains(WalFlags::COMPRESSED));
+        assert!(read.data == data, "the stored data reads back differently");
+
+        let rewritten = read.encode();
+        let flags = WalFlags::from_byte(rewritten[5]);
+        assert!(
+            !flags.contains(WalFlags::COMPRESSED),
+            "the raw record keeps the COMPRESSED flag"
+        );
+        let reread = WALEntry::decode(0, 0, flags, &rewritten[32..]).unwrap();
+        assert!(
+            reread.data == data,
+            "the rewritten data reads back differently"
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //! rows and V4 volume metadata store them: the length as a little-endian
 //! u32, then the block
 
-use lz4rip::block::{CompressError, Compressor, DecompressError};
+use lz4rip::block::{Compressor, DecompressError};
 
 /// A payload above this size gives the scratch buffer back once encoded
 const KEPT_SCRATCH_BYTES: usize = 64 * 1024;
@@ -59,12 +59,11 @@ impl PrefixedCompressor {
 }
 
 /// `data` compressed, its length first
-pub(crate) fn compress_prepend_size(data: &[u8]) -> Result<Vec<u8>, CompressError> {
-    let mut packed = vec![0u8; 4 + lz4rip::get_maximum_output_size(data.len())];
-    packed[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
-    let len = lz4rip::compress_into(data, &mut packed[4..])?;
-    packed.truncate(4 + len);
-    Ok(packed)
+pub(crate) fn compress_prepend_size(data: &[u8]) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(4 + lz4rip::get_maximum_output_size(data.len()));
+    packed.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    lz4rip::compress_append(data, &mut packed);
+    packed
 }
 
 /// The data of a block written with its length first
