@@ -615,11 +615,13 @@ impl MVCCTable {
         column_type: DataType,
         nullable: bool,
         default_expr: Option<String>,
-        default_value: Option<Value>,
+        mut default_value: Option<Value>,
     ) -> Result<()> {
         crate::core::check_column_name(name)?;
-        if let Some(Value::Timestamp(t)) = &default_value {
-            crate::core::value::timestamp_in_range(*t)?;
+        // The rows take the default as a write of it would store it
+        if let Some(Value::Timestamp(t)) = &mut default_value {
+            use crate::core::value::{timestamp_in_range, without_leap_second};
+            *t = timestamp_in_range(without_leap_second(*t))?;
         }
         let next_id = self.version_store.schema().columns.len();
         let column = crate::core::SchemaColumn::with_default_value(
@@ -1901,8 +1903,8 @@ impl MVCCTable {
     }
 
     /// Validates and coerces a row against the schema; a row that needs no
-    /// coercion, holds no refused NULL and no TIMESTAMP outside the stored
-    /// range is valid as is
+    /// coercion, holds no refused NULL, no TIMESTAMP outside the stored range
+    /// and no leap second is valid as is
     #[inline(always)]
     fn validate_and_coerce_row(&self, row: &mut Row) -> Result<()> {
         let columns = &self.cached_schema.columns;
@@ -1915,6 +1917,7 @@ impl MVCCTable {
                     Value::Timestamp(t) => {
                         col.data_type == DataType::Timestamp
                             && crate::core::value::timestamp_fits(t)
+                            && t.timestamp_subsec_nanos() < 1_000_000_000
                     }
                     Value::Extension(_) if col.data_type == DataType::Vector => {
                         value.data_type() == DataType::Vector
@@ -1949,6 +1952,13 @@ impl MVCCTable {
 
         // Validate and coerce each column
         for (i, col) in schema.columns.iter().enumerate() {
+            // A leap second is stored as the next minute plus its fraction, as its text reads
+            if let Some(Value::Timestamp(t)) = row.get(i)
+                && t.timestamp_subsec_nanos() >= 1_000_000_000
+            {
+                let folded = crate::core::value::without_leap_second(*t);
+                let _ = row.set(i, Value::Timestamp(folded));
+            }
             let value = row.get(i).ok_or_else(|| {
                 Error::internal(format!("nil value at index {} (column '{}')", i, col.name))
             })?;

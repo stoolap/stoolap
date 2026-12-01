@@ -171,16 +171,17 @@ impl stoolap::functions::tvf::TableValuedFunction for PairRange {
         &self,
         args: &[stoolap::core::Value],
         _limit: Option<usize>,
-    ) -> stoolap::core::Result<stoolap::core::RowVec> {
+    ) -> stoolap::core::Result<Box<dyn stoolap::functions::tvf::TvfRows>> {
         let [first, second] = args else {
             return Err(stoolap::core::Error::invalid_argument(
                 "PAIR_RANGE takes two arguments",
             ));
         };
-        let mut rows = stoolap::core::RowVec::new();
-        rows.push((0, stoolap::core::Row::from_values(vec![first.clone()])));
-        rows.push((1, stoolap::core::Row::from_values(vec![second.clone()])));
-        Ok(rows)
+        let rows =
+            [first, second].map(|value| stoolap::core::Row::from_values(vec![value.clone()]));
+        Ok(Box::new(stoolap::functions::tvf::HeldRows::new(
+            rows.to_vec(),
+        )))
     }
 }
 

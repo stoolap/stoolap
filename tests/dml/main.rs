@@ -31,6 +31,7 @@ mod bug_insert_select_upsert_dup_test;
 mod bug_upsert_no_pk_test;
 mod check_rule_test;
 mod copy_from_test;
+mod default_conversion_rule_test;
 mod delete_judged_version_test;
 mod delete_test;
 mod delete_where_asked_once_test;

@@ -2568,12 +2568,11 @@ impl stoolap::functions::tvf::TableValuedFunction for NamedRows {
         &self,
         _args: &[stoolap::core::Value],
         _limit: Option<usize>,
-    ) -> stoolap::core::Result<stoolap::core::RowVec> {
-        let mut rows = stoolap::core::RowVec::new();
-        for n in [1i64, 2] {
-            rows.push((n, stoolap::core::Row::from_values(vec![n.into()])));
-        }
-        Ok(rows)
+    ) -> stoolap::core::Result<Box<dyn stoolap::functions::tvf::TvfRows>> {
+        let rows = [1i64, 2].map(|n| stoolap::core::Row::from_values(vec![n.into()]));
+        Ok(Box::new(stoolap::functions::tvf::HeldRows::new(
+            rows.to_vec(),
+        )))
     }
 }
 

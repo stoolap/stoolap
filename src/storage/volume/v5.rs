@@ -192,7 +192,7 @@ pub(crate) fn write_tail<W: Write>(
     for s in &all {
         let packed;
         let (stored, codec): (&[u8], u8) = if s.compress {
-            packed = lz4_flex::block::compress(&s.bytes);
+            packed = lz4rip::compress(&s.bytes);
             if packed.len() < s.bytes.len() {
                 (&packed, CODEC_LZ4)
             } else {
@@ -382,7 +382,7 @@ pub(crate) fn open(
             CODEC_LZ4 => {
                 let limit = stored.saturating_mul(LZ4_MAX_RATIO).saturating_add(16);
                 let decoded = bounded(decoded, limit, "decoded section")?;
-                let out = lz4_flex::block::decompress(&bytes, decoded)
+                let out = lz4rip::decompress(&bytes, decoded)
                     .map_err(|e| invalid(format!("section {kind}: {e}")))?;
                 if out.len() != decoded {
                     return Err(invalid(format!("section {kind} decoded length")));

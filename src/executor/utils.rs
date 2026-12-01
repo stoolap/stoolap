@@ -2639,6 +2639,39 @@ fn qualified_name_start(column: &str, qualifier: &str) -> Option<usize> {
     eq_names(q, qualifier).then_some(q.len() + QUALIFIER_SEP.len_utf8())
 }
 
+/// The error `validate_coercion` raises for a value `column_name`'s type
+/// cannot read, for a DEFAULT of that value
+#[cold]
+#[inline(never)]
+pub(crate) fn unconvertible_default(
+    value: &Value,
+    target_type: DataType,
+    column_name: &str,
+) -> Error {
+    let unread = Value::Null(target_type);
+    super::dml::validate_coercion(value, &unread, column_name, target_type, 0)
+        .err()
+        .unwrap_or_else(|| Error::internal("a NULL default is taken as it is"))
+}
+
+/// The value a DEFAULT's program gave, read as its column's type: an error
+/// when the type cannot read it, never a NULL
+#[inline(never)]
+pub(crate) fn default_read(
+    value: Value,
+    target_type: DataType,
+    column_name: &str,
+) -> crate::core::Result<Value> {
+    // A NULL or a value of the column's type is taken as it is
+    if value.is_null() || value.data_type() == target_type {
+        return value.try_into_coerce_to_type(target_type);
+    }
+    match value.try_coerce_to_type(target_type)? {
+        read if read.is_null() => Err(unconvertible_default(&value, target_type, column_name)),
+        read => Ok(read),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

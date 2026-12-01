@@ -67,6 +67,9 @@ pub(super) struct Shared<'a> {
     /// WAL replay applies the change to the hot rows only, with no record:
     /// the volumes are repaired once the log is replayed
     pub replaying: bool,
+    /// The change is replayed from a record of a build whose TIMESTAMP kept
+    /// a leap second: a text with second 60 is cast to one
+    pub leap_seconds: bool,
 }
 
 /// Runs `change` with the DDL guard held: the policy, the close, the cast
@@ -97,7 +100,7 @@ pub(super) fn change_column_type(shared: &Shared<'_>, change: &ColumnTypeChange<
     // A volume sealed before the column was added reads its default
     let default = next.columns[column].default_value.take();
     next.columns[column].default_value =
-        default.map(|value| value.coerce_to_type(change.data_type));
+        default.map(|value| value.coerce_to_type_logged(change.data_type, shared.leap_seconds));
     // A change the log replays was taken when it was made
     if let (false, Some(Value::Timestamp(t))) =
         (shared.replaying, &next.columns[column].default_value)
@@ -133,7 +136,12 @@ pub(super) fn change_column_type(shared: &Shared<'_>, change: &ColumnTypeChange<
         && change.judge.is_none();
     let cast = match rowless {
         true => HotCast::of_schema(CompactArc::clone(&next)),
-        false => store.prepare_cast(column, CompactArc::clone(&next), retyped)?,
+        false => store.prepare_cast(
+            column,
+            CompactArc::clone(&next),
+            retyped,
+            shared.leap_seconds,
+        )?,
     };
     let mgr = if shared.replaying {
         None

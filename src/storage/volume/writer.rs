@@ -736,7 +736,7 @@ impl CompressedBlockStore {
                 let raw = serialize_column_block(col, start, end);
                 col_decomp_lens.push(raw.len());
                 if compress {
-                    let compressed = lz4_flex::compress(&raw);
+                    let compressed = lz4rip::compress(&raw);
                     if compressed.len() < raw.len() {
                         col_blocks.push(compressed);
                     } else {
@@ -1292,7 +1292,7 @@ impl CompressedBlockStore {
             raw.try_reserve_exact(decomp_len)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
             raw.resize(decomp_len, 0);
-            let decoded_len = lz4_flex::decompress_into(block, &mut raw).map_err(|e| {
+            let decoded_len = lz4rip::decompress_into(block, &mut raw).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
@@ -1355,7 +1355,7 @@ impl CompressedBlockStore {
             lz4_buf.resize(decomp_len, 0);
         }
         let decoded_len =
-            lz4_flex::decompress_into(block, &mut lz4_buf[..decomp_len]).map_err(|e| {
+            lz4rip::decompress_into(block, &mut lz4_buf[..decomp_len]).map_err(|e| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(

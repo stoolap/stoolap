@@ -22,7 +22,7 @@ CREATE TABLE events (
 );
 ```
 
-A TIMESTAMP is computed with between `0000-01-01 00:00:00` and `9999-12-31 23:59:59.999999999`: a comparison, a `CAST` or a literal such as `'9999-12-31'` reads it in full. Moving a timestamp by an INTERVAL or a number of days (`+`, `-`, `DATE_ADD`, `DATE_SUB`) to a point outside that range is an error.
+A TIMESTAMP is computed with between `0000-01-01 00:00:00` and `9999-12-31 23:59:59.999999999`: a comparison, a `CAST` or a literal such as `'9999-12-31'` reads it in full. Moving a timestamp by an INTERVAL or a number of days (`+`, `-`, `DATE_ADD`, `DATE_SUB`) to a point outside that range is an error. The range is in UTC: a text with a zone is read as a TIMESTAMP only when its UTC time lies in it, so `'9999-12-31T23:00:00-01:00'`, which is `10000-01-01 00:00:00` UTC, reads as no timestamp, as `'10000-01-01'` does.
 
 A table stores a TIMESTAMP as nanoseconds since 1970-01-01, which holds `1677-09-21 00:12:43.145224192` to `2262-04-11 23:47:16.854775807` UTC. Writing one outside that range with `INSERT`, `UPDATE` or an upsert, or giving one to the existing rows with `ALTER TABLE ... ADD COLUMN ... DEFAULT` or `MODIFY COLUMN`, is an error and changes nothing, as is reading a table `AS OF TIMESTAMP` a time outside it, `TIME_TRUNC` of one, and handing one to a driver through the C API. For "no end", store NULL rather than a far date such as `9999-12-31`.
 
@@ -47,6 +47,8 @@ Based on the implementation, Stoolap recognizes various date and time formats:
 ```
 
 Either form may end with a time zone after the time: `Z`, `+HH`, `+HHMM` or `+HH:MM` (or with `-`), optionally after a space. The value is that instant in UTC, so `'2023-05-15 16:30:45+02:00'`, `'2023-05-15T09:30:45-05'` and `'2023-05-15 14:30:45Z'` are all `2023-05-15 14:30:45` UTC. A zone outside `-23:59` to `+23:59`, or one written as a name such as `UTC`, does not read: the text is no timestamp.
+
+A TIMESTAMP holds no leap second. A time with second 60 reads as the next minute plus its fraction, so `'2016-12-31 23:59:60.5'` is `2017-01-01 00:00:00.5` in a comparison, a `CAST`, a literal and a stored row alike, and `'9999-12-31 23:59:60'`, which would be `10000-01-01 00:00:00`, reads as no timestamp. A leap second given through the API as a value becomes the same time when it is written to a TIMESTAMP column, or made the default of one, before a `CHECK`, a unique key or `RETURNING` sees the row.
 
 A typed literal, `TIMESTAMP '...'` or `DATE '...'`, whose text does not read as a timestamp is an error, as writing that text into a TIMESTAMP column is.
 

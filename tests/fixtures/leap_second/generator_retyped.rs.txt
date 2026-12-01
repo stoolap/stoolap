@@ -1,0 +1,43 @@
+//! Writes databases whose log holds a change of a TEXT column to TIMESTAMP
+//! over a leap second text, as builds from before a TIMESTAMP held none
+//! wrote it, and prints what that build reads
+use stoolap::Database;
+
+fn run(out: &str, name: &str, statements: &[&str], read: &str) {
+    let db = Database::open(&format!("file://{out}/{name}?checkpoint_interval=3600")).unwrap();
+    for sql in statements {
+        db.execute(sql, ()).unwrap();
+    }
+    for row in db.query(read, ()).unwrap() {
+        println!("{name}: {read}: {:?}", row.unwrap().get::<String>(0).unwrap());
+    }
+    std::mem::forget(db);
+}
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    // text_timestamp_text: the column went to TIMESTAMP and back, all in the log
+    run(
+        &out,
+        "text_timestamp_text",
+        &[
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, s TEXT)",
+            "INSERT INTO a VALUES (1, '2016-12-31 23:59:60.5')",
+            "ALTER TABLE a MODIFY COLUMN s TIMESTAMP",
+            "ALTER TABLE a MODIFY COLUMN s TEXT",
+        ],
+        "SELECT s FROM a",
+    );
+    // unique_text_timestamp: two keys the older build took as distinct times
+    run(
+        &out,
+        "unique_text_timestamp",
+        &[
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, s TEXT UNIQUE)",
+            "INSERT INTO b VALUES (1, '2016-12-31 23:59:60.5'), (2, '2017-01-01 00:00:00.5')",
+            "ALTER TABLE b MODIFY COLUMN s TIMESTAMP",
+        ],
+        "SELECT CAST(s AS TEXT) FROM b ORDER BY id",
+    );
+    std::process::exit(0);
+}

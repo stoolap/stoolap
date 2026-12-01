@@ -209,7 +209,8 @@ fn try_extract_simple_value(expr: &Expression, ctx: &ExecutionContext) -> Option
 }
 
 /// Evaluate one default slot for a row: run the per-row program when the
-/// default is non-literal, else clone the constant template value.
+/// default is non-literal, else clone the constant template value. A value
+/// the column's type cannot read is an error, never a NULL
 pub(crate) fn eval_default_slot(
     vm: &mut super::expression::ExprVM,
     exec_ctx: &super::expression::ExecuteContext,
@@ -217,17 +218,18 @@ pub(crate) fn eval_default_slot(
     template_val: &Value,
 ) -> Result<Value> {
     Ok(match program {
-        Some((Ok(program), target)) => vm
-            .execute(program, exec_ctx)?
-            .try_into_coerce_to_type(*target)?,
-        Some((Err(e), _)) => return Err(e.clone()),
+        Some((Ok(program), target, column)) => {
+            super::utils::default_read(vm.execute(program, exec_ctx)?, *target, column)?
+        }
+        Some((Err(e), ..)) => return Err(e.clone()),
         None => template_val.clone(),
     })
 }
 
 /// A non-literal default's program, or the error it failed to compile
-/// with, raised only when a row takes the default
-pub(crate) type DefaultSlot = Option<(Result<super::expression::SharedProgram>, DataType)>;
+/// with, raised only when a row takes the default; with the column's type
+/// and name
+pub(crate) type DefaultSlot = Option<(Result<super::expression::SharedProgram>, DataType, String)>;
 
 use crate::parser::parse_stored_expression;
 
@@ -250,21 +252,30 @@ pub(crate) fn build_default_slots(schema: &crate::core::Schema) -> (Vec<Value>, 
         let expr = match parse_stored_expression(expr_str, "default", &c.name) {
             Ok(expr) => expr,
             Err(e) => {
-                programs[i] = Some((Err(e), target));
+                programs[i] = Some((Err(e), target, c.name.clone()));
                 continue;
             }
         };
         // A literal outside the column's range runs as a program, whose error
-        // a row that takes it raises
-        if let Some(Ok(value)) =
-            try_extract_literal(&expr).map(|v| v.try_into_coerce_to_type(target))
-        {
-            values[i] = value;
-            continue;
+        // a row that takes it raises. One the column's type cannot read is
+        // that row's error too, never a NULL
+        if let Some(literal) = try_extract_literal(&expr) {
+            match literal.try_coerce_to_type(target) {
+                Ok(read) if !literal.is_null() && read.is_null() => {
+                    let error = super::utils::unconvertible_default(&literal, target, &c.name);
+                    programs[i] = Some((Err(error), target, c.name.clone()));
+                    continue;
+                }
+                Ok(read) => {
+                    values[i] = read;
+                    continue;
+                }
+                Err(_) => {}
+            }
         }
         let program =
             super::aggregation::compile_over_slots(&expr, &[], registry, None, false, None);
-        programs[i] = Some((program, target));
+        programs[i] = Some((program, target, c.name.clone()));
     }
     (values, programs)
 }
@@ -4082,7 +4093,8 @@ impl Executor {
         Ok(result)
     }
 
-    /// The value of column `column`'s default text, evaluated once
+    /// The value of column `column`'s default text, evaluated once; an
+    /// error when the column's type cannot read it
     pub(crate) fn evaluate_default_expr(
         &self,
         default_expr: &str,
@@ -4092,7 +4104,14 @@ impl Executor {
         let expr = parse_stored_expression(default_expr, "default", column)?;
         // Constant expression - no row context needed
         let value = super::expression::evaluate_once(&expr, None)?;
-        value.try_into_coerce_to_type(target_type)
+        match value.try_coerce_to_type(target_type)? {
+            read if !value.is_null() && read.is_null() => Err(super::utils::unconvertible_default(
+                &value,
+                target_type,
+                column,
+            )),
+            read => Ok(read),
+        }
     }
 
     #[inline(never)]
@@ -4258,7 +4277,7 @@ mod tests {
         assert!(compile_check_programs(&schema).is_err(), "the CHECK");
         let (_, programs) = build_default_slots(&schema);
         assert!(
-            matches!(programs[1], Some((Err(_), _))),
+            matches!(programs[1], Some((Err(_), ..))),
             "the DEFAULT, raised by a row that takes it"
         );
         let executor = create_test_executor();
