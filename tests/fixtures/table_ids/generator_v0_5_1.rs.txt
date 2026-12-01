@@ -129,5 +129,62 @@ fn main() {
     stoolap::test_failpoints::after_checkpoint_managers_taken(move || crash_image(&dir, &to));
     run(&db, &["PRAGMA CHECKPOINT"]);
     db.close().unwrap();
+
+    let dir = work.join("recreated_then_unbounded");
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.display()
+    ))
+    .unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+            "PRAGMA CHECKPOINT",
+            "INSERT INTO a SELECT value, value FROM generate_series(101, 150)",
+            "PRAGMA CHECKPOINT",
+            "DROP TABLE a",
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 50)",
+        ],
+    );
+    let reader = db.clone();
+    run(&reader, &["BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT"]);
+    let _ = reader.query("SELECT COUNT(*) FROM a", ()).unwrap().count();
+    run(&db, &["INSERT INTO a VALUES (1000, 1000)", "PRAGMA CHECKPOINT"]);
+    run(&reader, &["ROLLBACK"]);
+    drop(reader);
+    let to = out.join("recreated_then_unbounded");
+    stoolap::test_failpoints::after_checkpoint_managers_taken(move || crash_image(&dir, &to));
+    run(&db, &["PRAGMA CHECKPOINT"]);
+    db.close().unwrap();
+
+    let dir = work.join("rolled_back_create_then_unbounded");
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.display()
+    ))
+    .unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+            "BEGIN",
+            "CREATE TABLE x (id INTEGER PRIMARY KEY)",
+            "ROLLBACK",
+        ],
+    );
+    let reader = db.clone();
+    run(&reader, &["BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT"]);
+    let _ = reader.query("SELECT COUNT(*) FROM a", ()).unwrap().count();
+    run(&db, &["INSERT INTO a VALUES (1000, 1000)", "PRAGMA CHECKPOINT"]);
+    run(&reader, &["ROLLBACK"]);
+    drop(reader);
+    let to = out.join("rolled_back_create_then_unbounded");
+    stoolap::test_failpoints::after_checkpoint_managers_taken(move || crash_image(&dir, &to));
+    run(&db, &["PRAGMA CHECKPOINT"]);
+    db.close().unwrap();
     std::fs::remove_dir_all(&work).unwrap();
 }

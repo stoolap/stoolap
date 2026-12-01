@@ -9,7 +9,8 @@ checkout of its build and run as
     cargo run --features test-failpoints --example table_ids_fixture -- <out>
 
 - generator.rs.txt, commit f2257625: fixtures 1 to 4, 6 to 8, 10 and 14.
-- generator_v0_5_1.rs.txt, release v0.5.1: fixtures 5, 11, 13 and 15.
+- generator_v0_5_1.rs.txt, release v0.5.1: fixtures 5, 11, 13, 15, 19 and
+  20.
 - generator_v0_4_2.rs.txt, release v0.4.2, without the feature and with an
   attempt number after <out>: fixture 9. Its writer thread races the
   checkpoint, so it was run until the log held a row of a copied table
@@ -18,6 +19,7 @@ checkout of its build and run as
   and 16.
 - generator_v0_4_2_counter.rs.txt, release v0.4.2, without the feature, on
   unix: fixture 17.
+- generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixture 18.
 
 db.lock files were left out. Every database but fixtures 12 and 16 is opened
 with checkpoint_interval=3600, so no background checkpoint runs; v0.3.7 has
@@ -118,3 +120,21 @@ no checkpoint, and its generator writes no snapshot but the ones it asks for.
     made read-only for it), as a crash after the publication leaves it.
     v0.4.2's catalog copies carry no id counter: only c's insert in the
     log says 1 was given.
+
+18. view_before_unbounded: a view v (SELECT 1 AS id) created before any
+    table, then table a (rows 1 to 100) and table d; (1000, 1000) into d
+    while a snapshot reader was open, so a checkpoint of v0.4.0 sealed a's
+    rows and wrote a's manifest without a boundary. The files as they stood
+    then, with the checkpoint.meta of the next checkpoint planted into
+    them: v0.4.0 publishes its boundary before it writes its catalog copies,
+    and a crash between leaves the view in its creating record alone.
+
+19. recreated_then_unbounded: as fixture 15, but the table created after
+    the drop takes the dropped table's name a: rows 1 to 50 sealed without
+    a boundary, (1000, 1000) left in the log, and the dropped a's rows
+    begin the oldest log file.
+
+20. rolled_back_create_then_unbounded: table a, rows 1 to 100, then a
+    transaction that created table x and rolled back, which logs a drop of
+    x whose creating record never commits; then (1000, 1000) into a while a
+    snapshot reader was open, and the crash image of fixture 11.

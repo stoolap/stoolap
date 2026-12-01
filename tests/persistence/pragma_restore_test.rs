@@ -645,3 +645,52 @@ fn test_restore_that_cannot_list_a_backup_stops_and_keeps_the_live_rows() {
     assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM x"), 2);
     assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM y"), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_restore_of_a_backup_reads_no_table_only_another_backup_has() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restore_timestamped");
+    let db = Database::open(&format!("file://{}", path.display())).unwrap();
+    for sql in [
+        "CREATE TABLE x (id INTEGER PRIMARY KEY)",
+        "INSERT INTO x VALUES (1), (2)",
+        "PRAGMA SNAPSHOT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    for sql in [
+        "CREATE TABLE y (id INTEGER PRIMARY KEY)",
+        "INSERT INTO y VALUES (1)",
+        "INSERT INTO x VALUES (3)",
+        "PRAGMA SNAPSHOT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let mut manifests: Vec<String> = std::fs::read_dir(path.join("snapshots"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("manifest-") && name.ends_with(".json"))
+        .collect();
+    manifests.sort();
+    let first = manifests[0]
+        .strip_prefix("manifest-")
+        .and_then(|name| name.strip_suffix(".json"))
+        .unwrap()
+        .to_string();
+    let y = path.join("snapshots/y");
+    std::fs::set_permissions(&y, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&y).is_ok() {
+        // Permissions do not hold this user back
+        std::fs::set_permissions(&y, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let restored = db.restore_snapshot(Some(&first));
+    std::fs::set_permissions(&y, std::fs::Permissions::from_mode(0o755)).unwrap();
+    restored.unwrap_or_else(|e| panic!("the restore of the first backup failed: {e}"));
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM x"), 2);
+}

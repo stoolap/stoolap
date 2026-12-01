@@ -1691,18 +1691,12 @@ impl MVCCEngine {
             // 3. Otherwise -> pure WAL replay from beginning
             let snapshot_dir = pm.path().join("snapshots");
 
-            // Volume recovery takes priority over snapshot backup files.
-            let mut log = ReplayLog::default();
-            let mut named = Vec::new();
-            let mut volume_lsn =
-                self.load_manifests_from_volumes(&mut log.unclaimed, &mut named)?;
-            let vol_dir = pm.path().join("volumes");
-
             // Legacy snapshots: a database from before volumes, whose
             // migration writes its binding before it makes a file. Until the
             // binding's cut is published, an open migrates the snapshots
             // again, and removes the files an interrupted one made. Backups
-            // PRAGMA SNAPSHOT wrote are not one
+            // PRAGMA SNAPSHOT wrote are not one. Read before the manifests,
+            // whose scan may remove the published boundary
             let mut binding = table_ids::Binding::read(pm.path())?;
             let published = crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
                 &pm.path().join("wal").join("checkpoint.meta"),
@@ -1720,6 +1714,13 @@ impl MVCCEngine {
                 table_ids::Binding::remove(pm.path())?;
                 binding = None;
             }
+
+            // Volume recovery takes priority over snapshot backup files.
+            let mut log = ReplayLog::default();
+            let mut named = Vec::new();
+            let mut volume_lsn =
+                self.load_manifests_from_volumes(&mut log.unclaimed, &mut named)?;
+            let vol_dir = pm.path().join("volumes");
             let has_legacy_snapshots = match &binding {
                 Some(ids) => ids.has_snapshots(),
                 None => {
@@ -1835,7 +1836,7 @@ impl MVCCEngine {
                     .filter(|(name, _)| binding.id_of_snapshot(name).is_none())
                     .filter_map(|(name, mgr)| Some((name.clone(), mgr.table_id()?)))
                     .collect();
-                pm.replay_start(lsn)?
+                lsn
             } else if let Some(lsn) = volume_lsn {
                 // New path: load manifests + volumes BEFORE WAL replay.
                 // Volumes must be loaded so is_row_id_in_volume() can check
@@ -2168,8 +2169,8 @@ impl MVCCEngine {
 
     /// Load table snapshots from disk for faster recovery
     ///
-    /// Returns the LSN of the snapshot (or 0 if no snapshots found); a
-    /// table none of whose snapshots can be read fails the load
+    /// Returns the LSN the log replay starts after (0 if no snapshots
+    /// found); a table none of whose snapshots can be read fails the load
     fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<u64> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
@@ -2191,6 +2192,8 @@ impl MVCCEngine {
         // tables with old snapshots.
         let mut min_header_lsn: u64 = u64::MAX;
         let mut any_snapshot_loaded = false;
+        // A table directory holds no snapshot file
+        let mut unsnapshotted = false;
 
         // Find and load table snapshots
         // A listing that cannot be read fails the load: a table it hides
@@ -2207,6 +2210,7 @@ impl MVCCEngine {
             // This provides fallback: if the latest snapshot is corrupted,
             // we can load the previous one and replay WAL from its LSN.
             let snapshot_paths = Self::find_snapshots_newest_first(&entry.path())?;
+            unsnapshotted |= snapshot_paths.is_empty();
             let mut loaded = false;
             let mut failure = None;
             for snapshot_path in &snapshot_paths {
@@ -2271,6 +2275,13 @@ impl MVCCEngine {
             return Ok(0);
         }
 
+        // A table without a snapshot, as a crash during the snapshot that
+        // would have been its first leaves it, has its records in the log
+        // after the last complete snapshot: the replay starts there exactly
+        if unsnapshotted {
+            return Ok(metadata_lsn.min(min_header_lsn));
+        }
+
         // Use the SMALLER of metadata LSN and min header LSN for safety.
         // - Normal case: metadata_lsn == header_lsn (consistent)
         // - Crash during snapshot rename: metadata_lsn may be old (or 0),
@@ -2285,7 +2296,7 @@ impl MVCCEngine {
             std::cmp::min(metadata_lsn, min_header_lsn)
         };
 
-        Ok(snapshot_lsn)
+        pm.replay_start(snapshot_lsn)
     }
 
     /// Find snapshot files in a directory, sorted newest-first.
@@ -6846,56 +6857,51 @@ impl MVCCEngine {
             }
         };
 
-        // When no timestamp is given, find the latest manifest-*.json to get the
-        // coherent table list from that snapshot batch. This prevents resurrecting
-        // tables that were dropped between snapshots.
-        let effective_tables: Option<Vec<String>> = if timestamp.is_none() {
-            let mut manifests: Vec<std::path::PathBuf> = std::fs::read_dir(&snapshot_dir)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| {
-                    let p = e.path();
-                    if p.extension().and_then(|e| e.to_str()) == Some("json")
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("manifest-"))
-                    {
-                        Some(p)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            manifests.sort();
-            if let Some(latest) = manifests.last() {
-                if let Ok(data) = std::fs::read_to_string(latest) {
-                    // manifest-*.json is {"timestamp":"...","tables":["t1","t2"]}
-                    let parsed: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
-                    let tables: Vec<String> = parsed
-                        .get("tables")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !tables.is_empty() {
-                        Some(tables)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
+        // The tables of the backup restored, from its manifest-*.json: the
+        // latest one when no timestamp is given, which keeps tables dropped
+        // between snapshots out, else the timestamp's own, so a table only
+        // another backup has is not even listed
+        let manifest = match timestamp {
+            Some(ts) => Some(snapshot_dir.join(format!("manifest-{ts}.json"))),
+            None => {
+                let mut manifests: Vec<std::path::PathBuf> = std::fs::read_dir(&snapshot_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("json")
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with("manifest-"))
+                        {
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                manifests.sort();
+                manifests.pop()
             }
-        } else {
-            None
         };
+        let effective_tables: Option<Vec<String>> = manifest
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|data| {
+                // manifest-*.json is {"timestamp":"...","tables":["t1","t2"]}
+                let parsed: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
+                let tables: Vec<String> = parsed
+                    .get("tables")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (!tables.is_empty()).then_some(tables)
+            });
 
         // A listing that cannot be read stops the restore before it touches
         // the live data: a table it hides would be restored as absent

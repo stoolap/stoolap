@@ -140,6 +140,8 @@ struct LoggedTable {
     carries_id: bool,
     /// The LSN of its first row record
     first_row: Option<u64>,
+    /// The LSN of its last record that needs it known, a drop aside
+    last_use: Option<u64>,
     /// Each name it took, from the LSN it took it at; 0 for its name
     /// before the log's records
     names: Vec<(u64, String)>,
@@ -427,6 +429,9 @@ impl Binding {
 struct Catalog {
     tables: Vec<LoggedTable>,
     live: KeyMap<String, usize>,
+    /// Each view the log creates, with the LSN of its drop
+    views: Vec<(u64, Option<u64>)>,
+    live_views: KeyMap<String, usize>,
 }
 
 impl Catalog {
@@ -443,21 +448,38 @@ impl Catalog {
             before_ids: None,
             carries_id: false,
             first_row: None,
+            last_use: None,
             names: vec![(0, name.to_string())],
         });
         self.live.insert(name.to_string(), self.tables.len() - 1);
         self.tables.len() - 1
     }
 
+    /// `named`, for a record at `lsn` that needs the table known
+    fn used(&mut self, name: &str, lsn: u64) -> usize {
+        let at = self.named(name);
+        self.tables[at].last_use = Some(lsn);
+        at
+    }
+
     /// The latest LSN below `before`, and at or above `log_start`, that no
-    /// table lives across, from its first record in the log to its drop: a
-    /// replay from there reads every live table's whole history
+    /// table or view lives across: a live one from its first record in the
+    /// log on, a dropped table to its last record but the drop. A replay
+    /// from there reads every live table's and view's whole history
     fn whole_before(&self, before: u64, log_start: u64) -> Option<u64> {
+        let tables = self.tables.iter().filter_map(|table| {
+            let until = match table.dropped_at {
+                None => u64::MAX,
+                Some(_) => table.last_use?,
+            };
+            Some((table.created_at.unwrap_or(0), until))
+        });
+        let views = (self.views.iter()).map(|&(from, dropped)| (from, dropped.unwrap_or(u64::MAX)));
+        let lives: Vec<(u64, u64)> = tables.chain(views).collect();
         let mut lsn = before.checked_sub(1)?;
-        while let Some(created) = (self.tables.iter())
-            .map(|table| (table.created_at.unwrap_or(0), table.dropped_at))
-            .filter(|&(from, dropped)| from <= lsn && dropped.is_none_or(|at| lsn < at))
-            .map(|(from, _)| from)
+        while let Some(created) = (lives.iter())
+            .filter(|&&(from, until)| from <= lsn && lsn < until)
+            .map(|&(from, _)| from)
             .min()
         {
             lsn = created.checked_sub(1)?;
@@ -517,7 +539,10 @@ impl MVCCEngine {
         for dir in unbounded_with_volumes(named) {
             // A table that took an id has its files elsewhere
             let first_row = (0..log.tables.len())
-                .filter(|&at| !log.tables[at].carries_id && log.may_own(at, dir, 0))
+                .filter(|&at| {
+                    let table = &log.tables[at];
+                    table.dropped_at.is_none() && !table.carries_id && log.may_own(at, dir, 0)
+                })
                 .filter_map(|at| log.tables[at].first_row)
                 .min();
             let Some(first_row) = first_row.filter(|&lsn| lsn <= start) else {
@@ -565,6 +590,7 @@ impl MVCCEngine {
                                 before_ids,
                                 carries_id: table_id.is_some(),
                                 first_row: None,
+                                last_use: None,
                                 names: vec![(entry.lsn, name)],
                             });
                         }
@@ -578,21 +604,34 @@ impl MVCCEngine {
                 WALOperationType::AlterTable if entry.data.first() == Some(&ALTER_RENAME_TABLE) => {
                     let new = renamed_to(&entry.data).unwrap_or_default().to_lowercase();
                     if !log.live.contains_key(&new) {
-                        let at = log.named(&name);
+                        let at = log.used(&name, entry.lsn);
                         log.live.remove(&name);
                         log.tables[at].names.push((entry.lsn, new.clone()));
                         log.live.insert(new, at);
                     }
                 }
                 WALOperationType::Insert | WALOperationType::Update | WALOperationType::Delete => {
-                    let at = log.named(&name);
+                    let at = log.used(&name, entry.lsn);
                     log.tables[at].first_row.get_or_insert(entry.lsn);
                 }
                 WALOperationType::TruncateTable
                 | WALOperationType::AlterTable
                 | WALOperationType::CreateIndex
                 | WALOperationType::DropIndex => {
-                    log.named(&name);
+                    log.used(&name, entry.lsn);
+                }
+                WALOperationType::CreateView => {
+                    let name = super::ViewDefinition::deserialize(&entry.data)?.name;
+                    if !log.live_views.contains_key(&name) {
+                        log.live_views.insert(name, log.views.len());
+                        log.views.push((entry.lsn, None));
+                    }
+                }
+                WALOperationType::DropView => {
+                    let name = String::from_utf8_lossy(&entry.data).to_lowercase();
+                    if let Some(at) = log.live_views.remove(&name) {
+                        log.views[at].1 = Some(entry.lsn);
+                    }
                 }
                 _ => {}
             }

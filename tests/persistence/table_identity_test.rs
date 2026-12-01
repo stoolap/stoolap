@@ -635,14 +635,14 @@ fn rows_sealed_without_a_boundary_under_a_name_a_lost_rename_moved_keep() {
     assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), expected);
 }
 
+/// A crash image of the migration of `last_table_dropped`, taken when its
+/// cut removed the log file that holds the drop
 #[cfg(feature = "test-failpoints")]
-#[test]
-fn a_snapshot_migration_that_crashed_after_its_cut_keeps_a_table_the_log_dropped_dropped() {
+fn migrated_until_the_drop_was_cut(dir: &Path) -> PathBuf {
     use stoolap::test_failpoints;
 
-    let dir = tempfile::tempdir().unwrap();
-    let db_dir = dir.path().join("db");
-    let image = dir.path().join("image");
+    let db_dir = dir.join("db");
+    let image = dir.join("image");
     fixture("last_table_dropped", &db_dir);
     let (from, to) = (db_dir.clone(), image.clone());
     test_failpoints::after_checkpoint_manifests_persisted(move || {
@@ -651,6 +651,14 @@ fn a_snapshot_migration_that_crashed_after_its_cut_keeps_a_table_the_log_dropped
     let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("the open failed: {e}"));
     db.close().unwrap();
     assert!(image.join("snapshots").exists(), "no crash image taken");
+    image
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_snapshot_migration_that_crashed_after_its_cut_keeps_a_table_the_log_dropped_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = migrated_until_the_drop_was_cut(dir.path());
 
     let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
     assert!(
@@ -658,6 +666,21 @@ fn a_snapshot_migration_that_crashed_after_its_cut_keeps_a_table_the_log_dropped
         "the dropped table came back"
     );
     assert!(!image.join("snapshots").exists(), "the snapshots stayed");
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_dropped_table_stays_dropped_beside_a_directory_without_a_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = migrated_until_the_drop_was_cut(dir.path());
+    // As the dropped table's files may stand, their manifest gone first
+    std::fs::create_dir_all(image.join("volumes/0123456789abcdef0123456789abcdef")).unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert!(
+        db.query("SELECT COUNT(*) FROM a", ()).is_err(),
+        "the dropped table came back"
+    );
 }
 
 #[cfg(feature = "test-failpoints")]
@@ -741,4 +764,53 @@ fn a_replay_started_early_for_unbounded_rows_keeps_an_id_counter_only_the_log_ho
         vec![(2, 2)],
         "an id given before was given again"
     );
+}
+
+#[test]
+fn a_replay_started_early_for_unbounded_rows_keeps_a_view_only_the_log_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("view_before_unbounded", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM d ORDER BY id"),
+        vec![(1000, 1000)]
+    );
+    assert_eq!(count(&db, "v"), 1, "the view is gone");
+}
+
+#[test]
+fn rows_sealed_without_a_boundary_under_a_dropped_tables_name_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = series(1, 50);
+    expected.push((1000, 1000));
+    let db = open_fixture("recreated_then_unbounded", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), expected);
+}
+
+#[test]
+fn rows_sealed_without_a_boundary_beside_a_rolled_back_create_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = series(1, 100);
+    expected.push((1000, 1000));
+    let db = open_fixture("rolled_back_create_then_unbounded", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), expected);
+    assert!(db.query("SELECT COUNT(*) FROM x", ()).is_err());
+}
+
+#[test]
+fn a_table_whose_first_snapshot_a_crash_cut_short_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("snapshot_at_the_log_end", dir.path());
+    // The crash came before b's snapshot was renamed into place and before
+    // the metadata of the first snapshot was written
+    let snapshots = dir.path().join("snapshots");
+    for entry in std::fs::read_dir(snapshots.join("b")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
+    }
+    std::fs::remove_file(snapshots.join("snapshot_meta.bin")).unwrap();
+
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
 }
