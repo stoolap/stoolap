@@ -19,12 +19,12 @@
 use stoolap::core::Value;
 use stoolap::Database;
 
-/// Before 1970 between buckets, inside one, on an edge, the first stored
-/// nanosecond, and one row after 1970
+/// Before 1970 between buckets, inside one, on an edge, the first
+/// microsecond TIME_TRUNC takes, and one row after 1970
 const ROWS: &str = "INSERT INTO t VALUES \
     (1, '1969-12-31 22:30:00'), (2, '1969-12-31 23:59:59.5'), \
     (3, '1969-07-20 20:17:40'), (4, '1969-12-31 23:00:00'), \
-    (5, '2024-06-15 10:37:45'), (6, '1677-09-21 00:12:43.145224192')";
+    (5, '2024-06-15 10:37:45'), (6, '1677-09-21 00:12:43.145225')";
 
 /// t holds `ROWS`, hot or sealed
 fn open(name: &str, sealed: bool, dir: &tempfile::TempDir) -> Database {

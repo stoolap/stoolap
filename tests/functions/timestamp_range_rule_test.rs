@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A TIMESTAMP is computed with from year 0000 to 9999, and stored or handed
-//! out as nanoseconds since the epoch, from 1677-09-21 to 2262-04-11: storing
-//! one outside that range, or reading a table AS OF one, is an error, never a
-//! value moved to another time or an empty answer.
+//! A TIMESTAMP is computed with from year 0000 to 9999. A table stores one
+//! of those years when, outside 1680-01-01 to 2254-01-01, it is a whole
+//! number of microseconds, and reads it back as written. Storing any other,
+//! or reading a table AS OF a time outside 1677-09-21 to 2262-04-11, is an
+//! error, never a value moved to another time or an empty answer.
 
 use stoolap::core::Value;
 use stoolap::Database;
@@ -63,7 +64,7 @@ fn rows(db: &Database, sql: &str) -> Result<Vec<String>, String> {
 const STORED: &str = "SELECT id, ts FROM t ORDER BY id";
 
 #[test]
-fn a_timestamp_past_the_stored_range_is_computed_with() {
+fn a_timestamp_far_from_the_rows_is_computed_with() {
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
     for sealed in [false, true] {
@@ -106,46 +107,381 @@ fn a_timestamp_past_the_stored_range_is_computed_with() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The times at both ends of the stored years and on both sides of each
+/// edge of the nanosecond window, in time order
+const STORABLE: [&str; 10] = [
+    "0000-01-01T00:00:00+00:00",
+    "1453-05-29T10:00:00.123456+00:00",
+    "1677-09-21T00:12:43.145224+00:00",
+    "1679-12-31T23:59:59.999999+00:00",
+    "1680-01-01T00:00:00.000000001+00:00",
+    "2253-12-31T23:59:59.999999999+00:00",
+    "2254-01-01T00:00:00.000001+00:00",
+    "2262-04-11T23:47:16.854775+00:00",
+    "9999-12-31T00:00:00+00:00",
+    "9999-12-31T23:59:59.999999+00:00",
+];
+
 #[test]
-fn storing_a_timestamp_past_the_range_is_an_error_and_writes_nothing() {
+fn a_table_stores_years_0000_to_9999_and_reads_each_time_back_as_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}/timestamp_range_far", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE f (id INTEGER PRIMARY KEY, ts TIMESTAMP UNIQUE)",
+        (),
+    )
+    .unwrap();
+    // Text, a bound text, a bound value and a computed time
+    for (i, at) in STORABLE.iter().enumerate() {
+        let id = Value::Integer(i as i64);
+        let (sql, params) = match i % 3 {
+            0 => (format!("INSERT INTO f VALUES ($1, '{at}')"), vec![id]),
+            1 => (
+                "INSERT INTO f VALUES ($1, $2)".to_string(),
+                vec![id, Value::text(*at)],
+            ),
+            _ => {
+                let value = chrono::DateTime::parse_from_rfc3339(at).unwrap();
+                let value = Value::Timestamp(value.with_timezone(&chrono::Utc));
+                ("INSERT INTO f VALUES ($1, $2)".to_string(), vec![id, value])
+            }
+        };
+        db.execute(&sql, params)
+            .unwrap_or_else(|e| panic!("{at}: {e}"));
+    }
+    for sql in [
+        "CREATE TABLE near (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+        "INSERT INTO near VALUES (1, '2024-01-01 00:00:00.5')",
+        "INSERT INTO f SELECT 100, ts + INTERVAL '500 years' FROM near",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let mut wrong = Vec::new();
+    far_rows_read_as_written(&db, "hot", &mut wrong);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    far_rows_read_as_written(&db, "sealed", &mut wrong);
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    far_rows_read_as_written(&db, "reopened", &mut wrong);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// f holds row `i` at `STORABLE[i]` and row 100 at 2524-01-01 00:00:00.5
+fn far_rows_read_as_written(db: &Database, state: &str, wrong: &mut Vec<String>) {
+    let mut expect = |sql: &str, want: Result<&[String], &str>| {
+        let got = rows(db, sql);
+        let met = match (&got, want) {
+            (Ok(got), Ok(want)) => got == want,
+            (Err(e), Err(needle)) => e.contains(needle),
+            _ => false,
+        };
+        if !met {
+            wrong.push(format!("{state}: {sql} gave {got:?}, want {want:?}"));
+        }
+    };
+    let mut in_order: Vec<String> = STORABLE
+        .iter()
+        .enumerate()
+        .map(|(i, at)| format!("Integer({i}) {at}"))
+        .collect();
+    in_order.insert(8, "Integer(100) 2524-01-01T00:00:00.500+00:00".into());
+    expect("SELECT id, ts FROM f ORDER BY ts", Ok(&in_order));
+    in_order.reverse();
+    expect("SELECT id, ts FROM f ORDER BY ts DESC", Ok(&in_order));
+    expect(
+        "SELECT MIN(ts), MAX(ts), COUNT(DISTINCT ts) FROM f",
+        Ok(&[format!("{} {} Integer(11)", STORABLE[0], STORABLE[9])]),
+    );
+    for (i, at) in STORABLE.iter().enumerate() {
+        expect(
+            &format!("SELECT id FROM f WHERE ts = '{at}'"),
+            Ok(&[format!("Integer({i})")]),
+        );
+        // Row 100 lies before the last two
+        expect(
+            &format!("SELECT COUNT(*) FROM f WHERE ts < '{at}'"),
+            Ok(&[format!("Integer({})", i + usize::from(i >= 8))]),
+        );
+        expect(
+            &format!("INSERT INTO f VALUES (200, '{at}')"),
+            Err("unique constraint"),
+        );
+    }
+    expect(
+        "SELECT COUNT(*) FROM f WHERE ts >= '1679-12-31 23:59:59.999999' \
+         AND ts <= '2254-01-01 00:00:00.000001'",
+        Ok(&["Integer(4)".to_string()]),
+    );
+    expect(
+        "SELECT ts, COUNT(*) FROM f WHERE id < 2 GROUP BY ts ORDER BY ts",
+        Ok(&[
+            format!("{} Integer(1)", STORABLE[0]),
+            format!("{} Integer(1)", STORABLE[1]),
+        ]),
+    );
+}
+
+/// Rows on both sides of 1453-05-29 10:00:00.1234565 and of each edge of
+/// the nanosecond window, their groups alternating, and a NULL
+const BESIDE: &str = "INSERT INTO b VALUES \
+    (1, '0001-01-01', 1), (2, '1453-05-29 10:00:00.123456', 1), \
+    (3, '1453-05-29 10:00:00.123457', 2), (4, '1679-12-31 23:59:59.999999', 2), \
+    (5, '1680-01-01 00:00:00.000000001', 1), (6, '2024-01-01 00:00:00.123456789', 2), \
+    (7, '2253-12-31 23:59:59.999999999', 1), (8, '2254-01-01', 2), \
+    (9, '2254-01-01 00:00:00.000001', 1), (10, '9999-12-31 23:59:59.999999', 2), \
+    (11, NULL, 1)";
+
+/// The rows as one line, each value by its text, or the error
+fn line(result: stoolap::Result<stoolap::Rows>) -> String {
+    let rows: stoolap::Result<Vec<String>> = result.and_then(|rows| {
+        rows.map(|row| {
+            row.map(|row| {
+                (0..row.len())
+                    .map(|i| match row.get_value(i) {
+                        Some(Value::Timestamp(ts)) => ts.to_rfc3339(),
+                        Some(value) => value.to_string(),
+                        None => "missing".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        })
+        .collect()
+    });
+    match rows {
+        Ok(rows) => rows.join(", "),
+        Err(e) => format!("error: {e}"),
+    }
+}
+
+#[test]
+fn a_time_no_table_stores_is_compared_as_the_time_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = Vec::new();
+    for (sealed, indexed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let state = format!("sealed {sealed} indexed {indexed}");
+        let dsn = match sealed {
+            false => format!("memory://timestamp_range_bound_{indexed}"),
+            true => format!("file://{}/bound_{indexed}", dir.path().display()),
+        };
+        let db = Database::open(&dsn).unwrap();
+        let index = indexed.then_some("CREATE INDEX b_ts ON b (ts)");
+        let seal = sealed.then_some("PRAGMA CHECKPOINT");
+        for sql in [
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, ts TIMESTAMP, g INTEGER)",
+            BESIDE,
+        ]
+        .into_iter()
+        .chain(index)
+        .chain(seal)
+        {
+            db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let mut expect = |sql: &str, got: String, want: &str| {
+            if got != want {
+                wrong.push(format!("{state}: {sql} gave {got:?}, want {want:?}"));
+            }
+        };
+        for (predicate, want) in [
+            ("ts < '1453-05-29 10:00:00.1234565'", "1, 2"),
+            ("ts <= '1453-05-29 10:00:00.1234565'", "1, 2"),
+            (
+                "ts > '1453-05-29 10:00:00.1234565'",
+                "3, 4, 5, 6, 7, 8, 9, 10",
+            ),
+            (
+                "ts >= '1453-05-29 10:00:00.1234565'",
+                "3, 4, 5, 6, 7, 8, 9, 10",
+            ),
+            ("ts = '1453-05-29 10:00:00.1234565'", ""),
+            (
+                "ts <> '1453-05-29 10:00:00.1234565'",
+                "1, 2, 3, 4, 5, 6, 7, 8, 9, 10",
+            ),
+            (
+                "ts BETWEEN '1453-05-29 10:00:00.1234561' AND '1453-05-29 10:00:00.1234569'",
+                "",
+            ),
+            (
+                "ts NOT BETWEEN '1453-05-29 10:00:00.1234561' AND '2254-01-01 00:00:00.0000005'",
+                "1, 2, 9, 10",
+            ),
+            (
+                "ts IN ('1453-05-29 10:00:00.1234565', '2254-01-01 00:00:00.000001')",
+                "9",
+            ),
+            (
+                "ts NOT IN ('1453-05-29 10:00:00.1234565', '2254-01-01 00:00:00.000001')",
+                "1, 2, 3, 4, 5, 6, 7, 8, 10",
+            ),
+            ("ts > '2254-01-01 00:00:00.0000005'", "9, 10"),
+            (
+                "ts < '2254-01-01 00:00:00.0000005'",
+                "1, 2, 3, 4, 5, 6, 7, 8",
+            ),
+            (
+                "ts >= '2253-12-31 23:59:59.999999999' AND ts < '2254-01-01 00:00:00.0000001'",
+                "7, 8",
+            ),
+            ("ts > '1679-12-31 23:59:59.9999995'", "5, 6, 7, 8, 9, 10"),
+            ("ts < '1679-12-31 23:59:59.9999995'", "1, 2, 3, 4"),
+        ] {
+            let sql = format!("SELECT id FROM b WHERE {predicate} ORDER BY id");
+            expect(&sql, line(db.query(&sql, ())), want);
+        }
+        for (sql, want) in [
+            (
+                "SELECT COUNT(*), MIN(ts), MAX(ts) FROM b WHERE ts > '1453-05-29 10:00:00.1234565'",
+                "8 1453-05-29T10:00:00.123457+00:00 9999-12-31T23:59:59.999999+00:00",
+            ),
+            (
+                "SELECT g, COUNT(*) FROM b WHERE ts > '1453-05-29 10:00:00.1234565' \
+                 GROUP BY g ORDER BY g",
+                "1 3, 2 5",
+            ),
+            (
+                "SELECT g, COUNT(*) FROM b GROUP BY g \
+                 HAVING MIN(ts) < '1453-05-29 10:00:00.1234565' ORDER BY g",
+                "1 6",
+            ),
+            (
+                "SELECT id, CASE WHEN ts < '1453-05-29 10:00:00.1234565' THEN 'before' \
+                 ELSE 'after' END FROM b WHERE id < 4 ORDER BY id",
+                "1 before, 2 before, 3 after",
+            ),
+            (
+                "SELECT id, ts < '1453-05-29 10:00:00.1234565' FROM b WHERE id IN (2, 3, 11) \
+                 ORDER BY id",
+                "2 true, 3 false, 11 NULL",
+            ),
+            (
+                "SELECT id FROM b WHERE ts > '1453-05-29 10:00:00.1234565' ORDER BY ts LIMIT 2",
+                "3, 4",
+            ),
+            // An INTEGER is no time, whatever a volume's word for one is
+            (
+                "SELECT g, COUNT(*) FROM b WHERE ts > 1704067200123456788 GROUP BY g ORDER BY g",
+                "",
+            ),
+            // The hours of the rows TIME_TRUNC takes, in a volume of far times
+            (
+                "SELECT TIME_TRUNC('1h', ts), COUNT(*) FROM b WHERE id IN (5, 6, 7) \
+                 GROUP BY TIME_TRUNC('1h', ts) ORDER BY 1",
+                "1680-01-01T00:00:00+00:00 1, 2024-01-01T00:00:00+00:00 1, \
+                 2253-12-31T23:00:00+00:00 1",
+            ),
+        ] {
+            expect(sql, line(db.query(sql, ())), want);
+        }
+        let sql = "SELECT id FROM b WHERE ts < $1 ORDER BY id";
+        let got = line(db.query(sql, ("1453-05-29 10:00:00.1234565",)));
+        expect(sql, got, "1, 2");
+        let sql = "SELECT id FROM b WHERE ts > $1 ORDER BY id";
+        let prepared = db.prepare(sql).unwrap();
+        let bound = chrono::DateTime::parse_from_rfc3339("2254-01-01T00:00:00.0000005Z").unwrap();
+        for _ in 0..2 {
+            let got = line(prepared.query((Value::Timestamp(bound.with_timezone(&chrono::Utc)),)));
+            expect(sql, got, "9, 10");
+        }
+        let sql = "SELECT TIME_TRUNC('1h', ts), COUNT(*) FROM b GROUP BY TIME_TRUNC('1h', ts)";
+        let got = line(db.query(sql, ()));
+        if !got.contains("outside the range 1677-09-21") {
+            expect(sql, got, "an error");
+        }
+        for (sql, changed, read, want) in [
+            (
+                "UPDATE b SET g = g + 10 WHERE ts > '2254-01-01 00:00:00.0000005'",
+                2,
+                "SELECT id FROM b WHERE g > 10 ORDER BY id",
+                "9, 10",
+            ),
+            (
+                "DELETE FROM b WHERE ts < '1453-05-29 10:00:00.1234565'",
+                2,
+                "SELECT id FROM b ORDER BY id",
+                "3, 4, 5, 6, 7, 8, 9, 10, 11",
+            ),
+        ] {
+            let got = db.execute(sql, ()).map_err(|e| e.to_string());
+            expect(sql, format!("{got:?}"), &format!("Ok({changed})"));
+            expect(read, line(db.query(read, ())), want);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn storing_a_timestamp_no_table_stores_is_an_error_and_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
     for sealed in [false, true] {
         let (db, dsn) = open(&format!("timestamp_range_stored_{sealed}"), sealed, &dir);
         let before = rows(&db, STORED).unwrap();
-        let far = chrono::DateTime::parse_from_rfc3339("9999-12-31T00:00:00Z")
+        let past = chrono::NaiveDate::from_ymd_opt(10000, 1, 1)
             .unwrap()
-            .with_timezone(&chrono::Utc);
-        for (sql, params) in [
-            ("INSERT INTO t VALUES (3, '9999-12-31')", vec![]),
-            ("INSERT INTO t VALUES (3, '1600-01-01')", vec![]),
-            ("INSERT INTO t VALUES (3, TIMESTAMP '2262-04-12')", vec![]),
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let digits = "below a microsecond";
+        for (sql, params, needle) in [
+            (
+                "INSERT INTO t VALUES (3, '1453-05-29 10:00:00.1234567')",
+                vec![],
+                digits,
+            ),
+            (
+                "INSERT INTO t VALUES (3, TIMESTAMP '9999-12-31 23:59:59.999999999')",
+                vec![],
+                digits,
+            ),
+            (
+                "INSERT INTO t VALUES (3, '1679-12-31 23:59:59.999999999')",
+                vec![],
+                digits,
+            ),
             (
                 "INSERT INTO t VALUES (3, $1)",
-                vec![Value::text("9999-12-31")],
-            ),
-            ("INSERT INTO t VALUES (3, $1)", vec![Value::Timestamp(far)]),
-            ("UPDATE t SET ts = '9999-12-31' WHERE id = 1", vec![]),
-            (
-                "UPDATE t SET ts = ts + INTERVAL '300 years' WHERE id = 1",
-                vec![],
+                vec![Value::text("2254-01-01 00:00:00.000000001")],
+                digits,
             ),
             (
-                "UPDATE t SET ts = ts - INTERVAL '400 years' WHERE id = 1",
-                vec![],
+                "INSERT INTO t VALUES (3, $1)",
+                vec![Value::Timestamp(past)],
+                "outside the range",
             ),
             (
-                "INSERT INTO t SELECT 3, TIMESTAMP '1000-01-01' FROM t WHERE id = 1",
+                "UPDATE t SET ts = '2262-04-11 23:47:16.854775807' WHERE id = 1",
                 vec![],
+                digits,
+            ),
+            (
+                "UPDATE t SET ts = TIMESTAMP '2024-01-01 00:00:00.000000001' \
+                 + INTERVAL '300 years' WHERE id = 1",
+                vec![],
+                digits,
+            ),
+            (
+                "UPDATE t SET ts = TIMESTAMP '2024-01-01 00:00:00.000000001' \
+                 - INTERVAL '400 years' WHERE id = 1",
+                vec![],
+                digits,
+            ),
+            (
+                "INSERT INTO t SELECT 3, TIMESTAMP '1000-01-01 00:00:00.0000005' FROM t \
+                 WHERE id = 1",
+                vec![],
+                digits,
             ),
             (
                 "INSERT INTO t VALUES (1, '2024-01-01') \
-                 ON CONFLICT (id) DO UPDATE SET ts = '9999-12-31'",
+                 ON CONFLICT (id) DO UPDATE SET ts = '9999-12-31 00:00:00.0000001'",
                 vec![],
+                digits,
             ),
         ] {
             match db.execute(sql, params.clone()) {
-                Err(e) if e.to_string().contains("outside the range") => {}
+                Err(e) if e.to_string().contains(needle) => {}
                 other => wrong.push(format!("sealed {sealed}: {sql} {params:?} gave {other:?}")),
             }
             let now = rows(&db, STORED).unwrap();
@@ -192,16 +528,16 @@ fn a_time_past_the_range_is_an_error_where_it_becomes_nanoseconds() {
 }
 
 #[test]
-fn a_schema_change_that_would_store_a_timestamp_past_the_range_is_an_error() {
+fn a_schema_change_that_would_store_a_timestamp_no_table_stores_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
     for sealed in [false, true] {
         let (db, dsn) = open(&format!("timestamp_range_schema_{sealed}"), sealed, &dir);
         for sql in [
             "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
-            "INSERT INTO u VALUES (1, '9999-12-31'), (2, '2024-01-01')",
+            "INSERT INTO u VALUES (1, '1453-05-29 10:00:00.1234567'), (2, '2024-01-01')",
             // d's default is what a volume sealed before d was added reads
-            "ALTER TABLE u ADD COLUMN d TEXT DEFAULT '9999-12-31'",
+            "ALTER TABLE u ADD COLUMN d TEXT DEFAULT '1453-05-29 10:00:00.1234567'",
             "UPDATE u SET d = '2024-01-01'",
         ] {
             db.execute(sql, ()).unwrap();
@@ -214,13 +550,14 @@ fn a_schema_change_that_would_store_a_timestamp_past_the_range_is_an_error() {
             rows(&db, "SELECT * FROM u ORDER BY id").unwrap(),
         ];
         for sql in [
-            "ALTER TABLE t ADD COLUMN far TIMESTAMP DEFAULT '9999-12-31'",
-            "ALTER TABLE t ADD COLUMN far TIMESTAMP DEFAULT TIMESTAMP '1600-01-01'",
+            "ALTER TABLE t ADD COLUMN far TIMESTAMP DEFAULT '1453-05-29 10:00:00.1234567'",
+            "ALTER TABLE t ADD COLUMN far TIMESTAMP \
+             DEFAULT TIMESTAMP '9999-12-31 23:59:59.999999999'",
             "ALTER TABLE u MODIFY COLUMN s TIMESTAMP",
             "ALTER TABLE u MODIFY COLUMN d TIMESTAMP",
         ] {
             match db.execute(sql, ()) {
-                Err(e) if e.to_string().contains("outside the range") => {}
+                Err(e) if e.to_string().contains("below a microsecond") => {}
                 other => wrong.push(format!("sealed {sealed}: {sql} gave {other:?}")),
             }
             let now = [
@@ -254,16 +591,18 @@ fn a_schema_change_that_would_store_a_timestamp_past_the_range_is_an_error() {
 }
 
 #[test]
-fn the_engine_refuses_an_added_column_whose_default_is_past_the_range() {
+fn the_engine_refuses_an_added_column_whose_default_no_table_stores() {
     let dir = tempfile::tempdir().unwrap();
     let (db, _) = open("timestamp_range_engine_add_column", true, &dir);
     let before = rows(&db, STORED).unwrap();
-    let far = chrono::DateTime::parse_from_rfc3339("9999-12-31T00:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let far = stoolap::core::parse_timestamp("1453-05-29 10:00:00.1234567").unwrap();
     for default in [
         (None, Some(Value::Timestamp(far)), None),
-        (Some("'9999-12-31'".to_string()), None, None),
+        (
+            Some("'1453-05-29 10:00:00.1234567'".to_string()),
+            None,
+            None,
+        ),
     ] {
         let added = db.engine().create_column_with_default(
             "t",
@@ -276,7 +615,7 @@ fn the_engine_refuses_an_added_column_whose_default_is_past_the_range() {
         assert!(
             added
                 .as_ref()
-                .is_err_and(|e| e.to_string().contains("outside the range")),
+                .is_err_and(|e| e.to_string().contains("below a microsecond")),
             "{default:?} gave {added:?}"
         );
         assert_eq!(rows(&db, STORED).unwrap(), before, "{default:?} changed t");
@@ -297,7 +636,8 @@ fn hidden_copies_take_null(sealed: bool) {
     let db = Database::open(&dsn).unwrap();
     for sql in [
         "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
-        "INSERT INTO u VALUES (1, '9999-12-31'), (2, '9999-12-31'), (3, '2024-01-01')",
+        "INSERT INTO u VALUES (1, '1453-05-29 10:00:00.1234567'), \
+         (2, '1453-05-29 10:00:00.1234567'), (3, '2024-01-01')",
     ] {
         db.execute(sql, ()).unwrap();
     }

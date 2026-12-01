@@ -1087,6 +1087,16 @@ impl ColumnBloomFilter {
 /// is greater than every number and equal to NaN, so it meets `>=` always and
 /// `<=` or `=` only against a NaN
 impl ZoneMap {
+    /// Whether a TIMESTAMP bound of the zone has a stored word outside the
+    /// nanosecond window, so not every word of its cells is nanoseconds
+    pub(crate) fn has_far_timestamp(&self) -> bool {
+        use crate::core::value::{timestamp_code, timestamp_code_is_nanos};
+        [&self.min, &self.max].into_iter().any(|bound| match bound {
+            Value::Timestamp(t) => !timestamp_code(t).is_some_and(timestamp_code_is_nanos),
+            _ => false,
+        })
+    }
+
     /// Check if a predicate `column >= value` can possibly match any row.
     /// Returns false if we can definitively skip this volume.
     #[inline]

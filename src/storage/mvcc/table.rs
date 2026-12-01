@@ -6092,20 +6092,20 @@ mod tests {
     }
 
     #[test]
-    fn an_added_column_whose_default_is_past_the_stored_range_is_refused() {
+    fn an_added_column_whose_default_no_table_stores_is_refused() {
         let version_store = Arc::new(VersionStore::new("test_table".to_string(), test_schema()));
         let txn_versions = TransactionVersionStore::new(Arc::clone(&version_store), 1);
         let mut table = MVCCTable::new(1, version_store, txn_versions);
-        let far = crate::core::parse_timestamp("9999-12-31").unwrap();
+        let far = crate::core::parse_timestamp("1453-05-29 10:00:00.1234567").unwrap();
         let added = table.create_column_with_default_value(
             "far",
             DataType::Timestamp,
             true,
-            Some("'9999-12-31'".to_string()),
+            Some("'1453-05-29 10:00:00.1234567'".to_string()),
             Some(Value::Timestamp(far)),
         );
         assert!(
-            added.is_err_and(|e| e.to_string().contains("outside the range")),
+            added.is_err_and(|e| e.to_string().contains("below a microsecond")),
             "the default was accepted"
         );
         assert_eq!(table.schema().columns.len(), 2, "the column was added");

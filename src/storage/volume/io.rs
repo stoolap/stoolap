@@ -206,6 +206,13 @@ fn serialize_v4_opts(
     use std::io::Write;
 
     let col_count = vol.columns.len();
+    // A V4 TIMESTAMP cell is nanoseconds: the format has no far word
+    if (0..col_count).any(|col| !vol.meta.words_are_nanos(col)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a V4 volume holds no TIMESTAMP outside 1680-01-01 to 2254-01-01",
+        ));
+    }
     let group_size = vol.meta.group_rows;
     let num_groups = if vol.meta.row_count == 0 {
         0
@@ -522,6 +529,9 @@ fn file_volume(
     if let Some(crcs) = crcs {
         store.check_blocks(crcs);
     }
+    store.read_legacy_timestamps(meta.legacy_timestamps.clone());
+    let mut blooms = meta.bloom_filters;
+    blooms.accept_all_in(&meta.legacy_timestamps);
     let row_ids = Arc::new(meta.row_ids);
     store.build_from_row_ids(meta.row_id_column, &row_ids);
     let columns = LazyColumns::deferred(store, col_data_types);
@@ -543,8 +553,9 @@ fn file_volume(
             row_groups: meta.row_groups,
             group_rows: group_size,
             file_identity: std::sync::OnceLock::new(),
+            legacy_timestamps: meta.legacy_timestamps,
         }),
-        blooms: Arc::new(meta.bloom_filters),
+        blooms: Arc::new(blooms),
         unique_indices: std::sync::Arc::new(super::writer::UniqueIndexes::new(
             crate::common::KeyMap::default(),
         )),
@@ -1361,6 +1372,40 @@ mod tests {
             let want = vol.get_row(row).unwrap();
             assert_eq!(old.get_row(row).unwrap(), want, "row {row}");
             assert_eq!(new.get_row(row).unwrap(), want, "row {row}");
+        }
+    }
+
+    #[test]
+    fn the_v4_writer_refuses_a_timestamp_outside_the_nanosecond_window() {
+        let schema = SchemaBuilder::new("test")
+            .column("id", DataType::Integer, false, true)
+            .column("ts", DataType::Timestamp, true, false)
+            .build();
+        let row = |id: usize, text: &str| {
+            let at = crate::core::parse_timestamp(text).unwrap();
+            Row::from_values(vec![Value::Integer(id as i64), Value::Timestamp(at)])
+        };
+        let times = [
+            "1453-05-29 10:00:00.123456",
+            "2024-01-01 00:00:00.123456789",
+            "9999-12-31 23:59:59.999999",
+        ];
+        let mut builder = VolumeBuilder::new(&schema);
+        for (id, text) in times.iter().enumerate() {
+            builder.add_row(id as i64, &row(id, text));
+        }
+        let vol = builder.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let v4 = write_volume_to_disk_v4(dir.path(), "t", 1, &vol);
+        assert!(
+            v4.as_ref()
+                .is_err_and(|e| e.to_string().contains("V4 volume holds no TIMESTAMP")),
+            "{v4:?}"
+        );
+        let v5 = write_volume_to_disk(dir.path(), "t", 2, &vol).unwrap();
+        let read = read_volume_from_disk(&v5).unwrap();
+        for (id, text) in times.iter().enumerate() {
+            assert_eq!(read.get_row(id).unwrap(), row(id, text), "row {id}");
         }
     }
 

@@ -1138,11 +1138,11 @@ impl Hash for Value {
             Value::Text(s) => state.write(s.as_bytes()),
             Value::Boolean(b) => state.write_u64(if *b { TRUE_WORD } else { FALSE_WORD }),
             Value::Timestamp(t) => {
-                // Hash at full nanosecond precision. Volume segments now store
-                // timestamps as i64 nanoseconds, so no precision loss occurs.
+                // Nanoseconds since the epoch, wrapping where an i64 does not hold them
                 let nanos = t
-                    .timestamp_nanos_opt()
-                    .unwrap_or_else(|| t.timestamp().saturating_mul(1_000_000_000));
+                    .timestamp()
+                    .wrapping_mul(1_000_000_000)
+                    .wrapping_add(i64::from(t.timestamp_subsec_nanos()));
                 state.write_i64(nanos);
             }
             Value::Extension(data) => state.write(data),
@@ -1493,68 +1493,161 @@ pub(crate) fn timestamp_computable(t: &DateTime<Utc>) -> bool {
     (0..=9999).contains(&chrono::Datelike::year(t))
 }
 
-/// Whether `t` lies in the range a TIMESTAMP is stored and handed out in,
-/// the times whose nanoseconds since the epoch fit an i64: from
-/// 1677-09-21 00:12:43.145224192 to 2262-04-11 23:47:16.854775807 UTC
+/// Whether a table stores `t`: a time in years 0000 to 9999 UTC that,
+/// outside 1680-01-01 to 2254-01-01, is a whole number of microseconds
 #[inline]
 pub fn timestamp_fits(t: &DateTime<Utc>) -> bool {
-    // A year strictly inside the range fits; only the first and the last
-    // year compare the time, never the nanoseconds a write path would compute
-    (1678..=2261).contains(&chrono::Datelike::year(&t.naive_utc())) || timestamp_fits_at_the_ends(t)
+    // A year inside the window fits whole; only a far year takes the code
+    (1680..=2253).contains(&chrono::Datelike::year(&t.naive_utc()))
+        || far_timestamp_code(t).is_some()
+}
+
+/// `t` when a table stores it, else the error every place that would store
+/// it raises
+pub fn timestamp_in_range(t: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    match timestamp_fits(&t) {
+        true => Ok(t),
+        false => Err(timestamp_store_error(&t)),
+    }
+}
+
+/// `t` as nanoseconds since the epoch, the form the C API, `AS OF` and
+/// `TIME_TRUNC` take; an error outside the range an i64 of them holds
+pub fn timestamp_nanos(t: &DateTime<Utc>) -> Result<i64> {
+    t.timestamp_nanos_opt().ok_or_else(|| {
+        Error::Type(format!(
+            "TIMESTAMP {t} is outside the range 1677-09-21 00:12:43.145224192 to \
+             2262-04-11 23:47:16.854775807"
+        ))
+    })
+}
+
+/// Seconds since the epoch of 1680-01-01 and of 2254-01-01 UTC. A stored
+/// word counts nanoseconds since the epoch between them and continues in
+/// microseconds outside, so words order as their times do
+const NANOS_FROM_SECS: i64 = -9_151_488_000;
+const NANOS_UNTIL_SECS: i64 = 8_962_185_600;
+const NANOS_FROM: i64 = NANOS_FROM_SECS * 1_000_000_000;
+const NANOS_UNTIL: i64 = NANOS_UNTIL_SECS * 1_000_000_000;
+
+/// The word a volume stores for `t`, which its zone maps, bloom filters and
+/// side index keys hold too; None when a table does not store `t`
+#[inline]
+pub(crate) fn timestamp_code(t: &DateTime<Utc>) -> Option<i64> {
+    let secs = t.timestamp();
+    // The window's last second goes the far way, which folds a leap second
+    match (NANOS_FROM_SECS..NANOS_UNTIL_SECS - 1).contains(&secs) {
+        true => Some(secs * 1_000_000_000 + i64::from(t.timestamp_subsec_nanos())),
+        false => far_timestamp_code(t),
+    }
 }
 
 #[cold]
 #[inline(never)]
-fn timestamp_fits_at_the_ends(t: &DateTime<Utc>) -> bool {
-    static RANGE: std::sync::LazyLock<(DateTime<Utc>, DateTime<Utc>)> =
-        std::sync::LazyLock::new(|| {
-            (
-                DateTime::from_timestamp_nanos(i64::MIN),
-                DateTime::from_timestamp_nanos(i64::MAX),
-            )
-        });
-    (RANGE.0..=RANGE.1).contains(t)
-}
-
-/// `t` when it lies in that range, else the error every place that would
-/// store it or hand it out raises
-pub fn timestamp_in_range(t: DateTime<Utc>) -> Result<DateTime<Utc>> {
-    match timestamp_fits(&t) {
-        true => Ok(t),
-        false => Err(timestamp_range_error(&t)),
+fn far_timestamp_code(t: &DateTime<Utc>) -> Option<i64> {
+    let t = without_leap_second(*t);
+    let (secs, nanos) = (t.timestamp(), i64::from(t.timestamp_subsec_nanos()));
+    if (NANOS_FROM_SECS..NANOS_UNTIL_SECS).contains(&secs) {
+        return Some(secs * 1_000_000_000 + nanos);
     }
-}
-
-/// `t` as nanoseconds since the epoch, as the engine stores it; outside
-/// that range the error [`timestamp_in_range`] raises
-pub fn timestamp_nanos(t: &DateTime<Utc>) -> Result<i64> {
-    t.timestamp_nanos_opt()
-        .ok_or_else(|| timestamp_range_error(t))
-}
-
-/// The word a volume stores for `t`, which its zone maps, bloom filters and
-/// side index keys hold too; None when `t` has none
-#[inline]
-pub(crate) fn timestamp_code(t: &DateTime<Utc>) -> Option<i64> {
-    t.timestamp_nanos_opt()
+    let (edge_secs, edge) = match secs < NANOS_FROM_SECS {
+        true => (NANOS_FROM_SECS, NANOS_FROM),
+        false => (NANOS_UNTIL_SECS, NANOS_UNTIL),
+    };
+    (timestamp_computable(&t) && nanos % 1_000 == 0)
+        .then(|| edge + (secs - edge_secs) * 1_000_000 + nanos / 1_000)
 }
 
 /// `timestamp_code`, or the error [`timestamp_in_range`] raises
 pub(crate) fn timestamp_code_checked(t: &DateTime<Utc>) -> Result<i64> {
-    timestamp_code(t).ok_or_else(|| timestamp_range_error(t))
+    timestamp_code(t).ok_or_else(|| timestamp_store_error(t))
+}
+
+/// Whether the stored word `code` lies in the window, where it is the
+/// nanoseconds since the epoch and arithmetic on it is exact
+#[inline]
+pub(crate) fn timestamp_code_is_nanos(code: i64) -> bool {
+    (NANOS_FROM..NANOS_UNTIL).contains(&code)
+}
+
+/// The stored word of a time a file written before the wider range holds as
+/// `nanos` since the epoch; outside the window it keeps microseconds
+#[inline]
+pub(crate) fn timestamp_code_of_nanos(nanos: i64) -> i64 {
+    match timestamp_code_is_nanos(nanos) {
+        true => nanos,
+        false => far_timestamp_code_of_nanos(nanos),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn far_timestamp_code_of_nanos(nanos: i64) -> i64 {
+    let (edge_secs, edge) = match nanos < NANOS_FROM {
+        true => (NANOS_FROM_SECS, NANOS_FROM),
+        false => (NANOS_UNTIL_SECS, NANOS_UNTIL),
+    };
+    let micros = nanos.div_euclid(1_000);
+    edge + (micros.div_euclid(1_000_000) - edge_secs) * 1_000_000 + micros.rem_euclid(1_000_000)
+}
+
+/// The word a seal stores for `t`: `timestamp_code`, and for a time a build
+/// from before the wider range left in the log with digits below a
+/// microsecond outside the window, the word its files read as. No write of
+/// this build gives a table such a time
+#[inline]
+pub(crate) fn timestamp_code_sealed(t: &DateTime<Utc>) -> Result<i64> {
+    match timestamp_code(t) {
+        Some(code) => Ok(code),
+        None => older_timestamp_code(t),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn older_timestamp_code(t: &DateTime<Utc>) -> Result<i64> {
+    t.timestamp_nanos_opt()
+        .map(timestamp_code_of_nanos)
+        .ok_or_else(|| timestamp_store_error(t))
 }
 
 /// The time the stored word `code` stands for
 #[inline]
 pub(crate) fn timestamp_of_code(code: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp_nanos(code)
+    // The far arm hands back registers: a time would join through the stack
+    let (secs, nanos) = match (NANOS_FROM..NANOS_UNTIL).contains(&code) {
+        true => (
+            code.div_euclid(1_000_000_000),
+            code.rem_euclid(1_000_000_000) as u32,
+        ),
+        false => far_timestamp_parts(code),
+    };
+    DateTime::from_timestamp(secs, nanos).unwrap_or_default()
 }
 
-fn timestamp_range_error(t: &DateTime<Utc>) -> Error {
-    Error::Type(format!(
-        "TIMESTAMP {t} is outside the range 1677-09-21 00:12:43.145224192 to \
-         2262-04-11 23:47:16.854775807"
-    ))
+/// The seconds since the epoch and the nanoseconds of a word outside the window
+#[cold]
+#[inline(never)]
+fn far_timestamp_parts(code: i64) -> (i64, u32) {
+    let (edge_secs, edge) = match code < NANOS_FROM {
+        true => (NANOS_FROM_SECS, NANOS_FROM),
+        false => (NANOS_UNTIL_SECS, NANOS_UNTIL),
+    };
+    let micros = code - edge;
+    let nanos = micros.rem_euclid(1_000_000) as u32 * 1_000;
+    (edge_secs + micros.div_euclid(1_000_000), nanos)
+}
+
+fn timestamp_store_error(t: &DateTime<Utc>) -> Error {
+    Error::Type(match timestamp_computable(&without_leap_second(*t)) {
+        false => format!(
+            "TIMESTAMP {t} is outside the range 0000-01-01 00:00:00 to 9999-12-31 23:59:59.999999"
+        ),
+        true => format!(
+            "TIMESTAMP {t} has digits below a microsecond, which a table stores only from \
+             1680-01-01 to 2254-01-01"
+        ),
+    })
 }
 
 /// `YYYY-MM-DD`, alone or with ` ` or `T`, `HH:MM:SS` and up to nine
@@ -1954,6 +2047,72 @@ mod tests {
         assert_eq!(TS_FORMAT_PARSES.with(|count| count.get()), before);
         parse_timestamp("2024-01-02T03:04:05Z").unwrap();
         assert_eq!(TS_FORMAT_PARSES.with(|count| count.get()), before + 1);
+    }
+
+    #[test]
+    fn a_stored_word_is_nanoseconds_in_the_window_and_microseconds_outside() {
+        let at = |y, mo, d, h, mi, s, nanos| {
+            NaiveDate::from_ymd_opt(y, mo, d)
+                .unwrap()
+                .and_hms_nano_opt(h, mi, s, nanos)
+                .unwrap()
+                .and_utc()
+        };
+        assert_eq!(at(1680, 1, 1, 0, 0, 0, 0).timestamp(), NANOS_FROM_SECS);
+        assert_eq!(at(2254, 1, 1, 0, 0, 0, 0).timestamp(), NANOS_UNTIL_SECS);
+        for t in [
+            at(1680, 1, 1, 0, 0, 0, 0),
+            at(1970, 1, 1, 0, 0, 0, 1),
+            at(2024, 5, 6, 7, 8, 9, 123_456_789),
+            at(2253, 12, 31, 23, 59, 59, 999_999_999),
+        ] {
+            assert_eq!(timestamp_code(&t), t.timestamp_nanos_opt(), "{t}");
+        }
+        let stored = [
+            at(0, 1, 1, 0, 0, 0, 0),
+            at(1453, 5, 29, 10, 0, 0, 123_456_000),
+            at(1677, 9, 21, 0, 12, 43, 145_224_000),
+            at(1679, 12, 31, 23, 59, 59, 999_999_000),
+            at(1680, 1, 1, 0, 0, 0, 0),
+            at(1680, 1, 1, 0, 0, 0, 1),
+            at(2253, 12, 31, 23, 59, 59, 999_999_999),
+            at(2254, 1, 1, 0, 0, 0, 0),
+            at(2254, 1, 1, 0, 0, 0, 1_000),
+            at(2262, 4, 11, 23, 47, 16, 854_775_000),
+            at(9999, 12, 31, 23, 59, 59, 999_999_000),
+        ];
+        let codes: Vec<i64> = stored
+            .iter()
+            .map(|t| timestamp_code(t).unwrap_or_else(|| panic!("{t} has no word")))
+            .collect();
+        assert!(codes.windows(2).all(|pair| pair[0] < pair[1]), "{codes:?}");
+        for (t, code) in stored.iter().zip(&codes) {
+            assert_eq!(timestamp_of_code(*code), *t);
+            assert!(timestamp_fits(t), "{t}");
+        }
+        for t in [
+            at(1453, 5, 29, 10, 0, 0, 1),
+            at(1679, 12, 31, 23, 59, 59, 999_999_999),
+            at(2254, 1, 1, 0, 0, 0, 1),
+            at(9999, 12, 31, 23, 59, 59, 999_999_999),
+            at(10000, 1, 1, 0, 0, 0, 0),
+            at(-1, 12, 31, 23, 59, 59, 0),
+        ] {
+            assert_eq!(timestamp_code(&t), None, "{t}");
+            assert!(!timestamp_fits(&t), "{t}");
+        }
+        for (leap, next) in [
+            (
+                at(2016, 12, 31, 23, 59, 59, 1_500_000_000),
+                at(2017, 1, 1, 0, 0, 0, 500_000_000),
+            ),
+            (
+                at(2253, 12, 31, 23, 59, 59, 1_500_000_000),
+                at(2254, 1, 1, 0, 0, 0, 500_000_000),
+            ),
+        ] {
+            assert_eq!(timestamp_code(&leap), timestamp_code(&next), "{leap}");
+        }
     }
 
     #[test]

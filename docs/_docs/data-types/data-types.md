@@ -398,7 +398,7 @@ Based on implementation details in the code:
 
 - INTEGER and BOOLEAN types are stored efficiently with native Rust types
 - TEXT strings use UTF-8 encoding for maximum compatibility
-- TIMESTAMP values are stored as Unix time with nanosecond precision
+- TIMESTAMP values are stored in 8 bytes: nanoseconds from 1680 to 2254, microseconds in the other years from 0000 to 9999
 - JSON values are validated on insert but stored as string representation
 - VECTOR values are stored as packed little-endian f32 bytes for zero-copy distance computation
 - Row data is compressed using LZ4 in snapshots for compact storage

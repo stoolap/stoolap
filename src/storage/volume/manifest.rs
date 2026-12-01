@@ -115,6 +115,10 @@ impl ColdSegment {
             if super::side_index::Domain::of(stored) != Some(component.domain) {
                 return None;
             }
+            // Its keys are nanoseconds, not the words a lookup resolves to
+            if self.volume.meta.legacy_timestamps.contains(&column) {
+                return None;
+            }
             // A version 6 entry records its components' domains; an older
             // one is taken at the volume's
             let (held, domain) = match entry.components.get(at) {

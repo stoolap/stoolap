@@ -160,7 +160,7 @@ The same conversion applies wherever a value becomes a TEXT: a CAST, a value wri
 
 ### To TIMESTAMP
 
-- **From INTEGER**: Read as nanoseconds since 1970-01-01 00:00:00 UTC, the unit a TIMESTAMP is held in (`CAST(1700000000 AS TIMESTAMP)` is 1.7 seconds after the epoch)
+- **From INTEGER**: Read as nanoseconds since 1970-01-01 00:00:00 UTC (`CAST(1700000000 AS TIMESTAMP)` is 1.7 seconds after the epoch)
 - **From FLOAT**: an error
 - **From TEXT**: Parses date/time string in various formats; text that is not one, or a date that does not exist such as "2024-13-45", is an error
 - **From NULL**: Returns NULL (typed as TIMESTAMP)

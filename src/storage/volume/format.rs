@@ -428,14 +428,24 @@ fn write_value<W: Write>(buf: &mut W, value: &Value) -> io::Result<()> {
             buf.write_all(&[4])?;
             buf.write_all(&[if *b { 1 } else { 0 }])?;
         }
+        // Tag 5 is nanoseconds, which older readers know; a far word takes tag 7
         Value::Timestamp(ts) => {
-            buf.write_all(&[5])?;
-            let nanos = ts.timestamp_nanos_opt().unwrap_or_else(|| {
-                ts.timestamp()
-                    .wrapping_mul(1_000_000_000)
-                    .wrapping_add(ts.timestamp_subsec_nanos() as i64)
-            });
-            buf.write_all(&nanos.to_le_bytes())?;
+            use crate::core::value::{timestamp_code, timestamp_code_is_nanos};
+            match timestamp_code(ts).filter(|code| !timestamp_code_is_nanos(*code)) {
+                Some(far) => {
+                    buf.write_all(&[7])?;
+                    buf.write_all(&far.to_le_bytes())?;
+                }
+                None => {
+                    buf.write_all(&[5])?;
+                    let nanos = ts.timestamp_nanos_opt().unwrap_or_else(|| {
+                        ts.timestamp()
+                            .wrapping_mul(1_000_000_000)
+                            .wrapping_add(ts.timestamp_subsec_nanos() as i64)
+                    });
+                    buf.write_all(&nanos.to_le_bytes())?;
+                }
+            }
         }
         Value::Extension(data) => {
             buf.write_all(&[6])?;
@@ -494,14 +504,15 @@ fn read_value(data: &[u8], pos: &mut usize) -> io::Result<Value> {
             *pos += 1;
             Ok(Value::Boolean(b))
         }
-        5 => {
-            let nanos = read_i64(data, pos)?;
-            let secs = nanos.div_euclid(1_000_000_000);
-            let sub_nanos = nanos.rem_euclid(1_000_000_000) as u32;
-            match chrono::TimeZone::timestamp_opt(&chrono::Utc, secs, sub_nanos) {
-                chrono::LocalResult::Single(dt) => Ok(Value::Timestamp(dt)),
-                _ => Ok(Value::Null(DataType::Timestamp)),
-            }
+        // 7 holds a stored word, 5 nanoseconds read as their cells are read
+        5 | 7 => {
+            use crate::core::value::{timestamp_code_of_nanos, timestamp_of_code};
+            let word = read_i64(data, pos)?;
+            let code = match tag {
+                5 => timestamp_code_of_nanos(word),
+                _ => word,
+            };
+            Ok(Value::Timestamp(timestamp_of_code(code)))
         }
         6 => {
             let len = read_u32(data, pos)? as usize;
@@ -1174,6 +1185,16 @@ pub(crate) struct VolumeMetadata {
     pub row_groups: Vec<super::column::RowGroupMeta>,
     pub column_name_map: ahash::AHashMap<SmartString, usize>,
     pub row_id_column: Option<usize>,
+    /// `VolumeMeta::legacy_timestamps`
+    pub legacy_timestamps: Vec<usize>,
+}
+
+/// The columns among `nanos`, those whose cells are nanoseconds since the
+/// epoch, that hold one outside the stored words' window
+fn legacy_timestamps(nanos: impl Iterator<Item = usize>, zone_maps: &[ZoneMap]) -> Vec<usize> {
+    nanos
+        .filter(|&i| zone_maps.get(i).is_some_and(ZoneMap::has_far_timestamp))
+        .collect()
 }
 
 /// Serialize volume metadata (everything except column data) for V4 format.
@@ -1591,6 +1612,9 @@ pub(crate) fn deserialize_volume_metadata(data: &[u8]) -> io::Result<VolumeMetad
     }
 
     let column_name_map = name_map(&column_names);
+    // Every V4 TIMESTAMP column holds nanoseconds
+    let timestamps = (0..col_type_tags.len()).filter(|&i| col_type_tags[i] == COL_TIMESTAMP);
+    let legacy_timestamps = legacy_timestamps(timestamps, &zone_maps);
 
     Ok(VolumeMetadata {
         row_count,
@@ -1612,6 +1636,7 @@ pub(crate) fn deserialize_volume_metadata(data: &[u8]) -> io::Result<VolumeMetad
         row_groups,
         column_name_map,
         row_id_column: None,
+        legacy_timestamps,
     })
 }
 
@@ -1728,8 +1753,14 @@ pub(crate) fn v5_metadata_sections(
             0
         };
         let dtype = meta.column_types.get(i).copied().unwrap_or(DataType::Null) as u8;
-        // Encoding 1 is V4's cells; kind 0 a data column
-        columns.extend_from_slice(&[type_tag, flags, ext_tag, 1, 0, dtype, 0, 0]);
+        // Encoding 1 is V4's cells, 2 a TIMESTAMP with far words; kind 0 a data column
+        let far = type_tag == COL_TIMESTAMP
+            && meta
+                .zone_maps
+                .get(i)
+                .is_some_and(ZoneMap::has_far_timestamp);
+        let encoding = if far { 2 } else { 1 };
+        columns.extend_from_slice(&[type_tag, flags, ext_tag, encoding, 0, dtype, 0, 0]);
         columns.extend_from_slice(&dict_count.to_le_bytes());
         columns.extend_from_slice(&(meta.column_names[i].len() as u32).to_le_bytes());
     }
@@ -1917,13 +1948,19 @@ pub(crate) fn v5_metadata_from_sections(
     let mut col_dict_counts = Vec::with_capacity(col_count);
     let mut column_types = Vec::with_capacity(col_count);
     let mut name_lens = Vec::with_capacity(col_count);
+    let mut nanos_columns = Vec::new();
     for i in 0..col_count {
         let e = &data[pos + i * entry..pos + (i + 1) * entry];
         // A cell encoding, column kind or data type this reader lacks
         // would be read as something else
         let dtype = DataType::from_u8(e[5]).ok_or_else(|| invalid("unknown data type"))?;
-        if e[3] != 1 || e[4] != 0 || !(COL_INT64..=COL_BYTES).contains(&e[0]) {
+        // Encoding 2 is a TIMESTAMP's stored words, 1 its nanoseconds
+        let encoded = e[3] == 1 || (e[3] == 2 && e[0] == COL_TIMESTAMP);
+        if !encoded || e[4] != 0 || !(COL_INT64..=COL_BYTES).contains(&e[0]) {
             return Err(invalid("unknown column type, encoding or kind"));
+        }
+        if e[0] == COL_TIMESTAMP && e[3] == 1 {
+            nanos_columns.push(i);
         }
         col_type_tags.push(e[0]);
         col_sorted.push(e[1] & FLAG_SORTED != 0);
@@ -2099,6 +2136,7 @@ pub(crate) fn v5_metadata_from_sections(
     }
 
     let column_name_map = name_map(&column_names);
+    let legacy_timestamps = legacy_timestamps(nanos_columns.into_iter(), &zone_maps);
     Ok(V5Metadata {
         meta: VolumeMetadata {
             row_count,
@@ -2120,6 +2158,7 @@ pub(crate) fn v5_metadata_from_sections(
             row_groups,
             column_name_map,
             row_id_column,
+            legacy_timestamps,
         },
         bounds,
     })
