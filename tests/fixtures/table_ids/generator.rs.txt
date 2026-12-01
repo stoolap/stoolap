@@ -58,6 +58,25 @@ fn main() {
     copy_dir(open.as_ref(), format!("{out}/truncated_then_dropped").as_ref());
     db.close().unwrap();
     std::fs::remove_dir_all(&open).unwrap();
+
+    let open = format!("{out}/created_again_truncated_then_dropped.open");
+    let db = Database::open(&format!("file://{open}")).unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO s SELECT value, value FROM generate_series(1, 100)",
+        "CREATE TABLE e (id INTEGER PRIMARY KEY, n INTEGER)",
+        "PRAGMA CHECKPOINT",
+        "DROP TABLE e",
+        "CREATE TABLE e (id INTEGER PRIMARY KEY, n INTEGER)",
+        "TRUNCATE TABLE e",
+        "DROP TABLE e",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let image = format!("{out}/created_again_truncated_then_dropped");
+    copy_dir(open.as_ref(), image.as_ref());
+    db.close().unwrap();
+    std::fs::remove_dir_all(&open).unwrap();
 }
 
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {

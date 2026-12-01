@@ -3305,17 +3305,16 @@ impl MVCCEngine {
             WALOperationType::TruncateTable => {
                 let table_name = entry.table_name.to_lowercase();
                 let mgr = self.segment_managers.read().get(&table_name).cloned();
-                // A directory another live table is read from too: whose
-                // files it holds is not known, and they are not removed
-                if let Some(mgr) = &mgr
-                    && let Some(other) = self.read_from_the_same(log, &table_name, mgr)
+                // A directory another live table is read from: whose files
+                // it holds is not known, and they are not removed
+                if let Some(other) = self.read_from_directory_of(log, &table_name)
+                    && let Some(ref pm) = *self.persistence
                 {
-                    let dir = mgr.table_dir().unwrap_or_default();
                     return Err(fail(Error::internal(format!(
-                        "the manifest in {} names table '{}', which is read from it too, as \
-                         a rename that did not finish leaves it: the truncation would remove \
+                        "the manifest in {} names table '{}', which is read from it, as a \
+                         rename that did not finish leaves it: the truncation would remove \
                          that table's files (refusing to open; set the directories right)",
-                        dir.display(),
+                        pm.path().join("volumes").join(&table_name).display(),
                         other
                     ))));
                 }
@@ -3368,22 +3367,18 @@ impl MVCCEngine {
         Ok(log.table.insert(table))
     }
 
-    /// The other live table read through `mgr`, the manager of `table_name`:
-    /// the one its directory's manifest names, when the log has not renamed
-    /// it, as a rename cut short before its record leaves the two
-    fn read_from_the_same(
-        &self,
-        log: &ReplayLog,
-        table_name: &str,
-        mgr: &Arc<crate::storage::volume::manifest::SegmentManager>,
-    ) -> Option<String> {
+    /// The live table read from the directory named `table_name`, when its
+    /// manifest names that table and not this one: a rename cut short
+    /// before its record left its files there, and the log has not renamed it
+    fn read_from_directory_of(&self, log: &ReplayLog, table_name: &str) -> Option<String> {
         let schemas = self.schemas.read();
         let mgrs = self.segment_managers.read();
         let other = log.misnamed.iter().find(|(written, held)| {
             written != table_name
-                && Arc::ptr_eq(held, mgr)
+                && held.table_id().is_none()
+                && held.table_name().as_str() == table_name
                 && schemas.contains_key(written)
-                && mgrs.get(written).is_some_and(|of| Arc::ptr_eq(of, mgr))
+                && mgrs.get(written).is_some_and(|of| Arc::ptr_eq(of, held))
         });
         other.map(|(written, _)| written.clone())
     }

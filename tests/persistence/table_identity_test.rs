@@ -641,25 +641,31 @@ fn two_directories_whose_manifests_name_one_table_refuse_the_open_unmoved() {
 
 #[test]
 fn a_truncate_in_the_log_refuses_the_open_when_another_table_s_files_took_its_name() {
-    let dir = tempfile::tempdir().unwrap();
-    fixture("truncated_then_dropped", dir.path());
-    let volumes = dir.path().join("volumes");
-    std::fs::rename(volumes.join("s"), volumes.join("e")).unwrap();
-    refused_unchanged(dir.path(), &["e"]);
+    for image in [
+        "truncated_then_dropped",
+        "created_again_truncated_then_dropped",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(image, dir.path());
+        let volumes = dir.path().join("volumes");
+        std::fs::rename(volumes.join("s"), volumes.join("e")).unwrap();
+        refused_unchanged(dir.path(), &["e"]);
 
-    std::fs::rename(volumes.join("e"), volumes.join("s")).unwrap();
-    let sealed: Vec<(i64, i64)> = (1..=100).map(|v| (v, v)).collect();
-    for round in ["the open", "the reopen"] {
-        let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("{round}: {e}"));
-        assert_eq!(
-            rows(&db, "SELECT id, n FROM s ORDER BY id"),
-            sealed,
-            "{round}"
-        );
-        assert!(
-            db.query("SELECT id FROM e", ()).is_err(),
-            "{round}: e is there"
-        );
-        db.close().unwrap();
+        std::fs::rename(volumes.join("e"), volumes.join("s")).unwrap();
+        let sealed: Vec<(i64, i64)> = (1..=100).map(|v| (v, v)).collect();
+        for round in ["the open", "the reopen"] {
+            let db = Database::open(&dsn(dir.path()))
+                .unwrap_or_else(|e| panic!("{image}, {round}: {e}"));
+            assert_eq!(
+                rows(&db, "SELECT id, n FROM s ORDER BY id"),
+                sealed,
+                "{image}, {round}"
+            );
+            assert!(
+                db.query("SELECT id FROM e", ()).is_err(),
+                "{image}, {round}: e is there"
+            );
+            db.close().unwrap();
+        }
     }
 }

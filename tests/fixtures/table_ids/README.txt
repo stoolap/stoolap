@@ -28,3 +28,7 @@ db.lock files were left out.
    covered by a checkpoint, then TRUNCATE TABLE e and DROP TABLE e, which
    the log alone holds; the files as they stood while the database was
    open. The drop removed volumes/e.
+
+5. created_again_truncated_then_dropped: as 4, with the log holding
+   DROP TABLE e, CREATE TABLE e, TRUNCATE TABLE e and DROP TABLE e, so the
+   truncated table is one the log itself creates.
