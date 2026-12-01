@@ -816,6 +816,23 @@ impl TransactionRegistry {
                 self.override_count.fetch_add(1, Ordering::Relaxed);
             }
         }
+        self.read_at(txn_id, level);
+    }
+
+    /// Removes the isolation level override for a transaction: it reads at
+    /// the default level from then on
+    pub fn remove_transaction_isolation_level(&self, txn_id: i64) {
+        if self.override_count.load(Ordering::Relaxed) > 0
+            && self.isolation_overrides.lock().remove(txn_id).is_some()
+        {
+            self.override_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.read_at(txn_id, self.get_global_isolation_level());
+    }
+
+    /// Makes active `txn_id` read at `level`: a snapshot it holds stays, one
+    /// it takes now reads the commits complete now
+    fn read_at(&self, txn_id: i64, level: IsolationLevel) {
         if level != IsolationLevel::SnapshotIsolation {
             if let Some(view) = self.release_snapshot(txn_id) {
                 self.remove_view(&mut self.transactions.lock(), view);
@@ -833,17 +850,6 @@ impl TransactionRegistry {
         };
         if let Some(cut) = cut {
             self.hold_snapshot(txn_id, cut);
-        }
-    }
-
-    /// Removes the isolation level override for a transaction.
-    pub fn remove_transaction_isolation_level(&self, txn_id: i64) {
-        // No transaction holds a level of its own
-        if self.override_count.load(Ordering::Relaxed) == 0 {
-            return;
-        }
-        if self.isolation_overrides.lock().remove(txn_id).is_some() {
-            self.override_count.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -1603,6 +1609,8 @@ impl TransactionRegistry {
         }
         match txns.slotless.get(version_txn_id) {
             Some(&seq) => sees(seq),
+            // An id no transaction was given yet
+            None if version_txn_id > self.next_txn_id.load(Ordering::Acquire) => false,
             None => {
                 debug_assert!(
                     false,
@@ -2103,10 +2111,26 @@ mod tests {
             IsolationLevel::SnapshotIsolation
         );
 
+        let (writer, _) = registry.begin_transaction();
+        registry.commit_transaction(writer);
+        assert!(
+            !registry.is_visible(writer, txn_id),
+            "a commit after the SET"
+        );
+
         registry.remove_transaction_isolation_level(txn_id);
         assert_eq!(
             registry.get_isolation_level(txn_id),
             IsolationLevel::ReadCommitted
+        );
+        assert!(
+            registry.is_visible(writer, txn_id),
+            "the transaction kept its snapshot after its override was removed"
+        );
+        assert_eq!(
+            registry.min_reader_seq(),
+            None,
+            "its snapshot still holds maintenance"
         );
     }
 
@@ -2390,7 +2414,7 @@ mod tests {
         let (txn1, _) = registry.begin_transaction();
         registry.commit_transaction(txn1);
 
-        let (txn2, _) = registry.begin_transaction();
+        let (txn2, _) = registry.begin_transaction_at(IsolationLevel::SnapshotIsolation);
         registry.commit_transaction(txn2);
 
         // txn1 is committed → visible to committed viewer txn2
@@ -2402,7 +2426,7 @@ mod tests {
         let registry = TransactionRegistry::new();
         registry.set_global_isolation_level(IsolationLevel::SnapshotIsolation);
 
-        let (viewer, _) = registry.begin_transaction();
+        let (viewer, _) = registry.begin_transaction_at(IsolationLevel::SnapshotIsolation);
 
         // version_txn_id 0 is invalid — not visible
         // Catches || → && mutation: (0 <= 0 && 0 > next) = (true && false) = false
@@ -2415,7 +2439,7 @@ mod tests {
         let registry = TransactionRegistry::new();
         registry.set_global_isolation_level(IsolationLevel::SnapshotIsolation);
 
-        let (viewer, _) = registry.begin_transaction();
+        let (viewer, _) = registry.begin_transaction_at(IsolationLevel::SnapshotIsolation);
 
         // Negative txn_id (not RECOVERY_TRANSACTION_ID) is invalid
         assert!(!registry.is_visible(-50, viewer));
@@ -2426,7 +2450,7 @@ mod tests {
         let registry = TransactionRegistry::new();
         registry.set_global_isolation_level(IsolationLevel::SnapshotIsolation);
 
-        let (viewer, _) = registry.begin_transaction();
+        let (viewer, _) = registry.begin_transaction_at(IsolationLevel::SnapshotIsolation);
 
         // version_txn_id beyond next_txn_id is invalid
         // Catches > → == mutation: 9999 == next would be false (not caught),
@@ -2447,7 +2471,7 @@ mod tests {
         registry.commit_transaction(txn1);
 
         // txn1 == next_txn_id at this point
-        let (viewer, _) = registry.begin_transaction();
+        let (viewer, _) = registry.begin_transaction_at(IsolationLevel::SnapshotIsolation);
         // txn1 committed before viewer — should be visible
         assert!(registry.is_visible(txn1, viewer));
     }
