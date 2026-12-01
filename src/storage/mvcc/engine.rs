@@ -180,11 +180,6 @@ struct ReplayLog {
     before_ids: bool,
     /// Each new id a record from before ids took, by the record's LSN
     created: Vec<(u64, crate::storage::volume::manifest::TableId)>,
-    /// The records passed by for the tables loaded from the files of a
-    /// first snapshot, by lowercase table name
-    passed: KeyMap<String, Vec<table_ids::Passed>>,
-    /// The transactions whose records among those the files do not hold
-    in_flight: Vec<i64>,
 }
 
 /// What a replay leaves for the rest of the open
@@ -1841,21 +1836,8 @@ impl MVCCEngine {
             let mut unreadable = Vec::new();
             let mut snapshot_ids = Vec::new();
             let replay_from_lsn = if has_legacy_snapshots {
-                // A first snapshot without its metadata cut nothing from the
-                // log and may lack the catalog records that follow one: the
-                // whole log is replayed, beside the files it cannot stand for
-                let uncommitted = read_snapshot_lsn(&snapshot_dir) == 0
-                    && crate::storage::mvcc::wal_manager::WALManager::holds_log_from_start(
-                        &pm.path().join("wal"),
-                    );
-                let plan = if uncommitted {
-                    let files = table_ids::snapshot_files(&snapshot_dir)?;
-                    self.plan_uncommitted_snapshot(pm, &files)?
-                } else {
-                    table_ids::SnapshotPlan::default()
-                };
                 // Legacy path: load snapshots (creates schemas + version stores)
-                let lsn = match self.load_snapshots(&binding, &plan.from_log) {
+                let lsn = match self.load_snapshots(&binding) {
                     Ok(lsn) => lsn,
                     Err(e) => {
                         // The binding makes the next open remove them if this cannot
@@ -1867,13 +1849,7 @@ impl MVCCEngine {
                     .filter(|(name, _)| binding.id_of_snapshot(name).is_none())
                     .filter_map(|(name, mgr)| Some((name.clone(), mgr.table_id()?)))
                     .collect();
-                log.passed = plan.passed;
-                log.in_flight = plan.in_flight;
-                if uncommitted {
-                    0
-                } else {
-                    lsn
-                }
+                lsn
             } else if let Some(lsn) = volume_lsn {
                 // New path: load manifests + volumes BEFORE WAL replay.
                 // Volumes must be loaded so is_row_id_in_volume() can check
@@ -2220,9 +2196,8 @@ impl MVCCEngine {
     /// Load table snapshots from disk for faster recovery
     ///
     /// Returns the LSN the log replay starts after (0 if no snapshots
-    /// found); a table none of whose snapshots can be read fails the load.
-    /// The tables of `from_log` are not loaded
-    fn load_snapshots(&self, ids: &table_ids::Binding, from_log: &[String]) -> Result<u64> {
+    /// found); a table none of whose snapshots can be read fails the load
+    fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<u64> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
             _ => return Ok(0),
@@ -2243,6 +2218,7 @@ impl MVCCEngine {
         // tables with old snapshots.
         let mut min_header_lsn: u64 = u64::MAX;
         let mut any_snapshot_loaded = false;
+        let mut without_file = Vec::new();
 
         // Find and load table snapshots
         // A listing that cannot be read fails the load: a table it hides
@@ -2254,14 +2230,14 @@ impl MVCCEngine {
             }
 
             let table_name = entry.file_name().to_string_lossy().to_string();
-            if from_log.contains(&table_name.to_lowercase()) {
-                continue;
-            }
 
             // Find snapshot files newest-first and try each until one loads.
             // This provides fallback: if the latest snapshot is corrupted,
             // we can load the previous one and replay WAL from its LSN.
             let snapshot_paths = Self::find_snapshots_newest_first(&entry.path())?;
+            if snapshot_paths.is_empty() {
+                without_file.push(table_name.clone());
+            }
             let mut loaded = false;
             let mut failure = None;
             for snapshot_path in &snapshot_paths {
@@ -2324,6 +2300,24 @@ impl MVCCEngine {
             let checkpoint_path = pm.path().join("wal").join("checkpoint.meta");
             let _ = std::fs::remove_file(checkpoint_path);
             return Ok(0);
+        }
+
+        // The version that wrote a first snapshot whose metadata is missing
+        // reopens it the same way
+        if metadata_lsn == 0 {
+            let unread = match without_file.is_empty() {
+                true => String::new(),
+                false => format!(
+                    ", nor are the rows of the tables without a snapshot file: {}",
+                    without_file.join(", ")
+                ),
+            };
+            eprintln!(
+                "Warning: the first snapshot in {} was not completed, its metadata is missing. \
+                 The log is replayed after LSN {min_header_lsn}, as the version that wrote it \
+                 does: views and indexes recorded only before it are not restored{unread}",
+                snapshot_dir.display()
+            );
         }
 
         // Use the SMALLER of metadata LSN and min header LSN for safety.
@@ -3011,40 +3005,12 @@ impl MVCCEngine {
     /// Apply a single WAL entry during recovery
     fn apply_wal_entry(
         &self,
-        mut entry: crate::storage::mvcc::wal_manager::WALEntry,
+        entry: crate::storage::mvcc::wal_manager::WALEntry,
         log: &mut ReplayLog,
     ) -> Result<()> {
         use crate::storage::mvcc::persistence::{deserialize_row_version, IndexMetadata};
         use crate::storage::mvcc::wal_manager::WALOperationType;
 
-        // A table loaded from a first snapshot's file holds what its own
-        // records up to the file's LSN tell, but its indexes and its counter
-        if !log.passed.is_empty() {
-            let name = entry.table_name.to_lowercase();
-            let passed = (log.passed.get(name.as_str()).into_iter().flatten())
-                .filter(|passed| passed.from <= entry.lsn && entry.lsn <= passed.until)
-                .max_by_key(|passed| passed.from)
-                .map(|passed| (entry.timestamp >= passed.created, passed.table.clone()));
-            if let Some((own, table)) = passed {
-                let applied = own
-                    && match entry.operation {
-                        WALOperationType::CreateIndex | WALOperationType::DropIndex => true,
-                        WALOperationType::Insert
-                        | WALOperationType::Update
-                        | WALOperationType::Delete => log.in_flight.contains(&entry.txn_id),
-                        _ => false,
-                    };
-                if !applied {
-                    if own && entry.operation == WALOperationType::Insert && entry.row_id > 0 {
-                        let (_, store, _) = (self.replay_table(log, &table))
-                            .map_err(|e| unreplayable(&entry, e))?;
-                        store.set_auto_increment_counter(entry.row_id);
-                    }
-                    return Ok(());
-                }
-                entry.table_name = table;
-            }
-        }
         let fail = |e| unreplayable(&entry, e);
         log.changed |= entry.txn_id != crate::storage::mvcc::persistence::DDL_TXN_ID
             || !matches!(

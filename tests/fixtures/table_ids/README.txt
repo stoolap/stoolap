@@ -16,11 +16,13 @@ checkout of its build and run as
   checkpoint, so it was run until the log held a row of a copied table
   between two catalog copies; attempt 2 of a run did.
 - generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12,
-  16, 22, 23, 26, 27, 29, 30, 32, 34 and 35.
+  16, 22, 23, 26, 27, 29, 30 and 33.
 - generator_v0_4_2_counter.rs.txt, release v0.4.2, without the feature, on
   unix: fixture 17.
 - generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixtures
-  18, 21, 24, 25, 31 and 33.
+  18, 21, 24, 25, 31 and 32.
+- generator_f9b770d9.rs.txt, commit f9b770d9, with the directory of
+  fixture 11 before <out>: fixture 34.
 
 db.lock files were left out. Every database of v0.4.0 and later is opened
 with checkpoint_interval=3600, so no background checkpoint runs; v0.3.7 has
@@ -200,18 +202,20 @@ for.
 31. index_copy_cut_short_after_a_column: fixture 25 with a column added to
     b after the index was created.
 
-32. indexed_then_renamed: a first snapshot cut short as in fixture 22, of
-    table a (rows 1 to 10) with a unique index a_n on a (n), then renamed
-    to c.
-
-33. index_copy_cut_short_after_a_rotation: fixture 25 with rows 1 to 200 in
+32. index_copy_cut_short_after_a_rotation: fixture 25 with rows 1 to 200 in
     b, written with wal_max_size=4096, so that v0.4.0 rotated the log into
     files named wal_ before the checkpoint.
 
-34. renamed_then_its_name_taken: a first snapshot cut short as in fixture
-    22, of table a holding (1, 1) renamed to b, and a new table a holding
-    (5, 5).
+33. renamed_then_its_name_taken: a first snapshot cut short as in fixture
+    22, of table a holding (1, 1) renamed to b, a new table a holding
+    (5, 5), and then (9, 9) into b.
 
-35. generated_id_then_deleted: a first snapshot cut short as in fixture 22,
-    of table s with an AUTO_INCREMENT key, whose one row, given id 1, was
-    deleted.
+34. id_beside_unbounded: fixture 11 opened by a build that gives a new
+    table an id and leaves the tables from before ids as they are, then
+    table z holding (1, 1), which took an id, and a crash image. No
+    table_ids.bin exists.
+
+The test of fixtures 12, 22, 26, 27, 29, 30 and 33 expects what v0.3.7
+itself answered after reopening each of them, snapshot_meta.bin removed,
+and fixtures 12 and 22 also with the snapshot file of b renamed to
+.bin.tmp.

@@ -798,24 +798,6 @@ fn rows_sealed_without_a_boundary_beside_a_rolled_back_create_keep() {
 }
 
 #[test]
-fn a_table_whose_first_snapshot_a_crash_cut_short_keeps_its_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    fixture("snapshot_at_the_log_end", dir.path());
-    // The crash came before b's snapshot was renamed into place and before
-    // the metadata of the first snapshot was written
-    let snapshots = dir.path().join("snapshots");
-    for entry in std::fs::read_dir(snapshots.join("b")).unwrap() {
-        let path = entry.unwrap().path();
-        std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
-    }
-    std::fs::remove_file(snapshots.join("snapshot_meta.bin")).unwrap();
-
-    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the open failed: {e}"));
-    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
-    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
-}
-
-#[test]
 fn a_table_created_before_a_boundary_published_without_its_copies_stays() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_fixture("created_before_an_uncopied_boundary", dir.path());
@@ -826,46 +808,84 @@ fn a_table_created_before_a_boundary_published_without_its_copies_stays() {
     );
 }
 
-/// What `first_snapshot_uncommitted` holds, read from the log alone
-fn assert_first_snapshot_uncommitted(db: &Database) {
-    assert_eq!(rows(db, "SELECT id, n FROM c ORDER BY id"), series(1, 100));
-    assert_eq!(rows(db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
-    assert_eq!(count(db, "v"), 1, "the view is gone");
-    let indexes: Vec<String> = db
-        .query("SHOW INDEXES FROM c", ())
-        .unwrap()
-        .map(|row| row.unwrap().get(1).unwrap())
-        .collect();
-    assert!(indexes.iter().any(|name| name == "c_n"), "{indexes:?}");
-}
-
+/// A first snapshot of v0.3.7 whose metadata was never written holds what
+/// v0.3.7 itself finds on reopening it: the rows each of its builds
+/// answered for the table, None for a table it did not find
 #[test]
-fn a_first_snapshot_cut_short_before_its_catalog_records_keeps_views_and_indexes() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open_fixture("first_snapshot_uncommitted", dir.path());
-    assert_first_snapshot_uncommitted(&db);
-    db.close().unwrap();
-    assert!(
-        !dir.path().join("snapshots").exists(),
-        "the snapshots stayed"
-    );
-
-    let db = Database::open(&dsn(dir.path())).unwrap();
-    assert_first_snapshot_uncommitted(&db);
-}
-
-#[test]
-fn a_first_snapshot_cut_short_after_a_rename_is_read_from_the_log() {
-    let dir = tempfile::tempdir().unwrap();
-    fixture("first_snapshot_uncommitted", dir.path());
-    // The crash came before b's snapshot was renamed into place
-    for entry in std::fs::read_dir(dir.path().join("snapshots/b")).unwrap() {
-        let path = entry.unwrap().path();
-        std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
+fn a_first_snapshot_without_its_metadata_opens_as_v0_3_7_opens_it() {
+    type Answers = Vec<(&'static str, Option<Vec<(i64, i64)>>)>;
+    let cases: Vec<(&str, Option<&str>, Answers)> = vec![
+        (
+            "first_snapshot_uncommitted",
+            None,
+            vec![
+                ("c", Some(series(1, 100))),
+                ("b", Some(series(1, 50))),
+                ("a", None),
+            ],
+        ),
+        (
+            "first_snapshot_uncommitted",
+            Some("b"),
+            vec![("c", Some(series(1, 100))), ("b", None), ("a", None)],
+        ),
+        (
+            "snapshot_at_the_log_end",
+            Some("b"),
+            vec![("a", Some(series(1, 100))), ("b", None)],
+        ),
+        (
+            "recordless_table_beside_a_logged_one",
+            None,
+            vec![("a", Some(series(1, 100))), ("b", Some(series(1, 50)))],
+        ),
+        (
+            "recordless_table_after_a_dropped_one",
+            None,
+            vec![("t", Some(vec![(7, 70)]))],
+        ),
+        (
+            "recreated_in_a_transaction",
+            None,
+            vec![("t", Some(vec![]))],
+        ),
+        (
+            "dropped_after_an_unrecorded_snapshot",
+            None,
+            vec![("t", None), ("k", Some(series(1, 3)))],
+        ),
+        (
+            "renamed_then_its_name_taken",
+            None,
+            vec![("a", Some(vec![(5, 5)])), ("b", Some(vec![(1, 1), (9, 9)]))],
+        ),
+    ];
+    for (name, file_not_renamed, answers) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(name, dir.path());
+        let snapshots = dir.path().join("snapshots");
+        if let Some(table) = file_not_renamed {
+            for entry in std::fs::read_dir(snapshots.join(table)).unwrap() {
+                let path = entry.unwrap().path();
+                std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
+            }
+        }
+        let _ = std::fs::remove_file(snapshots.join("snapshot_meta.bin"));
+        for round in ["the open", "the reopen"] {
+            let db = Database::open(&dsn(dir.path()))
+                .unwrap_or_else(|e| panic!("{name}, {file_not_renamed:?}: {round} failed: {e}"));
+            for (table, answer) in &answers {
+                let sql = format!("SELECT id, n FROM {table} ORDER BY id");
+                let at = format!("{name}, {file_not_renamed:?}, table {table}, {round}");
+                match answer {
+                    Some(expected) => assert_eq!(&rows(&db, &sql), expected, "{at}"),
+                    None => assert!(db.query(&sql, ()).is_err(), "{at}: it is there"),
+                }
+            }
+            db.close().unwrap();
+            assert!(!snapshots.exists(), "{name}: the snapshots stayed");
+        }
     }
-
-    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the open failed: {e}"));
-    assert_first_snapshot_uncommitted(&db);
 }
 
 #[cfg(feature = "test-failpoints")]
@@ -1016,79 +1036,6 @@ fn an_index_whose_copy_a_checkpoint_did_not_reach_still_holds() {
 }
 
 #[test]
-fn a_first_snapshot_s_table_the_log_does_not_create_is_read_from_its_file() {
-    for cut_short in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        fixture("recordless_table_beside_a_logged_one", dir.path());
-        if cut_short {
-            // The crash came before b's snapshot was renamed into place
-            for entry in std::fs::read_dir(dir.path().join("snapshots/b")).unwrap() {
-                let path = entry.unwrap().path();
-                std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
-            }
-        }
-        let db = Database::open(&dsn(dir.path()))
-            .unwrap_or_else(|e| panic!("cut short {cut_short}: the open failed: {e}"));
-        assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
-        assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
-        let indexes: Vec<String> = db
-            .query("SHOW INDEXES FROM a", ())
-            .unwrap()
-            .map(|row| row.unwrap().get(1).unwrap())
-            .collect();
-        assert!(indexes.iter().any(|name| name == "a_n"), "{indexes:?}");
-    }
-}
-
-#[test]
-fn a_first_snapshot_s_table_is_not_the_dropped_table_of_its_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open_fixture("recordless_table_after_a_dropped_one", dir.path());
-    assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), vec![(7, 70)]);
-}
-
-#[test]
-fn a_table_a_transaction_dropped_and_created_again_holds_no_earlier_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open_fixture("recreated_in_a_transaction", dir.path());
-    assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), vec![]);
-    db.close().unwrap();
-
-    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
-    assert_eq!(
-        rows(&db, "SELECT id, n FROM t ORDER BY id"),
-        vec![],
-        "after reopening"
-    );
-}
-
-#[test]
-fn a_first_snapshot_s_table_keeps_the_index_it_took_under_an_earlier_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open_fixture("indexed_then_renamed", dir.path());
-    assert_eq!(rows(&db, "SELECT id, n FROM c ORDER BY id"), series(1, 10));
-    assert!(
-        db.query("SELECT id FROM a", ()).is_err(),
-        "the earlier name"
-    );
-    assert!(
-        db.execute("INSERT INTO c VALUES (11, 5)", ()).is_err(),
-        "the unique index is gone"
-    );
-}
-
-#[test]
-fn a_table_dropped_after_a_snapshot_without_its_metadata_stays_dropped() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open_fixture("dropped_after_an_unrecorded_snapshot", dir.path());
-    assert!(
-        db.query("SELECT COUNT(*) FROM t", ()).is_err(),
-        "the dropped table came back"
-    );
-    assert_eq!(rows(&db, "SELECT id, n FROM k ORDER BY id"), series(1, 3));
-}
-
-#[test]
 fn volumes_without_a_manifest_under_a_name_no_table_has_lose_no_row() {
     let dir = tempfile::tempdir().unwrap();
     fixture("manifests_cut_short", dir.path());
@@ -1122,37 +1069,21 @@ fn an_index_whose_copy_a_checkpoint_did_not_reach_holds_after_a_log_rotation() {
 }
 
 #[test]
-fn a_first_snapshot_s_table_keeps_its_rows_beside_the_table_that_took_its_name() {
-    for cut_short in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        fixture("renamed_then_its_name_taken", dir.path());
-        if cut_short {
-            for entry in std::fs::read_dir(dir.path().join("snapshots/b")).unwrap() {
-                let path = entry.unwrap().path();
-                std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
-            }
-        }
-        let db = Database::open(&dsn(dir.path()))
-            .unwrap_or_else(|e| panic!("cut short {cut_short}: the open failed: {e}"));
-        assert_eq!(
-            rows(&db, "SELECT id, n FROM b ORDER BY id"),
-            vec![(1, 1)],
-            "cut short {cut_short}"
-        );
-        assert_eq!(
-            rows(&db, "SELECT id, n FROM a ORDER BY id"),
-            vec![(5, 5)],
-            "cut short {cut_short}"
-        );
-    }
-}
-
-#[test]
-fn a_generated_id_deleted_before_a_first_snapshot_is_not_given_again() {
+fn an_id_on_another_table_does_not_vouch_for_a_table_from_before_ids() {
     let dir = tempfile::tempdir().unwrap();
-    let db = open_fixture("generated_id_then_deleted", dir.path());
-    db.execute("INSERT INTO s (n) VALUES (20)", ()).unwrap();
-    assert_eq!(rows(&db, "SELECT id, n FROM s ORDER BY id"), vec![(2, 20)]);
+    let mut expected = series(1, 100);
+    expected.push((1000, 1000));
+    let db = open_fixture("id_beside_unbounded", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), expected);
+    assert_eq!(rows(&db, "SELECT id, n FROM z ORDER BY id"), vec![(1, 1)]);
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM a ORDER BY id"),
+        expected,
+        "after reopening"
+    );
 }
 
 #[cfg(feature = "test-failpoints")]

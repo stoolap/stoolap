@@ -127,15 +127,6 @@ fn main() {
         ],
     );
     first_snapshot_cut_short(
-        &out.join("indexed_then_renamed"),
-        &[
-            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
-            "INSERT INTO a SELECT value, value FROM generate_series(1, 10)",
-            "CREATE UNIQUE INDEX a_n ON a (n)",
-            "ALTER TABLE a RENAME TO c",
-        ],
-    );
-    first_snapshot_cut_short(
         &out.join("renamed_then_its_name_taken"),
         &[
             "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
@@ -143,14 +134,7 @@ fn main() {
             "ALTER TABLE a RENAME TO b",
             "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
             "INSERT INTO a VALUES (5, 5)",
-        ],
-    );
-    first_snapshot_cut_short(
-        &out.join("generated_id_then_deleted"),
-        &[
-            "CREATE TABLE s (id INTEGER PRIMARY KEY AUTO_INCREMENT, n INTEGER)",
-            "INSERT INTO s (n) VALUES (10)",
-            "DELETE FROM s WHERE id = 1",
+            "INSERT INTO b VALUES (9, 9)",
         ],
     );
 
