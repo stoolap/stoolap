@@ -225,6 +225,29 @@ fn main() {
     db.close().unwrap();
     std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
 
+    // A first snapshot whose snapshot_meta.bin was not written, then a
+    // table a transaction created, for which v0.3.7 logs no record, and a
+    // change of its column's type, which it logs
+    let dir = out.join("retyped_without_a_creating_record");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO a VALUES (1, 1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.create_snapshot().unwrap();
+    for sql in [
+        "BEGIN",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+        "COMMIT",
+        "ALTER TABLE b MODIFY COLUMN n FLOAT",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+    std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
+
     // Snapshots that cut the log past the record that created the table
     let dir = out.join("log_cut_then_last_table_dropped");
     let db = Database::open(&format!("file://{}", dir.display())).unwrap();

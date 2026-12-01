@@ -2382,14 +2382,17 @@ impl WALManager {
 
     /// The LSN the oldest log file in `wal_dir` follows: a file holds the
     /// records after the LSN its name gives, and a truncation removes whole
-    /// files, oldest first. 0 for a file whose name gives none
+    /// files, oldest first. 0 for a file whose name gives none, and when an
+    /// entry of the listing cannot be read, which may be the oldest file's
     pub(crate) fn first_lsn_named(wal_dir: &Path) -> u64 {
         let Ok(entries) = fs::read_dir(wal_dir) else {
             return 0;
         };
         entries
-            .filter_map(|entry| entry.ok())
             .filter_map(|entry| {
+                let Ok(entry) = entry else {
+                    return Some(0);
+                };
                 let name = entry.file_name().to_string_lossy().into_owned();
                 ((name.starts_with("wal-") || name.starts_with("wal_")) && name.ends_with(".log"))
                     .then(|| Self::extract_lsn_from_filename(&name).unwrap_or(0))

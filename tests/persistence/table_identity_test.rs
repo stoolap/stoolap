@@ -882,6 +882,11 @@ fn a_first_snapshot_without_its_metadata_opens_as_v0_3_7_opens_it() {
             Some("b"),
             vec![("a", Some(vec![(1, 1), (2, 2)])), ("b", None)],
         ),
+        (
+            "retyped_without_a_creating_record",
+            None,
+            vec![("a", Some(vec![(1, 1)])), ("b", None)],
+        ),
     ];
     for (name, file_not_renamed, answers) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -1174,6 +1179,34 @@ fn a_backup_taken_after_a_snapshot_migration_s_cut_was_published_stays() {
     let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the second open: {e}"));
     db.restore_snapshot(None)
         .unwrap_or_else(|e| panic!("the backup is gone: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_restore_cut_short_after_its_manifests_reopens_beside_a_binding_of_an_older_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let second = dir.path().join("second");
+    fixture("snapshot_at_the_log_end", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_published(move || crash_image(&from, &to));
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert!(image.exists(), "the open published no checkpoint");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    db.execute("INSERT INTO a VALUES (1000, 1000)", ()).unwrap();
+    let (from, to) = (image.clone(), second.clone());
+    stoolap::test_failpoints::after_checkpoint_manifests_persisted(move || crash_image(&from, &to));
+    db.restore_snapshot(None).unwrap();
+    assert!(second.exists(), "the restore wrote no manifest");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&second)).unwrap_or_else(|e| panic!("the second open: {e}"));
     assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
     assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
 }

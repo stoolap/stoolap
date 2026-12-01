@@ -1795,7 +1795,6 @@ impl MVCCEngine {
                     published,
                     log_start,
                     bound: false,
-                    cut,
                 };
                 let from = self.replay_covering(pm, &found, lsn)?;
                 let mut resolved = self.bind_named_dirs(pm, from, log_start, &named)?;
@@ -1861,8 +1860,15 @@ impl MVCCEngine {
                 // Volumes must be loaded so is_row_id_in_volume() can check
                 // row_ids for idempotent INSERT during replay.
                 unreadable = self.load_standalone_volumes_no_schema_check(&log.unclaimed);
+                // A cut the binding vouches for is the start, whatever older
+                // boundary a manifest left under a table's name holds, unless
+                // every manifest of an id holds a later one
+                let held = (log.unclaimed.values())
+                    .map(|mgr| mgr.manifest().checkpoint_lsn)
+                    .min();
                 match binding.replay_from() {
                     Some(from) => from,
+                    None if cut => held.map_or(published, |held| held.max(published)),
                     None => {
                         let confirmed = boundaries(&log, &named);
                         let found = table_ids::Found {
@@ -1871,7 +1877,6 @@ impl MVCCEngine {
                             published,
                             log_start,
                             bound,
-                            cut,
                         };
                         self.replay_covering(pm, &found, lsn)?
                     }
@@ -1885,9 +1890,11 @@ impl MVCCEngine {
                     published,
                     log_start,
                     bound,
-                    cut,
                 };
-                self.replay_covering(pm, &found, from)?
+                match cut {
+                    true => published,
+                    false => self.replay_covering(pm, &found, from)?,
+                }
             };
 
             // Clean up stale .dv files from previous versions
@@ -3044,18 +3051,22 @@ impl MVCCEngine {
         ) {
             log.table = None;
         }
-        // The writer of a snapshot passed by a row of a table it did not hold
+        // The writer of a snapshot passed by a row and a change of a table
+        // it did not hold
         if log.after_snapshots
             && matches!(
                 entry.operation,
-                WALOperationType::Insert | WALOperationType::Update | WALOperationType::Delete
+                WALOperationType::Insert
+                    | WALOperationType::Update
+                    | WALOperationType::Delete
+                    | WALOperationType::AlterTable
             )
             && !(self.schemas.read()).contains_key(entry.table_name.to_lowercase().as_str())
         {
             if !log.unheld.contains(&entry.table_name) {
                 eprintln!(
-                    "Warning: the rows of table '{}', which no snapshot holds and no record \
-                     creates, are not restored",
+                    "Warning: table '{}' is in no snapshot and no record creates it: its \
+                     records are passed by and its rows are not restored",
                     entry.table_name
                 );
                 log.unheld.push(entry.table_name.clone());

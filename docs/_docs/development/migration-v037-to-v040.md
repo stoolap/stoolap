@@ -50,7 +50,9 @@ These hold for a database whose last snapshot completed, that is, whose `snapsho
 - A first snapshot cut short before that file was written is opened as step 3 says, with the losses it names; the open prints a warning when it does so.
 - A table whose snapshot file is larger than 16 MiB is written straight into a volume. A row of it updated after the snapshot keeps its snapshot value, and a row written before an `ADD COLUMN ... DEFAULT` holds NULL in that column instead of the default. Take a snapshot after the last update and check such columns after the upgrade.
 
-As v0.3.7 itself does, the replay after a snapshot passes by a row of a table that no snapshot holds and no WAL record creates, and a rename it cannot apply, with a warning.
+- A table dropped inside a transaction after the last snapshot, and then created again under the same name, comes back with the rows the snapshot held: v0.3.7 logs the `CREATE TABLE` and not the drop, and the record cannot be told from a catalog copy of the table.
+
+As v0.3.7 itself does, the replay after a snapshot passes by a row or a change of a table that no snapshot holds and no WAL record creates, and a rename it cannot apply, with a warning.
 
 - **Zero data loss**: All rows from snapshots and WAL are preserved
 - **Atomic**: If migration fails partway, the original `snapshots/` directory is untouched

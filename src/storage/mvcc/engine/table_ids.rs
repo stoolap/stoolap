@@ -579,9 +579,6 @@ pub(super) struct Found<'a> {
     pub(super) log_start: u64,
     /// Whether table_ids.bin binds tables from before ids
     pub(super) bound: bool,
-    /// Whether table_ids.bin names the published boundary as its cut: this
-    /// format published it, and no directory named after a table holds rows
-    pub(super) cut: bool,
 }
 
 impl MVCCEngine {
@@ -623,12 +620,7 @@ impl MVCCEngine {
             published,
             log_start,
             bound,
-            cut,
         } = *found;
-        // A manifest a dropped table left under its name holds an older one
-        if cut {
-            return Ok(published);
-        }
         // Every manifest is written after the catalog copies of its boundary
         let settled = log_start >= from_lsn || confirmed.contains(&from_lsn);
         let unbounded = unbounded_with_volumes(named).next().is_some();
