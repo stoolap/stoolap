@@ -106,6 +106,17 @@ fn reset_volumes_and_restore_bring_the_newest_backup() {
 }
 
 #[test]
+fn reset_volumes_removes_the_ids_of_a_move_left_unfinished() {
+    let dir = tempfile::tempdir().unwrap();
+    two_backups(dir.path());
+    let ids = dir.path().join("table_ids.bin");
+    std::fs::write(&ids, b"of the volumes and the log that go").unwrap();
+    cli(dir.path(), &["-q", "--reset-volumes", "--restore"]);
+    assert!(!ids.exists(), "table_ids.bin outlived the volumes");
+    assert_eq!(contents(dir.path()), newest_backup());
+}
+
+#[test]
 fn a_restore_without_a_complete_backup_brings_the_newest_backup_s_tables() {
     let dir = tempfile::tempdir().unwrap();
     two_backups(dir.path());

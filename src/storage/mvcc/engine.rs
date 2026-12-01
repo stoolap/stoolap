@@ -48,7 +48,12 @@ use crate::storage::volume::manifest::Pending;
 use crate::storage::volume::row_ids::RowIds;
 
 mod retype;
+mod table_ids;
 mod volume_load;
+
+/// The file in a database's directory that holds the ids given to its
+/// tables from before ids, until their move to the ids is done
+pub const TABLE_IDS_FILE: &str = "table_ids.bin";
 pub use retype::{ColumnTypeChange, RowJudge};
 pub(crate) use volume_load::VolumeLoad;
 
@@ -172,6 +177,9 @@ struct ReplayLog {
     /// The ids CreateTable records carried whose manifest the open did not
     /// find, though the table's files are made with it before its record
     lost: KeySet<crate::storage::volume::manifest::TableId>,
+    /// The ids given to the tables from before ids, which their catalog
+    /// copies take by name
+    ids: Option<table_ids::Journal>,
 }
 
 /// A table's name as a log record spells it, its store and its segment manager
@@ -1344,6 +1352,9 @@ pub struct MVCCEngine {
     /// What the files last held in full, None before any; a close that
     /// finds it unchanged has nothing to checkpoint
     settled: Mutex<Option<Settled>>,
+    /// Set by an open that gave the tables from before ids their ids and
+    /// closed the engine, for the open that moves their directories
+    reopen: AtomicBool,
     /// Hot size limits and the seal request they raise, shared with commits
     hot_limits: Arc<HotLimits>,
     /// Prevents concurrent checkpoint cycles (background thread vs PRAGMA SNAPSHOT).
@@ -1622,6 +1633,7 @@ impl MVCCEngine {
             segment_managers: Arc::new(RwLock::new(KeyMap::default())),
             force_seal_all: AtomicBool::new(false),
             settled: Mutex::new(None),
+            reopen: AtomicBool::new(false),
             hot_limits,
             checkpoint_mutex: Mutex::new(()),
             close_serial: Mutex::new(()),
@@ -1680,8 +1692,17 @@ impl MVCCEngine {
             // 3. Otherwise -> pure WAL replay from beginning
             let snapshot_dir = pm.path().join("snapshots");
 
+            // The ids an open before this one gave: the directories move first
+            let ids = table_ids::Journal::read(pm.path())?;
+            if let Some(ids) = &ids {
+                ids.apply(&pm.path().join("volumes"))?;
+            }
+            let given = ids.as_ref().map(|ids| ids.last_lsn());
             // Volume recovery takes priority over snapshot backup files.
-            let mut log = ReplayLog::default();
+            let mut log = ReplayLog {
+                ids,
+                ..Default::default()
+            };
             let volume_lsn = self.load_manifests_from_volumes(&mut log.unclaimed)?;
             // New volume ids start above every id an earlier run used, in
             // a file's name or a manifest's count, whatever the clock reads
@@ -1845,11 +1866,71 @@ impl MVCCEngine {
 
             // Clear the loading flag
             self.loading_from_disk.store(false, Ordering::Release);
+
+            match given {
+                Some(last_lsn) => self.settle_table_ids(pm, last_lsn)?,
+                None => self.give_table_ids(pm)?,
+            }
         }
 
         // Note: Cleanup is started separately via start_cleanup() after Arc wrapping
         // because start_periodic_cleanup requires Arc<Self>
 
+        // The open that follows moves the directories of the ids given above
+        if self.reopen.load(Ordering::Acquire) {
+            self.close_engine()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the open gave ids to the tables from before ids and closed
+    /// the engine: a new engine opened on the database moves their
+    /// directories to the ids
+    pub fn closed_to_reopen(&self) -> bool {
+        self.reopen.load(Ordering::Acquire)
+    }
+
+    /// Gives each table from before ids an id, in a journal the next open
+    /// applies, once a checkpoint left its rows in volumes and the log with
+    /// catalog copies alone. Without that cut the tables stay as they are
+    fn give_table_ids(&self, pm: &PersistenceManager) -> Result<()> {
+        let names: Vec<String> = {
+            let schemas = self.schemas.read();
+            let mgrs = self.segment_managers.read();
+            let named = |name: &&String| mgrs.get(*name).and_then(|mgr| mgr.table_id()).is_none();
+            schemas.keys().filter(named).cloned().collect()
+        };
+        if names.is_empty() {
+            return Ok(());
+        }
+        // A table that sealed no row gets its directory and manifest too
+        for name in &names {
+            self.get_or_create_segment_manager(name);
+        }
+        self.checkpoint_cycle_inner(true)?;
+        if !self.files_settled(pm) {
+            eprintln!(
+                "Warning: the tables created before table ids keep their directories: \
+                 the checkpoint of this open did not cut the log"
+            );
+            return Ok(());
+        }
+        table_ids::Journal::new(pm.current_lsn(), names).write(pm.path())?;
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::table_ids_written();
+        self.reopen.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Cuts the log past the catalog copies from before the ids, and removes
+    /// the journal once no log file can hold a record up to `last_lsn`
+    fn settle_table_ids(&self, pm: &PersistenceManager, last_lsn: u64) -> Result<()> {
+        use crate::storage::mvcc::wal_manager::WALManager;
+        self.checkpoint_cycle_inner(true)?;
+        let oldest = WALManager::oldest_file_lsn(&pm.path().join("wal"));
+        if oldest.is_some_and(|lsn| lsn >= last_lsn) {
+            table_ids::Journal::remove(pm.path())?;
+        }
         Ok(())
     }
 
@@ -2830,6 +2911,9 @@ impl MVCCEngine {
                     self.deserialize_schema(&entry.data).map_err(fail)?;
                 let table_name = schema.table_name_lower.clone();
                 log.settle_renames_to(&table_name);
+                // A catalog copy from before the ids takes the id its table was given
+                let table_id =
+                    table_id.or_else(|| log.ids.as_ref().and_then(|ids| ids.id_of(&table_name)));
                 // A table that has a store is a checkpoint's catalog copy: its rows stay
                 if let Ok(store) = self.get_version_store(&table_name) {
                     let held = (self.segment_managers.read().get(&table_name))

@@ -19,7 +19,7 @@ v0.4.0 replaces the snapshot-based persistence engine with an immutable volume-b
 |--------|-------------------|-------------------|
 | Storage model | All rows in hot buffer, periodic snapshot to `.bin` | Hot/cold split: mutable hot buffer + immutable cold `.vol` files |
 | Persistence format | Monolithic row-serialized `.bin` per table | Columnar `.vol` files with zone maps, bloom filters, dictionary encoding, LZ4 compression |
-| Persistence location | `snapshots/<table>/` | `volumes/<table>/` |
+| Persistence location | `snapshots/<table>/` | `volumes/<table id>/` |
 | Metadata | `snapshot_meta.bin` | `manifest.bin` per table (versioned, V6 format) |
 | Startup speed | Proportional to data size (deserialize all rows into memory) | Loads compressed blocks + metadata into RAM, WAL replay for recent writes |
 | Memory usage | All data in memory at all times | Compressed blocks in RAM, columns decompressed from RAM on first access |
@@ -39,7 +39,7 @@ When you open a v0.3.7 database with v0.4.0 for the first time, the engine perfo
 1. Detects `snapshots/` directory exists and `volumes/` does not
 2. Loads all snapshot `.bin` files into the hot buffer
 3. Replays WAL entries written after the last snapshot
-4. Seals all hot data into immutable `.vol` files under `volumes/<table>/`
+4. Seals all hot data into immutable `.vol` files under `volumes/<table id>/`
 5. Creates `manifest.bin` for each table
 6. Removes the `snapshots/` directory entirely
 

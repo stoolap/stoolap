@@ -278,3 +278,114 @@ fn a_table_from_before_ids_renamed_to_a_name_a_new_table_gave_up_keeps_its_rows(
     expected.push((1000, 1000));
     assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), expected);
 }
+
+/// The names under `volumes/` in `db_dir`, sorted
+fn table_dirs(db_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(db_dir.join("volumes"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// What `empty_beside_sealed` holds, and that its tables' directories are
+/// named by ids with no journal left
+fn assert_moved_to_ids(db: &Database, db_dir: &Path, case: &str) {
+    let sealed: Vec<(i64, i64)> = (1..=100).map(|v| (v, v)).collect();
+    assert_eq!(
+        rows(db, "SELECT id, n FROM s ORDER BY id"),
+        sealed,
+        "{case}"
+    );
+    assert_eq!(count(db, "e"), 0, "{case}");
+    assert_eq!(
+        rows(db, "SELECT id, n FROM low ORDER BY id"),
+        sealed[..3],
+        "{case}"
+    );
+    let dirs = table_dirs(db_dir);
+    assert_eq!(dirs.len(), 2, "{case}: {dirs:?}");
+    for dir in &dirs {
+        assert!(
+            dir.len() == 32 && dir.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{case}: {dirs:?}"
+        );
+    }
+    assert!(!db_dir.join("table_ids.bin").exists(), "{case}");
+}
+
+#[test]
+fn tables_from_before_ids_move_to_directories_named_by_their_ids() {
+    for case in ["as written", "the empty table without a directory"] {
+        let dir = tempfile::tempdir().unwrap();
+        fixture("empty_beside_sealed", dir.path());
+        if case != "as written" {
+            std::fs::remove_dir_all(dir.path().join("volumes").join("e")).unwrap();
+        }
+        let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_moved_to_ids(&db, dir.path(), case);
+
+        let before = table_dirs(dir.path());
+        db.execute("ALTER TABLE s RENAME TO r", ()).unwrap();
+        assert_eq!(
+            table_dirs(dir.path()),
+            before,
+            "{case}: a rename moved files"
+        );
+        db.execute("ALTER TABLE r RENAME TO s", ()).unwrap();
+        db.execute("INSERT INTO e VALUES (1, 5)", ()).unwrap();
+        assert!(
+            db.execute("INSERT INTO e VALUES (2, 5)", ()).is_err(),
+            "{case}: the unique index is gone"
+        );
+        db.execute("DELETE FROM e", ()).unwrap();
+        db.close().unwrap();
+
+        let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert_moved_to_ids(&db, dir.path(), case);
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_move_to_ids_cut_short_at_any_step_reopens_with_the_same_rows() {
+    use stoolap::test_failpoints as failpoints;
+    for step in [
+        "ids written",
+        "first directory moved",
+        "catalog copies with ids written",
+        "manifests with the cut written",
+        "open done",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_dir, image) = (dir.path().join("db"), dir.path().join("image"));
+        fixture("empty_beside_sealed", &db_dir);
+        let (from, to) = (db_dir.clone(), image.clone());
+        let crash = move || crash_image(&from, &to);
+        match step {
+            "ids written" => failpoints::after_table_ids_written(crash),
+            "first directory moved" => failpoints::after_table_dir_moved(crash),
+            "catalog copies with ids written" => failpoints::after_table_ids_written(|| {
+                failpoints::after_catalog_copies_written(crash)
+            }),
+            "manifests with the cut written" => failpoints::after_table_ids_written(|| {
+                failpoints::after_checkpoint_manifests_persisted(crash)
+            }),
+            _ => {}
+        }
+        let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("{step}: {e}"));
+        if step == "open done" {
+            crash_image(&db_dir, &image);
+        }
+        assert!(image.exists(), "{step}: the step was not reached");
+        db.close().unwrap();
+
+        for round in ["the open", "the reopen"] {
+            let case = format!("{step}, {round}");
+            let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_moved_to_ids(&db, &image, &case);
+            db.close().unwrap();
+        }
+    }
+}

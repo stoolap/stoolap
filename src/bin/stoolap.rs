@@ -794,6 +794,15 @@ fn main() {
                     }
                 }
             }
+            // The ids a move of tables to ids left unfinished belong to
+            // the volumes and the log just removed
+            let ids = dir.join(stoolap::storage::mvcc::engine::TABLE_IDS_FILE);
+            if let Err(e) = std::fs::remove_file(&ids)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("Error removing {}: {}", ids.display(), e);
+                std::process::exit(1);
+            }
             // Also remove the stale lock file so open() doesn't fail
             let lock_file = dir.join("db.lock");
             if lock_file.exists() {

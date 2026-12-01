@@ -269,8 +269,14 @@ impl Database {
                 // Parse optional query parameters
                 let (_clean_path, config) = Self::parse_file_config(&path)?;
 
-                let engine = MVCCEngine::new(config);
+                let mut engine = MVCCEngine::new(config.clone());
                 engine.open_engine()?;
+                // An open that gave ids to tables from before ids closed
+                // the engine: this one moves their directories
+                if engine.closed_to_reopen() {
+                    engine = MVCCEngine::new(config);
+                    engine.open_engine()?;
+                }
                 let engine = Arc::new(engine);
                 // Start background cleanup (uses config from engine)
                 engine.start_cleanup();

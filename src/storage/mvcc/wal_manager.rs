@@ -2325,6 +2325,20 @@ impl WALManager {
         })
     }
 
+    /// The LSN the oldest log file in `wal_dir` starts after, None when the
+    /// directory or a log file's name cannot be read
+    pub(crate) fn oldest_file_lsn(wal_dir: &Path) -> Option<u64> {
+        let mut oldest = u64::MAX;
+        for entry in fs::read_dir(wal_dir).ok()? {
+            let name = entry.ok()?.file_name();
+            let name = name.to_string_lossy();
+            if (name.starts_with("wal-") || name.starts_with("wal_")) && name.ends_with(".log") {
+                oldest = oldest.min(Self::extract_lsn_from_filename(&name)?);
+            }
+        }
+        Some(oldest)
+    }
+
     /// Get current WAL file name
     pub fn current_wal_file(&self) -> String {
         self.current_wal_file.lock().clone()

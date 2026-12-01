@@ -493,6 +493,8 @@ thread_local! {
     static KEY_READS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CATALOG_COPIES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static CATALOG_COPIES_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static TABLE_IDS_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static TABLE_DIR_MOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RETYPE_OUTPUTS_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RETYPE_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static ANALYZE_ROWS_COLLECTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -840,6 +842,26 @@ pub fn after_catalog_copies_written(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn catalog_copies_written() {
     run_hook(&CATALOG_COPIES_WRITTEN_HOOK);
+}
+
+/// Run once on this thread when its next open wrote the ids it gave the
+/// tables from before ids, before it closes for the open that moves them
+pub fn after_table_ids_written(hook: impl FnOnce() + 'static) {
+    TABLE_IDS_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn table_ids_written() {
+    run_hook(&TABLE_IDS_WRITTEN_HOOK);
+}
+
+/// Run once on this thread when its next open moved the directory of a
+/// table from before ids to the table's id, before the next one moves
+pub fn after_table_dir_moved(hook: impl FnOnce() + 'static) {
+    TABLE_DIR_MOVED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn table_dir_moved() {
+    run_hook(&TABLE_DIR_MOVED_HOOK);
 }
 
 /// Run once on this thread when its next column type change wrote the
@@ -4352,6 +4374,8 @@ pub fn reset_all() {
     KEY_READS_OFF.with(|off| off.set(false));
     CATALOG_COPIES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     CATALOG_COPIES_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TABLE_IDS_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TABLE_DIR_MOVED_HOOK.with(|slot| *slot.borrow_mut() = None);
     RETYPE_OUTPUTS_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     RETYPE_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     ANALYZE_ROWS_COLLECTED_HOOK.with(|slot| *slot.borrow_mut() = None);

@@ -244,12 +244,13 @@ fn test_migration_v037_data_integrity() {
         "nullable_types",
     ];
     for table in &expected_tables {
-        let table_vol_dir = vol_dir.join(table);
         assert!(
-            table_vol_dir.exists(),
-            "volumes/{} directory should exist",
+            !vol_dir.join(table).exists(),
+            "volumes/{} is named after the table",
             table
         );
+        let table_vol_dir = stoolap::storage::volume::manifest::table_dir_named(&vol_dir, table)
+            .unwrap_or_else(|| panic!("no directory under volumes/ holds table {}", table));
         let has_vol = std::fs::read_dir(&table_vol_dir)
             .unwrap()
             .flatten()

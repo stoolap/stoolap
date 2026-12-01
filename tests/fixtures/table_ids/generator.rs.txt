@@ -13,4 +13,17 @@ fn main() {
         db.execute(sql, ()).unwrap();
     }
     db.close().unwrap();
+
+    let db = Database::open(&format!("file://{out}/empty_beside_sealed")).unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, n INTEGER)",
+        "CREATE INDEX s_n ON s (n)",
+        "INSERT INTO s SELECT value, value FROM generate_series(1, 100)",
+        "CREATE TABLE e (id INTEGER PRIMARY KEY, n INTEGER)",
+        "CREATE UNIQUE INDEX e_n ON e (n)",
+        "CREATE VIEW low AS SELECT id, n FROM s WHERE n <= 3",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
 }
