@@ -574,12 +574,19 @@ fn two_directories_that_may_hold_one_table_refuse_the_open() {
     }
 }
 
-/// Each directory under `volumes/` with the bytes of its manifest
-fn directories_and_manifests(db_dir: &Path) -> Vec<(String, Vec<u8>)> {
+/// Each directory under `volumes/` with the bytes of its manifest and its
+/// volume files
+fn directories_and_manifests(db_dir: &Path) -> Vec<(String, Vec<u8>, Vec<PathBuf>)> {
     let volumes = db_dir.join("volumes");
     let manifest = |dir: &String| std::fs::read(volumes.join(dir).join("manifest.bin")).unwrap();
     (table_dirs(db_dir).into_iter())
-        .map(|dir| (dir.clone(), manifest(&dir)))
+        .map(|dir| {
+            (
+                dir.clone(),
+                manifest(&dir),
+                volume_files(&volumes.join(&dir)),
+            )
+        })
         .collect()
 }
 
@@ -630,4 +637,29 @@ fn two_directories_whose_manifests_name_one_table_refuse_the_open_unmoved() {
 
     std::fs::remove_dir_all(volumes.join("b")).unwrap();
     assert_moved_from_another_name(dir.path(), "one directory left");
+}
+
+#[test]
+fn a_truncate_in_the_log_refuses_the_open_when_another_table_s_files_took_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("truncated_then_dropped", dir.path());
+    let volumes = dir.path().join("volumes");
+    std::fs::rename(volumes.join("s"), volumes.join("e")).unwrap();
+    refused_unchanged(dir.path(), &["e"]);
+
+    std::fs::rename(volumes.join("e"), volumes.join("s")).unwrap();
+    let sealed: Vec<(i64, i64)> = (1..=100).map(|v| (v, v)).collect();
+    for round in ["the open", "the reopen"] {
+        let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("{round}: {e}"));
+        assert_eq!(
+            rows(&db, "SELECT id, n FROM s ORDER BY id"),
+            sealed,
+            "{round}"
+        );
+        assert!(
+            db.query("SELECT id FROM e", ()).is_err(),
+            "{round}: e is there"
+        );
+        db.close().unwrap();
+    }
 }

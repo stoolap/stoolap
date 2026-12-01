@@ -23,3 +23,8 @@ db.lock files were left out.
    table h (id INTEGER PRIMARY KEY, n INTEGER) with the row (1, 1), which
    the log alone holds; the files as they stood while the database was
    open, as a crash leaves them.
+
+4. truncated_then_dropped: table s as in 1 and an empty table e, both
+   covered by a checkpoint, then TRUNCATE TABLE e and DROP TABLE e, which
+   the log alone holds; the files as they stood while the database was
+   open. The drop removed volumes/e.

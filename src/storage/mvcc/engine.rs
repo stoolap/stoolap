@@ -180,6 +180,8 @@ struct ReplayLog {
     /// The ids given to the tables from before ids, which their catalog
     /// copies take by name
     ids: Option<table_ids::Journal>,
+    /// The directories whose manifests name another table than they do
+    misnamed: Vec<MisnamedDir>,
 }
 
 /// A table's name as a log record spells it, its store and its segment manager
@@ -1717,6 +1719,7 @@ impl MVCCEngine {
             };
             let mut misnamed = Vec::new();
             let volume_lsn = self.load_manifests_from_volumes(&mut log.unclaimed, &mut misnamed)?;
+            log.misnamed = misnamed.clone();
             // New volume ids start above every id an earlier run used, in
             // a file's name or a manifest's count, whatever the clock reads
             {
@@ -3300,13 +3303,27 @@ impl MVCCEngine {
                 views.remove(&name_lower);
             }
             WALOperationType::TruncateTable => {
-                // Clear all data from the table
                 let table_name = entry.table_name.to_lowercase();
+                let mgr = self.segment_managers.read().get(&table_name).cloned();
+                // A directory another live table is read from too: whose
+                // files it holds is not known, and they are not removed
+                if let Some(mgr) = &mgr
+                    && let Some(other) = self.read_from_the_same(log, &table_name, mgr)
+                {
+                    let dir = mgr.table_dir().unwrap_or_default();
+                    return Err(fail(Error::internal(format!(
+                        "the manifest in {} names table '{}', which is read from it too, as \
+                         a rename that did not finish leaves it: the truncation would remove \
+                         that table's files (refusing to open; set the directories right)",
+                        dir.display(),
+                        other
+                    ))));
+                }
+                // Clear all data from the table
                 if let Ok(store) = self.get_version_store(&table_name) {
                     store.truncate_all().map_err(fail)?;
                 }
                 // Clear segments (truncate removes everything)
-                let mgr = self.segment_managers.read().get(&table_name).cloned();
                 if let Some(mgr) = &mgr {
                     mgr.clear();
                 }
@@ -3349,6 +3366,26 @@ impl MVCCEngine {
             }
         };
         Ok(log.table.insert(table))
+    }
+
+    /// The other live table read through `mgr`, the manager of `table_name`:
+    /// the one its directory's manifest names, when the log has not renamed
+    /// it, as a rename cut short before its record leaves the two
+    fn read_from_the_same(
+        &self,
+        log: &ReplayLog,
+        table_name: &str,
+        mgr: &Arc<crate::storage::volume::manifest::SegmentManager>,
+    ) -> Option<String> {
+        let schemas = self.schemas.read();
+        let mgrs = self.segment_managers.read();
+        let other = log.misnamed.iter().find(|(written, held)| {
+            written != table_name
+                && Arc::ptr_eq(held, mgr)
+                && schemas.contains_key(written)
+                && mgrs.get(written).is_some_and(|of| Arc::ptr_eq(of, mgr))
+        });
+        other.map(|(written, _)| written.clone())
     }
 
     /// Gives table `table_name`, created with id `table_id` by the record
