@@ -196,6 +196,15 @@ type MisnamedDir = (
     Arc<crate::storage::volume::manifest::SegmentManager>,
 );
 
+/// A table's name, the manager of the files a rename left under another
+/// name, the directory they are in and the one named after the table
+type DirectoryMove<'a> = (
+    &'a str,
+    &'a Arc<crate::storage::volume::manifest::SegmentManager>,
+    std::path::PathBuf,
+    std::path::PathBuf,
+);
+
 /// The WAL LSN and the id counters the files last held in full
 struct Settled {
     lsn: u64,
@@ -1935,47 +1944,18 @@ impl MVCCEngine {
     }
 
     /// Settles each directory whose manifest names another table, once the
-    /// log is replayed and before a manifest is written there. One whose
-    /// rename the log lacks goes back under the table's name; when that
-    /// table has a directory already, which holds it cannot be told, and
-    /// the open is refused
+    /// log is replayed and before a manifest is written there: one whose
+    /// rename the log lacks goes back under the table's name. Every one is
+    /// checked before the first is moved
     fn name_table_directories(
         &self,
         vol_dir: &std::path::Path,
         misnamed: &[MisnamedDir],
     ) -> Result<()> {
         use crate::storage::volume::writer::VolumeFile;
-        for (written, mgr) in misnamed {
+        for (name, mgr, from, to) in self.directories_to_name(vol_dir, misnamed)? {
             let dir = mgr.table_name();
-            let holder = {
-                let schemas = self.schemas.read();
-                let mgrs = self.segment_managers.read();
-                let of = |name: &str| mgrs.get(name).filter(|_| schemas.contains_key(name));
-                // The log holds the rename: the directory's name is the table's
-                if of(dir.as_str()).is_some_and(|held| Arc::ptr_eq(held, mgr)) {
-                    continue;
-                }
-                of(written).cloned()
-            };
-            // A table created with an id has its files under the id
-            let Some(holder) =
-                holder.filter(|held| held.table_id().is_none() && dir.as_str() != written)
-            else {
-                continue;
-            };
-            let (from, to) = (vol_dir.join(dir.as_str()), vol_dir.join(written));
-            if !Arc::ptr_eq(&holder, mgr) || to.exists() {
-                return Err(Error::internal(format!(
-                    "the files of table '{}' may be in {} or in {}, whose manifest names it \
-                     as a rename that did not finish leaves it (refusing to open: a \
-                     checkpoint would part the table from its files; remove the directory \
-                     that is not the table's)",
-                    written,
-                    to.display(),
-                    from.display()
-                )));
-            }
-            mgr.rename_with(written, || {
+            mgr.rename_with(name, || {
                 VolumeFile::relocate(&from, &to, || std::fs::rename(&from, &to))
             })
             .map_err(|e| {
@@ -1994,13 +1974,76 @@ impl MVCCEngine {
         Ok(())
     }
 
+    /// The moves `name_table_directories` makes. Refuses the open when one
+    /// directory is read as two tables from before ids, or one such table
+    /// may have its files in two directories: which is right cannot be told
+    fn directories_to_name<'a>(
+        &self,
+        vol_dir: &std::path::Path,
+        misnamed: &'a [MisnamedDir],
+    ) -> Result<Vec<DirectoryMove<'a>>> {
+        let schemas = self.schemas.read();
+        let mgrs = self.segment_managers.read();
+        // The manager a table from before ids is read through
+        let of = |name: &str| {
+            let held = mgrs.get(name).filter(|_| schemas.contains_key(name));
+            held.filter(|mgr| mgr.table_id().is_none())
+        };
+        let refused = |what: String| {
+            Error::internal(format!(
+                "{}, as a rename that did not finish leaves it (refusing to open: a \
+                 checkpoint would part a table from its files; set the directories right, \
+                 or remove the one that is not the table's)",
+                what
+            ))
+        };
+        let mut moves = Vec::new();
+        for (written, mgr) in misnamed {
+            let dir = mgr.table_name();
+            let from = vol_dir.join(dir.as_str());
+            let by_dir = of(dir.as_str()).is_some_and(|held| Arc::ptr_eq(held, mgr));
+            let Some(holder) = of(written).filter(|_| dir.as_str() != written) else {
+                continue;
+            };
+            if by_dir && Arc::ptr_eq(holder, mgr) {
+                return Err(refused(format!(
+                    "tables '{}' and '{}' are both read from {}",
+                    written,
+                    dir,
+                    from.display()
+                )));
+            }
+            // The log holds the rename: the directory's name is the table's
+            if by_dir {
+                continue;
+            }
+            let to = vol_dir.join(written);
+            let other = match Arc::ptr_eq(holder, mgr) {
+                true => to.exists().then(|| to.clone()),
+                false => Some(vol_dir.join(holder.table_name().as_str())),
+            };
+            if let Some(other) = other {
+                return Err(refused(format!(
+                    "the files of table '{}' may be in {} or in {}, whose manifest names it",
+                    written,
+                    other.display(),
+                    from.display()
+                )));
+            }
+            moves.push((written.as_str(), mgr, from, to));
+        }
+        Ok(moves)
+    }
+
     /// Cuts the log past the catalog copies from before the ids, and removes
     /// the journal once no log file can hold a record up to `last_lsn`
     fn settle_table_ids(&self, pm: &PersistenceManager, last_lsn: u64) -> Result<()> {
         use crate::storage::mvcc::wal_manager::WALManager;
         self.checkpoint_cycle_inner(true)?;
-        let oldest = WALManager::oldest_file_lsn(&pm.path().join("wal"));
-        if oldest.is_some_and(|lsn| lsn >= last_lsn) {
+        let wal_dir = pm.path().join("wal");
+        // The files the cut removed stay removed before the listing is read
+        table_ids::sync_dir(&wal_dir)?;
+        if WALManager::oldest_file_lsn(&wal_dir).is_some_and(|lsn| lsn >= last_lsn) {
             table_ids::Journal::remove(pm.path())?;
         }
         Ok(())

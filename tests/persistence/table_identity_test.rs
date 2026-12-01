@@ -573,3 +573,61 @@ fn two_directories_that_may_hold_one_table_refuse_the_open() {
         db.close().unwrap();
     }
 }
+
+/// Each directory under `volumes/` with the bytes of its manifest
+fn directories_and_manifests(db_dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let volumes = db_dir.join("volumes");
+    let manifest = |dir: &String| std::fs::read(volumes.join(dir).join("manifest.bin")).unwrap();
+    (table_dirs(db_dir).into_iter())
+        .map(|dir| (dir.clone(), manifest(&dir)))
+        .collect()
+}
+
+/// The error of an open that must be refused with nothing moved or written
+fn refused_unchanged(db_dir: &Path, named: &[&str]) {
+    let before = directories_and_manifests(db_dir);
+    let error = match Database::open(&dsn(db_dir)) {
+        Ok(_) => panic!("the open succeeded"),
+        Err(e) => e.to_string(),
+    };
+    for dir in named {
+        let path = db_dir.join("volumes").join(dir).display().to_string();
+        assert!(error.contains(&path), "{path} is not named: {error}");
+    }
+    assert_eq!(
+        directories_and_manifests(db_dir),
+        before,
+        "the refused open moved or wrote"
+    );
+    assert!(!db_dir.join("table_ids.bin").exists(), "ids were given");
+}
+
+#[test]
+fn one_directory_read_as_two_tables_refuses_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("empty_beside_sealed", dir.path());
+    let volumes = dir.path().join("volumes");
+    std::fs::remove_dir_all(volumes.join("e")).unwrap();
+    std::fs::rename(volumes.join("s"), volumes.join("e")).unwrap();
+    refused_unchanged(dir.path(), &["e"]);
+
+    std::fs::rename(volumes.join("e"), volumes.join("s")).unwrap();
+    for round in ["the open", "the reopen"] {
+        let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("{round}: {e}"));
+        assert_moved_to_ids(&db, dir.path(), round);
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn two_directories_whose_manifests_name_one_table_refuse_the_open_unmoved() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("sealed_before_ids", dir.path());
+    let volumes = dir.path().join("volumes");
+    std::fs::rename(volumes.join("s"), volumes.join("a")).unwrap();
+    crash_image(&volumes.join("a"), &volumes.join("b"));
+    refused_unchanged(dir.path(), &["a", "b"]);
+
+    std::fs::remove_dir_all(volumes.join("b")).unwrap();
+    assert_moved_from_another_name(dir.path(), "one directory left");
+}
