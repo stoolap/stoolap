@@ -2339,6 +2339,11 @@ impl WALManager {
             // The file's entries span (file_lsn, next_lsn]. Safe to delete only if
             // all entries are covered: next_lsn <= up_to_lsn.
             if next_lsn <= up_to_lsn {
+                #[cfg(any(test, feature = "test-failpoints"))]
+                if crate::test_failpoints::old_wal_files_kept() {
+                    eprintln!("Warning: Could not remove old rotated WAL file {path:?}: failpoint");
+                    continue;
+                }
                 match fs::remove_file(path) {
                     Ok(()) => {
                         #[cfg(any(test, feature = "test-failpoints"))]

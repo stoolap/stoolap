@@ -864,6 +864,24 @@ fn a_first_snapshot_without_its_metadata_opens_as_v0_3_7_opens_it() {
             None,
             vec![("t", Some(vec![(1, 1), (2, 2)]))],
         ),
+        (
+            "renamed_at_the_snapshot_lsn",
+            None,
+            vec![("b", Some(vec![(1, 1)])), ("a", None)],
+        ),
+        (
+            "rows_after_an_unrecorded_snapshot",
+            None,
+            vec![
+                ("a", Some(vec![(1, 1), (2, 2)])),
+                ("b", Some(vec![(1, 1), (2, 2)])),
+            ],
+        ),
+        (
+            "rows_after_an_unrecorded_snapshot",
+            Some("b"),
+            vec![("a", Some(vec![(1, 1), (2, 2)])), ("b", None)],
+        ),
     ];
     for (name, file_not_renamed, answers) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -1129,6 +1147,75 @@ fn a_table_a_snapshot_migration_left_out_stays_out_once_the_last_table_is_droppe
     db.close().unwrap();
 
     let db = Database::open(&dsn(&second)).unwrap_or_else(|e| panic!("the second open: {e}"));
+    for table in ["a", "b"] {
+        let sql = format!("SELECT id FROM {table}");
+        assert!(db.query(&sql, ()).is_err(), "table {table} came back");
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_backup_taken_after_a_snapshot_migration_s_cut_was_published_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("snapshot_at_the_log_end", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_published(move || crash_image(&from, &to));
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert!(image.exists(), "the open published no checkpoint");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    db.execute("INSERT INTO a VALUES (1000, 1000)", ()).unwrap();
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the second open: {e}"));
+    db.restore_snapshot(None)
+        .unwrap_or_else(|e| panic!("the backup is gone: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_manifest_a_dropped_table_left_does_not_move_the_start_of_a_published_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("dropped_left_behind", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_published(move || crash_image(&from, &to));
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert!(image.exists(), "the open published no checkpoint");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), vec![(5, 5)]);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_log_file_a_cut_could_not_remove_keeps_the_binding_that_vouches_for_the_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("snapshot_at_the_log_end", &db_dir);
+    let snapshots = db_dir.join("snapshots");
+    for entry in std::fs::read_dir(snapshots.join("b")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
+    }
+    std::fs::remove_file(snapshots.join("snapshot_meta.bin")).unwrap();
+    stoolap::test_failpoints::keep_old_wal_files(true);
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    db.execute("DROP TABLE a", ()).unwrap();
+    crash_image(&db_dir, &image);
+    db.close().unwrap();
+    stoolap::test_failpoints::keep_old_wal_files(false);
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
     for table in ["a", "b"] {
         let sql = format!("SELECT id FROM {table}");
         assert!(db.query(&sql, ()).is_err(), "table {table} came back");

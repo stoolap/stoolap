@@ -117,6 +117,20 @@ pub static WAL_WRITE_PARTIAL: AtomicBool = AtomicBool::new(false);
 /// Fail the cut of a WAL file back to a length after a failure
 pub static WAL_CUT_FAIL: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    static OLD_WAL_FILES_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a truncation on this thread leaves each log file it would
+/// remove in place, as a removal that fails does
+pub fn keep_old_wal_files(keep: bool) {
+    OLD_WAL_FILES_KEPT.with(|kept| kept.set(keep));
+}
+
+pub(crate) fn old_wal_files_kept() -> bool {
+    OLD_WAL_FILES_KEPT.with(|kept| kept.get())
+}
+
 /// Fail WAL `sync_locked()` (fsync) with an I/O error
 pub static WAL_SYNC_FAIL: AtomicBool = AtomicBool::new(false);
 

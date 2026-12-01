@@ -20,7 +20,7 @@ use super::{renamed_to, MVCCEngine, PersistenceManager, ALTER_MODIFY_COLUMN, ALT
 use crate::common::KeyMap;
 use crate::core::{Error, Result};
 use crate::storage::mvcc::persistence::IndexMetadata;
-use crate::storage::mvcc::wal_manager::WALOperationType;
+use crate::storage::mvcc::wal_manager::{WALManager, WALOperationType};
 use crate::storage::volume::manifest::{sync_dir, TableId, TableManifest};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -249,6 +249,11 @@ impl Binding {
             tables,
             ..Self::default()
         }
+    }
+
+    /// Forgets the snapshots it bound, once they are removed
+    pub(super) fn forget_snapshots(&mut self) {
+        (self.tables).retain(|(source, _)| !matches!(source, Source::Snapshot(_)));
     }
 
     /// Whether it holds the ids of a snapshot migration
@@ -580,6 +585,26 @@ pub(super) struct Found<'a> {
 }
 
 impl MVCCEngine {
+    /// Settles the binding after its cut was published and its snapshots,
+    /// if any, went: it goes once no log file holds a record from before
+    /// the cut, durably, and stays until then to vouch for the boundary
+    pub(super) fn settle_binding(&self, pm: &PersistenceManager) -> Result<()> {
+        let Some(mut ids) = Binding::read(pm.path())? else {
+            return Ok(());
+        };
+        let wal = pm.path().join("wal");
+        sync_dir(&wal).map_err(|e| io_error("sync", &wal, e))?;
+        if ids.cut_cleared(WALManager::first_lsn_named(&wal)) {
+            return Binding::remove(pm.path());
+        }
+        // Backups go into the directory of the snapshots from now on
+        if ids.has_snapshots() {
+            ids.forget_snapshots();
+            ids.write(pm.path())?;
+        }
+        Ok(())
+    }
+
     /// The LSN a replay asked to start after `from_lsn` starts after: the
     /// latest of `confirmed`, the boundaries manifests hold, of `published`
     /// if its catalog copies follow it, and of the points no table or view
@@ -600,8 +625,9 @@ impl MVCCEngine {
             bound,
             cut,
         } = *found;
+        // A manifest a dropped table left under its name holds an older one
         if cut {
-            return Ok(from_lsn);
+            return Ok(published);
         }
         // Every manifest is written after the catalog copies of its boundary
         let settled = log_start >= from_lsn || confirmed.contains(&from_lsn);
@@ -616,7 +642,7 @@ impl MVCCEngine {
         let carried = log.tables.iter().any(|table| table.carries_id);
         let left = (log.tables.iter()).any(|table| !table.carries_id && table.dropped_at.is_none());
         if !bound && carried && !left {
-            return Ok(from_lsn);
+            return Ok(from_lsn.max(published));
         }
         let mut needed = from_lsn;
         for dir in unbounded_with_volumes(named) {

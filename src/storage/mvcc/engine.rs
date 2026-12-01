@@ -180,6 +180,11 @@ struct ReplayLog {
     before_ids: bool,
     /// Each new id a record from before ids took, by the record's LSN
     created: Vec<(u64, crate::storage::volume::manifest::TableId)>,
+    /// Whether the replay follows snapshots from before volumes, whose
+    /// writer replayed a log its own way
+    after_snapshots: bool,
+    /// Each table whose rows such a replay passed by
+    unheld: Vec<String>,
 }
 
 /// What a replay leaves for the rest of the open
@@ -1726,20 +1731,14 @@ impl MVCCEngine {
             );
             // Once the cut that carries the ids is published, the open is one
             // like any other, after the snapshots it moved into the volumes
-            // just found go. The binding stays to vouch for the boundary
-            // while the log holds records from before it
+            // just found go
             let mut cut = false;
-            if let Some(ids) = &binding
-                && ids.cut_published(published)
-            {
+            if let Some(ids) = binding.take_if(|ids| ids.cut_published(published)) {
                 if ids.has_snapshots() {
                     table_ids::remove_snapshots(pm.path())?;
                 }
-                if ids.cut_cleared(log_start) {
-                    table_ids::Binding::remove(pm.path())?;
-                }
+                self.settle_binding(pm)?;
                 cut = true;
-                binding = None;
             }
             let has_legacy_snapshots = match &binding {
                 Some(ids) => ids.has_snapshots(),
@@ -1896,6 +1895,7 @@ impl MVCCEngine {
 
             // Replay WAL entries after the checkpoint/snapshot LSN
             // A log of catalog records only adds nothing the files lack
+            log.after_snapshots = has_legacy_snapshots;
             let replayed = self.replay_wal(replay_from_lsn, log)?;
             // Each id a record or a snapshot from before ids took is bound
             // before a catalog copy carries it, so a later open gives it again
@@ -1989,10 +1989,10 @@ impl MVCCEngine {
                 self.compact_after_checkpoint_forced()?;
 
                 // The snapshots were the database, not backups: they go
-                // before the binding that says so
+                // before the binding stops saying so
                 table_ids::remove_snapshots(pm.path())?;
                 self.unpublished_ids.lock().take();
-                table_ids::Binding::remove(pm.path())?;
+                self.settle_binding(pm)?;
 
                 // Set loading flag back so the code below clears it
                 self.loading_from_disk.store(true, Ordering::Release);
@@ -2022,7 +2022,7 @@ impl MVCCEngine {
                 }
                 if bound {
                     self.unpublished_ids.lock().take();
-                    table_ids::Binding::remove(pm.path())?;
+                    self.settle_binding(pm)?;
                 }
                 self.loading_from_disk.store(true, Ordering::Release);
             }
@@ -3044,6 +3044,24 @@ impl MVCCEngine {
         ) {
             log.table = None;
         }
+        // The writer of a snapshot passed by a row of a table it did not hold
+        if log.after_snapshots
+            && matches!(
+                entry.operation,
+                WALOperationType::Insert | WALOperationType::Update | WALOperationType::Delete
+            )
+            && !(self.schemas.read()).contains_key(entry.table_name.to_lowercase().as_str())
+        {
+            if !log.unheld.contains(&entry.table_name) {
+                eprintln!(
+                    "Warning: the rows of table '{}', which no snapshot holds and no record \
+                     creates, are not restored",
+                    entry.table_name
+                );
+                log.unheld.push(entry.table_name.clone());
+            }
+            return Ok(());
+        }
         match entry.operation {
             WALOperationType::CreateTable => {
                 let (schema, table_id, auto_increment) =
@@ -3293,7 +3311,9 @@ impl MVCCEngine {
                             entry.lsn, e
                         )));
                     }
-                    if entry.data.first() == Some(&ALTER_RENAME_TABLE) {
+                    // The writer of a snapshot went on past a rename it could not apply
+                    let renames = entry.data.first() == Some(&ALTER_RENAME_TABLE);
+                    if renames && !log.after_snapshots {
                         let new = renamed_to(&entry.data).unwrap_or_default().to_lowercase();
                         let old = entry.table_name.to_lowercase();
                         log.failed_renames.push((entry.lsn, old, new, e));
@@ -7542,10 +7562,9 @@ impl MVCCEngine {
                 Err(e) => eprintln!("Warning: Failed to truncate WAL: {}", e),
             }
         }
-        // The binding vouches for the boundary until the log from before it
-        // is gone; a snapshot migration's stays until its snapshots go
+        // A snapshot migration's binding stays until its snapshots go
         if cut && cut_ids.is_some_and(|ids| !ids.has_snapshots()) {
-            table_ids::Binding::remove(pm.path())?;
+            self.settle_binding(pm)?;
         }
 
         // A WAL any step above poisoned, its error swallowed or not, refuses every write

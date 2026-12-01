@@ -51,6 +51,25 @@ fn first_snapshot_cut_short(dir: &std::path::Path, statements: &[&str]) {
     std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
 }
 
+/// Plants another LSN for the snapshot of `table`: moves the LSN in
+/// checkpoint.meta and in the snapshot file's header by `by` and writes the
+/// checksum that ends each again
+fn move_snapshot_lsn(dir: &std::path::Path, table: &str, by: i64) {
+    let mut planted = vec![(dir.join("wal").join("checkpoint.meta"), 8)];
+    for entry in std::fs::read_dir(dir.join("snapshots").join(table)).unwrap() {
+        planted.push((entry.unwrap().path(), 28));
+    }
+    for (path, at) in planted {
+        let mut bytes = std::fs::read(&path).unwrap();
+        let lsn = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        bytes[at..at + 8].copy_from_slice(&lsn.wrapping_add_signed(by).to_le_bytes());
+        let end = bytes.len() - 4;
+        let checksum = crc32fast::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+    }
+}
+
 fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).expect("output directory"));
     let dir = out.join("snapshot_at_the_log_end");
@@ -157,9 +176,7 @@ fn main() {
 
     // A first snapshot taken while a transaction was committing a row:
     // v0.3.7 logs the row before it applies it, so the snapshot's LSN is
-    // the row's record and the file does not hold the row. Planted by
-    // moving the LSN in checkpoint.meta and in the file's header to the
-    // next row's record and writing the checksum that ends each again
+    // the row's record and the file does not hold the row
     let dir = out.join("row_at_the_snapshot_lsn");
     let db = Database::open(&format!("file://{}", dir.display())).unwrap();
     for sql in [
@@ -172,19 +189,41 @@ fn main() {
     db.execute("INSERT INTO t VALUES (2, 2)", ()).unwrap();
     db.close().unwrap();
     std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
-    let mut planted = vec![(dir.join("wal").join("checkpoint.meta"), 8)];
-    for entry in std::fs::read_dir(dir.join("snapshots").join("t")).unwrap() {
-        planted.push((entry.unwrap().path(), 28));
+    move_snapshot_lsn(&dir, "t", 1);
+
+    // A first snapshot taken between a rename's record and its commit:
+    // v0.3.7 renames before it logs, so the files hold the new name
+    let dir = out.join("renamed_at_the_snapshot_lsn");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO a VALUES (1, 1)",
+        "ALTER TABLE a RENAME TO b",
+    ] {
+        db.execute(sql, ()).unwrap();
     }
-    for (path, at) in planted {
-        let mut bytes = std::fs::read(&path).unwrap();
-        let lsn = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-        bytes[at..at + 8].copy_from_slice(&(lsn + 1).to_le_bytes());
-        let end = bytes.len() - 4;
-        let checksum = crc32fast::hash(&bytes[..end]);
-        bytes[end..].copy_from_slice(&checksum.to_le_bytes());
-        std::fs::write(&path, &bytes).unwrap();
+    db.create_snapshot().unwrap();
+    db.close().unwrap();
+    std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
+    move_snapshot_lsn(&dir, "b", -1);
+
+    // A first snapshot whose snapshot_meta.bin was not written, and rows
+    // put into both of its tables after it
+    let dir = out.join("rows_after_an_unrecorded_snapshot");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO a VALUES (1, 1)",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO b VALUES (1, 1)",
+    ] {
+        db.execute(sql, ()).unwrap();
     }
+    db.create_snapshot().unwrap();
+    db.execute("INSERT INTO b VALUES (2, 2)", ()).unwrap();
+    db.execute("INSERT INTO a VALUES (2, 2)", ()).unwrap();
+    db.close().unwrap();
+    std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
 
     // Snapshots that cut the log past the record that created the table
     let dir = out.join("log_cut_then_last_table_dropped");
