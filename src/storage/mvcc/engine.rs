@@ -2931,11 +2931,13 @@ impl MVCCEngine {
                         mgr.clear();
                     }
                 }
-                // Delete standalone volume files from disk
+                // Delete standalone volume files from disk, from the directory of
+                // the record's name: the manager under that name may be one the
+                // open gave to another table's moved files
                 if let Some(ref pm) = *self.persistence
                     && pm.is_enabled()
                 {
-                    let table_dir = self.table_dir(pm, &table_name);
+                    let table_dir = pm.path().join("volumes").join(&table_name);
                     let _ = crate::storage::volume::io::delete_all_volumes(&table_dir);
                 }
             }
