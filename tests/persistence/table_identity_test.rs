@@ -859,6 +859,11 @@ fn a_first_snapshot_without_its_metadata_opens_as_v0_3_7_opens_it() {
             None,
             vec![("a", Some(vec![(5, 5)])), ("b", Some(vec![(1, 1), (9, 9)]))],
         ),
+        (
+            "row_at_the_snapshot_lsn",
+            None,
+            vec![("t", Some(vec![(1, 1), (2, 2)]))],
+        ),
     ];
     for (name, file_not_renamed, answers) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -1037,13 +1042,24 @@ fn an_index_whose_copy_a_checkpoint_did_not_reach_still_holds() {
 
 #[test]
 fn volumes_without_a_manifest_under_a_name_no_table_has_lose_no_row() {
-    let dir = tempfile::tempdir().unwrap();
-    fixture("manifests_cut_short", dir.path());
-    let volumes = dir.path().join("volumes");
-    std::fs::rename(volumes.join("b"), volumes.join("c")).unwrap();
-    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the open failed: {e}"));
-    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
-    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
+    for name in ["c", "deadbeefdeadbeefdeadbeefdeadbeef"] {
+        let dir = tempfile::tempdir().unwrap();
+        fixture("manifests_cut_short", dir.path());
+        let volumes = dir.path().join("volumes");
+        std::fs::rename(volumes.join("b"), volumes.join(name)).unwrap();
+        let db = Database::open(&dsn(dir.path()))
+            .unwrap_or_else(|e| panic!("{name}: the open failed: {e}"));
+        assert_eq!(
+            rows(&db, "SELECT id, n FROM a ORDER BY id"),
+            series(1, 100),
+            "{name}"
+        );
+        assert_eq!(
+            rows(&db, "SELECT id, n FROM b ORDER BY id"),
+            series(1, 50),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -1084,6 +1100,39 @@ fn an_id_on_another_table_does_not_vouch_for_a_table_from_before_ids() {
         expected,
         "after reopening"
     );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_table_a_snapshot_migration_left_out_stays_out_once_the_last_table_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let second = dir.path().join("second");
+    fixture("snapshot_at_the_log_end", &db_dir);
+    let snapshots = db_dir.join("snapshots");
+    for entry in std::fs::read_dir(snapshots.join("b")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
+    }
+    std::fs::remove_file(snapshots.join("snapshot_meta.bin")).unwrap();
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_published(move || crash_image(&from, &to));
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert!(image.exists(), "the open published no checkpoint");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    db.execute("DROP TABLE a", ()).unwrap();
+    crash_image(&image, &second);
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&second)).unwrap_or_else(|e| panic!("the second open: {e}"));
+    for table in ["a", "b"] {
+        let sql = format!("SELECT id FROM {table}");
+        assert!(db.query(&sql, ()).is_err(), "table {table} came back");
+    }
 }
 
 #[cfg(feature = "test-failpoints")]

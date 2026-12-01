@@ -1721,16 +1721,24 @@ impl MVCCEngine {
             let mut volume_lsn =
                 self.load_manifests_from_volumes(&mut log.unclaimed, &mut named)?;
             let vol_dir = pm.path().join("volumes");
-            // Once the cut that carries the ids is published, the log before
-            // it may be partly gone and the open is one like any other, after
-            // the snapshots it moved into the volumes just found go
+            let log_start = crate::storage::mvcc::wal_manager::WALManager::first_lsn_named(
+                &pm.path().join("wal"),
+            );
+            // Once the cut that carries the ids is published, the open is one
+            // like any other, after the snapshots it moved into the volumes
+            // just found go. The binding stays to vouch for the boundary
+            // while the log holds records from before it
+            let mut cut = false;
             if let Some(ids) = &binding
                 && ids.cut_published(published)
             {
                 if ids.has_snapshots() {
                     table_ids::remove_snapshots(pm.path())?;
                 }
-                table_ids::Binding::remove(pm.path())?;
+                if ids.cut_cleared(log_start) {
+                    table_ids::Binding::remove(pm.path())?;
+                }
+                cut = true;
                 binding = None;
             }
             let has_legacy_snapshots = match &binding {
@@ -1776,10 +1784,8 @@ impl MVCCEngine {
             // Tables from before ids take ids as bound before a directory
             // moves or a record carries one; a replay continuing them starts
             // where the one that bound them did
-            let log_start = crate::storage::mvcc::wal_manager::WALManager::first_lsn_named(
-                &pm.path().join("wal"),
-            );
             if binding.is_none()
+                && !cut
                 && let Some(lsn) = volume_lsn
                 && table_ids::needs_owners(&named, log_start)
             {
@@ -1790,6 +1796,7 @@ impl MVCCEngine {
                     published,
                     log_start,
                     bound: false,
+                    cut,
                 };
                 let from = self.replay_covering(pm, &found, lsn)?;
                 let mut resolved = self.bind_named_dirs(pm, from, log_start, &named)?;
@@ -1865,6 +1872,7 @@ impl MVCCEngine {
                             published,
                             log_start,
                             bound,
+                            cut,
                         };
                         self.replay_covering(pm, &found, lsn)?
                     }
@@ -1878,6 +1886,7 @@ impl MVCCEngine {
                     published,
                     log_start,
                     bound,
+                    cut,
                 };
                 self.replay_covering(pm, &found, from)?
             };
@@ -2314,7 +2323,7 @@ impl MVCCEngine {
             };
             eprintln!(
                 "Warning: the first snapshot in {} was not completed, its metadata is missing. \
-                 The log is replayed after LSN {min_header_lsn}, as the version that wrote it \
+                 The log is replayed from LSN {min_header_lsn}, as the version that wrote it \
                  does: views and indexes recorded only before it are not restored{unread}",
                 snapshot_dir.display()
             );
@@ -2334,7 +2343,12 @@ impl MVCCEngine {
             std::cmp::min(metadata_lsn, min_header_lsn)
         };
 
-        pm.replay_start(snapshot_lsn)
+        // v0.3.7 replays the record at a snapshot's LSN too: it logs a row
+        // before it applies it, so a snapshot can lack the row of its own LSN
+        match snapshot_lsn {
+            0 => pm.replay_start(0),
+            lsn => Ok(lsn - 1),
+        }
     }
 
     /// Find snapshot files in a directory, sorted newest-first.
@@ -7504,10 +7518,6 @@ impl MVCCEngine {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::checkpoint_published();
         }
-        // A snapshot migration's binding stays until its snapshots go
-        if cut_ids.is_some_and(|ids| !ids.has_snapshots()) {
-            table_ids::Binding::remove(pm.path())?;
-        }
 
         // Step 5: Truncate WAL BEFORE compaction.
         // WAL truncation only depends on seal + manifest persist, not compaction.
@@ -7531,6 +7541,11 @@ impl MVCCEngine {
                 }
                 Err(e) => eprintln!("Warning: Failed to truncate WAL: {}", e),
             }
+        }
+        // The binding vouches for the boundary until the log from before it
+        // is gone; a snapshot migration's stays until its snapshots go
+        if cut && cut_ids.is_some_and(|ids| !ids.has_snapshots()) {
+            table_ids::Binding::remove(pm.path())?;
         }
 
         // A WAL any step above poisoned, its error swallowed or not, refuses every write

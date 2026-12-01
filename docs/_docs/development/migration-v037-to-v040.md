@@ -38,12 +38,14 @@ When you open a v0.3.7 database with v0.4.0 for the first time, the engine perfo
 
 1. Detects `snapshots/` directory exists and `volumes/` does not
 2. Loads all snapshot `.bin` files into the hot buffer. A table whose newest snapshot cannot be read loads its previous one; a table none of whose snapshots can be read, or a `snapshots/` directory that cannot be listed, stops the open with an error before anything is migrated
-3. Replays WAL entries written after the last snapshot. When `snapshot_meta.bin` was never written, as a crash during the first snapshot leaves it, the open does what v0.3.7 itself does on reopening: it loads the snapshot files and replays the WAL after the LSN they were written at, and prints a warning. Views and indexes recorded only before that LSN are not restored, nor is a table whose snapshot file was not yet renamed into place
+3. Replays WAL entries written after the last snapshot. When `snapshot_meta.bin` was never written, as a crash during the first snapshot leaves it, the open does what v0.3.7 itself does on reopening: it loads the snapshot files and replays the WAL from the LSN they were written at, and prints a warning. Views and indexes recorded only before that LSN are not restored, nor is a table whose snapshot file was not yet renamed into place
 4. Seals all hot data into immutable `.vol` files under `volumes/<table id>/`, each table taking a new id
 5. Creates `manifest.bin` for each table
 6. Removes the `snapshots/` directory entirely
 
 ### Data Safety
+
+These hold for a database whose last snapshot completed, that is, whose `snapshots/snapshot_meta.bin` exists, or that has no snapshot yet. A first snapshot cut short before that file was written is opened as step 3 says, with the losses it names; the open prints a warning when it does so.
 
 - **Zero data loss**: All rows from snapshots and WAL are preserved
 - **Atomic**: If migration fails partway, the original `snapshots/` directory is untouched

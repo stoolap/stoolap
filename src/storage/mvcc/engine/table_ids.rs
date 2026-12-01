@@ -207,9 +207,15 @@ impl Binding {
         self.replay_from = Some(lsn);
     }
 
-    /// Whether the cut that carries the ids is the published boundary
+    /// Whether the cut that carries the ids was published: a boundary
+    /// published later is of this format too
     pub(super) fn cut_published(&self, published: u64) -> bool {
-        self.cut_at.is_some_and(|lsn| lsn == published)
+        self.cut_at.is_some_and(|lsn| lsn <= published)
+    }
+
+    /// Whether the log no longer holds a record from before the cut
+    pub(super) fn cut_cleared(&self, log_start: u64) -> bool {
+        self.cut_at.is_some_and(|lsn| lsn <= log_start)
     }
 
     /// Names the boundary of the cut about to carry the ids, written once
@@ -452,6 +458,8 @@ struct Catalog {
     /// Where a replay cannot start: from a record that creates a table,
     /// index or view to the last that needs it, the log's end for a live one
     spans: Vec<(u64, u64)>,
+    /// Each id a creating record carries
+    ids: Vec<TableId>,
 }
 
 impl Catalog {
@@ -566,6 +574,9 @@ pub(super) struct Found<'a> {
     pub(super) log_start: u64,
     /// Whether table_ids.bin binds tables from before ids
     pub(super) bound: bool,
+    /// Whether table_ids.bin names the published boundary as its cut: this
+    /// format published it, and no directory named after a table holds rows
+    pub(super) cut: bool,
 }
 
 impl MVCCEngine {
@@ -587,7 +598,11 @@ impl MVCCEngine {
             published,
             log_start,
             bound,
+            cut,
         } = *found;
+        if cut {
+            return Ok(from_lsn);
+        }
         // Every manifest is written after the catalog copies of its boundary
         let settled = log_start >= from_lsn || confirmed.contains(&from_lsn);
         let unbounded = unbounded_with_volumes(named).next().is_some();
@@ -612,9 +627,11 @@ impl MVCCEngine {
                     table.dropped_at.is_none() && !table.carries_id && log.may_own(at, dir, 0)
                 })
                 .peekable();
-            // Volumes without a manifest under a name no table has, as a
-            // rename a crash cut short leaves them: any table's rows
-            if dir.unlisted && owners.peek().is_none() && TableId::parse(&dir.dir).is_none() {
+            // Volumes without a manifest under a name that is no table's and
+            // no id a record carries, as a rename a crash cut short leaves
+            // them: any table's rows
+            let id = TableId::parse(&dir.dir).is_some_and(|id| log.ids.contains(&id));
+            if dir.unlisted && owners.peek().is_none() && !id {
                 needed = needed.min(log_start);
             }
             let first_row = owners.filter_map(|at| log.tables[at].first_row).min();
@@ -649,6 +666,7 @@ impl MVCCEngine {
                     let (schema, table_id, _) = self.deserialize_schema(&entry.data)?;
                     let name = schema.table_name_lower;
                     let before_ids = Some(table_id.is_none());
+                    log.ids.extend(table_id);
                     match log.live.get(&name) {
                         Some(&at) => {
                             log.close_stretch(at);

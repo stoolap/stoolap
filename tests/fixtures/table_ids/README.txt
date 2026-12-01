@@ -16,7 +16,7 @@ checkout of its build and run as
   checkpoint, so it was run until the log held a row of a copied table
   between two catalog copies; attempt 2 of a run did.
 - generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12,
-  16, 22, 23, 26, 27, 29, 30 and 33.
+  16, 22, 23, 26, 27, 29, 30, 33 and 35.
 - generator_v0_4_2_counter.rs.txt, release v0.4.2, without the feature, on
   unix: fixture 17.
 - generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixtures
@@ -215,7 +215,14 @@ for.
     table z holding (1, 1), which took an id, and a crash image. No
     table_ids.bin exists.
 
-The test of fixtures 12, 22, 26, 27, 29, 30 and 33 expects what v0.3.7
+35. row_at_the_snapshot_lsn: table t holding (1, 1), a first snapshot of
+    v0.3.7, then (2, 2). Planted as a snapshot taken while the transaction
+    of (2, 2) was committing leaves it, v0.3.7 logging a row before it
+    applies it: snapshot_meta.bin removed, and the LSN in checkpoint.meta
+    and in the snapshot file's header moved to the record of that row,
+    the checksum that ends each written again.
+
+The test of fixtures 12, 22, 26, 27, 29, 30, 33 and 35 expects what v0.3.7
 itself answered after reopening each of them, snapshot_meta.bin removed,
 and fixtures 12 and 22 also with the snapshot file of b renamed to
 .bin.tmp.

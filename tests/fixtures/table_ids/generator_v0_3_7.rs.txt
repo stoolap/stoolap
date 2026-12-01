@@ -155,6 +155,37 @@ fn main() {
     db.close().unwrap();
     std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
 
+    // A first snapshot taken while a transaction was committing a row:
+    // v0.3.7 logs the row before it applies it, so the snapshot's LSN is
+    // the row's record and the file does not hold the row. Planted by
+    // moving the LSN in checkpoint.meta and in the file's header to the
+    // next row's record and writing the checksum that ends each again
+    let dir = out.join("row_at_the_snapshot_lsn");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.create_snapshot().unwrap();
+    db.execute("INSERT INTO t VALUES (2, 2)", ()).unwrap();
+    db.close().unwrap();
+    std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
+    let mut planted = vec![(dir.join("wal").join("checkpoint.meta"), 8)];
+    for entry in std::fs::read_dir(dir.join("snapshots").join("t")).unwrap() {
+        planted.push((entry.unwrap().path(), 28));
+    }
+    for (path, at) in planted {
+        let mut bytes = std::fs::read(&path).unwrap();
+        let lsn = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        bytes[at..at + 8].copy_from_slice(&(lsn + 1).to_le_bytes());
+        let end = bytes.len() - 4;
+        let checksum = crc32fast::hash(&bytes[..end]);
+        bytes[end..].copy_from_slice(&checksum.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+    }
+
     // Snapshots that cut the log past the record that created the table
     let dir = out.join("log_cut_then_last_table_dropped");
     let db = Database::open(&format!("file://{}", dir.display())).unwrap();
