@@ -28,6 +28,21 @@ use crate::core::{DataType, Error, Result, Schema, SchemaColumn};
 use crate::storage::mvcc::persistence::{deserialize_row_version, serialize_row_version};
 use crate::storage::mvcc::version_store::RowVersion;
 
+/// Whether `snapshot_dir` holds backups PRAGMA SNAPSHOT wrote, which a build
+/// before volumes never wrote: they are restored on request only, never read
+/// as the database at open
+pub fn holds_backups(snapshot_dir: &Path) -> bool {
+    fs::read_dir(snapshot_dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name == "ddl.bin"
+                    || (name.starts_with("ddl-") && name.ends_with(".bin"))
+                    || (name.starts_with("manifest-") && name.ends_with(".json"))
+            })
+        })
+    })
+}
+
 // ============================================================================
 // Binary Format Constants
 // ============================================================================

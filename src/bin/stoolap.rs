@@ -799,6 +799,12 @@ fn main() {
             if lock_file.exists() {
                 let _ = std::fs::remove_file(&lock_file);
             }
+            if args.restore.is_none()
+                && !args.quiet
+                && stoolap::storage::mvcc::snapshot::holds_backups(&dir.join("snapshots"))
+            {
+                eprintln!("Backups in snapshots/ were kept; restore one with --restore");
+            }
         } else if !args.quiet {
             eprintln!("Warning: --reset-volumes only applies to file:// databases");
         }
@@ -1011,9 +1017,32 @@ fn main() {
                 }
             }
             db.close().unwrap_or(());
+        } else if stoolap::storage::mvcc::snapshot::holds_backups(&snap_dir) {
+            // Backups PRAGMA SNAPSHOT wrote, none of them whole: the engine
+            // restores each table the newest backup lists from its newest file
+            if !args.quiet {
+                eprintln!("[restore] No complete backup found, restoring the newest one's tables.");
+                eprintln!("[restore] Warning: DDL (indexes, views) may not match restored data.");
+            }
+            let db = match Database::open(&db_path) {
+                Ok(db) => db,
+                Err(e) => {
+                    eprintln!("Error opening database: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            match db.restore_snapshot(None) {
+                Ok(msg) => println!("{}", msg),
+                Err(e) => {
+                    eprintln!("Error restoring snapshot: {}", e);
+                    db.close().unwrap_or(());
+                    std::process::exit(1);
+                }
+            }
+            db.close().unwrap_or(());
         } else {
-            // No manifest found — legacy fallback: open DB and let load_snapshots
-            // pick the newest per table. Warn about potential DDL mismatch.
+            // Snapshots from before volumes: the open migrates them, each
+            // table from its newest file. Warn about potential DDL mismatch.
             if !args.quiet {
                 eprintln!("[restore] No snapshot manifest found, using legacy restore path.");
                 eprintln!("[restore] Warning: DDL (indexes, views) may not match restored data.");

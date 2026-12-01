@@ -1601,10 +1601,11 @@ impl MVCCEngine {
                 self.ddl.changed_all(persisted + 1);
             }
 
-            // Legacy snapshots: only used when volumes/ does NOT exist.
-            // This handles migration from pre-volume databases.
+            // Legacy snapshots: a database from before volumes, with no
+            // manifest yet. Backups PRAGMA SNAPSHOT wrote are not one
             let has_legacy_snapshots = volume_lsn.is_none()
                 && snapshot_dir.exists()
+                && !super::snapshot::holds_backups(&snapshot_dir)
                 && std::fs::read_dir(&snapshot_dir)
                     .ok()
                     .map(|entries| {
@@ -1706,20 +1707,9 @@ impl MVCCEngine {
                 self.checkpoint_cycle_inner(true)?;
                 self.compact_after_checkpoint_forced()?;
 
-                // Only remove snapshots/ if this is a real v0.3.7 migration
-                // (no ddl-*.bin). If DDL metadata exists, these are user-created
-                // backup snapshots from PRAGMA SNAPSHOT that should be kept.
+                // The snapshots were the database, not backups: they go
                 let snapshot_dir = pm.path().join("snapshots");
-                let is_user_backup = std::fs::read_dir(&snapshot_dir)
-                    .ok()
-                    .is_some_and(|entries| {
-                        entries.filter_map(|e| e.ok()).any(|e| {
-                            e.file_name().to_str().is_some_and(|n| {
-                                (n.starts_with("ddl-") && n.ends_with(".bin")) || n == "ddl.bin"
-                            })
-                        })
-                    });
-                if !is_user_backup && let Err(e) = std::fs::remove_dir_all(&snapshot_dir) {
+                if let Err(e) = std::fs::remove_dir_all(&snapshot_dir) {
                     eprintln!("Warning: failed to remove snapshots/: {}", e);
                 }
 
