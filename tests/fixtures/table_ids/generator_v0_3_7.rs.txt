@@ -248,6 +248,28 @@ fn main() {
     db.close().unwrap();
     std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
 
+    // A table dropped in a transaction after a snapshot, for which v0.3.7
+    // logs no record, and created again outside one, for which it does
+    let dir = out.join("dropped_unlogged_then_created");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.create_snapshot().unwrap();
+    for sql in [
+        "BEGIN",
+        "DROP TABLE t",
+        "COMMIT",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+
     // Snapshots that cut the log past the record that created the table
     let dir = out.join("log_cut_then_last_table_dropped");
     let db = Database::open(&format!("file://{}", dir.display())).unwrap();

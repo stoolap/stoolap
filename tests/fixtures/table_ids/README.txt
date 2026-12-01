@@ -16,7 +16,7 @@ checkout of its build and run as
   checkpoint, so it was run until the log held a row of a copied table
   between two catalog copies; attempt 2 of a run did.
 - generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12,
-  16, 22, 23, 26, 27, 29, 30, 33 and 35 to 38.
+  16, 22, 23, 26, 27, 29, 30, 33 and 35 to 39.
 - generator_v0_4_2_counter.rs.txt, release v0.4.2, without the feature, on
   unix: fixture 17.
 - generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixtures
@@ -236,6 +236,11 @@ for.
     v0.3.7 logs no record, and ALTER TABLE b MODIFY COLUMN n FLOAT, which
     it logs. Planted as fixture 30: snapshot_meta.bin removed, the log
     whole.
+
+39. dropped_unlogged_then_created: table t holding (1, 1), a snapshot of
+    v0.3.7, then DROP TABLE t in a transaction, for which v0.3.7 logs no
+    record, CREATE TABLE t outside one and (2, 2) into it. v0.3.7 reopens
+    it with (2, 2) alone.
 
 The test of fixtures 12, 22, 26, 27, 29, 30, 33 and 35 to 38 expects what
 v0.3.7 itself answered after reopening each of them, snapshot_meta.bin

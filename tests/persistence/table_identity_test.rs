@@ -916,6 +916,21 @@ fn a_first_snapshot_without_its_metadata_opens_as_v0_3_7_opens_it() {
     }
 }
 
+#[test]
+fn a_table_created_again_after_a_drop_v0_3_7_did_not_log_holds_its_new_rows_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("dropped_unlogged_then_created", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), vec![(2, 2)]);
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM t ORDER BY id"),
+        vec![(2, 2)],
+        "after reopening"
+    );
+}
+
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_published_cut_stands_beside_a_directory_without_a_manifest() {

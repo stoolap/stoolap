@@ -3079,26 +3079,35 @@ impl MVCCEngine {
                     self.deserialize_schema(&entry.data).map_err(fail)?;
                 let table_name = schema.table_name_lower.clone();
                 log.settle_renames_to(&table_name);
+                // A catalog copy ends with an id or a counter. v0.3.7 wrote
+                // neither and no copy: its record of a table a snapshot holds
+                // follows a drop a transaction made, which it did not log
+                let created_again =
+                    log.after_snapshots && table_id.is_none() && auto_increment.is_none();
                 // A table that has a store is a checkpoint's catalog copy: its
                 // rows stay. One written before ids carries none
-                if let Ok(store) = self.get_version_store(&table_name) {
-                    let held = (self.segment_managers.read().get(&table_name))
-                        .and_then(|mgr| mgr.table_id());
-                    if table_id.is_some() && held != table_id {
-                        let id = |id: Option<crate::storage::volume::manifest::TableId>| {
-                            id.map_or("none".to_string(), |id| id.to_string())
-                        };
-                        return Err(fail(Error::internal(format!(
-                            "the catalog copy of table '{}' carries id {}, the table has id {}",
-                            table_name,
-                            id(table_id),
-                            id(held)
-                        ))));
+                match self.get_version_store(&table_name) {
+                    Ok(_) if created_again => self.drop_replayed_table(log, table_name.clone()),
+                    Ok(store) => {
+                        let held = (self.segment_managers.read().get(&table_name))
+                            .and_then(|mgr| mgr.table_id());
+                        if table_id.is_some() && held != table_id {
+                            let id = |id: Option<crate::storage::volume::manifest::TableId>| {
+                                id.map_or("none".to_string(), |id| id.to_string())
+                            };
+                            return Err(fail(Error::internal(format!(
+                                "the catalog copy of table '{}' carries id {}, the table has id {}",
+                                table_name,
+                                id(table_id),
+                                id(held)
+                            ))));
+                        }
+                        if let Some(counter) = auto_increment {
+                            store.set_auto_increment_counter(counter);
+                        }
+                        return Ok(());
                     }
-                    if let Some(counter) = auto_increment {
-                        store.set_auto_increment_counter(counter);
-                    }
-                    return Ok(());
+                    Err(_) => {}
                 }
 
                 // Create the table (version store)
@@ -3157,25 +3166,7 @@ impl MVCCEngine {
             WALOperationType::DropTable => {
                 let table_name = entry.table_name.to_lowercase();
                 log.settle_renames_to(&table_name);
-
-                // Remove schema, strip FK references from child tables, and remove version store.
-                // Must strip FK references before removing schema, same as drop_table_internal.
-                {
-                    let mut schemas = self.schemas.write();
-                    schemas.remove(&table_name);
-                    let stores = self.version_stores.read();
-                    strip_fk_references(&mut schemas, &stores, &table_name);
-                }
-                {
-                    let mut stores = self.version_stores.write();
-                    if let Some(store) = stores.remove(&table_name) {
-                        store.close();
-                    }
-                }
-                // The segments are set aside, to go once the log is read
-                if let Some(mgr) = self.segment_managers.write().remove(&table_name) {
-                    log.dropped.push((table_name, mgr));
-                }
+                self.drop_replayed_table(log, table_name);
             }
             WALOperationType::CreateIndex => {
                 // Deserialize index metadata
@@ -3372,6 +3363,28 @@ impl MVCCEngine {
         }
 
         Ok(())
+    }
+
+    /// Drops table `table_name` as a record replayed does: its segments
+    /// are set aside, to go once the log is read
+    fn drop_replayed_table(&self, log: &mut ReplayLog, table_name: String) {
+        // Remove schema, strip FK references from child tables, and remove version store.
+        // Must strip FK references before removing schema, same as drop_table_internal.
+        {
+            let mut schemas = self.schemas.write();
+            schemas.remove(&table_name);
+            let stores = self.version_stores.read();
+            strip_fk_references(&mut schemas, &stores, &table_name);
+        }
+        {
+            let mut stores = self.version_stores.write();
+            if let Some(store) = stores.remove(&table_name) {
+                store.close();
+            }
+        }
+        if let Some(mgr) = self.segment_managers.write().remove(&table_name) {
+            log.dropped.push((table_name, mgr));
+        }
     }
 
     /// The store and segment manager of the table a data record names, kept
