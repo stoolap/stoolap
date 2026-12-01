@@ -4496,7 +4496,7 @@ impl SegmentedTable {
                 if vol.is_sorted(col_idx) && !vol.is_cold() {
                     let target = match value {
                         Value::Integer(i) => Some(*i),
-                        Value::Timestamp(ts) => ts.timestamp_nanos_opt(),
+                        Value::Timestamp(ts) => crate::core::value::timestamp_code(ts),
                         _ => None,
                     };
                     if let Some(target) = target {
@@ -4596,10 +4596,12 @@ impl SegmentedTable {
             // the two searches
             let target = match (value, vol.columns.data_type(col_idx)) {
                 (Value::Integer(i), DataType::Integer) => *i,
-                (Value::Timestamp(ts), DataType::Timestamp) => match ts.timestamp_nanos_opt() {
-                    Some(nanos) => nanos,
-                    None => continue,
-                },
+                (Value::Timestamp(ts), DataType::Timestamp) => {
+                    match crate::core::value::timestamp_code(ts) {
+                        Some(code) => code,
+                        None => continue,
+                    }
+                }
                 _ => continue,
             };
             if !vol.is_sorted(col_idx) {
@@ -7212,7 +7214,7 @@ impl Table for SegmentedTable {
                         } => {
                             let mut best_nanos: Option<i64> = match &overall_min {
                                 Some(Value::Timestamp(dt)) => {
-                                    Some(dt.timestamp_nanos_opt().unwrap_or(i64::MAX))
+                                    Some(crate::core::value::timestamp_code(dt).unwrap_or(i64::MAX))
                                 }
                                 None => None,
                                 _ => {
@@ -7238,14 +7240,8 @@ impl Table for SegmentedTable {
                                     }
                                 }
                             }
-                            if let Some(nanos) = best_nanos {
-                                let secs = nanos.div_euclid(1_000_000_000);
-                                let sub_nanos = nanos.rem_euclid(1_000_000_000) as u32;
-                                if let chrono::LocalResult::Single(dt) =
-                                    chrono::TimeZone::timestamp_opt(&chrono::Utc, secs, sub_nanos)
-                                {
-                                    overall_min = Some(Value::Timestamp(dt));
-                                }
+                            if let Some(code) = best_nanos {
+                                overall_min = Some(super::writer::timestamp_value(code));
                             }
                         }
                         _ => {
@@ -7486,7 +7482,7 @@ impl Table for SegmentedTable {
                         } => {
                             let mut best_nanos: Option<i64> = match &overall_max {
                                 Some(Value::Timestamp(dt)) => {
-                                    Some(dt.timestamp_nanos_opt().unwrap_or(i64::MIN))
+                                    Some(crate::core::value::timestamp_code(dt).unwrap_or(i64::MIN))
                                 }
                                 None => None,
                                 _ => {
@@ -7512,14 +7508,8 @@ impl Table for SegmentedTable {
                                     }
                                 }
                             }
-                            if let Some(nanos) = best_nanos {
-                                let secs = nanos.div_euclid(1_000_000_000);
-                                let sub_nanos = nanos.rem_euclid(1_000_000_000) as u32;
-                                if let chrono::LocalResult::Single(dt) =
-                                    chrono::TimeZone::timestamp_opt(&chrono::Utc, secs, sub_nanos)
-                                {
-                                    overall_max = Some(Value::Timestamp(dt));
-                                }
+                            if let Some(code) = best_nanos {
+                                overall_max = Some(super::writer::timestamp_value(code));
                             }
                         }
                         _ => {
@@ -9174,11 +9164,13 @@ impl Table for SegmentedTable {
                         _ => return Ok(None),
                     }
                 }
-                // A bound nanoseconds cannot hold is left to the general path
-                (DataType::Timestamp, Value::Timestamp(t)) => match t.timestamp_nanos_opt() {
-                    Some(nanos) => TypedTarget::Int64(nanos),
-                    None => return Ok(None),
-                },
+                // A bound with no stored word is left to the general path
+                (DataType::Timestamp, Value::Timestamp(t)) => {
+                    match crate::core::value::timestamp_code(t) {
+                        Some(code) => TypedTarget::Int64(code),
+                        None => return Ok(None),
+                    }
+                }
                 (DataType::Timestamp, Value::Integer(i)) => TypedTarget::Int64(*i),
                 (DataType::Float, Value::Float(f)) => TypedTarget::Float64(*f),
                 (DataType::Float, Value::Integer(i)) => {
@@ -9367,12 +9359,7 @@ impl Table for SegmentedTable {
                 match target {
                     TypedTarget::Int64(v) => {
                         if is_timestamp {
-                            chrono::DateTime::from_timestamp(
-                                v.div_euclid(1_000_000_000),
-                                v.rem_euclid(1_000_000_000) as u32,
-                            )
-                            .map(Value::Timestamp)
-                            .unwrap_or(Value::Integer(*v))
+                            super::writer::timestamp_value(*v)
                         } else {
                             Value::Integer(*v)
                         }
@@ -9590,7 +9577,8 @@ impl Table for SegmentedTable {
                                         compare_i64(*def, *target, pred.op)
                                     }
                                     (TypedTarget::Int64(target), Value::Timestamp(t)) => {
-                                        let def_nanos = t.timestamp_nanos_opt().unwrap_or(0);
+                                        let def_nanos =
+                                            crate::core::value::timestamp_code(t).unwrap_or(0);
                                         compare_i64(def_nanos, *target, pred.op)
                                     }
                                     (TypedTarget::Float64(target), Value::Float(def)) => {

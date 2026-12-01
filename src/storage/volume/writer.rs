@@ -1603,7 +1603,7 @@ impl CompressedBlockStore {
                 let max_i64 = match &zm.max {
                     crate::core::Value::Integer(v) => *v,
                     crate::core::Value::Timestamp(ts) => {
-                        ts.timestamp_nanos_opt().unwrap_or(i64::MAX)
+                        crate::core::value::timestamp_code(ts).unwrap_or(i64::MAX)
                     }
                     _ => return Ok(None),
                 };
@@ -2987,15 +2987,10 @@ fn group_zone_map(
     }
 }
 
-/// The timestamp value `nanos` decodes to, as `ColumnData::get_value` reads
-/// it; null when the nanos fall outside the calendar
-pub(crate) fn timestamp_value(nanos: i64) -> Value {
-    let secs = nanos.div_euclid(1_000_000_000);
-    let sub_nanos = nanos.rem_euclid(1_000_000_000) as u32;
-    match chrono::TimeZone::timestamp_opt(&chrono::Utc, secs, sub_nanos) {
-        chrono::LocalResult::Single(dt) => Value::Timestamp(dt),
-        _ => Value::Null(DataType::Timestamp),
-    }
+/// The timestamp value the stored word `code` stands for, as
+/// `ColumnData::get_value` reads it
+pub(crate) fn timestamp_value(code: i64) -> Value {
+    Value::Timestamp(crate::core::value::timestamp_of_code(code))
 }
 
 /// The row groups of `group_rows` rows each over `columns`, with their
@@ -3839,7 +3834,9 @@ impl VolumeBuilder {
                 StorageKind::Timestamp(idx) => {
                     // The row was checked on entry, so every TIMESTAMP fits
                     let nanos = match value {
-                        Value::Timestamp(ts) => ts.timestamp_nanos_opt().unwrap_or_default(),
+                        Value::Timestamp(ts) => {
+                            crate::core::value::timestamp_code(ts).unwrap_or_default()
+                        }
                         _ => 0,
                     };
                     if self.sorted[col_idx] {
@@ -4812,7 +4809,7 @@ impl FrozenVolume {
                 .and_then(|rg| rg.zone_maps.get(col_idx))
                 .and_then(|zm| match &zm.max {
                     Value::Integer(max) => Some(*max),
-                    Value::Timestamp(ts) => ts.timestamp_nanos_opt(),
+                    Value::Timestamp(ts) => crate::core::value::timestamp_code(ts),
                     _ => None,
                 })
                 .is_some_and(|max| target > max);

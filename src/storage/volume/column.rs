@@ -267,13 +267,8 @@ impl ColumnData {
                     }
                 }
                 if has_value {
-                    let to_ts = |nanos: i64| -> Value {
-                        let secs = nanos.div_euclid(1_000_000_000);
-                        let sub = nanos.rem_euclid(1_000_000_000) as u32;
-                        match chrono::TimeZone::timestamp_opt(&chrono::Utc, secs, sub) {
-                            chrono::LocalResult::Single(dt) => Value::Timestamp(dt),
-                            _ => Value::Null(DataType::Timestamp),
-                        }
+                    let to_ts = |code: i64| -> Value {
+                        Value::Timestamp(crate::core::value::timestamp_of_code(code))
                     };
                     ZoneMap {
                         min: to_ts(min_val),
@@ -588,7 +583,7 @@ impl ColumnData {
             (ColumnData::Dictionary { .. }, Value::Text(s)) => self.get_str(i).cmp(s.as_str()),
             (ColumnData::TimestampNanos { .. }, Value::Timestamp(ts)) => self
                 .get_i64(i)
-                .cmp(&ts.timestamp_nanos_opt().unwrap_or(i64::MAX)),
+                .cmp(&crate::core::value::timestamp_code(ts).unwrap_or(i64::MAX)),
             (ColumnData::Boolean { .. }, Value::Boolean(b)) => self.get_bool(i).cmp(b),
             _ => Ordering::Equal,
         }
@@ -619,13 +614,7 @@ impl ColumnData {
                 if nulls[idx] {
                     Value::Null(DataType::Timestamp)
                 } else {
-                    let nanos = values[idx];
-                    let secs = nanos.div_euclid(1_000_000_000);
-                    let sub_nanos = nanos.rem_euclid(1_000_000_000) as u32;
-                    match chrono::TimeZone::timestamp_opt(&chrono::Utc, secs, sub_nanos) {
-                        chrono::LocalResult::Single(dt) => Value::Timestamp(dt),
-                        _ => Value::Null(DataType::Timestamp),
-                    }
+                    Value::Timestamp(crate::core::value::timestamp_of_code(values[idx]))
                 }
             }
             ColumnData::Boolean { values, nulls } => {
@@ -1072,7 +1061,7 @@ impl ColumnBloomFilter {
             }
             Value::Timestamp(ts) => {
                 mix(&mut h, &[5]);
-                let nanos = ts.timestamp_nanos_opt().unwrap_or_else(|| {
+                let nanos = crate::core::value::timestamp_code(ts).unwrap_or_else(|| {
                     ts.timestamp()
                         .wrapping_mul(1_000_000_000)
                         .wrapping_add(ts.timestamp_subsec_nanos() as i64)
