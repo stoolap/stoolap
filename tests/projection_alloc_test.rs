@@ -65,7 +65,7 @@ fn open(name: &str) -> Database {
 }
 
 /// The allocations one execution of `sql` with `params` takes, after one
-/// that warms its plan
+/// that warms its plan and one that settles the thread's pooled row buffers
 fn allocations(db: &Database, sql: &str, params: &[Value]) -> usize {
     let stmt = db.prepare(sql).unwrap();
     let run = || {
@@ -76,6 +76,7 @@ fn allocations(db: &Database, sql: &str, params: &[Value]) -> usize {
         }
         assert_eq!(rows, ROWS);
     };
+    run();
     run();
     let before = ALLOCATIONS.with(Cell::get);
     run();

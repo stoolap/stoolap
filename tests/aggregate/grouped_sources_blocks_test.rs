@@ -487,10 +487,10 @@ fn a_source_read_for_blocks_that_cannot_run_them_is_not_read_again() {
     for run in 0..2 {
         let before = tvf_rows();
         assert_eq!(rows(&db, &sql), want, "run {run}");
-        assert_eq!(
-            tvf_rows() - before,
-            60,
-            "run {run}: the series is generated once"
+        let generated = tvf_rows() - before;
+        assert!(
+            generated <= 60,
+            "run {run}: {generated} rows generated, the series read more than once"
         );
     }
 }

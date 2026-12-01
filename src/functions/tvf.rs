@@ -18,11 +18,37 @@
 
 use super::{FunctionDataType, FunctionInfo, FunctionSignature, FunctionType, ScalarFunction};
 use crate::core::interval::{self, Interval, IntervalUnit};
-use crate::core::{parse_timestamp, Error, Result, Row, RowVec, Value};
+use crate::core::{parse_timestamp, Error, Result, Row, Value};
 use chrono::{DateTime, Utc};
 
 /// Maximum number of rows a TVF can generate to prevent OOM
 const MAX_TVF_ROWS: usize = 10_000_000;
+
+/// The rows a table-valued function gives, each made when it is read
+pub trait TvfRows: Send {
+    /// Writes the next row into `row`, which holds the row before it or is
+    /// empty; false past the last row
+    fn next_into(&mut self, row: &mut Row) -> Result<bool>;
+}
+
+/// Rows a function made before they are read, given in order
+pub struct HeldRows(std::vec::IntoIter<Row>);
+
+impl HeldRows {
+    pub fn new(rows: Vec<Row>) -> Self {
+        Self(rows.into_iter())
+    }
+}
+
+impl TvfRows for HeldRows {
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
+        let Some(next) = self.0.next() else {
+            return Ok(false);
+        };
+        *row = next;
+        Ok(true)
+    }
+}
 
 /// Trait for table-valued functions (functions that return a set of rows)
 pub trait TableValuedFunction: Send + Sync {
@@ -32,11 +58,9 @@ pub trait TableValuedFunction: Send + Sync {
     /// Get the default column names for this TVF's output
     fn column_names(&self) -> Vec<String>;
 
-    /// Generate rows from the given arguments.
-    /// `limit` is an optional hint: if present, the function may stop after generating
-    /// that many rows. This enables LIMIT pushdown to avoid generating millions of rows
-    /// when only a few are needed.
-    fn generate(&self, args: &[Value], limit: Option<usize>) -> Result<RowVec>;
+    /// The rows of the given arguments, made as they are read. `limit` is a
+    /// hint: with it, the function may stop after that many rows
+    fn generate(&self, args: &[Value], limit: Option<usize>) -> Result<Box<dyn TvfRows>>;
 
     /// Narrow `args` to the rows whose first column lies in `[low, high]`, an
     /// empty range when `low > high`. A hint: the WHERE still runs on every
@@ -102,7 +126,7 @@ impl GenerateSeriesFunction {
         }
     }
 
-    fn generate_integer(args: &[Value], limit: Option<usize>) -> Result<RowVec> {
+    fn generate_integer(args: &[Value], limit: Option<usize>) -> Result<Box<dyn TvfRows>> {
         let start = Self::to_i64(&args[0])?;
         let stop = Self::to_i64(&args[1])?;
         let step = if args.len() == 3 {
@@ -121,32 +145,16 @@ impl GenerateSeriesFunction {
 
         // Empty result on direction mismatch (PostgreSQL behavior)
         if (step > 0 && start > stop) || (step < 0 && start < stop) {
-            return Ok(RowVec::new());
+            return Ok(Box::new(HeldRows::new(Vec::new())));
         }
 
-        // The length is known, so a series past the cap fails before it is built
+        // The length is known, so a series past the cap fails before it is read
         let count = ((stop as i128 - start as i128) / step as i128).unsigned_abs() + 1;
         if count > MAX_TVF_ROWS as u128 {
             Self::stops_at(MAX_TVF_ROWS, limit)?;
         }
-        let capacity = (count.min(MAX_TVF_ROWS as u128) as usize).min(limit.unwrap_or(usize::MAX));
-        let mut rows = RowVec::with_capacity(capacity);
-        let mut current = start;
-        let mut row_id = 0i64;
-
-        while (step > 0 && current <= stop) || (step < 0 && current >= stop) {
-            if Self::stops_at(rows.len(), limit)? {
-                break;
-            }
-            rows.push((row_id, Row::from_values(vec![Value::Integer(current)])));
-            row_id += 1;
-            current = match current.checked_add(step) {
-                Some(v) => v,
-                None => break,
-            };
-        }
-
-        Ok(rows)
+        let next = Some(start);
+        Ok(Series::boxed(Steps::Integer { next, stop, step }, limit))
     }
 
     /// Try to extract a DateTime<Utc> from a Value (Timestamp or parseable Text)
@@ -170,7 +178,7 @@ impl GenerateSeriesFunction {
             || matches!(val, Value::Text(s) if parse_timestamp(s).is_ok())
     }
 
-    fn generate_timestamp(args: &[Value], limit: Option<usize>) -> Result<RowVec> {
+    fn generate_timestamp(args: &[Value], limit: Option<usize>) -> Result<Box<dyn TvfRows>> {
         let start = Self::to_timestamp(&args[0])?;
         let stop = Self::to_timestamp(&args[1])?;
 
@@ -202,44 +210,20 @@ impl GenerateSeriesFunction {
 
         // Empty result on direction mismatch
         if (direction > 0 && start > stop) || (direction < 0 && start < stop) {
-            return Ok(RowVec::new());
+            return Ok(Box::new(HeldRows::new(Vec::new())));
         }
 
-        let max_rows = limit.unwrap_or(MAX_TVF_ROWS).min(MAX_TVF_ROWS);
-
-        // Pre-allocate capacity based on estimated count, a month as its shortest
-        let step_secs = match step {
-            Interval::Duration(d) => d.num_seconds().abs().max(1),
-            Interval::Months(m) => m.saturating_abs().saturating_mul(28 * 86_400),
+        let steps = Steps::Timestamp {
+            start,
+            stop,
+            step,
+            direction,
+            k: 0,
         };
-        let range_secs = (stop - start).num_seconds().abs();
-        let estimated_count = (range_secs / step_secs) as usize + 1;
-
-        let capacity = estimated_count.min(max_rows);
-        let mut rows = RowVec::with_capacity(capacity);
-
-        // Value k is the start moved by k steps, so a month step does not
-        // carry a clamped day; one outside the TIMESTAMP range lies past stop
-        for k in 0i64.. {
-            let Some(current) = step
-                .times(k)
-                .and_then(|offset| interval::shift(start, offset, false).ok())
-            else {
-                break;
-            };
-            if (direction > 0 && current > stop) || (direction < 0 && current < stop) {
-                break;
-            }
-            if Self::stops_at(rows.len(), limit)? {
-                break;
-            }
-            rows.push((k, Row::from_values(vec![Value::Timestamp(current)])));
-        }
-
-        Ok(rows)
+        Ok(Series::boxed(steps, limit))
     }
 
-    fn generate_float(args: &[Value], limit: Option<usize>) -> Result<RowVec> {
+    fn generate_float(args: &[Value], limit: Option<usize>) -> Result<Box<dyn TvfRows>> {
         let start = Self::to_f64(&args[0])?;
         let stop = Self::to_f64(&args[1])?;
         let step = if args.len() == 3 {
@@ -264,43 +248,126 @@ impl GenerateSeriesFunction {
 
         // Empty result on direction mismatch
         if (step > 0.0 && start > stop) || (step < 0.0 && start < stop) {
-            return Ok(RowVec::new());
+            return Ok(Box::new(HeldRows::new(Vec::new())));
         }
 
-        let max_rows = limit.unwrap_or(MAX_TVF_ROWS).min(MAX_TVF_ROWS);
-
-        let raw_count = ((stop - start) / step).abs();
-        let capacity = if raw_count.is_finite() {
-            (raw_count as usize + 1).min(max_rows)
-        } else {
-            max_rows
+        let steps = Steps::Float {
+            start,
+            stop,
+            step,
+            i: 0,
         };
-        let mut rows = RowVec::with_capacity(capacity);
-        let mut row_id = 0i64;
-        // Use index-based generation to avoid floating-point drift
-        let mut i = 0usize;
+        Ok(Series::boxed(steps, limit))
+    }
+}
 
-        loop {
-            let current = start + (i as f64) * step;
+/// The values of a series, stepped through one at a time
+enum Steps {
+    /// The next value, None once a step overflowed
+    Integer {
+        next: Option<i64>,
+        stop: i64,
+        step: i64,
+    },
+    /// Value `i` is the start moved by `i` steps, so no error accumulates
+    Float {
+        start: f64,
+        stop: f64,
+        step: f64,
+        i: usize,
+    },
+    /// Value `k` is the start moved by `k` steps, so a month step does not
+    /// carry a clamped day; one outside the TIMESTAMP range lies past stop
+    Timestamp {
+        start: DateTime<Utc>,
+        stop: DateTime<Utc>,
+        step: Interval,
+        direction: i64,
+        k: i64,
+    },
+}
 
-            if step > 0.0 {
-                // Allow small epsilon for floating-point comparison
-                if current > stop + step.abs() * 1e-10 {
-                    break;
+impl Steps {
+    /// The next value in the series, None past its last
+    fn next_value(&mut self) -> Option<Value> {
+        match self {
+            Steps::Integer { next, stop, step } => {
+                let current = (*next)?;
+                if (*step > 0 && current > *stop) || (*step < 0 && current < *stop) {
+                    return None;
                 }
-            } else if current < stop - step.abs() * 1e-10 {
-                break;
+                *next = current.checked_add(*step);
+                Some(Value::Integer(current))
             }
-            if Self::stops_at(rows.len(), limit)? {
-                break;
+            Steps::Float {
+                start,
+                stop,
+                step,
+                i,
+            } => {
+                let current = *start + (*i as f64) * *step;
+                // Allow small epsilon for floating-point comparison
+                let past = if *step > 0.0 {
+                    current > *stop + step.abs() * 1e-10
+                } else {
+                    current < *stop - step.abs() * 1e-10
+                };
+                if past {
+                    return None;
+                }
+                *i += 1;
+                Some(Value::Float(current))
             }
-
-            rows.push((row_id, Row::from_values(vec![Value::Float(current)])));
-            row_id += 1;
-            i += 1;
+            Steps::Timestamp {
+                start,
+                stop,
+                step,
+                direction,
+                k,
+            } => {
+                let offset = step.times(*k)?;
+                let current = interval::shift(*start, offset, false).ok()?;
+                if (*direction > 0 && current > *stop) || (*direction < 0 && current < *stop) {
+                    return None;
+                }
+                *k += 1;
+                Some(Value::Timestamp(current))
+            }
         }
+    }
+}
 
-        Ok(rows)
+/// A series made a row at a time as it is read, up to the caller's limit
+struct Series {
+    steps: Steps,
+    made: usize,
+    limit: Option<usize>,
+}
+
+impl Series {
+    fn boxed(steps: Steps, limit: Option<usize>) -> Box<dyn TvfRows> {
+        Box::new(Self {
+            steps,
+            made: 0,
+            limit,
+        })
+    }
+}
+
+impl TvfRows for Series {
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
+        let Some(value) = self.steps.next_value() else {
+            return Ok(false);
+        };
+        if GenerateSeriesFunction::stops_at(self.made, self.limit)? {
+            return Ok(false);
+        }
+        self.made += 1;
+        match row.get_mut(0) {
+            Some(slot) => *slot = value,
+            None => *row = Row::from_values(vec![value]),
+        }
+        Ok(true)
     }
 }
 
@@ -339,7 +406,7 @@ impl TableValuedFunction for GenerateSeriesFunction {
         ];
     }
 
-    fn generate(&self, args: &[Value], limit: Option<usize>) -> Result<RowVec> {
+    fn generate(&self, args: &[Value], limit: Option<usize>) -> Result<Box<dyn TvfRows>> {
         if args.len() < 2 || args.len() > 3 {
             return Err(Error::invalid_argument(
                 "GENERATE_SERIES requires 2 or 3 arguments: (start, stop[, step])",
@@ -385,13 +452,14 @@ impl ScalarFunction for GenerateSeriesScalarFunction {
 
     fn evaluate(&self, args: &[Value]) -> Result<Value> {
         let tvf = GenerateSeriesFunction;
-        let rows = tvf.generate(args, None)?;
+        let mut rows = tvf.generate(args, None)?;
 
         // Build JSON array string
-        let mut result = String::with_capacity(rows.len() * 4);
-        result.push('[');
-        for (i, (_, row)) in rows.iter().enumerate() {
-            if i > 0 {
+        let mut result = String::from("[");
+        let mut row = Row::new();
+        let mut first = true;
+        while rows.next_into(&mut row)? {
+            if !std::mem::take(&mut first) {
                 result.push_str(", ");
             }
             if let Some(val) = row.get(0) {
@@ -421,6 +489,16 @@ impl ScalarFunction for GenerateSeriesScalarFunction {
 mod tests {
     use super::*;
 
+    /// The values of the series of `args`, read to the end
+    fn series(args: &[Value], limit: Option<usize>) -> Result<Vec<Value>> {
+        let mut rows = GenerateSeriesFunction.generate(args, limit)?;
+        let (mut row, mut values) = (Row::new(), Vec::new());
+        while rows.next_into(&mut row)? {
+            values.extend(row.get(0).cloned());
+        }
+        Ok(values)
+    }
+
     #[test]
     fn test_a_series_stops_at_its_limit_and_fails_at_the_cap() {
         assert!(!GenerateSeriesFunction::stops_at(0, None).unwrap());
@@ -428,81 +506,54 @@ mod tests {
         assert!(GenerateSeriesFunction::stops_at(MAX_TVF_ROWS, Some(MAX_TVF_ROWS)).unwrap());
         assert!(GenerateSeriesFunction::stops_at(MAX_TVF_ROWS, None).is_err());
         assert!(GenerateSeriesFunction::stops_at(MAX_TVF_ROWS, Some(MAX_TVF_ROWS + 1)).is_err());
-        let f = GenerateSeriesFunction;
         let over = [Value::Integer(1), Value::Integer(MAX_TVF_ROWS as i64 + 1)];
-        assert!(f.generate(&over, None).is_err());
-        assert_eq!(f.generate(&over, Some(4)).unwrap().len(), 4);
+        assert!(GenerateSeriesFunction.generate(&over, None).is_err());
+        assert_eq!(series(&over, Some(4)).unwrap().len(), 4);
     }
 
     #[test]
     fn test_generate_series_basic() {
-        let gs = GenerateSeriesFunction;
-        let rows = gs
-            .generate(&[Value::Integer(1), Value::Integer(5)], None)
-            .unwrap();
-        assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0].1.get(0), Some(&Value::Integer(1)));
-        assert_eq!(rows[4].1.get(0), Some(&Value::Integer(5)));
+        let values = series(&[Value::Integer(1), Value::Integer(5)], None).unwrap();
+        assert_eq!(values.len(), 5);
+        assert_eq!(values[0], Value::Integer(1));
+        assert_eq!(values[4], Value::Integer(5));
     }
 
     #[test]
     fn test_generate_series_with_step() {
-        let gs = GenerateSeriesFunction;
-        let rows = gs
-            .generate(
-                &[Value::Integer(0), Value::Integer(10), Value::Integer(2)],
-                None,
-            )
-            .unwrap();
-        assert_eq!(rows.len(), 6); // 0, 2, 4, 6, 8, 10
-        assert_eq!(rows[0].1.get(0), Some(&Value::Integer(0)));
-        assert_eq!(rows[5].1.get(0), Some(&Value::Integer(10)));
+        let args = [Value::Integer(0), Value::Integer(10), Value::Integer(2)];
+        let values = series(&args, None).unwrap();
+        assert_eq!(values.len(), 6); // 0, 2, 4, 6, 8, 10
+        assert_eq!(values[0], Value::Integer(0));
+        assert_eq!(values[5], Value::Integer(10));
     }
 
     #[test]
     fn test_generate_series_descending() {
-        let gs = GenerateSeriesFunction;
-        let rows = gs
-            .generate(
-                &[Value::Integer(5), Value::Integer(1), Value::Integer(-1)],
-                None,
-            )
-            .unwrap();
-        assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0].1.get(0), Some(&Value::Integer(5)));
-        assert_eq!(rows[4].1.get(0), Some(&Value::Integer(1)));
+        let args = [Value::Integer(5), Value::Integer(1), Value::Integer(-1)];
+        let values = series(&args, None).unwrap();
+        assert_eq!(values.len(), 5);
+        assert_eq!(values[0], Value::Integer(5));
+        assert_eq!(values[4], Value::Integer(1));
     }
 
     #[test]
     fn test_generate_series_auto_descending() {
-        let gs = GenerateSeriesFunction;
-        let rows = gs
-            .generate(&[Value::Integer(5), Value::Integer(1)], None)
-            .unwrap();
-        assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0].1.get(0), Some(&Value::Integer(5)));
+        let values = series(&[Value::Integer(5), Value::Integer(1)], None).unwrap();
+        assert_eq!(values.len(), 5);
+        assert_eq!(values[0], Value::Integer(5));
     }
 
     #[test]
     fn test_generate_series_empty_mismatch() {
-        let gs = GenerateSeriesFunction;
-        let rows = gs
-            .generate(
-                &[Value::Integer(1), Value::Integer(5), Value::Integer(-1)],
-                None,
-            )
-            .unwrap();
-        assert_eq!(rows.len(), 0);
+        let args = [Value::Integer(1), Value::Integer(5), Value::Integer(-1)];
+        assert_eq!(series(&args, None).unwrap().len(), 0);
     }
 
     #[test]
     fn test_generate_series_single() {
-        let gs = GenerateSeriesFunction;
-        let rows = gs
-            .generate(&[Value::Integer(3), Value::Integer(3)], None)
-            .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1.get(0), Some(&Value::Integer(3)));
+        let values = series(&[Value::Integer(3), Value::Integer(3)], None).unwrap();
+        assert_eq!(values, [Value::Integer(3)]);
     }
 
     #[test]
@@ -534,77 +585,48 @@ mod tests {
 
     #[test]
     fn test_generate_series_float() {
-        let gs = GenerateSeriesFunction;
-        let rows = gs
-            .generate(
-                &[Value::Float(0.0), Value::Float(1.0), Value::Float(0.5)],
-                None,
-            )
-            .unwrap();
-        assert_eq!(rows.len(), 3); // 0.0, 0.5, 1.0
+        let args = [Value::Float(0.0), Value::Float(1.0), Value::Float(0.5)];
+        assert_eq!(series(&args, None).unwrap().len(), 3); // 0.0, 0.5, 1.0
     }
 
     #[test]
     fn test_generate_series_timestamp_days() {
-        let gs = GenerateSeriesFunction;
-        let rows = gs
-            .generate(
-                &[
-                    Value::from("2024-01-01"),
-                    Value::from("2024-01-05"),
-                    Value::from("1 day"),
-                ],
-                None,
-            )
-            .unwrap();
-        assert_eq!(rows.len(), 5);
+        let args = [
+            Value::from("2024-01-01"),
+            Value::from("2024-01-05"),
+            Value::from("1 day"),
+        ];
+        let values = series(&args, None).unwrap();
+        assert_eq!(values.len(), 5);
         // First and last should be timestamps
-        assert!(matches!(rows[0].1.get(0), Some(Value::Timestamp(_))));
-        assert!(matches!(rows[4].1.get(0), Some(Value::Timestamp(_))));
+        assert!(matches!(values[0], Value::Timestamp(_)));
+        assert!(matches!(values[4], Value::Timestamp(_)));
     }
 
     #[test]
     fn test_generate_series_timestamp_hours() {
-        let gs = GenerateSeriesFunction;
-        let rows = gs
-            .generate(
-                &[
-                    Value::from("2024-01-01 00:00:00"),
-                    Value::from("2024-01-01 06:00:00"),
-                    Value::from("2 hours"),
-                ],
-                None,
-            )
-            .unwrap();
-        assert_eq!(rows.len(), 4); // 00:00, 02:00, 04:00, 06:00
+        let args = [
+            Value::from("2024-01-01 00:00:00"),
+            Value::from("2024-01-01 06:00:00"),
+            Value::from("2 hours"),
+        ];
+        assert_eq!(series(&args, None).unwrap().len(), 4); // 00:00, 02:00, 04:00, 06:00
     }
 
     #[test]
     fn test_generate_series_timestamp_auto_step() {
-        let gs = GenerateSeriesFunction;
         // Without step, auto-detect 1 day
-        let rows = gs
-            .generate(
-                &[Value::from("2024-01-01"), Value::from("2024-01-03")],
-                None,
-            )
-            .unwrap();
-        assert_eq!(rows.len(), 3); // Jan 1, 2, 3
+        let args = [Value::from("2024-01-01"), Value::from("2024-01-03")];
+        assert_eq!(series(&args, None).unwrap().len(), 3); // Jan 1, 2, 3
     }
 
     #[test]
     fn test_generate_series_timestamp_descending() {
-        let gs = GenerateSeriesFunction;
-        let rows = gs
-            .generate(
-                &[
-                    Value::from("2024-01-05"),
-                    Value::from("2024-01-01"),
-                    Value::from("-1 day"),
-                ],
-                None,
-            )
-            .unwrap();
-        assert_eq!(rows.len(), 5);
+        let args = [
+            Value::from("2024-01-05"),
+            Value::from("2024-01-01"),
+            Value::from("-1 day"),
+        ];
+        assert_eq!(series(&args, None).unwrap().len(), 5);
     }
 }

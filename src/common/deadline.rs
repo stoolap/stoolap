@@ -74,7 +74,7 @@ pub enum DeadlineSite {
     SetOp,
     /// A recursive CTE's working rows, at each iteration
     RecursiveCte,
-    /// The rows a table-valued function made, once it returns them
+    /// The rows a table-valued function makes, as they are read
     Tvf,
     /// The rows an aggregation folds into groups and the groups it reads
     Aggregate,
