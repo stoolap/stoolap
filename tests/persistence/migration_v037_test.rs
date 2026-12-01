@@ -1518,3 +1518,57 @@ fn test_migration_v037_a_seal_takes_no_id_a_promoted_snapshot_volume_kept() {
     assert_eq!(query_i64(&db, rows), 100_001, "after reopening");
     db.close().unwrap();
 }
+
+/// The rows of the v0.3.7 fixture's tables, as its data integrity test reads them
+fn assert_v037_rows(db: &Database) {
+    assert_eq!(query_i64(db, "SELECT COUNT(*) FROM users"), 13);
+    assert_eq!(query_i64(db, "SELECT COUNT(*) FROM orders"), 22);
+    assert_eq!(query_i64(db, "SELECT COUNT(*) FROM products"), 11);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn test_migration_v037_a_crash_after_the_first_table_files_migrates_again() {
+    use stoolap::test_failpoints::{self, FailpointGuard};
+
+    let _failpoints = FailpointGuard::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_dir = tmp.path().join("db");
+    let image = tmp.path().join("image");
+    copy_v037db(&db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    test_failpoints::after_manifest_captured(move || copy_dir_recursive(&from, &to));
+    let db = Database::open(&format!("file://{}", db_dir.display())).unwrap();
+    db.close().unwrap();
+    assert!(image.join("snapshots").exists());
+
+    let db = Database::open(&format!("file://{}", image.display()))
+        .unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_v037_rows(&db);
+    assert!(
+        !image.join("snapshots").exists(),
+        "the migration left snapshots/"
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn test_migration_v037_a_table_whose_files_cannot_be_made_fails_the_open() {
+    use stoolap::test_failpoints::{self, FailpointGuard};
+
+    let _failpoints = FailpointGuard::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_dir = tmp.path().join("db");
+    copy_v037db(&db_dir);
+    let dsn = format!("file://{}", db_dir.display());
+
+    test_failpoints::fail_table_files_for(Some("orders"));
+    let first = Database::open(&dsn);
+    test_failpoints::fail_table_files_for(None);
+    assert!(first.is_err(), "the open went on without the table orders");
+    drop(first);
+    assert!(db_dir.join("snapshots").join("orders").exists());
+
+    let db = Database::open(&dsn).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_v037_rows(&db);
+}

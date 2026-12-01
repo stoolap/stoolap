@@ -1,0 +1,50 @@
+// Writes fixture published_before_manifests of tests/fixtures/table_ids
+// into the directory given as the only argument
+use std::path::Path;
+
+use stoolap::Database;
+
+fn run(db: &Database, statements: &[&str]) {
+    for sql in statements {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// The database files as they stand, as a crash would leave them
+fn crash_image(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            crash_image(&entry.path(), &target);
+        } else if entry.file_name() != "db.lock" {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn main() {
+    let out = std::path::PathBuf::from(std::env::args().nth(1).expect("output directory"));
+    let work = out.join("work");
+    let dir = work.join("published_before_manifests");
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.display()
+    ))
+    .unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+            "PRAGMA CHECKPOINT",
+            "INSERT INTO a SELECT value, value FROM generate_series(101, 150)",
+        ],
+    );
+    let to = out.join("published_before_manifests");
+    stoolap::test_failpoints::after_checkpoint_managers_taken(move || crash_image(&dir, &to));
+    run(&db, &["PRAGMA CHECKPOINT"]);
+    db.close().unwrap();
+    std::fs::remove_dir_all(&work).unwrap();
+}

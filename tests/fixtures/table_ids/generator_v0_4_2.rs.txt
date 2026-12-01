@@ -1,0 +1,81 @@
+// Writes fixture copies_among_rows of tests/fixtures/table_ids into the
+// directory given as the only argument: a checkpoint whose catalog copies
+// a concurrent writer's rows land between
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use stoolap::Database;
+
+/// The database files as they stand, as a crash would leave them
+fn crash_image(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            crash_image(&entry.path(), &target);
+        } else if entry.file_name() != "db.lock" {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The tables the checkpoint copies, table t<n> holding rows 1 to n % 7 + 1
+const TABLES: usize = 120;
+
+fn main() {
+    let out = std::path::PathBuf::from(std::env::args().nth(1).expect("output directory"));
+    let attempt = std::env::args().nth(2).unwrap_or_default();
+    let dir = out.join(format!("work{attempt}"));
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.display()
+    ))
+    .unwrap();
+    db.execute("CREATE TABLE w (id INTEGER PRIMARY KEY)", ()).unwrap();
+    for n in 0..TABLES {
+        db.execute(
+            &format!("CREATE TABLE t{n:03} (id INTEGER PRIMARY KEY, n INTEGER)"),
+            (),
+        )
+        .unwrap();
+        db.execute(
+            &format!(
+                "INSERT INTO t{n:03} SELECT value, value FROM generate_series(1, {})",
+                n % 7 + 1
+            ),
+            (),
+        )
+        .unwrap();
+    }
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let db = db.clone();
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut id = 0i64;
+            while !stop.load(Ordering::Acquire) {
+                id += 1;
+                db.execute(&format!("INSERT INTO w VALUES ({id})"), ()).unwrap();
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+        })
+    };
+    let meta = dir.join("wal").join("checkpoint.meta");
+    let before = std::fs::read(&meta).unwrap();
+    for _ in 0..200 {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        if std::fs::read(&meta).unwrap() != before {
+            break;
+        }
+    }
+    assert_ne!(std::fs::read(&meta).unwrap(), before, "no checkpoint cut the log");
+    crash_image(&dir, &out.join(format!("copies_among_rows{attempt}")));
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+    db.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -2576,7 +2576,7 @@ impl SegmentManager {
     /// had, and its empty manifest durable, with the directory's entry and
     /// the entry of `volumes/`, which an earlier attempt may have made
     /// without syncing: from then on a table whose record carries the id
-    /// has a manifest
+    /// has a manifest. A directory an attempt left without one is taken
     pub fn create_files(&self) -> Result<()> {
         let (Some(volume_dir), Some(table_dir)) = (self.volume_dir.as_ref(), self.table_dir())
         else {
@@ -2586,7 +2586,12 @@ impl SegmentManager {
             crate::core::Error::internal(format!("failed to {what} {}: {e}", path.display()))
         };
         std::fs::create_dir_all(volume_dir).map_err(|e| fail("create", volume_dir, e))?;
-        std::fs::create_dir(&table_dir).map_err(|e| fail("create", &table_dir, e))?;
+        match std::fs::create_dir(&table_dir) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && !table_dir.join("manifest.bin").try_exists()? => {}
+            created => created.map_err(|e| fail("create", &table_dir, e))?,
+        }
         self.persist_manifest_only()?;
         sync_dir(volume_dir).map_err(|e| fail("sync", volume_dir, e))?;
         if let Some(root) = volume_dir.parent() {

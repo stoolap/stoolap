@@ -342,7 +342,7 @@ fn tables_from_before_ids_move_to_id_directories_with_their_rows() {
 
     let dirs = table_dirs(dir.path());
     assert!(dirs.iter().all(|d| is_table_id(d)), "directories: {dirs:?}");
-    assert!(!dir.path().join("volumes/table_ids.bin").exists());
+    assert!(!dir.path().join("table_ids.bin").exists());
     let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
     assert_renamed_after_cut(&db);
 }
@@ -360,7 +360,7 @@ fn an_open_that_crashed_after_its_first_move_moves_the_rest_to_the_same_ids() {
     db.close().unwrap();
     let moved: Vec<String> = ["c", "d"].iter().map(|t| dir_of(&db_dir, t)).collect();
 
-    assert!(image.join("volumes/table_ids.bin").exists());
+    assert!(image.join("table_ids.bin").exists());
     let unmoved = table_dirs(&image);
     assert!(
         unmoved.iter().filter(|d| is_table_id(d)).count() == 1,
@@ -374,7 +374,7 @@ fn an_open_that_crashed_after_its_first_move_moves_the_rest_to_the_same_ids() {
         again, moved,
         "the second open moved the directories to other ids"
     );
-    assert!(!image.join("volumes/table_ids.bin").exists());
+    assert!(!image.join("table_ids.bin").exists());
 }
 
 #[test]
@@ -394,7 +394,7 @@ fn an_open_whose_checkpoint_cannot_cut_keeps_the_moves_until_it_can() {
         error.contains("'d'") && error.contains("could not cut"),
         "the error names neither the table nor the cut: {error}"
     );
-    assert!(volumes.join("table_ids.bin").exists());
+    assert!(dir.path().join("table_ids.bin").exists());
     let moved = dir_of(dir.path(), "d");
     assert!(is_table_id(&moved), "d's directory did not move: {moved}");
 
@@ -407,7 +407,7 @@ fn an_open_whose_checkpoint_cannot_cut_keeps_the_moves_until_it_can() {
     assert_renamed_after_cut(&db);
     db.close().unwrap();
     assert_eq!(dir_of(dir.path(), "d"), moved);
-    assert!(!volumes.join("table_ids.bin").exists());
+    assert!(!dir.path().join("table_ids.bin").exists());
 }
 
 #[test]
@@ -448,4 +448,71 @@ fn a_rename_whose_record_a_crash_lost_keeps_the_rows_under_the_old_name() {
     db.close().unwrap();
     assert!(is_table_id(&dir_of(dir.path(), "s")));
     assert!(!dir.path().join("volumes/t").exists());
+}
+
+fn open_fixture(name: &str, dir: &Path) -> Database {
+    fixture(name, dir);
+    Database::open(&dsn(dir)).unwrap_or_else(|e| panic!("{name}: the open failed: {e}"))
+}
+
+#[test]
+fn a_checkpoint_published_before_its_manifests_keeps_the_rows_they_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("published_before_manifests", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 150));
+}
+
+#[test]
+fn catalog_copies_written_among_rows_keep_each_tables_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("copies_among_rows", dir.path());
+    for n in 0..120i64 {
+        let rows_of = rows(&db, &format!("SELECT id, n FROM t{n:03} ORDER BY id"));
+        assert_eq!(rows_of, series(1, n % 7 + 1), "table t{n:03}");
+    }
+}
+
+#[test]
+fn a_second_rename_that_crashed_before_its_record_keeps_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("renamed_twice_crashed", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 100));
+}
+
+#[test]
+fn a_rename_that_crashed_into_a_dropped_name_keeps_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("crashed_rename_to_a_dropped_name", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM s ORDER BY id"), series(1, 100));
+}
+
+#[test]
+fn tables_named_like_the_binding_file_move_with_their_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("named_like_the_binding", dir.path());
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM \"table_ids.bin\" ORDER BY id"),
+        series(1, 30)
+    );
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM \"table_ids.tmp\" ORDER BY id"),
+        series(1, 20)
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_open_that_crashed_after_its_catalog_copies_gives_the_same_ids_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("renamed_after_cut", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_catalog_copies_written(move || crash_image(&from, &to));
+    let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    db.close().unwrap();
+    assert!(image.exists(), "the open wrote no catalog copies");
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_renamed_after_cut(&db);
 }

@@ -166,6 +166,18 @@ pub static MANIFEST_WRITE_FAIL: AtomicBool = AtomicBool::new(false);
 /// table directory was made
 pub static SNAPSHOT_VOLUME_COPY_FAIL: AtomicBool = AtomicBool::new(false);
 
+/// The table whose files a create or a load makes fail to be made
+static TABLE_FILES_FAIL: Mutex<Option<String>> = Mutex::new(None);
+
+/// Makes the files of table `name` fail to be made, or none with None
+pub fn fail_table_files_for(name: Option<&str>) {
+    *TABLE_FILES_FAIL.lock() = name.map(str::to_string);
+}
+
+pub(crate) fn table_files_fail(name: &str) -> bool {
+    TABLE_FILES_FAIL.lock().as_deref() == Some(name)
+}
+
 /// The n-th volume a column type change reads fails to read; zero leaves
 /// the reads alone
 pub static RETYPE_READS_BEFORE_FAIL: std::sync::atomic::AtomicUsize =
@@ -4266,6 +4278,7 @@ pub fn reset_all() {
     RETIRED_WAL_SYNC_FAIL.store(false, Release);
     MANIFEST_WRITE_FAIL.store(false, Release);
     SNAPSHOT_VOLUME_COPY_FAIL.store(false, Release);
+    fail_table_files_for(None);
     RETYPE_READS_BEFORE_FAIL.store(0, Release);
     SEAL_REGISTRATION_STALE_ROUNDS.store(0, Release);
     VERSION_ROOT_HOOK.with(|slot| *slot.borrow_mut() = None);

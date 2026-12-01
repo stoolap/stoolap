@@ -106,6 +106,52 @@ fn main() {
     crash_image(&left, &image.join("volumes/t"));
     db.close().unwrap();
 
+    let db = open(&work.join("renamed_twice_crashed"));
+    run(
+        &db,
+        &[
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+            "PRAGMA CHECKPOINT",
+            "ALTER TABLE a RENAME TO b",
+        ],
+    );
+    let from = work.join("renamed_twice_crashed");
+    let to = out.join("renamed_twice_crashed");
+    stoolap::test_failpoints::in_rename_after_the_move(move || crash_image(&from, &to));
+    run(&db, &["ALTER TABLE b RENAME TO c"]);
+    db.close().unwrap();
+
+    let db = open(&work.join("crashed_rename_to_a_dropped_name"));
+    run(
+        &db,
+        &[
+            "CREATE TABLE s (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO s SELECT value, value FROM generate_series(1, 100)",
+            "PRAGMA CHECKPOINT",
+            "CREATE TABLE x (id INTEGER PRIMARY KEY)",
+            "DROP TABLE x",
+        ],
+    );
+    let from = work.join("crashed_rename_to_a_dropped_name");
+    let to = out.join("crashed_rename_to_a_dropped_name");
+    stoolap::test_failpoints::in_rename_after_the_move(move || crash_image(&from, &to));
+    run(&db, &["ALTER TABLE s RENAME TO x"]);
+    db.close().unwrap();
+
+    let db = open(&out.join("named_like_the_binding"));
+    run(
+        &db,
+        &[
+            "CREATE TABLE \"table_ids.bin\" (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO \"table_ids.bin\" SELECT value, value FROM generate_series(1, 30)",
+            "CREATE TABLE \"table_ids.tmp\" (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO \"table_ids.tmp\" SELECT value, value FROM generate_series(1, 20)",
+            "PRAGMA CHECKPOINT",
+        ],
+    );
+    db.close().unwrap();
+
     std::fs::remove_dir_all(&work).unwrap();
     let _ = std::fs::remove_file(out.join("sealed_before_ids/db.lock"));
 }

@@ -1,12 +1,19 @@
-Databases written by a build from before table ids, read by
+Databases written by builds from before table ids, read by
 tests/persistence/table_identity_test.rs. The current build cannot write
 them: every table it creates gets an id and a directory named by the id,
 and an open moves the directories of older tables to ids.
 
-Generator: commit f2257625, program generator.rs.txt placed at
-examples/table_ids_fixture.rs and run as
+Generators: each program is placed at examples/table_ids_fixture.rs of a
+checkout of its build and run as
 
     cargo run --features test-failpoints --example table_ids_fixture -- <out>
+
+- generator.rs.txt, commit f2257625: fixtures 1 to 4 and 6 to 8.
+- generator_v0_5_1.rs.txt, release v0.5.1: fixture 5.
+- generator_v0_4_2.rs.txt, release v0.4.2, without the feature and with an
+  attempt number after <out>: fixture 9. Its writer thread races the
+  checkpoint, so it was run until the log held a row of a copied table
+  between two catalog copies; attempt 2 of a run did.
 
 db.lock files were left out. Every database is opened with
 checkpoint_interval=3600, so no background checkpoint runs.
@@ -31,3 +38,27 @@ checkpoint_interval=3600, so no background checkpoint runs.
    volumes/t/ was then put back as it was before the drop, as a drop whose
    file removal failed leaves it: the files of the dropped table, under the
    name the new table has.
+
+5. published_before_manifests: table a, rows 1 to 100 sealed by a
+   checkpoint, rows 101 to 150 inserted, and a crash image taken during a
+   second checkpoint of v0.5.1, after it published its boundary and before
+   it wrote any manifest: wal/checkpoint.meta is ahead of every manifest.
+
+6. renamed_twice_crashed: table a, rows 1 to 100 sealed by a checkpoint,
+   renamed to b, then the files as they stood when a rename of b to c had
+   moved the directory to volumes/c/ and written no record. The manifest
+   names a, the log b.
+
+7. crashed_rename_to_a_dropped_name: table s, rows 1 to 100 sealed by a
+   checkpoint, a table x created and dropped, then the files as they stood
+   when a rename of s to x had moved the directory to volumes/x/ and
+   written no record.
+
+8. named_like_the_binding: tables "table_ids.bin" (rows 1 to 30) and
+   "table_ids.tmp" (rows 1 to 20) sealed by a checkpoint, then closed.
+
+9. copies_among_rows: tables t000 to t119, table t<n> holding rows 1 to
+   n % 7 + 1, and a table w, sealed by a checkpoint; then a writer inserts
+   into w while checkpoints run, and a crash image is taken after one that
+   cut the log. Its catalog copies are written one by one after the cut, and
+   an insert into w lies between two of them.

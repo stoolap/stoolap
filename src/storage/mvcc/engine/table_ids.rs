@@ -12,19 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The directories of tables created before ids move to directories named
-//! by new ids at an open: which table each belongs to is read from the log
-//! first, and written down before the first move
+//! Tables created before ids take ids at an open: which table a directory
+//! named after a table belongs to is read from the log first, and every id
+//! given is written down before a move or a log record depends on it
 
 use super::{renamed_to, MVCCEngine, PersistenceManager, ALTER_RENAME_TABLE};
-use crate::common::{KeyMap, KeySet};
+use crate::common::KeyMap;
 use crate::core::{Error, Result};
 use crate::storage::mvcc::wal_manager::WALOperationType;
 use crate::storage::volume::manifest::{sync_dir, TableId, TableManifest};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// The file under `volumes/` that holds the binding until the log is cut
+/// The file in the database directory that holds the binding until the
+/// log is cut: outside `volumes/`, whose names tables took
 const BINDING_FILE: &str = "table_ids.bin";
 const BINDING_MAGIC: &[u8; 8] = b"STLTIDS1";
 
@@ -39,53 +40,62 @@ pub(super) struct NamedDir {
 }
 
 impl NamedDir {
-    /// Whether the directory may hold rows the log does not: only a cut
-    /// writes a boundary, and every row after the last one is in the log
-    fn holds_cut_rows(&self) -> bool {
-        self.checkpoint_lsn > 0
+    /// Whether the directory may hold rows the log does not: a cut writes
+    /// its boundary into every manifest before it truncates, so a
+    /// directory without one holds only rows the log still has. One whose
+    /// boundary lies before the log's first record held no live table at
+    /// the cut that truncated it
+    fn holds_rows_beyond(&self, log_start: u64) -> bool {
+        self.checkpoint_lsn > 0 && log_start <= self.checkpoint_lsn
     }
 }
 
-/// Whether the open must read the log for the owners of `named`: a
-/// directory a checkpoint wrote at or after the published boundary
-pub(super) fn needs_owners(named: &[NamedDir], published: Option<u64>) -> bool {
-    named
-        .iter()
-        .any(|dir| dir.holds_cut_rows() && published.is_none_or(|lsn| dir.checkpoint_lsn >= lsn))
+/// Whether the open must read the log for the owners of `named`, the log's
+/// records lying above `log_start`
+pub(super) fn needs_owners(named: &[NamedDir], log_start: u64) -> bool {
+    named.iter().any(|dir| dir.holds_rows_beyond(log_start))
 }
 
-/// A directory of a table from before ids and the id it moves to
-pub(super) struct BoundDir {
-    pub(super) dir: String,
-    /// The LSN of the record the replay creates the table at
-    pub(super) created_at: u64,
-    pub(super) id: TableId,
+/// Where a table from before ids comes from, keyed so a later open finds
+/// it again
+#[derive(Clone)]
+enum Source {
+    /// A directory named after it, moved to the id, and the LSN of the
+    /// record the replay creates the table at
+    Dir(String, u64),
+    /// No directory: the LSN of the record that creates it
+    Record(u64),
+    /// A snapshot of a database from before volumes, by table name
+    Snapshot(String),
 }
 
-/// Each directory a table from before ids moves out of, kept in
-/// `volumes/` from before the first move until a checkpoint carrying the
-/// ids has cut the log, so an open after a crash moves the rest the same way
-#[derive(Default)]
+/// The ids given to tables from before ids, kept from before the first
+/// move or record that depends on one until a checkpoint carrying the ids
+/// has cut the log, so an open after a crash gives the same ids
+#[derive(Clone, Default)]
 pub(super) struct Binding {
-    pub(super) dirs: Vec<BoundDir>,
+    tables: Vec<(Source, TableId)>,
 }
 
-/// A table the log names, from the record that creates it in the log read
+/// A table the log names, from the first record that does
 struct LoggedTable {
-    created_at: u64,
-    /// The boundary whose catalog copies created it, which it lived at
-    copied_at: Option<u64>,
+    /// The LSN of the record that created it, None for a table the log
+    /// names before any record creates it
+    created_at: Option<u64>,
+    /// The LSN of the first record that creates it, where a replay makes
+    /// its store
+    record: Option<u64>,
     dropped_at: Option<u64>,
-    /// Created by a record without an id
-    named: bool,
-    /// Each name it took, from the LSN it took it at
+    /// Created by a record without an id, None until a record says
+    before_ids: Option<bool>,
+    /// Each name it took, from the LSN it took it at; 0 for its name
+    /// before the log's records
     names: Vec<(u64, String)>,
 }
 
 impl LoggedTable {
-    fn alive_at(&self, lsn: u64) -> bool {
-        (self.created_at <= lsn || self.copied_at == Some(lsn))
-            && self.dropped_at.is_none_or(|dropped| dropped > lsn)
+    fn last_name(&self) -> &str {
+        &self.names[self.names.len() - 1].1
     }
 
     /// Whether it was called `name` at `lsn` or later
@@ -95,6 +105,16 @@ impl LoggedTable {
             .unwrap_or(0);
         self.names[from..].iter().any(|(_, n)| n == name)
     }
+
+    /// Whether it held `name` at some LSN in (`after`, `before`)
+    fn held_between(&self, name: &str, after: u64, before: u64) -> bool {
+        self.names.iter().enumerate().any(|(i, (from, n))| {
+            let until = (self.names.get(i + 1).map(|(at, _)| *at))
+                .or(self.dropped_at)
+                .unwrap_or(u64::MAX);
+            n == name && *from < before && until > after
+        })
+    }
 }
 
 fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
@@ -102,19 +122,68 @@ fn io_error(what: &str, path: &Path, e: std::io::Error) -> Error {
 }
 
 impl Binding {
-    fn path(vol_dir: &Path) -> PathBuf {
-        vol_dir.join(BINDING_FILE)
+    fn path(db_dir: &Path) -> PathBuf {
+        db_dir.join(BINDING_FILE)
     }
 
-    /// The id the table a record at `lsn` creates takes
+    pub(super) fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
+    /// The id of the table a record at `lsn` creates
     pub(super) fn id_created_at(&self, lsn: u64) -> Option<TableId> {
-        (self.dirs.iter())
-            .find(|bound| bound.created_at == lsn)
-            .map(|bound| bound.id)
+        self.tables.iter().find_map(|(source, id)| match source {
+            Source::Dir(_, at) | Source::Record(at) if *at == lsn => Some(*id),
+            _ => None,
+        })
     }
 
-    pub(super) fn read(vol_dir: &Path) -> Result<Option<Self>> {
-        let path = Self::path(vol_dir);
+    /// Whether id `id` was given to a record's table that had no directory
+    /// to move, whose rows are in the log while that record is
+    pub(super) fn holds_no_files(&self, id: TableId) -> bool {
+        (self.tables.iter())
+            .any(|(source, bound)| *bound == id && matches!(source, Source::Record(_)))
+    }
+
+    /// New ids for the tables whose snapshots `snapshot_dir` holds, by the
+    /// names of their directories
+    pub(super) fn for_snapshots(snapshot_dir: &Path) -> Self {
+        let tables = (std::fs::read_dir(snapshot_dir)
+            .into_iter()
+            .flatten()
+            .flatten())
+        .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            (Source::Snapshot(name), TableId::generate())
+        })
+        .collect();
+        Self { tables }
+    }
+
+    /// Whether it holds the ids of a snapshot migration
+    pub(super) fn has_snapshots(&self) -> bool {
+        (self.tables.iter()).any(|(source, _)| matches!(source, Source::Snapshot(_)))
+    }
+
+    /// The id of table `name` of a snapshot from before volumes
+    pub(super) fn id_of_snapshot(&self, name: &str) -> Option<TableId> {
+        self.tables.iter().find_map(|(source, id)| match source {
+            Source::Snapshot(table) if table == name => Some(*id),
+            _ => None,
+        })
+    }
+
+    pub(super) fn add_record(&mut self, lsn: u64, id: TableId) {
+        self.tables.push((Source::Record(lsn), id));
+    }
+
+    pub(super) fn add_snapshot(&mut self, name: &str, id: TableId) {
+        self.tables.push((Source::Snapshot(name.to_string()), id));
+    }
+
+    pub(super) fn read(db_dir: &Path) -> Result<Option<Self>> {
+        let path = Self::path(db_dir);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -122,14 +191,13 @@ impl Binding {
         };
         let corrupt = || {
             Error::internal(format!(
-                "{} is damaged: the tables it moves to id directories are not known \
+                "{} is damaged: the ids given to tables from before ids are not known \
                  (refusing to open)",
                 path.display()
             ))
         };
-        let (body, crc) = bytes
-            .split_at_checked(bytes.len().wrapping_sub(4))
-            .ok_or_else(corrupt)?;
+        let (body, crc) =
+            (bytes.split_at_checked(bytes.len().wrapping_sub(4))).ok_or_else(corrupt)?;
         let crc = u32::from_le_bytes(crc.try_into().map_err(|_| corrupt())?);
         if crc32fast::hash(body) != crc || !body.starts_with(BINDING_MAGIC) {
             return Err(corrupt());
@@ -141,64 +209,91 @@ impl Binding {
             Ok(field)
         };
         let count = u32::from_le_bytes(take(4)?.try_into().map_err(|_| corrupt())?);
-        let mut dirs = Vec::with_capacity(count as usize);
+        let mut tables = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let created_at = u64::from_le_bytes(take(8)?.try_into().map_err(|_| corrupt())?);
+            let kind = take(1)?[0];
             let bits = u128::from_le_bytes(take(16)?.try_into().map_err(|_| corrupt())?);
             let id = TableId::from_bits(bits).ok_or_else(corrupt)?;
-            let len = u16::from_le_bytes(take(2)?.try_into().map_err(|_| corrupt())?);
-            let dir = String::from_utf8(take(len as usize)?.to_vec()).map_err(|_| corrupt())?;
-            dirs.push(BoundDir {
-                dir,
-                created_at,
-                id,
-            });
+            let mut lsn = || -> Result<u64> {
+                Ok(u64::from_le_bytes(
+                    take(8)?.try_into().map_err(|_| corrupt())?,
+                ))
+            };
+            let source = match kind {
+                1 | 3 => {
+                    let created_at = if kind == 1 { lsn()? } else { 0 };
+                    let len = u16::from_le_bytes(take(2)?.try_into().map_err(|_| corrupt())?);
+                    let name =
+                        String::from_utf8(take(len as usize)?.to_vec()).map_err(|_| corrupt())?;
+                    match kind {
+                        1 => Source::Dir(name, created_at),
+                        _ => Source::Snapshot(name),
+                    }
+                }
+                2 => Source::Record(lsn()?),
+                _ => return Err(corrupt()),
+            };
+            tables.push((source, id));
         }
         if at != body.len() {
             return Err(corrupt());
         }
-        Ok(Some(Self { dirs }))
+        Ok(Some(Self { tables }))
     }
 
-    /// Writes the binding durably, its entry in `volumes/` included
-    pub(super) fn write(&self, vol_dir: &Path) -> Result<()> {
+    /// Writes the binding durably, its entry in the database directory
+    /// included
+    pub(super) fn write(&self, db_dir: &Path) -> Result<()> {
         let mut bytes = BINDING_MAGIC.to_vec();
-        bytes.extend_from_slice(&(self.dirs.len() as u32).to_le_bytes());
-        for bound in &self.dirs {
-            bytes.extend_from_slice(&bound.created_at.to_le_bytes());
-            bytes.extend_from_slice(&bound.id.to_bits().to_le_bytes());
-            bytes.extend_from_slice(&(bound.dir.len() as u16).to_le_bytes());
-            bytes.extend_from_slice(bound.dir.as_bytes());
+        bytes.extend_from_slice(&(self.tables.len() as u32).to_le_bytes());
+        for (source, id) in &self.tables {
+            let (kind, lsn, name) = match source {
+                Source::Dir(dir, at) => (1u8, Some(*at), Some(dir.as_str())),
+                Source::Record(at) => (2, Some(*at), None),
+                Source::Snapshot(table) => (3, None, Some(table.as_str())),
+            };
+            bytes.push(kind);
+            bytes.extend_from_slice(&id.to_bits().to_le_bytes());
+            if let Some(lsn) = lsn {
+                bytes.extend_from_slice(&lsn.to_le_bytes());
+            }
+            if let Some(name) = name {
+                bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                bytes.extend_from_slice(name.as_bytes());
+            }
         }
         bytes.extend_from_slice(&crc32fast::hash(&bytes).to_le_bytes());
-        let path = Self::path(vol_dir);
-        let tmp = path.with_extension("tmp");
+        let path = Self::path(db_dir);
+        let tmp = path.with_extension("bin.tmp");
         let mut file = std::fs::File::create(&tmp).map_err(|e| io_error("create", &tmp, e))?;
         file.write_all(&bytes)
             .and_then(|()| file.sync_all())
             .map_err(|e| io_error("write", &tmp, e))?;
         std::fs::rename(&tmp, &path).map_err(|e| io_error("rename", &tmp, e))?;
-        sync_dir(vol_dir).map_err(|e| io_error("sync", vol_dir, e))
+        sync_dir(db_dir).map_err(|e| io_error("sync", db_dir, e))
     }
 
-    /// Removes the binding once the log holds no record without an id
-    pub(super) fn remove(vol_dir: &Path) -> Result<()> {
-        let path = Self::path(vol_dir);
+    /// Removes the binding once the log holds no record that needs it
+    pub(super) fn remove(db_dir: &Path) -> Result<()> {
+        let path = Self::path(db_dir);
         match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(io_error("remove", &path, e));
             }
             _ => {}
         }
-        sync_dir(vol_dir).map_err(|e| io_error("sync", vol_dir, e))
+        sync_dir(db_dir).map_err(|e| io_error("sync", db_dir, e))
     }
 
     /// Moves each bound directory to its id's and writes the id into its
     /// manifest; a step a crash left done is found done
     pub(super) fn apply(&self, vol_dir: &Path) -> Result<()> {
-        for bound in &self.dirs {
-            let old = vol_dir.join(&bound.dir);
-            let new = vol_dir.join(bound.id.to_string());
+        for (source, id) in &self.tables {
+            let Source::Dir(dir, _) = source else {
+                continue;
+            };
+            let old = vol_dir.join(dir);
+            let new = vol_dir.join(id.to_string());
             match (old.try_exists()?, new.try_exists()?) {
                 (true, false) => {
                     std::fs::rename(&old, &new).map_err(|e| io_error("move", &old, e))?;
@@ -227,17 +322,17 @@ impl Binding {
             let path = new.join("manifest.bin");
             let mut stored = TableManifest::read_from_disk(&path)?;
             match stored.manifest.table_id {
-                Some(id) if id == bound.id => {}
-                Some(id) => {
+                Some(found) if found == *id => {}
+                Some(found) => {
                     return Err(Error::internal(format!(
                         "the manifest {} is of table id {}, not {} (refusing to open)",
                         path.display(),
-                        id,
-                        bound.id
+                        found,
+                        id
                     )));
                 }
                 None => {
-                    stored.manifest.table_id = Some(bound.id);
+                    stored.manifest.table_id = Some(*id);
                     let tombstones: KeyMap<i64, u64> = stored.tombstones.into_iter().collect();
                     stored.manifest.write_to_disk(&path, &tombstones)?;
                 }
@@ -247,114 +342,187 @@ impl Binding {
     }
 }
 
+/// The tables the log names and the index of each live one by name
+#[derive(Default)]
+struct Catalog {
+    tables: Vec<LoggedTable>,
+    live: KeyMap<String, usize>,
+}
+
+impl Catalog {
+    /// The live table called `name`; one the log has not created yet lived
+    /// before the log's records
+    fn named(&mut self, name: &str) -> usize {
+        if let Some(&at) = self.live.get(name) {
+            return at;
+        }
+        self.tables.push(LoggedTable {
+            created_at: None,
+            record: None,
+            dropped_at: None,
+            before_ids: None,
+            names: vec![(0, name.to_string())],
+        });
+        self.live.insert(name.to_string(), self.tables.len() - 1);
+        self.tables.len() - 1
+    }
+
+    /// Whether table `at` may have lived at `lsn`: created at or before it,
+    /// or by a record after it under a name no other table held since,
+    /// which a checkpoint's catalog copy is
+    fn may_live_at(&self, at: usize, lsn: u64) -> bool {
+        let table = &self.tables[at];
+        if table.dropped_at.is_some_and(|dropped| dropped <= lsn) {
+            return false;
+        }
+        match table.created_at {
+            Some(created) if created > lsn => {
+                let name = &table.names[0].1;
+                !(self.tables.iter().enumerate())
+                    .any(|(other, t)| other != at && t.held_between(name, lsn, created))
+            }
+            _ => true,
+        }
+    }
+}
+
 impl MVCCEngine {
     /// The table from before ids each directory of `named` belongs to, read
-    /// from the log the replay reads, from `from_lsn`, before any file moves.
-    /// A directory belongs to the table that lived at its manifest's
-    /// boundary, was called by its written name since, and is called by the
-    /// directory's name now, or kept the written name through a rename whose
-    /// record a crash lost to a name the log never gave a table
+    /// from the log the replay reads, records above `from_lsn`, before any
+    /// file moves; `log_start` is the LSN the log's oldest file follows.
+    /// A directory belongs to a table that may have lived at its manifest's
+    /// boundary and was called by the written name since
     pub(super) fn bind_named_dirs(
         &self,
         pm: &PersistenceManager,
         from_lsn: u64,
+        log_start: u64,
         named: &[NamedDir],
     ) -> Result<Binding> {
-        let boundaries: KeySet<u64> = (named.iter())
-            .filter(|dir| dir.holds_cut_rows())
-            .map(|dir| dir.checkpoint_lsn)
-            .collect();
-        let mut tables: Vec<LoggedTable> = Vec::new();
-        let mut live: KeyMap<String, usize> = KeyMap::default();
-        let mut copies: Option<u64> = None;
+        let mut log = Catalog::default();
         pm.replay_two_phase(from_lsn, |entry| {
-            if boundaries.contains(&entry.lsn.wrapping_sub(1)) {
-                copies = Some(entry.lsn - 1);
-            }
-            let copy = matches!(
-                entry.operation,
-                WALOperationType::CreateTable
-                    | WALOperationType::CreateIndex
-                    | WALOperationType::CreateView
-                    | WALOperationType::Commit
-            );
-            if !copy {
-                copies = None;
-            }
+            let name = entry.table_name.to_lowercase();
             match entry.operation {
                 WALOperationType::CreateTable => {
                     let (schema, table_id, _) = self.deserialize_schema(&entry.data)?;
                     let name = schema.table_name_lower;
-                    if !live.contains_key(&name) {
-                        live.insert(name.clone(), tables.len());
-                        tables.push(LoggedTable {
-                            created_at: entry.lsn,
-                            copied_at: copies,
-                            dropped_at: None,
-                            named: table_id.is_none(),
-                            names: vec![(entry.lsn, name)],
-                        });
+                    let before_ids = Some(table_id.is_none());
+                    match log.live.get(&name) {
+                        Some(&at) => {
+                            let table = &mut log.tables[at];
+                            table.before_ids.get_or_insert(table_id.is_none());
+                            table.record.get_or_insert(entry.lsn);
+                        }
+                        None => {
+                            log.live.insert(name.clone(), log.tables.len());
+                            log.tables.push(LoggedTable {
+                                created_at: Some(entry.lsn),
+                                record: Some(entry.lsn),
+                                dropped_at: None,
+                                before_ids,
+                                names: vec![(entry.lsn, name)],
+                            });
+                        }
                     }
                 }
                 WALOperationType::DropTable => {
-                    if let Some(at) = live.remove(&entry.table_name.to_lowercase()) {
-                        tables[at].dropped_at = Some(entry.lsn);
-                    }
+                    let at = log.named(&name);
+                    log.live.remove(&name);
+                    log.tables[at].dropped_at = Some(entry.lsn);
                 }
                 WALOperationType::AlterTable if entry.data.first() == Some(&ALTER_RENAME_TABLE) => {
                     let new = renamed_to(&entry.data).unwrap_or_default().to_lowercase();
-                    if !live.contains_key(&new)
-                        && let Some(at) = live.remove(&entry.table_name.to_lowercase())
-                    {
-                        tables[at].names.push((entry.lsn, new.clone()));
-                        live.insert(new, at);
+                    if !log.live.contains_key(&new) {
+                        let at = log.named(&name);
+                        log.live.remove(&name);
+                        log.tables[at].names.push((entry.lsn, new.clone()));
+                        log.live.insert(new, at);
                     }
+                }
+                WALOperationType::Insert
+                | WALOperationType::Update
+                | WALOperationType::Delete
+                | WALOperationType::TruncateTable
+                | WALOperationType::AlterTable
+                | WALOperationType::CreateIndex
+                | WALOperationType::DropIndex => {
+                    log.named(&name);
                 }
                 _ => {}
             }
             Ok(())
         })?;
 
-        let ever_called =
-            |name: &str| (tables.iter()).any(|table| table.names.iter().any(|(_, n)| n == name));
         let mut owned: KeyMap<usize, &NamedDir> = KeyMap::default();
         let mut binding = Binding::default();
-        for dir in named.iter().filter(|dir| dir.holds_cut_rows()) {
-            let lsn = dir.checkpoint_lsn;
-            let owner = (live.get(&dir.dir).copied())
-                .filter(|&at| tables[at].called_since(lsn, &dir.written))
-                .or_else(|| {
-                    (!ever_called(&dir.dir))
-                        .then(|| live.get(&dir.written).copied())
-                        .flatten()
-                })
-                .filter(|&at| tables[at].named && tables[at].alive_at(lsn));
-            let Some(at) = owner else {
+        for dir in named.iter().filter(|dir| dir.checkpoint_lsn > 0) {
+            if !dir.holds_rows_beyond(log_start) {
                 eprintln!(
                     "Warning: volumes/{} holds files of no table the log names (left in place)",
                     dir.dir
                 );
                 continue;
-            };
-            if let Some(other) = owned.insert(at, dir) {
-                let name = &tables[at].names[tables[at].names.len() - 1].1;
-                return Err(Error::internal(format!(
-                    "table '{}' has two directories, volumes/{} and volumes/{}, and which \
-                     holds its rows is not known (refusing to open; nothing was moved)",
-                    name, other.dir, dir.dir
-                )));
             }
-            binding.dirs.push(BoundDir {
-                dir: dir.dir.clone(),
-                created_at: tables[at].created_at,
-                id: TableId::generate(),
-            });
+            let lsn = dir.checkpoint_lsn;
+            // A rename whose record a crash lost moved the directory to a
+            // name no table holds now
+            let candidates: Vec<usize> = (0..log.tables.len())
+                .filter(|&at| {
+                    let table = &log.tables[at];
+                    let moved_away = table.dropped_at.is_none() && !log.live.contains_key(&dir.dir);
+                    table.before_ids != Some(false)
+                        && table.called_since(lsn, &dir.written)
+                        && (table.last_name() == dir.dir || moved_away)
+                        && log.may_live_at(at, lsn)
+                })
+                .collect();
+            let live: Vec<usize> = (candidates.iter().copied())
+                .filter(|&at| log.tables[at].dropped_at.is_none())
+                .collect();
+            match (live.as_slice(), candidates.len()) {
+                ([], _) => {
+                    eprintln!(
+                        "Warning: volumes/{} holds files of no live table (left in place)",
+                        dir.dir
+                    );
+                }
+                (&[at], 1) => {
+                    let Some(created_at) = log.tables[at].record else {
+                        return Err(Error::internal(format!(
+                            "table '{}' owns volumes/{} but no record in the log creates it \
+                             (refusing to open; nothing was moved)",
+                            log.tables[at].last_name(),
+                            dir.dir
+                        )));
+                    };
+                    if let Some(other) = owned.insert(at, dir) {
+                        return Err(Error::internal(format!(
+                            "table '{}' has two directories, volumes/{} and volumes/{}, and \
+                             which holds its rows is not known (refusing to open; nothing was \
+                             moved)",
+                            log.tables[at].last_name(),
+                            other.dir,
+                            dir.dir
+                        )));
+                    }
+                    let source = Source::Dir(dir.dir.clone(), created_at);
+                    binding.tables.push((source, TableId::generate()));
+                }
+                _ => {
+                    let names: Vec<&str> = (candidates.iter())
+                        .map(|&at| log.tables[at].last_name())
+                        .collect();
+                    return Err(Error::internal(format!(
+                        "volumes/{} may hold the rows of any of the tables {:?}, and which is \
+                         not known (refusing to open; nothing was moved)",
+                        dir.dir, names
+                    )));
+                }
+            }
         }
         Ok(binding)
     }
-}
 
-impl MVCCEngine {
     /// The error of an open whose checkpoint did not cut a log that holds
     /// tables from before ids, with what held each table back
     pub(super) fn uncut_migration(&self) -> Error {
@@ -379,8 +547,8 @@ impl MVCCEngine {
         }
         Error::internal(format!(
             "the log holds tables from before ids, and the checkpoint that records their \
-             ids could not cut it: {} (refusing to open; the moved directories, \
-             volumes/{} and the log are kept for the next open)",
+             ids could not cut it: {} (refusing to open; the moved directories, {} and \
+             the log are kept for the next open)",
             held.join("; "),
             BINDING_FILE
         ))

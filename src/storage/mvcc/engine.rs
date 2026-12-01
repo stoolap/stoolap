@@ -173,11 +173,23 @@ struct ReplayLog {
     /// The ids CreateTable records carried whose manifest the open did not
     /// find, though the table's files are made with it before its record
     lost: KeySet<crate::storage::volume::manifest::TableId>,
-    /// The ids the directories of tables from before ids moved to, by the
-    /// LSN of the record that creates each table
+    /// The ids given to tables from before ids
     binding: table_ids::Binding,
     /// Whether a record from before ids created a table
     before_ids: bool,
+    /// Each new id a record from before ids took, by the record's LSN
+    created: Vec<(u64, crate::storage::volume::manifest::TableId)>,
+}
+
+/// What a replay leaves for the rest of the open
+#[derive(Default)]
+struct Replayed {
+    /// The log held catalog records only, none left unapplied
+    settled: bool,
+    /// A record from before ids created a table
+    before_ids: bool,
+    /// Each new id a record from before ids took, by the record's LSN
+    created: Vec<(u64, crate::storage::volume::manifest::TableId)>,
 }
 
 /// A table's name as a log record spells it, its store and its segment manager
@@ -1459,19 +1471,24 @@ fn remove_dropped_table_files(
     Ok(())
 }
 
-/// The manager of table `table_name` created now, with a new id, whose
+/// The manager of table `table_name` created now, with id `table_id`, whose
 /// directory and empty manifest are durable before any record names the
 /// table; None when the engine keeps no files
 fn create_table_files(
     persistence: &Option<PersistenceManager>,
     table_name: &str,
+    table_id: crate::storage::volume::manifest::TableId,
 ) -> Result<Option<Arc<crate::storage::volume::manifest::SegmentManager>>> {
     let Some(pm) = persistence.as_ref().filter(|pm| pm.is_enabled()) else {
         return Ok(None);
     };
+    #[cfg(feature = "test-failpoints")]
+    if crate::test_failpoints::table_files_fail(table_name) {
+        return Err(Error::internal("failpoint: table files failed"));
+    }
     let mgr = crate::storage::volume::manifest::SegmentManager::with_id(
         table_name,
-        crate::storage::volume::manifest::TableId::generate(),
+        table_id,
         Some(pm.path().join("volumes")),
     );
     mgr.create_files()?;
@@ -1666,31 +1683,66 @@ impl MVCCEngine {
             let mut named = Vec::new();
             let mut volume_lsn =
                 self.load_manifests_from_volumes(&mut log.unclaimed, &mut named)?;
-            // The directories of tables from before ids move to directories
-            // named by ids, as bound before the first move
             let vol_dir = pm.path().join("volumes");
-            let mut binding = table_ids::Binding::read(&vol_dir)?;
-            let published = crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
-                &pm.path().join("wal").join("checkpoint.meta"),
+
+            // Legacy snapshots: a database from before volumes whose
+            // migration has not cut the log, so no manifest holds a boundary.
+            // Its binding, written before the migration makes a file, tells
+            // the files an interrupted one made, which go. Backups PRAGMA
+            // SNAPSHOT wrote are not one
+            let mut binding = table_ids::Binding::read(pm.path())?;
+            let cut_before = (log.unclaimed.values()).any(|mgr| mgr.manifest().checkpoint_lsn > 0)
+                || named.iter().any(|dir| dir.checkpoint_lsn > 0);
+            let has_legacy_snapshots = !cut_before
+                && (volume_lsn.is_none() || binding.as_ref().is_some_and(|b| b.has_snapshots()))
+                && snapshot_dir.exists()
+                && !super::snapshot::holds_backups(&snapshot_dir)
+                && std::fs::read_dir(&snapshot_dir)
+                    .ok()
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .any(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
+                    })
+                    .unwrap_or(false);
+            if has_legacy_snapshots {
+                if binding.is_none() {
+                    let ids = table_ids::Binding::for_snapshots(&snapshot_dir);
+                    ids.write(pm.path())?;
+                    binding = Some(ids);
+                }
+                if volume_lsn.is_some() {
+                    remove_migration_volumes(&vol_dir);
+                    log.unclaimed.clear();
+                    named.clear();
+                    volume_lsn = None;
+                }
+            }
+
+            // Tables from before ids take ids as bound before a directory
+            // moves or a record carries one
+            let log_start = crate::storage::mvcc::wal_manager::WALManager::first_lsn_named(
+                &pm.path().join("wal"),
             );
             if binding.is_none()
                 && let Some(from_lsn) = volume_lsn
-                && table_ids::needs_owners(&named, published.ok().map(|meta| meta.lsn))
+                && table_ids::needs_owners(&named, log_start)
             {
-                let resolved = self.bind_named_dirs(pm, from_lsn, &named)?;
-                if !resolved.dirs.is_empty() {
-                    resolved.write(&vol_dir)?;
+                let resolved = self.bind_named_dirs(pm, from_lsn, log_start, &named)?;
+                if !resolved.is_empty() {
+                    resolved.write(pm.path())?;
                     binding = Some(resolved);
                 }
             }
             let bound = binding.is_some();
-            if let Some(binding) = binding {
+            let mut binding = binding.unwrap_or_default();
+            if bound {
                 binding.apply(&vol_dir)?;
                 log.unclaimed.clear();
                 named.clear();
                 volume_lsn = self.load_manifests_from_volumes(&mut log.unclaimed, &mut named)?;
-                log.binding = binding;
             }
+            log.binding = binding.clone();
             // New volume ids start above every id an earlier run used, in
             // a file's name or a manifest's count, whatever the clock reads
             {
@@ -1716,21 +1768,8 @@ impl MVCCEngine {
                 self.ddl.changed_all(persisted + 1);
             }
 
-            // Legacy snapshots: a database from before volumes, with no
-            // manifest yet. Backups PRAGMA SNAPSHOT wrote are not one
-            let has_legacy_snapshots = volume_lsn.is_none()
-                && snapshot_dir.exists()
-                && !super::snapshot::holds_backups(&snapshot_dir)
-                && std::fs::read_dir(&snapshot_dir)
-                    .ok()
-                    .map(|entries| {
-                        entries
-                            .flatten()
-                            .any(|e| e.file_type().map(|ft| ft.is_dir()).unwrap_or(false))
-                    })
-                    .unwrap_or(false);
-
             let mut unreadable = Vec::new();
+            let mut snapshot_ids = Vec::new();
             let replay_from_lsn = if let Some(lsn) = volume_lsn {
                 // New path: load manifests + volumes BEFORE WAL replay.
                 // Volumes must be loaded so is_row_id_in_volume() can check
@@ -1739,13 +1778,18 @@ impl MVCCEngine {
                 lsn
             } else if has_legacy_snapshots {
                 // Legacy path: load snapshots (creates schemas + version stores)
-                match self.load_snapshots() {
+                let lsn = match self.load_snapshots(&binding) {
                     Ok(lsn) => lsn,
                     Err(e) => {
-                        remove_migration_volumes(&pm.path().join("volumes"));
+                        remove_migration_volumes(&vol_dir);
                         return Err(e);
                     }
-                }
+                };
+                snapshot_ids = (self.segment_managers.read().iter())
+                    .filter(|(name, _)| binding.id_of_snapshot(name).is_none())
+                    .filter_map(|(name, mgr)| Some((name.clone(), mgr.table_id()?)))
+                    .collect();
+                lsn
             } else {
                 0
             };
@@ -1755,8 +1799,24 @@ impl MVCCEngine {
 
             // Replay WAL entries after the checkpoint/snapshot LSN
             // A log of catalog records only adds nothing the files lack
-            let (settled, before_ids) = self.replay_wal(replay_from_lsn, log)?;
-            if settled && !has_legacy_snapshots && !before_ids {
+            let replayed = self.replay_wal(replay_from_lsn, log)?;
+            // Each id a record or a snapshot from before ids took is bound
+            // before a catalog copy carries it, so a later open gives it again
+            let mut grew = false;
+            for (lsn, id) in replayed.created {
+                binding.add_record(lsn, id);
+                grew = true;
+            }
+            for (name, id) in snapshot_ids {
+                binding.add_snapshot(&name, id);
+                grew = true;
+            }
+            if grew {
+                binding.write(pm.path())?;
+            }
+            let bound = bound || grew;
+            let before_ids = replayed.before_ids;
+            if replayed.settled && !has_legacy_snapshots && !before_ids {
                 let counters = (self.version_stores.read().values())
                     .map(|store| (Arc::downgrade(store), store.get_auto_increment_counter()))
                     .collect();
@@ -1857,7 +1917,7 @@ impl MVCCEngine {
                     }
                 }
                 if bound {
-                    table_ids::Binding::remove(&vol_dir)?;
+                    table_ids::Binding::remove(pm.path())?;
                 }
                 self.loading_from_disk.store(true, Ordering::Release);
             }
@@ -2040,7 +2100,7 @@ impl MVCCEngine {
     /// Load table snapshots from disk for faster recovery
     ///
     /// Returns the LSN of the snapshot (or 0 if no snapshots found)
-    fn load_snapshots(&self) -> Result<u64> {
+    fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<u64> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
             _ => return Ok(0),
@@ -2090,9 +2150,9 @@ impl MVCCEngine {
                 let use_volume = has_vol || file_size > 16 * 1024 * 1024;
 
                 let load_result = if use_volume {
-                    self.load_table_snapshot_as_volume(&table_name, snapshot_path)?
+                    self.load_table_snapshot_as_volume(&table_name, snapshot_path, ids)?
                 } else {
-                    self.load_table_snapshot(&table_name, snapshot_path)
+                    self.load_table_snapshot(&table_name, snapshot_path, ids)?
                 };
                 match load_result {
                     Ok(source_lsn) => {
@@ -2174,15 +2234,21 @@ impl MVCCEngine {
         snapshots
     }
 
-    /// Load a single table's snapshot from disk, as a table with a new id
-    /// and its files.
-    /// Returns the source_lsn from the snapshot header (0 if v2 format or not available)
+    /// Load a single table's snapshot from disk, as a table with the id
+    /// `ids` bound to it, or a new one, and its files. Returns the
+    /// source_lsn from the snapshot header (0 if v2 format or not
+    /// available); the inner error is a snapshot that cannot be read, so an
+    /// older one may be tried, the outer one files that cannot be made
     fn load_table_snapshot(
         &self,
         _table_name: &str,
         snapshot_path: &std::path::Path,
-    ) -> Result<u64> {
-        let mut reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
+        ids: &table_ids::Binding,
+    ) -> Result<Result<u64>> {
+        let mut reader = match super::snapshot::SnapshotReader::open(snapshot_path) {
+            Ok(reader) => reader,
+            Err(e) => return Ok(Err(e)),
+        };
 
         // Get the source LSN from the snapshot header (v3+ format)
         let source_lsn = reader.source_lsn();
@@ -2202,16 +2268,18 @@ impl MVCCEngine {
         register_pk_index(&schema, &version_store);
 
         // Load all rows from the snapshot
-        reader.for_each(|row_id, mut version| {
+        if let Err(e) = reader.for_each(|row_id, mut version| {
             // Snapshot versions have txn_id = -1, we need to use the recovery txn_id
             version.txn_id = super::RECOVERY_TRANSACTION_ID;
 
             // Apply to version store
             version_store.apply_recovered_version(row_id, version);
             true
-        })?;
+        }) {
+            return Ok(Err(e));
+        }
 
-        self.create_restored_table_files(&table_name_lower)?;
+        self.create_restored_table_files(&table_name_lower, ids)?;
         // Store the schema and version store
         {
             let mut schemas = self.schemas.write();
@@ -2222,7 +2290,7 @@ impl MVCCEngine {
             stores.insert(table_name_lower, version_store);
         }
 
-        Ok(source_lsn)
+        Ok(Ok(source_lsn))
     }
 
     /// Loads a table's snapshot as a volume, the `.vol` beside it or one
@@ -2230,11 +2298,12 @@ impl MVCCEngine {
     /// The inner error is a snapshot or file that cannot be read, so an
     /// older snapshot may be tried; the outer one, writing or promoting
     /// the volume, fails the caller, which would otherwise lose the table.
-    /// It takes a new id and its files
+    /// It takes the id `ids` bound to it, or a new one, and its files
     fn load_table_snapshot_as_volume(
         &self,
         _table_name: &str,
         snapshot_path: &std::path::Path,
+        ids: &table_ids::Binding,
     ) -> Result<Result<u64>> {
         // Derive the volume file path from the snapshot path:
         // snapshot-20260314-001020.947.bin → snapshot-20260314-001020.947.vol
@@ -2265,7 +2334,7 @@ impl MVCCEngine {
             ));
             register_pk_index(&schema, &version_store);
 
-            self.create_restored_table_files(&table_name_lower)?;
+            self.create_restored_table_files(&table_name_lower, ids)?;
             // Store schema and version store
             {
                 let mut schemas = self.schemas.write();
@@ -2335,7 +2404,7 @@ impl MVCCEngine {
         let vol_row_count = volume.meta.row_count;
         drop(volume);
 
-        self.create_restored_table_files(&table_name_lower)?;
+        self.create_restored_table_files(&table_name_lower, ids)?;
         // Store schema and empty version store
         {
             let mut schemas = self.schemas.write();
@@ -2353,10 +2422,17 @@ impl MVCCEngine {
         Ok(Ok(source_lsn))
     }
 
-    /// Gives table `table_name`, which a restore loads, a new id, with its
+    /// Gives table `table_name`, which a restore or a snapshot from before
+    /// volumes loads, the id `ids` bound to it or a new one, with its
     /// directory and empty manifest
-    fn create_restored_table_files(&self, table_name: &str) -> Result<()> {
-        if let Some(mgr) = create_table_files(&self.persistence, table_name)? {
+    fn create_restored_table_files(
+        &self,
+        table_name: &str,
+        ids: &table_ids::Binding,
+    ) -> Result<()> {
+        let table_id = (ids.id_of_snapshot(table_name))
+            .unwrap_or_else(crate::storage::volume::manifest::TableId::generate);
+        if let Some(mgr) = create_table_files(&self.persistence, table_name, table_id)? {
             self.segment_managers
                 .write()
                 .insert(table_name.to_string(), mgr);
@@ -2505,13 +2581,12 @@ impl MVCCEngine {
     /// - Phase 2: Apply only entries from committed transactions
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
-    /// Returns whether the log held catalog records only, none left unapplied,
-    /// and whether a record from before ids created a table.
+    /// Returns what the open needs of it once the log is read.
     /// `log` holds the managers the open loaded from directories of table ids
-    fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<(bool, bool)> {
+    fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<Replayed> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok((false, false)),
+            _ => return Ok(Replayed::default()),
         };
 
         // Use two-phase recovery for crash consistency
@@ -2568,7 +2643,11 @@ impl MVCCEngine {
                 // This is O(N + M) instead of O(N * M) when populating each index separately
                 self.populate_all_indexes();
 
-                Ok((!log.changed && info.skipped_entries == 0, log.before_ids))
+                Ok(Replayed {
+                    settled: !log.changed && info.skipped_entries == 0,
+                    before_ids: log.before_ids,
+                    created: log.created,
+                })
             }
             Err(e) => Err(e),
         }
@@ -2864,21 +2943,34 @@ impl MVCCEngine {
                 if let Some(counter) = auto_increment {
                     version_store.set_auto_increment_counter(counter);
                 }
-                // A table from before ids takes the id the open bound its
-                // files to, or a new one with new files
-                let table_id = table_id.or_else(|| {
-                    log.before_ids = true;
-                    log.binding.id_created_at(entry.lsn)
-                });
-                match table_id {
-                    Some(table_id) => self.claim_table_files(log, &table_name, table_id),
+                // A table from before ids takes the id bound to its record,
+                // or a new one with new files, bound once the log is read.
+                // Its record still in the log, so are its rows
+                let (table_id, remake) = match table_id {
+                    Some(table_id) => (Some(table_id), false),
                     None => {
+                        log.before_ids = true;
+                        let bound = log.binding.id_created_at(entry.lsn);
+                        (
+                            bound,
+                            bound.is_some_and(|id| log.binding.holds_no_files(id)),
+                        )
+                    }
+                };
+                match table_id {
+                    Some(table_id) => self
+                        .claim_table_files(log, &table_name, table_id, remake)
+                        .map_err(fail)?,
+                    None => {
+                        let table_id = crate::storage::volume::manifest::TableId::generate();
                         if let Some(mgr) =
-                            create_table_files(&self.persistence, &table_name).map_err(fail)?
+                            create_table_files(&self.persistence, &table_name, table_id)
+                                .map_err(fail)?
                         {
                             self.segment_managers
                                 .write()
                                 .insert(table_name.clone(), mgr);
+                            log.created.push((entry.lsn, table_id));
                         }
                     }
                 }
@@ -3130,27 +3222,38 @@ impl MVCCEngine {
     }
 
     /// Gives table `table_name`, created with id `table_id` by the record
-    /// replayed, the manager the open loaded from the id's directory; one
-    /// the open did not find is noted lost, and the table gets an empty one
+    /// replayed, the manager the open loaded from the id's directory. One
+    /// the open did not find is made again when `remake`, the table's rows
+    /// being all in the log, else noted lost, the table getting an empty one
     fn claim_table_files(
         &self,
         log: &mut ReplayLog,
         table_name: &str,
         table_id: crate::storage::volume::manifest::TableId,
-    ) {
-        let mgr = log.unclaimed.remove(&table_id).unwrap_or_else(|| {
-            log.lost.insert(table_id);
-            let vol_dir = (self.persistence.as_ref().as_ref()).map(|pm| pm.path().join("volumes"));
-            Arc::new(crate::storage::volume::manifest::SegmentManager::with_id(
-                table_name, table_id, vol_dir,
-            ))
-        });
+        remake: bool,
+    ) -> Result<()> {
+        let mgr = match log.unclaimed.remove(&table_id) {
+            Some(mgr) => mgr,
+            None if remake => match create_table_files(&self.persistence, table_name, table_id)? {
+                Some(mgr) => mgr,
+                None => return Ok(()),
+            },
+            None => {
+                log.lost.insert(table_id);
+                let vol_dir =
+                    (self.persistence.as_ref().as_ref()).map(|pm| pm.path().join("volumes"));
+                Arc::new(crate::storage::volume::manifest::SegmentManager::with_id(
+                    table_name, table_id, vol_dir,
+                ))
+            }
+        };
         if mgr.table_name().as_str() != table_name {
             mgr.rename(table_name);
         }
         self.segment_managers
             .write()
             .insert(table_name.to_string(), mgr);
+        Ok(())
     }
 
     /// Deserialize a schema from binary format (WAL format), with the table
@@ -4299,7 +4402,11 @@ impl MVCCEngine {
         if self.schemas.read().contains_key(&table_name) {
             return Err(Error::TableAlreadyExists(table_name.to_string()));
         }
-        let mgr = create_table_files(&self.persistence, &table_name)?;
+        let mgr = create_table_files(
+            &self.persistence,
+            &table_name,
+            crate::storage::volume::manifest::TableId::generate(),
+        )?;
         write_catalog_trailer(
             &mut schema_data,
             mgr.as_ref().and_then(|m| m.table_id()),
@@ -6922,10 +7029,11 @@ impl MVCCEngine {
             let use_volume = vol_path.exists() || file_size > 16 * 1024 * 1024;
 
             let load_result = if use_volume {
-                self.load_table_snapshot_as_volume(table_name, snapshot_path)
+                self.load_table_snapshot_as_volume(table_name, snapshot_path, &Default::default())
                     .and_then(|loaded| loaded)
             } else {
-                self.load_table_snapshot(table_name, snapshot_path)
+                self.load_table_snapshot(table_name, snapshot_path, &Default::default())
+                    .and_then(|loaded| loaded)
             };
             #[cfg(feature = "test-failpoints")]
             let load_result = match crate::test_failpoints::restore_load_fails() {
@@ -11138,7 +11246,11 @@ impl TransactionEngineOperations for EngineOperations {
         if self.schemas().read().contains_key(&table_name) {
             return Err(Error::TableAlreadyExists(table_name.to_string()));
         }
-        let mgr = create_table_files(self.persistence(), &table_name)?;
+        let mgr = create_table_files(
+            self.persistence(),
+            &table_name,
+            crate::storage::volume::manifest::TableId::generate(),
+        )?;
         write_catalog_trailer(
             &mut schema_data,
             mgr.as_ref().and_then(|m| m.table_id()),
