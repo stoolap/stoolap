@@ -918,3 +918,121 @@ fn the_snapshots_of_a_published_cut_stay_while_a_manifest_does_not_read() {
         "the snapshots went before the volumes were found"
     );
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_restore_that_crashed_after_its_checkpoint_was_published_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO a VALUES (1, 1), (2, 2)",
+        "PRAGMA SNAPSHOT",
+        "CREATE VIEW v AS SELECT id FROM a",
+        "INSERT INTO a VALUES (3, 3)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_published(move || crash_image(&from, &to));
+    db.restore_snapshot(None).unwrap();
+    assert!(image.exists(), "the restore published no checkpoint");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 2));
+    assert!(
+        db.query("SELECT COUNT(*) FROM v", ()).is_err(),
+        "a view from after the backup came back"
+    );
+}
+
+#[test]
+fn a_table_whose_manifest_a_first_checkpoint_did_not_reach_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("manifests_cut_short", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM b ORDER BY id"),
+        series(1, 50),
+        "after reopening"
+    );
+}
+
+#[test]
+fn an_index_whose_copy_a_checkpoint_did_not_reach_still_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("index_copy_cut_short", dir.path());
+    db.execute("INSERT INTO b VALUES (1, 5)", ()).unwrap();
+    assert!(
+        db.execute("INSERT INTO b VALUES (2, 5)", ()).is_err(),
+        "the unique index is gone"
+    );
+}
+
+#[test]
+fn a_first_snapshot_s_table_the_log_does_not_create_is_read_from_its_file() {
+    for cut_short in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        fixture("recordless_table_beside_a_logged_one", dir.path());
+        if cut_short {
+            // The crash came before b's snapshot was renamed into place
+            for entry in std::fs::read_dir(dir.path().join("snapshots/b")).unwrap() {
+                let path = entry.unwrap().path();
+                std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
+            }
+        }
+        let db = Database::open(&dsn(dir.path()))
+            .unwrap_or_else(|e| panic!("cut short {cut_short}: the open failed: {e}"));
+        assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+        assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
+        let indexes: Vec<String> = db
+            .query("SHOW INDEXES FROM a", ())
+            .unwrap()
+            .map(|row| row.unwrap().get(1).unwrap())
+            .collect();
+        assert!(indexes.iter().any(|name| name == "a_n"), "{indexes:?}");
+    }
+}
+
+#[test]
+fn a_first_snapshot_s_table_is_not_the_dropped_table_of_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("recordless_table_after_a_dropped_one", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), vec![(7, 70)]);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_binding_beside_an_unreadable_checkpoint_boundary_refuses_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = migrated_until_the_drop_was_cut(dir.path());
+    let meta = image.join("wal/checkpoint.meta");
+    let mut bytes = std::fs::read(&meta).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&meta, &bytes).unwrap();
+    let before = tree(&image);
+
+    assert!(
+        Database::open(&dsn(&image)).is_err(),
+        "the open took the published cut for none"
+    );
+    assert_eq!(tree(&image), before, "the refused open changed files");
+}
+
+#[test]
+fn rows_sealed_without_a_boundary_beside_a_retyped_and_dropped_table_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = series(1, 100);
+    expected.push((1000, 1000));
+    let db = open_fixture("retyped_then_dropped_beside_unbounded", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), expected);
+    assert!(db.query("SELECT COUNT(*) FROM t", ()).is_err());
+}

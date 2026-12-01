@@ -180,6 +180,9 @@ struct ReplayLog {
     before_ids: bool,
     /// Each new id a record from before ids took, by the record's LSN
     created: Vec<(u64, crate::storage::volume::manifest::TableId)>,
+    /// For a table read from a first snapshot's file, the LSN up to which
+    /// the records of its name are of earlier tables
+    earlier: KeyMap<String, u64>,
 }
 
 /// What a replay leaves for the rest of the open
@@ -1697,10 +1700,23 @@ impl MVCCEngine {
             // again, and removes the files an interrupted one made. Backups
             // PRAGMA SNAPSHOT wrote are not one
             let mut binding = table_ids::Binding::read(pm.path())?;
-            let published = crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
-                &pm.path().join("wal").join("checkpoint.meta"),
-            )
-            .map_or(0, |meta| meta.lsn);
+            let meta_path = pm.path().join("wal").join("checkpoint.meta");
+            let published =
+                match crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
+                    &meta_path,
+                ) {
+                    Ok(meta) => meta.lsn,
+                    // Whether the cut of the binding's ids was published is not known
+                    Err(e) if binding.is_some() && meta_path.exists() => {
+                        return Err(Error::internal(format!(
+                            "failed to read {}: {e}, and {} holds ids from before a cut it \
+                             may have published (refusing to open)",
+                            meta_path.display(),
+                            table_ids::BINDING_FILE
+                        )));
+                    }
+                    Err(_) => 0,
+                };
 
             // Volume recovery takes priority over snapshot backup files.
             let mut log = ReplayLog::default();
@@ -1750,13 +1766,12 @@ impl MVCCEngine {
                     volume_lsn = None;
                 }
             }
-            // The points a replay may start after: published boundaries,
-            // which catalog copies follow
+            // The boundaries manifests hold: each was written after the
+            // catalog copies of its checkpoint
             let boundaries = |log: &ReplayLog, named: &[table_ids::NamedDir]| -> Vec<u64> {
                 (log.unclaimed.values())
                     .map(|mgr| mgr.manifest().checkpoint_lsn)
                     .chain(named.iter().map(|dir| dir.checkpoint_lsn))
-                    .chain([published])
                     .filter(|&lsn| lsn > 0)
                     .collect()
             };
@@ -1771,8 +1786,9 @@ impl MVCCEngine {
                 && let Some(lsn) = volume_lsn
                 && table_ids::needs_owners(&named, log_start)
             {
+                let confirmed = boundaries(&log, &named);
                 let from =
-                    self.replay_covering(pm, &named, &boundaries(&log, &named), lsn, log_start)?;
+                    self.replay_covering(pm, &named, &confirmed, published, lsn, log_start)?;
                 let mut resolved = self.bind_named_dirs(pm, from, log_start, &named)?;
                 if !resolved.is_empty() {
                     resolved.set_replay_from(from);
@@ -1819,28 +1835,34 @@ impl MVCCEngine {
             let replay_from_lsn = if has_legacy_snapshots {
                 // A first snapshot without its metadata cut nothing from the
                 // log and may lack the catalog records that follow one: the
-                // log alone is replayed, the snapshot files left unread
+                // whole log is replayed, and a table it creates is not loaded
                 let uncommitted = read_snapshot_lsn(&snapshot_dir) == 0
                     && crate::storage::mvcc::wal_manager::WALManager::holds_log_from_start(
                         &pm.path().join("wal"),
-                    )
-                    && self.log_creates(pm, &table_ids::snapshot_tables(&snapshot_dir)?)?;
+                    );
+                let plan = if uncommitted {
+                    let tables = table_ids::snapshot_tables(&snapshot_dir)?;
+                    self.plan_uncommitted_snapshot(pm, &tables)?
+                } else {
+                    table_ids::SnapshotPlan::default()
+                };
+                // Legacy path: load snapshots (creates schemas + version stores)
+                let lsn = match self.load_snapshots(&binding, &plan.from_log) {
+                    Ok(lsn) => lsn,
+                    Err(e) => {
+                        // The binding makes the next open remove them if this cannot
+                        let _ = remove_migration_volumes(&vol_dir);
+                        return Err(e);
+                    }
+                };
+                snapshot_ids = (self.segment_managers.read().iter())
+                    .filter(|(name, _)| binding.id_of_snapshot(name).is_none())
+                    .filter_map(|(name, mgr)| Some((name.clone(), mgr.table_id()?)))
+                    .collect();
+                log.earlier = plan.earlier;
                 if uncommitted {
                     0
                 } else {
-                    // Legacy path: load snapshots (creates schemas + version stores)
-                    let lsn = match self.load_snapshots(&binding) {
-                        Ok(lsn) => lsn,
-                        Err(e) => {
-                            // The binding makes the next open remove them if this cannot
-                            let _ = remove_migration_volumes(&vol_dir);
-                            return Err(e);
-                        }
-                    };
-                    snapshot_ids = (self.segment_managers.read().iter())
-                        .filter(|(name, _)| binding.id_of_snapshot(name).is_none())
-                        .filter_map(|(name, mgr)| Some((name.clone(), mgr.table_id()?)))
-                        .collect();
                     lsn
                 }
             } else if let Some(lsn) = volume_lsn {
@@ -1851,12 +1873,14 @@ impl MVCCEngine {
                 match binding.replay_from() {
                     Some(from) => from,
                     None => {
-                        self.replay_covering(pm, &named, &boundaries(&log, &named), lsn, log_start)?
+                        let confirmed = boundaries(&log, &named);
+                        self.replay_covering(pm, &named, &confirmed, published, lsn, log_start)?
                     }
                 }
             } else {
                 let from = pm.replay_start(0)?;
-                self.replay_covering(pm, &named, &boundaries(&log, &named), from, log_start)?
+                let confirmed = boundaries(&log, &named);
+                self.replay_covering(pm, &named, &confirmed, published, from, log_start)?
             };
 
             // Clean up stale .dv files from previous versions
@@ -2173,8 +2197,9 @@ impl MVCCEngine {
     /// Load table snapshots from disk for faster recovery
     ///
     /// Returns the LSN the log replay starts after (0 if no snapshots
-    /// found); a table none of whose snapshots can be read fails the load
-    fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<u64> {
+    /// found); a table none of whose snapshots can be read fails the load.
+    /// The tables of `from_log` are not loaded
+    fn load_snapshots(&self, ids: &table_ids::Binding, from_log: &[String]) -> Result<u64> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
             _ => return Ok(0),
@@ -2206,6 +2231,9 @@ impl MVCCEngine {
             }
 
             let table_name = entry.file_name().to_string_lossy().to_string();
+            if from_log.contains(&table_name.to_lowercase()) {
+                continue;
+            }
 
             // Find snapshot files newest-first and try each until one loads.
             // This provides fallback: if the latest snapshot is corrupted,
@@ -2984,6 +3012,14 @@ impl MVCCEngine {
                 | WALOperationType::Rollback
         ) {
             log.table = None;
+        }
+        // A table read from a first snapshot's file is not the earlier tables
+        // of its name, whose records the log holds up to their drop
+        if !log.earlier.is_empty()
+            && (log.earlier.get(entry.table_name.to_lowercase().as_str()))
+                .is_some_and(|&until| entry.lsn <= until)
+        {
+            return Ok(());
         }
         match entry.operation {
             WALOperationType::CreateTable => {
@@ -4965,8 +5001,6 @@ impl MVCCEngine {
         let mut any_loaded = false;
         // A table directory whose manifest holds no boundary, or has none
         let mut unbounded = false;
-        // A directory named after a table has no manifest
-        let mut unlisted = false;
 
         for entry in entries {
             let entry = entry?;
@@ -5014,8 +5048,21 @@ impl MVCCEngine {
                 Ok(None) => {
                     // No manifest.bin in this directory, skip
                     unbounded = true;
-                    unlisted |=
-                        crate::storage::volume::manifest::TableId::parse(&table_name).is_none();
+                    // Volumes an earlier version sealed before it wrote their
+                    // manifest: their rows are in the log
+                    let sealed = std::fs::read_dir(entry.path())?.flatten().any(|file| {
+                        let name = file.file_name();
+                        let name = name.to_string_lossy();
+                        name.starts_with("vol_") && name.ends_with(".vol")
+                    });
+                    if sealed {
+                        named.push(table_ids::NamedDir {
+                            dir: table_name.clone(),
+                            written: table_name,
+                            checkpoint_lsn: 0,
+                            holds_volumes: true,
+                        });
+                    }
                 }
                 Err(e) => {
                     return Err(Error::Internal {
@@ -5035,12 +5082,6 @@ impl MVCCEngine {
             return Ok(None);
         }
         if !any_loaded {
-            // Volumes an earlier version sealed before it wrote any manifest
-            // have their rows in the log, all of it; a table with an id has
-            // a manifest from its creation on
-            if unlisted {
-                return Ok(Some(0));
-            }
             let checkpoint_path = pm.path().join("wal").join("checkpoint.meta");
             let published = crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
                 &checkpoint_path,

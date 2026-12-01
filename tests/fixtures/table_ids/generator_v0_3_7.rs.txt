@@ -14,6 +14,43 @@
 
 use stoolap::Database;
 
+/// The first snapshot of a database of `statements` as a crash leaves it
+/// once every table file is in place: the log cut back to the snapshot's
+/// LSN, which checkpoint.meta holds, as it stood when no catalog record
+/// followed the snapshot yet, and no snapshot_meta.bin
+fn first_snapshot_cut_short(dir: &std::path::Path, statements: &[&str]) {
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in statements {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.create_snapshot().unwrap();
+    db.close().unwrap();
+    let wal = dir.join("wal");
+    let meta = std::fs::read(wal.join("checkpoint.meta")).unwrap();
+    let snapshot_lsn = u64::from_le_bytes(meta[8..16].try_into().unwrap());
+    for entry in std::fs::read_dir(&wal).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let mut end = 0;
+        // A record: a header of the length at 6 with the LSN at 8, the
+        // data of the length at 24, and a checksum
+        while end + 32 <= bytes.len() {
+            let lsn = u64::from_le_bytes(bytes[end + 8..end + 16].try_into().unwrap());
+            if lsn > snapshot_lsn {
+                break;
+            }
+            let header = u16::from_le_bytes(bytes[end + 6..end + 8].try_into().unwrap());
+            let data = u32::from_le_bytes(bytes[end + 24..end + 28].try_into().unwrap());
+            end += header as usize + data as usize + 4;
+        }
+        std::fs::write(&path, &bytes[..end]).unwrap();
+    }
+    std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
+}
+
 fn main() {
     let out = std::path::PathBuf::from(std::env::args().nth(1).expect("output directory"));
     let dir = out.join("snapshot_at_the_log_end");
@@ -41,41 +78,43 @@ fn main() {
     db.execute("DROP TABLE a", ()).unwrap();
     db.close().unwrap();
 
-    // The first snapshot as a crash leaves it once every table file is in
-    // place: the log put back as it was before, when no catalog record
-    // followed the snapshot yet, and no snapshot_meta.bin
-    let dir = out.join("first_snapshot_uncommitted");
-    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
-    for sql in [
-        "CREATE VIEW v AS SELECT 1 AS id",
-        "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
-        "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
-        "ALTER TABLE a RENAME TO c",
-        "CREATE INDEX c_n ON c (n)",
-        "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
-        "INSERT INTO b SELECT value, value FROM generate_series(1, 50)",
-    ] {
-        db.execute(sql, ()).unwrap();
-    }
-    db.close().unwrap();
-    let before = out.join("wal_before_the_snapshot");
-    std::fs::create_dir_all(&before).unwrap();
-    for entry in std::fs::read_dir(dir.join("wal")).unwrap() {
-        let entry = entry.unwrap();
-        std::fs::copy(entry.path(), before.join(entry.file_name())).unwrap();
-    }
-    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
-    db.create_snapshot().unwrap();
-    db.close().unwrap();
-    // A snapshot writes checkpoint.meta before its files
-    std::fs::copy(
-        dir.join("wal").join("checkpoint.meta"),
-        before.join("checkpoint.meta"),
-    )
-    .unwrap();
-    std::fs::remove_dir_all(dir.join("wal")).unwrap();
-    std::fs::rename(&before, dir.join("wal")).unwrap();
-    std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
+    first_snapshot_cut_short(
+        &out.join("first_snapshot_uncommitted"),
+        &[
+            "CREATE VIEW v AS SELECT 1 AS id",
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+            "ALTER TABLE a RENAME TO c",
+            "CREATE INDEX c_n ON c (n)",
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO b SELECT value, value FROM generate_series(1, 50)",
+        ],
+    );
+    // v0.3.7 logs no record for a table a transaction creates
+    first_snapshot_cut_short(
+        &out.join("recordless_table_beside_a_logged_one"),
+        &[
+            "BEGIN",
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "COMMIT",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+            "CREATE INDEX a_n ON a (n)",
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO b SELECT value, value FROM generate_series(1, 50)",
+        ],
+    );
+    first_snapshot_cut_short(
+        &out.join("recordless_table_after_a_dropped_one"),
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO t SELECT value, value FROM generate_series(1, 10)",
+            "DROP TABLE t",
+            "BEGIN",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+            "COMMIT",
+            "INSERT INTO t VALUES (7, 70)",
+        ],
+    );
 
     // Snapshots that cut the log past the record that created the table
     let dir = out.join("log_cut_then_last_table_dropped");

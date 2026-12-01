@@ -16,9 +16,10 @@
 //! named after a table belongs to is read from the log first, and every id
 //! given is written down before a move or a log record depends on it
 
-use super::{renamed_to, MVCCEngine, PersistenceManager, ALTER_RENAME_TABLE};
+use super::{renamed_to, MVCCEngine, PersistenceManager, ALTER_MODIFY_COLUMN, ALTER_RENAME_TABLE};
 use crate::common::KeyMap;
 use crate::core::{Error, Result};
+use crate::storage::mvcc::persistence::IndexMetadata;
 use crate::storage::mvcc::wal_manager::WALOperationType;
 use crate::storage::volume::manifest::{sync_dir, TableId, TableManifest};
 use std::io::Write;
@@ -441,9 +442,22 @@ struct Catalog {
     /// creating record and of its drop
     views: Vec<(u64, u64, Option<u64>)>,
     live_views: KeyMap<String, usize>,
-    /// Where a replay cannot start: from a record that creates a table or
-    /// view to the last that needs it, the log's end for a live one
+    /// Each index whose table no later record may have changed, by table,
+    /// with the LSN of its latest creating record
+    indexes: Vec<(usize, String, u64)>,
+    /// Where a replay cannot start: from a record that creates a table,
+    /// index or view to the last that needs it, the log's end for a live one
     spans: Vec<(u64, u64)>,
+}
+
+/// How an open reads a first snapshot without its metadata
+#[derive(Default)]
+pub(super) struct SnapshotPlan {
+    /// The tables read from the log alone, their files left unread
+    pub(super) from_log: Vec<String>,
+    /// For a table read from its file, the LSN up to which the records of
+    /// its name are of earlier tables
+    pub(super) earlier: KeyMap<String, u64>,
 }
 
 impl Catalog {
@@ -548,21 +562,24 @@ impl Catalog {
 
 impl MVCCEngine {
     /// The LSN a replay asked to start after `from_lsn` starts after: the
-    /// latest of `boundaries` and `from_lsn` whose catalog copies follow
-    /// it, or the latest point no table or view lives across, that is
-    /// before the first row of each directory without a boundary, whose
-    /// rows are in the log. Read from the log when it holds records the
-    /// start would skip
+    /// latest of `confirmed`, the boundaries manifests hold, of `published`
+    /// if its catalog copies follow it, and of the points no table or view
+    /// lives across, that is before the first row of each directory without
+    /// a boundary. Read from the log when the start is not a manifest's
+    /// and the log holds records before it
     pub(super) fn replay_covering(
         &self,
         pm: &PersistenceManager,
         named: &[NamedDir],
-        boundaries: &[u64],
+        confirmed: &[u64],
+        published: u64,
         from_lsn: u64,
         log_start: u64,
     ) -> Result<u64> {
+        // Every manifest is written after the catalog copies of its boundary
+        let settled = log_start >= from_lsn || confirmed.contains(&from_lsn);
         let unbounded = unbounded_with_volumes(named).next().is_some();
-        if !unbounded && log_start >= from_lsn {
+        if !unbounded && settled {
             return Ok(from_lsn);
         }
         let log = self.read_catalog(pm, 0)?;
@@ -578,33 +595,63 @@ impl MVCCEngine {
                 .min();
             needed = needed.min(first_row.map_or(u64::MAX, |lsn| lsn.saturating_sub(1)));
         }
-        if needed == from_lsn && log_start >= from_lsn {
+        if needed == from_lsn && settled {
             return Ok(from_lsn);
         }
-        let boundary = (boundaries.iter().copied().chain([from_lsn]))
-            .filter(|&lsn| log_start <= lsn && lsn <= needed && log.catalog_follows(lsn))
+        let boundary = (confirmed.iter().copied().chain([published, from_lsn]))
+            .filter(|&lsn| log_start <= lsn && lsn <= needed)
+            .filter(|&lsn| confirmed.contains(&lsn) || log.catalog_follows(lsn))
             .max();
         let whole = log.whole_before(needed.saturating_add(1), log_start);
         boundary.max(whole).ok_or_else(|| {
             Error::internal(format!(
                 "the log holds records at or before LSN {from_lsn} that no file holds, rows of \
-                 a table sealed without a checkpoint boundary or a table or view no later \
-                 record creates, and neither a boundary its catalog copies follow nor a point \
-                 the log holds every table from lies at or before LSN {needed} (refusing to \
-                 open)"
+                 a table sealed without a checkpoint boundary or a table, index or view no \
+                 later record creates, and neither a boundary its catalog copies follow nor a \
+                 point the log holds every table from lies at or before LSN {needed} (refusing \
+                 to open)"
             ))
         })
     }
 
-    /// Whether the log, read from its first record, creates a table for
-    /// each name of `tables`: it then holds all that their snapshots do
-    pub(super) fn log_creates(&self, pm: &PersistenceManager, tables: &[String]) -> Result<bool> {
+    /// How the tables of a first snapshot whose metadata was never written
+    /// come back, the log holding every record: one the log creates and
+    /// holds live from the log alone, any other of `tables` from its file,
+    /// the records of the tables that had its name before passed by
+    pub(super) fn plan_uncommitted_snapshot(
+        &self,
+        pm: &PersistenceManager,
+        tables: &[String],
+    ) -> Result<SnapshotPlan> {
         let log = self.read_catalog(pm, 0)?;
-        Ok(tables.iter().all(|name| {
-            let name = name.to_lowercase();
-            (log.tables.iter())
-                .any(|table| table.created_at.is_some() && table.called_since(0, &name))
-        }))
+        let mut plan = SnapshotPlan::default();
+        for name in tables.iter().map(|name| name.to_lowercase()) {
+            let live = log.live.get(&name).map(|&at| &log.tables[at]);
+            if live.is_some_and(|table| table.created_at.is_some()) {
+                plan.from_log.push(name);
+                continue;
+            }
+            // v0.3.7 logs no record for a table a transaction creates
+            let mut until = 0;
+            for table in (log.tables.iter()).filter(|table| table.called_since(0, &name)) {
+                match table.dropped_at {
+                    Some(dropped) if table.last_name() == name => until = until.max(dropped),
+                    None if table.last_name() == name => {}
+                    _ => {
+                        return Err(Error::internal(format!(
+                            "the snapshot of table '{name}' is of a table the log does not \
+                             create, and the log renamed another table of that name to '{}': \
+                             their records cannot be told apart (refusing to open)",
+                            table.last_name()
+                        )));
+                    }
+                }
+            }
+            if until > 0 {
+                plan.earlier.insert(name, until);
+            }
+        }
+        Ok(plan)
     }
 
     /// The tables the log's records after `from_lsn` tell
@@ -647,6 +694,7 @@ impl MVCCEngine {
                     log.close_stretch(at);
                     log.live.remove(&name);
                     log.tables[at].dropped_at = Some(entry.lsn);
+                    log.indexes.retain(|(table, ..)| *table != at);
                 }
                 WALOperationType::AlterTable if entry.data.first() == Some(&ALTER_RENAME_TABLE) => {
                     let new = renamed_to(&entry.data).unwrap_or_default().to_lowercase();
@@ -661,12 +709,33 @@ impl MVCCEngine {
                     let at = log.needed(&name, entry.lsn);
                     log.tables[at].first_row.get_or_insert(entry.lsn);
                 }
+                WALOperationType::AlterTable
+                    if entry.data.first() == Some(&ALTER_MODIFY_COLUMN) =>
+                {
+                    log.needed(&name, entry.lsn);
+                }
                 // A replay passes these by when their table is not there
-                WALOperationType::TruncateTable
-                | WALOperationType::AlterTable
-                | WALOperationType::CreateIndex
-                | WALOperationType::DropIndex => {
+                WALOperationType::TruncateTable => {
                     log.named(&name);
+                }
+                WALOperationType::AlterTable => {
+                    let at = log.named(&name);
+                    // The change may have dropped an index with its column
+                    log.indexes.retain(|(table, ..)| *table != at);
+                }
+                WALOperationType::CreateIndex => {
+                    let at = log.named(&name);
+                    if let Ok(index) = IndexMetadata::deserialize(&entry.data) {
+                        log.indexes
+                            .retain(|(table, name, _)| !(*table == at && *name == index.name));
+                        log.indexes.push((at, index.name, entry.lsn));
+                    }
+                }
+                WALOperationType::DropIndex => {
+                    let at = log.named(&name);
+                    let index = String::from_utf8_lossy(&entry.data);
+                    log.indexes
+                        .retain(|(table, name, _)| !(*table == at && *name == *index));
                 }
                 WALOperationType::CreateView => {
                     let name = super::ViewDefinition::deserialize(&entry.data)?.name;
@@ -695,6 +764,11 @@ impl MVCCEngine {
         }
         for &(_, copied_at, dropped) in &log.views {
             if dropped.is_none() {
+                log.spans.push((copied_at, u64::MAX));
+            }
+        }
+        for &(table, _, copied_at) in &log.indexes {
+            if log.tables[table].evidenced() {
                 log.spans.push((copied_at, u64::MAX));
             }
         }

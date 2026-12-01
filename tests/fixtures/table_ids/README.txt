@@ -9,23 +9,23 @@ checkout of its build and run as
     cargo run --features test-failpoints --example table_ids_fixture -- <out>
 
 - generator.rs.txt, commit f2257625: fixtures 1 to 4, 6 to 8, 10 and 14.
-- generator_v0_5_1.rs.txt, release v0.5.1: fixtures 5, 11, 13, 15, 19 and
-  20.
+- generator_v0_5_1.rs.txt, release v0.5.1: fixtures 5, 11, 13, 15, 19, 20
+  and 28.
 - generator_v0_4_2.rs.txt, release v0.4.2, without the feature and with an
   attempt number after <out>: fixture 9. Its writer thread races the
   checkpoint, so it was run until the log held a row of a copied table
   between two catalog copies; attempt 2 of a run did.
 - generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12,
-  16, 22 and 23.
+  16, 22, 23, 26 and 27.
 - generator_v0_4_2_counter.rs.txt, release v0.4.2, without the feature, on
   unix: fixture 17.
-- generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixtures 18
-  and 21.
+- generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixtures
+  18, 21, 24 and 25.
 
-db.lock files were left out. Every database but fixtures 12, 16, 22 and 23
-is opened with checkpoint_interval=3600, so no background checkpoint runs;
-v0.3.7 has no checkpoint, and its generator writes no snapshot but the ones
-it asks for.
+db.lock files were left out. Every database of v0.4.0 and later is opened
+with checkpoint_interval=3600, so no background checkpoint runs; v0.3.7 has
+no checkpoint, and its generator writes no snapshot but the ones it asks
+for.
 
 1. sealed_before_ids: table s (id INTEGER PRIMARY KEY, n INTEGER), rows
    (1, 1) to (100, 100) sealed by a checkpoint, then closed. Its files are
@@ -149,12 +149,40 @@ it asks for.
     creating record, and no catalog copy follows it.
 
 22. first_snapshot_uncommitted: a view v, table a (rows 1 to 100) renamed
-    to c, an index c_n on c (n), table b (rows 1 to 50), closed, then a
-    first snapshot of v0.3.7. Planted as a crash leaves it once every table
-    file is in place: the log put back as it was before the snapshot, with
-    the snapshot's checkpoint.meta, and snapshot_meta.bin removed. No
-    record after the snapshot's LSN creates the view or the index.
+    to c, an index c_n on c (n), table b (rows 1 to 50), then a first
+    snapshot of v0.3.7. Planted as a crash leaves it once every table file
+    is in place: the log cut back to the snapshot's LSN, which
+    checkpoint.meta holds, and snapshot_meta.bin removed. No record after
+    the snapshot's LSN creates the view or the index.
 
 23. log_cut_then_last_table_dropped: table a given ten rows before each of
     four snapshots of v0.3.7, which cut the log past its creating record,
     then (1000, 1000) and a dropped. The log starts with rows of a.
+
+24. manifests_cut_short: tables a (rows 1 to 100) and b (rows 1 to 50),
+    never checkpointed, then the first checkpoint of v0.4.0. Planted as a
+    crash between its two manifest writes leaves it: the files as they
+    stood before it, with what it wrote but volumes/b/manifest.bin. Its
+    log file, which follows its boundary and holds the catalog copies,
+    stands beside the one before it, which holds the rows: v0.4.0 has them
+    in one file until it truncates.
+
+25. index_copy_cut_short: an empty table b with a unique index b_n on
+    b (n), never checkpointed, then a checkpoint of v0.4.0. Planted as a
+    crash after the catalog copy of the table and before that of its index
+    leaves it: the files before the checkpoint, its checkpoint.meta, and
+    the first two records of its log file, the copy of b and its commit.
+
+26. recordless_table_beside_a_logged_one: a first snapshot cut short as in
+    fixture 22, of table a (rows 1 to 100, an index a_n on a (n)), created
+    in a transaction, for which v0.3.7 logs no record, and table b (rows 1
+    to 50), created outside one.
+
+27. recordless_table_after_a_dropped_one: a first snapshot cut short as in
+    fixture 22, of a table t created in a transaction, holding (7, 70),
+    after a table t (rows 1 to 10) that the log created and dropped.
+
+28. retyped_then_dropped_beside_unbounded: table t, then table a (rows 1 to
+    100), t's column n changed to FLOAT and t dropped, then (1000, 1000)
+    into a while a snapshot reader was open, and the crash image of
+    fixture 11.

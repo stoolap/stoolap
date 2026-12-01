@@ -1,7 +1,9 @@
-// Writes fixtures view_before_unbounded and
-// created_before_an_uncopied_boundary of tests/fixtures/table_ids into the
-// directory given as the only argument: the files a crash leaves after a
-// checkpoint published its boundary and before it wrote its catalog copies
+// Writes fixtures view_before_unbounded,
+// created_before_an_uncopied_boundary, manifests_cut_short and
+// index_copy_cut_short of tests/fixtures/table_ids into the directory given
+// as the only argument: the files a crash leaves in the course of a
+// checkpoint, which publishes its boundary, writes its catalog copies and
+// then its manifests
 use std::path::Path;
 
 use stoolap::Database;
@@ -23,6 +25,31 @@ fn crash_image(from: &Path, to: &Path) {
 fn run(db: &Database, statements: &[&str]) {
     for sql in statements {
         db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// Copies each log file of `from` that `to` lacks, only its first
+/// `records` records when given
+fn copy_new_log(from: &Path, to: &Path, records: Option<usize>) {
+    for entry in std::fs::read_dir(from.join("wal")).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join("wal").join(entry.file_name());
+        if !entry.file_name().to_string_lossy().ends_with(".log") || target.exists() {
+            continue;
+        }
+        let bytes = std::fs::read(entry.path()).unwrap();
+        let mut end = 0;
+        for _ in 0..records.unwrap_or(usize::MAX) {
+            if end + 32 > bytes.len() {
+                break;
+            }
+            // A record: a header of the length at 6, the data of the
+            // length at 24, and a checksum
+            let header = u16::from_le_bytes(bytes[end + 6..end + 8].try_into().unwrap());
+            let data = u32::from_le_bytes(bytes[end + 24..end + 28].try_into().unwrap());
+            end += header as usize + data as usize + 4;
+        }
+        std::fs::write(target, &bytes[..end]).unwrap();
     }
 }
 
@@ -91,6 +118,55 @@ fn main() {
     crash_image(&dir, &image);
     run(&db, &["PRAGMA CHECKPOINT"]);
     std::fs::copy(dir.join(&meta), image.join(&meta)).unwrap();
+    db.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // A first checkpoint cut short between its two manifests: the files
+    // before it, then what it wrote but b's manifest. Its log file holds
+    // the catalog copies; the one before it holds the rows
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.display()
+    ))
+    .unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO b SELECT value, value FROM generate_series(1, 50)",
+        ],
+    );
+    let image = out.join("manifests_cut_short");
+    crash_image(&dir, &image);
+    run(&db, &["PRAGMA CHECKPOINT"]);
+    crash_image(&dir.join("volumes"), &image.join("volumes"));
+    std::fs::remove_file(image.join("volumes/b/manifest.bin")).unwrap();
+    std::fs::copy(dir.join(&meta), image.join(&meta)).unwrap();
+    copy_new_log(&dir, &image, None);
+    db.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // A checkpoint cut short after the catalog copy of the table and
+    // before that of its index
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.display()
+    ))
+    .unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+            "CREATE UNIQUE INDEX b_n ON b (n)",
+        ],
+    );
+    let image = out.join("index_copy_cut_short");
+    crash_image(&dir, &image);
+    run(&db, &["PRAGMA CHECKPOINT"]);
+    std::fs::copy(dir.join(&meta), image.join(&meta)).unwrap();
+    copy_new_log(&dir, &image, Some(2));
     db.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
