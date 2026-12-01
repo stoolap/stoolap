@@ -293,6 +293,8 @@ stoolap -d "file:///path/to/db" --restore
 stoolap -d "file:///path/to/db" --reset-volumes --restore
 ```
 
+A backup is read only by a restore. An open recovers from the volumes and the WAL alone, even when no table has a manifest left, for example after the last table was dropped. `--reset-volumes` without `--restore` therefore opens an empty database and leaves the backups in `snapshots/` for a later `--restore`. When no backup is complete (a table file or its `ddl-*.bin` is missing), `--restore` restores each table the newest backup lists from that table's newest file.
+
 ### Snapshot Files
 
 Snapshots are stored as binary files, organized per table:
@@ -319,7 +321,7 @@ The database lock file (`db.lock`) uses OS-level file locking (flock) to prevent
 When opening a database, Stoolap performs recovery automatically:
 
 1. **Load Manifests + Volumes**: For each table, load manifest.bin and cold volumes from `volumes/<table>/`
-2. **Migrate Legacy Snapshots** (v0.3.7 only): If `snapshots/` exists but `volumes/` does not, automatic migration runs (see below)
+2. **Migrate Legacy Snapshots** (v0.3.7 only): If no table has a manifest and `snapshots/` holds table snapshots but no backup files (`ddl-*.bin`, `manifest-*.json`), automatic migration runs (see below)
 3. **Replay WAL**: Apply operations logged after the checkpoint LSN
    - INSERT with row_id already in a volume: skip (idempotent)
    - INSERT with tombstoned row_id: apply to hot (post-seal UPDATE)
@@ -336,7 +338,7 @@ Recovery is transparent to the application.
 
 Databases created with Stoolap v0.3.7 or earlier used a different persistence format based on snapshot `.bin` files. When opening such a database for the first time with a newer version:
 
-1. The engine detects the `snapshots/` directory and the absence of `volumes/`
+1. The engine finds no manifest and a `snapshots/` directory without the files a backup writes
 2. All legacy snapshot data is loaded into the hot buffer
 3. The data is immediately sealed into immutable cold volumes in `volumes/<table>/`
 4. The old `snapshots/` directory and `snapshot_meta.bin` are removed

@@ -17,6 +17,7 @@
 mod alter_check_checkpoint_test;
 mod auto_increment_column_test;
 mod auto_increment_reopen_test;
+mod backup_at_open_test;
 mod bug_manifest_version_fail_closed_test;
 mod bug_unique_lost_after_reopen_test;
 mod checkpoint_boundary_test;

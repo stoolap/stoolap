@@ -16,4 +16,5 @@
 #![cfg(feature = "cli")]
 
 mod agent_test;
+mod backup_restore_test;
 mod output_test;

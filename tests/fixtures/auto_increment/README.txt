@@ -14,7 +14,9 @@ db.lock files were left out.
    v TEXT), rows (1, NULL, 'a') and (2, NULL, 'b'), closed with
    checkpoint_on_close=off, so the table is in the WAL alone.
 2. snapshot_column: the same table and rows, PRAGMA SNAPSHOT, then closed.
-   Its volumes/ directory was then removed: an open reads snapshots only
-   for a database without volumes/ (the recovery branch in
-   MVCCEngine::open_engine), so the table's schema is read back through
-   the snapshot reader, as for a database from before volumes.
+   Its volumes/ directory was then removed, and so were the backup's
+   ddl-*.bin and manifest-*.json files: an open reads snapshots only for a
+   database with no manifest whose snapshots/ holds none of the files a
+   backup writes (the recovery branch in MVCCEngine::open_engine), so the
+   table's schema is read back through the snapshot reader, as for a
+   database from before volumes.
