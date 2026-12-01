@@ -16,7 +16,7 @@ checkout of its build and run as
   checkpoint, so it was run until the log held a row of a copied table
   between two catalog copies; attempt 2 of a run did.
 - generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12,
-  16, 22, 23, 26, 27, 29, 30, 33, 35 to 40 and 42 to 44.
+  16, 22, 23, 26, 27, 29, 30, 33, 35 to 40 and 42 to 45.
 - generator_v0_4_2_counter.rs.txt, release v0.4.2, without the feature, on
   unix: fixture 17.
 - generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixtures
@@ -270,6 +270,12 @@ for.
     after a snapshot of v0.3.7 taken while the database held no table,
     which leaves a checkpoint.meta and a snapshot_meta.bin at LSN 0 and no
     table's snapshot. v0.3.7 reopens it with (2, 2) alone.
+
+45. dropped_unlogged_then_created_before_a_snapshot_cut_short: fixture 42
+    with the first snapshot of v0.3.7 cut short before the file of t took
+    its name: checkpoint.meta holds the snapshot's LSN, 9, snapshots/t holds
+    a .bin.tmp alone and no snapshot_meta.bin exists. v0.3.7 reopens it
+    with (2, 2) alone.
 
 The test of fixtures 12, 22, 26, 27, 29, 30, 33 and 35 to 38 expects what
 v0.3.7 itself answered after reopening each of them, snapshot_meta.bin

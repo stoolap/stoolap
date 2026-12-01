@@ -1740,6 +1740,11 @@ impl MVCCEngine {
             let mut volume_lsn =
                 self.load_manifests_from_volumes(&mut log.unclaimed, &mut named)?;
             let vol_dir = pm.path().join("volumes");
+            // Whether a version with table directories wrote this database
+            let later = match &binding {
+                Some(ids) => ids.has_dirs(),
+                None => volume_lsn.is_some() || !named.is_empty() || !log.unclaimed.is_empty(),
+            };
             let log_start = crate::storage::mvcc::wal_manager::WALManager::first_lsn_named(
                 &pm.path().join("wal"),
             );
@@ -1916,11 +1921,12 @@ impl MVCCEngine {
             // Clean up stale .dv files from previous versions
             self.cleanup_stale_dv_files();
 
-            // Only v0.3.7 gives a snapshot an LSN, and v0.4.0 and v0.4.1
-            // publish a boundary above 0 before they write a catalog copy:
-            // with either, a creating record that ends as theirs is v0.3.7's
-            log.anew =
-                stamped || read_snapshot_lsn(&snapshot_dir) > 0 || (published == 0 && !unread);
+            // v0.3.7 has no table directory and only it gives a snapshot an
+            // LSN; v0.4.0 and v0.4.1 publish a boundary above 0 before they
+            // write a catalog copy. A creating record that ends as theirs
+            // is v0.3.7's by its snapshots, or with no boundary and no directory
+            log.anew = !later
+                && (stamped || read_snapshot_lsn(&snapshot_dir) > 0 || (published == 0 && !unread));
             log.after_snapshots = has_legacy_snapshots;
             // Replay WAL entries after the checkpoint/snapshot LSN
             // A log of catalog records only adds nothing the files lack
@@ -2233,9 +2239,10 @@ impl MVCCEngine {
     /// Load table snapshots from disk for faster recovery
     ///
     /// Returns the LSN the log replay starts after (0 if no snapshots
-    /// found), and whether a file it loaded carries an LSN, as only those
-    /// v0.3.7 wrote do; a table none of whose snapshots can be read fails
-    /// the load
+    /// found), and whether what it found is v0.3.7's: a file it loaded
+    /// carries an LSN, as only its do, or no table has a file yet, as in
+    /// its first snapshot cut short; a table none of whose snapshots can
+    /// be read fails the load
     fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<(u64, bool)> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
@@ -2340,7 +2347,7 @@ impl MVCCEngine {
         if !any_snapshot_loaded {
             let checkpoint_path = pm.path().join("wal").join("checkpoint.meta");
             let _ = std::fs::remove_file(checkpoint_path);
-            return Ok((0, false));
+            return Ok((0, true));
         }
 
         // The version that wrote a first snapshot whose metadata is missing

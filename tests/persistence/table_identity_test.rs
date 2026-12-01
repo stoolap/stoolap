@@ -918,11 +918,12 @@ fn a_first_snapshot_without_its_metadata_opens_as_v0_3_7_opens_it() {
 
 /// The images of a table v0.3.7 dropped in a transaction, which it does
 /// not log, and created again: v0.3.7 reopens each with (2, 2) alone
-const CREATED_AGAIN: [&str; 4] = [
+const CREATED_AGAIN: [&str; 5] = [
     "dropped_unlogged_then_created",
     "dropped_unlogged_then_created_in_the_log",
     "dropped_unlogged_then_created_after_a_snapshot_at_0",
     "dropped_unlogged_then_created_after_an_empty_snapshot",
+    "dropped_unlogged_then_created_before_a_snapshot_cut_short",
 ];
 
 #[test]
@@ -1132,6 +1133,45 @@ fn a_table_whose_manifest_a_first_checkpoint_did_not_reach_keeps_its_rows() {
         series(1, 50),
         "after reopening"
     );
+}
+
+#[test]
+fn a_catalog_copy_keeps_the_rows_of_its_table_when_checkpoint_meta_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("manifests_cut_short", dir.path());
+    std::fs::remove_file(dir.path().join("wal").join("checkpoint.meta")).unwrap();
+    for round in ["the open", "the reopen"] {
+        let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("{round} failed: {e}"));
+        assert_eq!(
+            rows(&db, "SELECT id, n FROM a ORDER BY id"),
+            series(1, 100),
+            "{round}"
+        );
+        assert_eq!(
+            rows(&db, "SELECT id, n FROM b ORDER BY id"),
+            series(1, 50),
+            "{round}"
+        );
+        db.close().unwrap();
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_catalog_copy_keeps_its_rows_without_checkpoint_meta_after_a_crash_past_the_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db_dir, image) = (dir.path().join("db"), dir.path().join("image"));
+    fixture("manifests_cut_short", &db_dir);
+    std::fs::remove_file(db_dir.join("wal").join("checkpoint.meta")).unwrap();
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_catalog_copies_written(move || crash_image(&from, &to));
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert!(image.exists(), "the open wrote no catalog copy");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
 }
 
 #[test]

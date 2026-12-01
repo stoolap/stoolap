@@ -261,6 +261,11 @@ impl Binding {
         (self.tables.iter()).any(|(source, _)| matches!(source, Source::Snapshot(_)))
     }
 
+    /// Whether it holds the id of a directory named for its table
+    pub(super) fn has_dirs(&self) -> bool {
+        (self.tables.iter()).any(|(source, _)| matches!(source, Source::Dir(..)))
+    }
+
     /// The id of table `name` of a snapshot from before volumes
     pub(super) fn id_of_snapshot(&self, name: &str) -> Option<TableId> {
         self.tables.iter().find_map(|(source, id)| match source {

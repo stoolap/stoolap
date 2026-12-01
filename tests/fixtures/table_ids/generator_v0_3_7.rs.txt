@@ -306,6 +306,26 @@ fn main() {
     }
     db.close().unwrap();
 
+    // The same in the log alone, with the first snapshot cut short before
+    // the file of t took its name: checkpoint.meta holds the snapshot's LSN
+    let dir = out.join("dropped_unlogged_then_created_before_a_snapshot_cut_short");
+    first_snapshot_cut_short(
+        &dir,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO t VALUES (1, 1)",
+            "BEGIN",
+            "DROP TABLE t",
+            "COMMIT",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO t VALUES (2, 2)",
+        ],
+    );
+    for entry in std::fs::read_dir(dir.join("snapshots").join("t")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
+    }
+
     // The same after a snapshot taken before any record was logged, of a
     // table a transaction had created and not yet committed
     let dir = out.join("dropped_unlogged_then_created_after_a_snapshot_at_0");
