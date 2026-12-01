@@ -693,7 +693,7 @@ pub(crate) fn check_stored_schema(schema: &Schema) -> Result<()> {
         }
         let read_back = match (&col.default_value, &col.default_expr) {
             (Some(_), _) | (None, None) => None,
-            (None, Some(expr)) => try_parse_default_literal(expr, col.data_type),
+            (None, Some(expr)) => try_parse_default_literal(expr, col.data_type, false),
         };
         if let Some(Ok(bytes)) = col
             .default_value
@@ -756,7 +756,9 @@ pub(crate) fn read_table_checks(data: &[u8], pos: &mut usize) -> Result<Vec<Stri
 /// Try to parse a default expression as a simple literal value.
 /// Handles integers, floats, booleans, strings, and NULL without requiring the full SQL parser.
 /// Returns None for complex expressions (function calls, etc.) that can't be precomputed.
-fn try_parse_default_literal(expr: &str, data_type: DataType) -> Option<Value> {
+/// `leap_seconds` is `Value::coerce_to_type_logged`'s.
+fn try_parse_default_literal(expr: &str, data_type: DataType, leap_seconds: bool) -> Option<Value> {
+    use crate::core::value::{parse_timestamp_keeping_leap, typed_literal_is_timestamp};
     let expr = expr.trim();
 
     // NULL
@@ -783,9 +785,14 @@ fn try_parse_default_literal(expr: &str, data_type: DataType) -> Option<Value> {
             .and_then(|rest| rest.strip_suffix('\''))
             .filter(|text| !text.contains('\''));
         if let (true, Some(text)) = (typed, text) {
-            let value = crate::core::value::typed_literal_timestamp(keyword, text)
-                .unwrap_or_else(|| Value::from(text));
-            return Some(value.coerce_to_type(data_type));
+            let value = match leap_seconds && typed_literal_is_timestamp(keyword) {
+                true => parse_timestamp_keeping_leap(text)
+                    .ok()
+                    .map(Value::Timestamp),
+                false => crate::core::value::typed_literal_timestamp(keyword, text),
+            };
+            let value = value.unwrap_or_else(|| Value::from(text));
+            return Some(value.coerce_to_type_logged(data_type, leap_seconds));
         }
     }
 
@@ -796,7 +803,7 @@ fn try_parse_default_literal(expr: &str, data_type: DataType) -> Option<Value> {
         // Unescape doubled single quotes
         let unescaped = inner.replace("''", "'");
         let text_val = Value::from(unescaped.as_str());
-        return Some(text_val.coerce_to_type(data_type));
+        return Some(text_val.coerce_to_type_logged(data_type, leap_seconds));
     }
 
     // Integer — coerce to target type (e.g. FLOAT DEFAULT 42 should be Float(42.0))
@@ -2775,7 +2782,7 @@ impl MVCCEngine {
                     // literals (integers, floats, booleans, strings, NULL).
                     // Non-deterministic expressions (NOW(), CURRENT_TIMESTAMP)
                     // cannot be recovered here — they require the new format.
-                    col.default_value = try_parse_default_literal(expr, col.data_type);
+                    col.default_value = try_parse_default_literal(expr, col.data_type, false);
                 }
             }
         }
@@ -4583,11 +4590,13 @@ impl MVCCEngine {
                     nullable,
                     false,
                 );
-                // The rows the column is added to take its default now
+                // The rows the column is added to take its default now; a
+                // record that carries none has its text read as its build did
+                let leap_seconds = self.replayed_leap_seconds.load(Ordering::Acquire);
                 col.default_value = default_value.or_else(|| {
                     default_expr
                         .as_deref()
-                        .and_then(|expr| try_parse_default_literal(expr, data_type))
+                        .and_then(|expr| try_parse_default_literal(expr, data_type, leap_seconds))
                 });
                 // A change the log replays was taken when it was made; one
                 // made now gives the rows what a write of it would store
@@ -12478,6 +12487,25 @@ fn close_batch_over_overlap<'a>(
 mod tests {
     use super::*;
     use crate::core::{DataType, IndexType, Row, SchemaBuilder, Value};
+
+    #[test]
+    fn a_default_text_of_an_older_record_keeps_its_leap_second() {
+        let leap = chrono::DateTime::from_timestamp(1_483_228_799, 1_500_000_000).unwrap();
+        let next = chrono::DateTime::from_timestamp(1_483_228_800, 500_000_000).unwrap();
+        for text in [
+            "'2016-12-31 23:59:60.5'",
+            "TIMESTAMP '2016-12-31 23:59:60.5'",
+        ] {
+            let read = |older| try_parse_default_literal(text, DataType::Timestamp, older);
+            assert_eq!(read(true), Some(Value::Timestamp(leap)), "{text}");
+            assert_eq!(read(false), Some(Value::Timestamp(next)), "{text}");
+        }
+        // A TIMESTAMP that already holds one is cast to its own type unchanged
+        let held = Value::Timestamp(leap);
+        let cast = |older| held.coerce_to_type_logged(DataType::Timestamp, older);
+        assert_eq!(cast(true), Value::Timestamp(leap));
+        assert_eq!(cast(false), Value::Timestamp(next));
+    }
 
     fn volume_holding(ids: &[i64]) -> Arc<crate::storage::volume::writer::FrozenVolume> {
         let schema = SchemaBuilder::new("t")

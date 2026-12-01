@@ -51,3 +51,20 @@ cargo run --example retyped_leap_fixture -- <out>
 
    Opened again by that build, whose recovery seals the rows, both read
    2017-01-01T00:00:00.500+00:00.
+
+4. sealed_row_default, by generator_sealed.rs.txt placed at
+   examples/sealed_default_fixture.rs and run as
+   cargo run --example sealed_default_fixture -- <out>
+   Row 1 is sealed before the column is added, so it reads the column from
+   its default; the three changes are in the log alone.
+
+       CREATE TABLE t (id INTEGER PRIMARY KEY)
+       INSERT INTO t VALUES (1)
+       PRAGMA CHECKPOINT
+       ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2016-12-31 23:59:60.5'
+       ALTER TABLE t MODIFY COLUMN ts TIMESTAMP NOT NULL
+       ALTER TABLE t MODIFY COLUMN ts TEXT
+
+   The build that wrote it read, then and after it opened the files again:
+
+       SELECT ts FROM t                           2016-12-31T23:59:60.500+00:00

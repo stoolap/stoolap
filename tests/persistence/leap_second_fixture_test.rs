@@ -81,6 +81,9 @@ fn a_column_an_older_build_made_a_timestamp_is_cast_as_that_build_cast_it() {
     // That build took the two keys as distinct, so the change replays
     let both = "SELECT CAST(id AS TEXT) FROM b ORDER BY id";
     reads_across_a_reopen("unique_text_timestamp", both, &["1", "2"]);
+    // A row sealed before the column was added reads the column's default,
+    // which a change that keeps the type leaves as that build had it
+    reads_across_a_reopen("sealed_row_default", "SELECT ts FROM t", &[LEAP_TEXT]);
 }
 
 #[test]
@@ -93,12 +96,20 @@ fn a_column_this_build_made_a_timestamp_is_cast_again_without_a_leap_second() {
         "INSERT INTO a VALUES (1, '2016-12-31 23:59:60.5')",
         "ALTER TABLE a MODIFY COLUMN s TIMESTAMP",
         "ALTER TABLE a MODIFY COLUMN s TEXT",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2016-12-31 23:59:60.5'",
+        "ALTER TABLE t MODIFY COLUMN ts TIMESTAMP NOT NULL",
+        "ALTER TABLE t MODIFY COLUMN ts TEXT",
     ] {
         db.execute(sql, ()).unwrap();
     }
-    assert_eq!(texts(&db, "SELECT s FROM a"), [NEXT_TEXT]);
     let crashed = dir.path().join("crashed");
     copy_tree(&live, &crashed);
     let replayed = Database::open(&format!("file://{}", crashed.display())).unwrap();
-    assert_eq!(texts(&replayed, "SELECT s FROM a"), [NEXT_TEXT]);
+    for db in [&db, &replayed] {
+        assert_eq!(texts(db, "SELECT s FROM a"), [NEXT_TEXT]);
+        assert_eq!(texts(db, "SELECT ts FROM t"), [NEXT_TEXT]);
+    }
 }

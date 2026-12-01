@@ -814,12 +814,14 @@ impl Value {
 
     /// `coerce_to_type` for a change the log replays. `leap_seconds` says
     /// the build that logged it kept a leap second in a TIMESTAMP, so a text
-    /// with second 60 becomes one, as it did when the change was made
+    /// with second 60 becomes one and a TIMESTAMP that holds one keeps it,
+    /// as they did when the change was made
     pub(crate) fn coerce_to_type_logged(&self, target_type: DataType, leap_seconds: bool) -> Value {
         match (leap_seconds, target_type, self) {
             (true, DataType::Timestamp, Value::Text(s)) => parse_timestamp_keeping_leap(s)
                 .map(Value::Timestamp)
                 .unwrap_or(Value::Null(target_type)),
+            (true, DataType::Timestamp, Value::Timestamp(_)) => self.clone(),
             _ => self.coerce_to_type(target_type),
         }
     }
