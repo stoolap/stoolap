@@ -120,3 +120,38 @@ fn a_restore_without_a_complete_backup_brings_the_newest_backup_s_tables() {
     cli(dir.path(), &["-q", "--restore"]);
     assert_eq!(contents(dir.path()), newest_backup());
 }
+
+#[cfg(feature = "test-failpoints")]
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn reset_volumes_and_restore_during_a_move_to_table_ids_bring_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/table_ids/renamed_after_cut");
+    copy_tree(&fixture, &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::in_id_migration_after_a_move(move || copy_tree(&from, &to));
+    let db = Database::open(&format!("file://{}", db_dir.display())).unwrap();
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    db.close().unwrap();
+    assert!(image.exists(), "the open moved no directory");
+    copy_tree(&db_dir.join("snapshots"), &image.join("snapshots"));
+
+    cli(&image, &["-q", "--reset-volumes", "--restore"]);
+    assert_eq!(contents(&image), contents(&db_dir));
+}

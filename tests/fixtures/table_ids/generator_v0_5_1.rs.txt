@@ -46,5 +46,31 @@ fn main() {
     stoolap::test_failpoints::after_checkpoint_managers_taken(move || crash_image(&dir, &to));
     run(&db, &["PRAGMA CHECKPOINT"]);
     db.close().unwrap();
+
+    let dir = work.join("uncut_then_published");
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.display()
+    ))
+    .unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+        ],
+    );
+    // A reader keeps a later row hot, so the checkpoint seals the rows
+    // before it and writes the manifest without cutting the log
+    let reader = db.clone();
+    run(&reader, &["BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT"]);
+    let _ = reader.query("SELECT COUNT(*) FROM a", ()).unwrap().count();
+    run(&db, &["INSERT INTO a VALUES (1000, 1000)", "PRAGMA CHECKPOINT"]);
+    run(&reader, &["ROLLBACK"]);
+    drop(reader);
+    let to = out.join("uncut_then_published");
+    stoolap::test_failpoints::after_checkpoint_managers_taken(move || crash_image(&dir, &to));
+    run(&db, &["PRAGMA CHECKPOINT"]);
+    db.close().unwrap();
     std::fs::remove_dir_all(&work).unwrap();
 }

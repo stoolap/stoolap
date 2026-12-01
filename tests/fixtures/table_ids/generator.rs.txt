@@ -152,6 +152,23 @@ fn main() {
     );
     db.close().unwrap();
 
+    let dir = work.join("checkpoint_unpublished");
+    let db = open(&dir);
+    run(
+        &db,
+        &[
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+            "PRAGMA CHECKPOINT",
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(101, 150)",
+        ],
+    );
+    let to = out.join("checkpoint_unpublished");
+    stoolap::test_failpoints::after_checkpoint_manifests_persisted(move || crash_image(&dir, &to));
+    run(&db, &["PRAGMA CHECKPOINT"]);
+    db.close().unwrap();
+
     std::fs::remove_dir_all(&work).unwrap();
     let _ = std::fs::remove_file(out.join("sealed_before_ids/db.lock"));
 }

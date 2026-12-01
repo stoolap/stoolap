@@ -621,6 +621,25 @@ impl PersistenceManager {
         wal.replay_two_phase(from_lsn, callback)
     }
 
+    /// Replay the WAL records after `from_lsn` exactly; see `replay_two_phase`
+    pub fn replay_two_phase_after<F>(
+        &self,
+        from_lsn: u64,
+        callback: F,
+    ) -> Result<super::wal_manager::TwoPhaseRecoveryInfo>
+    where
+        F: FnMut(super::wal_manager::WALEntry) -> Result<()>,
+    {
+        let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
+        wal.replay_two_phase_after(from_lsn, callback)
+    }
+
+    /// The LSN after which `replay_two_phase` from `from_lsn` applies records
+    pub fn replay_start(&self, from_lsn: u64) -> Result<u64> {
+        let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
+        Ok(wal.replay_start(from_lsn))
+    }
+
     /// Get the persistence path
     pub fn path(&self) -> &Path {
         &self.path

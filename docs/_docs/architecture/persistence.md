@@ -297,7 +297,7 @@ stoolap -d "file:///path/to/db" --restore
 stoolap -d "file:///path/to/db" --reset-volumes --restore
 ```
 
-A backup is read only by a restore. An open recovers from the volumes and the WAL alone, even when no table has a manifest left, for example after the last table was dropped. `--reset-volumes` without `--restore` therefore opens an empty database and leaves the backups in `snapshots/` for a later `--restore`. When no backup is complete (a table file or its `ddl-*.bin` is missing), `--restore` restores each table the newest backup lists from that table's newest file.
+A backup is read only by a restore. An open recovers from the volumes and the WAL alone, even when no table has a manifest left, for example after the last table was dropped. `--reset-volumes` removes `volumes/`, `wal/` and the `table_ids.bin` of an interrupted move to table ids, so without `--restore` it opens an empty database and leaves the backups in `snapshots/` for a later `--restore`. When no backup is complete (a table file or its `ddl-*.bin` is missing), `--restore` restores each table the newest backup lists from that table's newest file.
 
 ### Snapshot Files
 

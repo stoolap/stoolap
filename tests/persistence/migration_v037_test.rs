@@ -1572,3 +1572,76 @@ fn test_migration_v037_a_table_whose_files_cannot_be_made_fails_the_open() {
     let db = Database::open(&dsn).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
     assert_v037_rows(&db);
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn test_migration_v037_a_crash_between_the_cut_s_manifests_migrates_again() {
+    use stoolap::test_failpoints::{self, FailpointGuard};
+
+    let _failpoints = FailpointGuard::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_dir = tmp.path().join("db");
+    let image = tmp.path().join("image");
+    copy_v037db(&db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    test_failpoints::after_checkpoint_managers_taken(move || {
+        test_failpoints::after_manifest_captured(move || {
+            test_failpoints::after_manifest_captured(move || copy_dir_recursive(&from, &to))
+        })
+    });
+    let db = Database::open(&format!("file://{}", db_dir.display())).unwrap();
+    db.close().unwrap();
+    assert!(image.join("snapshots").exists());
+
+    let db = Database::open(&format!("file://{}", image.display()))
+        .unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_v037_rows(&db);
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM events"), 53);
+    assert!(
+        !image.join("snapshots").exists(),
+        "the migration left snapshots/"
+    );
+}
+
+#[cfg(all(unix, feature = "test-failpoints"))]
+#[test]
+fn test_migration_v037_files_of_an_interrupted_migration_that_stay_fail_the_open() {
+    use std::os::unix::fs::PermissionsExt;
+    use stoolap::test_failpoints::{self, FailpointGuard};
+
+    let _failpoints = FailpointGuard::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_dir = tmp.path().join("db");
+    let image = tmp.path().join("image");
+    copy_v037db(&db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    test_failpoints::after_manifest_captured(move || copy_dir_recursive(&from, &to));
+    let db = Database::open(&format!("file://{}", db_dir.display())).unwrap();
+    db.close().unwrap();
+    let made = std::fs::read_dir(image.join("volumes"))
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_type().unwrap().is_dir())
+        .expect("the crash image holds no table files")
+        .path();
+    std::fs::write(made.join("stray"), b"x").unwrap();
+    std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(made.join("probe"), b"x").is_ok() {
+        // Permissions do not hold this user back
+        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let dsn = format!("file://{}", image.display());
+    let stuck = Database::open(&dsn);
+    std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        stuck.is_err(),
+        "the open went on over the files it could not remove"
+    );
+    drop(stuck);
+    assert!(image.join("snapshots").join("users").exists());
+
+    let db = Database::open(&dsn).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_v037_rows(&db);
+}

@@ -1878,11 +1878,39 @@ impl WALManager {
     where
         F: FnMut(WALEntry) -> Result<()>,
     {
+        self.replay_within(self.replay_start(from_lsn), WAL_INDEX_BYTES, callback)
+    }
+
+    /// `replay_two_phase` of the records after `from_lsn` exactly
+    pub fn replay_two_phase_after<F>(
+        &self,
+        from_lsn: u64,
+        callback: F,
+    ) -> Result<TwoPhaseRecoveryInfo>
+    where
+        F: FnMut(WALEntry) -> Result<()>,
+    {
         self.replay_within(from_lsn, WAL_INDEX_BYTES, callback)
     }
 
-    /// `replay_two_phase`, keeping at most `room` bytes of record offsets
-    /// and markers across the files
+    /// The LSN after which `replay_two_phase` from `from_lsn` applies
+    /// records: 0 stands for the published checkpoint, when there is one
+    pub fn replay_start(&self, from_lsn: u64) -> u64 {
+        // Check for checkpoint — only use checkpoint.lsn when no snapshots were loaded
+        // (from_lsn == 0). When snapshots exist, from_lsn already reflects the safe
+        // replay point. Using checkpoint.lsn to override would skip WAL entries needed
+        // by tables whose snapshots are older (e.g., after a crash during snapshot rename).
+        if from_lsn == 0
+            && let Ok(checkpoint) =
+                CheckpointMetadata::read_from_file(&self.path.join("checkpoint.meta"))
+        {
+            return checkpoint.lsn;
+        }
+        from_lsn
+    }
+
+    /// `replay_two_phase_after`, keeping at most `room` bytes of record
+    /// offsets and markers across the files
     fn replay_within<F>(
         &self,
         from_lsn: u64,
@@ -1894,21 +1922,6 @@ impl WALManager {
     {
         // Flush buffer first
         self.flush()?;
-
-        let mut from_lsn = from_lsn;
-
-        // Check for checkpoint — only use checkpoint.lsn when no snapshots were loaded
-        // (from_lsn == 0). When snapshots exist, from_lsn already reflects the safe
-        // replay point. Using checkpoint.lsn to override would skip WAL entries needed
-        // by tables whose snapshots are older (e.g., after a crash during snapshot rename).
-        if from_lsn == 0 {
-            let checkpoint_path = self.path.join("checkpoint.meta");
-            if let Ok(checkpoint) = CheckpointMetadata::read_from_file(&checkpoint_path)
-                && checkpoint.lsn > from_lsn
-            {
-                from_lsn = checkpoint.lsn;
-            }
-        }
 
         // Collect WAL files to replay
         let mut wal_files: Vec<PathBuf> = Vec::new();

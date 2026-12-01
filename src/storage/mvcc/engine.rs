@@ -51,6 +51,7 @@ mod retype;
 mod table_ids;
 mod volume_load;
 pub use retype::{ColumnTypeChange, RowJudge};
+pub use table_ids::BINDING_FILE as TABLE_IDS_FILE;
 pub(crate) use volume_load::VolumeLoad;
 
 /// The operation byte of an ALTER TABLE ... MODIFY COLUMN record
@@ -994,15 +995,23 @@ fn write_snapshot_metadata(path: &std::path::Path, lsn: u64) -> Result<()> {
     Ok(())
 }
 
-/// Removes the table directories a failed snapshot migration made under
-/// `vol_dir`: the migration starts only when it holds none, and one left
-/// without a manifest would make the next open skip the snapshots
-fn remove_migration_volumes(vol_dir: &std::path::Path) {
-    for entry in std::fs::read_dir(vol_dir).into_iter().flatten().flatten() {
-        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            let _ = std::fs::remove_dir_all(entry.path());
+/// Removes the table directories an interrupted snapshot migration made
+/// under `vol_dir`, so its next attempt starts from the snapshots
+fn remove_migration_volumes(vol_dir: &std::path::Path) -> Result<()> {
+    let entries = match std::fs::read_dir(vol_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path()).map_err(|e| {
+                Error::internal(format!("failed to remove {}: {e}", entry.path().display()))
+            })?;
         }
     }
+    Ok(())
 }
 
 /// Read snapshot LSN from either binary or JSON format (backward compatibility)
@@ -1686,14 +1695,21 @@ impl MVCCEngine {
             let vol_dir = pm.path().join("volumes");
 
             // Legacy snapshots: a database from before volumes whose
-            // migration has not cut the log, so no manifest holds a boundary.
-            // Its binding, written before the migration makes a file, tells
-            // the files an interrupted one made, which go. Backups PRAGMA
-            // SNAPSHOT wrote are not one
+            // migration has not published its cut. Its binding, written
+            // before the migration makes a file, tells the files an
+            // interrupted one made, which go. Backups PRAGMA SNAPSHOT wrote
+            // are not one
             let mut binding = table_ids::Binding::read(pm.path())?;
-            let cut_before = (log.unclaimed.values()).any(|mgr| mgr.manifest().checkpoint_lsn > 0)
-                || named.iter().any(|dir| dir.checkpoint_lsn > 0);
-            let has_legacy_snapshots = !cut_before
+            // A cut is done once its boundary is published, which follows
+            // every manifest it writes
+            let published = crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
+                &pm.path().join("wal").join("checkpoint.meta"),
+            )
+            .map_or(0, |meta| meta.lsn);
+            let cut_published = published > 0
+                && ((log.unclaimed.values()).any(|mgr| mgr.manifest().checkpoint_lsn == published)
+                    || named.iter().any(|dir| dir.checkpoint_lsn == published));
+            let has_legacy_snapshots = !cut_published
                 && (volume_lsn.is_none() || binding.as_ref().is_some_and(|b| b.has_snapshots()))
                 && snapshot_dir.exists()
                 && !super::snapshot::holds_backups(&snapshot_dir)
@@ -1712,7 +1728,7 @@ impl MVCCEngine {
                     binding = Some(ids);
                 }
                 if volume_lsn.is_some() {
-                    remove_migration_volumes(&vol_dir);
+                    remove_migration_volumes(&vol_dir)?;
                     log.unclaimed.clear();
                     named.clear();
                     volume_lsn = None;
@@ -1720,23 +1736,26 @@ impl MVCCEngine {
             }
 
             // Tables from before ids take ids as bound before a directory
-            // moves or a record carries one
+            // moves or a record carries one; a replay continuing them starts
+            // where the one that bound them did
             let log_start = crate::storage::mvcc::wal_manager::WALManager::first_lsn_named(
                 &pm.path().join("wal"),
             );
             if binding.is_none()
-                && let Some(from_lsn) = volume_lsn
+                && let Some(lsn) = volume_lsn
                 && table_ids::needs_owners(&named, log_start)
             {
-                let resolved = self.bind_named_dirs(pm, from_lsn, log_start, &named)?;
+                let from = table_ids::replay_covering(&named, pm.replay_start(lsn)?, log_start);
+                let mut resolved = self.bind_named_dirs(pm, from, log_start, &named)?;
                 if !resolved.is_empty() {
+                    resolved.set_replay_from(from);
                     resolved.write(pm.path())?;
                     binding = Some(resolved);
                 }
             }
             let bound = binding.is_some();
             let mut binding = binding.unwrap_or_default();
-            if bound {
+            if bound && !has_legacy_snapshots {
                 binding.apply(&vol_dir)?;
                 log.unclaimed.clear();
                 named.clear();
@@ -1770,28 +1789,34 @@ impl MVCCEngine {
 
             let mut unreadable = Vec::new();
             let mut snapshot_ids = Vec::new();
-            let replay_from_lsn = if let Some(lsn) = volume_lsn {
-                // New path: load manifests + volumes BEFORE WAL replay.
-                // Volumes must be loaded so is_row_id_in_volume() can check
-                // row_ids for idempotent INSERT during replay.
-                unreadable = self.load_standalone_volumes_no_schema_check(&log.unclaimed);
-                lsn
-            } else if has_legacy_snapshots {
+            let mut snapshots_complete = false;
+            let replay_from_lsn = if has_legacy_snapshots {
                 // Legacy path: load snapshots (creates schemas + version stores)
-                let lsn = match self.load_snapshots(&binding) {
-                    Ok(lsn) => lsn,
+                let (lsn, complete) = match self.load_snapshots(&binding) {
+                    Ok(loaded) => loaded,
                     Err(e) => {
-                        remove_migration_volumes(&vol_dir);
+                        // The binding makes the next open remove them if this cannot
+                        let _ = remove_migration_volumes(&vol_dir);
                         return Err(e);
                     }
                 };
+                snapshots_complete = complete;
                 snapshot_ids = (self.segment_managers.read().iter())
                     .filter(|(name, _)| binding.id_of_snapshot(name).is_none())
                     .filter_map(|(name, mgr)| Some((name.clone(), mgr.table_id()?)))
                     .collect();
-                lsn
+                pm.replay_start(lsn)?
+            } else if let Some(lsn) = volume_lsn {
+                // New path: load manifests + volumes BEFORE WAL replay.
+                // Volumes must be loaded so is_row_id_in_volume() can check
+                // row_ids for idempotent INSERT during replay.
+                unreadable = self.load_standalone_volumes_no_schema_check(&log.unclaimed);
+                match binding.replay_from() {
+                    Some(from) => from,
+                    None => table_ids::replay_covering(&named, pm.replay_start(lsn)?, log_start),
+                }
             } else {
-                0
+                pm.replay_start(0)?
             };
 
             // Clean up stale .dv files from previous versions
@@ -1812,6 +1837,10 @@ impl MVCCEngine {
                 grew = true;
             }
             if grew {
+                // A snapshot path's start comes from the snapshots again
+                if !has_legacy_snapshots && binding.replay_from().is_none() {
+                    binding.set_replay_from(replay_from_lsn);
+                }
                 binding.write(pm.path())?;
             }
             let bound = bound || grew;
@@ -1885,9 +1914,14 @@ impl MVCCEngine {
                 self.compact_after_checkpoint_forced()?;
 
                 // The snapshots were the database, not backups: they go
-                let snapshot_dir = pm.path().join("snapshots");
-                if let Err(e) = std::fs::remove_dir_all(&snapshot_dir) {
-                    eprintln!("Warning: failed to remove snapshots/: {}", e);
+                // once every one of them loaded
+                if snapshots_complete {
+                    let snapshot_dir = pm.path().join("snapshots");
+                    if let Err(e) = std::fs::remove_dir_all(&snapshot_dir) {
+                        eprintln!("Warning: failed to remove snapshots/: {}", e);
+                    }
+                } else {
+                    eprintln!("Warning: snapshots/ is kept: a table's snapshots did not read");
                 }
 
                 // Set loading flag back so the code below clears it
@@ -2099,16 +2133,17 @@ impl MVCCEngine {
 
     /// Load table snapshots from disk for faster recovery
     ///
-    /// Returns the LSN of the snapshot (or 0 if no snapshots found)
-    fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<u64> {
+    /// Returns the LSN of the snapshot (or 0 if no snapshots found), and
+    /// whether every table with a snapshot loaded one
+    fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<(u64, bool)> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok(0),
+            _ => return Ok((0, false)),
         };
 
         let snapshot_dir = pm.path().join("snapshots");
         if !snapshot_dir.exists() {
-            return Ok(0); // No snapshots directory
+            return Ok((0, false)); // No snapshots directory
         }
 
         // Read the snapshot LSN from metadata (supports both binary and JSON formats)
@@ -2121,11 +2156,13 @@ impl MVCCEngine {
         // tables with old snapshots.
         let mut min_header_lsn: u64 = u64::MAX;
         let mut any_snapshot_loaded = false;
+        // Every table with a snapshot loaded one
+        let mut complete = true;
 
         // Find and load table snapshots
         let table_dirs = match std::fs::read_dir(&snapshot_dir) {
             Ok(entries) => entries,
-            Err(_) => return Ok(0),
+            Err(_) => return Ok((0, false)),
         };
 
         for entry in table_dirs.flatten() {
@@ -2139,6 +2176,7 @@ impl MVCCEngine {
             // This provides fallback: if the latest snapshot is corrupted,
             // we can load the previous one and replay WAL from its LSN.
             let snapshot_paths = Self::find_snapshots_newest_first(&entry.path());
+            let mut loaded = snapshot_paths.is_empty();
             for snapshot_path in &snapshot_paths {
                 let vol_path = snapshot_path.with_extension("vol");
                 let has_vol = vol_path.exists();
@@ -2171,6 +2209,7 @@ impl MVCCEngine {
                                 .write()
                                 .insert(table_name.clone(), ts.to_string());
                         }
+                        loaded = true;
                         break; // Successfully loaded, stop trying older snapshots
                     }
                     Err(e) => {
@@ -2179,6 +2218,7 @@ impl MVCCEngine {
                     }
                 }
             }
+            complete &= loaded;
         }
 
         // If no snapshot loaded successfully, replay WAL from the beginning.
@@ -2190,7 +2230,7 @@ impl MVCCEngine {
         if !any_snapshot_loaded {
             let checkpoint_path = pm.path().join("wal").join("checkpoint.meta");
             let _ = std::fs::remove_file(checkpoint_path);
-            return Ok(0);
+            return Ok((0, complete));
         }
 
         // Use the SMALLER of metadata LSN and min header LSN for safety.
@@ -2207,7 +2247,7 @@ impl MVCCEngine {
             std::cmp::min(metadata_lsn, min_header_lsn)
         };
 
-        Ok(snapshot_lsn)
+        Ok((snapshot_lsn, complete))
     }
 
     /// Find snapshot files in a directory, sorted newest-first.
@@ -2582,7 +2622,8 @@ impl MVCCEngine {
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
     /// Returns what the open needs of it once the log is read.
-    /// `log` holds the managers the open loaded from directories of table ids
+    /// `log` holds the managers the open loaded from directories of table
+    /// ids; the records after `from_lsn` are applied, exactly
     fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<Replayed> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
@@ -2591,7 +2632,8 @@ impl MVCCEngine {
 
         // Use two-phase recovery for crash consistency
         // This ensures uncommitted transactions are NOT applied after a crash
-        let result = pm.replay_two_phase(from_lsn, |entry| self.apply_wal_entry(entry, &mut log));
+        let result =
+            pm.replay_two_phase_after(from_lsn, |entry| self.apply_wal_entry(entry, &mut log));
 
         match result {
             Ok(info) => {
@@ -4924,6 +4966,7 @@ impl MVCCEngine {
                         dir: table_name,
                         written: mgr.table_name().to_lowercase().to_string(),
                         checkpoint_lsn: lsn,
+                        holds_volumes: !mgr.manifest().segments.is_empty(),
                     });
                 }
                 Ok(None) => {

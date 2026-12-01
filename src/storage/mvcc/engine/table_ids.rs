@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 /// The file in the database directory that holds the binding until the
 /// log is cut: outside `volumes/`, whose names tables took
-const BINDING_FILE: &str = "table_ids.bin";
+pub const BINDING_FILE: &str = "table_ids.bin";
 const BINDING_MAGIC: &[u8; 8] = b"STLTIDS1";
 
 /// A table directory named after its table, as the open found it
@@ -37,6 +37,8 @@ pub(super) struct NamedDir {
     pub(super) written: String,
     /// The boundary of the last checkpoint that wrote its manifest, 0 for none
     pub(super) checkpoint_lsn: u64,
+    /// Its manifest lists volumes
+    pub(super) holds_volumes: bool,
 }
 
 impl NamedDir {
@@ -54,6 +56,18 @@ impl NamedDir {
 /// records lying above `log_start`
 pub(super) fn needs_owners(named: &[NamedDir], log_start: u64) -> bool {
     named.iter().any(|dir| dir.holds_rows_beyond(log_start))
+}
+
+/// The LSN a replay of a log whose records lie above `log_start` must start
+/// after, for one asked to start after `from_lsn`: the rows of a directory
+/// without a boundary are in the log, but may lie before a boundary another
+/// checkpoint published
+pub(super) fn replay_covering(named: &[NamedDir], from_lsn: u64, log_start: u64) -> u64 {
+    if (named.iter()).any(|dir| dir.checkpoint_lsn == 0 && dir.holds_volumes) {
+        from_lsn.min(log_start)
+    } else {
+        from_lsn
+    }
 }
 
 /// Where a table from before ids comes from, keyed so a later open finds
@@ -75,6 +89,9 @@ enum Source {
 #[derive(Clone, Default)]
 pub(super) struct Binding {
     tables: Vec<(Source, TableId)>,
+    /// The LSN the replay that gave them started after: a later open
+    /// finds the records the ids are keyed by only from there
+    replay_from: Option<u64>,
 }
 
 /// A table the log names, from the first record that does
@@ -130,6 +147,16 @@ impl Binding {
         self.tables.is_empty()
     }
 
+    /// The LSN the replay that gave the ids started after, which an open
+    /// continuing them starts after too
+    pub(super) fn replay_from(&self) -> Option<u64> {
+        self.replay_from
+    }
+
+    pub(super) fn set_replay_from(&mut self, lsn: u64) {
+        self.replay_from = Some(lsn);
+    }
+
     /// The id of the table a record at `lsn` creates
     pub(super) fn id_created_at(&self, lsn: u64) -> Option<TableId> {
         self.tables.iter().find_map(|(source, id)| match source {
@@ -158,7 +185,10 @@ impl Binding {
             (Source::Snapshot(name), TableId::generate())
         })
         .collect();
-        Self { tables }
+        Self {
+            tables,
+            replay_from: None,
+        }
     }
 
     /// Whether it holds the ids of a snapshot migration
@@ -208,6 +238,8 @@ impl Binding {
             at += n;
             Ok(field)
         };
+        let replay_from = u64::from_le_bytes(take(8)?.try_into().map_err(|_| corrupt())?);
+        let replay_from = (replay_from != u64::MAX).then_some(replay_from);
         let count = u32::from_le_bytes(take(4)?.try_into().map_err(|_| corrupt())?);
         let mut tables = Vec::with_capacity(count as usize);
         for _ in 0..count {
@@ -238,13 +270,17 @@ impl Binding {
         if at != body.len() {
             return Err(corrupt());
         }
-        Ok(Some(Self { tables }))
+        Ok(Some(Self {
+            tables,
+            replay_from,
+        }))
     }
 
     /// Writes the binding durably, its entry in the database directory
     /// included
     pub(super) fn write(&self, db_dir: &Path) -> Result<()> {
         let mut bytes = BINDING_MAGIC.to_vec();
+        bytes.extend_from_slice(&self.replay_from.unwrap_or(u64::MAX).to_le_bytes());
         bytes.extend_from_slice(&(self.tables.len() as u32).to_le_bytes());
         for (source, id) in &self.tables {
             let (kind, lsn, name) = match source {
@@ -301,7 +337,8 @@ impl Binding {
                     #[cfg(any(test, feature = "test-failpoints"))]
                     crate::test_failpoints::table_directory_moved_to_id();
                 }
-                (false, true) => {}
+                // A move a crash cut short of its directory sync
+                (false, true) => sync_dir(vol_dir).map_err(|e| io_error("sync", vol_dir, e))?,
                 (true, true) => {
                     return Err(Error::internal(format!(
                         "both {} and {} exist, and the table's files move from the first to \
@@ -400,7 +437,7 @@ impl MVCCEngine {
         named: &[NamedDir],
     ) -> Result<Binding> {
         let mut log = Catalog::default();
-        pm.replay_two_phase(from_lsn, |entry| {
+        pm.replay_two_phase_after(from_lsn, |entry| {
             let name = entry.table_name.to_lowercase();
             match entry.operation {
                 WALOperationType::CreateTable => {

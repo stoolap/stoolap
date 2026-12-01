@@ -516,3 +516,39 @@ fn an_open_that_crashed_after_its_catalog_copies_gives_the_same_ids_again() {
     let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
     assert_renamed_after_cut(&db);
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_open_that_crashed_after_a_new_tables_files_replays_from_where_it_bound_the_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("checkpoint_unpublished", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_manifest_captured(move || crash_image(&from, &to));
+    let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 150));
+    db.close().unwrap();
+    assert!(image.exists(), "the open made no table files");
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 150));
+    assert_eq!(count(&db, "b"), 0);
+}
+
+#[test]
+fn rows_sealed_without_a_boundary_before_a_published_one_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = series(1, 100);
+    expected.push((1000, 1000));
+    let db = open_fixture("uncut_then_published", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), expected);
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(dir.path())).unwrap();
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM a ORDER BY id"),
+        expected,
+        "after reopening"
+    );
+}

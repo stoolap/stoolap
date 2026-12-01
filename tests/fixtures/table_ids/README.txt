@@ -8,8 +8,8 @@ checkout of its build and run as
 
     cargo run --features test-failpoints --example table_ids_fixture -- <out>
 
-- generator.rs.txt, commit f2257625: fixtures 1 to 4 and 6 to 8.
-- generator_v0_5_1.rs.txt, release v0.5.1: fixture 5.
+- generator.rs.txt, commit f2257625: fixtures 1 to 4, 6 to 8 and 10.
+- generator_v0_5_1.rs.txt, release v0.5.1: fixtures 5 and 11.
 - generator_v0_4_2.rs.txt, release v0.4.2, without the feature and with an
   attempt number after <out>: fixture 9. Its writer thread races the
   checkpoint, so it was run until the log held a row of a copied table
@@ -62,3 +62,15 @@ checkpoint_interval=3600, so no background checkpoint runs.
    into w while checkpoints run, and a crash image is taken after one that
    cut the log. Its catalog copies are written one by one after the cut, and
    an insert into w lies between two of them.
+
+10. checkpoint_unpublished: table a, rows 1 to 100 sealed by a checkpoint,
+    an empty table b created and rows 101 to 150 inserted into a, then a
+    crash image taken during a second checkpoint after it wrote every
+    manifest and before it published its boundary: a's manifest is ahead of
+    wal/checkpoint.meta, and b has no directory.
+
+11. uncut_then_published: table a, rows 1 to 100, then (1000, 1000) while a
+    snapshot reader was open, so a checkpoint sealed rows 1 to 100 and wrote
+    a's manifest without a boundary. A crash image taken during a second
+    checkpoint of v0.5.1, after it published its boundary and before it
+    wrote any manifest: the boundary lies past the rows of a's volumes.
