@@ -1901,8 +1901,8 @@ impl MVCCTable {
     }
 
     /// Validates and coerces a row against the schema; a row that needs no
-    /// coercion, holds no refused NULL and no TIMESTAMP outside the stored
-    /// range is valid as is
+    /// coercion, holds no refused NULL, no TIMESTAMP outside the stored range
+    /// and no leap second is valid as is
     #[inline(always)]
     fn validate_and_coerce_row(&self, row: &mut Row) -> Result<()> {
         let columns = &self.cached_schema.columns;
@@ -1915,6 +1915,7 @@ impl MVCCTable {
                     Value::Timestamp(t) => {
                         col.data_type == DataType::Timestamp
                             && crate::core::value::timestamp_fits(t)
+                            && t.timestamp_subsec_nanos() < 1_000_000_000
                     }
                     Value::Extension(_) if col.data_type == DataType::Vector => {
                         value.data_type() == DataType::Vector
@@ -1949,6 +1950,13 @@ impl MVCCTable {
 
         // Validate and coerce each column
         for (i, col) in schema.columns.iter().enumerate() {
+            // A leap second is stored as the next minute plus its fraction, as its text reads
+            if let Some(Value::Timestamp(t)) = row.get(i)
+                && t.timestamp_subsec_nanos() >= 1_000_000_000
+            {
+                let folded = crate::core::value::without_leap_second(*t);
+                let _ = row.set(i, Value::Timestamp(folded));
+            }
             let value = row.get(i).ok_or_else(|| {
                 Error::internal(format!("nil value at index {} (column '{}')", i, col.name))
             })?;
