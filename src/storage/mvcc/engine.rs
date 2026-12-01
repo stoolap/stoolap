@@ -9712,23 +9712,46 @@ impl Engine for MVCCEngine {
         row_ids: &[i64],
         token: crate::storage::mvcc::version_store::LayoutToken,
     ) -> Result<crate::core::RowVec> {
-        self.fetch_rows_by_ids_settled(table_name, row_ids, token, false, None)
-            .map(Option::unwrap_or_default)
+        if let Some(rows) = self.fetch_rows_by_ids_settled(table_name, row_ids, token, None)? {
+            return Ok(rows);
+        }
+        // A commit published to the table across the read: the commits
+        // complete now, one registered view for the hot rows and the sealed
+        use crate::storage::traits::transaction::StatementTable;
+        let view = self.registry.capture_view();
+        let deadline = crate::common::deadline::Deadline::NONE;
+        if let Some(rows) = self.fetch_hot_rows_at(table_name, row_ids, token, &view, deadline)? {
+            view.held()?;
+            return Ok(rows);
+        }
+        // Read committed whatever the engine's default: a view narrows no snapshot
+        let mut tx = self.begin_transaction_with_level(IsolationLevel::ReadCommitted)?;
+        let table = tx.get_read_table_at(table_name, Some(&view), TableUse::Read)?;
+        if table.layout_token() != token {
+            return Err(Error::SchemaChanged {
+                table: table_name.to_string(),
+            });
+        }
+        let every = crate::storage::expression::ConstBoolExpr::true_expr();
+        let rows = table.fetch_rows_by_ids(row_ids, &every, deadline)?;
+        view.held()?;
+        drop(table);
+        tx.rollback()?;
+        Ok(rows)
     }
 }
 
 impl MVCCEngine {
-    /// The rows `row_ids` name in the latest committed state. When `settled`,
-    /// None unless no commit published to the table across the read: a
-    /// commit that has published its rows or tombstones and is not visible
-    /// yet would leave a row half read. A sealed row reads only the columns
-    /// `needed` marks, the others null
+    /// The rows `row_ids` name in the latest committed state, None unless no
+    /// commit published to the table across the read: a commit that has
+    /// published its rows or tombstones and is not visible yet would leave a
+    /// row half read. A sealed row reads only the columns `needed` marks,
+    /// the others null
     pub(crate) fn fetch_rows_by_ids_settled(
         &self,
         table_name: &str,
         row_ids: &[i64],
         token: crate::storage::mvcc::version_store::LayoutToken,
-        settled: bool,
         needed: Option<&[bool]>,
     ) -> Result<Option<crate::core::RowVec>> {
         if !self.is_open() {
@@ -9737,24 +9760,22 @@ impl MVCCEngine {
         let store = self.get_version_store(table_name)?;
         self.check_cold_available(table_name, &store)?;
         let epoch = store.publish_epoch_if_quiet();
-        self.fetch_rows_by_ids_in(table_name, &store, row_ids, token, settled, epoch, needed)
+        self.fetch_rows_by_ids_in(table_name, &store, row_ids, token, epoch, needed)
     }
 
     /// [`Self::fetch_rows_by_ids_settled`] from `store`, found by
     /// `table_name`, whose publish epoch the caller read as `epoch`
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     fn fetch_rows_by_ids_in(
         &self,
         table_name: &str,
         store: &Arc<VersionStore>,
         row_ids: &[i64],
         token: crate::storage::mvcc::version_store::LayoutToken,
-        settled: bool,
         epoch: Option<u64>,
         needed: Option<&[bool]>,
     ) -> Result<Option<crate::core::RowVec>> {
-        if settled && epoch.is_none() {
+        if epoch.is_none() {
             return Ok(None);
         }
         let read_txn_id = INVALID_TRANSACTION_ID + 1;
@@ -9766,9 +9787,9 @@ impl MVCCEngine {
             crate::test_failpoints::pk_hot_rows_fetched();
             let mgr = self.get_or_create_segment_manager(table_name);
             // Hot rows found before the truncate count are read again after
-            // it, and a truncate around the cold read is waited out and retried;
-            // a settled read retries a seal around it too, which removes the
-            // hot rows before it clears their tombstones
+            // it, and a truncate around the cold read is waited out and retried,
+            // as is a seal around it, which removes the hot rows before it
+            // clears their tombstones
             let mut stale = !result.is_empty();
             loop {
                 let begun = mgr.destructions_begun();
@@ -9781,7 +9802,7 @@ impl MVCCEngine {
                     stale = true;
                     continue;
                 }
-                let generation = settled.then(|| mgr.settled_seal_generation());
+                let generation = mgr.settled_seal_generation();
                 if stale {
                     result = store.get_visible_versions_batch(row_ids, read_txn_id.into());
                 }
@@ -9796,7 +9817,7 @@ impl MVCCEngine {
                 }
                 if !mgr.is_destruction_in_progress()
                     && mgr.destructions_begun() == begun
-                    && generation.is_none_or(|generation| mgr.seal_generation() == generation)
+                    && mgr.seal_generation() == generation
                 {
                     break;
                 }
@@ -9811,7 +9832,7 @@ impl MVCCEngine {
         }
         // The rows were captured in the layout the caller resolved for
         store.check_token(token)?;
-        if settled && store.publish_epoch_if_quiet() != epoch {
+        if store.publish_epoch_if_quiet() != epoch {
             return Ok(None);
         }
         Ok(Some(result))
@@ -9867,8 +9888,7 @@ impl MVCCEngine {
         if epoch.is_none() {
             return Ok(None);
         }
-        let rows =
-            self.fetch_rows_by_ids_in(table_name, store, &[row_id], token, true, epoch, needed)?;
+        let rows = self.fetch_rows_by_ids_in(table_name, store, &[row_id], token, epoch, needed)?;
         Ok(rows.map(crate::core::KeyRows::Many))
     }
 
@@ -10106,15 +10126,9 @@ impl MVCCEngine {
             false => None,
         };
         let rows = match found {
-            Some(row_id) => self.fetch_rows_by_ids_in(
-                table_name,
-                store,
-                &[row_id],
-                token,
-                true,
-                Some(epoch),
-                needed,
-            )?,
+            Some(row_id) => {
+                self.fetch_rows_by_ids_in(table_name, store, &[row_id], token, Some(epoch), needed)?
+            }
             None => Some(crate::core::RowVec::new()),
         };
         if mgr.seal_generation() != generation {

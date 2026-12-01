@@ -26,6 +26,7 @@ mod compaction_tombstone_holders_test;
 mod count_inside_seal_test;
 mod deduped_count_test;
 mod failed_commit_sealed_rows_test;
+mod fetch_sealed_update_test;
 mod file_volume_eviction_test;
 mod limit_seal_consistency_test;
 mod maintenance_limit_test;
