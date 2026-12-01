@@ -396,6 +396,8 @@ SELECT name, price FROM products ORDER BY price DESC LIMIT 10;
 
 Columns not specified in the INSERT column list receive their DEFAULT values.
 
+A DEFAULT its column's type cannot read, such as `'banana'` for an INTEGER or a TIMESTAMP column, is an error for the row that takes it, whether the row leaves the column out, names `DEFAULT` in its place or is updated with `SET col = DEFAULT`: `cannot convert value 'banana' to Integer for column 'n'`. The row is not written with NULL. A row that gives the column a value of its own is written as usual.
+
 ### UPDATE
 
 The UPDATE statement modifies existing data.
