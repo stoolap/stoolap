@@ -609,3 +609,119 @@ fn an_open_that_crashed_while_its_cut_removed_log_files_replays_from_the_cut() {
     assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 150));
     assert_eq!(rows(&db, "SELECT id, n FROM c ORDER BY id"), series(1, 100));
 }
+
+#[test]
+fn rows_sealed_without_a_boundary_after_their_cuts_tables_were_dropped_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = series(1, 50);
+    b.push((1000, 1000));
+    let db = open_fixture("dropped_then_unbounded", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), b);
+    assert!(
+        db.query("SELECT COUNT(*) FROM a", ()).is_err(),
+        "the dropped table came back"
+    );
+}
+
+#[test]
+fn rows_sealed_without_a_boundary_under_a_name_a_lost_rename_moved_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("uncut_then_published", dir.path());
+    // The rename moved the directory, and a crash lost its record
+    std::fs::rename(dir.path().join("volumes/a"), dir.path().join("volumes/b")).unwrap();
+    let mut expected = series(1, 100);
+    expected.push((1000, 1000));
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), expected);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_snapshot_migration_that_crashed_after_its_cut_keeps_a_table_the_log_dropped_dropped() {
+    use stoolap::test_failpoints;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("last_table_dropped", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    test_failpoints::after_checkpoint_manifests_persisted(move || {
+        test_failpoints::after_old_wal_file_removed(move || crash_image(&from, &to))
+    });
+    let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    db.close().unwrap();
+    assert!(image.join("snapshots").exists(), "no crash image taken");
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert!(
+        db.query("SELECT COUNT(*) FROM a", ()).is_err(),
+        "the dropped table came back"
+    );
+    assert!(!image.join("snapshots").exists(), "the snapshots stayed");
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_snapshot_migration_whose_copies_open_the_log_reopens_after_its_snapshots_went() {
+    use stoolap::test_failpoints;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("snapshot_at_the_log_end", &db_dir);
+    for entry in std::fs::read_dir(db_dir.join("wal")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    // Snapshots that name no source LSN, as files before format 3 do
+    for table in ["a", "b"] {
+        for entry in std::fs::read_dir(db_dir.join("snapshots").join(table)).unwrap() {
+            let path = entry.unwrap().path();
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[28..36].copy_from_slice(&0u64.to_le_bytes());
+            let body = bytes.len() - 4;
+            let crc = crc32fast::hash(&bytes[..body]);
+            bytes[body..].copy_from_slice(&crc.to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+        }
+    }
+    let (from, to) = (db_dir.clone(), image.clone());
+    test_failpoints::after_checkpoint_managers_taken(move || {
+        test_failpoints::after_checkpoint_managers_taken(move || crash_image(&from, &to))
+    });
+    let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    db.close().unwrap();
+    assert!(image.exists(), "the open ran no second checkpoint");
+    assert!(
+        !image.join("snapshots").exists(),
+        "the migration kept snapshots/"
+    );
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_snapshots_directory_that_cannot_be_listed_fails_the_open() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    fixture("snapshot_at_the_log_end", dir.path());
+    let snapshots = dir.path().join("snapshots");
+    std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&snapshots).is_ok() {
+        // Permissions do not hold this user back
+        std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let hidden = Database::open(&dsn(dir.path()));
+    std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(hidden.is_err(), "the open went on without the snapshots");
+    drop(hidden);
+
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
+}

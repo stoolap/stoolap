@@ -28,4 +28,16 @@ fn main() {
     }
     db.create_snapshot().unwrap();
     db.close().unwrap();
+
+    let dir = out.join("last_table_dropped");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.create_snapshot().unwrap();
+    db.execute("DROP TABLE a", ()).unwrap();
+    db.close().unwrap();
 }

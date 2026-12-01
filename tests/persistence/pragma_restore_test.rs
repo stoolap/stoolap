@@ -613,3 +613,35 @@ fn test_restore_a_snapshot_past_16_mib_twice() {
         assert_eq!(read, payload(77777), "restore {restore}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn test_restore_that_cannot_list_a_backup_stops_and_keeps_the_live_rows() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restore_unlisted");
+    let db = Database::open(&format!("file://{}", path.display())).unwrap();
+    for sql in [
+        "CREATE TABLE x (id INTEGER PRIMARY KEY)",
+        "INSERT INTO x VALUES (1), (2)",
+        "CREATE TABLE y (id INTEGER PRIMARY KEY)",
+        "INSERT INTO y VALUES (1)",
+        "PRAGMA SNAPSHOT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let x = path.join("snapshots/x");
+    std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&x).is_ok() {
+        // Permissions do not hold this user back
+        std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+
+    let restored = db.restore_snapshot(None);
+    std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(restored.is_err(), "the restore went on without x's backup");
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM x"), 2);
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM y"), 1);
+}

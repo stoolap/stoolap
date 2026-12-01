@@ -1656,10 +1656,6 @@ fn test_migration_v037_a_crash_in_the_checkpoint_after_its_cut_keeps_the_migrate
     let db_dir = tmp.path().join("db");
     let image = tmp.path().join("image");
     copy_v037db(&db_dir);
-    // A snapshot that does not read keeps snapshots/ past the cut
-    for entry in std::fs::read_dir(db_dir.join("snapshots/documents")).unwrap() {
-        std::fs::write(entry.unwrap().path(), b"not a snapshot").unwrap();
-    }
     let (from, to) = (db_dir.clone(), image.clone());
     test_failpoints::after_checkpoint_manifests_persisted(move || {
         test_failpoints::after_checkpoint_manifests_persisted(move || {
@@ -1702,6 +1698,34 @@ fn test_migration_v037_a_snapshot_directory_that_cannot_be_listed_fails_the_open
     drop(hidden);
     assert!(documents.exists());
 
+    let db = Database::open(&dsn).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM documents"), 8);
+    assert_v037_rows(&db);
+}
+
+#[test]
+fn test_migration_v037_a_table_none_of_whose_snapshots_read_fails_the_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_dir = tmp.path().join("db");
+    copy_v037db(&db_dir);
+    let documents = db_dir.join("snapshots/documents");
+    let kept: Vec<(std::path::PathBuf, Vec<u8>)> = std::fs::read_dir(&documents)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| (path.clone(), std::fs::read(&path).unwrap()))
+        .collect();
+    for (path, _) in &kept {
+        std::fs::write(path, b"not a snapshot").unwrap();
+    }
+
+    let dsn = format!("file://{}", db_dir.display());
+    assert!(
+        Database::open(&dsn).is_err(),
+        "the open went on without the table documents"
+    );
+    for (path, bytes) in &kept {
+        std::fs::write(path, bytes).unwrap();
+    }
     let db = Database::open(&dsn).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
     assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM documents"), 8);
     assert_v037_rows(&db);

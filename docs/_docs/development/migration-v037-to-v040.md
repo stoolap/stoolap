@@ -37,7 +37,7 @@ v0.4.0 replaces the snapshot-based persistence engine with an immutable volume-b
 When you open a v0.3.7 database with v0.4.0 for the first time, the engine performs a one-time migration:
 
 1. Detects `snapshots/` directory exists and `volumes/` does not
-2. Loads all snapshot `.bin` files into the hot buffer
+2. Loads all snapshot `.bin` files into the hot buffer. A table whose newest snapshot cannot be read loads its previous one; a table none of whose snapshots can be read, or a `snapshots/` directory that cannot be listed, stops the open with an error before anything is migrated
 3. Replays WAL entries written after the last snapshot
 4. Seals all hot data into immutable `.vol` files under `volumes/<table id>/`, each table taking a new id
 5. Creates `manifest.bin` for each table

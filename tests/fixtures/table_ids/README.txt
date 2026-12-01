@@ -9,16 +9,17 @@ checkout of its build and run as
     cargo run --features test-failpoints --example table_ids_fixture -- <out>
 
 - generator.rs.txt, commit f2257625: fixtures 1 to 4, 6 to 8, 10 and 14.
-- generator_v0_5_1.rs.txt, release v0.5.1: fixtures 5, 11 and 13.
+- generator_v0_5_1.rs.txt, release v0.5.1: fixtures 5, 11, 13 and 15.
 - generator_v0_4_2.rs.txt, release v0.4.2, without the feature and with an
   attempt number after <out>: fixture 9. Its writer thread races the
   checkpoint, so it was run until the log held a row of a copied table
   between two catalog copies; attempt 2 of a run did.
-- generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixture 12.
+- generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12
+  and 16.
 
-db.lock files were left out. Every database but fixture 12 is opened with
-checkpoint_interval=3600, so no background checkpoint runs; v0.3.7 has no
-checkpoint, and its generator writes no snapshot but the one it asks for.
+db.lock files were left out. Every database but fixtures 12 and 16 is opened
+with checkpoint_interval=3600, so no background checkpoint runs; v0.3.7 has
+no checkpoint, and its generator writes no snapshot but the ones it asks for.
 
 1. sealed_before_ids: table s (id INTEGER PRIMARY KEY, n INTEGER), rows
    (1, 1) to (100, 100) sealed by a checkpoint, then closed. Its files are
@@ -93,3 +94,15 @@ checkpoint, and its generator writes no snapshot but the one it asks for.
     with wal_max_size=2048 a table c created with rows 1 to 50 and 51 to 100
     and rows 101 to 150 into a, and a crash image taken. The log rotated
     between them: c is created in the oldest file and gets rows in the next.
+
+15. dropped_then_unbounded: table a, rows 1 to 100 and then 101 to 150,
+    each sealed by a checkpoint of v0.5.1 that cut the log, then a dropped,
+    table b created with rows 1 to 50, and (1000, 1000) while a snapshot
+    reader was open, so a checkpoint sealed rows 1 to 50 and wrote b's
+    manifest without a boundary. A crash image taken during the next
+    checkpoint, after it published its boundary and before it wrote any
+    manifest: no manifest holds a boundary below b's rows.
+
+16. last_table_dropped: table a (rows 1 to 100), a snapshot of v0.3.7, then
+    a dropped and the database closed: the log drops the snapshot's only
+    table.

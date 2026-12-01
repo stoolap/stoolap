@@ -64,6 +64,40 @@ fn unbounded_with_volumes(named: &[NamedDir]) -> impl Iterator<Item = &NamedDir>
     (named.iter()).filter(|dir| dir.checkpoint_lsn == 0 && dir.holds_volumes)
 }
 
+/// The table directories of `snapshot_dir`, none when it is missing; a
+/// listing that cannot be read is an error, never a table less
+pub(super) fn snapshot_tables(snapshot_dir: &Path) -> Result<Vec<String>> {
+    let entries = match std::fs::read_dir(snapshot_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_error("read", snapshot_dir, e)),
+    };
+    let mut tables = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error("read", snapshot_dir, e))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| io_error("read", &entry.path(), e))?;
+        if file_type.is_dir() {
+            tables.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    Ok(tables)
+}
+
+/// Removes the snapshots a migration moved into volumes, durably, before
+/// its binding goes: without both, an open would migrate them again
+pub(super) fn remove_snapshots(db_dir: &Path) -> Result<()> {
+    let snapshot_dir = db_dir.join("snapshots");
+    match std::fs::remove_dir_all(&snapshot_dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(io_error("remove", &snapshot_dir, e));
+        }
+        _ => {}
+    }
+    sync_dir(db_dir).map_err(|e| io_error("sync", db_dir, e))
+}
+
 /// Where a table from before ids comes from, keyed so a later open finds
 /// it again
 #[derive(Clone)]
@@ -102,8 +136,12 @@ struct LoggedTable {
     dropped_at: Option<u64>,
     /// Created by a record without an id, None until a record says
     before_ids: Option<bool>,
+    /// Some record creating it carries an id
+    carries_id: bool,
     /// The LSN of its first row record
     first_row: Option<u64>,
+    /// From the last record that created it to the last that needed it
+    known: Option<(u64, u64)>,
     /// Each name it took, from the LSN it took it at; 0 for its name
     /// before the log's records
     names: Vec<(u64, String)>,
@@ -182,19 +220,12 @@ impl Binding {
             .any(|(source, bound)| *bound == id && matches!(source, Source::Record(_)))
     }
 
-    /// New ids for the tables whose snapshots `snapshot_dir` holds, by the
+    /// New ids for the tables of a snapshot from before volumes, by the
     /// names of their directories
-    pub(super) fn for_snapshots(snapshot_dir: &Path) -> Self {
-        let tables = (std::fs::read_dir(snapshot_dir)
-            .into_iter()
-            .flatten()
-            .flatten())
-        .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
-        .map(|entry| {
-            let name = entry.file_name().to_string_lossy().to_lowercase();
-            (Source::Snapshot(name), TableId::generate())
-        })
-        .collect();
+    pub(super) fn for_snapshots(tables: &[String]) -> Self {
+        let tables = (tables.iter())
+            .map(|name| (Source::Snapshot(name.to_lowercase()), TableId::generate()))
+            .collect();
         Self {
             tables,
             ..Self::default()
@@ -251,7 +282,7 @@ impl Binding {
         let replay_from = u64::from_le_bytes(take(8)?.try_into().map_err(|_| corrupt())?);
         let replay_from = (replay_from != u64::MAX).then_some(replay_from);
         let cut_at = u64::from_le_bytes(take(8)?.try_into().map_err(|_| corrupt())?);
-        let cut_at = (cut_at != 0).then_some(cut_at);
+        let cut_at = (cut_at != u64::MAX).then_some(cut_at);
         let count = u32::from_le_bytes(take(4)?.try_into().map_err(|_| corrupt())?);
         let mut tables = Vec::with_capacity(count as usize);
         for _ in 0..count {
@@ -294,7 +325,7 @@ impl Binding {
     pub(super) fn write(&self, db_dir: &Path) -> Result<()> {
         let mut bytes = BINDING_MAGIC.to_vec();
         bytes.extend_from_slice(&self.replay_from.unwrap_or(u64::MAX).to_le_bytes());
-        bytes.extend_from_slice(&self.cut_at.unwrap_or(0).to_le_bytes());
+        bytes.extend_from_slice(&self.cut_at.unwrap_or(u64::MAX).to_le_bytes());
         bytes.extend_from_slice(&(self.tables.len() as u32).to_le_bytes());
         for (source, id) in &self.tables {
             let (kind, lsn, name) = match source {
@@ -398,6 +429,9 @@ impl Binding {
 struct Catalog {
     tables: Vec<LoggedTable>,
     live: KeyMap<String, usize>,
+    /// Where a replay cannot start: from a record that makes a table known
+    /// to the last record that needs it known
+    spans: Vec<(u64, u64)>,
 }
 
 impl Catalog {
@@ -412,11 +446,46 @@ impl Catalog {
             record: None,
             dropped_at: None,
             before_ids: None,
+            carries_id: false,
             first_row: None,
+            known: Some((0, 0)),
             names: vec![(0, name.to_string())],
         });
         self.live.insert(name.to_string(), self.tables.len() - 1);
         self.tables.len() - 1
+    }
+
+    /// `named`, for a record at `lsn` that needs the table known
+    fn used(&mut self, name: &str, lsn: u64) -> usize {
+        let at = self.named(name);
+        if let Some(span) = &mut self.tables[at].known {
+            span.1 = lsn;
+        }
+        at
+    }
+
+    /// The latest LSN at or below `before - 1`, and at or above `log_start`,
+    /// after which the log creates each table before a record needs it
+    fn known_before(&self, before: u64, log_start: u64) -> Option<u64> {
+        let mut lsn = before.checked_sub(1)?;
+        while let Some(created) = (self.spans.iter())
+            .filter(|&&(from, until)| from <= lsn && lsn < until)
+            .map(|&(from, _)| from)
+            .min()
+        {
+            lsn = created.checked_sub(1)?;
+        }
+        (lsn >= log_start).then_some(lsn)
+    }
+
+    /// Whether table `at` may own `dir`, written under its manifest's name
+    /// at `lsn` or later: called that since, and by the directory's name
+    /// now, or live while no live table has that name, as after a rename
+    /// whose record a crash lost
+    fn may_own(&self, at: usize, dir: &NamedDir, lsn: u64) -> bool {
+        let table = &self.tables[at];
+        let moved_away = table.dropped_at.is_none() && !self.live.contains_key(&dir.dir);
+        table.called_since(lsn, &dir.written) && (table.last_name() == dir.dir || moved_away)
     }
 
     /// Whether table `at` may have lived at `lsn`: created at or before it,
@@ -442,13 +511,12 @@ impl MVCCEngine {
     /// The LSN a replay asked to start after `from_lsn` starts after. The
     /// rows of a directory without a boundary are in the log, possibly
     /// before a boundary another checkpoint published; the replay then
-    /// starts at the latest point before its table's first row whose tables
-    /// the log knows: one of `boundaries`, or 0 for a log from its start
+    /// starts before its table's first row, at the latest point after which
+    /// the log creates every table it names
     pub(super) fn replay_covering(
         &self,
         pm: &PersistenceManager,
         named: &[NamedDir],
-        boundaries: &[u64],
         from_lsn: u64,
         log_start: u64,
     ) -> Result<u64> {
@@ -458,20 +526,21 @@ impl MVCCEngine {
         let log = self.read_catalog(pm, 0)?;
         let mut start = from_lsn;
         for dir in unbounded_with_volumes(named) {
-            let Some(first_row) = (log.tables.iter())
-                .filter(|table| table.dropped_at.is_none() && table.last_name() == dir.dir)
-                .find_map(|table| table.first_row)
-            else {
+            // A table that took an id has its files elsewhere
+            let first_row = (0..log.tables.len())
+                .filter(|&at| !log.tables[at].carries_id && log.may_own(at, dir, 0))
+                .filter_map(|at| log.tables[at].first_row)
+                .min();
+            let Some(first_row) = first_row.filter(|&lsn| lsn <= start) else {
                 continue;
             };
-            // With none, its rows lie before a cut that sealed or deleted them
-            if let Some(below) = (boundaries.iter().copied())
-                .chain((log_start == 0).then_some(0))
-                .filter(|&lsn| lsn < first_row)
-                .max()
-            {
-                start = start.min(below);
-            }
+            start = log.known_before(first_row, log_start).ok_or_else(|| {
+                Error::internal(format!(
+                    "the rows of volumes/{} are in the log from LSN {first_row}, and no point \
+                     before it starts a log that creates every table it names (refusing to open)",
+                    dir.dir
+                ))
+            })?;
         }
         Ok(start)
     }
@@ -490,7 +559,11 @@ impl MVCCEngine {
                         Some(&at) => {
                             let table = &mut log.tables[at];
                             table.before_ids.get_or_insert(table_id.is_none());
+                            table.carries_id |= table_id.is_some();
                             table.record.get_or_insert(entry.lsn);
+                            if let Some(span) = table.known.replace((entry.lsn, entry.lsn)) {
+                                log.spans.push(span);
+                            }
                         }
                         None => {
                             log.live.insert(name.clone(), log.tables.len());
@@ -499,40 +572,48 @@ impl MVCCEngine {
                                 record: Some(entry.lsn),
                                 dropped_at: None,
                                 before_ids,
+                                carries_id: table_id.is_some(),
                                 first_row: None,
+                                known: Some((entry.lsn, entry.lsn)),
                                 names: vec![(entry.lsn, name)],
                             });
                         }
                     }
                 }
                 WALOperationType::DropTable => {
-                    let at = log.named(&name);
+                    let at = log.used(&name, entry.lsn);
                     log.live.remove(&name);
                     log.tables[at].dropped_at = Some(entry.lsn);
+                    if let Some(span) = log.tables[at].known.take() {
+                        log.spans.push(span);
+                    }
                 }
                 WALOperationType::AlterTable if entry.data.first() == Some(&ALTER_RENAME_TABLE) => {
                     let new = renamed_to(&entry.data).unwrap_or_default().to_lowercase();
                     if !log.live.contains_key(&new) {
-                        let at = log.named(&name);
+                        let at = log.used(&name, entry.lsn);
                         log.live.remove(&name);
                         log.tables[at].names.push((entry.lsn, new.clone()));
                         log.live.insert(new, at);
                     }
                 }
                 WALOperationType::Insert | WALOperationType::Update | WALOperationType::Delete => {
-                    let at = log.named(&name);
+                    let at = log.used(&name, entry.lsn);
                     log.tables[at].first_row.get_or_insert(entry.lsn);
                 }
                 WALOperationType::TruncateTable
                 | WALOperationType::AlterTable
                 | WALOperationType::CreateIndex
                 | WALOperationType::DropIndex => {
-                    log.named(&name);
+                    log.used(&name, entry.lsn);
                 }
                 _ => {}
             }
             Ok(())
         })?;
+        for table in &mut log.tables {
+            log.spans.extend(table.known.take());
+        }
         Ok(log)
     }
 
@@ -564,11 +645,8 @@ impl MVCCEngine {
             // name no table holds now
             let candidates: Vec<usize> = (0..log.tables.len())
                 .filter(|&at| {
-                    let table = &log.tables[at];
-                    let moved_away = table.dropped_at.is_none() && !log.live.contains_key(&dir.dir);
-                    table.before_ids != Some(false)
-                        && table.called_since(lsn, &dir.written)
-                        && (table.last_name() == dir.dir || moved_away)
+                    log.tables[at].before_ids != Some(false)
+                        && log.may_own(at, dir, lsn)
                         && log.may_live_at(at, lsn)
                 })
                 .collect();
