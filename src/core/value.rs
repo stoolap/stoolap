@@ -1416,6 +1416,12 @@ pub fn parse_timestamp(s: &str) -> Result<DateTime<Utc>> {
     }
 }
 
+/// Whether `t` lies in years 0000 to 9999 UTC, the range a TIMESTAMP is
+/// computed in and its text form writes
+pub(crate) fn timestamp_computable(t: &DateTime<Utc>) -> bool {
+    (0..=9999).contains(&chrono::Datelike::year(t))
+}
+
 /// Whether `t` lies in the range a TIMESTAMP is stored and handed out in,
 /// the times whose nanoseconds since the epoch fit an i64: from
 /// 1677-09-21 00:12:43.145224192 to 2262-04-11 23:47:16.854775807 UTC
@@ -1522,8 +1528,13 @@ fn parse_timestamp_formats(s: &str) -> Result<DateTime<Utc>> {
                 if !zone_written(s) {
                     continue;
                 }
-                if let Ok(dt) = DateTime::parse_from_str(s, format) {
-                    return Ok(dt.with_timezone(&Utc));
+                // In UTC the zone can move the year out of the range
+                if let Some(t) = DateTime::parse_from_str(s, format)
+                    .ok()
+                    .map(|t| t.with_timezone(&Utc))
+                    .filter(timestamp_computable)
+                {
+                    return Ok(t);
                 }
             } else if let Ok(ndt) = NaiveDateTime::parse_from_str(s, format) {
                 return Ok(Utc.from_utc_datetime(&ndt));

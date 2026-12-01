@@ -22,7 +22,7 @@ CREATE TABLE events (
 );
 ```
 
-A TIMESTAMP is computed with between `0000-01-01 00:00:00` and `9999-12-31 23:59:59.999999999`: a comparison, a `CAST` or a literal such as `'9999-12-31'` reads it in full. Moving a timestamp by an INTERVAL or a number of days (`+`, `-`, `DATE_ADD`, `DATE_SUB`) to a point outside that range is an error.
+A TIMESTAMP is computed with between `0000-01-01 00:00:00` and `9999-12-31 23:59:59.999999999`: a comparison, a `CAST` or a literal such as `'9999-12-31'` reads it in full. Moving a timestamp by an INTERVAL or a number of days (`+`, `-`, `DATE_ADD`, `DATE_SUB`) to a point outside that range is an error. The range is in UTC: a text with a zone is read as a TIMESTAMP only when its UTC time lies in it, so `'9999-12-31T23:00:00-01:00'`, which is `10000-01-01 00:00:00` UTC, reads as no timestamp, as `'10000-01-01'` does.
 
 A table stores a TIMESTAMP as nanoseconds since 1970-01-01, which holds `1677-09-21 00:12:43.145224192` to `2262-04-11 23:47:16.854775807` UTC. Writing one outside that range with `INSERT`, `UPDATE` or an upsert, or giving one to the existing rows with `ALTER TABLE ... ADD COLUMN ... DEFAULT` or `MODIFY COLUMN`, is an error and changes nothing, as is reading a table `AS OF TIMESTAMP` a time outside it, `TIME_TRUNC` of one, and handing one to a driver through the C API. For "no end", store NULL rather than a far date such as `9999-12-31`.
 
