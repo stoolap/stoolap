@@ -2058,9 +2058,9 @@ pub struct SegmentManager {
     /// definition; never taken back, so work prepared before one never
     /// publishes after it
     definition_epoch: std::sync::atomic::AtomicU64,
-    /// The table's id, naming its directory; None for a table created
-    /// before ids, whose directory is named after it
-    table_id: Option<TableId>,
+    /// The table's id, naming its directory; unset for a table created
+    /// before ids, whose directory is named after it until an open moves it
+    table_id: std::sync::OnceLock<TableId>,
 }
 
 impl SegmentManager {
@@ -2098,15 +2098,14 @@ impl SegmentManager {
             cleanups_open: std::sync::atomic::AtomicUsize::new(0),
             cleanups_done: std::sync::atomic::AtomicU64::new(0),
             shortcut_trusted: std::sync::atomic::AtomicBool::new(true),
-            table_id: None,
+            table_id: std::sync::OnceLock::new(),
         }
     }
 
     /// A manager for table `table_name` created now with id `table_id`
     pub fn with_id(table_name: &str, table_id: TableId, volume_dir: Option<PathBuf>) -> Self {
-        let mut mgr = Self::new(table_name, volume_dir);
-        mgr.table_id = Some(table_id);
-        mgr.manifest.get_mut().table_id = Some(table_id);
+        let mgr = Self::new(table_name, volume_dir);
+        mgr.give_id(table_id);
         mgr
     }
 
@@ -2153,7 +2152,7 @@ impl SegmentManager {
             cleanups_open: std::sync::atomic::AtomicUsize::new(0),
             cleanups_done: std::sync::atomic::AtomicU64::new(0),
             shortcut_trusted: std::sync::atomic::AtomicBool::new(trusted),
-            table_id,
+            table_id: table_id.map(std::sync::OnceLock::from).unwrap_or_default(),
         }
     }
 
@@ -2164,7 +2163,16 @@ impl SegmentManager {
 
     /// The table's id; None for a table created before ids
     pub fn table_id(&self) -> Option<TableId> {
-        self.table_id
+        self.table_id.get().copied()
+    }
+
+    /// Gives a table created before ids its id, once its directory was
+    /// moved to the id; an id it has stays
+    pub fn give_id(&self, table_id: TableId) {
+        let mut manifest = self.manifest.write();
+        if self.table_id.set(table_id).is_ok() {
+            manifest.table_id = Some(table_id);
+        }
     }
 
     pub(crate) fn schema_generation(&self) -> u64 {
@@ -2566,7 +2574,7 @@ impl SegmentManager {
     /// The table's directory under `volume_dir`: its id's, or `table_name`'s
     /// for a table created before ids
     fn dir_in(&self, volume_dir: &Path, table_name: &str) -> PathBuf {
-        match self.table_id {
+        match self.table_id() {
             Some(id) => volume_dir.join(id.to_string()),
             None => volume_dir.join(table_name),
         }

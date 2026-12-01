@@ -1352,9 +1352,6 @@ pub struct MVCCEngine {
     /// What the files last held in full, None before any; a close that
     /// finds it unchanged has nothing to checkpoint
     settled: Mutex<Option<Settled>>,
-    /// Set by an open that gave the tables from before ids their ids and
-    /// closed the engine, for the open that moves their directories
-    reopen: AtomicBool,
     /// Hot size limits and the seal request they raise, shared with commits
     hot_limits: Arc<HotLimits>,
     /// Prevents concurrent checkpoint cycles (background thread vs PRAGMA SNAPSHOT).
@@ -1633,7 +1630,6 @@ impl MVCCEngine {
             segment_managers: Arc::new(RwLock::new(KeyMap::default())),
             force_seal_all: AtomicBool::new(false),
             settled: Mutex::new(None),
-            reopen: AtomicBool::new(false),
             hot_limits,
             checkpoint_mutex: Mutex::new(()),
             close_serial: Mutex::new(()),
@@ -1867,6 +1863,7 @@ impl MVCCEngine {
             // Clear the loading flag
             self.loading_from_disk.store(false, Ordering::Release);
 
+            // The tables from before ids: a move found begun is finished
             match given {
                 Some(last_lsn) => self.settle_table_ids(pm, last_lsn)?,
                 None => self.give_table_ids(pm)?,
@@ -1876,23 +1873,13 @@ impl MVCCEngine {
         // Note: Cleanup is started separately via start_cleanup() after Arc wrapping
         // because start_periodic_cleanup requires Arc<Self>
 
-        // The open that follows moves the directories of the ids given above
-        if self.reopen.load(Ordering::Acquire) {
-            self.close_engine()?;
-        }
         Ok(())
     }
 
-    /// Whether the open gave ids to the tables from before ids and closed
-    /// the engine: a new engine opened on the database moves their
-    /// directories to the ids
-    pub fn closed_to_reopen(&self) -> bool {
-        self.reopen.load(Ordering::Acquire)
-    }
-
-    /// Gives each table from before ids an id, in a journal the next open
-    /// applies, once a checkpoint left its rows in volumes and the log with
-    /// catalog copies alone. Without that cut the tables stay as they are
+    /// Gives each table from before ids an id and moves its directory to
+    /// it, once a checkpoint left its rows in volumes and the log with
+    /// catalog copies alone. Without that cut the tables stay as they are.
+    /// The ids are in a journal first: an open after a crash applies it
     fn give_table_ids(&self, pm: &PersistenceManager) -> Result<()> {
         let names: Vec<String> = {
             let schemas = self.schemas.read();
@@ -1915,11 +1902,20 @@ impl MVCCEngine {
             );
             return Ok(());
         }
-        table_ids::Journal::new(pm.current_lsn(), names).write(pm.path())?;
+        let ids = table_ids::Journal::new(pm.current_lsn(), names);
+        ids.write(pm.path())?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::table_ids_written();
-        self.reopen.store(true, Ordering::Release);
-        Ok(())
+        ids.apply(&pm.path().join("volumes"))?;
+        {
+            let mgrs = self.segment_managers.read();
+            for (name, id) in ids.tables() {
+                if let Some(mgr) = mgrs.get(name) {
+                    mgr.give_id(id);
+                }
+            }
+        }
+        self.settle_table_ids(pm, ids.last_lsn())
     }
 
     /// Cuts the log past the catalog copies from before the ids, and removes

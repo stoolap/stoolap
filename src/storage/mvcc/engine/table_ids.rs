@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use crate::common::KeyMap;
 use crate::core::{Error, Result};
 use crate::storage::volume::manifest::{TableId, TableManifest};
+use crate::storage::volume::writer::VolumeFile;
 
 use super::TABLE_IDS_FILE;
 
@@ -127,11 +128,20 @@ impl Journal {
 
         let path = Self::path(db_dir);
         let tmp = path.with_extension("bin.tmp");
-        std::fs::write(&tmp, &bytes).map_err(|e| io_error("write", &tmp, e))?;
-        (std::fs::File::open(&tmp).and_then(|file| file.sync_all()))
-            .map_err(|e| io_error("sync", &tmp, e))?;
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp).map_err(|e| io_error("create", &tmp, e))?;
+            file.write_all(&bytes)
+                .map_err(|e| io_error("write", &tmp, e))?;
+            file.sync_all().map_err(|e| io_error("sync", &tmp, e))?;
+        }
         std::fs::rename(&tmp, &path).map_err(|e| io_error("rename", &tmp, e))?;
         sync_dir(db_dir)
+    }
+
+    /// Each table with the id given to it
+    pub(super) fn tables(&self) -> impl Iterator<Item = (&str, TableId)> {
+        self.tables.iter().map(|(name, id)| (name.as_str(), *id))
     }
 
     pub(super) fn remove(db_dir: &Path) -> Result<()> {
@@ -160,7 +170,9 @@ impl Journal {
                     by_id.display()
                 )));
             }
-            std::fs::rename(&named, &by_id).map_err(|e| io_error("move", &named, e))?;
+            // A volume file the engine holds follows its directory
+            VolumeFile::relocate(&named, &by_id, || std::fs::rename(&named, &by_id))
+                .map_err(|e| io_error("move", &named, e))?;
             moved = true;
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::table_dir_moved();

@@ -298,6 +298,11 @@ fn assert_moved_to_ids(db: &Database, db_dir: &Path, case: &str) {
         sealed,
         "{case}"
     );
+    assert_eq!(
+        rows(db, "SELECT id, n FROM s WHERE n = 50"),
+        vec![(50, 50)],
+        "{case}"
+    );
     assert_eq!(count(db, "e"), 0, "{case}");
     assert_eq!(
         rows(db, "SELECT id, n FROM low ORDER BY id"),
@@ -388,4 +393,25 @@ fn a_move_to_ids_cut_short_at_any_step_reopens_with_the_same_rows() {
             db.close().unwrap();
         }
     }
+}
+
+#[test]
+fn an_engine_opened_on_tables_from_before_ids_takes_a_transaction() {
+    use stoolap::storage::traits::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    fixture("empty_beside_sealed", dir.path());
+    let config = stoolap::storage::config::Config::with_path(dir.path().to_str().unwrap());
+    let engine = stoolap::storage::mvcc::MVCCEngine::new(config);
+    engine.open_engine().unwrap();
+    let tx = engine
+        .begin_transaction()
+        .unwrap_or_else(|e| panic!("no transaction after the open: {e}"));
+    assert!(tx.get_table("s").is_ok(), "table s is not there");
+    drop(tx);
+    let dirs = table_dirs(dir.path());
+    assert!(
+        dirs.len() == 2 && dirs.iter().all(|dir| dir.len() == 32),
+        "{dirs:?}"
+    );
+    engine.close_engine().unwrap();
 }
