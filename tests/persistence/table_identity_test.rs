@@ -536,3 +536,40 @@ fn a_directory_in_the_way_of_a_table_under_another_name_refuses_the_open() {
         db.close().unwrap();
     }
 }
+
+#[test]
+fn two_directories_that_may_hold_one_table_refuse_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("empty_beside_sealed", dir.path());
+    let volumes = dir.path().join("volumes");
+    std::fs::rename(volumes.join("s"), volumes.join("r")).unwrap();
+    std::fs::create_dir(volumes.join("s")).unwrap();
+    std::fs::copy(
+        volumes.join("e").join("manifest.bin"),
+        volumes.join("s").join("manifest.bin"),
+    )
+    .unwrap();
+    let manifest = std::fs::read(volumes.join("r").join("manifest.bin")).unwrap();
+
+    let error = match Database::open(&dsn(dir.path())) {
+        Ok(_) => panic!("the open succeeded with two directories for table s"),
+        Err(e) => e.to_string(),
+    };
+    for path in [volumes.join("r"), volumes.join("s")] {
+        let path = path.display().to_string();
+        assert!(error.contains(&path), "{path} is not named: {error}");
+    }
+    assert_eq!(
+        std::fs::read(volumes.join("r").join("manifest.bin")).unwrap(),
+        manifest,
+        "the refused open wrote the manifest"
+    );
+    assert!(!dir.path().join("table_ids.bin").exists(), "ids were given");
+
+    std::fs::remove_dir_all(volumes.join("s")).unwrap();
+    for round in ["the open", "the reopen"] {
+        let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("{round}: {e}"));
+        assert_moved_to_ids(&db, dir.path(), round);
+        db.close().unwrap();
+    }
+}

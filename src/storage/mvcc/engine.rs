@@ -189,6 +189,13 @@ type ReplayTable = (
     Arc<crate::storage::volume::manifest::SegmentManager>,
 );
 
+/// The table name a manifest holds, when its directory has another name,
+/// with the manager loaded from the directory
+type MisnamedDir = (
+    String,
+    Arc<crate::storage::volume::manifest::SegmentManager>,
+);
+
 /// The WAL LSN and the id counters the files last held in full
 struct Settled {
     lsn: u64,
@@ -1699,7 +1706,8 @@ impl MVCCEngine {
                 ids,
                 ..Default::default()
             };
-            let volume_lsn = self.load_manifests_from_volumes(&mut log.unclaimed)?;
+            let mut misnamed = Vec::new();
+            let volume_lsn = self.load_manifests_from_volumes(&mut log.unclaimed, &mut misnamed)?;
             // New volume ids start above every id an earlier run used, in
             // a file's name or a manifest's count, whatever the clock reads
             {
@@ -1781,7 +1789,7 @@ impl MVCCEngine {
             // A table whose files a rename cut short left under another
             // name gets them back before a manifest is written there
             if given.is_none() {
-                self.name_table_directories(&pm.path().join("volumes"))?;
+                self.name_table_directories(&pm.path().join("volumes"), &misnamed)?;
             }
 
             // History opens at the recovered state, above every sequence
@@ -1926,37 +1934,48 @@ impl MVCCEngine {
         self.settle_table_ids(pm, ids.last_lsn())
     }
 
-    /// Moves the files a rename of an older build left under another name,
-    /// cut short before its record, back under their table's name, before
-    /// a manifest is written under the other. A directory in the way of
-    /// one refuses the open
-    fn name_table_directories(&self, vol_dir: &std::path::Path) -> Result<()> {
+    /// Settles each directory whose manifest names another table, once the
+    /// log is replayed and before a manifest is written there. One whose
+    /// rename the log lacks goes back under the table's name; when that
+    /// table has a directory already, which holds it cannot be told, and
+    /// the open is refused
+    fn name_table_directories(
+        &self,
+        vol_dir: &std::path::Path,
+        misnamed: &[MisnamedDir],
+    ) -> Result<()> {
         use crate::storage::volume::writer::VolumeFile;
-        let misnamed: Vec<_> = {
-            let schemas = self.schemas.read();
-            let mgrs = self.segment_managers.read();
-            let held = |name: &String| mgrs.get(name).cloned().map(|mgr| (name.clone(), mgr));
-            (schemas.keys().filter_map(held))
-                .filter(|(name, mgr)| {
-                    mgr.table_id().is_none() && mgr.table_name().as_str() != name.as_str()
-                })
-                .collect()
-        };
-        for (name, mgr) in misnamed {
-            let held = mgr.table_name();
-            let (from, to) = (vol_dir.join(held.as_str()), vol_dir.join(&name));
-            if to.exists() {
+        for (written, mgr) in misnamed {
+            let dir = mgr.table_name();
+            let holder = {
+                let schemas = self.schemas.read();
+                let mgrs = self.segment_managers.read();
+                let of = |name: &str| mgrs.get(name).filter(|_| schemas.contains_key(name));
+                // The log holds the rename: the directory's name is the table's
+                if of(dir.as_str()).is_some_and(|held| Arc::ptr_eq(held, mgr)) {
+                    continue;
+                }
+                of(written).cloned()
+            };
+            // A table created with an id has its files under the id
+            let Some(holder) =
+                holder.filter(|held| held.table_id().is_none() && dir.as_str() != written)
+            else {
+                continue;
+            };
+            let (from, to) = (vol_dir.join(dir.as_str()), vol_dir.join(written));
+            if !Arc::ptr_eq(&holder, mgr) || to.exists() {
                 return Err(Error::internal(format!(
-                    "the files of table '{}' are in {}, where a rename that did not finish \
-                     left them, and {} is in the way (refusing to open: a checkpoint would \
-                     part the table from its files; remove the directory that is not the \
-                     table's)",
-                    name,
-                    from.display(),
-                    to.display()
+                    "the files of table '{}' may be in {} or in {}, whose manifest names it \
+                     as a rename that did not finish leaves it (refusing to open: a \
+                     checkpoint would part the table from its files; remove the directory \
+                     that is not the table's)",
+                    written,
+                    to.display(),
+                    from.display()
                 )));
             }
-            mgr.rename_with(&name, || {
+            mgr.rename_with(written, || {
                 VolumeFile::relocate(&from, &to, || std::fs::rename(&from, &to))
             })
             .map_err(|e| {
@@ -1968,8 +1987,8 @@ impl MVCCEngine {
                 ))
             })?;
             let mut mgrs = self.segment_managers.write();
-            if (mgrs.get(held.as_str())).is_some_and(|other| Arc::ptr_eq(other, &mgr)) {
-                mgrs.remove(held.as_str());
+            if (mgrs.get(dir.as_str())).is_some_and(|other| Arc::ptr_eq(other, mgr)) {
+                mgrs.remove(dir.as_str());
             }
         }
         Ok(())
@@ -4935,6 +4954,7 @@ impl MVCCEngine {
             crate::storage::volume::manifest::TableId,
             Arc<crate::storage::volume::manifest::SegmentManager>,
         >,
+        misnamed: &mut Vec<MisnamedDir>,
     ) -> Result<Option<u64>> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
@@ -5010,6 +5030,7 @@ impl MVCCEngine {
                         // A directory of that name keeps its own manager
                         mgrs.entry(written.to_string())
                             .or_insert_with(|| Arc::clone(&mgr));
+                        misnamed.push((written.to_string(), Arc::clone(&mgr)));
                     }
                     mgrs.insert(table_name, mgr);
                 }
