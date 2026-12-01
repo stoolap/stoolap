@@ -14,7 +14,8 @@
 
 //! A text reads as one TIMESTAMP whenever and wherever it is read: a time of
 //! day alone is that time on 1970-01-01, a date alone is its midnight in any
-//! of the documented forms, and a year is written with four digits.
+//! of the documented forms, a year is written with four digits, and a text
+//! with a zone reads only when its UTC time lies in years 0000 to 9999.
 
 use stoolap::core::Value;
 use stoolap::Database;
@@ -43,20 +44,22 @@ fn open(name: &str, sealed: bool, dir: &tempfile::TempDir) -> Database {
 
 /// The first column of every row, as its text form, sorted
 fn texts(db: &Database, sql: &str, params: Vec<Value>) -> Vec<String> {
-    let mut out: Vec<String> = db
-        .query(sql, params)
-        .unwrap_or_else(|e| panic!("{sql}: {e}"))
-        .map(|row| {
-            let row = row.unwrap();
-            match row.get_value(0).cloned() {
-                Some(Value::Timestamp(ts)) => ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                Some(value) => value.to_string(),
-                None => "NULL".into(),
-            }
-        })
-        .collect();
+    answer(db, sql, params).unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+/// `texts`, or the error the statement fails with
+fn answer(db: &Database, sql: &str, params: Vec<Value>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for row in db.query(sql, params).map_err(|e| e.to_string())? {
+        let row = row.map_err(|e| e.to_string())?;
+        out.push(match row.get_value(0).cloned() {
+            Some(Value::Timestamp(ts)) => ts.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            Some(value) => value.to_string(),
+            None => "NULL".into(),
+        });
+    }
     out.sort();
-    out
+    Ok(out)
 }
 
 #[test]
@@ -161,6 +164,110 @@ fn a_date_alone_reads_in_every_documented_form_with_a_four_digit_year() {
             .unwrap_or_default();
         if !got.contains(&format!("cannot cast TEXT '{text}' to TIMESTAMP")) {
             wrong.push(format!("{text:?}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_zoned_text_outside_years_0000_to_9999_in_utc_reads_as_no_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = Vec::new();
+    for sealed in [false, true] {
+        let db = open(
+            &format!("timestamp_text_zoned_range_{sealed}"),
+            sealed,
+            &dir,
+        );
+        // 10000-01-01 00:00:00 and -0001-12-31 23:30:00 in UTC
+        for far in ["9999-12-31T23:00:00-01:00", "0000-01-01T00:30:00+01:00"] {
+            let none = || Ok(Vec::new());
+            let null = || Ok(vec!["NULL".to_string()]);
+            let refused = |needle: &str| Err(needle.to_string());
+            let text = || vec![Value::text(far)];
+            for (sql, params, want) in [
+                (
+                    format!("SELECT id FROM t WHERE ts <> '{far}'"),
+                    vec![],
+                    none(),
+                ),
+                ("SELECT id FROM t WHERE ts <> $1".into(), text(), none()),
+                (
+                    format!("SELECT id FROM t WHERE CASE WHEN ts <> '{far}' THEN 1 ELSE 0 END = 1"),
+                    vec![],
+                    none(),
+                ),
+                (
+                    format!("SELECT id FROM t GROUP BY id, ts HAVING ts <> '{far}'"),
+                    vec![],
+                    none(),
+                ),
+                (
+                    format!("SELECT ts <> '{far}' FROM t WHERE id = 2"),
+                    vec![],
+                    null(),
+                ),
+                (
+                    format!("SELECT CAST('{far}' AS TIMESTAMP)"),
+                    vec![],
+                    refused("cannot cast TEXT"),
+                ),
+                (
+                    "SELECT CAST($1 AS TIMESTAMP)".into(),
+                    text(),
+                    refused("cannot cast TEXT"),
+                ),
+                (
+                    format!("SELECT TIMESTAMP '{far}'"),
+                    vec![],
+                    refused("invalid TIMESTAMP literal"),
+                ),
+                (
+                    format!("SELECT EXTRACT(YEAR FROM '{far}')"),
+                    vec![],
+                    refused("could not parse timestamp"),
+                ),
+                (
+                    format!("SELECT DATE_TRUNC('day', '{far}')"),
+                    vec![],
+                    refused("could not parse timestamp"),
+                ),
+                (
+                    "SELECT DATE_ADD($1, 0, 'day')".into(),
+                    text(),
+                    refused("could not parse timestamp"),
+                ),
+                (
+                    format!("INSERT INTO t (id, ts) VALUES (9, '{far}')"),
+                    vec![],
+                    refused("cannot convert value"),
+                ),
+            ] {
+                let got = match answer(&db, &sql, params.clone()) {
+                    Err(e) => match &want {
+                        Err(needle) if e.contains(needle.as_str()) => continue,
+                        _ => Err(e),
+                    },
+                    rows => rows,
+                };
+                if got != want {
+                    wrong.push(format!(
+                        "sealed {sealed}: {sql} {params:?} gave {got:?}, want {want:?}"
+                    ));
+                }
+            }
+        }
+        // The same texts one hour inside the range read in full
+        for (text, want) in [
+            ("9999-12-31T23:00:00+01:00", "9999-12-31T22:00:00Z"),
+            ("0000-01-01T00:30:00-01:00", "0000-01-01T01:30:00Z"),
+        ] {
+            let got = texts(&db, "SELECT CAST($1 AS TIMESTAMP)", vec![Value::text(text)]);
+            if got != [want] {
+                wrong.push(format!(
+                    "sealed {sealed}: {text:?} read as {got:?}, want {want}"
+                ));
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

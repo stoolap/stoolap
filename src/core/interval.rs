@@ -19,6 +19,7 @@
 use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, Utc};
 
 use super::integer::integer_from_text;
+use super::value::timestamp_computable;
 use super::{Error, Result};
 
 /// A unit an INTERVAL counts in
@@ -239,7 +240,7 @@ pub fn shift(t: DateTime<Utc>, interval: Interval, subtract: bool) -> Result<Dat
         }
     };
     moved
-        .filter(|moved| (0..=9999).contains(&moved.year()))
+        .filter(timestamp_computable)
         .ok_or_else(|| Error::Type(format!("{t} moved by an INTERVAL is out of range")))
 }
 

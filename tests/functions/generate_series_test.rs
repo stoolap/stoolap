@@ -1185,15 +1185,24 @@ fn a_series_past_the_row_cap_is_refused_not_cut_short() {
     ] {
         assert_eq!(collect_i64(&db, sql), vec![1], "{sql}");
     }
-    // A start outside the TIMESTAMP range ends the series at its first value
-    assert_eq!(
-        collect_i64(
-            &db,
-            "SELECT COUNT(*) FROM generate_series('9999-12-31T23:00:00-01:00', \
-             '9999-12-31T23:59:00', '-1 microsecond')"
-        ),
-        vec![0]
-    );
+    // A start outside the TIMESTAMP range, which only a bound value gives,
+    // ends the series at its first value
+    let far = chrono::NaiveDate::from_ymd_opt(10000, 1, 1)
+        .and_then(|day| day.and_hms_opt(0, 0, 0))
+        .unwrap()
+        .and_utc();
+    let count = db
+        .query(
+            "SELECT COUNT(*) FROM generate_series($1, '9999-12-31T23:59:00', '-1 microsecond')",
+            vec![stoolap::core::Value::Timestamp(far)],
+        )
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .get::<i64>(0)
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[test]
