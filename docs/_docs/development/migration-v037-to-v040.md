@@ -250,7 +250,7 @@ BEGIN ISOLATION LEVEL SNAPSHOT;
 COMMIT;
 ```
 
-Each tombstone stores a `commit_seq`. A snapshot transaction at `begin_seq=N` only sees tombstones with `commit_seq <= N`. This means concurrent modifications to cold rows are invisible to running snapshot transactions.
+Each tombstone stores a `commit_seq`. A snapshot transaction sees a tombstone only when its commit was complete as the snapshot began. This means concurrent modifications to cold rows are invisible to running snapshot transactions.
 
 ### Cold-Row Write Conflict Detection
 

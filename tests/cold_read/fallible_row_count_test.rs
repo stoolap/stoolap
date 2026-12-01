@@ -20,6 +20,7 @@ use stoolap::core::{DataType, Result, Row, RowVec, SchemaBuilder, Value};
 use stoolap::functions::scalar::SleepFunction;
 use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
 use stoolap::storage::expression::ComparisonExpr;
+use stoolap::storage::mvcc::registry::CommitCut;
 use stoolap::storage::mvcc::version_store::{AggregateInput, AggregateOp, GroupBy};
 use stoolap::storage::mvcc::{MVCCTable, TransactionVersionStore, VersionStore};
 use stoolap::storage::traits::Table;
@@ -86,7 +87,7 @@ fn cold_table_with_index(dir: &Path, snapshot: bool, indexed: bool) -> (Segmente
         hot.create_btree_index("v", false, Some("idx_t_v")).unwrap();
     }
     let table = if snapshot {
-        SegmentedTable::with_snapshot_seq(hot, manager, 1)
+        SegmentedTable::with_snapshot(hot, manager, CommitCut::through(1))
     } else {
         SegmentedTable::new(hot, manager)
     };

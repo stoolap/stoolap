@@ -42,6 +42,7 @@ mod returning_atomicity_test;
 mod savepoint_semantics_test;
 mod semi_join_as_of_test;
 mod session_isolation_test;
+mod snapshot_begin_cut_test;
 mod snapshot_history_test;
 mod snapshot_index_bound_test;
 mod statement_atomicity_test;

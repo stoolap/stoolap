@@ -251,8 +251,25 @@ fn a_snapshot_begun_while_the_commit_is_in_flight_reads_none_of_the_volume() {
         changed, 0,
         "the snapshot updated rows of a commit in flight"
     );
-    reader.execute("ROLLBACK", ()).unwrap();
     db.engine().complete_born_volume_for_test(stage);
+    let wrong = differences(&answers(&reader), &expected);
+    assert!(
+        wrong.is_empty(),
+        "after the commit completed: {}",
+        wrong.join("\n")
+    );
+    assert!(
+        db.engine().retire_volume_births_for_test("t"),
+        "the volume's birth retired under a snapshot that does not see it"
+    );
+    let wrong = differences(&answers(&reader), &expected);
+    assert!(
+        wrong.is_empty(),
+        "after births retired: {}",
+        wrong.join("\n")
+    );
+    reader.execute("ROLLBACK", ()).unwrap();
+    assert!(!db.engine().retire_volume_births_for_test("t"));
 }
 
 #[test]
