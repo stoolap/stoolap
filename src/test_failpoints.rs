@@ -1651,15 +1651,13 @@ thread_local! {
     static RENAME_MOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
-/// Run once on this thread when its next table rename has moved the
-/// directory, before the table takes its new name: the window in which the
-/// old name and the new directory disagree. A table with an id moves no
-/// directory: it runs once the rename is made, before its record
-pub fn in_rename_after_the_move(hook: impl FnOnce() + 'static) {
+/// Run once on this thread when its next table rename has renamed the
+/// table, before its record
+pub fn in_rename_before_its_record(hook: impl FnOnce() + 'static) {
     RENAME_MOVED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
-pub(crate) fn rename_directory_moved() {
+pub(crate) fn rename_made() {
     let hook = RENAME_MOVED_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
@@ -1667,33 +1665,17 @@ pub(crate) fn rename_directory_moved() {
 }
 
 thread_local! {
-    static RENAME_MOVING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static ID_MOVE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
-/// Run once on this thread when its next table rename has renamed the
-/// schemas and is about to move the directory, which may fail and undo them
-pub fn in_rename_before_the_move(hook: impl FnOnce() + 'static) {
-    RENAME_MOVING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+/// Run once on this thread when an open has moved the directory of a
+/// table from before ids to its id's
+pub fn in_id_migration_after_a_move(hook: impl FnOnce() + 'static) {
+    ID_MOVE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
-pub(crate) fn rename_directory_moving() {
-    let hook = RENAME_MOVING_HOOK.with(|slot| slot.borrow_mut().take());
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-thread_local! {
-    static VOLUME_PATH_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-}
-
-/// Run once after resolving a volume path, before acquiring its file owner.
-pub fn after_volume_file_path(hook: impl FnOnce() + 'static) {
-    VOLUME_PATH_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-}
-
-pub(crate) fn volume_file_path_resolved() {
-    let hook = VOLUME_PATH_HOOK.with(|slot| slot.borrow_mut().take());
+pub(crate) fn table_directory_moved_to_id() {
+    let hook = ID_MOVE_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -3387,18 +3369,6 @@ pub fn volume_file_drops_by_fence() -> (usize, usize) {
 
 pub(crate) fn volume_file_dropped() {
     count_by_fence_depth(&VOLUME_FILE_DROPS);
-}
-
-/// Ids of the volume files whose drop closed a kept descriptor
-static DESCRIPTORS_CLOSED_AT_DROP: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-
-/// Whether the drop of volume file `id` has closed its kept descriptor
-pub fn descriptor_closed_at_drop(id: u64) -> bool {
-    DESCRIPTORS_CLOSED_AT_DROP.lock().contains(&id)
-}
-
-pub(crate) fn volume_file_descriptor_closed(id: u64) {
-    DESCRIPTORS_CLOSED_AT_DROP.lock().push(id);
 }
 
 /// Volumes this thread loaded through the live segment map, not through a

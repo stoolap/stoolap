@@ -48,6 +48,7 @@ use crate::storage::volume::manifest::Pending;
 use crate::storage::volume::row_ids::RowIds;
 
 mod retype;
+mod table_ids;
 mod volume_load;
 pub use retype::{ColumnTypeChange, RowJudge};
 pub(crate) use volume_load::VolumeLoad;
@@ -172,6 +173,11 @@ struct ReplayLog {
     /// The ids CreateTable records carried whose manifest the open did not
     /// find, though the table's files are made with it before its record
     lost: KeySet<crate::storage::volume::manifest::TableId>,
+    /// The ids the directories of tables from before ids moved to, by the
+    /// LSN of the record that creates each table
+    binding: table_ids::Binding,
+    /// Whether a record from before ids created a table
+    before_ids: bool,
 }
 
 /// A table's name as a log record spells it, its store and its segment manager
@@ -1350,11 +1356,6 @@ pub struct MVCCEngine {
     /// Volume loads whose rows are in the log ahead of their commit marker:
     /// a checkpoint cuts the log only while there is none
     volume_loads: Arc<AtomicUsize>,
-    /// The table names a rename the log still holds gave or took, which
-    /// take no volume load; cleared by a cut no rename came during
-    renamed_since_cut: Arc<parking_lot::Mutex<KeySet<String>>>,
-    /// Renames so far, for a cut to tell whether one came during it
-    renames: Arc<AtomicU64>,
     /// The open transactions that created a table, entered before the table
     /// is in `schemas`: the catalog copies wait until they end
     creating_txns: Arc<parking_lot::Mutex<KeySet<i64>>>,
@@ -1447,20 +1448,13 @@ fn get_or_create_segment_manager(
 /// its volumes retire, then its manifest goes, then its directory if
 /// nothing a reader still holds is left in it
 fn remove_dropped_table_files(
-    persistence: &Option<PersistenceManager>,
-    table_name: &str,
     mgr: Option<&crate::storage::volume::manifest::SegmentManager>,
 ) -> Result<()> {
-    let Some(pm) = persistence.as_ref().filter(|pm| pm.is_enabled()) else {
+    let Some((mgr, table_dir)) = mgr.and_then(|mgr| Some((mgr, mgr.table_dir()?))) else {
         return Ok(());
     };
-    let table_dir = mgr
-        .and_then(|mgr| mgr.table_dir())
-        .unwrap_or_else(|| pm.path().join("volumes").join(table_name));
     let _ = crate::storage::volume::io::delete_all_volumes(&table_dir);
-    if let Some(mgr) = mgr {
-        mgr.retire()?;
-    }
+    mgr.retire()?;
     let _ = std::fs::remove_dir(&table_dir);
     Ok(())
 }
@@ -1616,8 +1610,6 @@ impl MVCCEngine {
             close_serial: Mutex::new(()),
             seal_fence: Arc::new(parking_lot::RwLock::new(())),
             volume_loads: Arc::new(AtomicUsize::new(0)),
-            renamed_since_cut: Arc::new(parking_lot::Mutex::new(KeySet::default())),
-            renames: Arc::new(AtomicU64::new(0)),
             creating_txns: Arc::new(parking_lot::Mutex::new(KeySet::default())),
             compaction_running: Arc::new(AtomicBool::new(false)),
             backfill_running: AtomicBool::new(false),
@@ -1671,7 +1663,34 @@ impl MVCCEngine {
 
             // Volume recovery takes priority over snapshot backup files.
             let mut log = ReplayLog::default();
-            let volume_lsn = self.load_manifests_from_volumes(&mut log.unclaimed)?;
+            let mut named = Vec::new();
+            let mut volume_lsn =
+                self.load_manifests_from_volumes(&mut log.unclaimed, &mut named)?;
+            // The directories of tables from before ids move to directories
+            // named by ids, as bound before the first move
+            let vol_dir = pm.path().join("volumes");
+            let mut binding = table_ids::Binding::read(&vol_dir)?;
+            let published = crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
+                &pm.path().join("wal").join("checkpoint.meta"),
+            );
+            if binding.is_none()
+                && let Some(from_lsn) = volume_lsn
+                && table_ids::needs_owners(&named, published.ok().map(|meta| meta.lsn))
+            {
+                let resolved = self.bind_named_dirs(pm, from_lsn, &named)?;
+                if !resolved.dirs.is_empty() {
+                    resolved.write(&vol_dir)?;
+                    binding = Some(resolved);
+                }
+            }
+            let bound = binding.is_some();
+            if let Some(binding) = binding {
+                binding.apply(&vol_dir)?;
+                log.unclaimed.clear();
+                named.clear();
+                volume_lsn = self.load_manifests_from_volumes(&mut log.unclaimed, &mut named)?;
+                log.binding = binding;
+            }
             // New volume ids start above every id an earlier run used, in
             // a file's name or a manifest's count, whatever the clock reads
             {
@@ -1720,15 +1739,13 @@ impl MVCCEngine {
                 lsn
             } else if has_legacy_snapshots {
                 // Legacy path: load snapshots (creates schemas + version stores)
-                let snapshot_lsn = match self.load_snapshots() {
+                match self.load_snapshots() {
                     Ok(lsn) => lsn,
                     Err(e) => {
                         remove_migration_volumes(&pm.path().join("volumes"));
                         return Err(e);
                     }
-                };
-                self.load_standalone_volumes();
-                snapshot_lsn
+                }
             } else {
                 0
             };
@@ -1738,7 +1755,8 @@ impl MVCCEngine {
 
             // Replay WAL entries after the checkpoint/snapshot LSN
             // A log of catalog records only adds nothing the files lack
-            if self.replay_wal(replay_from_lsn, log)? && !has_legacy_snapshots {
+            let (settled, before_ids) = self.replay_wal(replay_from_lsn, log)?;
+            if settled && !has_legacy_snapshots && !before_ids {
                 let counters = (self.version_stores.read().values())
                     .map(|store| (Arc::downgrade(store), store.get_auto_increment_counter()))
                     .collect();
@@ -1799,8 +1817,11 @@ impl MVCCEngine {
                 // Clear loading flag temporarily so checkpoint can write WAL
                 self.loading_from_disk.store(false, Ordering::Release);
 
-                // Force seal ALL hot rows into volumes
-                self.checkpoint_cycle_inner(true)?;
+                // Force seal ALL hot rows into volumes; the snapshots go
+                // only once the log's catalog copies carry the tables' ids
+                if !self.checkpoint_cycle_cutting(true)? {
+                    return Err(self.uncut_migration());
+                }
                 self.compact_after_checkpoint_forced()?;
 
                 // The snapshots were the database, not backups: they go
@@ -1825,9 +1846,18 @@ impl MVCCEngine {
                     let stores = self.version_stores.read();
                     stores.values().any(|s| s.committed_row_count() > 0)
                 };
-                if has_hot_rows {
+                // A table from before ids leaves the log only through a cut
+                // whose catalog copies carry the ids
+                let migrating = before_ids || bound;
+                if has_hot_rows || migrating {
                     // A checkpoint, so the next recovery starts past the log sealed here
-                    self.checkpoint_cycle_inner(true)?;
+                    let cut = self.checkpoint_cycle_cutting(true)?;
+                    if migrating && !cut {
+                        return Err(self.uncut_migration());
+                    }
+                }
+                if bound {
+                    table_ids::Binding::remove(&vol_dir)?;
                 }
                 self.loading_from_disk.store(true, Ordering::Release);
             }
@@ -2060,9 +2090,9 @@ impl MVCCEngine {
                 let use_volume = has_vol || file_size > 16 * 1024 * 1024;
 
                 let load_result = if use_volume {
-                    self.load_table_snapshot_as_volume(&table_name, snapshot_path, false)?
+                    self.load_table_snapshot_as_volume(&table_name, snapshot_path)?
                 } else {
-                    self.load_table_snapshot(&table_name, snapshot_path, false)
+                    self.load_table_snapshot(&table_name, snapshot_path)
                 };
                 match load_result {
                     Ok(source_lsn) => {
@@ -2144,14 +2174,13 @@ impl MVCCEngine {
         snapshots
     }
 
-    /// Load a single table's snapshot from disk; with `new_id`, as a table
-    /// a restore creates, with a new id and its files.
+    /// Load a single table's snapshot from disk, as a table with a new id
+    /// and its files.
     /// Returns the source_lsn from the snapshot header (0 if v2 format or not available)
     fn load_table_snapshot(
         &self,
         _table_name: &str,
         snapshot_path: &std::path::Path,
-        new_id: bool,
     ) -> Result<u64> {
         let mut reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
 
@@ -2182,9 +2211,7 @@ impl MVCCEngine {
             true
         })?;
 
-        if new_id {
-            self.create_restored_table_files(&table_name_lower)?;
-        }
+        self.create_restored_table_files(&table_name_lower)?;
         // Store the schema and version store
         {
             let mut schemas = self.schemas.write();
@@ -2203,12 +2230,11 @@ impl MVCCEngine {
     /// The inner error is a snapshot or file that cannot be read, so an
     /// older snapshot may be tried; the outer one, writing or promoting
     /// the volume, fails the caller, which would otherwise lose the table.
-    /// With `new_id`, as a table a restore creates, with a new id
+    /// It takes a new id and its files
     fn load_table_snapshot_as_volume(
         &self,
         _table_name: &str,
         snapshot_path: &std::path::Path,
-        new_id: bool,
     ) -> Result<Result<u64>> {
         // Derive the volume file path from the snapshot path:
         // snapshot-20260314-001020.947.bin → snapshot-20260314-001020.947.vol
@@ -2239,9 +2265,7 @@ impl MVCCEngine {
             ));
             register_pk_index(&schema, &version_store);
 
-            if new_id {
-                self.create_restored_table_files(&table_name_lower)?;
-            }
+            self.create_restored_table_files(&table_name_lower)?;
             // Store schema and version store
             {
                 let mut schemas = self.schemas.write();
@@ -2311,9 +2335,7 @@ impl MVCCEngine {
         let vol_row_count = volume.meta.row_count;
         drop(volume);
 
-        if new_id {
-            self.create_restored_table_files(&table_name_lower)?;
-        }
+        self.create_restored_table_files(&table_name_lower)?;
         // Store schema and empty version store
         {
             let mut schemas = self.schemas.write();
@@ -2348,18 +2370,14 @@ impl MVCCEngine {
     /// snapshot's directory, and with it the file beside the snapshot
     fn register_snapshot_volume(&self, table_name: &str, vol_path: &std::path::Path) -> Result<()> {
         let promoted = self
-            .persistence
-            .as_ref()
-            .as_ref()
-            .zip(self.promote_snapshot_vol_to_standalone(table_name, vol_path));
-        let Some((pm, volume_id)) = promoted else {
+            .promote_snapshot_vol_to_standalone(table_name, vol_path)
+            .zip(self.table_dir(table_name));
+        let Some((volume_id, dir)) = promoted else {
             return Err(Error::internal(format!(
                 "the snapshot volume of table {table_name} could not be promoted to volumes/"
             )));
         };
-        let path = self
-            .table_dir(pm, table_name)
-            .join(format!("vol_{:016x}.vol", volume_id));
+        let path = dir.join(format!("vol_{:016x}.vol", volume_id));
         let volume = crate::storage::volume::io::read_volume_from_disk(&path)?;
         self.register_volume_with_id(table_name, Arc::new(volume), volume_id)
     }
@@ -2382,10 +2400,14 @@ impl MVCCEngine {
         table_name: &str,
         vol_path: &std::path::Path,
     ) -> Option<u64> {
-        let pm = match self.persistence.as_ref() {
-            Some(pm) if pm.is_enabled() => pm,
-            _ => return None,
-        };
+        if !self
+            .persistence
+            .as_ref()
+            .as_ref()
+            .is_some_and(|pm| pm.is_enabled())
+        {
+            return None;
+        }
 
         if !vol_path.exists() {
             return None;
@@ -2400,7 +2422,7 @@ impl MVCCEngine {
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let table_vol_dir = self.table_dir(pm, table_name);
+        let table_vol_dir = self.table_dir(table_name)?;
         if let Some(volume_id) = marked
             && table_vol_dir
                 .join(format!("vol_{:016x}.vol", volume_id))
@@ -2483,12 +2505,13 @@ impl MVCCEngine {
     /// - Phase 2: Apply only entries from committed transactions
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
-    /// Returns whether the log held catalog records only, none left unapplied.
+    /// Returns whether the log held catalog records only, none left unapplied,
+    /// and whether a record from before ids created a table.
     /// `log` holds the managers the open loaded from directories of table ids
-    fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<bool> {
+    fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<(bool, bool)> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok(false),
+            _ => return Ok((false, false)),
         };
 
         // Use two-phase recovery for crash consistency
@@ -2524,21 +2547,9 @@ impl MVCCEngine {
                         path.unwrap_or_default().display()
                     )));
                 }
-                // A table the log dropped and nothing named again leaves no
-                // files; a table of the name keeps the name's directory only
-                // when neither has an id, and a live table keeps its manager's
+                // A table the log dropped leaves no files
                 for (name, mgr) in &log.dropped {
-                    let named = self.schemas.read().contains_key(name);
-                    let mgrs = self.segment_managers.read();
-                    let shared = (mgr.table_id().is_none()
-                        && named
-                        && mgrs.get(name).is_none_or(|live| live.table_id().is_none()))
-                        || mgrs.values().any(|live| Arc::ptr_eq(live, mgr));
-                    drop(mgrs);
-                    if !shared
-                        && let Err(e) =
-                            remove_dropped_table_files(&self.persistence, name, Some(mgr))
-                    {
+                    if let Err(e) = remove_dropped_table_files(Some(mgr)) {
                         eprintln!("Warning: Failed to remove dropped table '{}': {}", name, e);
                     }
                 }
@@ -2557,7 +2568,7 @@ impl MVCCEngine {
                 // This is O(N + M) instead of O(N * M) when populating each index separately
                 self.populate_all_indexes();
 
-                Ok(!log.changed && info.skipped_entries == 0)
+                Ok((!log.changed && info.skipped_entries == 0, log.before_ids))
             }
             Err(e) => Err(e),
         }
@@ -2819,11 +2830,12 @@ impl MVCCEngine {
                     self.deserialize_schema(&entry.data).map_err(fail)?;
                 let table_name = schema.table_name_lower.clone();
                 log.settle_renames_to(&table_name);
-                // A table that has a store is a checkpoint's catalog copy: its rows stay
+                // A table that has a store is a checkpoint's catalog copy: its
+                // rows stay. One written before ids carries none
                 if let Ok(store) = self.get_version_store(&table_name) {
                     let held = (self.segment_managers.read().get(&table_name))
                         .and_then(|mgr| mgr.table_id());
-                    if held != table_id {
+                    if table_id.is_some() && held != table_id {
                         let id = |id: Option<crate::storage::volume::manifest::TableId>| {
                             id.map_or("none".to_string(), |id| id.to_string())
                         };
@@ -2852,8 +2864,23 @@ impl MVCCEngine {
                 if let Some(counter) = auto_increment {
                     version_store.set_auto_increment_counter(counter);
                 }
-                if let Some(table_id) = table_id {
-                    self.claim_table_files(log, &table_name, table_id);
+                // A table from before ids takes the id the open bound its
+                // files to, or a new one with new files
+                let table_id = table_id.or_else(|| {
+                    log.before_ids = true;
+                    log.binding.id_created_at(entry.lsn)
+                });
+                match table_id {
+                    Some(table_id) => self.claim_table_files(log, &table_name, table_id),
+                    None => {
+                        if let Some(mgr) =
+                            create_table_files(&self.persistence, &table_name).map_err(fail)?
+                        {
+                            self.segment_managers
+                                .write()
+                                .insert(table_name.clone(), mgr);
+                        }
+                    }
                 }
 
                 {
@@ -2883,13 +2910,9 @@ impl MVCCEngine {
                         store.close();
                     }
                 }
-                // The segments are set aside: a later rename to this name
-                // takes them back, else they go once the log is read
+                // The segments are set aside, to go once the log is read
                 if let Some(mgr) = self.segment_managers.write().remove(&table_name) {
-                    // A name the open gave moved files leaves them to their own
-                    if mgr.table_id().is_some() || mgr.table_name().as_str() == table_name {
-                        log.dropped.push((table_name, mgr));
-                    }
+                    log.dropped.push((table_name, mgr));
                 }
             }
             WALOperationType::CreateIndex => {
@@ -3028,26 +3051,6 @@ impl MVCCEngine {
                 // Their changes should not be visible
             }
             WALOperationType::AlterTable => {
-                // A rename to a name the log dropped before it found the
-                // directory free: the files under that name are its own. A
-                // table with an id takes the name alone
-                if entry.data.first() == Some(&ALTER_RENAME_TABLE) {
-                    let new = renamed_to(&entry.data).unwrap_or_default().to_lowercase();
-                    let old = entry.table_name.to_lowercase();
-                    let by_id = (self.segment_managers.read().get(&old))
-                        .is_some_and(|mgr| mgr.table_id().is_some());
-                    let named = self.schemas.read().contains_key(&new);
-                    if by_id && !named {
-                        self.set_aside_older_manager(log, &new);
-                    } else if !by_id
-                        && let Some(at) = (log.dropped.iter())
-                            .position(|(name, mgr)| *name == new && mgr.table_id().is_none())
-                    {
-                        let (_, mgr) = log.dropped.swap_remove(at);
-                        let mut mgrs = self.segment_managers.write();
-                        mgrs.entry(new).or_insert(mgr);
-                    }
-                }
                 // Schema modification - replay the ALTER TABLE operation
                 if let Err(e) = self.replay_alter_table(&entry.data, entry.lsn) {
                     // A type change left half applied holds rows of two types
@@ -3092,20 +3095,13 @@ impl MVCCEngine {
                 if let Some(mgr) = &mgr {
                     mgr.clear();
                 }
-                // Delete standalone volume files from disk: a table with an id
-                // from its own directory, another from the directory of the
-                // record's name, as the manager under that name may be one the
-                // open gave to another table's moved files. A table whose
-                // manifest the open did not find keeps them: the open refuses it
+                // Delete standalone volume files from disk, but not those of a
+                // table whose manifest the open did not find: the open refuses it
                 let lost = (mgr.as_ref().and_then(|mgr| mgr.table_id()))
                     .is_some_and(|id| log.lost.contains(&id));
-                if let Some(ref pm) = *self.persistence
-                    && pm.is_enabled()
+                if let Some(table_dir) = mgr.and_then(|mgr| mgr.table_dir())
                     && !lost
                 {
-                    let table_dir = (mgr.filter(|mgr| mgr.table_id().is_some()))
-                        .and_then(|mgr| mgr.table_dir())
-                        .unwrap_or_else(|| pm.path().join("volumes").join(&table_name));
                     let _ = crate::storage::volume::io::delete_all_volumes(&table_dir);
                 }
             }
@@ -3152,28 +3148,9 @@ impl MVCCEngine {
         if mgr.table_name().as_str() != table_name {
             mgr.rename(table_name);
         }
-        self.set_aside_older_manager(log, table_name);
         self.segment_managers
             .write()
             .insert(table_name.to_string(), mgr);
-    }
-
-    /// Sets aside the manager of a table from before ids that `name` holds,
-    /// as a table with an id takes the name: a later rename to the name
-    /// takes it back, else it goes with the dropped tables once the log is
-    /// read. One another name still holds stays with it
-    fn set_aside_older_manager(&self, log: &mut ReplayLog, name: &str) {
-        let mut mgrs = self.segment_managers.write();
-        let Some(older) = (mgrs.get(name))
-            .filter(|mgr| mgr.table_id().is_none())
-            .cloned()
-        else {
-            return;
-        };
-        mgrs.remove(name);
-        if !mgrs.values().any(|mgr| Arc::ptr_eq(mgr, &older)) {
-            log.dropped.push((name.to_string(), older));
-        }
     }
 
     /// Deserialize a schema from binary format (WAL format), with the table
@@ -4335,7 +4312,7 @@ impl MVCCEngine {
             let mut schemas = self.schemas.write();
             if schemas.contains_key(&table_name) {
                 drop(schemas);
-                let _ = remove_dropped_table_files(&self.persistence, &table_name, mgr.as_deref());
+                let _ = remove_dropped_table_files(mgr.as_deref());
                 return Err(Error::TableAlreadyExists(table_name.to_string()));
             }
             if let Some(mgr) = mgr {
@@ -4445,7 +4422,7 @@ impl MVCCEngine {
             mgr.persist()?;
         }
         self.segment_managers.write().remove(&table_name);
-        remove_dropped_table_files(&self.persistence, &table_name, mgr.as_deref())?;
+        remove_dropped_table_files(mgr.as_deref())?;
 
         // Increment schema epoch for cache invalidation
         neighbors.push(table_name);
@@ -4642,12 +4619,10 @@ impl MVCCEngine {
         get_or_create_segment_manager(&self.segment_managers, &self.persistence, table_name)
     }
 
-    /// The directory of `table_name`'s files: its manager's, or the one
-    /// named after the table when it has none
-    fn table_dir(&self, pm: &PersistenceManager, table_name: &str) -> std::path::PathBuf {
+    /// The directory of `table_name`'s files, its manager's
+    fn table_dir(&self, table_name: &str) -> Option<std::path::PathBuf> {
         let mgr = self.segment_managers.read().get(table_name).cloned();
         mgr.and_then(|mgr| mgr.table_dir())
-            .unwrap_or_else(|| pm.path().join("volumes").join(table_name))
     }
 
     /// Clean up stale .dv files from disk left over by previous versions.
@@ -4768,13 +4743,15 @@ impl MVCCEngine {
     /// Discover volume table directories and load their manifests before WAL replay.
     /// None selects legacy recovery when there are no volume table directories.
     /// Some selects volume recovery with its manifest-derived replay LSN.
-    /// A directory named by a table id gives its manager to `unclaimed`
+    /// A directory named by a table id gives its manager to `unclaimed`, one
+    /// named after a table from before ids is listed in `named`
     fn load_manifests_from_volumes(
         &self,
         unclaimed: &mut KeyMap<
             crate::storage::volume::manifest::TableId,
             Arc<crate::storage::volume::manifest::SegmentManager>,
         >,
+        named: &mut Vec<table_ids::NamedDir>,
     ) -> Result<Option<u64>> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
@@ -4834,24 +4811,13 @@ impl MVCCEngine {
                         unclaimed.insert(table_id, Arc::new(mgr));
                         continue;
                     }
-                    // A rename moves the directory before its manifest is
-                    // written again: the directory holds the table's name,
-                    // and the log's records before the rename the written one
-                    let written = mgr.table_name();
-                    if written.as_str() != table_name {
-                        mgr.rename(&table_name);
-                    }
-
-                    // Store the segment manager so WAL replay can use
-                    // is_row_id_in_volume_range() for tombstone creation.
-                    let mgr = Arc::new(mgr);
-                    let mut mgrs = self.segment_managers.write();
-                    if written.as_str() != table_name {
-                        // A directory of that name keeps its own manager
-                        mgrs.entry(written.to_string())
-                            .or_insert_with(|| Arc::clone(&mgr));
-                    }
-                    mgrs.insert(table_name, mgr);
+                    // A table from before ids: the open reads the log for
+                    // its owner before any of its files load
+                    named.push(table_ids::NamedDir {
+                        dir: table_name,
+                        written: mgr.table_name().to_lowercase().to_string(),
+                        checkpoint_lsn: lsn,
+                    });
                 }
                 Ok(None) => {
                     // No manifest.bin in this directory, skip
@@ -4902,112 +4868,13 @@ impl MVCCEngine {
         }))
     }
 
-    /// Load standalone volumes from the volumes/ directory.
-    ///
-    /// These are created by seal_hot_buffers and compact_volumes during runtime.
-    /// They supplement the snapshot-adjacent .vol files loaded during load_snapshots.
-    fn load_standalone_volumes(&self) {
-        let pm = match self.persistence.as_ref() {
-            Some(pm) if pm.is_enabled() => pm,
-            _ => return,
-        };
-
-        let vol_dir = pm.path().join("volumes");
-        if !vol_dir.exists() {
-            return;
-        }
-
-        let entries = match std::fs::read_dir(&vol_dir) {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-
-        for entry in entries.flatten() {
-            if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                continue;
-            }
-
-            let table_name = entry.file_name().to_string_lossy().to_lowercase();
-
-            {
-                let schemas = self.schemas.read();
-                if !schemas.contains_key(&table_name) {
-                    continue;
-                }
-            }
-
-            let table_dir = vol_dir.join(&table_name);
-            let paths = crate::storage::volume::io::list_volumes(&table_dir);
-            if paths.is_empty() {
-                continue;
-            }
-
-            // Each volume with its side file, opened with it
-            #[allow(clippy::type_complexity)]
-            let mut standalone: Vec<(
-                u64,
-                Arc<crate::storage::volume::writer::FrozenVolume>,
-                Option<Arc<crate::storage::volume::secondary::IndexFile>>,
-            )> = Vec::new();
-
-            // The table's side files, read once for every volume
-            let sides = crate::storage::volume::secondary::SideFiles::in_dir(&table_dir);
-            for path in paths {
-                let volume_id = parse_volume_id(&path);
-                let volume = match crate::storage::volume::io::read_volume_from_disk(&path) {
-                    Ok(volume) => Arc::new(volume),
-                    Err(e) => {
-                        eprintln!(
-                            "Warning: Failed to read volume {:?}: {}. Skipping file.",
-                            path, e
-                        );
-                        continue;
-                    }
-                };
-
-                let stable_id = volume_id.unwrap_or(0);
-                let side = sides.open_for(&path, stable_id);
-                standalone.push((stable_id, volume, side));
-            }
-
-            if standalone.is_empty() {
-                continue;
-            }
-
-            // Load volumes that are listed in the manifest. Orphan files
-            // (not in manifest) are cleaned up.
-            let mgr = self.get_or_create_segment_manager(&table_name);
-            for (stable_id, vol, side) in standalone {
-                if stable_id > 0 {
-                    if mgr.has_segment(stable_id) {
-                        continue;
-                    }
-                    if !mgr.is_recorded_file(stable_id, &vol) {
-                        eprintln!(
-                            "Warning: volume segment {} is not the file the manifest recorded. Skipping file.",
-                            stable_id
-                        );
-                        continue;
-                    }
-                    // Only load if manifest lists this segment_id.
-                    if !mgr.load_volume_for_existing_segment(stable_id, Arc::clone(&vol), side) {
-                        // Orphan — not in manifest. Skip (file cleanup handled elsewhere).
-                    }
-                }
-                // Volumes without parseable IDs are orphans — skip.
-            }
-            // Recompute visibility bitmaps after all volumes for this table are loaded.
-            mgr.recompute_visibility();
-        }
-    }
-
     /// Load standalone volumes without requiring schemas to exist.
     ///
     /// Used during the new volume-only recovery path where volumes are loaded
     /// BEFORE WAL replay (which creates schemas). Volumes carry their own schema
     /// in the file format, so no external schema lookup is needed.
     /// Returns each listed volume file that did not read, with its table's
-    /// directory. A directory of a table id loads into its manager in
+    /// directory. Only a directory of a table id loads, into its manager in
     /// `unclaimed`
     fn load_standalone_volumes_no_schema_check(
         &self,
@@ -5055,9 +4922,8 @@ impl MVCCEngine {
             let by_id = crate::storage::volume::manifest::TableId::parse(&table_name)
                 .and_then(|table_id| unclaimed.get(&table_id))
                 .filter(|mgr| mgr.table_dir().as_ref() == Some(&table_dir));
-            let mgr = match by_id {
-                Some(mgr) => Arc::clone(mgr),
-                None => self.get_or_create_segment_manager(&table_name),
+            let Some(mgr) = by_id.cloned() else {
+                continue;
             };
             let sides = crate::storage::volume::secondary::SideFiles::in_dir(&table_dir);
             for path in paths {
@@ -7056,10 +6922,10 @@ impl MVCCEngine {
             let use_volume = vol_path.exists() || file_size > 16 * 1024 * 1024;
 
             let load_result = if use_volume {
-                self.load_table_snapshot_as_volume(table_name, snapshot_path, true)
+                self.load_table_snapshot_as_volume(table_name, snapshot_path)
                     .and_then(|loaded| loaded)
             } else {
-                self.load_table_snapshot(table_name, snapshot_path, true)
+                self.load_table_snapshot(table_name, snapshot_path)
             };
             #[cfg(feature = "test-failpoints")]
             let load_result = match crate::test_failpoints::restore_load_fails() {
@@ -7219,13 +7085,18 @@ impl MVCCEngine {
     }
 
     fn checkpoint_cycle_inner(&self, force: bool) -> Result<()> {
+        self.checkpoint_cycle_cutting(force).map(drop)
+    }
+
+    /// A checkpoint cycle; true when it cut the log
+    fn checkpoint_cycle_cutting(&self, force: bool) -> Result<bool> {
         let Some(pm) = self
             .persistence
             .as_ref()
             .as_ref()
             .filter(|pm| pm.is_enabled())
         else {
-            return Ok(());
+            return Ok(false);
         };
 
         // Serialize the entire cycle: prevent concurrent seal+compact from
@@ -7273,12 +7144,6 @@ impl MVCCEngine {
         // and every record before them durable. The boundary is the LSN just
         // before them, so a recovery knows every table before any record
         // that names it. A failure leaves the boundary where it was.
-        // The renames are counted under the DDL guard a rename holds through
-        // its record, so every one counted lies before the boundary
-        let renames_before = {
-            let _ddl = self.ddl_guard();
-            self.renames.load(Ordering::Acquire)
-        };
         let copied = if self.may_cut() {
             self.rerecord_ddl_to_wal()?
         } else {
@@ -7363,10 +7228,10 @@ impl MVCCEngine {
         // checkpoint_lsn > 0 already guarantees all_hot_empty was true inside
         // the fence. Don't re-check the outer all_hot_empty (stale, checked
         // before fence when continuous inserts make it always false).
+        // Copies that open the log leave nothing before them to cut
+        let mut cut = checkpoint_lsn == 0 && settled_at.is_some();
         if checkpoint_lsn > 0 && manifest_error.is_none() {
             match pm.truncate_wal(checkpoint_lsn) {
-                // The log holds no rename counted before the boundary now; the
-                // count is compared under the lock a rename counts under
                 Ok(()) => {
                     *self.settled.lock() = settled_at.map(|(lsn, counters)| Settled {
                         lsn,
@@ -7374,10 +7239,7 @@ impl MVCCEngine {
                             .map(|(store, counter)| (Arc::downgrade(store), *counter))
                             .collect(),
                     });
-                    let mut renamed = self.renamed_since_cut.lock();
-                    if self.renames.load(Ordering::Acquire) == renames_before {
-                        renamed.clear();
-                    }
+                    cut = true;
                 }
                 Err(e) => eprintln!("Warning: Failed to truncate WAL: {}", e),
             }
@@ -7388,7 +7250,7 @@ impl MVCCEngine {
             pm.check_wal_writable()?;
         }
         // A manifest left behind keeps the boundary, and the caller learns why
-        manifest_error.map_or(Ok(()), Err)
+        manifest_error.map_or(Ok(cut), Err)
     }
 
     /// Rewrites every table's volumes that hold a column in another type
@@ -9986,8 +9848,9 @@ impl Engine for MVCCEngine {
         if let Some(ref pm) = *self.persistence
             && pm.is_enabled()
         {
-            let table_dir = self.table_dir(pm, &table_lower);
-            let _ = crate::storage::volume::io::delete_all_volumes(&table_dir);
+            if let Some(table_dir) = self.table_dir(&table_lower) {
+                let _ = crate::storage::volume::io::delete_all_volumes(&table_dir);
+            }
             let snapshot_dir = pm.path().join("snapshots");
             let ts_path = snapshot_dir.join(&table_lower).join("tombstones.dat");
             let _ = std::fs::remove_file(ts_path);
@@ -10663,10 +10526,6 @@ struct EngineOperations {
         Arc<RwLock<KeyMap<String, Arc<crate::storage::volume::manifest::SegmentManager>>>>,
     /// Seal fence for WAL truncation safety
     seal_fence: Arc<parking_lot::RwLock<()>>,
-    /// The engine's names a rename the log still holds gave or took
-    renamed_since_cut: Arc<parking_lot::Mutex<KeySet<String>>>,
-    /// The engine's count of renames
-    renames: Arc<AtomicU64>,
     /// The engine's open transactions that created a table
     creating_txns: Arc<parking_lot::Mutex<KeySet<i64>>>,
     /// Hot size limits shared with the engine
@@ -10741,7 +10600,7 @@ impl EngineOperations {
             mgr.persist()?;
         }
         self.segment_managers.write().remove(&table_name_lower);
-        remove_dropped_table_files(self.persistence(), &table_name_lower, mgr.as_deref())?;
+        remove_dropped_table_files(mgr.as_deref())?;
 
         neighbors.push(table_name_lower);
         self.ddl
@@ -10800,8 +10659,6 @@ impl EngineOperations {
             loading_from_disk: Arc::clone(&engine.loading_from_disk),
             segment_managers: Arc::clone(&engine.segment_managers),
             seal_fence: Arc::clone(&engine.seal_fence),
-            renamed_since_cut: Arc::clone(&engine.renamed_since_cut),
-            renames: Arc::clone(&engine.renames),
             creating_txns: Arc::clone(&engine.creating_txns),
             hot_limits: Arc::clone(&engine.hot_limits),
             ddl: Arc::clone(&engine.ddl),
@@ -11293,7 +11150,7 @@ impl TransactionEngineOperations for EngineOperations {
             let mut schemas = self.schemas().write();
             if schemas.contains_key(&table_name) {
                 drop(schemas);
-                let _ = remove_dropped_table_files(self.persistence(), &table_name, mgr.as_deref());
+                let _ = remove_dropped_table_files(mgr.as_deref());
                 return Err(Error::TableAlreadyExists(table_name.to_string()));
             }
             if txn_id != super::persistence::DDL_TXN_ID {
@@ -11373,34 +11230,6 @@ impl TransactionEngineOperations for EngineOperations {
         let old_name_lower = old_name.to_lowercase();
         let new_name_lower = new_name.to_lowercase();
 
-        // A table with an id keeps its files where they are
-        let by_id = (self.segment_managers.read().get(&old_name_lower))
-            .is_some_and(|mgr| mgr.table_id().is_some());
-        // Files under the new name are taken over only by a replay whose
-        // open loaded them there, from a manager that holds no rows
-        let taken = !by_id && {
-            let mgrs = self.segment_managers.read();
-            let moving = mgrs.get(&old_name_lower);
-            match mgrs.get(&new_name_lower) {
-                // The open found the files moved and gave them both names
-                Some(new) if moving.is_some_and(|old| Arc::ptr_eq(old, new)) => false,
-                Some(_) => {
-                    moving.is_some_and(|mgr| mgr.has_segments())
-                        || !self.loading_from_disk.load(Ordering::Acquire)
-                }
-                None => false,
-            }
-        };
-        if taken {
-            let schemas = self.schemas().read();
-            if schemas.contains_key(&old_name_lower) && !schemas.contains_key(&new_name_lower) {
-                return Err(Error::internal(format!(
-                    "cannot rename table '{}' to '{}': files of a table '{}' remain",
-                    old_name_lower, new_name_lower, new_name_lower
-                )));
-            }
-        }
-
         // Atomically check-and-rename under write lock to prevent TOCTOU race
         {
             let mut schemas = self.schemas().write();
@@ -11409,18 +11238,6 @@ impl TransactionEngineOperations for EngineOperations {
             }
             if schemas.contains_key(&new_name_lower) {
                 return Err(Error::TableAlreadyExists(new_name_lower.to_string()));
-            }
-            // No volume load for either name while the log holds this rename,
-            // noted before the new name is seen and counted under the cut's lock
-            if self
-                .persistence
-                .as_ref()
-                .as_ref()
-                .is_some_and(|pm| pm.is_enabled())
-            {
-                let mut renamed = self.renamed_since_cut.lock();
-                renamed.extend([old_name_lower.clone(), new_name_lower.clone()]);
-                self.renames.fetch_add(1, Ordering::AcqRel);
             }
             if let Some(mut schema_arc) = schemas.remove(&old_name_lower) {
                 let schema = CompactArc::make_mut(&mut schema_arc);
@@ -11448,106 +11265,20 @@ impl TransactionEngineOperations for EngineOperations {
             let stores = self.version_stores().read();
             retarget_fk_references(&mut schemas, &stores, &old_name_lower, &new_name_lower);
         }
-
-        if by_id {
-            {
-                let mut mgrs = self.segment_managers.write();
-                if let Some(mgr) = mgrs.remove(&old_name_lower) {
-                    mgr.rename(new_name_lower.as_str());
-                    mgrs.insert(new_name_lower.clone(), mgr);
-                }
-            }
-            #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::rename_directory_moved();
-            self.renamed(&old_name_lower, &new_name_lower);
-            return Ok(());
-        }
-
-        // Move segment manager to new name and update its manifest table_name
-        // (persist() uses manifest.table_name for the on-disk directory)
+        // The files stay in the directory of the table's id
         {
             let mut mgrs = self.segment_managers.write();
             if let Some(mgr) = mgrs.remove(&old_name_lower) {
-                mgrs.entry(new_name_lower.clone()).or_insert(mgr);
+                mgr.rename(new_name_lower.as_str());
+                mgrs.insert(new_name_lower.clone(), mgr);
             }
         }
-        // The manager takes the new name with the files: a table whose
-        // files are not moved takes it here
-        let files_to_move = (*self.persistence)
-            .as_ref()
-            .filter(|pm| pm.is_enabled())
-            .map(|pm| pm.path().join("volumes").join(&old_name_lower))
-            .is_some_and(|old_dir| old_dir.exists());
-        if !files_to_move && let Some(mgr) = self.segment_managers.read().get(&new_name_lower) {
-            mgr.rename(new_name_lower.as_str());
-        }
-        // Rename on-disk volume directory and tombstones
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::test_failpoints::rename_made();
+
         if let Some(ref pm) = *self.persistence
             && pm.is_enabled()
         {
-            let vol_dir = pm.path().join("volumes");
-            let old_dir = vol_dir.join(&old_name_lower);
-            let new_dir = vol_dir.join(&new_name_lower);
-            if old_dir.exists() {
-                // The directory moves and every holder of a file in it
-                // moves with it, under the manager's reload lock, the
-                // name changing only once the move succeeded
-                let move_dir = || {
-                    crate::storage::volume::writer::VolumeFile::relocate(&old_dir, &new_dir, || {
-                        std::fs::rename(&old_dir, &new_dir)
-                    })
-                };
-                #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::rename_directory_moving();
-                let moved = match self.segment_managers.read().get(&new_name_lower) {
-                    Some(mgr) => mgr.rename_with(new_name_lower.as_str(), move_dir),
-                    None => move_dir(),
-                };
-                if let Err(e) = moved {
-                    // Revert ALL in-memory renames on disk failure
-                    {
-                        let mut schemas = self.schemas().write();
-                        if let Some(mut schema_arc) = schemas.remove(&new_name_lower) {
-                            let schema = CompactArc::make_mut(&mut schema_arc);
-                            schema.table_name = old_name.to_string();
-                            schema.table_name_lower = old_name_lower.clone();
-                            schemas.insert(old_name_lower.clone(), schema_arc);
-                        }
-                    }
-                    {
-                        let mut stores = self.version_stores().write();
-                        if let Some(store) = stores.remove(&new_name_lower) {
-                            {
-                                let mut vs_schema_guard = store.schema_mut();
-                                let schema = CompactArc::make_mut(&mut *vs_schema_guard);
-                                schema.table_name = old_name.to_string();
-                                schema.table_name_lower = old_name_lower.clone();
-                            }
-                            stores.insert(old_name_lower.clone(), store);
-                        }
-                    }
-                    {
-                        let mut schemas = self.schemas().write();
-                        let stores = self.version_stores().read();
-                        retarget_fk_references(
-                            &mut schemas,
-                            &stores,
-                            &new_name_lower,
-                            &old_name_lower,
-                        );
-                    }
-                    {
-                        let mut mgrs = self.segment_managers.write();
-                        if let Some(mgr) = mgrs.remove(&new_name_lower) {
-                            mgrs.insert(old_name_lower.clone(), mgr);
-                        }
-                    }
-                    self.renamed(&old_name_lower, &new_name_lower);
-                    return Err(Error::Internal {
-                        message: format!("Failed to rename volume directory: {}", e),
-                    });
-                }
-            }
             let snap_dir = pm.path().join("snapshots");
             let old_ts = snap_dir.join(&old_name_lower).join("tombstones.dat");
             let new_ts_dir = snap_dir.join(&new_name_lower);

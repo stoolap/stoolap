@@ -844,7 +844,7 @@ pub struct StoredManifest {
 
 /// Makes the entries of directory `path` durable; Windows flushes them
 /// with the files and opens no directory for a sync
-fn sync_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(not(windows))]
     std::fs::File::open(path)?.sync_all()?;
     #[cfg(windows)]
@@ -2599,8 +2599,6 @@ impl SegmentManager {
     pub(crate) fn file_of(&self, seg_id: u64) -> Option<Arc<super::writer::VolumeFile>> {
         let _reload = self.reloading.lock();
         let path = self.table_dir()?.join(format!("vol_{:016x}.vol", seg_id));
-        #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::volume_file_path_resolved();
         Some(super::writer::VolumeFile::shared(&path))
     }
 
@@ -3785,25 +3783,6 @@ impl SegmentManager {
     pub fn rename(&self, new_name: &str) {
         *self.table_name.write() = SmartString::from(new_name);
         self.manifest.write().table_name = SmartString::from(new_name);
-    }
-
-    /// Renames the table and moves its files as one step under the
-    /// reload lock: `move_dir` moves the directory and moves every
-    /// holder's path with it, and the name changes only once the move
-    /// succeeded, so a reload meanwhile waits and then looks in the
-    /// right place. A failed move leaves the name and the files as they
-    /// were
-    pub fn rename_with(
-        &self,
-        new_name: &str,
-        move_dir: impl FnOnce() -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        let _reload = self.reloading.lock();
-        move_dir()?;
-        #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::rename_directory_moved();
-        self.rename(new_name);
-        Ok(())
     }
 
     /// Add tombstone row_ids with their commit_seq (when the tombstone was created).
@@ -6961,126 +6940,6 @@ mod tests {
 
         // Volume is still in the map (not removed).
         assert_eq!(mgr.segment_count(), 1);
-    }
-
-    #[test]
-    fn a_rename_moves_the_files_before_the_name_changes() {
-        use crate::core::{DataType, Row, SchemaBuilder, Value};
-        let dir = tempfile::tempdir().unwrap();
-        let schema = SchemaBuilder::new("before")
-            .column("id", DataType::Integer, false, true)
-            .build();
-        let mut builder = super::super::writer::VolumeBuilder::new(&schema);
-        for i in 1..=10i64 {
-            builder.add_row(i, &Row::from_values(vec![Value::Integer(i)]));
-        }
-        let volume = builder.finish().unwrap();
-        let path =
-            crate::storage::volume::io::write_volume_to_disk(dir.path(), "before", 1, &volume)
-                .unwrap();
-        let mgr = SegmentManager::new("before", Some(dir.path().to_path_buf()));
-        mgr.register_segment(
-            1,
-            Arc::new(crate::storage::volume::io::read_volume_from_disk(&path).unwrap()),
-            SegmentMeta {
-                segment_id: 1,
-                file_path: PathBuf::from("vol_0000000000000001.vol"),
-                row_count: 10,
-                min_row_id: 1,
-                max_row_id: 10,
-                creation_lsn: 0,
-                seal_seq: 0,
-                schema_version: 0,
-            },
-            None,
-        )
-        .unwrap();
-        assert!(mgr.segments_raw().get(&1).unwrap().volume.is_warm());
-        // A reader holds the volume across the move; while the files move
-        // the name is still the old one
-        let held = Arc::clone(&mgr.segments_raw().get(&1).unwrap().volume);
-        mgr.rename_with("after", || {
-            assert_eq!(mgr.table_name(), "before");
-            super::super::writer::VolumeFile::relocate(
-                &dir.path().join("before"),
-                &dir.path().join("after"),
-                || std::fs::rename(dir.path().join("before"), dir.path().join("after")),
-            )
-        })
-        .unwrap();
-        assert_eq!(mgr.table_name(), "after");
-        // The reader still holding the volume reads it at its new place,
-        // and a reload finds it there too
-        assert_eq!(held.get_row(9).unwrap()[0], Value::Integer(10));
-        let cold = Arc::new(held.to_cold());
-        drop(held);
-        drop(cold);
-        let reloaded = mgr.ensure_volume(1).unwrap().unwrap();
-        assert_eq!(reloaded.get_row(9).unwrap()[0], Value::Integer(10));
-        // A failed move leaves the name as it was
-        let error = mgr
-            .rename_with("elsewhere", || Err(std::io::Error::other("no move")))
-            .unwrap_err();
-        assert_eq!(error.to_string(), "no move");
-        assert_eq!(mgr.table_name(), "after");
-    }
-
-    #[test]
-    fn a_registration_keeps_its_file_when_a_rename_attempts_to_split_owner_acquisition() {
-        use super::super::writer::VolumeFile;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let dir = tempfile::tempdir().unwrap();
-        let volume = volume_of(&[1, 2]);
-        assert!(volume.file_owner().is_none());
-        crate::storage::volume::io::write_volume_to_disk(dir.path(), "before", 1, &volume).unwrap();
-        let mgr = Arc::new(SegmentManager::new(
-            "before",
-            Some(dir.path().to_path_buf()),
-        ));
-        let moved = Arc::new(AtomicBool::new(false));
-        let move_table = {
-            let mgr = Arc::clone(&mgr);
-            let moved = Arc::clone(&moved);
-            let before = dir.path().join("before");
-            let after = dir.path().join("after");
-            move || {
-                mgr.rename_with("after", || {
-                    VolumeFile::relocate(&before, &after, || std::fs::rename(&before, &after))
-                })
-                .unwrap();
-                moved.store(true, Ordering::Relaxed);
-            }
-        };
-        crate::test_failpoints::after_volume_file_path({
-            let mgr = Arc::clone(&mgr);
-            let move_table = move_table.clone();
-            move || {
-                let rename_can_start = mgr.reloading.try_lock().is_some();
-                if rename_can_start {
-                    move_table();
-                }
-            }
-        });
-        mgr.register_segment(
-            1,
-            Arc::new(volume.to_cold()),
-            meta_for_ids(1, &[1, 2]),
-            None,
-        )
-        .unwrap();
-        if !moved.load(Ordering::Relaxed) {
-            move_table();
-        }
-
-        let view = mgr.cold_snapshot();
-        let file = view.segs[&1].file.as_ref().unwrap();
-        assert!(
-            file.path().exists(),
-            "the captured owner must follow the file"
-        );
-        let loaded = mgr.ensure_pinned_volume(1, file).unwrap().unwrap();
-        assert_eq!(loaded.get_row(1).unwrap()[0], Value::Integer(2));
     }
 
     #[test]

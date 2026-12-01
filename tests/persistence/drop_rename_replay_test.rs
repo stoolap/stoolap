@@ -256,8 +256,8 @@ fn a_manifest_a_dropped_table_left_behind_opens_with_the_rows_the_log_kept() {
         db.close().unwrap();
     }
     assert!(
-        !volumes.join("bak").exists(),
-        "the dropped table left its directory"
+        volumes.join("bak").join("manifest.bin").exists(),
+        "a directory named after a table no live table owns was removed"
     );
 }
 

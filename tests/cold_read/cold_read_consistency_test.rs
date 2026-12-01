@@ -682,10 +682,9 @@ fn a_rename_during_a_cold_read_does_not_break_the_reload() {
     );
 }
 
-/// A reader that takes its view while a rename has moved the directory but
-/// not yet the name reads the volume it took. The view carries the handles
-/// its segments were registered with, so no path is resolved from a name
-/// that is mid-change.
+/// A reader that takes its view while a rename has renamed the table but
+/// not yet recorded it reads the volume it took. The view carries the
+/// handles its segments were registered with.
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_rename_in_flight_does_not_break_the_view_a_reader_takes() {
@@ -716,7 +715,7 @@ fn a_rename_in_flight_does_not_break_the_view_a_reader_takes() {
     let rename = {
         let other = db.clone();
         std::thread::spawn(move || {
-            stoolap::test_failpoints::in_rename_after_the_move(move || {
+            stoolap::test_failpoints::in_rename_before_its_record(move || {
                 moved.send(()).unwrap();
                 taken_rx.recv().unwrap();
             });
@@ -732,8 +731,7 @@ fn a_rename_in_flight_does_not_break_the_view_a_reader_takes() {
             stoolap::test_failpoints::after_cold_volumes_taken(move || {
                 taken.send(()).unwrap();
             });
-            // Mid-rename: the engine knows the new name, the manager's
-            // directory has moved and its name has not
+            // Mid-rename: the engine knows the new name, the log does not
             let mut tx = db.engine().begin_transaction().unwrap();
             let table = tx.get_table("t2").unwrap();
             let rows = table.collect_all_rows(None).unwrap();

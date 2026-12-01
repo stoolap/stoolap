@@ -200,12 +200,7 @@ impl MVCCEngine {
         // table at the same definition
         let schema_version = self.ddl.schema_epoch.load(Ordering::Acquire);
         let schema = store.schema();
-        // A name a rename the log still holds gave or took: its replay moves
-        // directories by name, and a load's file could go with the wrong one
-        if !CompactArc::ptr_eq(&schema, checked)
-            || !takes_volume_load(&schema, &store)
-            || self.renamed_since_cut.lock().contains(&table)
-        {
+        if !CompactArc::ptr_eq(&schema, checked) || !takes_volume_load(&schema, &store) {
             return Ok(None);
         }
         let mgr = self.get_or_create_segment_manager(&table);

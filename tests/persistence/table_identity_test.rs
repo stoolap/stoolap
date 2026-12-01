@@ -118,7 +118,7 @@ fn a_rename_that_crashed_before_its_record_keeps_the_rows_across_two_opens() {
         db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     let (from, to) = (db_dir.clone(), image.clone());
-    stoolap::test_failpoints::in_rename_after_the_move(move || crash_image(&from, &to));
+    stoolap::test_failpoints::in_rename_before_its_record(move || crash_image(&from, &to));
     db.execute("ALTER TABLE t RENAME TO u", ()).unwrap();
     db.close().unwrap();
     assert!(image.exists(), "the rename took no crash image");
@@ -277,4 +277,175 @@ fn a_table_from_before_ids_renamed_to_a_name_a_new_table_gave_up_keeps_its_rows(
     let mut expected: Vec<(i64, i64)> = (1..=100).map(|v| (v, v)).collect();
     expected.push((1000, 1000));
     assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), expected);
+}
+
+/// The names of the directories under `volumes/`
+fn table_dirs(db_dir: &Path) -> Vec<String> {
+    let mut dirs: Vec<String> = std::fs::read_dir(db_dir.join("volumes"))
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_type().unwrap().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// Every file under `dir`, with its size
+fn tree(dir: &Path) -> Vec<(PathBuf, u64)> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            files.extend(tree(&entry.path()));
+        } else if entry.file_name() != "db.lock" {
+            files.push((entry.path(), entry.metadata().unwrap().len()));
+        }
+    }
+    files.sort();
+    files
+}
+
+fn is_table_id(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The directory of `table`'s files, by the name its manifest records
+fn dir_of(db_dir: &Path, table: &str) -> String {
+    let dir = stoolap::storage::volume::manifest::table_dir_named(&db_dir.join("volumes"), table)
+        .unwrap_or_else(|| panic!("no directory of table {table}"));
+    dir.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+fn series(from: i64, to: i64) -> Vec<(i64, i64)> {
+    (from..=to).map(|v| (v, v)).collect()
+}
+
+/// The rows of the tables of fixture `renamed_after_cut`
+fn assert_renamed_after_cut(db: &Database) {
+    assert_eq!(
+        rows(db, "SELECT id, n FROM a ORDER BY id"),
+        vec![(1000, 1000)]
+    );
+    assert_eq!(rows(db, "SELECT id, n FROM b ORDER BY id"), vec![(7, 7)]);
+    assert_eq!(rows(db, "SELECT id, n FROM c ORDER BY id"), series(1, 101));
+    assert_eq!(rows(db, "SELECT id, n FROM d ORDER BY id"), series(1, 40));
+}
+
+#[test]
+fn tables_from_before_ids_move_to_id_directories_with_their_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("renamed_after_cut", dir.path());
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    assert_renamed_after_cut(&db);
+    db.close().unwrap();
+
+    let dirs = table_dirs(dir.path());
+    assert!(dirs.iter().all(|d| is_table_id(d)), "directories: {dirs:?}");
+    assert!(!dir.path().join("volumes/table_ids.bin").exists());
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_renamed_after_cut(&db);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_open_that_crashed_after_its_first_move_moves_the_rest_to_the_same_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("renamed_after_cut", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::in_id_migration_after_a_move(move || crash_image(&from, &to));
+    let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    db.close().unwrap();
+    let moved: Vec<String> = ["c", "d"].iter().map(|t| dir_of(&db_dir, t)).collect();
+
+    assert!(image.join("volumes/table_ids.bin").exists());
+    let unmoved = table_dirs(&image);
+    assert!(
+        unmoved.iter().filter(|d| is_table_id(d)).count() == 1,
+        "the crash image holds one moved directory: {unmoved:?}"
+    );
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_renamed_after_cut(&db);
+    db.close().unwrap();
+    let again: Vec<String> = ["c", "d"].iter().map(|t| dir_of(&image, t)).collect();
+    assert_eq!(
+        again, moved,
+        "the second open moved the directories to other ids"
+    );
+    assert!(!image.join("volumes/table_ids.bin").exists());
+}
+
+#[test]
+fn an_open_whose_checkpoint_cannot_cut_keeps_the_moves_until_it_can() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("renamed_after_cut", dir.path());
+    let volumes = dir.path().join("volumes");
+    let [listed] = volume_files(&volumes.join("d")).try_into().unwrap();
+    let aside = dir.path().join("aside.vol");
+    std::fs::rename(&listed, &aside).unwrap();
+
+    let error = match Database::open(&dsn(dir.path())) {
+        Ok(_) => panic!("the open cut the log without a volume of d"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        error.contains("'d'") && error.contains("could not cut"),
+        "the error names neither the table nor the cut: {error}"
+    );
+    assert!(volumes.join("table_ids.bin").exists());
+    let moved = dir_of(dir.path(), "d");
+    assert!(is_table_id(&moved), "d's directory did not move: {moved}");
+
+    std::fs::rename(
+        &aside,
+        volumes.join(&moved).join(listed.file_name().unwrap()),
+    )
+    .unwrap();
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_renamed_after_cut(&db);
+    db.close().unwrap();
+    assert_eq!(dir_of(dir.path(), "d"), moved);
+    assert!(!volumes.join("table_ids.bin").exists());
+}
+
+#[test]
+fn a_table_with_two_directories_refuses_the_open_and_moves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("sealed_before_ids", dir.path());
+    crash_image(&dir.path().join("volumes/s"), &dir.path().join("volumes/x"));
+    let before = tree(dir.path());
+
+    let error = match Database::open(&dsn(dir.path())) {
+        Ok(_) => panic!("the open chose one of two directories of s"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        error.contains("'s'") && error.contains("volumes/s") && error.contains("volumes/x"),
+        "the error names neither the table nor both directories: {error}"
+    );
+    assert_eq!(tree(dir.path()), before);
+}
+
+#[test]
+fn a_directory_a_dropped_table_left_stays_and_the_new_table_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("dropped_left_behind", dir.path());
+    let left = tree(&dir.path().join("volumes/t"));
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), vec![(5, 5)]);
+    db.close().unwrap();
+    assert_eq!(tree(&dir.path().join("volumes/t")), left);
+}
+
+#[test]
+fn a_rename_whose_record_a_crash_lost_keeps_the_rows_under_the_old_name() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("crashed_rename", dir.path());
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM s ORDER BY id"), series(1, 100));
+    db.close().unwrap();
+    assert!(is_table_id(&dir_of(dir.path(), "s")));
+    assert!(!dir.path().join("volumes/t").exists());
 }

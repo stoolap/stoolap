@@ -88,6 +88,27 @@ fn refused_by(db: &Database, sql: &str) -> Option<i64> {
     }
 }
 
+/// Every file of `source` is still in `root`: the open moved table t's
+/// directory to its id's and wrote the id into its manifest, and changed
+/// nothing else
+fn assert_kept(source: &BTreeMap<PathBuf, Vec<u8>>, root: &Path) {
+    let after = contents(root);
+    let moved = stoolap::storage::volume::manifest::table_dir_named(&root.join("volumes"), "t")
+        .expect("table t has a directory");
+    let moved = moved.strip_prefix(root).unwrap();
+    for (path, content) in source {
+        let kept = match path.strip_prefix("volumes/t") {
+            Ok(file) => moved.join(file),
+            Err(_) => path.clone(),
+        };
+        if kept.ends_with("manifest.bin") {
+            assert!(after.contains_key(&kept), "{} kept", kept.display());
+        } else {
+            assert_eq!(after.get(&kept), Some(content), "{} kept", kept.display());
+        }
+    }
+}
+
 #[test]
 fn old_typed_volumes_open_cast_to_the_schema_type() {
     let (_dir, db) = open("old_typed_volumes");
@@ -112,10 +133,7 @@ fn volumes_that_collide_once_cast_refuse_to_open_and_keep_their_files() {
         error.contains("t") && error.to_lowercase().contains("unique"),
         "{error}"
     );
-    let after = contents(dir.path());
-    for (path, content) in &source {
-        assert_eq!(after.get(path), Some(content), "{} kept", path.display());
-    }
+    assert_kept(&source, dir.path());
 }
 
 #[test]
@@ -196,10 +214,7 @@ fn an_old_typed_volume_under_unversioned_renames_refuses_to_open_and_keeps_the_f
         error.contains("table 't'") && error.contains("recreate the table"),
         "{error}"
     );
-    let after = contents(dir.path());
-    for (path, content) in &source {
-        assert_eq!(after.get(path), Some(content), "{} kept", path.display());
-    }
+    assert_kept(&source, dir.path());
 }
 
 #[test]

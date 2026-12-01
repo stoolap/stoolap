@@ -39,7 +39,7 @@ When you open a v0.3.7 database with v0.4.0 for the first time, the engine perfo
 1. Detects `snapshots/` directory exists and `volumes/` does not
 2. Loads all snapshot `.bin` files into the hot buffer
 3. Replays WAL entries written after the last snapshot
-4. Seals all hot data into immutable `.vol` files under `volumes/<table>/`
+4. Seals all hot data into immutable `.vol` files under `volumes/<table id>/`, each table taking a new id
 5. Creates `manifest.bin` for each table
 6. Removes the `snapshots/` directory entirely
 

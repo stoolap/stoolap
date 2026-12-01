@@ -244,12 +244,8 @@ fn test_migration_v037_data_integrity() {
         "nullable_types",
     ];
     for table in &expected_tables {
-        let table_vol_dir = vol_dir.join(table);
-        assert!(
-            table_vol_dir.exists(),
-            "volumes/{} directory should exist",
-            table
-        );
+        let table_vol_dir = stoolap::storage::volume::manifest::table_dir_named(&vol_dir, table)
+            .unwrap_or_else(|| panic!("table {table} should have a volume directory"));
         let has_vol = std::fs::read_dir(&table_vol_dir)
             .unwrap()
             .flatten()
@@ -1448,31 +1444,6 @@ fn test_migration_v037_large_snapshot_reads_from_volumes_after_snapshots_go() {
     );
     assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM users"), 13);
     db.close().unwrap();
-}
-
-#[test]
-fn test_migration_v037_large_snapshot_that_cannot_be_promoted_fails_the_open() {
-    // Serialised with the test that makes promotion fail
-    #[cfg(feature = "test-failpoints")]
-    let _failpoints = stoolap::test_failpoints::FailpointGuard::new();
-    let tmp = tempfile::tempdir().unwrap();
-    let db_dir = tmp.path().join("blocked");
-    copy_v037db_with_a_large_snapshot(&db_dir);
-    // A file where the table's volume directory goes
-    std::fs::create_dir_all(db_dir.join("volumes")).unwrap();
-    std::fs::write(db_dir.join("volumes").join("big"), b"not a directory").unwrap();
-
-    let Err(error) = Database::open(&format!("file://{}", db_dir.display())) else {
-        panic!("the open succeeded without the table's volume");
-    };
-    assert!(
-        error.to_string().contains("could not be promoted"),
-        "{error}"
-    );
-    assert!(
-        db_dir.join("snapshots").join("big").exists(),
-        "the snapshot went with the failed open"
-    );
 }
 
 #[cfg(feature = "test-failpoints")]

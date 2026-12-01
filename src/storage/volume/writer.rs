@@ -86,12 +86,10 @@ const _: () = assert!(KEPT_READERS < UPGRADED_ON_STACK);
 
 static NEXT_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// The files of the process by path, and where a file whose last holder
-/// is letting go is now, by the file's id
+/// The files of the process by path
 #[derive(Default)]
 struct VolumeFiles {
     files: std::collections::HashMap<std::path::PathBuf, (u64, std::sync::Weak<VolumeFile>)>,
-    letting_go: std::collections::HashMap<u64, std::path::PathBuf>,
 }
 
 static VOLUME_FILES: std::sync::LazyLock<parking_lot::Mutex<VolumeFiles>> =
@@ -249,94 +247,16 @@ impl VolumeFile {
             open.retain(|weak| !std::ptr::eq(weak.as_ptr(), Arc::as_ptr(self)));
         }
     }
-
-    /// Moves every file under `old_dir` to `new_dir` through `move_dir`:
-    /// a holder's read meanwhile waits for the move and opens the new
-    /// path after it; a failed move leaves every path as it was
-    pub fn relocate(
-        old_dir: &std::path::Path,
-        new_dir: &std::path::Path,
-        move_dir: impl FnOnce() -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        let mut registry = VOLUME_FILES.lock();
-        let (result, held) = Self::relocate_in(&mut registry, old_dir, new_dir, move_dir);
-        // Strong holders outlive the registry lock: the last one's drop takes it
-        drop(registry);
-        drop(held);
-        result
-    }
-
-    /// The move under the registry lock; a file whose last holder is
-    /// letting go, its drop waiting on the lock, moves too, its place
-    /// kept by id so that drop removes it where it is
-    fn relocate_in(
-        registry: &mut VolumeFiles,
-        old_dir: &std::path::Path,
-        new_dir: &std::path::Path,
-        move_dir: impl FnOnce() -> std::io::Result<()>,
-    ) -> (std::io::Result<()>, Vec<Arc<VolumeFile>>) {
-        let mut moved: Vec<(std::path::PathBuf, Arc<VolumeFile>)> = Vec::new();
-        let mut letting_go: Vec<(std::path::PathBuf, u64)> = Vec::new();
-        for (path, (id, file)) in registry.files.iter() {
-            if !path.starts_with(old_dir) {
-                continue;
-            }
-            match file.upgrade() {
-                Some(file) => moved.push((path.clone(), file)),
-                None => letting_go.push((path.clone(), *id)),
-            }
-        }
-        let mut paths: Vec<_> = moved.iter().map(|(_, file)| file.path.write()).collect();
-        // With the paths locked no block read opens; a kept descriptor
-        // would stop a directory move on Windows
-        for (_, file) in &moved {
-            file.drop_reader();
-        }
-        let result = move_dir();
-        if result.is_ok() {
-            for ((old_path, file), path) in moved.iter().zip(paths.iter_mut()) {
-                let Ok(rest) = old_path.strip_prefix(old_dir) else {
-                    continue;
-                };
-                let new_path = new_dir.join(rest);
-                registry.files.remove(old_path);
-                registry
-                    .files
-                    .insert(new_path.clone(), (file.id, Arc::downgrade(file)));
-                **path = new_path;
-            }
-            for (old_path, id) in letting_go {
-                let Ok(rest) = old_path.strip_prefix(old_dir) else {
-                    continue;
-                };
-                let new_path = new_dir.join(rest);
-                if let Some(entry) = registry.files.remove(&old_path) {
-                    registry.files.insert(new_path.clone(), entry);
-                }
-                registry.letting_go.insert(id, new_path);
-            }
-        }
-        drop(paths);
-        (result, moved.into_iter().map(|(_, file)| file).collect())
-    }
 }
 
 impl Drop for VolumeFile {
     fn drop(&mut self) {
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::volume_file_dropped();
-        // The kept descriptor closes before the wait on the registry: a
-        // move holding it would otherwise meet an open file on Windows
-        if self.reader.get_mut().take().is_some() {
-            #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::volume_file_descriptor_closed(self.id);
-        }
-        // The file goes under the registry lock, which a move holds too
+        self.reader.get_mut().take();
+        // The file goes under the registry lock
         let mut registry = VOLUME_FILES.lock();
-        let path = registry
-            .letting_go
-            .remove(&self.id)
-            .unwrap_or_else(|| self.path.get_mut().clone());
+        let path = self.path.get_mut().clone();
         if registry
             .files
             .get(&path)
@@ -5074,138 +4994,6 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), b"new");
             drop(new);
         }
-    }
-
-    #[test]
-    fn a_read_during_a_move_waits_for_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let old_dir = dir.path().join("old");
-        let new_dir = dir.path().join("new");
-        std::fs::create_dir(&old_dir).unwrap();
-        std::fs::write(old_dir.join("v.vol"), b"x").unwrap();
-        let file = VolumeFile::shared(&old_dir.join("v.vol"));
-        let reader = Arc::clone(&file);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let read = parking_lot::Mutex::new(None);
-        VolumeFile::relocate(&old_dir, &new_dir, || {
-            let reader = Arc::clone(&reader);
-            let tx = tx.clone();
-            *read.lock() = Some(std::thread::spawn(move || {
-                let opened = reader.open().map(|_| reader.path());
-                tx.send(()).unwrap();
-                opened
-            }));
-            // The read waits until the move is done
-            assert!(rx
-                .recv_timeout(std::time::Duration::from_millis(200))
-                .is_err());
-            std::fs::rename(&old_dir, &new_dir)
-        })
-        .unwrap();
-        let opened = read.lock().take().unwrap().join().unwrap();
-        assert_eq!(opened.unwrap(), new_dir.join("v.vol"));
-        assert_eq!(file.path(), new_dir.join("v.vol"));
-    }
-
-    #[test]
-    fn a_holder_letting_go_during_a_move_does_not_block_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let old_dir = dir.path().join("old");
-        let new_dir = dir.path().join("new");
-        std::fs::create_dir(&old_dir).unwrap();
-        std::fs::write(old_dir.join("v.vol"), b"x").unwrap();
-        let file = VolumeFile::shared(&old_dir.join("v.vol"));
-        file.retire();
-        let moved = std::thread::spawn(move || {
-            VolumeFile::relocate(&old_dir, &new_dir, || {
-                drop(file);
-                std::fs::rename(&old_dir, &new_dir)
-            })
-            .unwrap();
-            new_dir
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !moved.is_finished() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(
-            moved.is_finished(),
-            "the move waits on its own registry lock"
-        );
-        let new_dir = moved.join().unwrap();
-        // The retired file went with the last holder, at its new place
-        assert!(!new_dir.join("v.vol").exists());
-        assert!(!dir.path().join("old").join("v.vol").exists());
-    }
-
-    /// Descriptors of this process open on the file with inode `ino`
-    #[cfg(unix)]
-    fn descriptors_open(ino: u64) -> usize {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::read_dir("/dev/fd")
-            .unwrap()
-            .flatten()
-            .filter(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| m.ino() == ino))
-            .count()
-    }
-
-    #[test]
-    fn a_file_whose_last_holder_lets_go_during_a_move_is_removed_at_its_new_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let old_dir = dir.path().join("old");
-        let new_dir = dir.path().join("new");
-        std::fs::create_dir(&old_dir).unwrap();
-        std::fs::write(old_dir.join("v.vol"), b"x").unwrap();
-        let file = VolumeFile::shared(&old_dir.join("v.vol"));
-        file.retire();
-        // A block read keeps a descriptor the move must not meet
-        drop(file.block_reader().unwrap());
-        #[cfg(unix)]
-        let ino = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(old_dir.join("v.vol")).unwrap().ino()
-        };
-        let gone = Arc::downgrade(&file);
-        let id = file.id;
-        // The moves hold the registry; the last holder lets go meanwhile,
-        // its drop waiting on the lock
-        let mut registry = VOLUME_FILES.lock();
-        let letting_go = std::thread::spawn(move || drop(file));
-        while gone.strong_count() > 0 {
-            std::thread::yield_now();
-        }
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !crate::test_failpoints::descriptor_closed_at_drop(id) {
-            assert!(
-                std::time::Instant::now() < until,
-                "the letting-go file's drop did not close its descriptor before the move"
-            );
-            std::thread::yield_now();
-        }
-        // There, back, and there again: the same names twice over
-        for (from, to) in [
-            (&old_dir, &new_dir),
-            (&new_dir, &old_dir),
-            (&old_dir, &new_dir),
-        ] {
-            let (result, held) = VolumeFile::relocate_in(&mut registry, from, to, || {
-                #[cfg(unix)]
-                assert!(
-                    descriptors_open(ino) == 0,
-                    "the letting-go file kept its descriptor open during the move"
-                );
-                std::fs::rename(from, to)
-            });
-            result.unwrap();
-            assert!(held.is_empty());
-        }
-        drop(registry);
-        letting_go.join().unwrap();
-        assert!(!new_dir.join("v.vol").exists());
-        assert!(!old_dir.exists());
-        let registry = VOLUME_FILES.lock();
-        assert!(registry.letting_go.is_empty());
-        assert!(!registry.files.contains_key(&new_dir.join("v.vol")));
     }
 
     #[test]
