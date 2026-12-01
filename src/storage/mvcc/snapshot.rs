@@ -30,15 +30,16 @@ use crate::storage::mvcc::version_store::RowVersion;
 
 /// Whether `snapshot_dir` holds backups PRAGMA SNAPSHOT wrote, which a build
 /// before volumes never wrote: they are restored on request only, never read
-/// as the database at open
+/// as the database at open. A directory is a table's, whatever its name
 pub fn holds_backups(snapshot_dir: &Path) -> bool {
     fs::read_dir(snapshot_dir).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
-            entry.file_name().to_str().is_some_and(|name| {
-                name == "ddl.bin"
-                    || (name.starts_with("ddl-") && name.ends_with(".bin"))
-                    || (name.starts_with("manifest-") && name.ends_with(".json"))
-            })
+            entry.file_type().is_ok_and(|ft| ft.is_file())
+                && entry.file_name().to_str().is_some_and(|name| {
+                    name == "ddl.bin"
+                        || (name.starts_with("ddl-") && name.ends_with(".bin"))
+                        || (name.starts_with("manifest-") && name.ends_with(".json"))
+                })
         })
     })
 }

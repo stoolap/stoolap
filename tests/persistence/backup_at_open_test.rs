@@ -81,6 +81,35 @@ fn a_table_dropped_in_the_session_of_its_backup_stays_dropped() {
 }
 
 #[test]
+fn a_table_named_like_a_backup_file_opens_a_database_from_before_volumes() {
+    for name in ["ddl.bin", "ddl-1.bin", "manifest-1.json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let table = format!("\"{name}\"");
+        let db = open(dir.path(), "");
+        db.execute(
+            &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY)"),
+            (),
+        )
+        .unwrap();
+        db.execute(&format!("INSERT INTO {table} VALUES (1), (2)"), ())
+            .unwrap();
+        db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+        db.close().unwrap();
+        // The shape a build before volumes left: table snapshots, no backup files
+        std::fs::remove_dir_all(dir.path().join("volumes")).unwrap();
+        for entry in std::fs::read_dir(dir.path().join("snapshots")).unwrap() {
+            let entry = entry.unwrap();
+            let file = entry.file_name().into_string().unwrap();
+            if entry.file_type().unwrap().is_file() && file != "snapshot_meta.bin" {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        let db = open(dir.path(), "");
+        assert_eq!(ids(&db, &table), [1, 2], "a table named {name}");
+    }
+}
+
+#[test]
 fn a_crash_after_every_backed_up_table_was_dropped_recovers_the_log_alone() {
     let dir = tempfile::tempdir().unwrap();
     backed_up_table(dir.path());
