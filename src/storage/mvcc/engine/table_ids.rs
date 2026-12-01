@@ -681,7 +681,7 @@ impl MVCCEngine {
             let name = entry.table_name.to_lowercase();
             match entry.operation {
                 WALOperationType::CreateTable => {
-                    let (schema, table_id, _) = self.deserialize_schema(&entry.data)?;
+                    let (schema, table_id, ..) = self.deserialize_schema(&entry.data)?;
                     let name = schema.table_name_lower;
                     let before_ids = Some(table_id.is_none());
                     log.ids.extend(table_id);

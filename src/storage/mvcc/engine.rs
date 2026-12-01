@@ -185,12 +185,9 @@ struct ReplayLog {
     after_snapshots: bool,
     /// Each table whose rows such a replay passed by
     unheld: Vec<String>,
-    /// Whether a creating record without an id or a counter is v0.3.7's
-    /// own: one of a table that exists makes the table anew
-    recreates: bool,
-    /// Each table loaded from a backup of a later version, read as a
-    /// snapshot: a creating record of it is a catalog copy
-    backups: Vec<String>,
+    /// Whether a creating record that ends as v0.4.1 and earlier ended one
+    /// is v0.3.7's own: one of a table that exists makes the table anew
+    anew: bool,
 }
 
 /// What a replay leaves for the rest of the open
@@ -1709,11 +1706,11 @@ impl MVCCEngine {
             // PRAGMA SNAPSHOT wrote are not one
             let mut binding = table_ids::Binding::read(pm.path())?;
             let meta_path = pm.path().join("wal").join("checkpoint.meta");
-            let published =
+            let (published, unread) =
                 match crate::storage::mvcc::wal_manager::CheckpointMetadata::read_from_file(
                     &meta_path,
                 ) {
-                    Ok(meta) => meta.lsn,
+                    Ok(meta) => (meta.lsn, false),
                     // Whether the cut of the binding's ids was published is not known
                     Err(e) if binding.is_some() && meta_path.exists() => {
                         return Err(Error::internal(format!(
@@ -1723,7 +1720,7 @@ impl MVCCEngine {
                             table_ids::BINDING_FILE
                         )));
                     }
-                    Err(_) => 0,
+                    Err(_) => (0, meta_path.exists()),
                 };
 
             // Volume recovery takes priority over snapshot backup files.
@@ -1846,9 +1843,10 @@ impl MVCCEngine {
 
             let mut unreadable = Vec::new();
             let mut snapshot_ids = Vec::new();
+            let mut stamped = false;
             let replay_from_lsn = if has_legacy_snapshots {
                 // Legacy path: load snapshots (creates schemas + version stores)
-                let (lsn, backups) = match self.load_snapshots(&binding) {
+                let (lsn, loaded) = match self.load_snapshots(&binding) {
                     Ok(loaded) => loaded,
                     Err(e) => {
                         // The binding makes the next open remove them if this cannot
@@ -1856,8 +1854,7 @@ impl MVCCEngine {
                         return Err(e);
                     }
                 };
-                log.recreates = true;
-                log.backups = backups;
+                stamped = loaded;
                 snapshot_ids = (self.segment_managers.read().iter())
                     .filter(|(name, _)| binding.id_of_snapshot(name).is_none())
                     .filter_map(|(name, mgr)| Some((name.clone(), mgr.table_id()?)))
@@ -1899,9 +1896,6 @@ impl MVCCEngine {
                     log_start,
                     bound,
                 };
-                // v0.4.0 and v0.4.1 publish a boundary before they write a
-                // catalog copy, so a log without one holds none of theirs
-                log.recreates = !meta_path.exists();
                 match cut {
                     true => published,
                     false => self.replay_covering(pm, &found, from)?,
@@ -1911,9 +1905,14 @@ impl MVCCEngine {
             // Clean up stale .dv files from previous versions
             self.cleanup_stale_dv_files();
 
+            // Only v0.3.7 gives a snapshot an LSN, and v0.4.0 and v0.4.1
+            // publish a boundary above 0 before they write a catalog copy:
+            // with either, a creating record that ends as theirs is v0.3.7's
+            log.anew =
+                stamped || read_snapshot_lsn(&snapshot_dir) > 0 || (published == 0 && !unread);
+            log.after_snapshots = has_legacy_snapshots;
             // Replay WAL entries after the checkpoint/snapshot LSN
             // A log of catalog records only adds nothing the files lack
-            log.after_snapshots = has_legacy_snapshots;
             let replayed = self.replay_wal(replay_from_lsn, log)?;
             // Each id a record or a snapshot from before ids took is bound
             // before a catalog copy carries it, so a later open gives it again
@@ -2223,17 +2222,18 @@ impl MVCCEngine {
     /// Load table snapshots from disk for faster recovery
     ///
     /// Returns the LSN the log replay starts after (0 if no snapshots
-    /// found), and the tables it loaded from a backup of a later version; a
-    /// table none of whose snapshots can be read fails the load
-    fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<(u64, Vec<String>)> {
+    /// found), and whether a file it loaded carries an LSN, as only those
+    /// v0.3.7 wrote do; a table none of whose snapshots can be read fails
+    /// the load
+    fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<(u64, bool)> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok((0, Vec::new())),
+            _ => return Ok((0, false)),
         };
 
         let snapshot_dir = pm.path().join("snapshots");
         if !snapshot_dir.exists() {
-            return Ok((0, Vec::new())); // No snapshots directory
+            return Ok((0, false)); // No snapshots directory
         }
 
         // Read the snapshot LSN from metadata (supports both binary and JSON formats)
@@ -2247,7 +2247,7 @@ impl MVCCEngine {
         let mut min_header_lsn: u64 = u64::MAX;
         let mut any_snapshot_loaded = false;
         let mut without_file = Vec::new();
-        let mut backups = Vec::new();
+        let mut stamped = false;
 
         // Find and load table snapshots
         // A listing that cannot be read fails the load: a table it hides
@@ -2287,12 +2287,7 @@ impl MVCCEngine {
                 match load_result {
                     Ok(source_lsn) => {
                         any_snapshot_loaded = true;
-                        // No row is committed before the first record, so a
-                        // file without an LSN that holds rows is a backup
-                        let lower = table_name.to_lowercase();
-                        if source_lsn == 0 && self.holds_rows(&lower) {
-                            backups.push(lower);
-                        }
+                        stamped |= source_lsn > 0;
                         if source_lsn < min_header_lsn {
                             min_header_lsn = source_lsn;
                         }
@@ -2334,7 +2329,7 @@ impl MVCCEngine {
         if !any_snapshot_loaded {
             let checkpoint_path = pm.path().join("wal").join("checkpoint.meta");
             let _ = std::fs::remove_file(checkpoint_path);
-            return Ok((0, backups));
+            return Ok((0, false));
         }
 
         // The version that wrote a first snapshot whose metadata is missing
@@ -2373,17 +2368,9 @@ impl MVCCEngine {
         // v0.3.7 replays the record at a snapshot's LSN too: it logs a row
         // before it applies it, so a snapshot can lack the row of its own LSN
         match snapshot_lsn {
-            0 => Ok((pm.replay_start(0)?, backups)),
-            lsn => Ok((lsn - 1, backups)),
+            0 => Ok((pm.replay_start(0)?, stamped)),
+            lsn => Ok((lsn - 1, stamped)),
         }
-    }
-
-    /// Whether table `name` holds a row, hot or in a volume
-    fn holds_rows(&self, name: &str) -> bool {
-        let hot = (self.version_stores.read().get(name))
-            .is_some_and(|store| store.committed_row_count() > 0);
-        hot || (self.segment_managers.read().get(name))
-            .is_some_and(|mgr| !mgr.manifest().segments.is_empty())
     }
 
     /// Find snapshot files in a directory, sorted newest-first.
@@ -3103,17 +3090,13 @@ impl MVCCEngine {
         }
         match entry.operation {
             WALOperationType::CreateTable => {
-                let (schema, table_id, auto_increment) =
+                let (schema, table_id, auto_increment, plain) =
                     self.deserialize_schema(&entry.data).map_err(fail)?;
                 let table_name = schema.table_name_lower.clone();
                 log.settle_renames_to(&table_name);
                 // v0.3.7 wrote no catalog copy and logs no drop a transaction
-                // made: its record of a table that exists makes the table
-                // anew. A copy the current format wrote ends with an id
-                let created_again = log.recreates
-                    && table_id.is_none()
-                    && auto_increment.is_none()
-                    && !log.backups.contains(&table_name);
+                // made: its record of a table that exists makes the table anew
+                let created_again = log.anew && plain;
                 // A table that has a store is a checkpoint's catalog copy: its
                 // rows stay. One written before ids carries none
                 match self.get_version_store(&table_name) {
@@ -3475,8 +3458,9 @@ impl MVCCEngine {
     }
 
     /// Deserialize a schema from binary format (WAL format), with the table
-    /// id its record carries and the id counter a checkpoint's catalog copy
-    /// ends with
+    /// id its record carries, the id counter a checkpoint's catalog copy
+    /// ends with, and whether it ends where v0.4.1 and earlier ended one,
+    /// before a clustering key
     fn deserialize_schema(
         &self,
         data: &[u8],
@@ -3484,6 +3468,7 @@ impl MVCCEngine {
         Schema,
         Option<crate::storage::volume::manifest::TableId>,
         Option<i64>,
+        bool,
     )> {
         use crate::core::SchemaColumn;
 
@@ -3728,6 +3713,7 @@ impl MVCCEngine {
         }
 
         // Clustering key (absent in schemas written before it existed)
+        let plain = pos + 2 > data.len();
         let mut cluster_key = Vec::new();
         if pos + 2 <= data.len() {
             let count = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
@@ -3755,7 +3741,7 @@ impl MVCCEngine {
         let mut schema = Schema::with_foreign_keys(&table_name, columns, foreign_keys);
         schema.cluster_key = cluster_key;
         schema.table_checks = table_checks;
-        Ok((schema, table_id, auto_increment))
+        Ok((schema, table_id, auto_increment, plain))
     }
 
     /// Closes the engine (inherent method)
@@ -12607,7 +12593,7 @@ mod tests {
             (record(table_id, None), (table_id, None)),
             (record(table_id, Some(41)), (table_id, Some(41))),
         ] {
-            let (_, read_id, read_counter) = engine.deserialize_schema(&data).unwrap();
+            let (_, read_id, read_counter, _) = engine.deserialize_schema(&data).unwrap();
             assert_eq!((read_id, read_counter), expected);
         }
         let mut cut = record(table_id, Some(41));

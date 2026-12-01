@@ -916,14 +916,19 @@ fn a_first_snapshot_without_its_metadata_opens_as_v0_3_7_opens_it() {
     }
 }
 
+/// The images of a table v0.3.7 dropped in a transaction, which it does
+/// not log, and created again: v0.3.7 reopens each with (2, 2) alone
+const CREATED_AGAIN: [&str; 4] = [
+    "dropped_unlogged_then_created",
+    "dropped_unlogged_then_created_in_the_log",
+    "dropped_unlogged_then_created_after_a_snapshot_at_0",
+    "dropped_unlogged_then_created_after_an_empty_snapshot",
+];
+
 #[test]
 fn a_table_created_again_after_a_drop_v0_3_7_did_not_log_holds_its_new_rows_alone() {
     let mut wrong = Vec::new();
-    for name in [
-        "dropped_unlogged_then_created",
-        "dropped_unlogged_then_created_in_the_log",
-        "dropped_unlogged_then_created_after_a_snapshot_at_0",
-    ] {
+    for name in CREATED_AGAIN {
         let dir = tempfile::tempdir().unwrap();
         fixture(name, dir.path());
         for round in ["the open", "the reopen"] {
@@ -934,6 +939,34 @@ fn a_table_created_again_after_a_drop_v0_3_7_did_not_log_holds_its_new_rows_alon
                 wrong.push(format!("{name}, {round}: {held:?}"));
             }
             db.close().unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_table_created_again_reads_the_same_after_a_crash_past_the_catalog_copies() {
+    let mut wrong = Vec::new();
+    for name in CREATED_AGAIN {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("db");
+        let image = dir.path().join("image");
+        fixture(name, &db_dir);
+        let (from, to) = (db_dir.clone(), image.clone());
+        stoolap::test_failpoints::after_catalog_copies_written(move || crash_image(&from, &to));
+        let db = Database::open(&dsn(&db_dir)).unwrap();
+        assert!(image.exists(), "{name}: the open wrote no catalog copy");
+        db.close().unwrap();
+
+        match Database::open(&dsn(&image)) {
+            Ok(db) => {
+                let held = rows(&db, "SELECT id, n FROM t ORDER BY id");
+                if held != vec![(2, 2)] {
+                    wrong.push(format!("{name}: {held:?}"));
+                }
+            }
+            Err(e) => wrong.push(format!("{name}: the reopen failed: {e}")),
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

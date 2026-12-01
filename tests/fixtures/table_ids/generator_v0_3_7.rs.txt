@@ -288,6 +288,24 @@ fn main() {
     }
     db.close().unwrap();
 
+    // The same after a snapshot of the database while it held no table,
+    // which leaves a checkpoint.meta and no table's snapshot
+    let dir = out.join("dropped_unlogged_then_created_after_an_empty_snapshot");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    db.create_snapshot().unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 1)",
+        "BEGIN",
+        "DROP TABLE t",
+        "COMMIT",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+
     // The same after a snapshot taken before any record was logged, of a
     // table a transaction had created and not yet committed
     let dir = out.join("dropped_unlogged_then_created_after_a_snapshot_at_0");
