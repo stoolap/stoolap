@@ -2618,12 +2618,14 @@ impl VersionStore {
     /// `schema`, with the new objects of the indexes over it, aside from the
     /// store, the indexes only when `retyped`. The table is closed, so
     /// nothing changes until `publish_cast`. A unique index the cast rows
-    /// do not fit refuses the change
+    /// do not fit refuses the change. `leap_seconds` is
+    /// `Value::coerce_to_type_logged`'s
     pub fn prepare_cast(
         &self,
         column: usize,
         schema: CompactArc<Schema>,
         retyped: bool,
+        leap_seconds: bool,
     ) -> Result<HotCast, Error> {
         debug_assert!(is_closed(self.layout()), "cast prepared on an open table");
         let target = schema.columns[column].data_type;
@@ -2633,7 +2635,7 @@ impl VersionStore {
                 return None;
             }
             let mut moved = values.to_vec();
-            moved[column] = match value.coerce_to_type(target) {
+            moved[column] = match value.coerce_to_type_logged(target, leap_seconds) {
                 // A version no current row reads takes NULL, as its sealed copy does
                 Value::Timestamp(t) if hidden && !crate::core::value::timestamp_fits(&t) => {
                     Value::Null(target)

@@ -172,6 +172,9 @@ impl WalFlags {
     /// This is a checkpoint record
     #[cfg(test)]
     pub const CHECKPOINT_MARKER: WalFlags = WalFlags(1 << 3);
+    /// Written by a build whose TIMESTAMP holds no leap second. A record
+    /// without it is replayed as its build read a text with second 60
+    pub const NO_LEAP_SECOND: WalFlags = WalFlags(1 << 4);
 
     /// Create flags from raw byte
     pub fn from_byte(byte: u8) -> Self {
@@ -307,7 +310,9 @@ impl WALEntry {
         Self {
             lsn: 0,          // Will be assigned by WALManager
             previous_lsn: 0, // Will be assigned by WALManager
-            flags: WalFlags::NONE,
+            // A record made now is made under this build's reading; one
+            // read from a log keeps the flags it was written with
+            flags: WalFlags::NO_LEAP_SECOND,
             txn_id,
             table_name,
             row_id,
@@ -327,7 +332,7 @@ impl WALEntry {
         flags: WalFlags,
     ) -> Self {
         let mut entry = Self::new(txn_id, table_name, row_id, operation, data);
-        entry.flags = flags;
+        entry.flags.set(flags);
         entry
     }
 
@@ -3145,6 +3150,24 @@ mod tests {
         let rollback = WALEntry::rollback(200);
         assert_eq!(rollback.txn_id, 200);
         assert_eq!(rollback.operation, WALOperationType::Rollback);
+    }
+
+    #[test]
+    fn a_record_keeps_the_leap_second_flag_it_was_made_or_read_with() {
+        let made = WALEntry::new(1, "t".to_string(), 1, WALOperationType::Insert, vec![1]);
+        assert!(made.flags.contains(WalFlags::NO_LEAP_SECOND));
+        assert!(WALEntry::commit(1).flags.contains(WalFlags::NO_LEAP_SECOND));
+        let written = WalFlags::from_byte(made.encode()[5]);
+        assert!(written.contains(WalFlags::NO_LEAP_SECOND));
+
+        // A record of an older build carries none, read or written again
+        let mut older = WALEntry::new(1, "t".to_string(), 1, WALOperationType::Insert, vec![1]);
+        older.flags = WalFlags::NONE;
+        let encoded = older.encode();
+        let flags = WalFlags::from_byte(encoded[5]);
+        let read = WALEntry::decode(0, 0, flags, &encoded[32..]).unwrap();
+        assert_eq!(read.flags, WalFlags::NONE);
+        assert_eq!(WalFlags::from_byte(read.encode()[5]), WalFlags::NONE);
     }
 
     #[test]

@@ -12,15 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A log an older build wrote a leap second into replays as that build
-//! committed it: a column it turned to TEXT afterwards keeps its text, and
-//! two keys it took as distinct both come back. The fixture and how it was
+//! A log replays as the build that wrote it committed it. A build from
+//! before a TIMESTAMP held no leap second kept one, so its records are
+//! replayed with a text of second 60 read as one; this build's records are
+//! replayed with it read as the next minute. The fixtures and how they were
 //! written are in tests/fixtures/leap_second
 
 use std::path::Path;
 
 use stoolap::Database;
 
+/// Copies a database's files, without its lock, as a crash would leave them
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -28,10 +30,21 @@ fn copy_tree(from: &Path, to: &Path) {
         let target = to.join(entry.file_name());
         if entry.file_type().unwrap().is_dir() {
             copy_tree(&entry.path(), &target);
-        } else {
+        } else if entry.file_name() != "db.lock" {
             std::fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+/// A copy of the fixture `name` in a directory of its own, and its DSN
+fn copied(name: &str) -> (tempfile::TempDir, String) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/leap_second")
+        .join(name);
+    let dir = tempfile::tempdir().unwrap();
+    copy_tree(&fixture, dir.path());
+    let dsn = format!("file://{}", dir.path().display());
+    (dir, dsn)
 }
 
 fn texts(db: &Database, sql: &str) -> Vec<String> {
@@ -41,21 +54,51 @@ fn texts(db: &Database, sql: &str) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn a_leap_second_an_older_build_logged_replays_as_it_was_committed() {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/leap_second/logged_leap");
-    let dir = tempfile::tempdir().unwrap();
-    copy_tree(&fixture, dir.path());
-    let dsn = format!("file://{}", dir.path().display());
-    let committed = ["2016-12-31T23:59:60.500+00:00".to_string()];
-    let both = "SELECT CAST(id AS TEXT) FROM b ORDER BY id";
-    let db = Database::open(&dsn).unwrap();
-    assert_eq!(texts(&db, "SELECT ts FROM a"), committed);
-    assert_eq!(texts(&db, both), ["1", "2"]);
+const LEAP_TEXT: &str = "2016-12-31T23:59:60.500+00:00";
+const NEXT_TEXT: &str = "2017-01-01T00:00:00.500+00:00";
+
+/// Opens the fixture twice, a checkpoint between, and reads `sql` each time
+fn reads_across_a_reopen(fixture: &str, sql: &str, want: &[&str]) {
+    let (_dir, dsn) = copied(fixture);
+    let db = Database::open(&dsn).unwrap_or_else(|e| panic!("{fixture}: {e}"));
+    assert_eq!(texts(&db, sql), want, "{fixture} opened");
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     db.close().unwrap();
-    let db = Database::open(&dsn).unwrap();
-    assert_eq!(texts(&db, "SELECT ts FROM a"), committed);
-    assert_eq!(texts(&db, both), ["1", "2"]);
+    let db = Database::open(&dsn).unwrap_or_else(|e| panic!("{fixture} reopened: {e}"));
+    assert_eq!(texts(&db, sql), want, "{fixture} reopened");
+}
+
+#[test]
+fn a_leap_second_an_older_build_logged_replays_as_it_was_committed() {
+    reads_across_a_reopen("logged_leap", "SELECT ts FROM a", &[LEAP_TEXT]);
+    let both = "SELECT CAST(id AS TEXT) FROM b ORDER BY id";
+    reads_across_a_reopen("logged_leap", both, &["1", "2"]);
+}
+
+#[test]
+fn a_column_an_older_build_made_a_timestamp_is_cast_as_that_build_cast_it() {
+    reads_across_a_reopen("text_timestamp_text", "SELECT s FROM a", &[LEAP_TEXT]);
+    // That build took the two keys as distinct, so the change replays
+    let both = "SELECT CAST(id AS TEXT) FROM b ORDER BY id";
+    reads_across_a_reopen("unique_text_timestamp", both, &["1", "2"]);
+}
+
+#[test]
+fn a_column_this_build_made_a_timestamp_is_cast_again_without_a_leap_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    let db = Database::open(&format!("file://{}", live.display())).unwrap();
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO a VALUES (1, '2016-12-31 23:59:60.5')",
+        "ALTER TABLE a MODIFY COLUMN s TIMESTAMP",
+        "ALTER TABLE a MODIFY COLUMN s TEXT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    assert_eq!(texts(&db, "SELECT s FROM a"), [NEXT_TEXT]);
+    let crashed = dir.path().join("crashed");
+    copy_tree(&live, &crashed);
+    let replayed = Database::open(&format!("file://{}", crashed.display())).unwrap();
+    assert_eq!(texts(&replayed, "SELECT s FROM a"), [NEXT_TEXT]);
 }

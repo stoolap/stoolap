@@ -1,25 +1,53 @@
-A database written by a build from before a TIMESTAMP held no leap second,
+Databases written by a build from before a TIMESTAMP held no leap second,
 read by tests/persistence/leap_second_fixture_test.rs. The current build
-cannot write it: it reads second 60 as the next minute.
+cannot write them: it reads second 60 as the next minute, and marks every
+log record it writes as written under that rule.
 
-Generator: commit ec0e44ba, program generator.rs.txt placed at
-examples/leap_second_fixture.rs and run as
+Generator: commit ec0e44ba. Each process ended without closing, so every
+change is in the log alone. The db.lock files were left out.
 
-    cargo run --release --example leap_second_fixture -- <out>
+1. logged_leap, by generator.rs.txt placed at
+   examples/leap_second_fixture.rs and run as
+   cargo run --release --example leap_second_fixture -- <out>
 
-The db.lock file was left out.
+       CREATE TABLE a (id INTEGER PRIMARY KEY, ts TIMESTAMP)
+       INSERT INTO a VALUES (1, '2016-12-31 23:59:60.5')
+       ALTER TABLE a MODIFY COLUMN ts TEXT
+       CREATE TABLE b (id INTEGER PRIMARY KEY, ts TIMESTAMP UNIQUE)
+       INSERT INTO b VALUES (1, '2016-12-31 23:59:60.5'), (2, '2017-01-01 00:00:00.5')
 
-logged_leap: the process ended without closing, so every change is in the
-log alone.
+   The build that wrote it read, before it ended:
 
-    CREATE TABLE a (id INTEGER PRIMARY KEY, ts TIMESTAMP)
-    INSERT INTO a VALUES (1, '2016-12-31 23:59:60.5')
-    ALTER TABLE a MODIFY COLUMN ts TEXT
-    CREATE TABLE b (id INTEGER PRIMARY KEY, ts TIMESTAMP UNIQUE)
-    INSERT INTO b VALUES (1, '2016-12-31 23:59:60.5'), (2, '2017-01-01 00:00:00.5')
+       SELECT ts FROM a                           2016-12-31T23:59:60.500+00:00
+       SELECT CAST(ts AS TEXT) FROM b ORDER BY id 2016-12-31T23:59:60.500+00:00
+                                                  2017-01-01T00:00:00.500+00:00
 
-The build that wrote it read, before it ended:
+The next two are by generator_retyped.rs.txt placed at
+examples/retyped_leap_fixture.rs and run as
+cargo run --example retyped_leap_fixture -- <out>
 
-    SELECT ts FROM a                           2016-12-31T23:59:60.500+00:00
-    SELECT CAST(ts AS TEXT) FROM b ORDER BY id 2016-12-31T23:59:60.500+00:00
-                                               2017-01-01T00:00:00.500+00:00
+2. text_timestamp_text: a TEXT column changed to TIMESTAMP and back.
+
+       CREATE TABLE a (id INTEGER PRIMARY KEY, s TEXT)
+       INSERT INTO a VALUES (1, '2016-12-31 23:59:60.5')
+       ALTER TABLE a MODIFY COLUMN s TIMESTAMP
+       ALTER TABLE a MODIFY COLUMN s TEXT
+
+   The build that wrote it read:
+
+       SELECT s FROM a                            2016-12-31T23:59:60.500+00:00
+
+3. unique_text_timestamp: two keys of a UNIQUE TEXT column that the build
+   took as distinct times when the column became a TIMESTAMP.
+
+       CREATE TABLE b (id INTEGER PRIMARY KEY, s TEXT UNIQUE)
+       INSERT INTO b VALUES (1, '2016-12-31 23:59:60.5'), (2, '2017-01-01 00:00:00.5')
+       ALTER TABLE b MODIFY COLUMN s TIMESTAMP
+
+   The build that wrote it read:
+
+       SELECT CAST(s AS TEXT) FROM b ORDER BY id  2016-12-31T23:59:60.500+00:00
+                                                  2017-01-01T00:00:00.500+00:00
+
+   Opened again by that build, whose recovery seals the rows, both read
+   2017-01-01T00:00:00.500+00:00.

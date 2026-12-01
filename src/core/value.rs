@@ -812,6 +812,18 @@ impl Value {
         }
     }
 
+    /// `coerce_to_type` for a change the log replays. `leap_seconds` says
+    /// the build that logged it kept a leap second in a TIMESTAMP, so a text
+    /// with second 60 becomes one, as it did when the change was made
+    pub(crate) fn coerce_to_type_logged(&self, target_type: DataType, leap_seconds: bool) -> Value {
+        match (leap_seconds, target_type, self) {
+            (true, DataType::Timestamp, Value::Text(s)) => parse_timestamp_keeping_leap(s)
+                .map(Value::Timestamp)
+                .unwrap_or(Value::Null(target_type)),
+            _ => self.coerce_to_type(target_type),
+        }
+    }
+
     /// `try_coerce_to_type`, consuming self
     #[inline]
     pub fn try_into_coerce_to_type(self, target_type: DataType) -> Result<Value> {
@@ -1422,6 +1434,27 @@ pub fn parse_timestamp(s: &str) -> Result<DateTime<Utc>> {
     }
 }
 
+thread_local! {
+    /// Set while `parse_timestamp_keeping_leap` reads a text on this thread
+    static KEEP_LEAP_SECOND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `parse_timestamp` as a build from before a TIMESTAMP held no leap second
+/// read `s`: second 60 stays one. Only for a change such a build logged.
+/// The fold alone asks, when it meets a leap second, so no other read pays
+#[cold]
+pub(crate) fn parse_timestamp_keeping_leap(s: &str) -> Result<DateTime<Utc>> {
+    struct Kept;
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            KEEP_LEAP_SECOND.set(false);
+        }
+    }
+    KEEP_LEAP_SECOND.set(true);
+    let _kept = Kept;
+    parse_timestamp(s)
+}
+
 /// `t` with a leap second read as the next minute plus its fraction: the
 /// instant its seconds and nanoseconds since the epoch name together
 #[inline(always)]
@@ -1445,6 +1478,9 @@ fn leap_second_read(t: DateTime<Utc>) -> Option<DateTime<Utc>> {
 #[cold]
 #[inline(never)]
 fn leap_second_folded(t: DateTime<Utc>) -> DateTime<Utc> {
+    if KEEP_LEAP_SECOND.get() {
+        return t;
+    }
     let nanos = t.timestamp_subsec_nanos() - 1_000_000_000;
     DateTime::from_timestamp(t.timestamp() + 1, nanos).unwrap_or(t)
 }
