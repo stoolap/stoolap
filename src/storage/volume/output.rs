@@ -64,8 +64,8 @@ fn encode_block(cells: &TypedCells<'_>, compress: bool, block: &mut Vec<u8>) -> 
     let decoded = encoded.len();
     if compress {
         block.clear();
-        block.resize(lz4_flex::block::get_maximum_output_size(decoded), 0);
-        let n = lz4_flex::block::compress_into(&encoded, block)
+        block.resize(lz4rip::get_maximum_output_size(decoded), 0);
+        let n = lz4rip::compress_into(&encoded, block)
             .map_err(|e| Error::internal(format!("LZ4: {e}")))?;
         if n < decoded {
             block.truncate(n);

@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use crate::common::I64Set;
 use crate::core::{Error, Result};
+use crate::storage::lz4::{decompress_size_prepended, PrefixedCompressor};
 use crate::storage::{PersistenceConfig, SyncMode};
 
 /// Magic bytes for WAL entry marker ("WALE" in ASCII)
@@ -85,52 +86,10 @@ const CHECKPOINT_HEADER_SIZE: u16 = 32;
 /// Data smaller than this is unlikely to benefit from LZ4 compression
 const COMPRESSION_THRESHOLD: usize = 64;
 
-/// A payload above this size gives its scratch buffer back once encoded
-const KEPT_SCRATCH_BYTES: usize = 64 * 1024;
-
-/// What one thread reuses to compress WAL payloads: the LZ4 hash table of
-/// 16-bit entries, allocated and zeroed per call otherwise, and the output
-/// buffer
-struct WalCompression {
-    /// Boxed: a thread-local slot is not always placed at the table's 64-byte alignment
-    table: Box<lz4_flex::block::CompressTable>,
-    packed: Vec<u8>,
-}
-
-impl WalCompression {
-    /// `data` compressed as `lz4_flex::compress_prepend_size` lays it out,
-    /// its length first; None if LZ4 refuses it. A payload too long for
-    /// 16-bit entries gets a table of its own, as that function gives it,
-    /// so the kept one stays the table a shorter payload is hashed with
-    fn compress(&mut self, data: &[u8]) -> Option<&[u8]> {
-        use lz4_flex::block::{compress_into_with_table, CompressTable};
-        let bound = lz4_flex::block::get_maximum_output_size(data.len());
-        self.packed.clear();
-        self.packed.resize(4 + bound, 0);
-        self.packed[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        let out = &mut self.packed[4..];
-        let len = match data.len() < u16::MAX as usize {
-            true => compress_into_with_table(data, out, &mut self.table),
-            false => compress_into_with_table(data, out, &mut CompressTable::large()),
-        }
-        .ok()?;
-        Some(&self.packed[..4 + len])
-    }
-
-    /// Lets the buffer go after an outsized payload
-    fn trim(&mut self) {
-        if self.packed.capacity() > KEPT_SCRATCH_BYTES {
-            self.packed = Vec::new();
-        }
-    }
-}
-
 thread_local! {
-    static WAL_COMPRESSION: std::cell::RefCell<WalCompression> =
-        std::cell::RefCell::new(WalCompression {
-            table: Box::default(),
-            packed: Vec::new(),
-        });
+    /// The LZ4 compressor and output buffer one thread reuses for WAL payloads
+    static WAL_COMPRESSION: std::cell::RefCell<PrefixedCompressor> =
+        std::cell::RefCell::new(PrefixedCompressor::new());
 }
 
 /// Section types for checkpoint data
@@ -474,7 +433,7 @@ impl WALEntry {
         buf.extend_from_slice(&self.timestamp.to_le_bytes());
 
         // Data length (4 bytes) + data (possibly compressed)
-        // When compressed, lz4_flex::compress_prepend_size includes the original size
+        // When compressed, the data starts with its decoded size
         buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         buf.extend_from_slice(payload);
 
@@ -586,7 +545,7 @@ impl WALEntry {
 
         // Decompress if COMPRESSED flag is set
         let entry_data = if flags.contains(WalFlags::COMPRESSED) {
-            lz4_flex::decompress_size_prepended(raw_data).map_err(|e| {
+            decompress_size_prepended(raw_data).map_err(|e| {
                 Error::internal(format!("failed to decompress WAL entry data: {}", e))
             })?
         } else {
@@ -2987,13 +2946,13 @@ mod tests {
     }
 
     #[test]
-    fn a_compressed_record_is_laid_out_as_lz4_lays_it_out_whatever_came_before() {
+    fn a_record_is_compressed_and_reads_back_whatever_came_before() {
         let periodic = |len: usize| (0..len).map(|i| (i % 7) as u8).collect::<Vec<u8>>();
         // Matches that a 4-byte hash finds and a 5-byte hash does not
         let mut short_matches = b"zABCDxABCDy".to_vec();
         short_matches.resize(64, 0);
-        // Small, either side of the 16-bit table's limit, past it, then
-        // small again
+        // Small, either side of the 64 KiB LZ4 window, past it, then small
+        // again, so the kept table holds entries of earlier records
         let payloads = [
             periodic(64),
             periodic(300),
@@ -3014,19 +2973,35 @@ mod tests {
                 data.clone(),
             );
             let encoded = entry.encode();
-            let packed = lz4_flex::compress_prepend_size(&data);
-            let expected = match packed.len() < data.len() {
-                true => entry.encode_payload(&packed, true),
-                false => entry.encode_payload(&data, false),
-            };
-            assert!(encoded == expected, "{len} bytes: the record differs");
             let flags = WalFlags::from_byte(encoded[5]);
+            assert!(
+                flags.contains(WalFlags::COMPRESSED),
+                "{len} bytes: the record is not compressed"
+            );
+            assert!(
+                encoded.len() < entry.encode_payload(&data, false).len(),
+                "{len} bytes: the compressed record is not shorter"
+            );
             let decoded = WALEntry::decode(0, 0, flags, &encoded[32..]).unwrap();
             assert!(
                 decoded.data == data,
                 "{len} bytes: the data read back differs"
             );
         }
+    }
+
+    #[test]
+    fn a_record_compressed_by_lz4_flex_reads_back() {
+        // 300 bytes of `i % 7` as lz4_flex 0.13 `compress_prepend_size` wrote them
+        let packed = [
+            44, 1, 0, 0, 127, 0, 1, 2, 3, 4, 5, 6, 7, 0, 255, 13, 96, 0, 1, 2, 3, 4, 5,
+        ];
+        let data = (0..300).map(|i| (i % 7) as u8).collect::<Vec<u8>>();
+        let entry = WALEntry::new(1, "t".to_string(), 2, WALOperationType::Insert, Vec::new());
+        let encoded = entry.encode_payload(&packed, true);
+        let flags = WalFlags::from_byte(encoded[5]);
+        let decoded = WALEntry::decode(0, 0, flags, &encoded[32..]).unwrap();
+        assert!(decoded.data == data, "the data read back differs");
     }
 
     #[test]

@@ -24,6 +24,7 @@
 pub mod config;
 pub mod expression;
 pub mod index;
+pub(crate) mod lz4;
 pub mod mvcc;
 pub mod statistics;
 pub mod traits;

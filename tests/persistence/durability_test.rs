@@ -1179,20 +1179,23 @@ fn test_corrupt_compressed_payload() {
     let target_idx = compressed[compressed.len() / 2];
     let target = &entries[target_idx];
 
-    // Flip bytes in the compressed payload, then recompute CRC
-    let data_mid = target.data_offset + target.entry_size / 2;
-    if data_mid < data.len() {
-        data[data_mid] ^= 0xFF;
-        data[data_mid.saturating_sub(1)] ^= 0xAA;
+    // Fill the LZ4 block, past its 4-byte decoded size, with 0xFF, then
+    // recompute CRC. A token of 0xFF and length bytes of 255 run past the
+    // block's end, so it does not decompress whatever bytes the encoder
+    // wrote; a flipped byte can land in literals and still decompress.
+    // Data portion: txn id (8), table name length (2) and name, row id
+    // (8), operation (1), timestamp (8), payload length (4), payload
+    let start = target.data_offset;
+    let name_len = u16::from_le_bytes(data[start + 8..start + 10].try_into().unwrap()) as usize;
+    let block = start + 10 + name_len + 8 + 1 + 8 + 4 + 4;
+    assert!(block < target.crc_offset, "the payload holds an LZ4 block");
+    data[block..target.crc_offset].fill(0xFF);
 
-        // Recompute CRC over the data portion
-        let data_start = target.data_offset;
-        let data_end = target.crc_offset;
-        let new_crc = crc32fast::hash(&data[data_start..data_end]);
-        data[target.crc_offset..target.crc_offset + 4].copy_from_slice(&new_crc.to_le_bytes());
+    // Recompute CRC over the data portion
+    let new_crc = crc32fast::hash(&data[start..target.crc_offset]);
+    data[target.crc_offset..target.crc_offset + 4].copy_from_slice(&new_crc.to_le_bytes());
 
-        fs::write(wal_path, &data).unwrap();
-    }
+    fs::write(wal_path, &data).unwrap();
 
     remove_lock_file(&fixture.db_path);
     // Its checksum holds but its payload does not decompress: not torn,
