@@ -4577,12 +4577,14 @@ impl MVCCEngine {
                         .as_deref()
                         .and_then(|expr| try_parse_default_literal(expr, data_type))
                 });
-                // A change the log replays was taken when it was made
+                // A change the log replays was taken when it was made; one
+                // made now gives the rows what a write of it would store
                 if let (false, Some(Value::Timestamp(t))) = (
                     self.loading_from_disk.load(Ordering::Acquire),
-                    &col.default_value,
+                    &mut col.default_value,
                 ) {
-                    crate::core::value::timestamp_in_range(*t)?;
+                    use crate::core::value::{timestamp_in_range, without_leap_second};
+                    *t = timestamp_in_range(without_leap_second(*t))?;
                 }
                 col.default_expr = default_expr;
                 col.check_expr = check_expr;

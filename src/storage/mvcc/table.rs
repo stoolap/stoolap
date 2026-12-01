@@ -615,11 +615,13 @@ impl MVCCTable {
         column_type: DataType,
         nullable: bool,
         default_expr: Option<String>,
-        default_value: Option<Value>,
+        mut default_value: Option<Value>,
     ) -> Result<()> {
         crate::core::check_column_name(name)?;
-        if let Some(Value::Timestamp(t)) = &default_value {
-            crate::core::value::timestamp_in_range(*t)?;
+        // The rows take the default as a write of it would store it
+        if let Some(Value::Timestamp(t)) = &mut default_value {
+            use crate::core::value::{timestamp_in_range, without_leap_second};
+            *t = timestamp_in_range(without_leap_second(*t))?;
         }
         let next_id = self.version_store.schema().columns.len();
         let column = crate::core::SchemaColumn::with_default_value(

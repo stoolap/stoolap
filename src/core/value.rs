@@ -678,9 +678,12 @@ impl Value {
             return Value::Null(target_type);
         }
 
-        // Same type - no conversion needed
+        // Same type: the value as it is, a TIMESTAMP without its leap second
         if self.data_type() == target_type {
-            return self.clone();
+            return match self {
+                Value::Timestamp(t) => Value::Timestamp(without_leap_second(*t)),
+                same => same.clone(),
+            };
         }
 
         match target_type {
@@ -829,9 +832,12 @@ impl Value {
             return Value::Null(target_type);
         }
 
-        // Same type - no conversion needed, return self directly
+        // Same type: self as it is, a TIMESTAMP without its leap second
         if self.data_type() == target_type {
-            return self;
+            return match self {
+                Value::Timestamp(t) => Value::Timestamp(without_leap_second(t)),
+                same => same,
+            };
         }
 
         match target_type {

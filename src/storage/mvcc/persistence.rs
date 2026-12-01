@@ -28,7 +28,6 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use crate::common::time_compat::{SystemTime, UNIX_EPOCH};
 
 use crate::common::{CompactArc, SmartString};
-use crate::core::value::without_leap_second;
 use crate::core::{DataType, Error, IndexType, Result, Row, Value};
 use crate::storage::mvcc::version_store::RowVersion;
 use crate::storage::mvcc::wal_manager::{WALEntry, WALManager, WALOperationType};
@@ -960,7 +959,7 @@ pub fn deserialize_value(data: &[u8]) -> Result<Value> {
             let ts = chrono::DateTime::parse_from_rfc3339(&s)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
                 .map_err(|e| Error::internal(format!("invalid timestamp: {}", e)))?;
-            Ok(Value::Timestamp(without_leap_second(ts)))
+            Ok(Value::Timestamp(ts))
         }
         8 => {
             // Binary timestamp format (seconds + subsec_nanos) - new efficient format
@@ -971,8 +970,7 @@ pub fn deserialize_value(data: &[u8]) -> Result<Value> {
             let nsecs = u32::from_le_bytes(rest[8..12].try_into().unwrap());
             let ts = chrono::DateTime::from_timestamp(secs, nsecs)
                 .ok_or_else(|| Error::internal("invalid timestamp"))?;
-            // A leap second an older version logged reads as its text now does
-            Ok(Value::Timestamp(without_leap_second(ts)))
+            Ok(Value::Timestamp(ts))
         }
         6 => {
             // Json → Extension(DataType::Json, bytes)
@@ -1230,23 +1228,6 @@ mod tests {
                     assert_eq!(value, deserialized, "Value mismatch for {:?}", value);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn a_logged_leap_second_reads_as_the_next_minute_plus_its_fraction() {
-        let leap = chrono::DateTime::from_timestamp(1_483_228_799, 1_500_000_000).unwrap();
-        let next = chrono::DateTime::from_timestamp(1_483_228_800, 500_000_000).unwrap();
-        let legacy_text = leap.to_rfc3339();
-        let mut legacy = vec![5u8];
-        legacy.extend_from_slice(&(legacy_text.len() as u32).to_le_bytes());
-        legacy.extend_from_slice(legacy_text.as_bytes());
-        for logged in [serialize_value(&Value::Timestamp(leap)).unwrap(), legacy] {
-            assert_eq!(
-                deserialize_value(&logged).unwrap(),
-                Value::Timestamp(next),
-                "{logged:?}"
-            );
         }
     }
 

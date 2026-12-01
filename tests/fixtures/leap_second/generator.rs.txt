@@ -1,0 +1,24 @@
+//! Writes a database whose log holds a leap second, as builds from before a
+//! TIMESTAMP held none wrote it, and prints what that build reads
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    // logged_leap: the rows are in the log alone, the process gone unclosed
+    let db = Database::open(&format!("file://{out}/logged_leap?checkpoint_interval=3600")).unwrap();
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+        "INSERT INTO a VALUES (1, '2016-12-31 23:59:60.5')",
+        "ALTER TABLE a MODIFY COLUMN ts TEXT",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, ts TIMESTAMP UNIQUE)",
+        "INSERT INTO b VALUES (1, '2016-12-31 23:59:60.5'), (2, '2017-01-01 00:00:00.5')",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    for sql in ["SELECT ts FROM a", "SELECT CAST(ts AS TEXT) FROM b ORDER BY id"] {
+        for row in db.query(sql, ()).unwrap() {
+            println!("{sql}: {:?}", row.unwrap().get::<String>(0).unwrap());
+        }
+    }
+    std::process::exit(0);
+}

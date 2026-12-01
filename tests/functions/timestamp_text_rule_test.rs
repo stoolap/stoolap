@@ -415,3 +415,124 @@ fn a_leap_second_reads_and_stores_as_the_next_minute_plus_its_fraction() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn a_leap_second_given_as_a_value_is_folded_before_its_row_is_checked() {
+    const NEXT: &str = "2017-01-01T00:00:00.500Z";
+    let leap = chrono::NaiveDate::from_ymd_opt(2016, 12, 31)
+        .unwrap()
+        .and_hms_nano_opt(23, 59, 59, 1_500_000_000)
+        .unwrap()
+        .and_utc();
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = Vec::new();
+    for (sealed, prepared) in [(false, false), (false, true), (true, false), (true, true)] {
+        let name = format!("timestamp_text_leap_value_{sealed}_{prepared}");
+        let db = open(&name, sealed, &dir);
+        for sql in [
+            "CREATE TABLE lu (id INTEGER PRIMARY KEY, ts TIMESTAMP UNIQUE, note TEXT)",
+            "INSERT INTO lu VALUES (1, '2017-01-01 00:00:00.5', 'first')",
+            "CREATE TABLE lc (id INTEGER PRIMARY KEY, \
+             ts TIMESTAMP CHECK (EXTRACT(YEAR FROM ts) = 2016))",
+            "CREATE TABLE ln (id INTEGER PRIMARY KEY, \
+             ts TIMESTAMP CHECK (EXTRACT(YEAR FROM ts) = 2017))",
+            "INSERT INTO ln VALUES (1, '2017-06-01'), (2, '2017-06-02')",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        if sealed {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        let run = match prepared {
+            false => answer,
+            true => prepared_answer,
+        };
+        let value = || vec![Value::Timestamp(leap)];
+        let next = || Ok(vec![NEXT.to_string()]);
+        let none = || Ok(Vec::new());
+        let refused = |needle: &str| Err(needle.to_string());
+        for (sql, params, want) in [
+            // Row 1 of lu holds the instant the value folds to
+            (
+                "INSERT INTO lu VALUES (2, $1, 'second')",
+                value(),
+                refused("unique constraint failed"),
+            ),
+            (
+                "INSERT INTO lu VALUES (2, $1, 'second') \
+                 ON CONFLICT (ts) DO UPDATE SET note = 'hit'",
+                value(),
+                none(),
+            ),
+            (
+                "SELECT id || ' ' || note FROM lu",
+                vec![],
+                Ok(vec!["1 hit".to_string()]),
+            ),
+            // A CHECK sees the year the row is stored with
+            (
+                "INSERT INTO lc VALUES (1, $1)",
+                value(),
+                refused("CHECK constraint failed"),
+            ),
+            (
+                "INSERT INTO lc SELECT 2, $1",
+                value(),
+                refused("CHECK constraint failed"),
+            ),
+            ("SELECT COUNT(*) FROM lc", vec![], Ok(vec!["0".to_string()])),
+            (
+                "INSERT INTO ln VALUES (3, $1) RETURNING ts",
+                value(),
+                next(),
+            ),
+            (
+                "UPDATE ln SET ts = $1 WHERE id = 1 RETURNING ts",
+                value(),
+                next(),
+            ),
+            (
+                "UPDATE ln SET ts = $1 WHERE id = 2 RETURNING EXTRACT(YEAR FROM ts)",
+                value(),
+                Ok(vec!["2017".to_string()]),
+            ),
+            (
+                "SELECT ts FROM ln",
+                vec![],
+                Ok(vec![NEXT.to_string(), NEXT.to_string(), NEXT.to_string()]),
+            ),
+        ] {
+            let got = match run(&db, sql, params.clone()) {
+                Err(e) => match &want {
+                    Err(needle) if e.contains(needle.as_str()) => continue,
+                    _ => Err(e),
+                },
+                rows => rows,
+            };
+            if got != want {
+                wrong.push(format!(
+                    "sealed {sealed}, prepared {prepared}: {sql} {params:?} gave {got:?}, \
+                     want {want:?}"
+                ));
+            }
+        }
+        // A column added with the value as its default gives it to the rows
+        let added = db.engine().create_column_with_default(
+            "lu",
+            "d",
+            stoolap::core::DataType::Timestamp,
+            true,
+            (None, Some(Value::Timestamp(leap)), None),
+            0,
+        );
+        let default = added
+            .map_err(|e| e.to_string())
+            .and_then(|()| answer(&db, "SELECT d FROM lu", vec![]));
+        if default != next() {
+            wrong.push(format!(
+                "sealed {sealed}, prepared {prepared}: the default reads {default:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
