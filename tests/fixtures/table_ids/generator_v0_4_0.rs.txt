@@ -1,8 +1,8 @@
 // Writes fixtures view_before_unbounded,
 // created_before_an_uncopied_boundary, manifests_cut_short,
-// index_copy_cut_short, index_copy_cut_short_after_a_column and
-// index_copy_cut_short_after_a_rotation of tests/fixtures/table_ids into
-// the directory given
+// index_copy_cut_short, index_copy_cut_short_after_a_column,
+// index_copy_cut_short_after_a_rotation and backup_read_as_snapshots of
+// tests/fixtures/table_ids into the directory given
 // as the only argument: the files a crash leaves in the course of a
 // checkpoint, which publishes its boundary, writes its catalog copies and
 // then its manifests
@@ -226,4 +226,31 @@ fn main() {
     copy_new_log(&dir, &image, Some(2));
     db.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+
+    // A backup of v0.4.0 read as the snapshots of a database from before
+    // volumes: volumes/ removed, and the files that tell a backup. The
+    // close wrote a catalog copy of the table after the backup
+    let dir = out.join("backup_read_as_snapshots");
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.display()
+    ))
+    .unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO t VALUES (1, 1), (2, 2)",
+            "PRAGMA SNAPSHOT",
+        ],
+    );
+    db.close().unwrap();
+    std::fs::remove_dir_all(dir.join("volumes")).unwrap();
+    for entry in std::fs::read_dir(dir.join("snapshots")).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("ddl-") || name.starts_with("manifest-") {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
 }

@@ -931,6 +931,32 @@ fn a_table_created_again_after_a_drop_v0_3_7_did_not_log_holds_its_new_rows_alon
     );
 }
 
+#[test]
+fn a_table_made_anew_on_its_creating_record_keeps_the_foreign_key_that_refers_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("parent_created_as_a_snapshot_began", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM p ORDER BY id"), vec![(1, 1)]);
+    assert!(
+        db.execute("INSERT INTO c VALUES (1, 5)", ()).is_err(),
+        "the foreign key is gone"
+    );
+    db.execute("INSERT INTO c VALUES (2, 1)", ()).unwrap();
+    assert_eq!(
+        rows(&db, "SELECT id, parent_id FROM c ORDER BY id"),
+        vec![(2, 1)]
+    );
+}
+
+#[test]
+fn a_catalog_copy_of_v0_4_0_beside_a_backup_read_as_snapshots_keeps_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("backup_read_as_snapshots", dir.path());
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM t ORDER BY id"),
+        vec![(1, 1), (2, 2)]
+    );
+}
+
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_published_cut_stands_beside_a_directory_without_a_manifest() {

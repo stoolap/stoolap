@@ -51,13 +51,15 @@ fn first_snapshot_cut_short(dir: &std::path::Path, statements: &[&str]) {
     std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
 }
 
-/// Plants another LSN for the snapshot of `table`: moves the LSN in
-/// checkpoint.meta and in the snapshot file's header by `by` and writes the
-/// checksum that ends each again
-fn move_snapshot_lsn(dir: &std::path::Path, table: &str, by: i64) {
+/// Plants another LSN for the snapshot of `tables`: moves the LSN in
+/// checkpoint.meta and in each snapshot file's header by `by` and writes
+/// the checksum that ends each again
+fn move_snapshot_lsn(dir: &std::path::Path, tables: &[&str], by: i64) {
     let mut planted = vec![(dir.join("wal").join("checkpoint.meta"), 8)];
-    for entry in std::fs::read_dir(dir.join("snapshots").join(table)).unwrap() {
-        planted.push((entry.unwrap().path(), 28));
+    for table in tables {
+        for entry in std::fs::read_dir(dir.join("snapshots").join(table)).unwrap() {
+            planted.push((entry.unwrap().path(), 28));
+        }
     }
     for (path, at) in planted {
         let mut bytes = std::fs::read(&path).unwrap();
@@ -189,7 +191,7 @@ fn main() {
     db.execute("INSERT INTO t VALUES (2, 2)", ()).unwrap();
     db.close().unwrap();
     std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
-    move_snapshot_lsn(&dir, "t", 1);
+    move_snapshot_lsn(&dir, &["t"], 1);
 
     // A first snapshot taken between a rename's record and its commit:
     // v0.3.7 renames before it logs, so the files hold the new name
@@ -205,7 +207,7 @@ fn main() {
     db.create_snapshot().unwrap();
     db.close().unwrap();
     std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
-    move_snapshot_lsn(&dir, "b", -1);
+    move_snapshot_lsn(&dir, &["b"], -1);
 
     // A first snapshot whose snapshot_meta.bin was not written, and rows
     // put into both of its tables after it
@@ -269,6 +271,27 @@ fn main() {
         db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     db.close().unwrap();
+
+    // A first snapshot taken while a table was created: v0.3.7 takes a
+    // snapshot's LSN before it lists the tables, so the snapshot holds
+    // table p, created after that LSN, and table c, which a transaction
+    // created with a foreign key to p and for which it logs no record
+    let dir = out.join("parent_created_as_a_snapshot_began");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE TABLE x (id INTEGER PRIMARY KEY, n INTEGER)",
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO p VALUES (1, 1)",
+        "BEGIN",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES p(id))",
+        "COMMIT",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.create_snapshot().unwrap();
+    db.close().unwrap();
+    std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
+    move_snapshot_lsn(&dir, &["x", "p", "c"], -7);
 
     // Snapshots that cut the log past the record that created the table
     let dir = out.join("log_cut_then_last_table_dropped");

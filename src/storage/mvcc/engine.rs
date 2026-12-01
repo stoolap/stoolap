@@ -185,6 +185,9 @@ struct ReplayLog {
     after_snapshots: bool,
     /// Each table whose rows such a replay passed by
     unheld: Vec<String>,
+    /// Whether v0.3.7 wrote every snapshot the replay follows, and so the
+    /// log since
+    snapshots_of_v037: bool,
 }
 
 /// What a replay leaves for the rest of the open
@@ -1842,14 +1845,15 @@ impl MVCCEngine {
             let mut snapshot_ids = Vec::new();
             let replay_from_lsn = if has_legacy_snapshots {
                 // Legacy path: load snapshots (creates schemas + version stores)
-                let lsn = match self.load_snapshots(&binding) {
-                    Ok(lsn) => lsn,
+                let (lsn, of_v037) = match self.load_snapshots(&binding) {
+                    Ok(loaded) => loaded,
                     Err(e) => {
                         // The binding makes the next open remove them if this cannot
                         let _ = remove_migration_volumes(&vol_dir);
                         return Err(e);
                     }
                 };
+                log.snapshots_of_v037 = of_v037;
                 snapshot_ids = (self.segment_managers.read().iter())
                     .filter(|(name, _)| binding.id_of_snapshot(name).is_none())
                     .filter_map(|(name, mgr)| Some((name.clone(), mgr.table_id()?)))
@@ -2212,16 +2216,17 @@ impl MVCCEngine {
     /// Load table snapshots from disk for faster recovery
     ///
     /// Returns the LSN the log replay starts after (0 if no snapshots
-    /// found); a table none of whose snapshots can be read fails the load
-    fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<u64> {
+    /// found), and whether v0.3.7 wrote every file loaded; a table none of
+    /// whose snapshots can be read fails the load
+    fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<(u64, bool)> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok(0),
+            _ => return Ok((0, false)),
         };
 
         let snapshot_dir = pm.path().join("snapshots");
         if !snapshot_dir.exists() {
-            return Ok(0); // No snapshots directory
+            return Ok((0, false)); // No snapshots directory
         }
 
         // Read the snapshot LSN from metadata (supports both binary and JSON formats)
@@ -2315,7 +2320,7 @@ impl MVCCEngine {
         if !any_snapshot_loaded {
             let checkpoint_path = pm.path().join("wal").join("checkpoint.meta");
             let _ = std::fs::remove_file(checkpoint_path);
-            return Ok(0);
+            return Ok((0, false));
         }
 
         // The version that wrote a first snapshot whose metadata is missing
@@ -2350,11 +2355,14 @@ impl MVCCEngine {
             std::cmp::min(metadata_lsn, min_header_lsn)
         };
 
+        // v0.3.7 gave each snapshot file its LSN; a backup of a later
+        // version, read as a snapshot, carries none
+        let of_v037 = min_header_lsn > 0;
         // v0.3.7 replays the record at a snapshot's LSN too: it logs a row
         // before it applies it, so a snapshot can lack the row of its own LSN
         match snapshot_lsn {
-            0 => pm.replay_start(0),
-            lsn => Ok(lsn - 1),
+            0 => Ok((pm.replay_start(0)?, of_v037)),
+            lsn => Ok((lsn - 1, of_v037)),
         }
     }
 
@@ -3079,15 +3087,22 @@ impl MVCCEngine {
                     self.deserialize_schema(&entry.data).map_err(fail)?;
                 let table_name = schema.table_name_lower.clone();
                 log.settle_renames_to(&table_name);
-                // A catalog copy ends with an id or a counter. v0.3.7 wrote
-                // neither and no copy: its record of a table a snapshot holds
-                // follows a drop a transaction made, which it did not log
+                // v0.3.7 wrote no catalog copy and logs no drop a transaction
+                // made: its record of a table that exists makes the table
+                // anew. A copy the current format wrote ends with an id
                 let created_again =
-                    log.after_snapshots && table_id.is_none() && auto_increment.is_none();
+                    log.snapshots_of_v037 && table_id.is_none() && auto_increment.is_none();
                 // A table that has a store is a checkpoint's catalog copy: its
                 // rows stay. One written before ids carries none
                 match self.get_version_store(&table_name) {
-                    Ok(_) if created_again => self.drop_replayed_table(log, table_name.clone()),
+                    // The table alone, as v0.3.7 did: no drop is known to
+                    // have reached the tables that refer to it
+                    Ok(old) if created_again => {
+                        old.close();
+                        if let Some(mgr) = self.segment_managers.write().remove(&table_name) {
+                            log.dropped.push((table_name.clone(), mgr));
+                        }
+                    }
                     Ok(store) => {
                         let held = (self.segment_managers.read().get(&table_name))
                             .and_then(|mgr| mgr.table_id());
@@ -3166,7 +3181,25 @@ impl MVCCEngine {
             WALOperationType::DropTable => {
                 let table_name = entry.table_name.to_lowercase();
                 log.settle_renames_to(&table_name);
-                self.drop_replayed_table(log, table_name);
+
+                // Remove schema, strip FK references from child tables, and remove version store.
+                // Must strip FK references before removing schema, same as drop_table_internal.
+                {
+                    let mut schemas = self.schemas.write();
+                    schemas.remove(&table_name);
+                    let stores = self.version_stores.read();
+                    strip_fk_references(&mut schemas, &stores, &table_name);
+                }
+                {
+                    let mut stores = self.version_stores.write();
+                    if let Some(store) = stores.remove(&table_name) {
+                        store.close();
+                    }
+                }
+                // The segments are set aside, to go once the log is read
+                if let Some(mgr) = self.segment_managers.write().remove(&table_name) {
+                    log.dropped.push((table_name, mgr));
+                }
             }
             WALOperationType::CreateIndex => {
                 // Deserialize index metadata
@@ -3363,28 +3396,6 @@ impl MVCCEngine {
         }
 
         Ok(())
-    }
-
-    /// Drops table `table_name` as a record replayed does: its segments
-    /// are set aside, to go once the log is read
-    fn drop_replayed_table(&self, log: &mut ReplayLog, table_name: String) {
-        // Remove schema, strip FK references from child tables, and remove version store.
-        // Must strip FK references before removing schema, same as drop_table_internal.
-        {
-            let mut schemas = self.schemas.write();
-            schemas.remove(&table_name);
-            let stores = self.version_stores.read();
-            strip_fk_references(&mut schemas, &stores, &table_name);
-        }
-        {
-            let mut stores = self.version_stores.write();
-            if let Some(store) = stores.remove(&table_name) {
-                store.close();
-            }
-        }
-        if let Some(mgr) = self.segment_managers.write().remove(&table_name) {
-            log.dropped.push((table_name, mgr));
-        }
     }
 
     /// The store and segment manager of the table a data record names, kept
