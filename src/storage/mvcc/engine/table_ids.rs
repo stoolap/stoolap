@@ -140,8 +140,10 @@ struct LoggedTable {
     carries_id: bool,
     /// The LSN of its first row record
     first_row: Option<u64>,
-    /// The LSN of its last record that needs it known, a drop aside
-    last_use: Option<u64>,
+    /// The LSN of its latest creating record, 0 while the log has none
+    copied_at: u64,
+    /// The LSN of its last record a replay cannot apply without the table
+    last_need: Option<u64>,
     /// Each name it took, from the LSN it took it at; 0 for its name
     /// before the log's records
     names: Vec<(u64, String)>,
@@ -150,6 +152,12 @@ struct LoggedTable {
 impl LoggedTable {
     fn last_name(&self) -> &str {
         &self.names[self.names.len() - 1].1
+    }
+
+    /// Whether a record creates it or cannot be applied without it; a
+    /// record a replay passes by may name a table that never was
+    fn evidenced(&self) -> bool {
+        self.copied_at > 0 || self.last_need.is_some()
     }
 
     /// Whether it was called `name` at `lsn` or later
@@ -429,9 +437,13 @@ impl Binding {
 struct Catalog {
     tables: Vec<LoggedTable>,
     live: KeyMap<String, usize>,
-    /// Each view the log creates, with the LSN of its drop
-    views: Vec<(u64, Option<u64>)>,
+    /// Each view the log creates: the LSNs of its first and its latest
+    /// creating record and of its drop
+    views: Vec<(u64, u64, Option<u64>)>,
     live_views: KeyMap<String, usize>,
+    /// Where a replay cannot start: from a record that creates a table or
+    /// view to the last that needs it, the log's end for a live one
+    spans: Vec<(u64, u64)>,
 }
 
 impl Catalog {
@@ -448,33 +460,51 @@ impl Catalog {
             before_ids: None,
             carries_id: false,
             first_row: None,
-            last_use: None,
+            copied_at: 0,
+            last_need: None,
             names: vec![(0, name.to_string())],
         });
         self.live.insert(name.to_string(), self.tables.len() - 1);
         self.tables.len() - 1
     }
 
-    /// `named`, for a record at `lsn` that needs the table known
-    fn used(&mut self, name: &str, lsn: u64) -> usize {
+    /// `named`, for a record at `lsn` a replay cannot apply without the table
+    fn needed(&mut self, name: &str, lsn: u64) -> usize {
         let at = self.named(name);
-        self.tables[at].last_use = Some(lsn);
+        self.tables[at].last_need = Some(lsn);
         at
+    }
+
+    /// Ends the stretch table `at` is known through from its latest
+    /// creating record: a replay starting inside it, before the last record
+    /// that needs the table, cannot apply that record
+    fn close_stretch(&mut self, at: usize) {
+        let table = &self.tables[at];
+        if let Some(need) = table.last_need.filter(|&need| need > table.copied_at) {
+            self.spans.push((table.copied_at, need));
+        }
+    }
+
+    /// Whether a replay starting after `lsn` finds each table created
+    /// before a record needs it, and each live table and view created at all
+    fn catalog_follows(&self, lsn: u64) -> bool {
+        !(self.spans.iter()).any(|&(from, until)| from <= lsn && lsn < until)
     }
 
     /// The latest LSN below `before`, and at or above `log_start`, that no
     /// table or view lives across: a live one from its first record in the
-    /// log on, a dropped table to its last record but the drop. A replay
+    /// log on, a dropped table to the last record that needs it. A replay
     /// from there reads every live table's and view's whole history
     fn whole_before(&self, before: u64, log_start: u64) -> Option<u64> {
         let tables = self.tables.iter().filter_map(|table| {
             let until = match table.dropped_at {
-                None => u64::MAX,
-                Some(_) => table.last_use?,
+                None if table.evidenced() => u64::MAX,
+                _ => table.last_need?,
             };
             Some((table.created_at.unwrap_or(0), until))
         });
-        let views = (self.views.iter()).map(|&(from, dropped)| (from, dropped.unwrap_or(u64::MAX)));
+        let views =
+            (self.views.iter()).map(|&(from, _, dropped)| (from, dropped.unwrap_or(u64::MAX)));
         let lives: Vec<(u64, u64)> = tables.chain(views).collect();
         let mut lsn = before.checked_sub(1)?;
         while let Some(created) = (lives.iter())
@@ -517,12 +547,12 @@ impl Catalog {
 }
 
 impl MVCCEngine {
-    /// The LSN a replay asked to start after `from_lsn` starts after. The
-    /// rows of a directory without a boundary are in the log, possibly
-    /// before a boundary another checkpoint published; the replay then
-    /// starts before its table's first row, at the latest of `boundaries`
-    /// there or the latest point the log holds every live table's records
-    /// from, so no id counter the log alone holds is lost
+    /// The LSN a replay asked to start after `from_lsn` starts after: the
+    /// latest of `boundaries` and `from_lsn` whose catalog copies follow
+    /// it, or the latest point no table or view lives across, that is
+    /// before the first row of each directory without a boundary, whose
+    /// rows are in the log. Read from the log when it holds records the
+    /// start would skip
     pub(super) fn replay_covering(
         &self,
         pm: &PersistenceManager,
@@ -531,11 +561,12 @@ impl MVCCEngine {
         from_lsn: u64,
         log_start: u64,
     ) -> Result<u64> {
-        if unbounded_with_volumes(named).next().is_none() {
+        let unbounded = unbounded_with_volumes(named).next().is_some();
+        if !unbounded && log_start >= from_lsn {
             return Ok(from_lsn);
         }
         let log = self.read_catalog(pm, 0)?;
-        let mut start = from_lsn;
+        let mut needed = from_lsn;
         for dir in unbounded_with_volumes(named) {
             // A table that took an id has its files elsewhere
             let first_row = (0..log.tables.len())
@@ -545,23 +576,35 @@ impl MVCCEngine {
                 })
                 .filter_map(|at| log.tables[at].first_row)
                 .min();
-            let Some(first_row) = first_row.filter(|&lsn| lsn <= start) else {
-                continue;
-            };
-            let whole = log.whole_before(first_row, log_start);
-            let boundary = (boundaries.iter().copied())
-                .filter(|&lsn| lsn < first_row)
-                .max();
-            start = whole.max(boundary).ok_or_else(|| {
-                Error::internal(format!(
-                    "the rows of volumes/{} are in the log from LSN {first_row}, and neither a \
-                     boundary nor a point the log holds every table from lies before it \
-                     (refusing to open)",
-                    dir.dir
-                ))
-            })?;
+            needed = needed.min(first_row.map_or(u64::MAX, |lsn| lsn.saturating_sub(1)));
         }
-        Ok(start)
+        if needed == from_lsn && log_start >= from_lsn {
+            return Ok(from_lsn);
+        }
+        let boundary = (boundaries.iter().copied().chain([from_lsn]))
+            .filter(|&lsn| log_start <= lsn && lsn <= needed && log.catalog_follows(lsn))
+            .max();
+        let whole = log.whole_before(needed.saturating_add(1), log_start);
+        boundary.max(whole).ok_or_else(|| {
+            Error::internal(format!(
+                "the log holds records at or before LSN {from_lsn} that no file holds, rows of \
+                 a table sealed without a checkpoint boundary or a table or view no later \
+                 record creates, and neither a boundary its catalog copies follow nor a point \
+                 the log holds every table from lies at or before LSN {needed} (refusing to \
+                 open)"
+            ))
+        })
+    }
+
+    /// Whether the log, read from its first record, creates a table for
+    /// each name of `tables`: it then holds all that their snapshots do
+    pub(super) fn log_creates(&self, pm: &PersistenceManager, tables: &[String]) -> Result<bool> {
+        let log = self.read_catalog(pm, 0)?;
+        Ok(tables.iter().all(|name| {
+            let name = name.to_lowercase();
+            (log.tables.iter())
+                .any(|table| table.created_at.is_some() && table.called_since(0, &name))
+        }))
     }
 
     /// The tables the log's records after `from_lsn` tell
@@ -576,10 +619,12 @@ impl MVCCEngine {
                     let before_ids = Some(table_id.is_none());
                     match log.live.get(&name) {
                         Some(&at) => {
+                            log.close_stretch(at);
                             let table = &mut log.tables[at];
                             table.before_ids.get_or_insert(table_id.is_none());
                             table.carries_id |= table_id.is_some();
                             table.record.get_or_insert(entry.lsn);
+                            table.copied_at = entry.lsn;
                         }
                         None => {
                             log.live.insert(name.clone(), log.tables.len());
@@ -590,7 +635,8 @@ impl MVCCEngine {
                                 before_ids,
                                 carries_id: table_id.is_some(),
                                 first_row: None,
-                                last_use: None,
+                                copied_at: entry.lsn,
+                                last_need: None,
                                 names: vec![(entry.lsn, name)],
                             });
                         }
@@ -598,45 +644,60 @@ impl MVCCEngine {
                 }
                 WALOperationType::DropTable => {
                     let at = log.named(&name);
+                    log.close_stretch(at);
                     log.live.remove(&name);
                     log.tables[at].dropped_at = Some(entry.lsn);
                 }
                 WALOperationType::AlterTable if entry.data.first() == Some(&ALTER_RENAME_TABLE) => {
                     let new = renamed_to(&entry.data).unwrap_or_default().to_lowercase();
                     if !log.live.contains_key(&new) {
-                        let at = log.used(&name, entry.lsn);
+                        let at = log.needed(&name, entry.lsn);
                         log.live.remove(&name);
                         log.tables[at].names.push((entry.lsn, new.clone()));
                         log.live.insert(new, at);
                     }
                 }
                 WALOperationType::Insert | WALOperationType::Update | WALOperationType::Delete => {
-                    let at = log.used(&name, entry.lsn);
+                    let at = log.needed(&name, entry.lsn);
                     log.tables[at].first_row.get_or_insert(entry.lsn);
                 }
+                // A replay passes these by when their table is not there
                 WALOperationType::TruncateTable
                 | WALOperationType::AlterTable
                 | WALOperationType::CreateIndex
                 | WALOperationType::DropIndex => {
-                    log.used(&name, entry.lsn);
+                    log.named(&name);
                 }
                 WALOperationType::CreateView => {
                     let name = super::ViewDefinition::deserialize(&entry.data)?.name;
-                    if !log.live_views.contains_key(&name) {
-                        log.live_views.insert(name, log.views.len());
-                        log.views.push((entry.lsn, None));
+                    match log.live_views.get(&name) {
+                        Some(&at) => log.views[at].1 = entry.lsn,
+                        None => {
+                            log.live_views.insert(name, log.views.len());
+                            log.views.push((entry.lsn, entry.lsn, None));
+                        }
                     }
                 }
                 WALOperationType::DropView => {
                     let name = String::from_utf8_lossy(&entry.data).to_lowercase();
                     if let Some(at) = log.live_views.remove(&name) {
-                        log.views[at].1 = Some(entry.lsn);
+                        log.views[at].2 = Some(entry.lsn);
                     }
                 }
                 _ => {}
             }
             Ok(())
         })?;
+        for table in log.tables.iter().filter(|table| table.dropped_at.is_none()) {
+            if table.evidenced() {
+                log.spans.push((table.copied_at, u64::MAX));
+            }
+        }
+        for &(_, copied_at, dropped) in &log.views {
+            if dropped.is_none() {
+                log.spans.push((copied_at, u64::MAX));
+            }
+        }
         Ok(log)
     }
 

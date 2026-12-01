@@ -172,7 +172,7 @@ fn main() {
             "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
             "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
             "BEGIN",
-            "CREATE TABLE x (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE x (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)",
             "ROLLBACK",
         ],
     );

@@ -38,7 +38,7 @@ When you open a v0.3.7 database with v0.4.0 for the first time, the engine perfo
 
 1. Detects `snapshots/` directory exists and `volumes/` does not
 2. Loads all snapshot `.bin` files into the hot buffer. A table whose newest snapshot cannot be read loads its previous one; a table none of whose snapshots can be read, or a `snapshots/` directory that cannot be listed, stops the open with an error before anything is migrated
-3. Replays WAL entries written after the last snapshot; a table directory without any snapshot file, as a crash during the snapshot that would have been its first leaves it, makes the replay start after the last complete snapshot instead
+3. Replays WAL entries written after the last snapshot. When `snapshot_meta.bin` was never written, as a crash during the first snapshot leaves it, and the WAL still holds every record from the first, the snapshot files are not loaded and the whole WAL is replayed instead: the index and view records that follow a snapshot may be missing
 4. Seals all hot data into immutable `.vol` files under `volumes/<table id>/`, each table taking a new id
 5. Creates `manifest.bin` for each table
 6. Removes the `snapshots/` directory entirely

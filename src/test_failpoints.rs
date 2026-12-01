@@ -583,6 +583,23 @@ pub(crate) fn checkpoint_manifests_persisted() {
     }
 }
 
+thread_local! {
+    static CHECKPOINT_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next checkpoint published its
+/// boundary, before it truncates the log
+pub fn after_checkpoint_published(hook: impl FnOnce() + 'static) {
+    CHECKPOINT_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn checkpoint_published() {
+    let hook = CHECKPOINT_PUBLISHED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Run once on this thread when its next compaction published its
 /// outputs, before it removes the tombstones it applied
 pub fn after_compaction_published(hook: impl FnOnce() + 'static) {
@@ -4330,6 +4347,7 @@ pub fn reset_all() {
     COMPACTION_PLANNED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMPACTION_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     MANIFESTS_PERSISTED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    CHECKPOINT_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     BETWEEN_COUNT_CAPTURES_HOOK.with(|slot| *slot.borrow_mut() = None);
     SEGMENTS_CLEARING_HOOK.with(|slot| *slot.borrow_mut() = None);
     TRUNCATE_COLD_CLEARED_HOOK.with(|slot| *slot.borrow_mut() = None);

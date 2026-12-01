@@ -814,3 +814,107 @@ fn a_table_whose_first_snapshot_a_crash_cut_short_keeps_its_rows() {
     assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
     assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
 }
+
+#[test]
+fn a_table_created_before_a_boundary_published_without_its_copies_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("created_before_an_uncopied_boundary", dir.path());
+    assert_eq!(count(&db, "b"), 0);
+    assert!(
+        db.query("SELECT COUNT(*) FROM a", ()).is_err(),
+        "the dropped table came back"
+    );
+}
+
+/// What `first_snapshot_uncommitted` holds, read from the log alone
+fn assert_first_snapshot_uncommitted(db: &Database) {
+    assert_eq!(rows(db, "SELECT id, n FROM c ORDER BY id"), series(1, 100));
+    assert_eq!(rows(db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
+    assert_eq!(count(db, "v"), 1, "the view is gone");
+    let indexes: Vec<String> = db
+        .query("SHOW INDEXES FROM c", ())
+        .unwrap()
+        .map(|row| row.unwrap().get(1).unwrap())
+        .collect();
+    assert!(indexes.iter().any(|name| name == "c_n"), "{indexes:?}");
+}
+
+#[test]
+fn a_first_snapshot_cut_short_before_its_catalog_records_keeps_views_and_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("first_snapshot_uncommitted", dir.path());
+    assert_first_snapshot_uncommitted(&db);
+    db.close().unwrap();
+    assert!(
+        !dir.path().join("snapshots").exists(),
+        "the snapshots stayed"
+    );
+
+    let db = Database::open(&dsn(dir.path())).unwrap();
+    assert_first_snapshot_uncommitted(&db);
+}
+
+#[test]
+fn a_first_snapshot_cut_short_after_a_rename_is_read_from_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("first_snapshot_uncommitted", dir.path());
+    // The crash came before b's snapshot was renamed into place
+    for entry in std::fs::read_dir(dir.path().join("snapshots/b")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
+    }
+
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    assert_first_snapshot_uncommitted(&db);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_published_cut_stands_beside_a_directory_without_a_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("log_cut_then_last_table_dropped", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_published(move || crash_image(&from, &to));
+    let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    db.close().unwrap();
+    assert!(image.exists(), "the migration published no cut");
+    // As the dropped table's files may stand, their manifest gone first
+    std::fs::create_dir_all(image.join("volumes/0123456789abcdef0123456789abcdef")).unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert!(
+        db.query("SELECT COUNT(*) FROM a", ()).is_err(),
+        "the dropped table came back"
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn the_snapshots_of_a_published_cut_stay_while_a_manifest_does_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("snapshot_at_the_log_end", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_published(move || crash_image(&from, &to));
+    let db = Database::open(&dsn(&db_dir)).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    db.close().unwrap();
+    assert!(image.join("snapshots").exists(), "no crash image taken");
+    let manifest = std::fs::read_dir(image.join("volumes"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("manifest.bin"))
+        .find(|path| path.exists())
+        .expect("the cut wrote no manifest");
+    std::fs::write(&manifest, b"not a manifest").unwrap();
+
+    assert!(
+        Database::open(&dsn(&image)).is_err(),
+        "the open read a manifest that is none"
+    );
+    assert!(
+        image.join("snapshots/a").exists() && image.join("snapshots/b").exists(),
+        "the snapshots went before the volumes were found"
+    );
+}

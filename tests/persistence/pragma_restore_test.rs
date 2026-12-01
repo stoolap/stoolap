@@ -694,3 +694,38 @@ fn test_restore_of_a_backup_reads_no_table_only_another_backup_has() {
     restored.unwrap_or_else(|e| panic!("the restore of the first backup failed: {e}"));
     assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM x"), 2);
 }
+
+#[test]
+fn test_restore_of_a_backup_missing_a_listed_table_stops_and_keeps_the_live_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restore_incomplete");
+    let db = Database::open(&format!("file://{}", path.display())).unwrap();
+    for sql in [
+        "CREATE TABLE x (id INTEGER PRIMARY KEY)",
+        "INSERT INTO x VALUES (1), (2)",
+        "CREATE TABLE y (id INTEGER PRIMARY KEY)",
+        "INSERT INTO y VALUES (1)",
+        "PRAGMA SNAPSHOT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let timestamp = std::fs::read_dir(path.join("snapshots"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .find_map(|name| {
+            let timestamp = name.strip_prefix("manifest-")?.strip_suffix(".json")?;
+            Some(timestamp.to_string())
+        })
+        .unwrap();
+    std::fs::remove_file(path.join(format!("snapshots/y/snapshot-{timestamp}.bin"))).unwrap();
+    db.execute("INSERT INTO y VALUES (2)", ()).unwrap();
+
+    for restore in [Some(timestamp.as_str()), None] {
+        assert!(
+            db.restore_snapshot(restore).is_err(),
+            "the restore of {restore:?} went on without y"
+        );
+        assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM x"), 2, "{restore:?}");
+        assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM y"), 2, "{restore:?}");
+    }
+}

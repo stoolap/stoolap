@@ -40,4 +40,59 @@ fn main() {
     db.create_snapshot().unwrap();
     db.execute("DROP TABLE a", ()).unwrap();
     db.close().unwrap();
+
+    // The first snapshot as a crash leaves it once every table file is in
+    // place: the log put back as it was before, when no catalog record
+    // followed the snapshot yet, and no snapshot_meta.bin
+    let dir = out.join("first_snapshot_uncommitted");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE VIEW v AS SELECT 1 AS id",
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+        "ALTER TABLE a RENAME TO c",
+        "CREATE INDEX c_n ON c (n)",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO b SELECT value, value FROM generate_series(1, 50)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
+    let before = out.join("wal_before_the_snapshot");
+    std::fs::create_dir_all(&before).unwrap();
+    for entry in std::fs::read_dir(dir.join("wal")).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), before.join(entry.file_name())).unwrap();
+    }
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    db.create_snapshot().unwrap();
+    db.close().unwrap();
+    // A snapshot writes checkpoint.meta before its files
+    std::fs::copy(
+        dir.join("wal").join("checkpoint.meta"),
+        before.join("checkpoint.meta"),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(dir.join("wal")).unwrap();
+    std::fs::rename(&before, dir.join("wal")).unwrap();
+    std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
+
+    // Snapshots that cut the log past the record that created the table
+    let dir = out.join("log_cut_then_last_table_dropped");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    db.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)", ())
+        .unwrap();
+    for round in 0..4 {
+        let from = round * 10 + 1;
+        let sql = format!(
+            "INSERT INTO a SELECT value, value FROM generate_series({from}, {})",
+            from + 9
+        );
+        db.execute(&sql, ()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        db.create_snapshot().unwrap();
+    }
+    db.execute("INSERT INTO a VALUES (1000, 1000)", ()).unwrap();
+    db.execute("DROP TABLE a", ()).unwrap();
+    db.close().unwrap();
 }

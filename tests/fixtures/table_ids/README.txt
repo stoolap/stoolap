@@ -15,15 +15,17 @@ checkout of its build and run as
   attempt number after <out>: fixture 9. Its writer thread races the
   checkpoint, so it was run until the log held a row of a copied table
   between two catalog copies; attempt 2 of a run did.
-- generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12
-  and 16.
+- generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12,
+  16, 22 and 23.
 - generator_v0_4_2_counter.rs.txt, release v0.4.2, without the feature, on
   unix: fixture 17.
-- generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixture 18.
+- generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixtures 18
+  and 21.
 
-db.lock files were left out. Every database but fixtures 12 and 16 is opened
-with checkpoint_interval=3600, so no background checkpoint runs; v0.3.7 has
-no checkpoint, and its generator writes no snapshot but the ones it asks for.
+db.lock files were left out. Every database but fixtures 12, 16, 22 and 23
+is opened with checkpoint_interval=3600, so no background checkpoint runs;
+v0.3.7 has no checkpoint, and its generator writes no snapshot but the ones
+it asks for.
 
 1. sealed_before_ids: table s (id INTEGER PRIMARY KEY, n INTEGER), rows
    (1, 1) to (100, 100) sealed by a checkpoint, then closed. Its files are
@@ -135,6 +137,24 @@ no checkpoint, and its generator writes no snapshot but the ones it asks for.
     begin the oldest log file.
 
 20. rolled_back_create_then_unbounded: table a, rows 1 to 100, then a
-    transaction that created table x and rolled back, which logs a drop of
-    x whose creating record never commits; then (1000, 1000) into a while a
-    snapshot reader was open, and the crash image of fixture 11.
+    transaction that created table x (id INTEGER PRIMARY KEY, u INTEGER
+    UNIQUE) and rolled back, which logs the index of u and a drop of x
+    while x's creating record never commits; then (1000, 1000) into a while
+    a snapshot reader was open, and the crash image of fixture 11.
+
+21. created_before_an_uncopied_boundary: table a as in fixture 18, sealed
+    without a boundary, then dropped, and an empty table b created. The
+    files as they stood then, with the checkpoint.meta of the next
+    checkpoint of v0.4.0 planted into them: its boundary lies past b's
+    creating record, and no catalog copy follows it.
+
+22. first_snapshot_uncommitted: a view v, table a (rows 1 to 100) renamed
+    to c, an index c_n on c (n), table b (rows 1 to 50), closed, then a
+    first snapshot of v0.3.7. Planted as a crash leaves it once every table
+    file is in place: the log put back as it was before the snapshot, with
+    the snapshot's checkpoint.meta, and snapshot_meta.bin removed. No
+    record after the snapshot's LSN creates the view or the index.
+
+23. log_cut_then_last_table_dropped: table a given ten rows before each of
+    four snapshots of v0.3.7, which cut the log past its creating record,
+    then (1000, 1000) and a dropped. The log starts with rows of a.
