@@ -1,6 +1,7 @@
 // Writes fixtures view_before_unbounded,
-// created_before_an_uncopied_boundary, manifests_cut_short and
-// index_copy_cut_short of tests/fixtures/table_ids into the directory given
+// created_before_an_uncopied_boundary, manifests_cut_short,
+// index_copy_cut_short and index_copy_cut_short_after_a_column of
+// tests/fixtures/table_ids into the directory given
 // as the only argument: the files a crash leaves in the course of a
 // checkpoint, which publishes its boundary, writes its catalog copies and
 // then its manifests
@@ -163,6 +164,28 @@ fn main() {
         ],
     );
     let image = out.join("index_copy_cut_short");
+    crash_image(&dir, &image);
+    run(&db, &["PRAGMA CHECKPOINT"]);
+    std::fs::copy(dir.join(&meta), image.join(&meta)).unwrap();
+    copy_new_log(&dir, &image, Some(2));
+    db.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // The same after a column was added to the table
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.display()
+    ))
+    .unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+            "CREATE UNIQUE INDEX b_n ON b (n)",
+            "ALTER TABLE b ADD COLUMN extra INTEGER",
+        ],
+    );
+    let image = out.join("index_copy_cut_short_after_a_column");
     crash_image(&dir, &image);
     run(&db, &["PRAGMA CHECKPOINT"]);
     std::fs::copy(dir.join(&meta), image.join(&meta)).unwrap();

@@ -16,11 +16,11 @@ checkout of its build and run as
   checkpoint, so it was run until the log held a row of a copied table
   between two catalog copies; attempt 2 of a run did.
 - generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12,
-  16, 22, 23, 26 and 27.
+  16, 22, 23, 26, 27, 29, 30 and 32.
 - generator_v0_4_2_counter.rs.txt, release v0.4.2, without the feature, on
   unix: fixture 17.
 - generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixtures
-  18, 21, 24 and 25.
+  18, 21, 24, 25 and 31.
 
 db.lock files were left out. Every database of v0.4.0 and later is opened
 with checkpoint_interval=3600, so no background checkpoint runs; v0.3.7 has
@@ -186,3 +186,20 @@ for.
     100), t's column n changed to FLOAT and t dropped, then (1000, 1000)
     into a while a snapshot reader was open, and the crash image of
     fixture 11.
+
+29. recreated_in_a_transaction: a first snapshot cut short as in fixture
+    22, of a table t holding (1, 10) that a transaction dropped and
+    created again, empty; v0.3.7 logs no record for either.
+
+30. dropped_after_an_unrecorded_snapshot: table t (rows 1 to 10) and table
+    k (rows 1 to 3), a first snapshot of v0.3.7, then DROP TABLE t, which
+    leaves the snapshot file of t. Planted as v0.3.7 leaves it when it
+    could not write snapshot_meta.bin, which it does not report:
+    snapshot_meta.bin removed, the log whole.
+
+31. index_copy_cut_short_after_a_column: fixture 25 with a column added to
+    b after the index was created.
+
+32. indexed_then_renamed: a first snapshot cut short as in fixture 22, of
+    table a (rows 1 to 10) with a unique index a_n on a (n), then renamed
+    to c.

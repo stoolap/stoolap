@@ -2375,6 +2375,22 @@ impl WALManager {
         })
     }
 
+    /// Whether the version that published `boundary` wrote its catalog
+    /// copies first, as every version from v0.4.2 on does: those name each
+    /// log file but the first `wal_`, v0.4.0 and v0.4.1 none, so a file so
+    /// named that starts at or before the boundary tells
+    pub(crate) fn published_after_copies(wal_dir: &Path, boundary: u64) -> bool {
+        fs::read_dir(wal_dir).is_ok_and(|entries| {
+            entries.filter_map(|entry| entry.ok()).any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("wal_")
+                    && name.ends_with(".log")
+                    && Self::extract_lsn_from_filename(&name).is_some_and(|lsn| lsn <= boundary)
+            })
+        })
+    }
+
     /// The LSN the oldest log file in `wal_dir` follows: a file holds the
     /// records after the LSN its name gives, and a truncation removes whole
     /// files, oldest first. 0 for a file whose name gives none

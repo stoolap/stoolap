@@ -949,6 +949,45 @@ fn a_restore_that_crashed_after_its_checkpoint_was_published_reopens() {
     );
 }
 
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_view_a_restore_removed_stays_gone_once_the_last_table_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    let second = dir.path().join("second");
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO a VALUES (1, 1), (2, 2)",
+        "PRAGMA SNAPSHOT",
+        "CREATE VIEW v AS SELECT 1 AS one",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_checkpoint_published(move || crash_image(&from, &to));
+    db.restore_snapshot(None).unwrap();
+    assert!(image.exists(), "the restore published no checkpoint");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert!(db.query("SELECT one FROM v", ()).is_err(), "at the reopen");
+    db.execute("DROP TABLE a", ()).unwrap();
+    crash_image(&image, &second);
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&second)).unwrap_or_else(|e| panic!("the second open: {e}"));
+    assert!(
+        db.query("SELECT one FROM v", ()).is_err(),
+        "a view from after the backup came back"
+    );
+    assert!(
+        db.query("SELECT id FROM a", ()).is_err(),
+        "the dropped table came back"
+    );
+}
+
 #[test]
 fn a_table_whose_manifest_a_first_checkpoint_did_not_reach_keeps_its_rows() {
     let dir = tempfile::tempdir().unwrap();
@@ -1006,6 +1045,69 @@ fn a_first_snapshot_s_table_is_not_the_dropped_table_of_its_name() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_fixture("recordless_table_after_a_dropped_one", dir.path());
     assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), vec![(7, 70)]);
+}
+
+#[test]
+fn a_table_a_transaction_dropped_and_created_again_holds_no_earlier_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("recreated_in_a_transaction", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM t ORDER BY id"), vec![]);
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the reopen failed: {e}"));
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM t ORDER BY id"),
+        vec![],
+        "after reopening"
+    );
+}
+
+#[test]
+fn a_first_snapshot_s_table_keeps_the_index_it_took_under_an_earlier_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("indexed_then_renamed", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM c ORDER BY id"), series(1, 10));
+    assert!(
+        db.query("SELECT id FROM a", ()).is_err(),
+        "the earlier name"
+    );
+    assert!(
+        db.execute("INSERT INTO c VALUES (11, 5)", ()).is_err(),
+        "the unique index is gone"
+    );
+}
+
+#[test]
+fn a_table_dropped_after_a_snapshot_without_its_metadata_stays_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("dropped_after_an_unrecorded_snapshot", dir.path());
+    assert!(
+        db.query("SELECT COUNT(*) FROM t", ()).is_err(),
+        "the dropped table came back"
+    );
+    assert_eq!(rows(&db, "SELECT id, n FROM k ORDER BY id"), series(1, 3));
+}
+
+#[test]
+fn volumes_without_a_manifest_under_a_name_no_table_has_lose_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("manifests_cut_short", dir.path());
+    let volumes = dir.path().join("volumes");
+    std::fs::rename(volumes.join("b"), volumes.join("c")).unwrap();
+    let db = Database::open(&dsn(dir.path())).unwrap_or_else(|e| panic!("the open failed: {e}"));
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
+}
+
+#[test]
+fn an_index_whose_copy_a_checkpoint_did_not_reach_holds_after_a_column_was_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("index_copy_cut_short_after_a_column", dir.path());
+    db.execute("INSERT INTO b VALUES (1, 5, 0)", ()).unwrap();
+    assert!(
+        db.execute("INSERT INTO b VALUES (2, 5, 0)", ()).is_err(),
+        "the unique index is gone"
+    );
 }
 
 #[cfg(feature = "test-failpoints")]

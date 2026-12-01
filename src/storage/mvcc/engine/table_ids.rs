@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 /// log is cut: outside `volumes/`, whose names tables took
 pub const BINDING_FILE: &str = "table_ids.bin";
 const BINDING_MAGIC: &[u8; 8] = b"STLTIDS1";
+/// The operation byte of an ALTER TABLE ... DROP COLUMN record
+const ALTER_DROP_COLUMN: u8 = 2;
 
 /// A table directory named after its table, as the open found it
 pub(super) struct NamedDir {
@@ -40,6 +42,8 @@ pub(super) struct NamedDir {
     pub(super) checkpoint_lsn: u64,
     /// Its manifest lists volumes
     pub(super) holds_volumes: bool,
+    /// It has no manifest, and the name it was written under is not known
+    pub(super) unlisted: bool,
 }
 
 impl NamedDir {
@@ -167,6 +171,13 @@ impl LoggedTable {
             .rposition(|(at, _)| *at <= lsn)
             .unwrap_or(0);
         self.names[from..].iter().any(|(_, n)| n == name)
+    }
+
+    /// Which of its names is `name`, if it lived under it at `lsn`
+    fn called_at(&self, lsn: u64, name: &str) -> Option<usize> {
+        let at = self.names.iter().rposition(|(from, _)| *from <= lsn)?;
+        let lived = self.dropped_at.is_none_or(|dropped| dropped > lsn);
+        (lived && self.names[at].1 == name).then_some(at)
     }
 
     /// Whether it held `name` at some LSN in (`after`, `before`)
@@ -450,14 +461,15 @@ struct Catalog {
     spans: Vec<(u64, u64)>,
 }
 
-/// How an open reads a first snapshot without its metadata
-#[derive(Default)]
-pub(super) struct SnapshotPlan {
-    /// The tables read from the log alone, their files left unread
-    pub(super) from_log: Vec<String>,
-    /// For a table read from its file, the LSN up to which the records of
-    /// its name are of earlier tables
-    pub(super) earlier: KeyMap<String, u64>,
+/// Records a replay passes by for a table loaded from the file of a first
+/// snapshot: those of a name from `from` to `until`, the file's LSN at the
+/// latest. An index record after `indexes_after` is applied instead, to
+/// `table`, since a snapshot file holds no index
+pub(super) struct Passed {
+    pub(super) from: u64,
+    pub(super) until: u64,
+    pub(super) indexes_after: u64,
+    pub(super) table: String,
 }
 
 impl Catalog {
@@ -586,13 +598,18 @@ impl MVCCEngine {
         let mut needed = from_lsn;
         for dir in unbounded_with_volumes(named) {
             // A table that took an id has its files elsewhere
-            let first_row = (0..log.tables.len())
+            let mut owners = (0..log.tables.len())
                 .filter(|&at| {
                     let table = &log.tables[at];
                     table.dropped_at.is_none() && !table.carries_id && log.may_own(at, dir, 0)
                 })
-                .filter_map(|at| log.tables[at].first_row)
-                .min();
+                .peekable();
+            // Volumes without a manifest under a name no table has, as a
+            // rename a crash cut short leaves them: any table's rows
+            if dir.unlisted && owners.peek().is_none() && TableId::parse(&dir.dir).is_none() {
+                needed = needed.min(log_start);
+            }
+            let first_row = owners.filter_map(|at| log.tables[at].first_row).min();
             needed = needed.min(first_row.map_or(u64::MAX, |lsn| lsn.saturating_sub(1)));
         }
         if needed == from_lsn && settled {
@@ -614,41 +631,42 @@ impl MVCCEngine {
         })
     }
 
-    /// How the tables of a first snapshot whose metadata was never written
-    /// come back, the log holding every record: one the log creates and
-    /// holds live from the log alone, any other of `tables` from its file,
-    /// the records of the tables that had its name before passed by
+    /// The records a replay of the whole log passes by after the tables
+    /// of a first snapshot whose metadata was never written were `loaded`
+    /// from their files, each with its file's LSN, by lowercase table name
     pub(super) fn plan_uncommitted_snapshot(
         &self,
         pm: &PersistenceManager,
-        tables: &[String],
-    ) -> Result<SnapshotPlan> {
+        loaded: &[(String, u64)],
+    ) -> Result<KeyMap<String, Vec<Passed>>> {
         let log = self.read_catalog(pm, 0)?;
-        let mut plan = SnapshotPlan::default();
-        for name in tables.iter().map(|name| name.to_lowercase()) {
-            let live = log.live.get(&name).map(|&at| &log.tables[at]);
-            if live.is_some_and(|table| table.created_at.is_some()) {
-                plan.from_log.push(name);
+        let mut plan: KeyMap<String, Vec<Passed>> = KeyMap::default();
+        for (name, lsn) in loaded {
+            let (name, lsn) = (name.to_lowercase(), *lsn);
+            // The index records of an earlier table of the name end at its drop
+            let dropped = (log.tables.iter())
+                .filter(|table| table.last_name() == name)
+                .filter_map(|table| table.dropped_at.filter(|&at| at <= lsn))
+                .max();
+            plan.entry(name.clone()).or_default().push(Passed {
+                from: 0,
+                until: lsn,
+                indexes_after: dropped.unwrap_or(0),
+                table: name.clone(),
+            });
+            // The table the log calls so at the file's LSN had other names
+            let renamed =
+                (log.tables.iter()).find_map(|table| Some((table, table.called_at(lsn, &name)?)));
+            let Some((table, at)) = renamed else {
                 continue;
-            }
-            // v0.3.7 logs no record for a table a transaction creates
-            let mut until = 0;
-            for table in (log.tables.iter()).filter(|table| table.called_since(0, &name)) {
-                match table.dropped_at {
-                    Some(dropped) if table.last_name() == name => until = until.max(dropped),
-                    None if table.last_name() == name => {}
-                    _ => {
-                        return Err(Error::internal(format!(
-                            "the snapshot of table '{name}' is of a table the log does not \
-                             create, and the log renamed another table of that name to '{}': \
-                             their records cannot be told apart (refusing to open)",
-                            table.last_name()
-                        )));
-                    }
-                }
-            }
-            if until > 0 {
-                plan.earlier.insert(name, until);
+            };
+            for (i, (from, earlier)) in table.names[..at].iter().enumerate() {
+                plan.entry(earlier.clone()).or_default().push(Passed {
+                    from: *from,
+                    until: table.names[i + 1].0,
+                    indexes_after: from.saturating_sub(1),
+                    table: name.clone(),
+                });
             }
         }
         Ok(plan)
@@ -720,8 +738,10 @@ impl MVCCEngine {
                 }
                 WALOperationType::AlterTable => {
                     let at = log.named(&name);
-                    // The change may have dropped an index with its column
-                    log.indexes.retain(|(table, ..)| *table != at);
+                    // A dropped column takes its indexes with it, with no record
+                    if entry.data.first() == Some(&ALTER_DROP_COLUMN) {
+                        log.indexes.retain(|(table, ..)| *table != at);
+                    }
                 }
                 WALOperationType::CreateIndex => {
                     let at = log.named(&name);

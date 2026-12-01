@@ -115,6 +115,43 @@ fn main() {
             "INSERT INTO t VALUES (7, 70)",
         ],
     );
+    first_snapshot_cut_short(
+        &out.join("recreated_in_a_transaction"),
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO t VALUES (1, 10)",
+            "BEGIN",
+            "DROP TABLE t",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+            "COMMIT",
+        ],
+    );
+    first_snapshot_cut_short(
+        &out.join("indexed_then_renamed"),
+        &[
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 10)",
+            "CREATE UNIQUE INDEX a_n ON a (n)",
+            "ALTER TABLE a RENAME TO c",
+        ],
+    );
+
+    // A first snapshot whose snapshot_meta.bin was not written, which
+    // v0.3.7 does not report, and a table dropped after it
+    let dir = out.join("dropped_after_an_unrecorded_snapshot");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t SELECT value, value FROM generate_series(1, 10)",
+        "CREATE TABLE k (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO k SELECT value, value FROM generate_series(1, 3)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.create_snapshot().unwrap();
+    db.execute("DROP TABLE t", ()).unwrap();
+    db.close().unwrap();
+    std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
 
     // Snapshots that cut the log past the record that created the table
     let dir = out.join("log_cut_then_last_table_dropped");
