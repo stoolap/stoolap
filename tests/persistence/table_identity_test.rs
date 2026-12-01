@@ -725,3 +725,20 @@ fn a_snapshots_directory_that_cannot_be_listed_fails_the_open() {
     assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
     assert_eq!(rows(&db, "SELECT id, n FROM b ORDER BY id"), series(1, 50));
 }
+
+#[test]
+fn a_replay_started_early_for_unbounded_rows_keeps_an_id_counter_only_the_log_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fixture("counter_before_unbounded", dir.path());
+    assert_eq!(rows(&db, "SELECT id, n FROM a ORDER BY id"), series(1, 100));
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM d ORDER BY id"),
+        vec![(1000, 1000)]
+    );
+    db.execute("INSERT INTO c (n) VALUES (2)", ()).unwrap();
+    assert_eq!(
+        rows(&db, "SELECT id, n FROM c ORDER BY id"),
+        vec![(2, 2)],
+        "an id given before was given again"
+    );
+}

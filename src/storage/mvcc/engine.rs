@@ -1750,6 +1750,16 @@ impl MVCCEngine {
                     volume_lsn = None;
                 }
             }
+            // The points a replay may start after: published boundaries,
+            // which catalog copies follow
+            let boundaries = |log: &ReplayLog, named: &[table_ids::NamedDir]| -> Vec<u64> {
+                (log.unclaimed.values())
+                    .map(|mgr| mgr.manifest().checkpoint_lsn)
+                    .chain(named.iter().map(|dir| dir.checkpoint_lsn))
+                    .chain([published])
+                    .filter(|&lsn| lsn > 0)
+                    .collect()
+            };
 
             // Tables from before ids take ids as bound before a directory
             // moves or a record carries one; a replay continuing them starts
@@ -1761,7 +1771,13 @@ impl MVCCEngine {
                 && let Some(lsn) = volume_lsn
                 && table_ids::needs_owners(&named, log_start)
             {
-                let from = self.replay_covering(pm, &named, pm.replay_start(lsn)?, log_start)?;
+                let from = self.replay_covering(
+                    pm,
+                    &named,
+                    &boundaries(&log, &named),
+                    pm.replay_start(lsn)?,
+                    log_start,
+                )?;
                 let mut resolved = self.bind_named_dirs(pm, from, log_start, &named)?;
                 if !resolved.is_empty() {
                     resolved.set_replay_from(from);
@@ -1827,7 +1843,13 @@ impl MVCCEngine {
                 unreadable = self.load_standalone_volumes_no_schema_check(&log.unclaimed);
                 match binding.replay_from() {
                     Some(from) => from,
-                    None => self.replay_covering(pm, &named, pm.replay_start(lsn)?, log_start)?,
+                    None => self.replay_covering(
+                        pm,
+                        &named,
+                        &boundaries(&log, &named),
+                        pm.replay_start(lsn)?,
+                        log_start,
+                    )?,
                 }
             } else {
                 pm.replay_start(0)?

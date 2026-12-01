@@ -1,0 +1,68 @@
+// Writes fixture counter_before_unbounded of tests/fixtures/table_ids into
+// the directory given as the only argument: a published boundary past the
+// rows of a manifest without one, and an id counter only the log holds
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use stoolap::Database;
+
+/// The database files as they stand, as a crash would leave them
+fn crash_image(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            crash_image(&entry.path(), &target);
+        } else if entry.file_name() != "db.lock" {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn run(db: &Database, statements: &[&str]) {
+    for sql in statements {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+fn main() {
+    let out = std::path::PathBuf::from(std::env::args().nth(1).expect("output directory"));
+    let dir = out.join("work");
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.display()
+    ))
+    .unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE c (id INTEGER PRIMARY KEY AUTO_INCREMENT, n INTEGER)",
+            "INSERT INTO c (n) VALUES (1)",
+            "DELETE FROM c",
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO a SELECT value, value FROM generate_series(1, 100)",
+            "CREATE TABLE d (id INTEGER PRIMARY KEY, n INTEGER)",
+        ],
+    );
+    // A reader keeps a row of d hot, so the checkpoint seals a's rows and
+    // writes a's manifest without cutting the log
+    let reader = db.clone();
+    run(&reader, &["BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT"]);
+    let _ = reader.query("SELECT COUNT(*) FROM a", ()).unwrap().count();
+    run(&db, &["INSERT INTO d VALUES (1000, 1000)", "PRAGMA CHECKPOINT"]);
+    run(&reader, &["ROLLBACK"]);
+    drop(reader);
+    // The next checkpoint cuts the log and publishes its boundary before it
+    // writes the manifests; a's cannot be written, as a crash then leaves it
+    let a = dir.join("volumes").join("a");
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let meta = dir.join("wal").join("checkpoint.meta");
+    let before = std::fs::read(&meta).ok();
+    run(&db, &["PRAGMA CHECKPOINT"]);
+    assert_ne!(std::fs::read(&meta).ok(), before, "the checkpoint published nothing");
+    std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crash_image(&dir, &out.join("counter_before_unbounded"));
+    db.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

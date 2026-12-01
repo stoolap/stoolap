@@ -16,6 +16,8 @@ checkout of its build and run as
   between two catalog copies; attempt 2 of a run did.
 - generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12
   and 16.
+- generator_v0_4_2_counter.rs.txt, release v0.4.2, without the feature, on
+  unix: fixture 17.
 
 db.lock files were left out. Every database but fixtures 12 and 16 is opened
 with checkpoint_interval=3600, so no background checkpoint runs; v0.3.7 has
@@ -106,3 +108,13 @@ no checkpoint, and its generator writes no snapshot but the ones it asks for.
 16. last_table_dropped: table a (rows 1 to 100), a snapshot of v0.3.7, then
     a dropped and the database closed: the log drops the snapshot's only
     table.
+
+17. counter_before_unbounded: table c (id INTEGER PRIMARY KEY AUTO_INCREMENT,
+    n INTEGER) given a row with the generated id 1 that is then deleted;
+    table a (rows 1 to 100) and table d; (1000, 1000) into d while a
+    snapshot reader was open, so a checkpoint sealed a's rows and wrote a's
+    manifest without a boundary. The next checkpoint of v0.4.2 published
+    its boundary, and a's manifest could not be written (its directory was
+    made read-only for it), as a crash after the publication leaves it.
+    v0.4.2's catalog copies carry no id counter: only c's insert in the
+    log says 1 was given.
