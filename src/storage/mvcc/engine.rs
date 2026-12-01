@@ -1902,16 +1902,35 @@ impl MVCCEngine {
             );
             return Ok(());
         }
-        let ids = table_ids::Journal::new(pm.current_lsn(), names);
+        // A rename an older build cut short left a table in a directory
+        // of another name: each goes by where its manager holds its files
+        let tables = (names.into_iter())
+            .map(|name| {
+                let dir = self.table_dir(pm, &name);
+                let dir = dir
+                    .file_name()
+                    .map(|dir| dir.to_string_lossy().into_owned());
+                (name.clone(), dir.unwrap_or(name))
+            })
+            .collect();
+        let ids = table_ids::Journal::new(pm.current_lsn(), tables);
         ids.write(pm.path())?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::table_ids_written();
         ids.apply(&pm.path().join("volumes"))?;
         {
-            let mgrs = self.segment_managers.read();
-            for (name, id) in ids.tables() {
-                if let Some(mgr) = mgrs.get(name) {
-                    mgr.give_id(id);
+            let mut mgrs = self.segment_managers.write();
+            for (name, dir, id) in ids.tables() {
+                let Some(mgr) = mgrs.get(name).cloned() else {
+                    continue;
+                };
+                mgr.give_id(id);
+                // Its directory's name stands for the table no longer
+                if dir != name {
+                    mgr.rename(name);
+                    if mgrs.get(dir).is_some_and(|held| Arc::ptr_eq(held, &mgr)) {
+                        mgrs.remove(dir);
+                    }
                 }
             }
         }

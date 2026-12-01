@@ -415,3 +415,49 @@ fn an_engine_opened_on_tables_from_before_ids_takes_a_transaction() {
     );
     engine.close_engine().unwrap();
 }
+
+/// `sealed_before_ids` with the directory of `s` under the name `r`, as a
+/// rename of an older build leaves it when it is cut short before its record
+fn directory_under_another_name(db_dir: &Path) {
+    fixture("sealed_before_ids", db_dir);
+    let volumes = db_dir.join("volumes");
+    std::fs::rename(volumes.join("s"), volumes.join("r")).unwrap();
+}
+
+fn assert_moved_from_another_name(db_dir: &Path, case: &str) {
+    let sealed: Vec<(i64, i64)> = (1..=100).map(|v| (v, v)).collect();
+    for round in ["the open", "the reopen"] {
+        let db = Database::open(&dsn(db_dir)).unwrap_or_else(|e| panic!("{case}, {round}: {e}"));
+        assert_eq!(
+            rows(&db, "SELECT id, n FROM s ORDER BY id"),
+            sealed,
+            "{case}, {round}"
+        );
+        let dir = only_table_dir(db_dir);
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name.len(), 32, "{case}, {round}: {name}");
+        assert_eq!(volume_files(&dir).len(), 1, "{case}, {round}");
+        assert!(!db_dir.join("table_ids.bin").exists(), "{case}, {round}");
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn a_table_whose_directory_has_another_name_moves_with_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    directory_under_another_name(dir.path());
+    assert_moved_from_another_name(dir.path(), "moved by the open");
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_table_whose_directory_has_another_name_moves_with_its_files_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db_dir, image) = (dir.path().join("db"), dir.path().join("image"));
+    directory_under_another_name(&db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_table_ids_written(move || crash_image(&from, &to));
+    Database::open(&dsn(&db_dir)).unwrap().close().unwrap();
+    assert!(image.exists(), "no ids were written");
+    assert_moved_from_another_name(&image, "moved by the open after a crash");
+}
