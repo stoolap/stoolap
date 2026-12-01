@@ -16,7 +16,7 @@ checkout of its build and run as
   checkpoint, so it was run until the log held a row of a copied table
   between two catalog copies; attempt 2 of a run did.
 - generator_v0_3_7.rs.txt, release v0.3.7, without the feature: fixtures 12,
-  16, 22, 23, 26, 27, 29, 30, 33 and 35 to 40.
+  16, 22, 23, 26, 27, 29, 30, 33, 35 to 40, 42 and 43.
 - generator_v0_4_2_counter.rs.txt, release v0.4.2, without the feature, on
   unix: fixture 17.
 - generator_v0_4_0.rs.txt, release v0.4.0, without the feature: fixtures
@@ -256,6 +256,15 @@ for.
     ddl-*.bin and manifest-*.json files, so that an open reads the backup
     as the snapshots of a database from before volumes. Its snapshot file
     carries no LSN, as no backup of v0.4.0 or later does.
+
+42. dropped_unlogged_then_created_in_the_log: fixture 39 without the
+    snapshot, so the log alone. v0.3.7 reopens it with (2, 2) alone.
+
+43. dropped_unlogged_then_created_after_a_snapshot_at_0: a table t a
+    transaction created, a snapshot of v0.3.7 before the transaction
+    committed and before any record was logged, so at LSN 0, then the
+    commit, (1, 1) and the statements of fixture 39 after its snapshot.
+    v0.3.7 reopens it with (2, 2) alone.
 
 The test of fixtures 12, 22, 26, 27, 29, 30, 33 and 35 to 38 expects what
 v0.3.7 itself answered after reopening each of them, snapshot_meta.bin

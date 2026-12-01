@@ -185,9 +185,12 @@ struct ReplayLog {
     after_snapshots: bool,
     /// Each table whose rows such a replay passed by
     unheld: Vec<String>,
-    /// Whether v0.3.7 wrote every snapshot the replay follows, and so the
-    /// log since
-    snapshots_of_v037: bool,
+    /// Whether a creating record without an id or a counter is v0.3.7's
+    /// own: one of a table that exists makes the table anew
+    recreates: bool,
+    /// Each table loaded from a backup of a later version, read as a
+    /// snapshot: a creating record of it is a catalog copy
+    backups: Vec<String>,
 }
 
 /// What a replay leaves for the rest of the open
@@ -1845,7 +1848,7 @@ impl MVCCEngine {
             let mut snapshot_ids = Vec::new();
             let replay_from_lsn = if has_legacy_snapshots {
                 // Legacy path: load snapshots (creates schemas + version stores)
-                let (lsn, of_v037) = match self.load_snapshots(&binding) {
+                let (lsn, backups) = match self.load_snapshots(&binding) {
                     Ok(loaded) => loaded,
                     Err(e) => {
                         // The binding makes the next open remove them if this cannot
@@ -1853,7 +1856,8 @@ impl MVCCEngine {
                         return Err(e);
                     }
                 };
-                log.snapshots_of_v037 = of_v037;
+                log.recreates = true;
+                log.backups = backups;
                 snapshot_ids = (self.segment_managers.read().iter())
                     .filter(|(name, _)| binding.id_of_snapshot(name).is_none())
                     .filter_map(|(name, mgr)| Some((name.clone(), mgr.table_id()?)))
@@ -1895,6 +1899,9 @@ impl MVCCEngine {
                     log_start,
                     bound,
                 };
+                // v0.4.0 and v0.4.1 publish a boundary before they write a
+                // catalog copy, so a log without one holds none of theirs
+                log.recreates = !meta_path.exists();
                 match cut {
                     true => published,
                     false => self.replay_covering(pm, &found, from)?,
@@ -2216,17 +2223,17 @@ impl MVCCEngine {
     /// Load table snapshots from disk for faster recovery
     ///
     /// Returns the LSN the log replay starts after (0 if no snapshots
-    /// found), and whether v0.3.7 wrote every file loaded; a table none of
-    /// whose snapshots can be read fails the load
-    fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<(u64, bool)> {
+    /// found), and the tables it loaded from a backup of a later version; a
+    /// table none of whose snapshots can be read fails the load
+    fn load_snapshots(&self, ids: &table_ids::Binding) -> Result<(u64, Vec<String>)> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok((0, false)),
+            _ => return Ok((0, Vec::new())),
         };
 
         let snapshot_dir = pm.path().join("snapshots");
         if !snapshot_dir.exists() {
-            return Ok((0, false)); // No snapshots directory
+            return Ok((0, Vec::new())); // No snapshots directory
         }
 
         // Read the snapshot LSN from metadata (supports both binary and JSON formats)
@@ -2240,6 +2247,7 @@ impl MVCCEngine {
         let mut min_header_lsn: u64 = u64::MAX;
         let mut any_snapshot_loaded = false;
         let mut without_file = Vec::new();
+        let mut backups = Vec::new();
 
         // Find and load table snapshots
         // A listing that cannot be read fails the load: a table it hides
@@ -2279,6 +2287,12 @@ impl MVCCEngine {
                 match load_result {
                     Ok(source_lsn) => {
                         any_snapshot_loaded = true;
+                        // No row is committed before the first record, so a
+                        // file without an LSN that holds rows is a backup
+                        let lower = table_name.to_lowercase();
+                        if source_lsn == 0 && self.holds_rows(&lower) {
+                            backups.push(lower);
+                        }
                         if source_lsn < min_header_lsn {
                             min_header_lsn = source_lsn;
                         }
@@ -2320,12 +2334,13 @@ impl MVCCEngine {
         if !any_snapshot_loaded {
             let checkpoint_path = pm.path().join("wal").join("checkpoint.meta");
             let _ = std::fs::remove_file(checkpoint_path);
-            return Ok((0, false));
+            return Ok((0, backups));
         }
 
         // The version that wrote a first snapshot whose metadata is missing
         // reopens it the same way
-        if metadata_lsn == 0 {
+        let metadata = ["snapshot_meta.bin", "snapshot_meta.json"];
+        if metadata_lsn == 0 && !metadata.iter().any(|name| snapshot_dir.join(name).exists()) {
             let unread = match without_file.is_empty() {
                 true => String::new(),
                 false => format!(
@@ -2355,15 +2370,20 @@ impl MVCCEngine {
             std::cmp::min(metadata_lsn, min_header_lsn)
         };
 
-        // v0.3.7 gave each snapshot file its LSN; a backup of a later
-        // version, read as a snapshot, carries none
-        let of_v037 = min_header_lsn > 0;
         // v0.3.7 replays the record at a snapshot's LSN too: it logs a row
         // before it applies it, so a snapshot can lack the row of its own LSN
         match snapshot_lsn {
-            0 => Ok((pm.replay_start(0)?, of_v037)),
-            lsn => Ok((lsn - 1, of_v037)),
+            0 => Ok((pm.replay_start(0)?, backups)),
+            lsn => Ok((lsn - 1, backups)),
         }
+    }
+
+    /// Whether table `name` holds a row, hot or in a volume
+    fn holds_rows(&self, name: &str) -> bool {
+        let hot = (self.version_stores.read().get(name))
+            .is_some_and(|store| store.committed_row_count() > 0);
+        hot || (self.segment_managers.read().get(name))
+            .is_some_and(|mgr| !mgr.manifest().segments.is_empty())
     }
 
     /// Find snapshot files in a directory, sorted newest-first.
@@ -3090,8 +3110,10 @@ impl MVCCEngine {
                 // v0.3.7 wrote no catalog copy and logs no drop a transaction
                 // made: its record of a table that exists makes the table
                 // anew. A copy the current format wrote ends with an id
-                let created_again =
-                    log.snapshots_of_v037 && table_id.is_none() && auto_increment.is_none();
+                let created_again = log.recreates
+                    && table_id.is_none()
+                    && auto_increment.is_none()
+                    && !log.backups.contains(&table_name);
                 // A table that has a store is a checkpoint's catalog copy: its
                 // rows stay. One written before ids carries none
                 match self.get_version_store(&table_name) {

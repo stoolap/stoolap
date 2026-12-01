@@ -272,6 +272,46 @@ fn main() {
     }
     db.close().unwrap();
 
+    // The same without a snapshot: the log alone
+    let dir = out.join("dropped_unlogged_then_created_in_the_log");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 1)",
+        "BEGIN",
+        "DROP TABLE t",
+        "COMMIT",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+
+    // The same after a snapshot taken before any record was logged, of a
+    // table a transaction had created and not yet committed
+    let dir = out.join("dropped_unlogged_then_created_after_a_snapshot_at_0");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "BEGIN",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.create_snapshot().unwrap();
+    for sql in [
+        "COMMIT",
+        "INSERT INTO t VALUES (1, 1)",
+        "BEGIN",
+        "DROP TABLE t",
+        "COMMIT",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+
     // A first snapshot taken while a table was created: v0.3.7 takes a
     // snapshot's LSN before it lists the tables, so the snapshot holds
     // table p, created after that LSN, and table c, which a transaction
