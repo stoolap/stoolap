@@ -101,9 +101,11 @@ pub(super) fn change_column_type(shared: &Shared<'_>, change: &ColumnTypeChange<
     let default = next.columns[column].default_value.take();
     next.columns[column].default_value =
         default.map(|value| value.coerce_to_type_logged(change.data_type, shared.leap_seconds));
-    // A change the log replays was taken when it was made
-    if let (false, Some(Value::Timestamp(t))) =
-        (shared.replaying, &next.columns[column].default_value)
+    // A change the log replays was taken when it was made; a column that
+    // keeps its type keeps the default it holds
+    let cast = current.columns[column].data_type != change.data_type;
+    if let (false, true, Some(Value::Timestamp(t))) =
+        (shared.replaying, cast, &next.columns[column].default_value)
     {
         crate::core::value::timestamp_in_range(*t)?;
     }

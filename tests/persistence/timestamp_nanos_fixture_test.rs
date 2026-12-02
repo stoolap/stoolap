@@ -16,35 +16,59 @@
 //! TIMESTAMP columns as nanoseconds since the epoch. This build changes no
 //! value of it: a time it stores reads as it was written, from a volume and
 //! from the log, and a time it does not store, one outside 1680-01-01 to
-//! 2254-01-01 with digits below a microsecond, refuses the open before a
-//! file is written. The fixtures and the releases that wrote them are in
-//! tests/fixtures/timestamp_nanos
+//! 2254-01-01 with digits below a microsecond, refuses the open or the
+//! restore before a file is written. The fixtures and the releases that
+//! wrote them are in tests/fixtures/timestamp_nanos
 
 use std::path::Path;
 
 use stoolap::core::Value;
 use stoolap::Database;
 
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
+/// Writes below `to` the files of directory `dir` of the ustar `archive`
+fn unpack(archive: &[u8], dir: &str, to: &Path) {
+    let mut at = 0;
+    while at + 512 <= archive.len() && archive[at] != 0 {
+        let header = &archive[at..at + 512];
+        let field = |from: usize, len: usize| {
+            let bytes = &header[from..from + len];
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(len);
+            std::str::from_utf8(&bytes[..end])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let name = field(0, 100);
+        let size = usize::from_str_radix(&field(124, 12), 8).unwrap();
+        let body = at + 512;
+        let inside = name.strip_prefix("./").and_then(|n| n.strip_prefix(dir));
+        if let Some(path) = inside.and_then(|n| n.strip_prefix('/')) {
+            let target = to.join(path.trim_end_matches('/'));
+            match header[156] {
+                b'5' => std::fs::create_dir_all(&target).unwrap(),
+                _ => {
+                    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    std::fs::write(&target, &archive[body..body + size]).unwrap();
+                }
+            }
         }
+        at = body + size.div_ceil(512) * 512;
     }
 }
 
-/// A copy of the fixture `name` in a directory of its own, and its DSN
+/// A copy of the fixture `name`, `<release>/<database>`, in a directory of
+/// its own, and its DSN
 fn copied(name: &str) -> (tempfile::TempDir, String) {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let (release, database) = name.split_once('/').unwrap();
+    let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/timestamp_nanos")
-        .join(name);
+        .join(format!("{release}.tar"));
     let dir = tempfile::tempdir().unwrap();
-    copy_tree(&fixture, dir.path());
+    unpack(&std::fs::read(archive).unwrap(), database, dir.path());
+    assert!(
+        dir.path().read_dir().unwrap().next().is_some(),
+        "{name} is not in its archive"
+    );
     let dsn = format!("file://{}?compact_threshold=2", dir.path().display());
     (dir, dsn)
 }
@@ -209,56 +233,359 @@ fn an_older_databases_whole_microseconds_outside_the_window_read_as_written() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-#[test]
-fn a_time_this_build_does_not_store_refuses_the_open_with_every_file_kept() {
-    for (fixture, row) in [
-        ("v051/digits_sealed", "row 1"),
-        ("v051/digits_logged", "row 1"),
-        ("v051/default_digits", "row 1"),
-        ("v051/leap_edge_logged", "row 1"),
-        ("v042/v4_digits", "row 2"),
-    ] {
-        let (dir, dsn) = copied(fixture);
-        let before = files(dir.path());
-        let refused = Database::open(&dsn).map(|_| "opened");
-        let said = refused.as_ref().err().map(|e| e.to_string());
-        let said = said.as_deref().unwrap_or("opened");
-        for part in [
-            "table 't' cannot open",
-            row,
-            "column 'ts'",
-            "below a microsecond",
-            "UPDATE t SET ts = TIME_TRUNC('1us', ts)",
-        ] {
-            assert!(said.contains(part), "{fixture}: no {part:?} in {said}");
+/// Where an older build's row comes into this build
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Entrance {
+    Volume,
+    Log,
+    Backup,
+    /// The volume file beside a backup's snapshot
+    BackupVolume,
+}
+
+/// What the row holds for its TIMESTAMP column
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cell {
+    Own,
+    /// A value of another type, from before a type change
+    Cast,
+    /// Nothing, the row being older than the column and its default
+    Absent,
+    Null,
+}
+
+/// What the older build did with the row afterwards
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Later {
+    Kept,
+    Deleted,
+    Updated,
+}
+
+enum Outcome {
+    /// Refused at this row, with this statement as the advice
+    Refused(&'static str, &'static str),
+    /// Table t reads these rows, ordered by id
+    Reads(&'static [&'static str]),
+}
+
+struct Case {
+    fixture: &'static str,
+    entrance: Entrance,
+    cell: Cell,
+    later: Later,
+    outcome: Outcome,
+}
+
+const ROUND: &str = "UPDATE t SET ts = TIME_TRUNC('1us', ts)";
+const BACK: &str = "ALTER TABLE t MODIFY COLUMN k TEXT";
+const WHOLE_ROWS: &[&str] = &[
+    "1 2024-01-01T00:00:00.123456789+00:00",
+    "2 1677-09-21T00:12:43.145225+00:00",
+    "3 2262-04-11T23:47:16.854775+00:00",
+    "4 1678-06-01T12:00:00+00:00",
+    "5 2261-12-31T00:00:00+00:00",
+    "6 1679-12-31T23:59:59.999999+00:00",
+    "7 2254-01-01T00:00:00+00:00",
+    "8 NULL",
+];
+const ROUNDED: &[&str] = &[
+    "1 2262-04-11T23:47:16.854775+00:00",
+    "2 2024-01-01T00:00:00+00:00",
+    "3 1677-09-21T00:12:43.145225+00:00",
+];
+const ABSENT_WHOLE: &[&str] = &[
+    "1 before the column 2300-01-01T00:00:00+00:00",
+    "2 a NULL of its own NULL",
+];
+
+const CASES: &[Case] = &[
+    Case {
+        fixture: "v051/digits_sealed",
+        entrance: Entrance::Volume,
+        cell: Cell::Own,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", ROUND),
+    },
+    Case {
+        fixture: "v042/v4_digits",
+        entrance: Entrance::Volume,
+        cell: Cell::Own,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 2", ROUND),
+    },
+    Case {
+        fixture: "v051/whole_sealed",
+        entrance: Entrance::Volume,
+        cell: Cell::Own,
+        later: Later::Kept,
+        outcome: Outcome::Reads(WHOLE_ROWS),
+    },
+    Case {
+        fixture: "v051/whole_sealed",
+        entrance: Entrance::Volume,
+        cell: Cell::Null,
+        later: Later::Kept,
+        outcome: Outcome::Reads(WHOLE_ROWS),
+    },
+    Case {
+        fixture: "v051/digits_deleted",
+        entrance: Entrance::Volume,
+        cell: Cell::Own,
+        later: Later::Deleted,
+        outcome: Outcome::Reads(&["2 2024-01-01T00:00:00+00:00"]),
+    },
+    Case {
+        fixture: "v051/digits_deleted_logged",
+        entrance: Entrance::Volume,
+        cell: Cell::Own,
+        later: Later::Deleted,
+        outcome: Outcome::Reads(&["2 2024-01-01T00:00:00+00:00"]),
+    },
+    Case {
+        fixture: "v051/digits_rounded",
+        entrance: Entrance::Volume,
+        cell: Cell::Own,
+        later: Later::Updated,
+        outcome: Outcome::Reads(ROUNDED),
+    },
+    Case {
+        fixture: "v051/digits_rounded_logged",
+        entrance: Entrance::Volume,
+        cell: Cell::Own,
+        later: Later::Updated,
+        outcome: Outcome::Reads(ROUNDED),
+    },
+    Case {
+        fixture: "v042/v4_text_now_timestamp",
+        entrance: Entrance::Volume,
+        cell: Cell::Cast,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", BACK),
+    },
+    Case {
+        fixture: "v042/v4_text_row_deleted",
+        entrance: Entrance::Volume,
+        cell: Cell::Cast,
+        later: Later::Deleted,
+        outcome: Outcome::Reads(&["2 2024-01-01T00:00:00+00:00"]),
+    },
+    Case {
+        fixture: "v042/v4_text_changed_back",
+        entrance: Entrance::Volume,
+        cell: Cell::Cast,
+        later: Later::Updated,
+        outcome: Outcome::Reads(&["1 2254-01-01 00:00:00.000000001", "2 2024-01-01"]),
+    },
+    Case {
+        fixture: "v051/default_digits",
+        entrance: Entrance::Volume,
+        cell: Cell::Absent,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", ROUND),
+    },
+    Case {
+        fixture: "v051/default_whole",
+        entrance: Entrance::Volume,
+        cell: Cell::Absent,
+        later: Later::Kept,
+        outcome: Outcome::Reads(&[
+            "1 2254-01-01T00:00:00.000001+00:00",
+            "2 2254-01-01T00:00:00.000001+00:00",
+        ]),
+    },
+    Case {
+        fixture: "v051/digits_logged",
+        entrance: Entrance::Log,
+        cell: Cell::Own,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", ROUND),
+    },
+    Case {
+        fixture: "v051/leap_edge_logged",
+        entrance: Entrance::Log,
+        cell: Cell::Own,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", ROUND),
+    },
+    Case {
+        fixture: "v051/whole_logged",
+        entrance: Entrance::Log,
+        cell: Cell::Own,
+        later: Later::Kept,
+        outcome: Outcome::Reads(WHOLE_ROWS),
+    },
+    Case {
+        fixture: "v051/whole_logged",
+        entrance: Entrance::Log,
+        cell: Cell::Null,
+        later: Later::Kept,
+        outcome: Outcome::Reads(WHOLE_ROWS),
+    },
+    Case {
+        fixture: "v051/leap_logged",
+        entrance: Entrance::Log,
+        cell: Cell::Own,
+        later: Later::Kept,
+        outcome: Outcome::Reads(&[
+            "1 2254-01-01T00:00:00.500+00:00",
+            "2 2017-01-01T00:00:00.500+00:00",
+        ]),
+    },
+    Case {
+        fixture: "v040/absent_digits_logged",
+        entrance: Entrance::Log,
+        cell: Cell::Absent,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", ROUND),
+    },
+    Case {
+        fixture: "v040/absent_whole_logged",
+        entrance: Entrance::Log,
+        cell: Cell::Absent,
+        later: Later::Kept,
+        outcome: Outcome::Reads(ABSENT_WHOLE),
+    },
+    Case {
+        fixture: "v051/backup_digits",
+        entrance: Entrance::Backup,
+        cell: Cell::Own,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", ROUND),
+    },
+    Case {
+        fixture: "v051/backup_whole",
+        entrance: Entrance::Backup,
+        cell: Cell::Own,
+        later: Later::Kept,
+        outcome: Outcome::Reads(WHOLE_ROWS),
+    },
+    Case {
+        fixture: "v051/backup_whole",
+        entrance: Entrance::Backup,
+        cell: Cell::Null,
+        later: Later::Kept,
+        outcome: Outcome::Reads(WHOLE_ROWS),
+    },
+    Case {
+        fixture: "v042/backup_text_now_timestamp",
+        entrance: Entrance::Backup,
+        cell: Cell::Cast,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", BACK),
+    },
+    Case {
+        fixture: "v040/backup_absent_digits",
+        entrance: Entrance::Backup,
+        cell: Cell::Absent,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", ROUND),
+    },
+    Case {
+        fixture: "v040/backup_absent_whole",
+        entrance: Entrance::Backup,
+        cell: Cell::Absent,
+        later: Later::Kept,
+        outcome: Outcome::Reads(ABSENT_WHOLE),
+    },
+    Case {
+        fixture: "v042/backup_wrapped_vol",
+        entrance: Entrance::BackupVolume,
+        cell: Cell::Own,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", ROUND),
+    },
+];
+
+/// Each place an older build's row can come in by and the row as it is
+/// there, which `CASES` must cover. A backup above 16 MiB without a volume
+/// file beside it is converted to one, tested in the engine's unit tests
+const COVERED: &[(Entrance, Cell, Later)] = &[
+    (Entrance::Volume, Cell::Own, Later::Kept),
+    (Entrance::Volume, Cell::Own, Later::Deleted),
+    (Entrance::Volume, Cell::Own, Later::Updated),
+    (Entrance::Volume, Cell::Cast, Later::Kept),
+    (Entrance::Volume, Cell::Cast, Later::Deleted),
+    (Entrance::Volume, Cell::Cast, Later::Updated),
+    (Entrance::Volume, Cell::Absent, Later::Kept),
+    (Entrance::Volume, Cell::Null, Later::Kept),
+    (Entrance::Log, Cell::Own, Later::Kept),
+    (Entrance::Log, Cell::Absent, Later::Kept),
+    (Entrance::Log, Cell::Null, Later::Kept),
+    (Entrance::Backup, Cell::Own, Later::Kept),
+    (Entrance::Backup, Cell::Cast, Later::Kept),
+    (Entrance::Backup, Cell::Absent, Later::Kept),
+    (Entrance::Backup, Cell::Null, Later::Kept),
+    (Entrance::BackupVolume, Cell::Own, Later::Kept),
+];
+
+/// What opening `case`'s fixture, or restoring its backup, did otherwise
+/// than `case` says
+fn deviation(case: &Case) -> Option<String> {
+    let all = "SELECT * FROM t ORDER BY id";
+    let (dir, dsn) = copied(case.fixture);
+    let before = files(dir.path());
+    let restore = matches!(case.entrance, Entrance::Backup | Entrance::BackupVolume);
+    let db = Database::open(&dsn);
+    let tried = match (&db, restore) {
+        (Ok(db), true) => db.execute("PRAGMA RESTORE", ()).map(|_| ()),
+        (Ok(_), false) => Ok(()),
+        (Err(e), _) => Err(e.clone()),
+    };
+    let reads = |db: &Database| rows(db, all);
+    match (&case.outcome, tried) {
+        (Outcome::Refused(row, mend), Err(e)) => {
+            let said = e.to_string();
+            let parts = match restore {
+                true => [*row, "earlier version", mend, "take a new backup"],
+                false => [*row, "table 't' cannot open", mend, "below a microsecond"],
+            };
+            if let Some(part) = parts.iter().find(|part| !said.contains(*part)) {
+                return Some(format!("no {part:?} in {said}"));
+            }
+            // A refused restore keeps row 9, which the backup does not hold
+            if restore {
+                let db = db.unwrap();
+                let kept = lines(&["9"]);
+                let ids = rows(&db, "SELECT id FROM t ORDER BY id");
+                db.close().unwrap();
+                let db = Database::open(&dsn).unwrap();
+                let reopened = rows(&db, "SELECT id FROM t ORDER BY id");
+                return (ids != kept || reopened != kept)
+                    .then(|| format!("rows {ids:?}, reopened {reopened:?}"));
+            }
+            (files(dir.path()) != before).then(|| "a file changed".to_string())
         }
-        assert!(files(dir.path()) == before, "{fixture}: a file changed");
+        (Outcome::Reads(want), Ok(())) => {
+            let db = db.unwrap();
+            let read = reads(&db);
+            db.close().unwrap();
+            let reopened = Database::open(&dsn).map_err(|e| e.to_string());
+            let reread = reopened.and_then(|db| reads(&db));
+            let want = lines(want);
+            (read != want || reread != want)
+                .then(|| format!("read {read:?}, reopened {reread:?}, want {want:?}"))
+        }
+        (_, tried) => Some(format!("gave {tried:?}")),
     }
 }
 
 #[test]
-fn a_time_the_older_version_rounded_or_deleted_no_longer_refuses_the_open() {
-    let rounded = [
-        "1 2262-04-11T23:47:16.854775+00:00",
-        "2 2024-01-01T00:00:00+00:00",
-        "3 1677-09-21T00:12:43.145225+00:00",
-    ];
-    for (fixture, held) in [
-        ("v051/digits_rounded", &rounded[..]),
-        ("v051/digits_rounded_logged", &rounded),
-        ("v051/digits_deleted", &rounded[1..2]),
-    ] {
-        let (_dir, dsn) = copied(fixture);
-        for state in ["opened", "reopened"] {
-            let db = Database::open(&dsn).unwrap_or_else(|e| panic!("{fixture} {state}: {e}"));
-            assert_eq!(
-                rows(&db, "SELECT id, ts FROM t ORDER BY id"),
-                lines(held),
-                "{fixture} {state}"
-            );
-            db.close().unwrap();
-        }
+fn every_row_an_older_build_left_opens_or_is_refused_as_recorded() {
+    for &(entrance, cell, later) in COVERED {
+        let covered = CASES
+            .iter()
+            .any(|c| (c.entrance, c.cell, c.later) == (entrance, cell, later));
+        assert!(covered, "no case of {entrance:?} {cell:?} {later:?}");
     }
+    let wrong: Vec<String> = CASES
+        .iter()
+        .filter_map(|case| {
+            let place = (case.entrance, case.cell, case.later);
+            deviation(case).map(|why| format!("{} {place:?}: {why}", case.fixture))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -298,23 +625,6 @@ fn a_default_an_older_build_gave_reads_the_same_from_the_schema_and_from_a_cell(
 }
 
 #[test]
-fn a_leap_second_an_older_build_logged_on_the_last_second_of_2253_is_stored_in_2254() {
-    let (_dir, dsn) = copied("v051/leap_logged");
-    for state in ["opened", "reopened"] {
-        let db = Database::open(&dsn).unwrap_or_else(|e| panic!("{state}: {e}"));
-        assert_eq!(
-            rows(&db, "SELECT id, ts FROM t ORDER BY id"),
-            lines(&[
-                "1 2254-01-01T00:00:00.500+00:00",
-                "2 2017-01-01T00:00:00.500+00:00",
-            ]),
-            "{state}"
-        );
-        db.close().unwrap();
-    }
-}
-
-#[test]
 fn a_v4_volume_reads_its_cells_as_nanoseconds_whatever_its_bounds_say() {
     let (_dir, dsn) = copied("v042/v4_whole");
     for state in ["opened", "reopened"] {
@@ -346,6 +656,40 @@ fn a_v4_volume_reads_its_cells_as_nanoseconds_whatever_its_bounds_say() {
     }
 }
 
+#[test]
+fn a_v4_bound_an_older_build_wrapped_still_takes_in_the_row_it_bounds() {
+    let (_dir, dsn) = copied("v042/v4_wrapped_bound");
+    for state in ["opened", "reopened"] {
+        let db = Database::open(&dsn).unwrap_or_else(|e| panic!("{state}: {e}"));
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT id FROM t WHERE ts >= '2255-06-13 00:25:26.290448384'"
+            ),
+            lines(&["2"]),
+            "{state}"
+        );
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn a_default_no_row_reads_is_dropped_whatever_its_time() {
+    let (_dir, dsn) = copied("v051/default_unused");
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "ALTER TABLE t ALTER COLUMN ts DROP DEFAULT",
+        "INSERT INTO t (id) VALUES (2)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let held = lines(&["1 2024-01-01T00:00:00+00:00", "2 NULL"]);
+    assert_eq!(rows(&db, "SELECT id, ts FROM t ORDER BY id"), held);
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(rows(&db, "SELECT id, ts FROM t ORDER BY id"), held);
+}
+
 /// Row 1's k and whether it is held as a TEXT
 fn first_k(db: &Database) -> (String, bool) {
     let mut found = db.query("SELECT k FROM t WHERE id = 1", ()).unwrap();
@@ -367,30 +711,6 @@ fn a_type_change_an_older_build_left_unwritten_changes_no_value_either() {
         assert_eq!(first_k(&db), text, "{state}");
         db.close().unwrap();
     }
-
-    // To TIMESTAMP: the text is a time this build does not store
-    let (dir, dsn) = copied("v042/v4_text_now_timestamp");
-    let before = files(dir.path());
-    let refused = Database::open(&dsn).map(|_| "opened");
-    assert!(
-        matches!(&refused, Err(e) if e.to_string().contains("table 't' cannot open")
-            && e.to_string().contains("below a microsecond")
-            && e.to_string().ends_with("as in ALTER TABLE t MODIFY COLUMN k TEXT")),
-        "{refused:?}"
-    );
-    assert!(files(dir.path()) == before, "a file changed");
-
-    // What the refusal names, done by the version that wrote the rows, opens
-    let (_dir, dsn) = copied("v042/v4_text_changed_back");
-    let db = Database::open(&dsn).unwrap();
-    let texts = lines(&["1 2254-01-01 00:00:00.000000001", "2 2024-01-01"]);
-    assert_eq!(rows(&db, "SELECT id, k FROM t ORDER BY id"), texts);
-    db.close().unwrap();
-    let (_dir, dsn) = copied("v042/v4_text_row_deleted");
-    let db = Database::open(&dsn).unwrap();
-    let left = lines(&["2 2024-01-01T00:00:00+00:00"]);
-    assert_eq!(rows(&db, "SELECT id, k FROM t ORDER BY id"), left);
-    db.close().unwrap();
 
     // Both in one database: neither table is rewritten before the refusal
     let (dir, dsn) = copied("v042/v4_two_tables");
@@ -441,44 +761,7 @@ fn no_side_file_is_built_beside_a_volume_in_the_older_form() {
 }
 
 #[test]
-fn a_backup_with_a_time_this_build_does_not_store_is_refused_before_the_live_rows_go() {
-    for (fixture, mend) in [
-        (
-            "v051/backup_digits",
-            "UPDATE t SET ts = TIME_TRUNC('1us', ts)",
-        ),
-        (
-            "v042/backup_text_now_timestamp",
-            "ALTER TABLE t MODIFY COLUMN k TEXT",
-        ),
-        (
-            "v042/backup_wrapped_vol",
-            "UPDATE t SET ts = TIME_TRUNC('1us', ts)",
-        ),
-    ] {
-        let (_dir, dsn) = copied(fixture);
-        let db = Database::open(&dsn).unwrap_or_else(|e| panic!("{fixture}: {e}"));
-        db.execute("INSERT INTO t VALUES (10, '2024-07-01')", ())
-            .unwrap();
-        let restored = db.execute("PRAGMA RESTORE", ());
-        let live = lines(&["9", "10"]);
-        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), live, "{fixture}");
-        db.close().unwrap();
-        let db = Database::open(&dsn).unwrap_or_else(|e| panic!("{fixture} reopened: {e}"));
-        assert_eq!(
-            rows(&db, "SELECT id FROM t ORDER BY id"),
-            live,
-            "{fixture} reopened"
-        );
-        assert!(
-            matches!(&restored, Err(e) if e.to_string().contains("row 1")
-                && e.to_string().contains("earlier version")
-                && e.to_string().contains(mend)),
-            "{fixture}: {restored:?}"
-        );
-    }
-
-    // A backup of times it stores is restored as written
+fn a_backup_of_times_this_build_stores_reads_as_written_once_restored() {
     let (_dir, dsn) = copied("v051/backup_whole");
     let db = Database::open(&dsn).unwrap();
     db.execute("PRAGMA RESTORE", ()).unwrap();

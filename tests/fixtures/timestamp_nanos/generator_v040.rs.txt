@@ -1,0 +1,54 @@
+//! Writes what v0.4.0 leaves of a row from before ADD COLUMN ... DEFAULT:
+//! the row holds no cell for the column, in a backup and in the log, and
+//! takes the default when it is sealed
+use stoolap::Database;
+
+const SEAL: &str = "PRAGMA CHECKPOINT";
+const DIGITS: &str = "'2254-01-01 00:00:00.000000001'";
+const WHOLE: &str = "'2300-01-01'";
+
+fn open(out: &str, name: &str) -> Database {
+    let dsn = format!("file://{out}/{name}?checkpoint_interval=3600&compact_threshold=1000");
+    Database::open(&dsn).unwrap()
+}
+
+fn run(db: &Database, name: &str, statements: &[String]) {
+    for sql in statements {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{name}: {sql}: {e}"));
+    }
+}
+
+fn added(default: &str) -> Vec<String> {
+    vec![
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)".to_string(),
+        "INSERT INTO t VALUES (1, 'before the column')".to_string(),
+        format!("ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT {default}"),
+        "INSERT INTO t VALUES (2, 'a NULL of its own', NULL)".to_string(),
+    ]
+}
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+
+    // The backup holds rows 1 and 2, the database row 9
+    for (name, default) in [("backup_absent_digits", DIGITS), ("backup_absent_whole", WHOLE)] {
+        let db = open(&out, name);
+        let mut statements = added(default);
+        statements.extend([
+            "PRAGMA SNAPSHOT".to_string(),
+            "DELETE FROM t".to_string(),
+            "INSERT INTO t VALUES (9, 'live', '2024-06-01')".to_string(),
+            SEAL.to_string(),
+        ]);
+        run(&db, name, &statements);
+        db.close().unwrap();
+    }
+
+    // Rows 1 and 2 in the log alone, the process gone unclosed
+    for (name, default) in [("absent_digits_logged", DIGITS), ("absent_whole_logged", WHOLE)] {
+        let db = open(&out, name);
+        run(&db, name, &added(default));
+        std::mem::forget(db);
+    }
+    std::process::exit(0);
+}

@@ -7,6 +7,14 @@ microseconds outside, in another form, so it cannot write these files, and
 a time of theirs outside that window with digits below a microsecond is
 one it does not store.
 
+The databases of each release are directories of one ustar archive,
+v051.tar, v042.tar and v040.tar, made from the program's output as
+
+    tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \
+        --mtime=@0 -cf v051.tar -C <out> .
+
+and read back by the test. `tar tf v051.tar` lists them.
+
 v051: release v0.5.1 (commit 5cd154a0), program generator_v051.rs.txt
 placed at examples/upgrade_fixture.rs and run as
 
@@ -58,6 +66,13 @@ backup_digits, backup_whole
     the rows of digits_sealed and of whole_sealed sealed, PRAGMA SNAPSHOT,
     then every row deleted, row 9 at 2024-06-01 inserted and sealed: the
     backup holds the rows, the database row 9.
+digits_deleted_logged
+    digits_sealed, then rows 1 and 3 deleted in the log alone; from
+    generator_more_v051.rs.txt, run the same way.
+default_unused
+    ts TIMESTAMP DEFAULT '2254-01-01 00:00:00.000000001' and row 1 at
+    2024-01-01 sealed: no row reads the default; from
+    generator_default_unused_v051.rs.txt, run the same way.
 
 v042: release v0.4.2 (commit d2bf2b10), whose volumes are V4 files, program
 generator_v042.rs.txt run the same way.
@@ -100,6 +115,12 @@ backup_wrapped_vol
     2255-06-13 00:25:26.290448384, what that release's volume
     writer makes of a time nanoseconds do not hold. That release leaves
     such a file beside a snapshot it loads as a volume.
+v4_wrapped_bound
+    2840-01-01 and 2260-01-01 sealed in one volume, then row 1 deleted and
+    a second checkpoint: the volume's upper bound is the wrapped
+    2255-06-13 00:25:26.290448384, and that release finds row 2 with
+    ts >= '2255-06-13 00:25:26.290448384'. From generator_bound_v042.rs.txt,
+    run the same way.
 v4_text_changed_back, v4_text_row_deleted
     v4_text_now_timestamp, then what that release can do about row 1: the
     column changed back with MODIFY COLUMN k TEXT, or the row deleted, and
@@ -107,3 +128,17 @@ v4_text_changed_back, v4_text_row_deleted
     with "type mismatch in column 'k': expected Timestamp, got Text", and
     UPDATE t SET k = TIME_TRUNC('1us', k) WHERE k < '1680-01-01' OR
     k >= '2254-01-01' changes no row.
+
+v040: release v0.4.0 (commit 9134f441), program generator_v040.rs.txt run
+the same way. That release backs up and logs a row written before ADD
+COLUMN ... DEFAULT without a cell for the column; the row takes the
+default when it is sealed. Each table t holds row 1 from before the
+column ts was added and row 2 with a NULL of its own.
+
+absent_digits_logged, absent_whole_logged
+    both rows in the log alone, the default
+    '2254-01-01 00:00:00.000000001' or '2300-01-01'.
+backup_absent_digits, backup_absent_whole
+    the same with PRAGMA SNAPSHOT before any seal, then both rows deleted,
+    row 9 inserted with ts 2024-06-01 and sealed: the backup holds the two
+    rows, row 1 without a cell for ts.

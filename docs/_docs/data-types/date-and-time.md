@@ -34,7 +34,7 @@ Up to version 0.5.1 a table stored the times those nanoseconds hold, each to the
 UPDATE events SET ts = TIME_TRUNC('1us', ts) WHERE ts < '1680-01-01' OR ts >= '2254-01-01';
 ```
 
-Times there that are whole microseconds already, and every time from `1680-01-01` up to `2254-01-01`, read as they were written. `PRAGMA RESTORE` refuses a backup that holds such a row in the same way, before the current data is touched. A column whose DEFAULT is such a time stops the open only when an earlier row reads it; otherwise an `INSERT` that takes it is an error until the DEFAULT is changed.
+Times there that are whole microseconds already, and every time from `1680-01-01` up to `2254-01-01`, read as they were written. `PRAGMA RESTORE` refuses a backup that holds such a row in the same way, before the current data is touched; a row from before its column was added counts with the column's DEFAULT. Mend such a backup at its source: open the database it was taken from with the version that wrote it, make the change the error names, and take a new backup. A column whose DEFAULT is such a time stops the open only when an earlier row reads it; otherwise an `INSERT` that takes it is an error until the DEFAULT is changed or dropped.
 
 Version 0.4.2 changed a column's type with `MODIFY COLUMN` and left the rows it already held as they were. A column it made a TIMESTAMP this way can still hold a row as text, and a text that reads as such a time stops the open and a restore in the same way. That version refuses an `UPDATE` of such a row, so with it delete the row or change the column back, as the error says:
 

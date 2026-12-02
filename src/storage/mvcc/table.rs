@@ -464,15 +464,21 @@ pub(crate) fn normalize_row_to_schema(mut row: Row, schema: &Schema) -> Row {
     let row_cols = row.len();
     if row_cols < schema_cols {
         for col in &schema.columns[row_cols..] {
-            match &col.default_value {
-                Some(default_val) => row.push(default_val.clone()),
-                None => row.push(Value::null(col.data_type)),
-            }
+            row.push(absent_cell(col));
         }
     } else if row_cols > schema_cols {
         row.truncate(schema_cols);
     }
     row
+}
+
+/// The value of `column` in a row written before the column was added
+#[inline]
+pub(crate) fn absent_cell(column: &crate::core::SchemaColumn) -> Value {
+    match &column.default_value {
+        Some(default_val) => default_val.clone(),
+        None => Value::null(column.data_type),
+    }
 }
 
 impl MVCCTable {

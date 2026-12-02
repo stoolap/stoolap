@@ -2631,8 +2631,14 @@ impl VersionStore {
         let live = versions.iter().filter(|(_, e)| !e.version.is_deleted());
         for (&row_id, entry) in live {
             for &at in &stamps {
-                let Some(held) = entry.version.data.get(at) else {
-                    continue;
+                // A row written before the column was added holds its default
+                let absent;
+                let held = match entry.version.data.get(at) {
+                    Some(held) => held,
+                    None => {
+                        absent = super::table::absent_cell(&schema.columns[at]);
+                        &absent
+                    }
                 };
                 if let Some(t) = crate::core::value::unstored_timestamp(held) {
                     return Some((row_id, at, held.data_type(), t));

@@ -504,15 +504,21 @@ fn read_value(data: &[u8], pos: &mut usize) -> io::Result<Value> {
             *pos += 1;
             Ok(Value::Boolean(b))
         }
-        // 7 holds a stored word, 5 nanoseconds read as their cells are read
-        5 | 7 => {
-            use crate::core::value::{timestamp_code_of_nanos, timestamp_of_code};
+        5 => {
+            let nanos = read_i64(data, pos)?;
+            let secs = nanos.div_euclid(1_000_000_000);
+            let sub_nanos = nanos.rem_euclid(1_000_000_000) as u32;
+            match chrono::TimeZone::timestamp_opt(&chrono::Utc, secs, sub_nanos) {
+                chrono::LocalResult::Single(dt) => Ok(Value::Timestamp(dt)),
+                _ => Ok(Value::Null(DataType::Timestamp)),
+            }
+        }
+        // A stored word, where 5 holds an older build's nanoseconds
+        7 => {
             let word = read_i64(data, pos)?;
-            let code = match tag {
-                5 => timestamp_code_of_nanos(word),
-                _ => word,
-            };
-            Ok(Value::Timestamp(timestamp_of_code(code)))
+            Ok(Value::Timestamp(crate::core::value::timestamp_of_code(
+                word,
+            )))
         }
         6 => {
             let len = read_u32(data, pos)? as usize;
