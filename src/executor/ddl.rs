@@ -1304,7 +1304,7 @@ impl Executor {
                     self.engine.check_column_change(
                         table_name,
                         &added,
-                        crate::storage::mvcc::engine::ColumnEvent::Added,
+                        crate::storage::mvcc::engine::ColumnEvent::Added(&column.name),
                     )?;
                     self.engine.add_column_schema(table_name, column.clone())?;
                     change.mark_changed();
@@ -1314,6 +1314,14 @@ impl Executor {
                     self.engine.refresh_schema_cache(table_name)?;
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::add_column_published();
+                    // The checks below read the rows already there with the
+                    // column begun here, not as a volume's column of the name
+                    if let Err(error) = self.engine.note_column_added(table_name, &column.name) {
+                        self.engine
+                            .reopen_after_refused_add(table_name, previous_schema)?;
+                        change.finish();
+                        return Err(error);
+                    }
 
                     // A NOT NULL column with no default has no value for a row already there
                     if !nullable && column.default_value.is_none() {

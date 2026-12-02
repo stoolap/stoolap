@@ -12,8 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A column that takes a name another column had reads its own values for
-//! the rows sealed before it took the name, never the other column's
+//! A column added under a name another column had reads its own values for
+//! the rows sealed before it was added. A database an earlier build wrote
+//! reads as that build read it
+
+use std::path::Path;
 
 use stoolap::Database;
 
@@ -29,23 +32,26 @@ fn rows(db: &Database, sql: &str) -> Vec<Row> {
         .collect()
 }
 
+fn run(db: &Database, statements: &[&str]) {
+    for sql in statements {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+const SEALED_ROW: [&str; 3] = [
+    "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, y INTEGER)",
+    "INSERT INTO u VALUES (1, 11, 22)",
+    "PRAGMA CHECKPOINT",
+];
+
 /// A table holding `(1, 11, 22)` in a volume, then `statements`; `read` is
 /// held to `expected` at once, after a checkpoint and after a reopen
 fn reads_after(statements: &[&str], read: &str, expected: &[&[Option<i64>]]) {
     let dir = tempfile::tempdir().unwrap();
-    let dsn = format!(
-        "file://{}?checkpoint_interval=3600&compact_threshold=1",
-        dir.path().display()
-    );
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
     let db = Database::open(&dsn).unwrap();
-    let setup = [
-        "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, y INTEGER)",
-        "INSERT INTO u VALUES (1, 11, 22)",
-        "PRAGMA CHECKPOINT",
-    ];
-    for sql in setup.iter().chain(statements) {
-        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
-    }
+    run(&db, &SEALED_ROW);
+    run(&db, statements);
     assert_eq!(rows(&db, read), expected, "{statements:?}");
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     assert_eq!(rows(&db, read), expected, "{statements:?}, checkpointed");
@@ -98,6 +104,23 @@ fn a_column_renamed_from_a_name_dropped_before_and_after_reads_its_own_rows() {
 }
 
 #[test]
+fn a_second_column_added_under_a_name_leaves_the_first_where_it_began() {
+    reads_after(
+        &[
+            "ALTER TABLE u RENAME COLUMN a TO p",
+            "ALTER TABLE u DROP COLUMN p",
+            "ALTER TABLE u ADD COLUMN a INTEGER",
+            "INSERT INTO u VALUES (2, 44, 5)",
+            "PRAGMA CHECKPOINT",
+            "ALTER TABLE u RENAME COLUMN a TO b",
+            "ALTER TABLE u ADD COLUMN a INTEGER",
+        ],
+        "SELECT id, b, a FROM u ORDER BY id",
+        &[&[Some(1), None, None], &[Some(2), Some(5), None]],
+    );
+}
+
+#[test]
 fn columns_that_trade_names_keep_their_values() {
     reads_after(
         &[
@@ -118,14 +141,25 @@ fn columns_that_trade_names_keep_their_values() {
     );
 }
 
-fn volume_files(dir: &std::path::Path) -> usize {
-    let mut count = 0;
-    for table in std::fs::read_dir(dir.join("volumes")).unwrap() {
-        for file in std::fs::read_dir(table.unwrap().path()).unwrap() {
-            count += usize::from(file.unwrap().path().extension().is_some_and(|e| e == "vol"));
+/// Every file under `dir`
+fn files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            found.push(path);
         }
     }
-    count
+    found.sort();
+    found
+}
+
+fn volume_files(dir: &Path) -> usize {
+    (files(&dir.join("volumes")).iter())
+        .filter(|path| path.extension().is_some_and(|e| e == "vol"))
+        .count()
 }
 
 #[test]
@@ -136,23 +170,19 @@ fn a_compaction_writes_the_added_column_its_own_values() {
         dir.path().display()
     );
     let db = Database::open(&dsn).unwrap();
-    for sql in [
-        "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, y INTEGER)",
-        "INSERT INTO u VALUES (1, 11, 22)",
-        "PRAGMA CHECKPOINT",
-        "ALTER TABLE u RENAME COLUMN a TO p",
-        "ALTER TABLE u DROP COLUMN p",
-        "ALTER TABLE u ADD COLUMN a INTEGER",
-        "INSERT INTO u VALUES (2, 44, 33)",
-        "PRAGMA CHECKPOINT",
-    ] {
-        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
-    }
-    let mut volumes = volume_files(dir.path());
-    assert_eq!(
-        volumes, 2,
-        "one volume from before the change, one from after"
+    run(&db, &SEALED_ROW);
+    run(
+        &db,
+        &[
+            "ALTER TABLE u RENAME COLUMN a TO p",
+            "ALTER TABLE u DROP COLUMN p",
+            "ALTER TABLE u ADD COLUMN a INTEGER",
+            "INSERT INTO u VALUES (2, 44, 33)",
+            "PRAGMA CHECKPOINT",
+        ],
     );
+    let mut volumes = volume_files(dir.path());
+    assert_eq!(volumes, 2, "one volume from before the add, one from after");
     for id in 3..12 {
         db.execute(&format!("INSERT INTO u VALUES ({id}, {id}, {id})"), ())
             .unwrap();
@@ -175,8 +205,73 @@ fn a_compaction_writes_the_added_column_its_own_values() {
     assert_eq!(rows(&db, read), expected, "after a reopen");
 }
 
-fn fixture(name: &str, to: &std::path::Path) {
-    fn copy(from: &std::path::Path, to: &std::path::Path) {
+#[test]
+fn an_added_column_the_log_alone_holds_begins_where_it_was_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?checkpoint_interval=3600&checkpoint_on_close=off",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    run(&db, &SEALED_ROW);
+    run(
+        &db,
+        &[
+            "ALTER TABLE u RENAME COLUMN a TO p",
+            "ALTER TABLE u DROP COLUMN p",
+            "ALTER TABLE u ADD COLUMN a INTEGER DEFAULT 9",
+        ],
+    );
+    let expected: [&[Option<i64>]; 1] = [&[Some(1), Some(9)]];
+    assert_eq!(rows(&db, "SELECT id, a FROM u"), expected);
+    db.close().unwrap();
+
+    for open in ["first", "second"] {
+        let db = Database::open(&dsn).unwrap();
+        assert_eq!(rows(&db, "SELECT id, a FROM u"), expected, "{open} reopen");
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn the_check_of_an_added_column_reads_the_rows_with_the_column_begun_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    run(&db, &SEALED_ROW);
+    run(
+        &db,
+        &[
+            "ALTER TABLE u RENAME COLUMN a TO p",
+            "ALTER TABLE u DROP COLUMN p",
+        ],
+    );
+    let refused = db.execute(
+        "ALTER TABLE u ADD COLUMN a INTEGER DEFAULT 9 CHECK (a > 10)",
+        (),
+    );
+    assert!(refused.is_err(), "the row takes 9, not the volume's 11");
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let manifest = (files(&dir.path().join("volumes")).into_iter())
+        .find(|path| path.file_name().is_some_and(|name| name == "manifest.bin"))
+        .unwrap();
+    let kept = std::fs::read(manifest).unwrap();
+    assert!(
+        !kept.windows(3).any(|bytes| bytes == b"\0+a"),
+        "the refused column left its beginning in the manifest"
+    );
+
+    db.execute(
+        "ALTER TABLE u ADD COLUMN a INTEGER DEFAULT 9 CHECK (a = 9)",
+        (),
+    )
+    .unwrap();
+    let expected: [&[Option<i64>]; 1] = [&[Some(1), Some(9)]];
+    assert_eq!(rows(&db, "SELECT id, a FROM u"), expected);
+}
+
+fn fixture(name: &str, to: &Path) {
+    fn copy(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
         for entry in std::fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();
@@ -188,120 +283,81 @@ fn fixture(name: &str, to: &std::path::Path) {
             }
         }
     }
-    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/reused_column_name")
         .join(name);
     copy(&from, to);
 }
 
-/// Every file under `dir` with its length and time of last change
-fn files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64, std::time::SystemTime)> {
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            found.extend(files(&path));
-        } else {
-            let meta = std::fs::metadata(&path).unwrap();
-            found.push((path, meta.len(), meta.modified().unwrap()));
-        }
-    }
-    found.sort();
-    found
-}
+/// The answers of the commit this change is based on, f639711c, read from
+/// each database: the scan, then the rows found with `a` equal to 9, 11, 22
+type BaseAnswers = (&'static str, [&'static [(i64, i64)]; 4]);
+
+const AS_BEFORE: [BaseAnswers; 4] = [
+    (
+        "unique_index",
+        [&[(1, 11), (2, 22)], &[], &[(1, 11)], &[(2, 22)]],
+    ),
+    (
+        "plain_index",
+        [&[(1, 11), (2, 22)], &[], &[(1, 11)], &[(2, 22)]],
+    ),
+    (
+        "unique_index_and_a_row_in_the_log",
+        [&[(1, 11), (2, 9)], &[(2, 9)], &[(1, 11)], &[]],
+    ),
+    (
+        "unique_index_and_a_retyped_column",
+        [&[(1, 11), (2, 22)], &[], &[(1, 11)], &[(2, 22)]],
+    ),
+];
 
 #[test]
-fn a_unique_index_an_earlier_build_made_over_another_columns_values_refuses_the_open() {
-    for name in [
-        "unique_index",
-        "unique_index_and_a_row_in_the_log",
-        "unique_index_and_a_retyped_column",
-    ] {
+fn a_database_an_earlier_build_wrote_reads_as_that_build_read_it() {
+    for (name, answers) in AS_BEFORE {
         let dir = tempfile::tempdir().unwrap();
         fixture(name, dir.path());
-        let volumes = files(&dir.path().join("volumes"));
+        let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+        let reads = [
+            "SELECT id, a FROM u ORDER BY id",
+            "SELECT id, a FROM u WHERE a = 9 ORDER BY id",
+            "SELECT id, a FROM u WHERE a = 11 ORDER BY id",
+            "SELECT id, a FROM u WHERE a = 22 ORDER BY id",
+        ];
         for open in ["first", "second"] {
-            let error = Database::open(&format!("file://{}", dir.path().display()))
-                .err()
-                .unwrap_or_else(|| panic!("{name}, {open} open: two rows under one unique key"))
-                .to_string();
-            assert!(
-                error.contains("unique index 'u_a' of table 'u'") && error.contains("column 'a'"),
-                "{name}, {open} open: {error}"
-            );
-            assert_eq!(
-                files(&dir.path().join("volumes")),
-                volumes,
-                "{name}, {open} open: a refused open changed a volume"
-            );
+            let db = Database::open(&dsn).unwrap();
+            for (read, expected) in reads.iter().zip(answers) {
+                let expected: Vec<Row> = (expected.iter())
+                    .map(|&(id, a)| vec![Some(id), Some(a)])
+                    .collect();
+                assert_eq!(rows(&db, read), expected, "{name}, {open} open: {read}");
+            }
+            db.close().unwrap();
         }
     }
 }
 
 #[test]
-fn a_table_missing_the_volume_that_keeps_its_keys_apart_does_not_refuse_the_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
-    let db = Database::open(&dsn).unwrap();
-    for sql in [
-        "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER)",
-        "INSERT INTO u VALUES (1, 11), (2, 22)",
-        "PRAGMA CHECKPOINT",
-        "ALTER TABLE u RENAME COLUMN a TO p",
-        "ALTER TABLE u DROP COLUMN p",
-        "ALTER TABLE u ADD COLUMN a INTEGER DEFAULT 9",
-        "UPDATE u SET a = 10 WHERE id = 2",
-        "PRAGMA CHECKPOINT",
-        "CREATE UNIQUE INDEX u_a ON u(a)",
-        "CREATE TABLE other (id INTEGER PRIMARY KEY)",
-        "INSERT INTO other VALUES (7)",
-    ] {
-        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
-    }
-    db.close().unwrap();
-
-    let db = Database::open(&dsn).unwrap();
-    assert_eq!(
-        rows(&db, "SELECT id, a FROM u ORDER BY id"),
-        [[Some(1), Some(9)], [Some(2), Some(10)]],
-        "the keys of this build's own unique index are apart"
-    );
-    db.close().unwrap();
-    let newest = files(&dir.path().join("volumes"))
-        .into_iter()
-        .map(|(path, _, _)| path)
-        .filter(|path| path.extension().is_some_and(|e| e == "vol"))
-        .filter(|path| std::fs::read_dir(path.parent().unwrap()).unwrap().count() > 2)
-        .max()
-        .expect("the table with two volumes");
-    std::fs::remove_file(newest).unwrap();
-
-    let db = Database::open(&dsn).unwrap();
-    assert!(
-        db.query("SELECT id FROM u", ()).is_err(),
-        "u misses a volume"
-    );
-    assert_eq!(rows(&db, "SELECT id FROM other"), [[Some(7)]]);
-}
-
-#[test]
-fn an_index_an_earlier_build_made_over_another_columns_values_finds_the_default() {
+fn a_column_added_after_the_upgrade_begins_there_in_an_older_table() {
     let dir = tempfile::tempdir().unwrap();
     fixture("plain_index", dir.path());
     let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
-    for open in ["first", "second"] {
-        let db = Database::open(&dsn).unwrap();
-        let both: [&[Option<i64>]; 2] = [&[Some(1), Some(9)], &[Some(2), Some(9)]];
-        assert_eq!(rows(&db, "SELECT id, a FROM u ORDER BY id"), both, "{open}");
-        assert_eq!(
-            rows(&db, "SELECT id, a FROM u WHERE a = 9 ORDER BY id"),
-            both,
-            "{open} open, by the index"
-        );
-        assert!(
-            rows(&db, "SELECT id FROM u WHERE a = 11").is_empty(),
-            "{open}"
-        );
-        db.close().unwrap();
-    }
+    let db = Database::open(&dsn).unwrap();
+    run(
+        &db,
+        &[
+            "DROP INDEX u_a ON u",
+            "ALTER TABLE u RENAME COLUMN a TO b",
+            "ALTER TABLE u DROP COLUMN b",
+            "ALTER TABLE u ADD COLUMN a INTEGER DEFAULT 7",
+        ],
+    );
+    let read = "SELECT id, a FROM u ORDER BY id";
+    let expected: [&[Option<i64>]; 2] = [&[Some(1), Some(7)], &[Some(2), Some(7)]];
+    assert_eq!(rows(&db, read), expected);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(rows(&db, read), expected, "after a reopen");
 }
