@@ -280,6 +280,7 @@ struct Case {
 }
 
 const ROUND: &str = "give the row a time this version stores, such as its own rounded";
+const OWN: &str = "give the row a value of its own for the column: what that version reads";
 const BACK: &str = "ALTER TABLE t MODIFY COLUMN k TEXT";
 const WHOLE_ROWS: &[&str] = &[
     "1 2024-01-01T00:00:00.123456789+00:00",
@@ -384,7 +385,7 @@ const CASES: &[Case] = &[
         entrance: Entrance::Volume,
         cell: Cell::Absent,
         later: Later::Kept,
-        outcome: Outcome::Refused("row 1", ROUND),
+        outcome: Outcome::Refused("row 1", OWN),
     },
     Case {
         fixture: "v051/default_whole",
@@ -515,14 +516,14 @@ const CASES: &[Case] = &[
         entrance: Entrance::Backup,
         cell: Cell::Absent,
         later: Later::Kept,
-        outcome: Outcome::Refused("row 1", ROUND),
+        outcome: Outcome::Refused("row 1", OWN),
     },
     Case {
         fixture: "v040/backup_absent_spaced",
         entrance: Entrance::Backup,
         cell: Cell::Absent,
         later: Later::Kept,
-        outcome: Outcome::Refused("row 1", ROUND),
+        outcome: Outcome::Refused("row 1", OWN),
     },
     Case {
         fixture: "v040/backup_absent_whole",
@@ -583,7 +584,7 @@ fn deviation(case: &Case) -> Option<String> {
         (Outcome::Refused(row, mend), Err(e)) => {
             let said = e.to_string();
             let parts = match restore {
-                true => [*row, "earlier version", mend, "take a new backup"],
+                true => [*row, "the backup was taken from", mend, "take a new backup"],
                 false => [*row, "table 't' cannot open", mend, "below a microsecond"],
             };
             if let Some(part) = parts.iter().find(|part| !said.contains(*part)) {
@@ -840,7 +841,7 @@ fn an_older_volume_with_a_time_no_table_stores_is_not_written_again_rounded() {
     let v5 = write_volume_to_disk(out.path(), "t", 1, &volume).map(|_| ());
     assert!(
         matches!(&v5, Err(e) if e.to_string().contains("row 2")
-            && e.to_string().contains("which an earlier version stored")),
+            && e.to_string().contains("an earlier version stored")),
         "{v5:?}"
     );
     let v4 = write_volume_to_disk_v4(out.path(), "t", 2, &volume).map(|_| ());

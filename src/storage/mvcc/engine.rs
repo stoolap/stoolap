@@ -1038,11 +1038,19 @@ fn convert_backup_snapshot(
     let mut fed = Ok(());
     reader.for_each(|row_id, version| {
         if !version.is_deleted() {
+            let own = version.data.len();
             let row = super::table::normalize_row_to_schema(version.data, schema);
-            let unstored = (schema.columns.iter().zip(row.iter())).find_map(|(column, held)| {
+            let mut cells = schema.columns.iter().zip(row.iter()).enumerate();
+            let unstored = cells.find_map(|(at, (column, held))| {
                 let stamp = column.data_type == DataType::Timestamp;
                 let t = stamp.then(|| crate::core::value::unstored_timestamp(held))??;
-                Some((&column.name, held.data_type(), t))
+                // A cell past the row's own reads the column's DEFAULT
+                let held = if at < own {
+                    held.data_type()
+                } else {
+                    DataType::Null
+                };
+                Some((&column.name, held, t))
             });
             fed = match unstored {
                 Some((column, held, t)) => {
@@ -1071,9 +1079,9 @@ fn unstored_in_backup(
     t: &chrono::DateTime<chrono::Utc>,
 ) -> Error {
     Error::internal(format!(
-        "row {row_id} gives column '{column}' TIMESTAMP {t}, which an earlier version stored \
-         and this version does not. Open the database the backup was taken from with the \
+        "row {row_id} {}: TIMESTAMP {t}. Open the database the backup was taken from with the \
          version that wrote it, {}, and take a new backup",
+        retype::unstored_source(column, held),
         retype::mend_unstored(&schema.table_name, column, held)
     ))
 }
@@ -8447,7 +8455,7 @@ impl MVCCEngine {
             // - Sub-target (< target_volume_rows): small volumes to merge together
             // - Oversized (> target * 3/2): large volumes to split
             // - At-target: properly sized, never rewrite
-            let (old_ids, volumes, dead, tombstones, outside) = {
+            let (old_ids, volumes, dead, tombstones, outside, changes) = {
                 // Planning reads the manifest for metadata only and lets it
                 // go before any volume is read: a seal holds the table's
                 // fence while it waits for the manifest, and DML waits on
@@ -8703,14 +8711,16 @@ impl MVCCEngine {
                 dead.reverse();
                 // Under the DDL guard, so no seal's transfer is halfway; the
                 // segments with them, to find the copies outside the batch
-                let (ts, segs_then) = {
+                let (ts, segs_then, changes) = {
                     let _ddl = self.ddl_guard();
+                    // Before the maps: a change published after them makes it stale
+                    let changes = mgr.change_epoch();
                     let ts = mgr.tombstone_set_arc();
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::compaction_tombstones_taken(
                         self.ddl.serial.is_locked(),
                     );
-                    (ts, mgr.segments_raw())
+                    (ts, mgr.segments_raw(), changes)
                 };
                 // Each with the id range the manifest records for it, when it
                 // still does, so a volume no candidate falls in is not read
@@ -8729,7 +8739,7 @@ impl MVCCEngine {
                         })
                         .collect()
                 };
-                (old_ids, Arc::new(vols), dead, ts, outside)
+                (old_ids, Arc::new(vols), dead, ts, outside, changes)
             };
             // Read after the tombstones were taken: one below it belongs to a
             // complete commit every snapshot and view sees
@@ -8775,6 +8785,8 @@ impl MVCCEngine {
             // The newest copy in the batch of each tombstoned row, until the
             // copies outside the batch are known
             let mut tombstoned: Vec<(i64, u64, usize, usize)> = Vec::new();
+            // A tombstone of the batch a reader holds back applies later, the table unchanged
+            let mut held_back = false;
 
             for (vol_idx, (_seg_id, vol)) in volumes.iter().enumerate() {
                 let dead = dead[vol_idx].as_deref().unwrap_or(&[]);
@@ -8789,13 +8801,15 @@ impl MVCCEngine {
                     // can still see it via versioned tombstone filtering.
                     // A tombstone names the row id, so every copy of it goes and
                     // its pair is taken once
-                    if let Some(commit_seq) =
-                        applied_commit_seq(&tombstones, row_id, tombstone_limit)
-                    {
-                        if seen.insert(row_id) {
-                            tombstoned.push((row_id, commit_seq, vol_idx, i));
+                    match applied_commit_seq(&tombstones, row_id, tombstone_limit) {
+                        Some(Ok(commit_seq)) => {
+                            if seen.insert(row_id) {
+                                tombstoned.push((row_id, commit_seq, vol_idx, i));
+                            }
+                            continue;
                         }
-                        continue;
+                        Some(Err(_)) => held_back = true,
+                        None => {}
                     }
                     if seen.insert(row_id) {
                         live_refs.push((row_id, vol_idx, i));
@@ -8831,9 +8845,6 @@ impl MVCCEngine {
             drop(outside);
             // Let go of the full map: from here to the cleanup only the
             // applied pairs are needed
-            let tombstones_read = tombstones.len();
-            // One a reader still holds back applies later, with the same count
-            let tombstones_settled = tombstones.values().all(|&seq| seq < tombstone_limit);
             drop(tombstones);
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::compaction_deduped(applied_tombstones.len());
@@ -9127,8 +9138,8 @@ impl MVCCEngine {
                     }
                     // A time no table stores stays in its volume until a batch holds the copy hiding it
                     if transfer.nulled_any() {
-                        if tombstones_settled {
-                            mgr.defer_batch(&old_ids, definition, tombstones_read);
+                        if !held_back {
+                            mgr.defer_batch(&old_ids, definition, changes);
                         }
                         break 'prepare;
                     }
@@ -12444,13 +12455,19 @@ fn compaction_chunk_rows(target_volume_rows: usize) -> usize {
     (target_volume_rows / row_group_size).max(1) * row_group_size
 }
 
-/// The commit_seq of a row's tombstone when a compaction may apply it: one
-/// committed below the maintenance limit
-fn applied_commit_seq(tombstones: &KeyMap<i64, u64>, row_id: i64, limit: u64) -> Option<u64> {
-    tombstones
-        .get(&row_id)
-        .copied()
-        .filter(|&commit_seq| commit_seq < limit)
+/// The commit_seq of a row's tombstone, `Ok` when a compaction may apply it,
+/// one committed below the maintenance limit, and `Err` while a reader holds it back
+fn applied_commit_seq(
+    tombstones: &KeyMap<i64, u64>,
+    row_id: i64,
+    limit: u64,
+) -> Option<std::result::Result<u64, u64>> {
+    let commit_seq = *tombstones.get(&row_id)?;
+    Some(if commit_seq < limit {
+        Ok(commit_seq)
+    } else {
+        Err(commit_seq)
+    })
 }
 
 /// A volume outside a compaction's batch, with the id range its manifest
@@ -12876,9 +12893,13 @@ mod tests {
     #[test]
     fn a_compaction_applies_a_tombstone_only_below_the_maintenance_limit() {
         let tombstones: KeyMap<i64, u64> = [(1, 9), (2, 10), (3, 11)].into_iter().collect();
-        assert_eq!(applied_commit_seq(&tombstones, 1, 10), Some(9));
-        assert_eq!(applied_commit_seq(&tombstones, 2, 10), None, "at the limit");
-        assert_eq!(applied_commit_seq(&tombstones, 3, 10), None);
+        assert_eq!(applied_commit_seq(&tombstones, 1, 10), Some(Ok(9)));
+        assert_eq!(
+            applied_commit_seq(&tombstones, 2, 10),
+            Some(Err(10)),
+            "at the limit"
+        );
+        assert_eq!(applied_commit_seq(&tombstones, 3, 10), Some(Err(11)));
         assert_eq!(applied_commit_seq(&tombstones, 4, 12), None);
     }
 
@@ -14090,7 +14111,7 @@ mod tests {
 
         let (converted, written) = convert("refused", "'2254-01-01 00:00:00.000000001'");
         assert!(
-            matches!(&converted, Err(e) if e.to_string().contains("which an earlier version stored")),
+            matches!(&converted, Err(e) if e.to_string().contains("holds no value of its own")),
             "{:?}",
             converted.map(|volume| volume.meta.row_count)
         );

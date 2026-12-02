@@ -2010,8 +2010,8 @@ pub struct SegmentManager {
     /// volumes are immutable, so a verdict stands until the segment goes
     key_order_verdicts: parking_lot::Mutex<KeyMap<u64, (Vec<usize>, bool)>>,
     /// The compaction batch left for a time no table stores, with the
-    /// definition epoch and the tombstone count it was read at
-    deferred_batch: parking_lot::Mutex<Option<(Vec<u64>, u64, usize)>>,
+    /// definition epoch and the change epoch it was read at
+    deferred_batch: parking_lot::Mutex<Option<(Vec<u64>, u64, u64)>>,
     /// Serializes reload attempts. Concurrent callers block on this mutex
     /// instead of spinning, preventing CPU waste during disk I/O.
     reloading: parking_lot::Mutex<()>,
@@ -3350,20 +3350,25 @@ impl SegmentManager {
     }
 
     /// Leaves the compaction batch `ids`, read at definition epoch `epoch`
-    /// with `tombstones` tombstones, out of later compactions while both
-    /// stand: it gives a time no table stores
-    pub fn defer_batch(&self, ids: &[u64], epoch: u64, tombstones: usize) {
-        *self.deferred_batch.lock() = Some((ids.to_vec(), epoch, tombstones));
+    /// and change epoch `changes`, out of later compactions while both stand:
+    /// it gives a time no table stores
+    pub fn defer_batch(&self, ids: &[u64], epoch: u64, changes: u64) {
+        *self.deferred_batch.lock() = Some((ids.to_vec(), epoch, changes));
     }
 
     /// Whether the batch `ids` was left out at definition epoch `epoch`,
-    /// with the tombstones it was read with
+    /// with no segment or tombstone changed since
     pub fn batch_deferred(&self, ids: &[u64], epoch: u64) -> bool {
-        let tombstones = self.tombstone_count();
+        let changes = self.change_epoch();
         self.deferred_batch
             .lock()
             .as_ref()
-            .is_some_and(|(held, at, read)| held == ids && *at == epoch && *read == tombstones)
+            .is_some_and(|(held, at, read)| held == ids && *at == epoch && *read == changes)
+    }
+
+    /// Bumped after each published segment or tombstone change
+    pub fn change_epoch(&self) -> u64 {
+        self.count_epoch.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether a recluster request is open
@@ -5900,6 +5905,21 @@ mod tests {
             "a cleanup whose sequences all changed copied the map"
         );
         assert_eq!(mgr.tombstone_count(), 1_000);
+    }
+
+    #[test]
+    fn a_deferred_batch_is_read_again_when_its_tombstones_change_at_the_same_count() {
+        let mgr = SegmentManager::new("t", None);
+        mgr.add_tombstones(&[2], 1);
+        mgr.defer_batch(&[7, 8], 3, mgr.change_epoch());
+        assert!(mgr.batch_deferred(&[7, 8], 3));
+        mgr.remove_tombstones_for_rows(&[2].into_iter().collect());
+        mgr.add_tombstones(&[1], 2);
+        assert_eq!(mgr.tombstone_count(), 1);
+        assert!(
+            !mgr.batch_deferred(&[7, 8], 3),
+            "a batch deferred with tombstone 2 is still deferred with tombstone 1"
+        );
     }
 
     #[test]

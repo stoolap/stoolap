@@ -295,9 +295,9 @@ pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Re
         let column = schema.columns[column].name.as_str();
         let why = timestamp_in_range(t).err().map(|e| e.to_string());
         Error::internal(format!(
-            "table '{table}' cannot open: row {row_id} holds in column '{column}' a time an \
-             earlier version stored and this version does not ({}). This version changes no \
-             such value: open the database with the version that wrote it and {}",
+            "table '{table}' cannot open: row {row_id} {} ({}). This version changes no such \
+             value: open the database with the version that wrote it and {}",
+            unstored_source(column, held),
             why.unwrap_or_default(),
             mend_unstored(table, column, held)
         ))
@@ -349,10 +349,28 @@ pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Re
     })
 }
 
+/// Where a row's time no table stores comes from: a value it holds as
+/// `held` in `column`, or, held as NULL, the column's DEFAULT
+pub(super) fn unstored_source(column: &str, held: DataType) -> String {
+    match held {
+        DataType::Null => format!(
+            "holds no value of its own in column '{column}', whose DEFAULT this version reads \
+             as a time it does not store"
+        ),
+        _ => format!(
+            "holds in column '{column}' a time an earlier version stored and this version does not"
+        ),
+    }
+}
+
 /// What the version that wrote a row does about the time no table stores
 /// that the row gives `column`, where it holds a `held`: an error's last words
 pub(super) fn mend_unstored(table: &str, column: &str, held: DataType) -> String {
     match held {
+        // That version may read the DEFAULT otherwise, as NULL among others
+        DataType::Null => "give the row a value of its own for the column: what that version \
+                           reads there, rounded to the microsecond if it is a time"
+            .to_string(),
         // A statement over the column can change other rows: 0.3.5 truncates a far time to 1970
         DataType::Timestamp => {
             "give the row a time this version stores, such as its own rounded to the microsecond"
@@ -436,7 +454,7 @@ impl StampCells {
         let local = i - group * volume.meta.group_rows;
         for ((column, source), held) in self.plan.iter().zip(&mut self.held) {
             let (physical, kind) = match source {
-                StampSource::Default(t) => return Ok(Some((*column, DataType::Timestamp, *t))),
+                StampSource::Default(t) => return Ok(Some((*column, DataType::Null, *t))),
                 StampSource::Cell(physical, kind) => (*physical, *kind),
             };
             let Some(blocks) = volume.columns.compressed_store() else {
