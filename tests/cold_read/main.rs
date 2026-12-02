@@ -43,6 +43,7 @@ mod rename_column_index_test;
 mod retype_failure_test;
 mod retype_protocol_test;
 mod retyped_unique_lookup_test;
+mod reused_column_name_test;
 mod row_group_prune_test;
 mod scan_access_test;
 mod scanner_group_cache_test;

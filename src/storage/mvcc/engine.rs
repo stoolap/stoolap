@@ -213,7 +213,7 @@ impl ReplayLog {
 /// The change a column DDL makes to a table's history, checked against its
 /// volumes before it is recorded
 pub(crate) enum ColumnEvent<'a> {
-    Added,
+    Added(&'a str),
     Dropped(&'a str),
     Renamed(&'a str, &'a str),
 }
@@ -3944,7 +3944,8 @@ impl MVCCEngine {
                 if pos >= data.len() {
                     return Err(Error::internal("invalid AddColumn data: missing nullable"));
                 }
-                let nullable = data[pos] != 0;
+                // The second bit: its build keeps where the column began
+                let (nullable, born) = (data[pos] & 1 != 0, data[pos] & 2 != 0);
                 pos += 1;
 
                 // Read default expression
@@ -3994,6 +3995,13 @@ impl MVCCEngine {
                     (default_expr, default_value, check_expr),
                     vector_dimensions,
                 )?;
+                let mgr = (self.segment_managers.read())
+                    .get(table_name.to_lowercase().as_str())
+                    .cloned();
+                if let Some(mgr) = mgr.filter(|mgr| born && lsn > mgr.ddl_recorded_lsn()) {
+                    let version = self.ddl.schema_epoch.load(Ordering::Acquire);
+                    mgr.record_column_add(&column_name, version, Some(lsn));
+                }
             }
             2 => {
                 // DropColumn
@@ -4670,7 +4678,7 @@ impl MVCCEngine {
             nullable,
             false,
         ))?;
-        self.check_column_change(table_name, &added, ColumnEvent::Added)
+        self.check_column_change(table_name, &added, ColumnEvent::Added(column_name))
     }
 
     /// Creates a column in a table with an optional default expression, the
@@ -5625,6 +5633,12 @@ impl MVCCEngine {
         event: ColumnEvent<'_>,
     ) -> Result<()> {
         check_stored_schema(schema)?;
+        if let ColumnEvent::Added(column) = &event {
+            let mark = crate::storage::volume::writer::add_marker(column).len();
+            check_stored(mark, || {
+                "an added column's name with its history mark".into()
+            })?;
+        }
         let name = to_lowercase_cow(table_name);
         let Some(mgr) = self.segment_managers.read().get(name.as_ref()).cloned() else {
             return Ok(());
@@ -5632,7 +5646,7 @@ impl MVCCEngine {
         // Above every version a volume or the history holds
         let version = self.ddl.schema_epoch.load(Ordering::Acquire) + 1;
         mgr.mappings_hold_after(schema, |history| match event {
-            ColumnEvent::Added => {}
+            ColumnEvent::Added(column) => history.add_column(column, version),
             ColumnEvent::Dropped(column) => history.drop_column(column, version),
             ColumnEvent::Renamed(old, new) => history.rename_column(old, new, version),
         })
@@ -5697,15 +5711,33 @@ impl MVCCEngine {
         self.refresh_column_mappings(table_name)
     }
 
-    /// Puts `schema` back and opens the table after an added column whose
-    /// record the log refused
+    /// Records in the table's history that a column was just added as
+    /// `column`, before the statement's log record: its checks read the
+    /// rows already there through it
+    pub(crate) fn note_column_added(&self, table_name: &str, column: &str) -> Result<()> {
+        let name = to_lowercase_cow(table_name);
+        let mgr = self.segment_managers.read().get(name.as_ref()).cloned();
+        if let Some(mgr) = mgr {
+            let version = self.ddl.schema_epoch.load(Ordering::Acquire);
+            mgr.record_column_add(column, version, None);
+        }
+        self.refresh_column_mappings(table_name)
+    }
+
+    /// Puts `schema` back and opens the table after an added column that
+    /// was refused; the history forgets the column
     pub(crate) fn reopen_after_refused_add(
         &self,
         table_name: &str,
         schema: CompactArc<Schema>,
     ) -> Result<()> {
-        self.get_version_store(table_name)?
-            .reopen_after_refused_add(schema);
+        let store = self.get_version_store(table_name)?;
+        let name = to_lowercase_cow(table_name);
+        let mgr = self.segment_managers.read().get(name.as_ref()).cloned();
+        if let (Some(mgr), Some(added)) = (mgr, store.schema().columns.last()) {
+            mgr.forget_column_add(&added.name);
+        }
+        store.reopen_after_refused_add(schema);
         self.refresh_schema_cache(table_name)?;
         self.refresh_column_mappings(table_name)
     }
@@ -10142,8 +10174,8 @@ impl Engine for MVCCEngine {
             data.extend_from_slice(&vector_dimensions.to_le_bytes());
         }
 
-        // Nullable
-        data.push(if nullable { 1 } else { 0 });
+        // Nullable, and that the manifest keeps where the column began
+        data.push(u8::from(nullable) | 2);
 
         // Default expression
         if let Some(expr) = default_expr {
@@ -10180,7 +10212,13 @@ impl Engine for MVCCEngine {
             data.extend_from_slice(check.as_bytes());
         }
 
-        self.record_ddl(table_name, WALOperationType::AlterTable, &data)
+        self.record_ddl(table_name, WALOperationType::AlterTable, &data)?;
+        let name = to_lowercase_cow(table_name);
+        let mgr = self.segment_managers.read().get(name.as_ref()).cloned();
+        if let (Some(mgr), Some(lsn)) = (mgr, self.recorded_ddl_lsn()) {
+            mgr.note_ddl_lsn(lsn);
+        }
+        Ok(())
     }
 
     fn record_alter_table_drop_column(&self, table_name: &str, column_name: &str) -> Result<()> {

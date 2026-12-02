@@ -1679,6 +1679,10 @@ impl ColumnHistory {
         drop_into(&mut self.dropped, name, schema_version);
     }
 
+    pub fn add_column(&mut self, name: &str, schema_version: u64) {
+        add_into(&mut self.dropped, name, schema_version);
+    }
+
     pub fn rename_column(&mut self, old_name: &str, new_name: &str, schema_version: u64) {
         rename_into(
             &mut self.dropped,
@@ -1696,6 +1700,13 @@ fn drop_into(dropped: &mut Vec<(SmartString, u64)>, name: &str, schema_version: 
     let lower = SmartString::from(name.to_lowercase());
     dropped.retain(|(name, _)| name.as_str() != lower.as_str());
     dropped.push((lower, schema_version));
+}
+
+/// Records that a column was added as `name` at `schema_version`, beside
+/// an earlier add of the name: each bounds the column it made
+fn add_into(dropped: &mut Vec<(SmartString, u64)>, name: &str, schema_version: u64) {
+    let marker = SmartString::from(super::writer::add_marker(name).as_str());
+    dropped.push((marker, schema_version));
 }
 
 /// Records a rename at `schema_version`. The version goes into the drop
@@ -4602,6 +4613,33 @@ impl SegmentManager {
         if let Some(lsn) = ddl_lsn {
             Self::note_ddl_lsn_in(&mut manifest, lsn);
         }
+    }
+
+    /// Records that a column was added as `name` at `schema_version`, so
+    /// that a volume sealed before reads none of its columns for this one.
+    /// A statement records it before its log record, to read the rows
+    /// already there through it, and gives the record's position after
+    pub fn record_column_add(&self, name: &str, schema_version: u64, ddl_lsn: Option<u64>) {
+        let mut manifest = self.manifest.write();
+        add_into(&mut manifest.dropped_columns, name, schema_version);
+        if let Some(lsn) = ddl_lsn {
+            Self::note_ddl_lsn_in(&mut manifest, lsn);
+        }
+    }
+
+    /// Takes back the last add recorded for `name`: the change was refused
+    pub fn forget_column_add(&self, name: &str) {
+        let marker = super::writer::add_marker(name);
+        let mut manifest = self.manifest.write();
+        let last = (manifest.dropped_columns.iter()).rposition(|(name, _)| name.as_str() == marker);
+        if let Some(last) = last {
+            manifest.dropped_columns.remove(last);
+        }
+    }
+
+    /// Notes that the manifest holds every column change up to `lsn`
+    pub fn note_ddl_lsn(&self, lsn: u64) {
+        Self::note_ddl_lsn_in(&mut self.manifest.write(), lsn);
     }
 
     /// The log position up to which this manifest holds every rename and

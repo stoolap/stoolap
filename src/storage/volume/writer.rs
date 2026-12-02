@@ -4355,6 +4355,13 @@ pub fn rename_marker(ordinal: usize) -> String {
     format!("\0{ordinal}")
 }
 
+/// The drop-list name under which a column added as `name` is kept with
+/// the schema version of the add: a volume sealed before it holds no value
+/// of the column, whatever column of the name it holds
+pub fn add_marker(name: &str) -> String {
+    format!("\0+{}", name.to_lowercase())
+}
+
 /// The drop-list name under which the log position the manifest's renames
 /// and drops reach is kept
 pub const DDL_LSN_MARKER: &str = "\0lsn";
@@ -4363,6 +4370,7 @@ pub const DDL_LSN_MARKER: &str = "\0lsn";
 enum SchemaEvent<'a> {
     Renamed { old: &'a str, new: &'a str },
     Dropped(&'a str),
+    Added(&'a str),
 }
 
 /// The schema changes made after `volume_schema_version`, newest first,
@@ -4391,7 +4399,12 @@ fn schema_events_since<'a>(
         }
     }
     for (order, (name, version)) in dropped_columns.iter().enumerate() {
-        if !name.starts_with('\0') && *version > volume_schema_version {
+        if *version <= volume_schema_version {
+            continue;
+        }
+        if let Some(added) = name.strip_prefix("\0+") {
+            events.push((*version, order, SchemaEvent::Added(added)));
+        } else if !name.starts_with('\0') {
             events.push((*version, order, SchemaEvent::Dropped(name.as_str())));
         }
     }
@@ -4400,11 +4413,11 @@ fn schema_events_since<'a>(
 }
 
 /// The volume column a schema column stands for, or None when the
-/// column's identity began after the seal (a drop ended the identity that
-/// carried the name, or the name never reached the volume). The name is
-/// walked back through the changes since the seal, newest first: a rename
-/// into the name takes the name it had before, a drop of the name ends
-/// the walk
+/// column's identity began after the seal (it was added under the name, a
+/// drop ended the identity that carried the name, or the name never
+/// reached the volume). The name is walked back through the changes since
+/// the seal, newest first: a rename into the name takes the name it had
+/// before, an add or a drop of the name ends the walk
 fn source_before_changes<'a>(
     name_now: &'a str,
     events: &[(u64, usize, SchemaEvent<'a>)],
@@ -4414,7 +4427,9 @@ fn source_before_changes<'a>(
     for (_, _, event) in events {
         match event {
             SchemaEvent::Renamed { old, new } if eq_names(new, name) => name = old,
-            SchemaEvent::Dropped(dropped) if eq_names(dropped, name) => return None,
+            SchemaEvent::Dropped(gone) | SchemaEvent::Added(gone) if eq_names(gone, name) => {
+                return None
+            }
             _ => {}
         }
     }
