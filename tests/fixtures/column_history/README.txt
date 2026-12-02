@@ -10,6 +10,8 @@ The generator was placed under examples/ at its tag and run as
    TIMESTAMP column a and an INTEGER column x, each with a DEFAULT, the row
    (1, '2024-01-01', 5), a checkpoint, a renamed to b and x to y; table u
    with INTEGER columns a and x and no DEFAULT, the row (1, 11, 22), a
-   checkpoint, x renamed to y; a checkpoint and a close. Each manifest
-   carries its renames without a schema version, and the volumes hold the
-   columns as a and x.
+   checkpoint, x renamed to y; table w with the same columns and row, a
+   checkpoint, a renamed to "Tmp" and back to a, then x renamed to tmp; a
+   checkpoint and a close. Each manifest carries its renames without a
+   schema version, as written: w's holds Tmp twice and tmp once. The
+   volumes hold the columns as a and x.

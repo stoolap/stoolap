@@ -148,3 +148,60 @@ fn a_column_renamed_through_a_name_another_column_had_keeps_its_own_values() {
         (11, None, Some(22)),
     );
 }
+
+#[test]
+fn a_drop_of_a_column_added_under_an_old_name_hides_no_value_of_the_renamed_one() {
+    reads_after(
+        &[
+            "ALTER TABLE u RENAME COLUMN a TO p",
+            "ALTER TABLE u ADD COLUMN a INTEGER",
+            "ALTER TABLE u DROP COLUMN a",
+        ],
+        "SELECT p, NULL, y FROM u",
+        (11, None, Some(22)),
+    );
+}
+
+#[test]
+fn a_volume_sealed_between_two_renames_is_read_under_the_names_it_was_sealed_with() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("renamed_by_v0_4_0", dir.path());
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+    let expected = [(11, None, Some(22)), (33, None, Some(44))];
+    let read = "SELECT x, NULL, z FROM u ORDER BY id";
+
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "ALTER TABLE u RENAME COLUMN a TO x",
+        "INSERT INTO u VALUES (2, 33, 44)",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE u RENAME COLUMN y TO z",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(
+        rows(&db, read),
+        expected,
+        "the row sealed between the renames"
+    );
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(rows(&db, read), expected, "after a reopen");
+}
+
+#[test]
+fn a_table_v0_4_0_renamed_through_another_spelling_opens_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("renamed_by_v0_4_0", dir.path());
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+    for open in ["first", "second"] {
+        let db = Database::open(&dsn).unwrap();
+        assert_eq!(
+            rows(&db, "SELECT a, NULL, tmp FROM w"),
+            [(11, None, Some(22))],
+            "{open} open"
+        );
+        db.close().unwrap();
+    }
+}
