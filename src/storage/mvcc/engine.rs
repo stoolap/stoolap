@@ -2871,21 +2871,25 @@ impl MVCCEngine {
         }
         match entry.operation {
             WALOperationType::CreateTable => {
-                let (schema, table_id, auto_increment, older) =
+                let (schema, table_id, auto_increment, before_volumes) =
                     self.deserialize_schema(&entry.data).map_err(fail)?;
                 let table_name = schema.table_name_lower.clone();
                 log.settle_renames_to(&table_name);
-                // A build from before volumes wrote no copy and replaced a
-                // table at each record of it: one that exists is made again.
-                // A record with a later section is a later build's copy
-                if log.snapshot_lsn.is_some()
-                    && older
-                    && let Some(store) = self.version_stores.write().remove(&table_name)
-                {
-                    store.close();
-                }
                 // A table that has a store is a checkpoint's catalog copy: its rows stay
                 if let Ok(store) = self.get_version_store(&table_name) {
+                    // A build from before volumes logs no drop made inside a
+                    // transaction; a copy of the next two releases reads the same
+                    if log.snapshot_lsn.is_some()
+                        && before_volumes
+                        && store.committed_row_count() > 0
+                    {
+                        eprintln!(
+                            "Warning: table '{}' holds rows and the log creates it again: \
+                             if it was dropped inside a transaction before, the rows it \
+                             held then are still in it",
+                            table_name
+                        );
+                    }
                     let mgr = self.segment_managers.read().get(&table_name).cloned();
                     let held = mgr.as_ref().and_then(|mgr| mgr.table_id());
                     // A record from before the table took its id, its files not yet moved
