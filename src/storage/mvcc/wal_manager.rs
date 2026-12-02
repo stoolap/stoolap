@@ -625,7 +625,8 @@ pub struct TwoPhaseRecoveryInfo {
     pub unread_files: u64,
     /// Number of signs that the log is not as it was written: a record whose
     /// header does not follow the record before it, a marker flag on a record
-    /// of another operation, bytes after a file's last whole record
+    /// of another operation, bytes after a file's last whole record, a file
+    /// named by an LSN the files before it do not reach
     pub inconsistencies: u64,
     /// The highest transaction id of any whole record replayed or not
     pub max_txn_id: i64,
@@ -2010,6 +2011,14 @@ impl WALManager {
                 }
             };
             inconsistencies += scanned.disordered;
+            // A file is named by the last LSN written before it, which the
+            // files before it, or the boundary when none holds a record, reach
+            let reached = before.or((from_lsn > 0).then_some(from_lsn));
+            if let (Some(start), Some(reached)) = (start_of(&wal_path), reached)
+                && start > reached
+            {
+                inconsistencies += 1;
+            }
             if let Some((lsn, previous_lsn)) = scanned.first {
                 if !follows(lsn, previous_lsn, before) {
                     inconsistencies += 1;
