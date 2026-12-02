@@ -4576,51 +4576,6 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// A key of the unique index over schema columns `columns` that two
-    /// sealed rows share, and those rows, when a volume gives a column of
-    /// the key a DEFAULT that is not NULL: an index made while such rows
-    /// read another column's values holds them apart. Rows in
-    /// `left_to_hot` are read from their hot copy and passed over
-    pub fn sealed_rows_sharing_a_default_key(
-        &self,
-        columns: &[usize],
-        left_to_hot: impl FnOnce() -> KeySet<i64>,
-    ) -> crate::core::Result<Option<(Vec<Value>, i64, i64)>> {
-        use super::writer::ColSource;
-        let volumes = self.get_volumes_newest_first()?;
-        let filled = |cs: &ColdSegment, column: &usize| matches!(cs.mapping.sources.get(*column), Some(ColSource::Default(v)) if !v.is_null());
-        if !(volumes.iter()).any(|(_, cs)| columns.iter().any(|column| filled(cs, column))) {
-            return Ok(None);
-        }
-        let left_to_hot = left_to_hot();
-        let mut seen: ahash::AHashMap<Vec<Value>, i64> = ahash::AHashMap::new();
-        for (_, cs) in volumes.iter() {
-            let row_ids = cs.volume.row_ids()?;
-            for (i, row_id) in row_ids.iter().enumerate() {
-                if !cs.is_visible(i) || self.is_tombstoned(row_id) || left_to_hot.contains(&row_id)
-                {
-                    continue;
-                }
-                let mut key = Vec::with_capacity(columns.len());
-                for column in columns {
-                    key.push(match cs.mapping.sources.get(*column) {
-                        Some(ColSource::Volume(at)) => cs.volume.columns.get(*at)?.get_value(i),
-                        Some(ColSource::Default(value)) => value.clone(),
-                        None => return Ok(None),
-                    });
-                }
-                if key.iter().any(Value::is_null) {
-                    continue;
-                }
-                if let Some(&other) = seen.get(&key) {
-                    return Ok(Some((key, other, row_id)));
-                }
-                seen.insert(key, row_id);
-            }
-        }
-        Ok(None)
-    }
-
     /// Whether every volume's mapping can be computed under `schema` once
     /// `change` is applied to a copy of the history; nothing is changed. A
     /// column change asks before it records itself

@@ -4422,6 +4422,39 @@ fn source_before_changes<'a>(
     volume.column_index(name)
 }
 
+/// The columns of `schema` that a build from before a rename away from a
+/// name ended its history read from `volume`, by going on past the rename
+/// to a column of the volume, and that have no source in it now
+pub fn columns_read_past_a_rename_away(
+    schema: &Schema,
+    volume: &FrozenVolume,
+    dropped_columns: &[(crate::common::SmartString, u64)],
+    volume_schema_version: u64,
+    column_renames: &[(crate::common::SmartString, crate::common::SmartString)],
+) -> Vec<usize> {
+    let Some(events) = schema_events_since(volume_schema_version, dropped_columns, column_renames)
+    else {
+        return Vec::new();
+    };
+    let read_past = |column: &crate::core::SchemaColumn| {
+        let mut name = column.name_lower.as_str();
+        let mut passed = false;
+        for (_, _, event) in &events {
+            match event {
+                SchemaEvent::Renamed { old, new } if eq_names(new, name) => name = old,
+                SchemaEvent::Renamed { old, .. } if eq_names(old, name) => passed = true,
+                SchemaEvent::Dropped(dropped) if eq_names(dropped, name) => return false,
+                _ => {}
+            }
+        }
+        passed && volume.column_index(name).is_some()
+    };
+    (schema.columns.iter().enumerate())
+        .filter(|(_, column)| read_past(column))
+        .map(|(position, _)| position)
+        .collect()
+}
+
 /// The resolution used before renames carried a version: one rename
 /// record back, the renamed column's old slot taking precedence over a
 /// column that reuses the name, and a name dropped at or after the seal

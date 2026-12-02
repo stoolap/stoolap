@@ -194,18 +194,94 @@ fn fixture(name: &str, to: &std::path::Path) {
     copy(&from, to);
 }
 
+/// Every file under `dir` with its length and time of last change
+fn files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            let meta = std::fs::metadata(&path).unwrap();
+            found.push((path, meta.len(), meta.modified().unwrap()));
+        }
+    }
+    found.sort();
+    found
+}
+
 #[test]
 fn a_unique_index_an_earlier_build_made_over_another_columns_values_refuses_the_open() {
+    for name in [
+        "unique_index",
+        "unique_index_and_a_row_in_the_log",
+        "unique_index_and_a_retyped_column",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(name, dir.path());
+        let volumes = files(&dir.path().join("volumes"));
+        for open in ["first", "second"] {
+            let error = Database::open(&format!("file://{}", dir.path().display()))
+                .err()
+                .unwrap_or_else(|| panic!("{name}, {open} open: two rows under one unique key"))
+                .to_string();
+            assert!(
+                error.contains("unique index 'u_a' of table 'u'") && error.contains("column 'a'"),
+                "{name}, {open} open: {error}"
+            );
+            assert_eq!(
+                files(&dir.path().join("volumes")),
+                volumes,
+                "{name}, {open} open: a refused open changed a volume"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_table_missing_the_volume_that_keeps_its_keys_apart_does_not_refuse_the_open() {
     let dir = tempfile::tempdir().unwrap();
-    fixture("unique_index", dir.path());
-    let error = Database::open(&format!("file://{}", dir.path().display()))
-        .err()
-        .expect("the open reads two rows under one unique key")
-        .to_string();
-    assert!(
-        error.contains("unique index 'u_a' of table 'u'") && error.contains("rows 1 and 2"),
-        "{error}"
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER)",
+        "INSERT INTO u VALUES (1, 11), (2, 22)",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE u RENAME COLUMN a TO p",
+        "ALTER TABLE u DROP COLUMN p",
+        "ALTER TABLE u ADD COLUMN a INTEGER DEFAULT 9",
+        "UPDATE u SET a = 10 WHERE id = 2",
+        "PRAGMA CHECKPOINT",
+        "CREATE UNIQUE INDEX u_a ON u(a)",
+        "CREATE TABLE other (id INTEGER PRIMARY KEY)",
+        "INSERT INTO other VALUES (7)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(
+        rows(&db, "SELECT id, a FROM u ORDER BY id"),
+        [[Some(1), Some(9)], [Some(2), Some(10)]],
+        "the keys of this build's own unique index are apart"
     );
+    db.close().unwrap();
+    let newest = files(&dir.path().join("volumes"))
+        .into_iter()
+        .map(|(path, _, _)| path)
+        .filter(|path| path.extension().is_some_and(|e| e == "vol"))
+        .filter(|path| std::fs::read_dir(path.parent().unwrap()).unwrap().count() > 2)
+        .max()
+        .expect("the table with two volumes");
+    std::fs::remove_file(newest).unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    assert!(
+        db.query("SELECT id FROM u", ()).is_err(),
+        "u misses a volume"
+    );
+    assert_eq!(rows(&db, "SELECT id FROM other"), [[Some(7)]]);
 }
 
 #[test]

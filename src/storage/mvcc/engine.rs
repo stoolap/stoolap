@@ -1896,6 +1896,7 @@ impl MVCCEngine {
 
             // An older build's time no table stores refuses the open before anything is written
             self.refuse_unstored_timestamps()?;
+            self.refuse_keys_another_columns_values_held_apart()?;
             // A volume an older build left holding a column in another
             // type than the schema's is rewritten before any mapping
             self.repair_retyped_volumes()?;
@@ -1912,7 +1913,6 @@ impl MVCCEngine {
                     }
                 }
             }
-            self.refuse_unique_keys_a_default_fills()?;
 
             // HNSW indexes hold the sealed rows too, read through the
             // mappings just recomputed, so a column renamed or dropped
@@ -5609,56 +5609,25 @@ impl MVCCEngine {
         }
     }
 
-    /// Refuses an open at which a unique index holds two sealed rows under
-    /// one key because a volume gives a column of the key its DEFAULT. A
-    /// build that read another column's values for those rows made the
-    /// index; a lookup by it would return one of the rows
-    fn refuse_unique_keys_a_default_fills(&self) -> Result<()> {
+    /// Refuses an open at which a unique index holds two live rows under
+    /// one key, over a column that an earlier build read from another
+    /// column of a volume: that build made the index, and a lookup by it
+    /// would return one of the rows. Asked before a volume is rewritten
+    fn refuse_keys_another_columns_values_held_apart(&self) -> Result<()> {
         let tables: Vec<_> = {
             let stores = self.version_stores.read();
             let mgrs = self.segment_managers.read();
             (stores.iter())
                 .filter_map(|(table, store)| {
-                    let mgr = mgrs.get(table.as_str())?;
+                    let mgr = mgrs
+                        .get(table.as_str())
+                        .filter(|mgr| !mgr.is_unavailable())?;
                     Some((table.clone(), Arc::clone(store), Arc::clone(mgr)))
                 })
                 .collect()
         };
         for (table, store, mgr) in tables {
-            let schema = store.schema();
-            let mut unique: Vec<(String, Vec<usize>)> = Vec::new();
-            store.for_each_index(|index, _| {
-                if !index.is_unique() || index.index_type() == crate::core::IndexType::PrimaryKey {
-                    return Ok(());
-                }
-                let columns: Option<Vec<usize>> = (index.column_names().iter())
-                    .map(|name| {
-                        schema
-                            .columns
-                            .iter()
-                            .position(|c| c.name_lower == name.to_lowercase())
-                    })
-                    .collect();
-                if let Some(columns) = columns {
-                    unique.push((index.name().to_string(), columns));
-                }
-                Ok(())
-            })?;
-            for (index, columns) in unique {
-                let shared = mgr.sealed_rows_sharing_a_default_key(&columns, || {
-                    store.get_all_row_ids().into_iter().collect()
-                })?;
-                if let Some((key, one, other)) = shared {
-                    return Err(Error::internal(format!(
-                        "unique index '{}' of table '{}' holds rows {} and {} under one key, \
-                         {:?}: a column of the key reads its DEFAULT for rows sealed before it \
-                         was added, and the index was made by a build that read another \
-                         column's values there (refusing to open; drop the index with that \
-                         build, then create it again or leave it out)",
-                        index, table, one, other, key
-                    )));
-                }
-            }
+            retype::refuse_keys_another_columns_values_held_apart(&table, &store, &mgr)?;
         }
         Ok(())
     }

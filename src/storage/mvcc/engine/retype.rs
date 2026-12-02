@@ -956,6 +956,91 @@ fn validate(
     })
 }
 
+/// Refuses a closed table in which a unique index holds two live rows
+/// under one key, over a column that an earlier build read from another
+/// column of a volume. Each live row is read once, its newest copy, before
+/// any volume is rewritten; a table without such a column reads no row
+pub(super) fn refuse_keys_another_columns_values_held_apart(
+    table: &str,
+    store: &VersionStore,
+    mgr: &SegmentManager,
+) -> Result<()> {
+    let (dropped, renames) = {
+        let manifest = mgr.manifest();
+        (
+            manifest.dropped_columns.clone(),
+            manifest.column_renames.clone(),
+        )
+    };
+    let indexed = |index: &Arc<dyn Index>| {
+        index.is_unique() && index.index_type() != crate::core::IndexType::PrimaryKey
+    };
+    if renames.is_empty() || !store.get_all_indexes().iter().any(indexed) {
+        return Ok(());
+    }
+    let schema = store.schema();
+    let snapshot = mgr.cold_snapshot();
+    let mut columns: Vec<usize> = Vec::new();
+    for seg_id in &snapshot.seg_ids {
+        let Some(segment) = snapshot.segs.get(seg_id) else {
+            continue;
+        };
+        let Some(volume) = mgr.ensure_volume(*seg_id)? else {
+            continue;
+        };
+        columns.extend(writer::columns_read_past_a_rename_away(
+            &schema,
+            &volume,
+            &dropped,
+            segment.schema_version,
+            &renames,
+        ));
+    }
+    columns.sort_unstable();
+    columns.dedup();
+    let cold = ColdCast {
+        unrepaired: true,
+        ..ColdCast::default()
+    };
+    for column in columns {
+        let mut unique = UniqueKeys::new(store, column);
+        let wanted = unique.columns();
+        if wanted.is_empty() {
+            continue;
+        }
+        let heads = store.current_heads();
+        let held = (heads.live_rows())
+            .try_for_each(|(row_id, row)| unique.insert(row_id, |id| row.get(id).cloned()))
+            .and_then(|()| {
+                each_sealed_row(&heads, mgr, &cold, &schema, &wanted, |row_id, row| {
+                    unique.insert(row_id, |id| {
+                        let at = wanted.iter().position(|&w| w == id)?;
+                        row.get(at).cloned()
+                    })
+                })
+            });
+        match held {
+            Err(Error::UniqueConstraint {
+                index,
+                value,
+                row_id,
+                ..
+            }) => {
+                return Err(Error::internal(format!(
+                    "unique index '{}' of table '{}' holds two rows, one of them row {}, \
+                     under one key, {:?}: column '{}' reads its own values for rows sealed \
+                     before it took its name, and the index was made by a build that read \
+                     another column's values there (refusing to open; drop the index with \
+                     that build, then create it again or leave it out)",
+                    index, table, row_id, value, schema.columns[column].name
+                )));
+            }
+            held => held?,
+        }
+    }
+    Ok(())
+}
+
 /// Runs `judge` over each live row of a closed table once, its newest
 /// committed copy: the hot rows as they are held, then the sealed rows read
 /// through the table's schema
