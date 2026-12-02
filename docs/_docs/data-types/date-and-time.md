@@ -36,6 +36,12 @@ UPDATE events SET ts = TIME_TRUNC('1us', ts) WHERE ts < '1680-01-01' OR ts >= '2
 
 Times there that are whole microseconds already, and every time from `1680-01-01` up to `2254-01-01`, read as they were written. `PRAGMA RESTORE` refuses a backup that holds such a row in the same way, before the current data is touched. A column whose DEFAULT is such a time stops the open only when an earlier row reads it; otherwise an `INSERT` that takes it is an error until the DEFAULT is changed.
 
+Version 0.4.2 changed a column's type with `MODIFY COLUMN` and left the rows it already held as they were. A column it made a TIMESTAMP this way can still hold a row as text, and a text that reads as such a time stops the open and a restore in the same way. That version refuses an `UPDATE` of such a row, so with it delete the row or change the column back, as the error says:
+
+```sql
+ALTER TABLE events MODIFY COLUMN ts TEXT;
+```
+
 An earlier version does not read a table in which a later one stored a time outside `1680-01-01` to `2254-01-01`: it refuses the table or the database, and never reads the time as another.
 
 Before version 0.5.0 a time outside the nanosecond range was accepted and, once its table was written to disk, read back as another time; `'9999-12-31 23:59:59'`, for example, came back as `1816-03-30 05:56:07.066277376`. A value written that way is still in its table.

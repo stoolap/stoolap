@@ -1512,6 +1512,29 @@ pub fn timestamp_in_range(t: DateTime<Utc>) -> Result<DateTime<Utc>> {
     }
 }
 
+/// The time a TIMESTAMP column would hold for `value` when no table stores
+/// it: the value's own, or the one its cast to TIMESTAMP gives, as a volume
+/// casts a value written before its column's type changed
+#[inline]
+pub(crate) fn unstored_timestamp(value: &Value) -> Option<DateTime<Utc>> {
+    match value {
+        Value::Timestamp(t) if timestamp_fits(t) => None,
+        Value::Timestamp(t) => Some(*t),
+        Value::Null(_) => None,
+        other => unstored_cast(other),
+    }
+}
+
+/// `unstored_timestamp` of a value of another type, kept out of its callers'
+/// loops: such a value is one a type change left behind
+#[cold]
+fn unstored_cast(value: &Value) -> Option<DateTime<Utc>> {
+    match value.coerce_to_type(DataType::Timestamp) {
+        Value::Timestamp(t) if !timestamp_fits(&t) => Some(t),
+        _ => None,
+    }
+}
+
 /// `t` as nanoseconds since the epoch, the form the C API, `AS OF` and
 /// `TIME_TRUNC` take; an error outside the range an i64 of them holds
 pub fn timestamp_nanos(t: &DateTime<Utc>) -> Result<i64> {

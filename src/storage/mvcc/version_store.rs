@@ -2614,9 +2614,12 @@ impl VersionStore {
         }
     }
 
-    /// The first live row that holds a TIMESTAMP no table stores, with the
-    /// column and the time: one a log or a backup of an older build held
-    pub fn unstored_timestamp(&self) -> Option<(i64, usize, chrono::DateTime<chrono::Utc>)> {
+    /// The first live row that gives a TIMESTAMP column a time no table
+    /// stores, with the column, the type the row holds the value in and the
+    /// time: one a log or a backup of an older build held
+    pub fn unstored_timestamp(
+        &self,
+    ) -> Option<(i64, usize, DataType, chrono::DateTime<chrono::Utc>)> {
         let schema = self.schema();
         let stamps: Vec<usize> = (0..schema.columns.len())
             .filter(|&at| schema.columns[at].data_type == DataType::Timestamp)
@@ -2628,10 +2631,11 @@ impl VersionStore {
         let live = versions.iter().filter(|(_, e)| !e.version.is_deleted());
         for (&row_id, entry) in live {
             for &at in &stamps {
-                if let Some(Value::Timestamp(t)) = entry.version.data.get(at)
-                    && !crate::core::value::timestamp_fits(t)
-                {
-                    return Some((row_id, at, *t));
+                let Some(held) = entry.version.data.get(at) else {
+                    continue;
+                };
+                if let Some(t) = crate::core::value::unstored_timestamp(held) {
+                    return Some((row_id, at, held.data_type(), t));
                 }
             }
         }

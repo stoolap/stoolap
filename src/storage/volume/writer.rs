@@ -3870,11 +3870,15 @@ impl VolumeBuilder {
                 _ => stored_as(kind, value),
             })
         {
+            // One rule with the checks that run before a load or a restore writes
             let cast = self.cast_row(row);
-            let unstorable = cast.iter().find_map(|value| match value {
-                Value::Timestamp(t) if !crate::core::value::timestamp_fits(t) => Some(*t),
-                _ => None,
-            });
+            let unstorable = cast
+                .iter()
+                .zip(&self.col_storage)
+                .find_map(|(value, kind)| {
+                    let stamp = matches!(kind, StorageKind::Timestamp(_));
+                    stamp.then(|| crate::core::value::unstored_timestamp(value))?
+                });
             if let Some(Err(e)) = unstorable.map(crate::core::value::timestamp_in_range) {
                 self.refused
                     .get_or_insert_with(|| Error::internal(format!("row {row_id}: {e}")));

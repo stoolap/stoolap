@@ -78,3 +78,32 @@ v4_timestamp_now_text
 v4_text_now_timestamp
     k TEXT with the same two times as text sealed, then MODIFY COLUMN k
     TIMESTAMP.
+
+The rest come from generator_more_v042.rs.txt, run the same way.
+
+v4_two_tables
+    the tables of v4_timestamp_now_text and of v4_text_now_timestamp, named
+    a and b, in one database.
+backup_text_now_timestamp
+    k TEXT with 2254-01-01 00:00:00.000000001 in a row not yet sealed,
+    MODIFY COLUMN k TIMESTAMP, which that release applied to the schema
+    alone, then PRAGMA SNAPSHOT: the backup holds the text under a
+    TIMESTAMP schema. Then the row deleted, row 9 at 2024-06-01 inserted
+    and sealed.
+backup_wrapped_vol
+    ts TIMESTAMP with 2840-01-01 in a row not yet sealed, PRAGMA SNAPSHOT,
+    then the row sealed, deleted, and row 9 inserted and sealed. The backup
+    holds 2840-01-01. Beside it stands snapshot-<time>.vol, copied by hand
+    from the volume file that release writes for a table of that one row
+    (program generator_wrapped_source_v042.rs.txt, three statements: the
+    table, the row, PRAGMA CHECKPOINT): its cell is
+    2255-06-13 00:25:26.290448384, what that release's volume
+    writer makes of a time nanoseconds do not hold. That release leaves
+    such a file beside a snapshot it loads as a volume.
+v4_text_changed_back, v4_text_row_deleted
+    v4_text_now_timestamp, then what that release can do about row 1: the
+    column changed back with MODIFY COLUMN k TEXT, or the row deleted, and
+    a second checkpoint. An UPDATE of such a row fails in that release
+    with "type mismatch in column 'k': expected Timestamp, got Text", and
+    UPDATE t SET k = TIME_TRUNC('1us', k) WHERE k < '1680-01-01' OR
+    k >= '2254-01-01' changes no row.

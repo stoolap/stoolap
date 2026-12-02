@@ -990,22 +990,56 @@ fn write_snapshot_metadata(path: &std::path::Path, lsn: u64) -> Result<()> {
 
 /// Removes the table directories a failed snapshot migration made under
 /// `vol_dir`: the migration starts only when it holds none, and one left
-/// without a manifest would make the next open skip the snapshots
-fn remove_migration_volumes(vol_dir: &std::path::Path) {
+/// without a manifest would make the next open skip the snapshots. Removes
+/// too the files it wrote beside the snapshots, those not in `beside`, which
+/// an older build would read in place of a snapshot
+fn remove_migration_volumes(vol_dir: &std::path::Path, beside: &[std::path::PathBuf]) {
     for entry in std::fs::read_dir(vol_dir).into_iter().flatten().flatten() {
         if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+    let snapshot_dir = vol_dir.with_file_name("snapshots");
+    for path in files_beside_snapshots(&snapshot_dir) {
+        if !beside.contains(&path) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
-/// The first live row of the backup at `path` that holds a TIMESTAMP no
-/// table stores, with its column's name and the time
-fn unstored_backup_timestamp(
-    path: &std::path::Path,
-) -> Result<Option<(i64, String, chrono::DateTime<chrono::Utc>)>> {
+/// The volume files and promotion marks beside the snapshots under
+/// `snapshot_dir`, which a migration from snapshots writes
+fn files_beside_snapshots(snapshot_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let tables = std::fs::read_dir(snapshot_dir)
+        .into_iter()
+        .flatten()
+        .flatten();
+    tables
+        .flat_map(|table| {
+            std::fs::read_dir(table.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
+        .map(|file| file.path())
+        .filter(|path| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            name.is_some_and(|name| name.ends_with(".vol") || name.ends_with(".vol.promoted"))
+        })
+        .collect()
+}
+
+/// The first row a load of the snapshot at `path` takes that gives a
+/// TIMESTAMP column a time no table stores. The load takes the volume file
+/// beside the snapshot when there is one, so that is the file read
+fn unstored_snapshot_timestamp(path: &std::path::Path) -> Result<Option<retype::UnstoredRow>> {
     let mut reader = super::snapshot::SnapshotReader::open(path)?;
     let schema = reader.schema().clone();
+    let vol_path = path.with_extension("vol");
+    if vol_path.exists() {
+        let volume = crate::storage::volume::io::read_volume_from_disk(&vol_path)?;
+        return retype::unstored_volume_timestamp(&schema, &volume);
+    }
     let stamps: Vec<usize> = (0..schema.columns.len())
         .filter(|&at| schema.columns[at].data_type == DataType::Timestamp)
         .collect();
@@ -1014,14 +1048,13 @@ fn unstored_backup_timestamp(
         return Ok(found);
     }
     reader.for_each(|row_id, version| {
-        let unstored = |&at: &usize| match version.data.get(at) {
-            Some(Value::Timestamp(t)) if !crate::core::value::timestamp_fits(t) => Some((at, *t)),
-            _ => None,
+        let unstored = |&at: &usize| {
+            let held = version.data.get(at)?;
+            let t = crate::core::value::unstored_timestamp(held)?;
+            Some((row_id, schema.columns[at].name.clone(), held.data_type(), t))
         };
-        if !version.is_deleted()
-            && let Some((at, t)) = stamps.iter().find_map(unstored)
-        {
-            found = Some((row_id, schema.columns[at].name.clone(), t));
+        if !version.is_deleted() {
+            found = stamps.iter().find_map(unstored);
         }
         found.is_none()
     })?;
@@ -1757,6 +1790,11 @@ impl MVCCEngine {
                     .unwrap_or(false);
 
             let mut unreadable = Vec::new();
+            // What stood beside the snapshots before a migration writes there
+            let beside = match has_legacy_snapshots {
+                true => files_beside_snapshots(&snapshot_dir),
+                false => Vec::new(),
+            };
             let replay_from_lsn = if let Some(lsn) = volume_lsn {
                 // New path: load manifests + volumes BEFORE WAL replay.
                 // Volumes must be loaded so is_row_id_in_volume() can check
@@ -1768,7 +1806,7 @@ impl MVCCEngine {
                 let snapshot_lsn = match self.load_snapshots() {
                     Ok(lsn) => lsn,
                     Err(e) => {
-                        remove_migration_volumes(&pm.path().join("volumes"));
+                        remove_migration_volumes(&pm.path().join("volumes"), &beside);
                         return Err(e);
                     }
                 };
@@ -1819,7 +1857,7 @@ impl MVCCEngine {
             if let Err(error) = brought {
                 // A refused migration's volumes would pass for the database at the next open
                 if has_legacy_snapshots {
-                    remove_migration_volumes(&pm.path().join("volumes"));
+                    remove_migration_volumes(&pm.path().join("volumes"), &beside);
                 }
                 return Err(error);
             }
@@ -7047,22 +7085,6 @@ impl MVCCEngine {
                     )));
                 }
             }
-            // A row no table stores would fail the restore after the live data is gone
-            let unstored = unstored_backup_timestamp(path).and_then(|found| match found {
-                None => Ok(()),
-                Some((row_id, column, t)) => Err(Error::internal(format!(
-                    "row {row_id} holds in column '{column}' TIMESTAMP {t}, which an earlier \
-                     version stored and this version does not; restore the backup with the \
-                     version that wrote it and give the column times this version stores"
-                ))),
-            });
-            if let Err(e) = unstored {
-                self.registry.start_accepting_transactions();
-                return Err(Error::internal(format!(
-                    "Snapshot validation failed for table {}: {}",
-                    table_name, e
-                )));
-            }
             // Also validate companion .vol if it exists (will be used by load_table_snapshot_as_volume)
             let vol_path = path.with_extension("vol");
             if vol_path.exists()
@@ -7071,6 +7093,23 @@ impl MVCCEngine {
                 self.registry.start_accepting_transactions();
                 return Err(Error::internal(format!(
                     "Snapshot volume validation failed for table {}: {}",
+                    table_name, e
+                )));
+            }
+            // A row no table stores would fail the restore after the live data is gone
+            let unstored = unstored_snapshot_timestamp(path).and_then(|found| match found {
+                None => Ok(()),
+                Some((row_id, column, held, t)) => Err(Error::internal(format!(
+                    "row {row_id} gives column '{column}' TIMESTAMP {t}, which an earlier \
+                     version stored and this version does not; restore the backup with the \
+                     version that wrote it and {}",
+                    retype::mend_unstored(table_name, &column, held, &t)
+                ))),
+            });
+            if let Err(e) = unstored {
+                self.registry.start_accepting_transactions();
+                return Err(Error::internal(format!(
+                    "Snapshot validation failed for table {}: {}",
                     table_name, e
                 )));
             }
@@ -14129,5 +14168,156 @@ mod tests {
             "{loaded:?}"
         );
         engine.close_engine().unwrap();
+    }
+
+    fn stamped_table(name: &str) -> Schema {
+        SchemaBuilder::new(name)
+            .column("id", DataType::Integer, false, true)
+            .column("ts", DataType::Timestamp, true, false)
+            .column("note", DataType::Text, true, false)
+            .build()
+    }
+
+    fn stamped_row(id: i64, ts: chrono::DateTime<chrono::Utc>, note: &str) -> Row {
+        Row::from_values(vec![
+            Value::Integer(id),
+            Value::Timestamp(ts),
+            Value::text(note),
+        ])
+    }
+
+    /// Writes under `db` the snapshot a build from before volumes left of
+    /// `schema`'s table at `lsn`, and gives its path
+    fn legacy_snapshot(
+        db: &std::path::Path,
+        schema: &Schema,
+        lsn: u64,
+        rows: &[Row],
+    ) -> std::path::PathBuf {
+        use crate::storage::mvcc::snapshot::SnapshotWriter;
+        use crate::storage::mvcc::version_store::RowVersion;
+        let path = db
+            .join("snapshots")
+            .join(&schema.table_name)
+            .join("snapshot-20240101-000000.000.bin");
+        let mut snapshot = SnapshotWriter::with_source_lsn(&path, lsn).unwrap();
+        snapshot.write_schema(schema).unwrap();
+        for row in rows {
+            let Some(Value::Integer(id)) = row.get(0) else {
+                panic!("a row without its id");
+            };
+            let version = RowVersion::new(1, row.clone());
+            snapshot.append_row(*id, &version).unwrap();
+        }
+        snapshot.finalize().unwrap();
+        path
+    }
+
+    /// Rows 100 to 119 with text no compression shortens, past the size from
+    /// which a snapshot is loaded as a volume
+    fn bulky_rows() -> Vec<Row> {
+        let day = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut letter = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            char::from(b'a' + (seed % 26) as u8)
+        };
+        let mut note = |_| (0..1 << 20).map(|_| letter()).collect::<String>();
+        (100..120)
+            .map(|id| stamped_row(id, day, &note(id)))
+            .collect()
+    }
+
+    fn file_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match entry.file_type().unwrap().is_dir() {
+                true => names.extend(file_names(&entry.path())),
+                false => names.push(entry.path().to_string_lossy().into_owned()),
+            }
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_large_snapshots_row_the_log_deleted_does_not_refuse_the_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut config = Config::with_path(path.to_string_lossy().as_ref());
+        config.persistence.checkpoint_on_close = false;
+        let schema = stamped_table("big");
+        let day = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+
+        let engine = MVCCEngine::new(config.clone());
+        engine.open_engine().unwrap();
+        engine.create_table(schema.clone()).unwrap();
+        let mut tx = engine.begin_transaction().unwrap();
+        let mut table = tx.get_table("big").unwrap();
+        table.insert(stamped_row(1, day, "as snapshotted")).unwrap();
+        tx.commit().unwrap();
+        let taken = (*engine.persistence).as_ref().unwrap().current_lsn();
+        let mut tx = engine.begin_transaction().unwrap();
+        let mut table = tx.get_table("big").unwrap();
+        let all = crate::storage::traits::ScanAccess::Seq;
+        table
+            .delete(all, None, crate::common::deadline::Deadline::NONE)
+            .unwrap();
+        table.insert(stamped_row(2, day, "after it")).unwrap();
+        tx.commit().unwrap();
+        engine.close_engine().unwrap();
+        drop(engine);
+        // A build from before volumes left the log and the snapshot alone
+        std::fs::remove_dir_all(path.join("volumes")).unwrap();
+
+        let last = chrono::DateTime::from_timestamp_nanos(i64::MAX);
+        let mut rows = bulky_rows();
+        rows.push(stamped_row(1, last, "as snapshotted"));
+        let snapshot = legacy_snapshot(&path, &schema, taken, &rows);
+        let size = std::fs::metadata(&snapshot).unwrap().len();
+        assert!(size > 16 << 20, "{size} bytes load as rows, not a volume");
+
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        let tx = engine.begin_transaction().unwrap();
+        let table = tx.get_table("big").unwrap();
+        let mut scanner = table
+            .scan(&[0], None, crate::common::deadline::Deadline::NONE)
+            .unwrap();
+        let mut count = 0;
+        while scanner.next() {
+            count += 1;
+        }
+        assert_eq!(count, 21, "the snapshot's rows without row 1, and row 2");
+        drop(scanner);
+        drop(table);
+        drop(tx);
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_refused_migration_removes_the_files_it_wrote_beside_the_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let big = legacy_snapshot(&path, &stamped_table("big"), 0, &bulky_rows());
+        let last = chrono::DateTime::from_timestamp_nanos(i64::MAX);
+        let refused = [stamped_row(1, last, "the last nanosecond")];
+        legacy_snapshot(&path, &stamped_table("t"), 0, &refused);
+        // A mark an earlier migration left for another snapshot is not this open's
+        let mark = big.with_file_name("snapshot-20230101-000000.000.vol.promoted");
+        std::fs::write(&mark, b"1").unwrap();
+        let before = file_names(&path.join("snapshots"));
+
+        let engine = MVCCEngine::new(Config::with_path(path.to_string_lossy().as_ref()));
+        let opened = engine.open_engine();
+        assert!(
+            matches!(&opened, Err(e) if e.to_string().contains("table 't' cannot open")),
+            "{opened:?}"
+        );
+        assert_eq!(file_names(&path.join("snapshots")), before);
+        let volumes = file_names(&path.join("volumes"));
+        assert!(volumes.is_empty(), "{volumes:?} pass for the database");
     }
 }

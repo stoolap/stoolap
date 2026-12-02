@@ -374,10 +374,33 @@ fn a_type_change_an_older_build_left_unwritten_changes_no_value_either() {
     let refused = Database::open(&dsn).map(|_| "opened");
     assert!(
         matches!(&refused, Err(e) if e.to_string().contains("table 't' cannot open")
-            && e.to_string().contains("below a microsecond")),
+            && e.to_string().contains("below a microsecond")
+            && e.to_string().ends_with("as in ALTER TABLE t MODIFY COLUMN k TEXT")),
         "{refused:?}"
     );
     assert!(files(dir.path()) == before, "a file changed");
+
+    // What the refusal names, done by the version that wrote the rows, opens
+    let (_dir, dsn) = copied("v042/v4_text_changed_back");
+    let db = Database::open(&dsn).unwrap();
+    let texts = lines(&["1 2254-01-01 00:00:00.000000001", "2 2024-01-01"]);
+    assert_eq!(rows(&db, "SELECT id, k FROM t ORDER BY id"), texts);
+    db.close().unwrap();
+    let (_dir, dsn) = copied("v042/v4_text_row_deleted");
+    let db = Database::open(&dsn).unwrap();
+    let left = lines(&["2 2024-01-01T00:00:00+00:00"]);
+    assert_eq!(rows(&db, "SELECT id, k FROM t ORDER BY id"), left);
+    db.close().unwrap();
+
+    // Both in one database: neither table is rewritten before the refusal
+    let (dir, dsn) = copied("v042/v4_two_tables");
+    let before = files(dir.path());
+    let refused = Database::open(&dsn).map(|_| "opened");
+    assert!(
+        matches!(&refused, Err(e) if e.to_string().contains("table 'b' cannot open")),
+        "{refused:?}"
+    );
+    assert!(files(dir.path()) == before, "a file of two tables changed");
 }
 
 #[test]
@@ -419,29 +442,41 @@ fn no_side_file_is_built_beside_a_volume_in_the_older_form() {
 
 #[test]
 fn a_backup_with_a_time_this_build_does_not_store_is_refused_before_the_live_rows_go() {
-    let (_dir, dsn) = copied("v051/backup_digits");
-    let db = Database::open(&dsn).unwrap();
-    db.execute("INSERT INTO t VALUES (10, '2024-07-01')", ())
-        .unwrap();
-    let restored = db.execute("PRAGMA RESTORE", ());
-    assert!(
-        matches!(&restored, Err(e) if e.to_string().contains("row 1")
-            && e.to_string().contains("earlier version")),
-        "{restored:?}"
-    );
-    let live = lines(&[
-        "9 2024-06-01T00:00:00+00:00",
-        "10 2024-07-01T00:00:00+00:00",
-    ]);
-    assert_eq!(rows(&db, "SELECT id, ts FROM t ORDER BY id"), live);
-    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    db.close().unwrap();
-    let db = Database::open(&dsn).unwrap();
-    assert_eq!(
-        rows(&db, "SELECT id, ts FROM t ORDER BY id"),
-        live,
-        "reopened"
-    );
+    for (fixture, mend) in [
+        (
+            "v051/backup_digits",
+            "UPDATE t SET ts = TIME_TRUNC('1us', ts)",
+        ),
+        (
+            "v042/backup_text_now_timestamp",
+            "ALTER TABLE t MODIFY COLUMN k TEXT",
+        ),
+        (
+            "v042/backup_wrapped_vol",
+            "UPDATE t SET ts = TIME_TRUNC('1us', ts)",
+        ),
+    ] {
+        let (_dir, dsn) = copied(fixture);
+        let db = Database::open(&dsn).unwrap_or_else(|e| panic!("{fixture}: {e}"));
+        db.execute("INSERT INTO t VALUES (10, '2024-07-01')", ())
+            .unwrap();
+        let restored = db.execute("PRAGMA RESTORE", ());
+        let live = lines(&["9", "10"]);
+        assert_eq!(rows(&db, "SELECT id FROM t ORDER BY id"), live, "{fixture}");
+        db.close().unwrap();
+        let db = Database::open(&dsn).unwrap_or_else(|e| panic!("{fixture} reopened: {e}"));
+        assert_eq!(
+            rows(&db, "SELECT id FROM t ORDER BY id"),
+            live,
+            "{fixture} reopened"
+        );
+        assert!(
+            matches!(&restored, Err(e) if e.to_string().contains("row 1")
+                && e.to_string().contains("earlier version")
+                && e.to_string().contains(mend)),
+            "{fixture}: {restored:?}"
+        );
+    }
 
     // A backup of times it stores is restored as written
     let (_dir, dsn) = copied("v051/backup_whole");
