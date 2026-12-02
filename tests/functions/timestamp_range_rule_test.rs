@@ -607,7 +607,47 @@ fn time_trunc_and_as_of_take_a_time_past_the_nanosecond_range() {
             .and_hms_opt(0, 0, 0)
             .unwrap()
             .and_utc();
+        let leap = |year| {
+            chrono::NaiveDate::from_ymd_opt(year, 12, 31)
+                .unwrap()
+                .and_hms_nano_opt(23, 59, 59, 1_500_000_000)
+                .unwrap()
+                .and_utc()
+        };
+        let got: Vec<String> = db
+            .query(
+                "SELECT DATE_TRUNC('year', $1)",
+                (Value::Timestamp(leap(2016)),),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get::<String>(0).unwrap())
+            .collect();
+        if got != ["2017-01-01T00:00:00Z"] {
+            wrong.push(format!(
+                "sealed {sealed}: the year of a 2016 leap second gave {got:?}"
+            ));
+        }
         for (sql, at, needle) in [
+            (
+                "SELECT DATE_TRUNC('week', $1)",
+                year_10000,
+                "truncated to its bucket is out of range",
+            ),
+            (
+                "SELECT DATE_TRUNC('day', $1)",
+                leap(9999),
+                "truncated to its bucket is out of range",
+            ),
+            (
+                "SELECT TIME_TRUNC('168h', $1)",
+                leap(9999),
+                "truncated to its bucket is out of range",
+            ),
+            (
+                "SELECT id FROM t AS OF TIMESTAMP $1",
+                leap(9999),
+                "outside years 0000 to 9999",
+            ),
             (
                 "SELECT TIME_TRUNC('24h1ns', $1)",
                 chrono::DateTime::<chrono::Utc>::MIN_UTC,

@@ -10382,7 +10382,7 @@ impl Executor {
                     None => Ok(i64::MAX),
                 };
                 let nanos = match value {
-                    Value::Timestamp(ts) => nanos(ts)?,
+                    Value::Timestamp(ts) => nanos(crate::core::value::without_leap_second(ts))?,
                     Value::Text(s) => nanos(crate::core::parse_timestamp(&s)?)?,
                     // Nanoseconds since the epoch
                     Value::Integer(i) => i,

@@ -187,12 +187,17 @@ impl TimeBucket {
         }
     }
 
-    /// `ts` truncated to the bucket; an error when `ts` or the bucket's
-    /// start lies outside years 0000 to 9999
+    /// `ts`, a leap second read as the next minute, truncated to the bucket;
+    /// an error when `ts` or the bucket's start lies outside years 0000 to 9999
     pub fn truncate(self, ts: DateTime<Utc>) -> Result<DateTime<Utc>> {
-        use crate::core::value::timestamp_computable;
+        use crate::core::value::{timestamp_computable, without_leap_second};
+        let ts = without_leap_second(ts);
         let out_of_range = || Error::Type(format!("{ts} truncated to its bucket is out of range"));
         let start = match self {
+            // Only a week starts in an earlier year than its time
+            Self::Calendar(CalendarUnit::Week) if !timestamp_computable(&ts) => {
+                return Err(out_of_range());
+            }
             Self::Calendar(unit) => unit.truncate(ts),
             Self::Every(nanos) => match ts.timestamp_nanos_opt() {
                 // A bucket of a time in the i64 range starts after year 1385
