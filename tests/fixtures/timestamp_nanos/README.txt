@@ -174,3 +174,7 @@ absent_digits_snapshot, absent_whole_snapshot
 digits_snapshot
     ts with 2262-04-11 23:47:16.854775807 in row 1 and 2024-01-01 in
     row 2, PRAGMA SNAPSHOT.
+float_spaced_snapshot
+    row 1 written, f FLOAT added with DEFAULT ' 1 ', which v0.3.5 reads
+    as NULL, PRAGMA SNAPSHOT, then x added in the log. From
+    generator_float_v035.rs.txt, run the same way.

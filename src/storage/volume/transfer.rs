@@ -396,6 +396,13 @@ impl<'a> Transfer<'a> {
         self.nulled.get_or_insert_with(Vec::new);
     }
 
+    /// Whether a row was written NULL so far
+    pub fn nulled_any(&self) -> bool {
+        self.nulled
+            .as_ref()
+            .is_some_and(|nulled| !nulled.is_empty())
+    }
+
     /// The rows written NULL so far, with the time each held, by row id
     pub fn take_nulled(&mut self) -> Vec<(i64, DateTime<Utc>)> {
         let mut nulled = self.nulled.as_mut().map(std::mem::take).unwrap_or_default();

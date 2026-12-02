@@ -875,3 +875,35 @@ fn a_compaction_writes_no_null_for_a_time_it_cannot_store() {
         "the compaction wrote a value in place of the row's own time"
     );
 }
+
+#[test]
+fn a_column_of_another_type_reads_an_older_snapshots_default_as_before() {
+    let (_dir, dsn) = copied("v035/float_spaced_snapshot");
+    for state in ["opened", "reopened"] {
+        let db = Database::open(&dsn).unwrap_or_else(|e| panic!("{state}: {e}"));
+        assert_eq!(
+            rows(&db, "SELECT id, f FROM t"),
+            lines(&["1 NULL"]),
+            "{state}"
+        );
+        db.close().unwrap();
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_batch_left_for_a_time_no_table_stores_is_not_read_again() {
+    use std::{cell::Cell, rc::Rc};
+    let (_dir, dsn) = copied("v042/v4_default_hidden_apart");
+    let db = Database::open(&dsn).unwrap();
+    let mut reached = Vec::new();
+    for _ in 0..2 {
+        let seen = Rc::new(Cell::new(false));
+        let set = Rc::clone(&seen);
+        stoolap::test_failpoints::after_compaction_dedup(move |_| set.set(true));
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        reached.push(seen.get());
+    }
+    assert_eq!(reached, [true, false], "the batch read at each checkpoint");
+    assert_eq!(rows(&db, "SELECT COUNT(*) FROM t"), lines(&["5"]));
+}
