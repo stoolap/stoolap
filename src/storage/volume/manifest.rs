@@ -1686,11 +1686,12 @@ impl ColumnHistory {
     }
 }
 
-/// Records the drop of `name` at `schema_version`, replacing an earlier
-/// drop of the name (a DROP, ADD, DROP sequence)
+/// Records the drop of `name` at `schema_version`, beside an earlier drop
+/// of the name (a DROP, ADD, DROP sequence): a rename between the two
+/// leaves each to end another column's name
 fn drop_into(dropped: &mut Vec<(SmartString, u64)>, name: &str, schema_version: u64) {
     let lower = SmartString::from(name.to_lowercase());
-    dropped.retain(|(name, _)| name.as_str() != lower.as_str());
+    dropped.retain(|(name, version)| (name.as_str(), *version) != (lower.as_str(), schema_version));
     dropped.push((lower, schema_version));
 }
 

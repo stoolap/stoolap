@@ -4267,8 +4267,8 @@ fn schema_events_since<'a>(
 /// column's identity began after the seal (a drop ended the identity that
 /// carried the name, or the name never reached the volume). The name is
 /// walked back through the changes since the seal, newest first: a rename
-/// into the name takes the name it had before, a drop of the name ends
-/// the walk
+/// into the name takes the name it had before, and a drop of the name or
+/// a rename away from it, after which another column took it, ends the walk
 fn source_before_changes<'a>(
     name_now: &'a str,
     events: &[(u64, usize, SchemaEvent<'a>)],
@@ -4278,6 +4278,7 @@ fn source_before_changes<'a>(
     for (_, _, event) in events {
         match event {
             SchemaEvent::Renamed { old, new } if eq_names(new, name) => name = old,
+            SchemaEvent::Renamed { old, .. } if eq_names(old, name) => return None,
             SchemaEvent::Dropped(dropped) if eq_names(dropped, name) => return None,
             _ => {}
         }
