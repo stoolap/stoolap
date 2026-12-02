@@ -4287,8 +4287,9 @@ fn source_before_changes<'a>(
 
 /// The resolution used before renames carried a version: one rename
 /// record back, the renamed column's old slot taking precedence over a
-/// column that reuses the name, and a name dropped at or after the seal
-/// resolving to nothing
+/// column that reuses the name, then the name itself, then each rename
+/// before that, newest first, until the volume holds the name. A name
+/// dropped at or after the seal resolves to nothing
 fn source_without_order(
     name_now: &str,
     volume_schema_version: u64,
@@ -4307,6 +4308,16 @@ fn source_without_order(
         .find(|(_, new)| new.as_str() == name_now)
         .and_then(|(old, _)| volume.column_index(old.as_str()))
         .or_else(|| volume.column_index(name_now))
+        .or_else(|| {
+            let mut name = name_now;
+            column_renames.iter().rev().find_map(|(old, new)| {
+                if new.as_str() != name {
+                    return None;
+                }
+                name = old.as_str();
+                volume.column_index(name)
+            })
+        })
 }
 
 /// Compute column mapping from current schema to a frozen volume.

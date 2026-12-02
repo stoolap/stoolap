@@ -35,6 +35,7 @@ mod index_replay_test;
 mod leap_second_fixture_test;
 mod migration_v037_test;
 mod new_table_index_replay_test;
+mod older_column_history_test;
 mod open_session_test;
 mod open_unreadable_volume_test;
 mod persistence_advanced_test;

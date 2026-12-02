@@ -208,6 +208,41 @@ fn try_extract_simple_value(expr: &Expression, ctx: &ExecutionContext) -> Option
     None
 }
 
+/// The value of a column's default expression, evaluated once; an error
+/// when the column's type cannot read it
+fn default_value_of(
+    expr: &Expression,
+    column: &str,
+    target_type: crate::core::DataType,
+) -> Result<Value> {
+    // Constant expression - no row context needed
+    let value = super::expression::evaluate_once(expr, None)?;
+    match value.try_coerce_to_type(target_type)? {
+        read if !value.is_null() && read.is_null() => Err(super::utils::unconvertible_default(
+            &value,
+            target_type,
+            column,
+        )),
+        read => Ok(read),
+    }
+}
+
+/// The value a stored DEFAULT text gives when no call in it can answer
+/// differently at another time; None when one can, or when it gives no value
+pub(crate) fn fixed_default_value(
+    text: &str,
+    column: &str,
+    target_type: crate::core::DataType,
+) -> Option<Value> {
+    use crate::functions::{global_registry, Volatility};
+    let expr = parse_stored_expression(text, "default", column).ok()?;
+    if super::volatility::expression_volatility(&expr, global_registry()) != Volatility::Fixed {
+        return None;
+    }
+    let value = default_value_of(&expr, column, target_type).ok()?;
+    (!value.is_null()).then_some(value)
+}
+
 /// Evaluate one default slot for a row: run the per-row program when the
 /// default is non-literal, else clone the constant template value. A value
 /// the column's type cannot read is an error, never a NULL
@@ -4102,16 +4137,7 @@ impl Executor {
         target_type: crate::core::DataType,
     ) -> Result<Value> {
         let expr = parse_stored_expression(default_expr, "default", column)?;
-        // Constant expression - no row context needed
-        let value = super::expression::evaluate_once(&expr, None)?;
-        match value.try_coerce_to_type(target_type)? {
-            read if !value.is_null() && read.is_null() => Err(super::utils::unconvertible_default(
-                &value,
-                target_type,
-                column,
-            )),
-            read => Ok(read),
-        }
+        default_value_of(&expr, column, target_type)
     }
 
     #[inline(never)]
@@ -4290,6 +4316,20 @@ mod tests {
         executor
             .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")
             .unwrap();
+    }
+
+    #[test]
+    fn a_default_text_gives_a_value_only_when_it_gives_the_same_one_every_time() {
+        let value = |text| fixed_default_value(text, "v", DataType::Integer);
+        assert_eq!(value("2 + 3"), Some(Value::Integer(5)));
+        assert_eq!(value("ABS(-4)"), Some(Value::Integer(4)));
+        for text in ["RANDOM()", "EXTRACT(YEAR FROM NOW())", "(((", "NULL", "'x'"] {
+            assert_eq!(value(text), None, "{text}");
+        }
+        assert!(
+            fixed_default_value("NOW()", "v", DataType::Timestamp).is_none(),
+            "the clock"
+        );
     }
 
     #[test]

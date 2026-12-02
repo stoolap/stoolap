@@ -110,6 +110,7 @@ pub use crate::common::deadline::{Deadline, DeadlineSite};
 #[cfg(any(test, feature = "test-failpoints"))]
 pub(crate) use aggregation::AggregatePath;
 pub use context::{clear_all_thread_local_caches, ExecutionContext};
+pub(crate) use dml::fixed_default_value;
 pub use expression::{
     CompileContext, CompileError, ExecuteContext, ExprCompiler, ExprVM, Program as ExprProgram,
 };
