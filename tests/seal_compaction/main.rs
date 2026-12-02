@@ -19,6 +19,7 @@ mod arena_slot_reuse_test;
 mod captured_version_payload_test;
 mod commit_seal_stamp_test;
 mod compaction_proportion_test;
+mod compaction_publication_ddl_test;
 mod compaction_publication_order_test;
 mod compaction_publication_visibility_test;
 mod compaction_seal_seq_test;

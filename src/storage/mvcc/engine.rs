@@ -8433,6 +8433,21 @@ impl MVCCEngine {
         Ok((!moved).then_some((boundary, written, counters)))
     }
 
+    /// Whether a compaction planned on `mgr` at `definition` may publish over
+    /// `inputs`; called under the DDL guard every table and column change takes
+    fn compaction_stands(
+        &self,
+        table_name: &str,
+        mgr: &Arc<crate::storage::volume::manifest::SegmentManager>,
+        definition: u64,
+        inputs: &[u64],
+    ) -> bool {
+        (self.segment_managers.read().get(table_name))
+            .is_some_and(|current| Arc::ptr_eq(current, mgr))
+            && mgr.definition_epoch() == definition
+            && mgr.holds_all(inputs)
+    }
+
     fn compact_volumes(&self) -> Result<()> {
         if !self
             .persistence
@@ -8839,11 +8854,13 @@ impl MVCCEngine {
                 .map(|(seg_id, _)| mgr.get_volume_mapping(*seg_id, &schema))
                 .collect();
             let store = self.version_stores.read().get(table_name).cloned();
-            // Before the rewrite is visible: a point that has not seen every
-            // tombstone it applies would need the rows they hid
-            if let Some(store) = &store {
-                store.raise_history_mark(tombstone_limit as i64 - 1);
-            }
+            // Just before the rewrite is visible: a point that has not seen
+            // every tombstone it applies would need the rows they hid
+            let raise_history_mark = || {
+                if let Some(store) = &store {
+                    store.raise_history_mark(tombstone_limit as i64 - 1);
+                }
+            };
             let unique_columns = store
                 .as_ref()
                 .map(|store| store.get_unique_non_pk_index_columns())
@@ -8941,6 +8958,10 @@ impl MVCCEngine {
             if live_refs.is_empty() {
                 // Under the DDL guard, so no seal's transfer is halfway
                 let _ddl = self.ddl_guard();
+                if !self.compaction_stands(table_name, &mgr, definition, &old_ids) {
+                    continue;
+                }
+                raise_history_mark();
                 let cleanup = mgr.open_cleanup();
                 // All rows in merged volumes are tombstoned. Remove those
                 // volumes and their tombstones, but keep unmerged volumes intact.
@@ -9310,9 +9331,9 @@ impl MVCCEngine {
             let cleanup = mgr.open_cleanup();
             loop {
                 let ddl = self.ddl_guard();
-                // Written before a change of a column's definition since:
-                // the outputs go and the old volumes stay
-                if mgr.definition_epoch() != definition {
+                // Written over a table, a column definition or inputs a change
+                // has replaced since: the outputs go and the volumes stay
+                if !self.compaction_stands(table_name, &mgr, definition, &old_ids) {
                     drop(ddl);
                     let (volumes, _, sides) = prepared.into_parts();
                     drop(sides);
@@ -9345,6 +9366,7 @@ impl MVCCEngine {
                 }
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::side_files_compared();
+                raise_history_mark();
                 // The outputs' mappings are computed against the schema current
                 // now, under the schema cache's read lock held until they are
                 // visible, as a seal's registration does: a change completing

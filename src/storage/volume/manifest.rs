@@ -4917,6 +4917,17 @@ impl SegmentManager {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
+    /// Whether the manifest still lists every one of `ids`
+    pub fn holds_all(&self, ids: &[u64]) -> bool {
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        let manifest = self.manifest.read();
+        let held = (manifest.segments.iter())
+            .filter(|m| sorted.binary_search(&m.segment_id).is_ok())
+            .count();
+        held == sorted.len()
+    }
+
     /// Remove specific segments after compaction.
     pub fn remove_segments(&self, segment_ids: &[u64]) {
         self.remove_segments_inner(segment_ids, true);
