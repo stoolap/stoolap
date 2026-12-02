@@ -27,7 +27,7 @@ Tables in Stoolap are composed of:
 
 - **Metadata** - Schema information, column definitions, and indexes
 - **Hot Buffer** - In-memory row storage for recent writes (row-major, MVCC-managed)
-- **Cold Segments (Frozen Volumes)** - Column-major storage for sealed historical data. Stores timestamps at nanosecond precision. Includes zone maps, bloom filters, dictionary encoding, CRC-32C integrity checks, and columnar aggregate pushdown (aggregates computed directly on raw typed arrays without Row/Value construction)
+- **Cold Segments (Frozen Volumes)** - Column-major storage for sealed historical data. Stores a timestamp in 8 bytes, nanoseconds from 1680 to 2254 and microseconds in the years outside. Includes zone maps, bloom filters, dictionary encoding, CRC-32C integrity checks, and columnar aggregate pushdown (aggregates computed directly on raw typed arrays without Row/Value construction)
 - **Tombstones** - Manifest-tracked markers for deleted cold rows, with per-transaction deferred application for isolation
 - **Version Store** - Tracks row versions for MVCC
 - **Indexes** - B-tree, Hash, Bitmap, HNSW, and multi-column indexes (hot data only, cold uses zone maps and bloom filters)

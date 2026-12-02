@@ -30,7 +30,7 @@ fn open(name: &str) -> Database {
          (3, TIMESTAMP '2024-01-31 10:00:00.75', 'banana'), \
          (4, TIMESTAMP '2024-01-31 10:00:00.75', '99999999999999999999 days')) AS v(id, ts, s)",
         "CREATE TABLE w (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
-        "INSERT INTO w VALUES (1, '2262-04-11 23:00:00')",
+        "INSERT INTO w VALUES (1, '9999-12-31 23:00:00')",
     ] {
         db.execute(sql, ()).unwrap();
     }
@@ -102,14 +102,17 @@ fn test_a_result_outside_the_range_is_an_error() {
         .is_err());
     assert_eq!(
         answer(&db, "SELECT ts FROM w WHERE id = 1"),
-        ts("2262-04-11 23:00:00")
+        ts("9999-12-31 23:00:00")
     );
-    for sql in [
-        "INSERT INTO w (id, ts) SELECT 9, ts + 1 FROM t WHERE id = 1",
-        "INSERT INTO w (id, ts) SELECT 9, ts FROM t WHERE id = 1",
-        "INSERT INTO w (id, ts) SELECT 9, ts FROM t WHERE id = 2",
-    ] {
-        assert!(db.execute(sql, ()).is_err(), "{sql} should fail");
+    let sql = "INSERT INTO w (id, ts) SELECT 9, ts + 1 FROM t WHERE id = 1";
+    assert!(db.execute(sql, ()).is_err(), "{sql} should fail");
+    // The last and the first day a TIMESTAMP is computed on are stored
+    for (id, at) in [(1, "9999-12-31 12:00:00.5"), (2, "0000-01-01 00:00:00")] {
+        let sql = format!("INSERT INTO w (id, ts) SELECT {id} + 10, ts FROM t WHERE id = {id}");
+        db.execute(&sql, ())
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let stored = format!("SELECT ts FROM w WHERE id = {id} + 10");
+        assert_eq!(answer(&db, &stored), ts(at), "{sql}");
     }
 }
 

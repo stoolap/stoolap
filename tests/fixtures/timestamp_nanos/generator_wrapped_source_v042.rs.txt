@@ -1,0 +1,17 @@
+//! Writes the volume file v0.4.2 makes of the row of backup_wrapped_vol:
+//! volumes/t/vol_<id>.vol of its output is the file copied beside that
+//! backup's snapshot as snapshot-<time>.vol
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let db = Database::open(&format!("file://{out}/wrapped_source?checkpoint_interval=3600")).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+        "INSERT INTO t VALUES (1, '2840-01-01')",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+}

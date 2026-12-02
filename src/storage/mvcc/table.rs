@@ -464,15 +464,21 @@ pub(crate) fn normalize_row_to_schema(mut row: Row, schema: &Schema) -> Row {
     let row_cols = row.len();
     if row_cols < schema_cols {
         for col in &schema.columns[row_cols..] {
-            match &col.default_value {
-                Some(default_val) => row.push(default_val.clone()),
-                None => row.push(Value::null(col.data_type)),
-            }
+            row.push(absent_cell(col));
         }
     } else if row_cols > schema_cols {
         row.truncate(schema_cols);
     }
     row
+}
+
+/// The value of `column` in a row written before the column was added
+#[inline]
+pub(crate) fn absent_cell(column: &crate::core::SchemaColumn) -> Value {
+    match &column.default_value {
+        Some(default_val) => default_val.clone(),
+        None => Value::null(column.data_type),
+    }
 }
 
 impl MVCCTable {
@@ -6092,20 +6098,20 @@ mod tests {
     }
 
     #[test]
-    fn an_added_column_whose_default_is_past_the_stored_range_is_refused() {
+    fn an_added_column_whose_default_no_table_stores_is_refused() {
         let version_store = Arc::new(VersionStore::new("test_table".to_string(), test_schema()));
         let txn_versions = TransactionVersionStore::new(Arc::clone(&version_store), 1);
         let mut table = MVCCTable::new(1, version_store, txn_versions);
-        let far = crate::core::parse_timestamp("9999-12-31").unwrap();
+        let far = crate::core::parse_timestamp("1453-05-29 10:00:00.1234567").unwrap();
         let added = table.create_column_with_default_value(
             "far",
             DataType::Timestamp,
             true,
-            Some("'9999-12-31'".to_string()),
+            Some("'1453-05-29 10:00:00.1234567'".to_string()),
             Some(Value::Timestamp(far)),
         );
         assert!(
-            added.is_err_and(|e| e.to_string().contains("outside the range")),
+            added.is_err_and(|e| e.to_string().contains("below a microsecond")),
             "the default was accepted"
         );
         assert_eq!(table.schema().columns.len(), 2, "the column was added");

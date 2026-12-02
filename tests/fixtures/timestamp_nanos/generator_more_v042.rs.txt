@@ -1,0 +1,100 @@
+//! Writes what v0.4.2 leaves for a later build to load without a check of
+//! its own: a backup whose TEXT cell the schema calls a TIMESTAMP, a backup
+//! with a volume file beside it that holds another time than the backup
+//! does, and two tables whose type changes it did not write
+use stoolap::Database;
+
+const SEAL: &str = "PRAGMA CHECKPOINT";
+
+fn open(out: &str, name: &str) -> Database {
+    let dsn = format!("file://{out}/{name}?checkpoint_interval=3600&compact_threshold=1000");
+    Database::open(&dsn).unwrap()
+}
+
+fn run(db: &Database, name: &str, statements: &[&str]) {
+    for sql in statements {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{name}: {sql}: {e}"));
+    }
+}
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+
+    let db = open(&out, "v4_two_tables");
+    run(
+        &db,
+        "v4_two_tables",
+        &[
+            "CREATE TABLE a (id INTEGER PRIMARY KEY, k TIMESTAMP)",
+            "INSERT INTO a VALUES (1, '2254-01-01 00:00:00.000000001'), (2, '2024-01-01')",
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, k TEXT)",
+            "INSERT INTO b VALUES (1, '2254-01-01 00:00:00.000000001'), (2, '2024-01-01')",
+            SEAL,
+            "ALTER TABLE a MODIFY COLUMN k TEXT",
+            "ALTER TABLE b MODIFY COLUMN k TIMESTAMP",
+        ],
+    );
+    db.close().unwrap();
+
+    let db = open(&out, "backup_text_now_timestamp");
+    run(
+        &db,
+        "backup_text_now_timestamp",
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT)",
+            "INSERT INTO t VALUES (1, '2254-01-01 00:00:00.000000001')",
+            "ALTER TABLE t MODIFY COLUMN k TIMESTAMP",
+            "PRAGMA SNAPSHOT",
+            "DELETE FROM t",
+            "INSERT INTO t VALUES (9, '2024-06-01')",
+            SEAL,
+        ],
+    );
+    db.close().unwrap();
+
+    // The backup is taken of the hot row, then the row is sealed: the volume
+    // writer of this release wraps 2840-01-01, which nanoseconds do not hold
+    let db = open(&out, "backup_wrapped_vol");
+    run(
+        &db,
+        "backup_wrapped_vol",
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+            "INSERT INTO t VALUES (1, '2840-01-01')",
+            "PRAGMA SNAPSHOT",
+            SEAL,
+        ],
+    );
+    for row in db.query("SELECT * FROM t", ()).unwrap() {
+        let row = row.unwrap();
+        println!("backup_wrapped_vol sealed: {:?} {:?}", row.get_value(0), row.get_value(1));
+    }
+    run(
+        &db,
+        "backup_wrapped_vol",
+        &["DELETE FROM t", "INSERT INTO t VALUES (9, '2024-06-01')", SEAL],
+    );
+    db.close().unwrap();
+
+    // What a later build's refusal of v4_text_now_timestamp tells this
+    // release to do. An UPDATE of such a row fails here with a type mismatch
+    for (name, mend) in [
+        ("v4_text_changed_back", "ALTER TABLE t MODIFY COLUMN k TEXT"),
+        ("v4_text_row_deleted", "DELETE FROM t WHERE id = 1"),
+    ] {
+        let db = open(&out, name);
+        run(
+            &db,
+            name,
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT)",
+                "INSERT INTO t VALUES (1, '2254-01-01 00:00:00.000000001'), (2, '2024-01-01')",
+                SEAL,
+                "ALTER TABLE t MODIFY COLUMN k TIMESTAMP",
+                mend,
+                SEAL,
+            ],
+        );
+        db.close().unwrap();
+    }
+}

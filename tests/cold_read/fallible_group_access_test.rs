@@ -736,7 +736,7 @@ fn valid_group_round_trip_preserves_all_column_types_and_nulls() {
                 values: vec![1.5, 0.0],
                 nulls: vec![false, true],
             },
-            ColumnData::TimestampNanos {
+            ColumnData::TimestampWords {
                 values: vec![100, 0],
                 nulls: vec![false, true],
             },

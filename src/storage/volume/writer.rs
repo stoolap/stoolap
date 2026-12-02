@@ -649,9 +649,20 @@ pub struct CompressedBlockStore {
     /// Process-unique id, the key of this store's entries in the decoded
     /// group cache
     id: usize,
+    /// TIMESTAMP columns whose blocks hold nanoseconds outside the stored
+    /// words' window: `VolumeMeta::legacy_timestamps`, decoded to words
+    legacy_timestamps: Vec<usize>,
     /// Groups decoded from this store's blocks, whatever kept them
     #[cfg(test)]
     decoded_groups: std::sync::atomic::AtomicU64,
+}
+
+/// Nanoseconds since the epoch read from a file written before the wider
+/// range, turned into the stored words the rest of the engine reads
+fn stored_words_of_nanos(words: &mut [i64]) {
+    for word in words {
+        *word = crate::core::value::timestamp_code_of_nanos(*word);
+    }
 }
 
 /// Ids for block stores; the decoded group cache keys its entries by them
@@ -789,7 +800,7 @@ impl CompressedBlockStore {
             let type_tag = match col {
                 ColumnData::Int64 { .. } => super::format::COL_INT64,
                 ColumnData::Float64 { .. } => super::format::COL_FLOAT64,
-                ColumnData::TimestampNanos { .. } => super::format::COL_TIMESTAMP,
+                ColumnData::TimestampWords { .. } => super::format::COL_TIMESTAMP,
                 ColumnData::Boolean { .. } => super::format::COL_BOOLEAN,
                 ColumnData::Dictionary { .. } => COL_DICTIONARY,
                 ColumnData::Bytes { .. } => COL_BYTES,
@@ -869,6 +880,7 @@ impl CompressedBlockStore {
             row_count,
             row_id_column: None,
             id: next_store_id(),
+            legacy_timestamps: Vec::new(),
             #[cfg(test)]
             decoded_groups: std::sync::atomic::AtomicU64::new(0),
         })
@@ -898,6 +910,7 @@ impl CompressedBlockStore {
             row_count,
             row_id_column: None,
             id: next_store_id(),
+            legacy_timestamps: Vec::new(),
             #[cfg(test)]
             decoded_groups: std::sync::atomic::AtomicU64::new(0),
         }
@@ -933,6 +946,7 @@ impl CompressedBlockStore {
             row_count,
             row_id_column: None,
             id: next_store_id(),
+            legacy_timestamps: Vec::new(),
             #[cfg(test)]
             decoded_groups: std::sync::atomic::AtomicU64::new(0),
         }
@@ -943,6 +957,33 @@ impl CompressedBlockStore {
     pub(crate) fn check_blocks(&mut self, block_crcs: Vec<Vec<u32>>) {
         if let BlockSource::File { crcs, .. } = &mut self.source {
             *crcs = Some(block_crcs);
+        }
+    }
+
+    /// Reads the blocks of `columns` as nanoseconds since the epoch and
+    /// hands out their stored words
+    pub(crate) fn read_legacy_timestamps(&mut self, columns: Vec<usize>) {
+        self.legacy_timestamps = columns;
+    }
+
+    /// The cells of group `group` of `col_idx` as its blocks hold them, not
+    /// turned into stored words: None unless they are nanoseconds
+    pub(crate) fn group_nanos(
+        &self,
+        col_idx: usize,
+        group: usize,
+    ) -> std::io::Result<Option<Vec<i64>>> {
+        if !self.legacy_timestamps.contains(&col_idx) {
+            return Ok(None);
+        }
+        let num_groups = self.column_groups(col_idx)?;
+        let mut block_buf = Vec::new();
+        let block = self.block(col_idx, group, &mut block_buf, None)?;
+        let tag = super::format::COL_TIMESTAMP;
+        let kind = DataType::Timestamp;
+        match self.decode_block(col_idx, group, block, tag, num_groups, None, kind)? {
+            ColumnData::TimestampWords { values, .. } => Ok(Some(values)),
+            _ => Ok(None),
         }
     }
 
@@ -1178,7 +1219,7 @@ impl CompressedBlockStore {
                         None,
                     )?;
                 }
-                ColumnData::TimestampNanos {
+                ColumnData::TimestampWords {
                     values: all_values,
                     nulls: all_nulls,
                 }
@@ -1356,6 +1397,27 @@ impl CompressedBlockStore {
         dict: Option<Arc<[SmartString]>>,
         ext_type: DataType,
     ) -> std::io::Result<ColumnData> {
+        let mut column =
+            self.decode_block(col_idx, gi, block, type_tag, num_groups, dict, ext_type)?;
+        if let ColumnData::TimestampWords { values, .. } = &mut column
+            && self.legacy_timestamps.contains(&col_idx)
+        {
+            stored_words_of_nanos(values);
+        }
+        Ok(column)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block(
+        &self,
+        col_idx: usize,
+        gi: usize,
+        block: &[u8],
+        type_tag: u8,
+        num_groups: usize,
+        dict: Option<Arc<[SmartString]>>,
+        ext_type: DataType,
+    ) -> std::io::Result<ColumnData> {
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::block_decoded();
         let (decomp_len, group_rows) = self.block_layout(col_idx, gi, type_tag, num_groups)?;
@@ -1398,6 +1460,48 @@ impl CompressedBlockStore {
     /// as needed but never freed between groups, eliminating per-group allocs.
     #[allow(clippy::too_many_arguments)]
     fn decompress_block_into(
+        &self,
+        col_idx: usize,
+        gi: usize,
+        block: &[u8],
+        type_tag: u8,
+        num_groups: usize,
+        lz4_buf: &mut Vec<u8>,
+        nulls_out: &mut Vec<bool>,
+        mut i64_out: Option<&mut Vec<i64>>,
+        f64_out: Option<&mut Vec<f64>>,
+        u32_out: Option<&mut Vec<u32>>,
+        bool_out: Option<&mut Vec<bool>>,
+        bytes_data_out: Option<&mut Vec<u8>>,
+        bytes_offsets_out: Option<&mut Vec<(u64, u64)>>,
+    ) -> std::io::Result<()> {
+        let from = i64_out.as_ref().map_or(0, |words| words.len());
+        self.decode_block_into(
+            col_idx,
+            gi,
+            block,
+            type_tag,
+            num_groups,
+            lz4_buf,
+            nulls_out,
+            i64_out.as_deref_mut(),
+            f64_out,
+            u32_out,
+            bool_out,
+            bytes_data_out,
+            bytes_offsets_out,
+        )?;
+        if type_tag == super::format::COL_TIMESTAMP
+            && self.legacy_timestamps.contains(&col_idx)
+            && let Some(words) = i64_out
+        {
+            stored_words_of_nanos(&mut words[from..]);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block_into(
         &self,
         col_idx: usize,
         gi: usize,
@@ -2056,6 +2160,10 @@ pub struct VolumeMeta {
     /// The identity of the V5 file the volume was written to or read from,
     /// which the manifest records and an open compares
     pub file_identity: std::sync::OnceLock<FileIdentity>,
+    /// TIMESTAMP columns whose file, written before the wider range, holds
+    /// nanoseconds that may lie outside the stored words' window: their
+    /// bloom filter and side file keys are not stored words
+    pub legacy_timestamps: Vec<usize>,
 }
 
 /// The locator section of a V5 file: its offset, its length and its CRC
@@ -2192,6 +2300,16 @@ impl VolumeBlooms {
             })
             .collect();
         Self::of(columns)
+    }
+
+    /// Lets every probe of `columns` pass: their filters hash nanoseconds
+    /// that are not the words a probe hashes
+    pub(crate) fn accept_all_in(&mut self, columns: &[usize]) {
+        for &column in columns {
+            if let Some(slot) = self.columns.get_mut(column) {
+                *slot = BloomSlot::Resident(super::column::ColumnBloomFilter::accept_all());
+            }
+        }
     }
 
     /// The same filters, those in the file not yet read: what an idle
@@ -2335,6 +2453,16 @@ impl VolumeMeta {
     #[inline]
     pub fn group_shift(&self) -> u32 {
         self.group_rows.trailing_zeros()
+    }
+
+    /// Whether every stored word of TIMESTAMP column `col` is nanoseconds
+    /// since the epoch, which arithmetic on a word needs
+    pub(crate) fn words_are_nanos(&self, col: usize) -> bool {
+        let far = self
+            .zone_maps
+            .get(col)
+            .is_some_and(ZoneMap::has_far_timestamp);
+        !far && !self.legacy_timestamps.contains(&col)
     }
 
     /// The cell at `row_idx` of `col_idx` from the row ids, when that is
@@ -2709,7 +2837,7 @@ impl Accumulators {
                 values: &self.float_cols[idx],
                 nulls,
             },
-            StorageKind::Timestamp(idx) => TypedCells::TimestampNanos {
+            StorageKind::Timestamp(idx) => TypedCells::TimestampWords {
                 values: &self.ts_cols[idx],
                 nulls,
             },
@@ -2741,7 +2869,9 @@ pub enum TypedCells<'a> {
         values: &'a [f64],
         nulls: &'a [bool],
     },
-    TimestampNanos {
+    /// Stored words, as `core::value::timestamp_code` gives them: not
+    /// nanoseconds outside 1680-01-01 to 2254-01-01
+    TimestampWords {
         values: &'a [i64],
         nulls: &'a [bool],
     },
@@ -2765,7 +2895,7 @@ impl<'a> TypedCells<'a> {
         match self {
             TypedCells::Int64 { nulls, .. }
             | TypedCells::Float64 { nulls, .. }
-            | TypedCells::TimestampNanos { nulls, .. }
+            | TypedCells::TimestampWords { nulls, .. }
             | TypedCells::Boolean { nulls, .. }
             | TypedCells::Dictionary { nulls, .. }
             | TypedCells::Bytes { nulls, .. } => nulls.len(),
@@ -2780,7 +2910,7 @@ impl<'a> TypedCells<'a> {
         match self {
             TypedCells::Int64 { nulls, .. }
             | TypedCells::Float64 { nulls, .. }
-            | TypedCells::TimestampNanos { nulls, .. }
+            | TypedCells::TimestampWords { nulls, .. }
             | TypedCells::Boolean { nulls, .. }
             | TypedCells::Dictionary { nulls, .. }
             | TypedCells::Bytes { nulls, .. } => nulls,
@@ -2799,7 +2929,7 @@ impl<'a> TypedCells<'a> {
                 values: &values[range.clone()],
                 nulls: &nulls[range],
             },
-            TypedCells::TimestampNanos { values, nulls } => TypedCells::TimestampNanos {
+            TypedCells::TimestampWords { values, nulls } => TypedCells::TimestampWords {
                 values: &values[range.clone()],
                 nulls: &nulls[range],
             },
@@ -2910,7 +3040,7 @@ fn group_zone_map(
                 (Value::Null(DataType::Float), Value::Null(DataType::Float))
             }
         }
-        TypedCells::TimestampNanos { values, nulls } => {
+        TypedCells::TimestampWords { values, nulls } => {
             let (mut lo, mut hi, mut seen) = (i64::MAX, i64::MIN, false);
             for (&v, &is_null) in values.iter().zip(*nulls) {
                 if is_null {
@@ -3272,10 +3402,10 @@ impl VolumeBuilder {
                         }
                     }
                 }
-                TypedCells::TimestampNanos { values, nulls } => {
+                TypedCells::TimestampWords { values, nulls } => {
                     for (&v, &null) in values.iter().zip(nulls) {
                         if !null {
-                            bloom.add_timestamp_nanos(v);
+                            bloom.add_timestamp_word(v);
                         }
                     }
                 }
@@ -3379,6 +3509,7 @@ impl VolumeBuilder {
             row_groups,
             group_rows,
             file_identity: std::sync::OnceLock::new(),
+            legacy_timestamps: Vec::new(),
         };
         Ok((meta, bloom_filters, std::mem::take(&mut self.dict_tables)))
     }
@@ -3449,7 +3580,7 @@ impl VolumeBuilder {
                 (self.col_storage[col_idx], cells),
                 (StorageKind::Int64(_), TypedCells::Int64 { .. })
                     | (StorageKind::Float64(_), TypedCells::Float64 { .. })
-                    | (StorageKind::Timestamp(_), TypedCells::TimestampNanos { .. })
+                    | (StorageKind::Timestamp(_), TypedCells::TimestampWords { .. })
                     | (StorageKind::Boolean(_), TypedCells::Boolean { .. })
                     | (StorageKind::Dictionary(_), TypedCells::Dictionary { .. })
                     | (StorageKind::Bytes(..), TypedCells::Bytes { .. })
@@ -3465,7 +3596,7 @@ impl VolumeBuilder {
                 (StorageKind::Int64(idx), TypedCells::Int64 { values, nulls }) => {
                     self.append_i64_cells(col_idx, idx, false, values, nulls)
                 }
-                (StorageKind::Timestamp(idx), TypedCells::TimestampNanos { values, nulls }) => {
+                (StorageKind::Timestamp(idx), TypedCells::TimestampWords { values, nulls }) => {
                     self.append_i64_cells(col_idx, idx, true, values, nulls)
                 }
                 (StorageKind::Float64(idx), TypedCells::Float64 { values, nulls }) => {
@@ -3728,8 +3859,8 @@ impl VolumeBuilder {
     /// Add a row to the volume.
     pub fn add_row(&mut self, row_id: i64, row: &Row) {
         // A value written before its column changed type is stored as its
-        // cast to the column's type; a TIMESTAMP outside the range has no
-        // nanoseconds to store and refuses the row before any column takes it
+        // cast to the column's type; a TIMESTAMP no table stores refuses the
+        // row before any column takes it
         if !row
             .as_slice()
             .iter()
@@ -3741,11 +3872,15 @@ impl VolumeBuilder {
                 _ => stored_as(kind, value),
             })
         {
+            // One rule with the checks that run before a load or a restore writes
             let cast = self.cast_row(row);
-            let unstorable = cast.iter().find_map(|value| match value {
-                Value::Timestamp(t) if !crate::core::value::timestamp_fits(t) => Some(*t),
-                _ => None,
-            });
+            let unstorable = cast
+                .iter()
+                .zip(&self.col_storage)
+                .find_map(|(value, kind)| {
+                    let stamp = matches!(kind, StorageKind::Timestamp(_));
+                    stamp.then(|| crate::core::value::unstored_timestamp(value))?
+                });
             if let Some(Err(e)) = unstorable.map(crate::core::value::timestamp_in_range) {
                 self.refused
                     .get_or_insert_with(|| Error::internal(format!("row {row_id}: {e}")));
@@ -3941,7 +4076,7 @@ impl VolumeBuilder {
                     values: std::mem::take(&mut self.acc.float_cols[idx]),
                     nulls,
                 },
-                StorageKind::Timestamp(idx) => ColumnData::TimestampNanos {
+                StorageKind::Timestamp(idx) => ColumnData::TimestampWords {
                     values: std::mem::take(&mut self.acc.ts_cols[idx]),
                     nulls,
                 },
@@ -3993,8 +4128,8 @@ impl VolumeBuilder {
                         super::column::ColumnData::Float64 { values, .. } => {
                             bf.add_f64(values[i]);
                         }
-                        super::column::ColumnData::TimestampNanos { values, .. } => {
-                            bf.add_timestamp_nanos(values[i]);
+                        super::column::ColumnData::TimestampWords { values, .. } => {
+                            bf.add_timestamp_word(values[i]);
                         }
                         super::column::ColumnData::Boolean { values, .. } => {
                             bf.add_bool(values[i]);
@@ -4045,6 +4180,7 @@ impl VolumeBuilder {
                 row_groups,
                 group_rows: super::column::ROW_GROUP_SIZE,
                 file_identity: std::sync::OnceLock::new(),
+                legacy_timestamps: Vec::new(),
             }),
             blooms: Arc::new(VolumeBlooms::resident(bloom_filters)),
             unique_indices: Arc::new(UniqueIndexes::new(crate::common::KeyMap::default())),
@@ -5015,6 +5151,37 @@ impl FrozenVolume {
 mod tests {
     use super::*;
     use crate::core::SchemaBuilder;
+
+    #[test]
+    fn a_far_time_appended_as_its_word_reads_as_the_row_path_writes_it() {
+        let schema = SchemaBuilder::new("t")
+            .column("id", DataType::Integer, false, true)
+            .column("ts", DataType::Timestamp, true, false)
+            .build();
+        let t = crate::core::parse_timestamp("2254-01-01 00:00:00.000001").unwrap();
+        let row = Row::from_values(vec![Value::Integer(1), Value::Timestamp(t)]);
+        let mut by_row = VolumeBuilder::new(&schema);
+        by_row.add_row(1, &row);
+        let word = crate::core::value::timestamp_code(&t).unwrap();
+        let mut by_word = VolumeBuilder::new(&schema);
+        let cells = [
+            TypedCells::Int64 {
+                values: &[1],
+                nulls: &[false],
+            },
+            TypedCells::TimestampWords {
+                values: &[word],
+                nulls: &[false],
+            },
+        ];
+        by_word.append_typed(&[1], &cells).unwrap();
+        let hash = super::super::column::ColumnBloomFilter::hash_value_static(&row[1]);
+        for builder in [by_row, by_word] {
+            let volume = builder.finish().unwrap();
+            assert_eq!(volume.get_row(0).unwrap(), row);
+            assert!(volume.blooms.might_contain_hash(1, hash).unwrap());
+        }
+    }
 
     fn test_schema() -> Schema {
         SchemaBuilder::new("test")

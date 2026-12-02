@@ -1504,6 +1504,17 @@ impl DiskVersionStore {
             }
         }
 
+        // Run under the checkpoint lock, which a restore holds until its files go: any left are a stopped one's
+        if let Ok(entries) = fs::read_dir(&snapshot_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("snapshot-") && name.contains(".restore.") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
         // Clean up HNSW graph files not matching any surviving snapshot.
         // New format: hnsw_{name}-{timestamp}.bin — keep only if timestamp matches a survivor.
         // Legacy format: hnsw_{name}.bin — always remove (orphaned from pre-timestamp code).
@@ -1532,6 +1543,24 @@ mod tests {
     use super::*;
     use crate::core::{Row, Value};
     use tempfile::tempdir;
+
+    #[test]
+    fn a_rotation_takes_every_file_a_stopped_restore_left() {
+        let dir = tempdir().unwrap();
+        let store = DiskVersionStore::new(dir.path(), "t").unwrap();
+        let table_dir = store.snapshot_dir();
+        for name in [
+            "snapshot-20240101-000000.000.bin",
+            "snapshot-20240101-000000.000.restore.vol",
+            "snapshot-20240101-000000.000.restore.vol.promoted",
+            "snapshot-20231231-000000.000.restore.blocks.tmp",
+        ] {
+            fs::write(table_dir.join(name), b"not a snapshot").unwrap();
+        }
+        store.cleanup_old_snapshots(1).unwrap();
+        let left: Vec<_> = fs::read_dir(&table_dir).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
 
     fn create_test_schema() -> Schema {
         Schema::new(
