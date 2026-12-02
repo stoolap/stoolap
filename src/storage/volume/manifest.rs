@@ -5003,9 +5003,18 @@ impl SegmentManager {
     /// anything changes: a preparation the segments moved under since (a
     /// seal, a column change, a reload or an eviction) is handed back
     /// untouched, and the caller prepares again outside its locks
-    /// (`into_parts`). `before_visible` runs once the replacement is decided
-    /// and mapped, under those locks, just before the change is made.
+    /// (`into_parts`).
     pub fn commit_replacement(
+        &self,
+        replacement: PreparedReplacement,
+        schema: Option<&crate::core::Schema>,
+    ) -> crate::core::Result<std::result::Result<(), Box<PreparedReplacement>>> {
+        self.commit_replacement_with(replacement, schema, || {})
+    }
+
+    /// `commit_replacement`, running `before_visible` once the replacement
+    /// is decided and mapped, under those locks, just before the change is made
+    pub(crate) fn commit_replacement_with(
         &self,
         replacement: PreparedReplacement,
         schema: Option<&crate::core::Schema>,
@@ -6958,7 +6967,7 @@ mod tests {
         mgr.register_segment(4, volume_of(&d), meta_for_ids(4, &d), None)
             .unwrap();
         let ran = std::cell::Cell::new(0);
-        let Ok(Err(stale)) = mgr.commit_replacement(prepared, None, || ran.set(ran.get() + 1))
+        let Ok(Err(stale)) = mgr.commit_replacement_with(prepared, None, || ran.set(ran.get() + 1))
         else {
             panic!("a preparation a seal moved under is handed back");
         };
@@ -6966,7 +6975,7 @@ mod tests {
         let (volumes, ids, sides) = (*stale).into_parts();
         let prepared = mgr.prepare_replacement(volumes, &ids, sides);
         assert!(mgr
-            .commit_replacement(prepared, None, || ran.set(ran.get() + 1))
+            .commit_replacement_with(prepared, None, || ran.set(ran.get() + 1))
             .is_ok_and(|done| done.is_ok()));
         assert_eq!(ran.get(), 1, "ran once for the published replacement");
     }

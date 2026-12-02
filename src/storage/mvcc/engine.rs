@@ -8471,7 +8471,10 @@ impl MVCCEngine {
         };
         let compact_threshold = compact_threshold.max(2);
 
-        let tables_to_compact: Vec<String> = {
+        let tables_to_compact: Vec<(
+            String,
+            Arc<crate::storage::volume::manifest::SegmentManager>,
+        )> = {
             let mgrs = self.segment_managers.read();
             mgrs.iter()
                 .filter(|(_, mgr)| {
@@ -8515,22 +8518,28 @@ impl MVCCEngine {
                     }
                     false
                 })
-                .map(|(name, _)| name.clone())
+                .map(|(name, mgr)| (name.clone(), Arc::clone(mgr)))
                 .collect()
         };
 
         if tables_to_compact.is_empty() {
             return Ok(());
         }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::compaction_candidates_chosen();
 
-        'tables: for table_name in &tables_to_compact {
+        'tables: for (table_name, chosen) in &tables_to_compact {
             // The manager, schema and store of one table, under the DDL guard
             // a rename takes; the publication checks the name still binds them
             let (mgr, generation, definition, recluster_request, schema, schema_version, store) = {
                 let _ddl = self.ddl_guard();
-                let Some(mgr) = self.segment_managers.read().get(table_name).cloned() else {
+                // The name may since bind a manager the filter above never judged
+                let mgr = Arc::clone(chosen);
+                if !(self.segment_managers.read().get(table_name))
+                    .is_some_and(|current| Arc::ptr_eq(current, &mgr))
+                {
                     continue;
-                };
+                }
                 let generation = mgr.schema_generation();
                 if generation & 1 != 0 {
                     continue;
@@ -9379,7 +9388,7 @@ impl MVCCEngine {
                 // during the rewrite is then either before this publication,
                 // and its propagation covers the outputs, or after it
                 let schemas = self.schemas.read();
-                let outcome = mgr.commit_replacement(
+                let outcome = mgr.commit_replacement_with(
                     prepared,
                     schemas.get(table_name).map(|s| &**s),
                     raise_history_mark,

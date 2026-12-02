@@ -20,6 +20,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::test_failpoints as fp;
 use stoolap::Database;
 
@@ -68,6 +69,20 @@ fn checkpoint_with_ddl_at_outputs(db: &Database, ddl: &'static [&'static str]) -
     fp::after_compaction_outputs_built(|| {});
     fp::after_compaction_published(|| {});
     (ran.get(), published.get())
+}
+
+/// The database files as they stand, as a crash would leave them
+fn crash_image(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            crash_image(&entry.path(), &target);
+        } else if entry.file_name() != "db.lock" {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 fn rows(db: &Database, sql: &str) -> Vec<String> {
@@ -282,19 +297,23 @@ fn a_rename_through_the_engine_waits_for_the_publication() {
         db.execute(sql, ()).unwrap();
     }
     let (other, published) = (db.clone(), Rc::new(Cell::new(false)));
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
     let renames = Rc::new(Cell::new(None));
-    let slot = Rc::clone(&renames);
+    let first = Rc::new(Cell::new(""));
+    let (slot, seen) = (Rc::clone(&renames), Rc::clone(&first));
     // Armed from the compaction's own hook: a seal compares side files too
     fp::after_compaction_outputs_built(move || {
         fp::after_side_files_compared(move || {
+            let (reached, settled) = std::sync::mpsc::channel();
             let thread = std::thread::spawn(move || {
+                let waits = reached.clone();
+                fp::on_ddl_guard_waiting(move || {
+                    let _ = waits.send("waits");
+                });
                 other.engine().rename_table("t", "u").unwrap();
                 other.engine().rename_table("spare", "t").unwrap();
-                let _ = done_tx.send(());
+                let _ = reached.send("landed");
             });
-            // Under the DDL guard the renames wait; without it they land here
-            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+            seen.set(settled.recv().unwrap());
             slot.set(Some(thread));
         });
     });
@@ -309,6 +328,7 @@ fn a_rename_through_the_engine_waits_for_the_publication() {
         .expect("no publication compared its side files")
         .join()
         .unwrap();
+    assert_eq!(first.get(), "waits", "the renames inside the publication");
     assert!(published.get(), "the compaction did not publish");
     assert_eq!(
         rows(&db, "SELECT id, v FROM u ORDER BY id"),
@@ -346,6 +366,62 @@ fn a_column_added_or_added_again_maps_the_outputs_by_the_schema_at_publication()
         expected,
         "reopened"
     );
+}
+
+#[test]
+fn a_table_missing_a_volume_renamed_onto_a_chosen_name_is_not_planned() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, image) = (dir.path().join("source"), dir.path().join("db"));
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600&compact_threshold=1000",
+        source.display()
+    ))
+    .unwrap();
+    db.execute("CREATE TABLE m (id INTEGER PRIMARY KEY, w INTEGER)", ())
+        .unwrap();
+    db.execute("INSERT INTO m VALUES (1, 1), (2, 2), (3, 3)", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let m_dir = table_dir_named(&source.join("volumes"), "m").unwrap();
+    let first: Vec<_> = (std::fs::read_dir(&m_dir).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "vol"))
+        .collect();
+    assert_eq!(first.len(), 1, "one volume of m");
+    let first = image.join(first[0].strip_prefix(&source).unwrap());
+    for sql in [
+        "INSERT INTO m VALUES (4, 4), (5, 5), (6, 6)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO m VALUES (7, 7), (8, 8), (9, 9)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    two_volumes(&db);
+    db.execute("DELETE FROM m WHERE id = 1", ()).unwrap();
+    // Taken before this checkpoint compacts m, which keeps its tombstone
+    let (from, to) = (source.clone(), image.clone());
+    fp::after_checkpoint_manifests_persisted(move || crash_image(&from, &to));
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.close().unwrap();
+    std::fs::remove_file(&first).unwrap();
+
+    let (db, _dsn) = opened(&dir);
+    let (other, planned) = (db.clone(), Rc::new(Cell::new(false)));
+    fp::after_compaction_candidates_chosen(move || {
+        std::thread::spawn(move || {
+            other.engine().rename_table("t", "park").unwrap();
+            other.engine().rename_table("m", "t").unwrap();
+        })
+        .join()
+        .unwrap();
+    });
+    let p = Rc::clone(&planned);
+    fp::after_compaction_planned(move || p.set(true));
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    fp::after_compaction_candidates_chosen(|| {});
+    fp::after_compaction_planned(|| {});
+    assert!(!planned.get(), "a rewrite planned on m, missing a volume");
 }
 
 #[test]
