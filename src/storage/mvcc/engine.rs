@@ -7533,8 +7533,8 @@ impl MVCCEngine {
     /// Gives every table created before ids an id, written into its manifest
     /// where it lies, when the log may be cut and each one's manifest holds
     /// the boundary `from_lsn` the open replayed from; whether any took one.
-    /// A directory that lists a volume and has no table, or has a table, no
-    /// manifest and any file but an unfinished manifest, leaves all as it is
+    /// A directory that holds a volume file and has no table, or has a table,
+    /// no manifest and any file but an unfinished manifest, leaves all as it is
     fn give_older_tables_ids(&self, pm: &PersistenceManager, from_lsn: u64) -> Result<bool> {
         if !self.may_cut() {
             return Ok(false);
@@ -7546,7 +7546,12 @@ impl MVCCEngine {
             let mgrs = self.segment_managers.read();
             for (name, mgr) in mgrs.iter().filter(|(_, mgr)| mgr.table_id().is_none()) {
                 if !stores.contains_key(name.as_str()) {
-                    if !mgr.manifest().segments.is_empty() {
+                    // What its manifest lists does not count: a dropped
+                    // table's can list volumes that went with the table
+                    let holds_rows = mgr.table_dir().is_some_and(|dir| {
+                        !crate::storage::volume::io::list_volumes(&dir).is_empty()
+                    });
+                    if holds_rows {
                         return Ok(false);
                     }
                     continue;

@@ -211,6 +211,37 @@ fn a_directory_with_volumes_that_no_table_names_keeps_every_table_by_name() {
 }
 
 #[test]
+fn a_directory_no_table_names_whose_manifest_lists_volumes_that_are_gone_stops_no_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    fixture("closed_by_v0_5_1", &db_dir);
+    let left = db_dir.join("volumes/left");
+    crash_image(&db_dir.join("volumes/s"), &left);
+    for entry in std::fs::read_dir(&left).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|name| name != "manifest.bin") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    let dirs = table_dirs(&db_dir);
+    assert_eq!(dirs.len(), 3, "{dirs:?}");
+    assert_eq!(
+        dirs.iter().filter(|dir| is_id(dir)).count(),
+        2,
+        "the tables beside a manifest that lists volumes no longer there: {dirs:?}"
+    );
+    assert!(dirs.contains(&"left".to_string()), "{dirs:?}");
+    assert_closed_fixture(&db, "beside a manifest without its volumes");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert_eq!(table_dirs(&db_dir), dirs);
+    assert_closed_fixture(&db, "at the second open");
+}
+
+#[test]
 fn a_database_from_before_volumes_moves_at_its_second_open() {
     let dir = tempfile::tempdir().unwrap();
     let db_dir = dir.path().join("db");
