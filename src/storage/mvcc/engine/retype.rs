@@ -149,7 +149,7 @@ pub(super) fn change_column_type(shared: &Shared<'_>, change: &ColumnTypeChange<
         segment_manager(shared, name.as_ref())?
     };
     let cold = match (&mgr, retyped) {
-        (Some(mgr), true) => prepare_cold(shared, &store, mgr, name.as_ref(), &next, false)?,
+        (Some(mgr), true) => prepare_cold(shared, &store, mgr, name.as_ref(), &next)?,
         _ => ColdCast::default(),
     };
     #[cfg(feature = "test-failpoints")]
@@ -221,85 +221,27 @@ pub(super) fn change_column_type(shared: &Shared<'_>, change: &ColumnTypeChange<
     Ok(())
 }
 
-/// Brings `table` to the form this build holds it in, once its rows are
-/// loaded: volumes holding a column in another type, or a TIMESTAMP in an
-/// older build's nanoseconds, are rewritten, and hot rows take that build's
-/// times as a table now stores them. The table is validated as it will
-/// stand first; a violation is an error with every source file kept
-pub(super) fn repair_retyped_volumes(
-    shared: &Shared<'_>,
-    table: &str,
-    older_defaults: &[usize],
-) -> Result<()> {
-    let Some(store) = shared.version_stores.read().get(table).cloned() else {
+/// Rewrites, once the log is replayed, the volumes of `table` that hold a
+/// column in another type than its schema's (left by a build before the
+/// change rewrote them): the table validated in the schema's types, then
+/// the manifest written, then the sources retired. A violation fails the
+/// open with the table's source files kept
+pub(super) fn repair_retyped_volumes(shared: &Shared<'_>, table: &str) -> Result<()> {
+    let store = shared.version_stores.read().get(table).cloned();
+    let (Some(store), Some(mgr)) = (store, segment_manager(shared, table)?) else {
         return Ok(());
     };
-    let mgr = segment_manager(shared, table)?.filter(|mgr| mgr.has_segments());
+    if !mgr.has_segments() {
+        return Ok(());
+    }
     let schema = store.schema();
-    let cold = match &mgr {
-        Some(mgr) => prepare_cold(shared, &store, mgr, table, &schema, true)?,
-        None => ColdCast::default(),
-    };
-    let hot = store.older_timestamp_columns();
-    // The TIMESTAMP columns a value of which this changes
-    let mut older = cold.older.clone();
-    older.extend(hot.iter().chain(older_defaults));
-    if cold.rewrites.is_empty() && older.is_empty() {
+    let cold = prepare_cold(shared, &store, &mgr, table, &schema)?;
+    if cold.rewrites.is_empty() {
         return Ok(());
     }
-    let refused = |cold: ColdCast, error: Error| {
-        cold.discard();
-        Error::internal(format!(
-            "table '{table}' cannot open: its rows, read as this version stores them, \
-             violate a constraint: {error}"
-        ))
-    };
-    let judges = match crate::executor::dml::compile_check_programs(&schema) {
-        Ok(checks) => crate::executor::dml::checks_reading(checks, |at| older.contains(&at)),
-        Err(error) => return Err(refused(cold, error)),
-    };
-    let vm = std::cell::RefCell::new(crate::executor::expression::ExprVM::new());
-    let judge = |row: &Row| {
-        judges
-            .iter()
-            .try_for_each(|check| crate::executor::dml::run_check(&mut vm.borrow_mut(), check, row))
-    };
-    // The hot rows are cast with the table closed, as a column change casts them
-    let cast = match hot.is_empty() {
-        true => Ok((None, store.current_heads())),
-        false => close_and_settle(
-            shared.version_stores,
-            shared.segment_managers,
-            shared.persistence,
-            shared.registry,
-            table,
-        )
-        .and_then(|closed| {
-            let cast = store.prepare_sealed_timestamps(&hot, CompactArc::clone(&schema))?;
-            Ok((Some(closed), cast))
-        }),
-    };
-    let (closed, cast) = match cast {
-        Ok(cast) => cast,
-        Err(error) => return Err(refused(cold, error)),
-    };
-    let mut columns = cold.columns.clone();
-    for &column in &older {
-        if !columns.contains(&column) {
-            columns.push(column);
-        }
-    }
-    // One pass judges every row by the CHECKs that read a changed column
-    let mut judged = judges.is_empty();
-    for &column in &columns {
+    let heads = store.current_heads();
+    for &column in &cold.columns {
         let definition = &schema.columns[column];
-        let judging = !judged && older.contains(&column);
-        judged |= judging;
-        // A time's new form breaks no rule but a key's or a CHECK's
-        let keyed = !UniqueKeys::new(&store, column).indexes.is_empty();
-        if !cold.columns.contains(&column) && !judging && !keyed {
-            continue;
-        }
         let change = ColumnTypeChange {
             table,
             column: &definition.name,
@@ -308,12 +250,12 @@ pub(super) fn repair_retyped_volumes(
             vector_dimensions: definition.vector_dimensions,
             default: None,
             check: None,
-            judge: judging.then_some(&judge as _),
+            judge: None,
         };
         let checked = validate(
             &store,
-            &cast,
-            mgr.as_deref(),
+            &heads,
+            Some(&mgr),
             &cold,
             &schema,
             column,
@@ -322,17 +264,116 @@ pub(super) fn repair_retyped_volumes(
             false,
         );
         if let Err(error) = checked {
-            return Err(refused(cold, error));
+            cold.discard();
+            return Err(Error::internal(format!(
+                "table '{table}' cannot open: its volumes, read in the schema's types, \
+                 violate a constraint: {error}"
+            )));
         }
     }
-    if !hot.is_empty() {
-        store.publish_cast(cast);
+    cold.publish(&mgr, &schema)
+}
+
+/// Refuses `table` when a live row holds a TIMESTAMP an older build stored
+/// that no table of this build does: a hot row the log replayed, a cell of
+/// a volume holding the column in that build's nanoseconds, or the default
+/// a volume reads for a column added after it. It reads and changes nothing
+pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Result<()> {
+    use crate::core::value::{timestamp_fits, timestamp_in_range, timestamp_nanos_fit};
+    use crate::storage::volume::writer::ColSource;
+    let Some(store) = shared.version_stores.read().get(table).cloned() else {
+        return Ok(());
+    };
+    let schema = store.schema();
+    let refused = |row_id: i64, column: usize, t: chrono::DateTime<chrono::Utc>| {
+        let column = schema.columns[column].name.as_str();
+        let why = timestamp_in_range(t).err().map(|e| e.to_string());
+        // Nanoseconds hold the time, so the build that wrote it can round it
+        let round = t.timestamp_nanos_opt().map(|_| {
+            format!(
+                ", as in UPDATE {table} SET {column} = TIME_TRUNC('1us', {column}) \
+                 WHERE {column} < '1680-01-01' OR {column} >= '2254-01-01'"
+            )
+        });
+        Error::internal(format!(
+            "table '{table}' cannot open: row {row_id} holds in column '{column}' a time an \
+             earlier version stored and this version does not ({}). This version changes no \
+             such value: open the database with the version that wrote it and give the column \
+             times this version stores{}",
+            why.unwrap_or_default(),
+            round.unwrap_or_default()
+        ))
+    };
+    if let Some((row_id, column, t)) = store.unstored_timestamp() {
+        return Err(refused(row_id, column, t));
     }
-    drop(closed);
-    match &mgr {
-        Some(mgr) => cold.publish(mgr, &schema),
-        None => Ok(()),
+    let Some(mgr) = segment_manager(shared, table)?.filter(|mgr| mgr.has_segments()) else {
+        return Ok(());
+    };
+    // Only a volume in the older form, or a default no table stores, is read for
+    let default = |column: &crate::core::SchemaColumn| matches!(&column.default_value, Some(Value::Timestamp(t)) if !timestamp_fits(t));
+    let mut older = schema.columns.iter().any(default);
+    for &seg_id in &mgr.cold_snapshot().seg_ids {
+        older |= mgr
+            .ensure_volume(seg_id)?
+            .is_some_and(|volume| !volume.meta.legacy_timestamps.is_empty());
     }
+    if !older {
+        return Ok(());
+    }
+    let stamps: Vec<usize> = (0..schema.columns.len())
+        .filter(|&at| schema.columns[at].data_type == DataType::Timestamp)
+        .collect();
+    // The groups read of the volume being walked, as (column, group, nanoseconds)
+    let mut groups: Vec<(usize, usize, Vec<i64>)> = Vec::new();
+    let mut walked: Option<Arc<FrozenVolume>> = None;
+    let heads = store.current_heads();
+    let cold = ColdCast {
+        unrepaired: true,
+        ..ColdCast::default()
+    };
+    each_sealed_position(&heads, &mgr, &cold, &schema, |input, i, row_id| {
+        let (volume, mapping, ..) = input;
+        if !walked
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, volume))
+        {
+            walked = Some(Arc::clone(volume));
+            groups.clear();
+        }
+        for &column in &stamps {
+            let physical = match mapping.sources.get(column) {
+                _ if mapping.is_identity => column,
+                Some(ColSource::Volume(physical)) => *physical,
+                Some(ColSource::Default(Value::Timestamp(t))) if !timestamp_fits(t) => {
+                    return Err(refused(row_id, column, *t));
+                }
+                _ => continue,
+            };
+            if volume.meta.column_types.get(physical) != Some(&DataType::Timestamp) {
+                continue;
+            }
+            let group = i >> volume.meta.group_shift();
+            if !groups.iter().any(|(c, g, _)| (*c, *g) == (physical, group)) {
+                let read = match volume.columns.compressed_store() {
+                    Some(blocks) => blocks.group_nanos(physical, group)?,
+                    None => None,
+                };
+                groups.push((physical, group, read.unwrap_or_default()));
+            }
+            let nanos = groups
+                .iter()
+                .find(|(c, g, _)| (*c, *g) == (physical, group))
+                .and_then(|(_, _, cells)| cells.get(i - group * volume.meta.group_rows));
+            if let Some(&nanos) = nanos
+                && !timestamp_nanos_fit(nanos)
+            {
+                let t = chrono::DateTime::from_timestamp_nanos(nanos);
+                return Err(refused(row_id, column, t));
+            }
+        }
+        Ok(())
+    })
 }
 
 /// The change's log record, synced whatever the sync mode: the change is
@@ -456,27 +497,21 @@ struct Rewrite {
     /// The copies whose cast TIMESTAMP no volume stores, written NULL, by
     /// row id: an error for a copy with authority
     nulled: Vec<(i64, chrono::DateTime<chrono::Utc>)>,
-    /// A cast gave an older build's time the form a table now stores
-    changed_older_time: bool,
 }
-
-/// A volume's columns held in another type, its TIMESTAMP columns a time of
-/// which the rewrite changed, and the rewrite
-type Rewritten = (Vec<usize>, Vec<usize>, Rewrite);
 
 /// The volumes of a table that hold the changed column in another type,
 /// each rewritten aside, with the history their mappings are read through
 #[derive(Default)]
 struct ColdCast {
     rewrites: Vec<Rewrite>,
-    /// The schema positions some volume held in another type, or as a
-    /// TIMESTAMP in an older build's nanoseconds
+    /// The schema positions some volume held in another type
     columns: Vec<usize>,
-    /// Of those, the TIMESTAMP columns a rewrite changed a time of
-    older: Vec<usize>,
     dropped: Vec<(SmartString, u64)>,
     renames: Vec<(SmartString, SmartString)>,
     schema_version: u64,
+    /// Nothing is rewritten yet: a volume is read by the mapping a rewrite
+    /// reads it by, which takes a column held in another type
+    unrepaired: bool,
 }
 
 impl ColdCast {
@@ -532,15 +567,13 @@ impl ColdCast {
 }
 
 /// Rewrites, aside, every volume of `mgr` that holds a column of `schema` in
-/// another type, or as a TIMESTAMP in an older build's nanoseconds. `repair`
-/// says the casts finish what an older build left (`Transfer::finish_older_casts`)
+/// another type
 fn prepare_cold(
     shared: &Shared<'_>,
     store: &VersionStore,
     mgr: &SegmentManager,
     table: &str,
     schema: &Schema,
-    repair: bool,
 ) -> Result<ColdCast> {
     let Some(pm) = shared.persistence.as_ref() else {
         return Ok(ColdCast::default());
@@ -559,10 +592,10 @@ fn prepare_cold(
     let mut cold = ColdCast {
         rewrites: Vec::new(),
         columns: Vec::new(),
-        older: Vec::new(),
         dropped,
         renames,
         schema_version: shared.ddl.schema_epoch.load(Ordering::Acquire),
+        unrepaired: false,
     };
     let unique: Vec<Vec<usize>> = store
         .get_unique_non_pk_index_columns()
@@ -600,7 +633,7 @@ fn prepare_cold(
         let Some(segment) = snapshot.segs.get(&seg_id) else {
             continue;
         };
-        let rewritten = (|| -> Result<Option<Rewritten>> {
+        let rewritten = (|| -> Result<Option<(Vec<usize>, Rewrite)>> {
             #[cfg(feature = "test-failpoints")]
             if crate::test_failpoints::retype_read_fails() {
                 return Err(Error::internal("failpoint: volume read failed"));
@@ -608,14 +641,14 @@ fn prepare_cold(
             let Some(source) = mgr.ensure_volume(seg_id)? else {
                 return Ok(None);
             };
-            let (retyped, mut older) = writer::retyped_columns(
+            let retyped = writer::retyped_columns(
                 schema,
                 &source,
                 &cold.dropped,
                 segment.schema_version,
                 &cold.renames,
             )?;
-            if retyped.is_empty() && older.is_empty() {
+            if retyped.is_empty() {
                 return Ok(None);
             }
             if unversioned {
@@ -641,24 +674,14 @@ fn prepare_cold(
                 &unique,
                 &identities,
                 pm.volume_compression(),
-                repair,
             )?;
-            if rewrite.changed_older_time {
-                let stamps = |at: &&usize| schema.columns[**at].data_type == DataType::Timestamp;
-                older.extend(retyped.iter().filter(stamps));
-            }
-            Ok(Some((retyped, older, rewrite)))
+            Ok(Some((retyped, rewrite)))
         })();
         match rewritten {
-            Ok(Some((retyped, older, rewrite))) => {
-                for &column in retyped.iter().chain(&older) {
+            Ok(Some((retyped, rewrite))) => {
+                for column in retyped {
                     if !cold.columns.contains(&column) {
                         cold.columns.push(column);
-                    }
-                }
-                for column in older {
-                    if !cold.older.contains(&column) {
-                        cold.older.push(column);
                     }
                 }
                 cold.rewrites.push(rewrite);
@@ -687,7 +710,6 @@ fn rewrite_volume(
     unique: &[Vec<usize>],
     identities: &[SideTarget],
     compress: bool,
-    repair: bool,
 ) -> Result<Rewrite> {
     let mapping = writer::compute_rewrite_mapping(
         schema,
@@ -707,9 +729,6 @@ fn rewrite_volume(
     let mut transfer =
         crate::storage::volume::transfer::Transfer::new(schema, &inputs, &[mapping], &refs)?;
     transfer.null_unstorable_casts();
-    if repair {
-        transfer.finish_older_casts();
-    }
     let id = crate::storage::volume::io::next_volume_id();
     let mut output = crate::storage::volume::output::VolumeFileWriter::new(
         table_dir,
@@ -752,7 +771,6 @@ fn rewrite_volume(
         meta,
         side,
         path,
-        changed_older_time: transfer.changed_older_time(),
         nulled: transfer.take_nulled(),
     })
 }
@@ -845,6 +863,26 @@ fn each_sealed_row(
     wanted: &[usize],
     mut each: impl FnMut(i64, &Row) -> Result<()>,
 ) -> Result<()> {
+    let read = |(volume, mapping, _, nulled): &SealedInput<'_>, i: usize, row_id: i64| {
+        // A copy with authority never loses its value, at the open's repair too
+        if let Ok(at) = nulled.binary_search_by_key(&row_id, |&(id, _)| id) {
+            crate::core::value::timestamp_in_range(nulled[at].1)?;
+        }
+        let row = volume.get_row_mapped_projected(i, mapping, wanted)?;
+        each(row_id, &row)
+    };
+    each_sealed_position(cast, mgr, cold, schema, read)
+}
+
+/// `each_sealed_row`'s rows, each as the volume that holds its newest copy,
+/// its position there and its id
+fn each_sealed_position(
+    cast: &HotCast,
+    mgr: &SegmentManager,
+    cold: &ColdCast,
+    schema: &Schema,
+    mut each: impl FnMut(&SealedInput<'_>, usize, i64) -> Result<()>,
+) -> Result<()> {
     let snapshot = mgr.cold_snapshot();
     let (dropped, renames) = {
         let manifest = mgr.manifest();
@@ -854,26 +892,20 @@ fn each_sealed_row(
         )
     };
     let mut seen = KeySet::default();
-    for &seg_id in snapshot.seg_ids.iter().rev() {
-        let Some((volume, mapping, dead, nulled)) =
-            sealed_input(mgr, &snapshot, cold, seg_id, schema, &dropped, &renames)?
+    for &seg_id in &snapshot.seg_ids {
+        let Some(input) = sealed_input(mgr, &snapshot, cold, seg_id, schema, &dropped, &renames)?
         else {
             continue;
         };
-        for (i, row_id) in volume.row_ids()?.iter().enumerate() {
-            if dead.binary_search(&(i as u32)).is_ok()
+        for (i, row_id) in input.0.row_ids()?.iter().enumerate() {
+            if input.2.binary_search(&(i as u32)).is_ok()
                 || cast.holds(row_id)
                 || snapshot.ts.contains_key(&row_id)
                 || !seen.insert(row_id)
             {
                 continue;
             }
-            // A copy with authority never loses its value, at the open's repair too
-            if let Ok(at) = nulled.binary_search_by_key(&row_id, |&(id, _)| id) {
-                crate::core::value::timestamp_in_range(nulled[at].1)?;
-            }
-            let row = volume.get_row_mapped_projected(i, &mapping, wanted)?;
-            each(row_id, &row)?;
+            each(&input, i, row_id)?;
         }
     }
     Ok(())
@@ -919,13 +951,11 @@ fn sealed_input<'c>(
     let Some(volume) = mgr.ensure_volume(seg_id)? else {
         return Ok(None);
     };
-    let mapping = writer::compute_column_mapping_with_drops(
-        schema,
-        &volume,
-        dropped,
-        segment.schema_version,
-        renames,
-    )?;
+    let mapping_of = match cold.unrepaired {
+        true => writer::compute_rewrite_mapping,
+        false => writer::compute_column_mapping_with_drops,
+    };
+    let mapping = mapping_of(schema, &volume, dropped, segment.schema_version, renames)?;
     let dead = segment.dead.clone().unwrap_or_else(|| Arc::from([]));
     Ok(Some((volume, mapping, dead, &[])))
 }

@@ -529,7 +529,7 @@ fn file_volume(
     if let Some(crcs) = crcs {
         store.check_blocks(crcs);
     }
-    store.read_nanos_cells(meta.nanos_cells);
+    store.read_legacy_timestamps(meta.legacy_timestamps.clone());
     let mut blooms = meta.bloom_filters;
     blooms.accept_all_in(&meta.legacy_timestamps);
     let row_ids = Arc::new(meta.row_ids);

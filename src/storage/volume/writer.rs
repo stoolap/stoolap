@@ -649,9 +649,9 @@ pub struct CompressedBlockStore {
     /// Process-unique id, the key of this store's entries in the decoded
     /// group cache
     id: usize,
-    /// TIMESTAMP columns whose blocks hold nanoseconds since the epoch,
-    /// decoded to stored words
-    nanos_cells: Vec<usize>,
+    /// TIMESTAMP columns whose blocks hold nanoseconds outside the stored
+    /// words' window: `VolumeMeta::legacy_timestamps`, decoded to words
+    legacy_timestamps: Vec<usize>,
     /// Groups decoded from this store's blocks, whatever kept them
     #[cfg(test)]
     decoded_groups: std::sync::atomic::AtomicU64,
@@ -880,7 +880,7 @@ impl CompressedBlockStore {
             row_count,
             row_id_column: None,
             id: next_store_id(),
-            nanos_cells: Vec::new(),
+            legacy_timestamps: Vec::new(),
             #[cfg(test)]
             decoded_groups: std::sync::atomic::AtomicU64::new(0),
         })
@@ -910,7 +910,7 @@ impl CompressedBlockStore {
             row_count,
             row_id_column: None,
             id: next_store_id(),
-            nanos_cells: Vec::new(),
+            legacy_timestamps: Vec::new(),
             #[cfg(test)]
             decoded_groups: std::sync::atomic::AtomicU64::new(0),
         }
@@ -946,7 +946,7 @@ impl CompressedBlockStore {
             row_count,
             row_id_column: None,
             id: next_store_id(),
-            nanos_cells: Vec::new(),
+            legacy_timestamps: Vec::new(),
             #[cfg(test)]
             decoded_groups: std::sync::atomic::AtomicU64::new(0),
         }
@@ -962,8 +962,8 @@ impl CompressedBlockStore {
 
     /// Reads the blocks of `columns` as nanoseconds since the epoch and
     /// hands out their stored words
-    pub(crate) fn read_nanos_cells(&mut self, columns: Vec<usize>) {
-        self.nanos_cells = columns;
+    pub(crate) fn read_legacy_timestamps(&mut self, columns: Vec<usize>) {
+        self.legacy_timestamps = columns;
     }
 
     /// The cells of group `group` of `col_idx` as its blocks hold them, not
@@ -973,7 +973,7 @@ impl CompressedBlockStore {
         col_idx: usize,
         group: usize,
     ) -> std::io::Result<Option<Vec<i64>>> {
-        if !self.nanos_cells.contains(&col_idx) {
+        if !self.legacy_timestamps.contains(&col_idx) {
             return Ok(None);
         }
         let num_groups = self.column_groups(col_idx)?;
@@ -1400,7 +1400,7 @@ impl CompressedBlockStore {
         let mut column =
             self.decode_block(col_idx, gi, block, type_tag, num_groups, dict, ext_type)?;
         if let ColumnData::TimestampNanos { values, .. } = &mut column
-            && self.nanos_cells.contains(&col_idx)
+            && self.legacy_timestamps.contains(&col_idx)
         {
             stored_words_of_nanos(values);
         }
@@ -1492,7 +1492,7 @@ impl CompressedBlockStore {
             bytes_offsets_out,
         )?;
         if type_tag == super::format::COL_TIMESTAMP
-            && self.nanos_cells.contains(&col_idx)
+            && self.legacy_timestamps.contains(&col_idx)
             && let Some(words) = i64_out
         {
             stored_words_of_nanos(&mut words[from..]);
@@ -2160,9 +2160,9 @@ pub struct VolumeMeta {
     /// The identity of the V5 file the volume was written to or read from,
     /// which the manifest records and an open compares
     pub file_identity: std::sync::OnceLock<FileIdentity>,
-    /// TIMESTAMP columns whose file holds nanoseconds outside the stored
-    /// words' window, written before the wider range: their side file
-    /// keys are not stored words
+    /// TIMESTAMP columns whose file, written before the wider range, holds
+    /// nanoseconds that may lie outside the stored words' window: their
+    /// bloom filter and side file keys are not stored words
     pub legacy_timestamps: Vec<usize>,
 }
 
@@ -2458,10 +2458,11 @@ impl VolumeMeta {
     /// Whether every stored word of TIMESTAMP column `col` is nanoseconds
     /// since the epoch, which arithmetic on a word needs
     pub(crate) fn words_are_nanos(&self, col: usize) -> bool {
-        !self
+        let far = self
             .zone_maps
             .get(col)
-            .is_some_and(ZoneMap::has_far_timestamp)
+            .is_some_and(ZoneMap::has_far_timestamp);
+        !far && !self.legacy_timestamps.contains(&col)
     }
 
     /// The cell at `row_idx` of `col_idx` from the row ids, when that is
@@ -4483,16 +4484,14 @@ pub fn compute_rewrite_mapping(
 }
 
 /// The columns of `schema` that stand, through the history, for a column of
-/// `volume` held in another type, by schema position; then those for a
-/// TIMESTAMP it holds in the type but in an older build's nanoseconds
-/// (`VolumeMeta::legacy_timestamps`)
+/// `volume` held in another type, by schema position
 pub fn retyped_columns(
     schema: &Schema,
     volume: &FrozenVolume,
     dropped_columns: &[(crate::common::SmartString, u64)],
     volume_schema_version: u64,
     column_renames: &[(crate::common::SmartString, crate::common::SmartString)],
-) -> crate::core::Result<(Vec<usize>, Vec<usize>)> {
+) -> crate::core::Result<Vec<usize>> {
     let mapping = compute_rewrite_mapping(
         schema,
         volume,
@@ -4500,18 +4499,21 @@ pub fn retyped_columns(
         volume_schema_version,
         column_renames,
     )?;
-    let (mut retyped, mut older) = (Vec::new(), Vec::new());
-    for (position, (source, column)) in mapping.sources.iter().zip(&schema.columns).enumerate() {
-        let ColSource::Volume(idx) = source else {
-            continue;
-        };
-        match volume.meta.column_types.get(*idx) {
-            Some(&physical) if physical != column.data_type => retyped.push(position),
-            Some(_) if volume.meta.legacy_timestamps.contains(idx) => older.push(position),
-            _ => {}
-        }
-    }
-    Ok((retyped, older))
+    Ok(mapping
+        .sources
+        .iter()
+        .zip(&schema.columns)
+        .enumerate()
+        .filter(|(_, (source, column))| match source {
+            ColSource::Volume(idx) => volume
+                .meta
+                .column_types
+                .get(*idx)
+                .is_some_and(|&physical| physical != column.data_type),
+            ColSource::Default(_) => false,
+        })
+        .map(|(position, _)| position)
+        .collect())
 }
 
 /// The first column of `schema` whose reading in `volume` turns on a drop's

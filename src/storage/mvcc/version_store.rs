@@ -2100,10 +2100,6 @@ fn lay_out_values(
     }
 }
 
-/// A version's values as a cast leaves them, None when it changes none; the
-/// flag says no current row reads the version
-type RowCast<'a> = &'a dyn Fn(&[Value], bool) -> Option<CompactArc<[Value]>>;
-
 /// A column type change's cast of the hot rows and of the indexes over the
 /// column, built aside from the store while the table is closed and
 /// published at once by `publish_cast`
@@ -2618,6 +2614,30 @@ impl VersionStore {
         }
     }
 
+    /// The first live row that holds a TIMESTAMP no table stores, with the
+    /// column and the time: one a log or a backup of an older build held
+    pub fn unstored_timestamp(&self) -> Option<(i64, usize, chrono::DateTime<chrono::Utc>)> {
+        let schema = self.schema();
+        let stamps: Vec<usize> = (0..schema.columns.len())
+            .filter(|&at| schema.columns[at].data_type == DataType::Timestamp)
+            .collect();
+        if stamps.is_empty() {
+            return None;
+        }
+        let versions = self.versions.read();
+        let live = versions.iter().filter(|(_, e)| !e.version.is_deleted());
+        for (&row_id, entry) in live {
+            for &at in &stamps {
+                if let Some(Value::Timestamp(t)) = entry.version.data.get(at)
+                    && !crate::core::value::timestamp_fits(t)
+                {
+                    return Some((row_id, at, *t));
+                }
+            }
+        }
+        None
+    }
+
     /// Casts column `column` of every retained version to its type in
     /// `schema`, with the new objects of the indexes over it, aside from the
     /// store, the indexes only when `retyped`. The table is closed, so
@@ -2631,6 +2651,7 @@ impl VersionStore {
         retyped: bool,
         leap_seconds: bool,
     ) -> Result<HotCast, Error> {
+        debug_assert!(is_closed(self.layout()), "cast prepared on an open table");
         let target = schema.columns[column].data_type;
         let cast_as = |values: &[Value], hidden: bool| -> Option<CompactArc<[Value]>> {
             let value = values.get(column)?;
@@ -2647,90 +2668,6 @@ impl VersionStore {
             };
             Some(CompactArc::from(moved))
         };
-        let types = |index: &dyn Index| {
-            let ids = index.column_ids();
-            (retyped && ids.contains(&(column as i32))).then(|| {
-                ids.iter()
-                    .zip(index.data_types())
-                    .map(|(&id, &held)| if id == column as i32 { target } else { held })
-                    .collect()
-            })
-        };
-        self.prepare_rows(schema, &cast_as, &types)
-    }
-
-    /// The TIMESTAMP columns in which a live row holds a time no table stores
-    /// as it is: one an older build logged, which `prepare_sealed_timestamps`
-    /// gives the form a table stores
-    pub fn older_timestamp_columns(&self) -> Vec<usize> {
-        use crate::core::value::{timestamp_fits, timestamp_sealed};
-        let schema = self.schema();
-        let stamps: Vec<usize> = (0..schema.columns.len())
-            .filter(|&at| schema.columns[at].data_type == DataType::Timestamp)
-            .collect();
-        let mut older = Vec::new();
-        if stamps.is_empty() {
-            return older;
-        }
-        let versions = self.versions.read();
-        let arena = self.arena.read_guard();
-        for (_, entry) in versions.iter().filter(|(_, e)| !e.version.is_deleted()) {
-            let values = match unpack_arena_idx(entry.arena_idx)
-                .filter(|&idx| arena.meta().get(idx).is_some_and(|meta| meta.txn_id != 0))
-            {
-                Some(idx) => &arena.data()[idx][..],
-                None => entry.version.data.as_slice(),
-            };
-            for &at in &stamps {
-                if let Some(Value::Timestamp(t)) = values.get(at)
-                    && !timestamp_fits(t)
-                    && !older.contains(&at)
-                    && timestamp_sealed(t).is_ok()
-                {
-                    older.push(at);
-                }
-            }
-        }
-        older
-    }
-
-    /// `prepare_cast` for the TIMESTAMP columns `columns`, whose type stays:
-    /// each time an older build left that no table stores as it is becomes
-    /// what `timestamp_sealed` makes of it, the indexes over them rebuilt
-    pub fn prepare_sealed_timestamps(
-        &self,
-        columns: &[usize],
-        schema: CompactArc<Schema>,
-    ) -> Result<HotCast, Error> {
-        use crate::core::value::{timestamp_fits, timestamp_sealed};
-        let cast_as = |values: &[Value], _: bool| -> Option<CompactArc<[Value]>> {
-            let mut moved: Option<Vec<Value>> = None;
-            for &column in columns {
-                if let Some(Value::Timestamp(t)) = values.get(column)
-                    && !timestamp_fits(t)
-                    && let Ok(sealed) = timestamp_sealed(t)
-                {
-                    moved.get_or_insert_with(|| values.to_vec())[column] = Value::Timestamp(sealed);
-                }
-            }
-            moved.map(CompactArc::from)
-        };
-        let types = |index: &dyn Index| {
-            let over = |id: &i32| columns.contains(&(*id as usize));
-            (index.column_ids().iter().any(over)).then(|| index.data_types().to_vec())
-        };
-        self.prepare_rows(schema, &cast_as, &types)
-    }
-
-    /// The rows `cast_as` changes, a hidden version told apart, with the new
-    /// object of each index `types` gives the types of, aside from the store
-    fn prepare_rows(
-        &self,
-        schema: CompactArc<Schema>,
-        cast_as: RowCast<'_>,
-        types: &dyn Fn(&dyn Index) -> Option<Vec<DataType>>,
-    ) -> Result<HotCast, Error> {
-        debug_assert!(is_closed(self.layout()), "cast prepared on an open table");
         let hide = |values: &[Value]| cast_as(values, true);
         let versions = self.versions.read().clone();
         let mut heads = Vec::with_capacity(versions.len());
@@ -2768,15 +2705,26 @@ impl VersionStore {
         }
         let mut indexes = Vec::new();
         for index in self.get_all_indexes() {
-            let Some(data_types) = types(index.as_ref()) else {
+            if !retyped || !index.column_ids().contains(&(column as i32)) {
                 continue;
-            };
+            }
             let meta = crate::storage::mvcc::persistence::IndexMetadata {
                 name: index.name().to_string(),
                 table_name: self.table_name.to_string(),
                 column_names: index.column_names().to_vec(),
                 column_ids: index.column_ids().to_vec(),
-                data_types,
+                data_types: index
+                    .column_ids()
+                    .iter()
+                    .zip(index.data_types())
+                    .map(|(&id, &data_type)| {
+                        if id == column as i32 {
+                            target
+                        } else {
+                            data_type
+                        }
+                    })
+                    .collect(),
                 is_unique: index.is_unique(),
                 index_type: index.index_type(),
                 hnsw_m: index.hnsw_m(),
@@ -2789,8 +2737,8 @@ impl VersionStore {
                 .index_object(&meta, &schema, heads.len())
                 .ok_or_else(|| {
                     Error::InvalidArgument(format!(
-                        "index '{}' cannot hold columns {:?} as {:?}",
-                        meta.name, meta.column_names, meta.data_types
+                        "index '{}' cannot hold column '{}' as {:?}",
+                        meta.name, schema.columns[column].name, target
                     ))
                 })?;
             let ids: Vec<usize> = meta.column_ids.iter().map(|&id| id as usize).collect();
@@ -2800,8 +2748,7 @@ impl VersionStore {
                 .map(|head| {
                     let values = ids
                         .iter()
-                        .zip(&meta.data_types)
-                        .map(|(&id, &held)| head.data.get(id).cloned().unwrap_or(Value::Null(held)))
+                        .map(|&id| head.data.get(id).cloned().unwrap_or(Value::Null(target)))
                         .collect();
                     (head.row_id, values)
                 })

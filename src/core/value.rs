@@ -1592,16 +1592,11 @@ fn far_timestamp_code_of_nanos(nanos: i64) -> i64 {
     edge + (micros.div_euclid(1_000_000) - edge_secs) * 1_000_000 + micros.rem_euclid(1_000_000)
 }
 
-/// `t` as a table stores it. A time a build from before the wider range
-/// held with digits below a microsecond outside the window, which no write
-/// of this build gives a table, becomes its whole microseconds, as its
-/// cells in that build's files read
-pub(crate) fn timestamp_sealed(t: &DateTime<Utc>) -> Result<DateTime<Utc>> {
-    let older = || t.timestamp_nanos_opt().map(timestamp_code_of_nanos);
-    timestamp_code(t)
-        .or_else(older)
-        .map(timestamp_of_code)
-        .ok_or_else(|| timestamp_store_error(t))
+/// Whether a table stores the time such a file holds as `nanos`, which
+/// `timestamp_code_of_nanos` then turns into its word with no digit lost
+#[inline]
+pub(crate) fn timestamp_nanos_fit(nanos: i64) -> bool {
+    timestamp_code_is_nanos(nanos) || timestamp_fits(&DateTime::from_timestamp_nanos(nanos))
 }
 
 /// The time the stored word `code` stands for
@@ -2140,38 +2135,21 @@ mod tests {
     }
 
     #[test]
-    fn an_older_builds_time_is_sealed_as_its_whole_microseconds() {
-        let last = (23, 47, 16);
-        for (older, sealed) in [
-            (
-                utc_at((2262, 4, 11), last, 854_775_807),
-                utc_at((2262, 4, 11), last, 854_775_000),
-            ),
-            (
-                utc_at((1677, 9, 21), (0, 12, 43), 145_224_192),
-                utc_at((1677, 9, 21), (0, 12, 43), 145_224_000),
-            ),
-            (
-                utc_at((2253, 12, 31), (23, 59, 59), 1_000_000_001),
-                utc_at((2254, 1, 1), (0, 0, 0), 0),
-            ),
-            (
-                utc_at((2024, 5, 6), (7, 8, 9), 123_456_789),
-                utc_at((2024, 5, 6), (7, 8, 9), 123_456_789),
-            ),
-            (
-                utc_at((1453, 5, 29), (10, 0, 0), 123_456_000),
-                utc_at((1453, 5, 29), (10, 0, 0), 123_456_000),
-            ),
+    fn an_older_files_nanoseconds_fit_when_their_word_loses_no_digit() {
+        for (t, fits) in [
+            (utc_at((2262, 4, 11), (23, 47, 16), 854_775_807), false),
+            (utc_at((2262, 4, 11), (23, 47, 16), 854_775_000), true),
+            (utc_at((1677, 9, 21), (0, 12, 43), 145_224_192), false),
+            (utc_at((1677, 9, 21), (0, 12, 43), 145_225_000), true),
+            (utc_at((2254, 1, 1), (0, 0, 0), 1), false),
+            (utc_at((2253, 12, 31), (23, 59, 59), 999_999_999), true),
+            (utc_at((2024, 5, 6), (7, 8, 9), 123_456_789), true),
         ] {
-            assert_eq!(timestamp_sealed(&older).ok(), Some(sealed), "{older}");
-        }
-        // No build held these in a table
-        for t in [
-            utc_at((1453, 5, 29), (10, 0, 0), 1),
-            utc_at((9999, 12, 31), (23, 59, 59), 999_999_999),
-        ] {
-            assert!(timestamp_sealed(&t).is_err(), "{t}");
+            let nanos = t.timestamp_nanos_opt().unwrap();
+            assert_eq!(timestamp_nanos_fit(nanos), fits, "{t}");
+            if fits {
+                assert_eq!(timestamp_of_code(timestamp_code_of_nanos(nanos)), t);
+            }
         }
     }
 

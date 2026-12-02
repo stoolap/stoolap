@@ -95,8 +95,9 @@ struct Handle<'a> {
     /// By the input's physical column; None for a column the plan does
     /// not read
     columns: Vec<Option<Cell<'a>>>,
-    /// By the input's physical column: the group's cells as an older build's
-    /// file holds them, nanoseconds, with the group's first row
+    /// By the input's physical column: the group's nanoseconds as an older
+    /// file holds them, with the group's first row, for a cast out of
+    /// TIMESTAMP, which reads every digit
     nanos: Vec<Option<(Vec<i64>, usize)>>,
     /// The decoded bytes the handle holds on its own, apart from the cache
     held_bytes: usize,
@@ -294,9 +295,6 @@ pub struct Transfer<'a> {
     /// When on, each cast TIMESTAMP no volume can store is written NULL,
     /// its row id and time noted here; when off, it fails the transfer
     nulled: Option<Vec<(i64, DateTime<Utc>)>>,
-    /// Set when the casts finish a change an older build made
-    /// (`finish_older_casts`): whether one changed a time by it
-    older: Option<bool>,
 }
 
 /// The row group of `inputs[input]` that holds `row`
@@ -389,33 +387,7 @@ impl<'a> Transfer<'a> {
             held_bytes: 0,
             peak_held_bytes: 0,
             nulled: None,
-            older: None,
         })
-    }
-
-    /// Casts as the build that changed the column's type would have: a
-    /// TIMESTAMP its file holds in nanoseconds is read with them, and a time
-    /// it stored that a table now holds in microseconds is cast to those
-    pub fn finish_older_casts(&mut self) {
-        self.older.get_or_insert(false);
-    }
-
-    /// Whether a cast gave a time the form `finish_older_casts` describes
-    pub fn changed_older_time(&self) -> bool {
-        self.older == Some(true)
-    }
-
-    /// Whether `physical` of `input` is a TIMESTAMP read into another type
-    fn leaves_timestamp(&self, input: usize, physical: usize) -> bool {
-        let held = self.inputs[input].1.meta.column_types.get(physical);
-        held == Some(&DataType::Timestamp)
-            && self.plans[input]
-                .iter()
-                .zip(&self.types)
-                .any(|(source, &target)| {
-                    matches!(source, Source::Column(at) if *at == physical)
-                        && target != DataType::Timestamp
-                })
     }
 
     /// Writes each cast TIMESTAMP no volume can store as NULL from now on,
@@ -429,6 +401,19 @@ impl<'a> Transfer<'a> {
         let mut nulled = self.nulled.as_mut().map(std::mem::take).unwrap_or_default();
         nulled.sort_unstable_by_key(|&(row_id, _)| row_id);
         nulled
+    }
+
+    /// Whether `physical` of `input` is a TIMESTAMP read into another type
+    fn leaves_timestamp(&self, input: usize, physical: usize) -> bool {
+        let held = self.inputs[input].1.meta.column_types.get(physical);
+        held == Some(&DataType::Timestamp)
+            && self.plans[input]
+                .iter()
+                .zip(&self.types)
+                .any(|(source, &target)| {
+                    matches!(source, Source::Column(at) if *at == physical)
+                        && target != DataType::Timestamp
+                })
     }
 
     /// The next output starts: the dictionary remaps belong to the
@@ -486,7 +471,6 @@ impl<'a> Transfer<'a> {
                 &mut self.default_ids,
                 &mut self.scratch[column],
                 &mut self.nulled,
-                &mut self.older,
                 sink,
             )?;
         }
@@ -602,9 +586,7 @@ impl<'a> Transfer<'a> {
         let mut held_bytes = 0;
         for (physical, &needed) in self.needed[input].iter().enumerate() {
             let exact = match volume.columns.compressed_store() {
-                Some(store)
-                    if needed && self.older.is_some() && self.leaves_timestamp(input, physical) =>
-                {
+                Some(store) if needed && self.leaves_timestamp(input, physical) => {
                     store.group_nanos(physical, group)?
                 }
                 _ => None,
@@ -651,7 +633,6 @@ fn gather(
     default_ids: &mut [Vec<Option<u32>>],
     scratch: &mut Scratch,
     nulled: &mut Option<Vec<(i64, DateTime<Utc>)>>,
-    older: &mut Option<bool>,
     builder: &mut impl TypedSink,
 ) -> Result<()> {
     for (&(row_id, input, row), &handle) in refs.iter().zip(ref_handle) {
@@ -794,14 +775,7 @@ fn gather(
                     }
                     (held, _) => held,
                 };
-                let mut value = held.coerce_to_type(data_type);
-                if let (Some(changed), Value::Timestamp(t)) = (older.as_mut(), &value)
-                    && !crate::core::value::timestamp_fits(t)
-                    && let Ok(sealed) = crate::core::value::timestamp_sealed(t)
-                {
-                    *changed = true;
-                    value = Value::Timestamp(sealed);
-                }
+                let value = held.coerce_to_type(data_type);
                 if let (Some(nulled), Value::Timestamp(t)) = (nulled.as_mut(), &value)
                     && !crate::core::value::timestamp_fits(t)
                 {

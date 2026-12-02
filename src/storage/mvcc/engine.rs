@@ -999,6 +999,35 @@ fn remove_migration_volumes(vol_dir: &std::path::Path) {
     }
 }
 
+/// The first live row of the backup at `path` that holds a TIMESTAMP no
+/// table stores, with its column's name and the time
+fn unstored_backup_timestamp(
+    path: &std::path::Path,
+) -> Result<Option<(i64, String, chrono::DateTime<chrono::Utc>)>> {
+    let mut reader = super::snapshot::SnapshotReader::open(path)?;
+    let schema = reader.schema().clone();
+    let stamps: Vec<usize> = (0..schema.columns.len())
+        .filter(|&at| schema.columns[at].data_type == DataType::Timestamp)
+        .collect();
+    let mut found = None;
+    if stamps.is_empty() {
+        return Ok(found);
+    }
+    reader.for_each(|row_id, version| {
+        let unstored = |&at: &usize| match version.data.get(at) {
+            Some(Value::Timestamp(t)) if !crate::core::value::timestamp_fits(t) => Some((at, *t)),
+            _ => None,
+        };
+        if !version.is_deleted()
+            && let Some((at, t)) = stamps.iter().find_map(unstored)
+        {
+            found = Some((row_id, schema.columns[at].name.clone(), t));
+        }
+        found.is_none()
+    })?;
+    Ok(found)
+}
+
 /// Read snapshot LSN from either binary or JSON format (backward compatibility)
 fn read_snapshot_lsn(snapshot_dir: &std::path::Path) -> u64 {
     // First try new binary format
@@ -1779,12 +1808,21 @@ impl MVCCEngine {
             // Populate pre-computed default_value from default_expr for schema evolution.
             // Neither snapshots nor WAL persist the cached default_value, so old rows
             // read via normalize_row_to_schema would get NULL instead of the column default.
-            let older_defaults = self.populate_schema_defaults();
+            self.populate_schema_defaults();
 
             self.note_reserved_names();
 
-            // What an older build left in another type or form is brought to this one's
-            self.repair_retyped_volumes(&older_defaults)?;
+            // An older build's unstored time refuses the open; its column of another type is rewritten
+            let brought = self
+                .refuse_unstored_timestamps()
+                .and_then(|()| self.repair_retyped_volumes());
+            if let Err(error) = brought {
+                // A refused migration's volumes would pass for the database at the next open
+                if has_legacy_snapshots {
+                    remove_migration_volumes(&pm.path().join("volumes"));
+                }
+                return Err(error);
+            }
 
             // Recompute cold volume column mappings now that schemas have
             // default_value populated. Volumes loaded from disk had identity
@@ -2315,15 +2353,18 @@ impl MVCCEngine {
             true,
         )?;
         let mut fed = Ok(());
+        let mut offered = 0usize;
         if let Err(e) = reader.for_each(|row_id, version| {
             if !version.is_deleted() {
+                offered += 1;
                 fed = writer.add_row(row_id, &version.data);
             }
             fed.is_ok()
         }) {
             return Ok(Err(e));
         }
-        let converted = if fed.is_ok() && writer.rows() == 0 {
+        // No live row leaves no file; a row the writer refused is `finish`'s error
+        let converted = if fed.is_ok() && offered == 0 {
             writer.abort();
             crate::storage::volume::writer::VolumeBuilder::new(&schema).finish()
         } else {
@@ -2794,49 +2835,29 @@ impl MVCCEngine {
     /// string `default_expr` is stored). After recovery, `normalize_row_to_schema` uses
     /// `default_value` for schema-evolved rows (ALTER TABLE ADD COLUMN). Without this,
     /// old rows would get NULL instead of the configured DEFAULT.
-    ///
-    /// A TIMESTAMP default of an older build's takes `timestamp_sealed`'s
-    /// form; the columns where one did are returned by table.
-    fn populate_schema_defaults(&self) -> KeyMap<String, Vec<usize>> {
-        use crate::core::value::{timestamp_fits, timestamp_sealed};
-        let mut older = KeyMap::default();
+    fn populate_schema_defaults(&self) {
         let stores = self.version_stores.read();
-        for (table, store) in stores.iter() {
+        for store in stores.values() {
             let mut schema_guard = store.schema_mut();
             let needs_update = schema_guard
                 .columns
                 .iter()
                 .any(|col| col.default_value.is_none() && col.default_expr.is_some());
-            if needs_update {
-                let schema = CompactArc::make_mut(&mut *schema_guard);
-                for col in &mut schema.columns {
-                    if col.default_value.is_none()
-                        && let Some(ref expr) = col.default_expr
-                    {
-                        // Backward-compat fallback for WAL/snapshots written before
-                        // default_value persistence was added. Only handles simple
-                        // literals (integers, floats, booleans, strings, NULL).
-                        // Non-deterministic expressions (NOW(), CURRENT_TIMESTAMP)
-                        // cannot be recovered here — they require the new format.
-                        col.default_value = try_parse_default_literal(expr, col.data_type, false);
-                    }
-                }
-            }
-            let sealed: Vec<(usize, Value)> = (schema_guard.columns.iter().enumerate())
-                .filter_map(|(at, col)| match &col.default_value {
-                    Some(Value::Timestamp(t)) if !timestamp_fits(t) => {
-                        Some((at, Value::Timestamp(timestamp_sealed(t).ok()?)))
-                    }
-                    _ => None,
-                })
-                .collect();
-            if sealed.is_empty() {
+            if !needs_update {
                 continue;
             }
             let schema = CompactArc::make_mut(&mut *schema_guard);
-            older.insert(table.clone(), sealed.iter().map(|(at, _)| *at).collect());
-            for (at, value) in sealed {
-                schema.columns[at].default_value = Some(value);
+            for col in &mut schema.columns {
+                if col.default_value.is_none()
+                    && let Some(ref expr) = col.default_expr
+                {
+                    // Backward-compat fallback for WAL/snapshots written before
+                    // default_value persistence was added. Only handles simple
+                    // literals (integers, floats, booleans, strings, NULL).
+                    // Non-deterministic expressions (NOW(), CURRENT_TIMESTAMP)
+                    // cannot be recovered here — they require the new format.
+                    col.default_value = try_parse_default_literal(expr, col.data_type, false);
+                }
             }
         }
         drop(stores);
@@ -2847,7 +2868,6 @@ impl MVCCEngine {
         for (name, store) in stores.iter() {
             schemas.insert(name.clone(), store.schema().clone());
         }
-        older
     }
 
     /// Apply a single WAL entry during recovery
@@ -7027,6 +7047,22 @@ impl MVCCEngine {
                     )));
                 }
             }
+            // A row no table stores would fail the restore after the live data is gone
+            let unstored = unstored_backup_timestamp(path).and_then(|found| match found {
+                None => Ok(()),
+                Some((row_id, column, t)) => Err(Error::internal(format!(
+                    "row {row_id} holds in column '{column}' TIMESTAMP {t}, which an earlier \
+                     version stored and this version does not; restore the backup with the \
+                     version that wrote it and give the column times this version stores"
+                ))),
+            });
+            if let Err(e) = unstored {
+                self.registry.start_accepting_transactions();
+                return Err(Error::internal(format!(
+                    "Snapshot validation failed for table {}: {}",
+                    table_name, e
+                )));
+            }
             // Also validate companion .vol if it exists (will be used by load_table_snapshot_as_volume)
             let vol_path = path.with_extension("vol");
             if vol_path.exists()
@@ -7264,13 +7300,8 @@ impl MVCCEngine {
         }
 
         // Populate default values from DEFAULT expressions
-        let older_defaults = self.populate_schema_defaults();
+        self.populate_schema_defaults();
         self.note_reserved_names();
-        // The rows of a backup an older build wrote take this build's form
-        if let Err(error) = self.repair_retyped_volumes(&older_defaults) {
-            self.registry.start_accepting_transactions();
-            return Err(error);
-        }
 
         // Sync auto-increment counters from segment managers.
         // Without this, tables loaded as volumes would have stale counters
@@ -7526,18 +7557,42 @@ impl MVCCEngine {
         manifest_error.map_or(Ok(()), Err)
     }
 
-    /// Brings every table to the form this build holds it in
-    /// (`retype::repair_retyped_volumes`), the table validated first; called
-    /// once the log is replayed or a backup's rows are loaded.
-    /// `older_defaults` is what `populate_schema_defaults` returned
-    fn repair_retyped_volumes(&self, older_defaults: &KeyMap<String, Vec<usize>>) -> Result<()> {
-        // A table missing a listed volume is repaired at the open that has it
+    /// Refuses the open when a table holds a TIMESTAMP an older build stored
+    /// that this build does not (`retype::refuse_unstored_timestamps`);
+    /// called once the log is replayed, before anything is written
+    fn refuse_unstored_timestamps(&self) -> Result<()> {
+        // A table missing a listed volume is read at the open that has it
         let tables: Vec<String> = {
             let mgrs = self.segment_managers.read();
             let unavailable = |table: &String| mgrs.get(table).is_some_and(|m| m.is_unavailable());
             let stores = self.version_stores.read();
             stores.keys().filter(|t| !unavailable(t)).cloned().collect()
         };
+        let shared = retype::Shared {
+            version_stores: &self.version_stores,
+            segment_managers: &self.segment_managers,
+            persistence: &self.persistence,
+            registry: &self.registry,
+            schemas: &self.schemas,
+            ddl: &self.ddl,
+            replaying: false,
+            leap_seconds: false,
+        };
+        (tables.iter()).try_for_each(|table| retype::refuse_unstored_timestamps(&shared, table))
+    }
+
+    /// Rewrites every table's volumes that hold a column in another type
+    /// than its schema's, the table validated first; called at open once the
+    /// log is replayed
+    fn repair_retyped_volumes(&self) -> Result<()> {
+        // A table missing a listed volume is repaired at the open that has it
+        let tables: Vec<String> = self
+            .segment_managers
+            .read()
+            .iter()
+            .filter(|(_, mgr)| !mgr.is_unavailable())
+            .map(|(table, _)| table.clone())
+            .collect();
         let _ddl = self.ddl_guard();
         let shared = retype::Shared {
             version_stores: &self.version_stores,
@@ -7550,8 +7605,7 @@ impl MVCCEngine {
             leap_seconds: false,
         };
         for table in tables {
-            let defaults = older_defaults.get(&table).map_or(&[][..], Vec::as_slice);
-            retype::repair_retyped_volumes(&shared, &table, defaults)?;
+            retype::repair_retyped_volumes(&shared, &table)?;
         }
         Ok(())
     }
@@ -7750,8 +7804,11 @@ impl MVCCEngine {
                         .map(|component| {
                             let physical = cs.physical_column(component.column as usize)?;
                             let stored = *cs.volume.meta.column_types.get(physical)?;
-                            (crate::storage::volume::side_index::Domain::of(stored)
-                                == Some(component.domain))
+                            // A side file `side_for` would not read is not built
+                            let read = !cs.volume.meta.legacy_timestamps.contains(&physical);
+                            (read
+                                && crate::storage::volume::side_index::Domain::of(stored)
+                                    == Some(component.domain))
                             .then_some((physical, component.domain))
                         })
                         .collect::<Option<_>>()?;
@@ -14042,6 +14099,35 @@ mod tests {
             );
         }
 
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_whose_every_row_the_volume_refuses_is_an_error_not_an_empty_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::with_path(dir.path().join("db").to_string_lossy().as_ref());
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("t")
+            .column("id", DataType::Integer, false, true)
+            .column("ts", DataType::Timestamp, true, false)
+            .build();
+        let path = dir.path().join("snapshot-1.bin");
+        let mut snapshot = crate::storage::mvcc::snapshot::SnapshotWriter::new(&path).unwrap();
+        snapshot.write_schema(&schema).unwrap();
+        // The last nanosecond a build before the wider range stored
+        let last = chrono::DateTime::from_timestamp_nanos(i64::MAX);
+        let row = Row::from_values(vec![Value::Integer(1), Value::Timestamp(last)]);
+        let version = crate::storage::mvcc::version_store::RowVersion::new(1, row);
+        snapshot.append_row(1, &version).unwrap();
+        snapshot.finalize().unwrap();
+        drop(snapshot);
+
+        let loaded = engine.load_table_snapshot_as_volume("t", &path, false);
+        assert!(
+            matches!(&loaded, Err(e) if e.to_string().contains("below a microsecond")),
+            "{loaded:?}"
+        );
         engine.close_engine().unwrap();
     }
 }

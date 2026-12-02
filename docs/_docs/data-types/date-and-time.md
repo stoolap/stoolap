@@ -28,9 +28,15 @@ A table stores a TIMESTAMP from `0000-01-01 00:00:00` to `9999-12-31 23:59:59.99
 
 Three places take a time as nanoseconds since 1970-01-01, which hold `1677-09-21 00:12:43.145224192` to `2262-04-11 23:47:16.854775807` UTC: reading a table `AS OF TIMESTAMP`, `TIME_TRUNC`, and a TIMESTAMP handed to a driver through the C API. A time outside that range is an error there. `DATE_TRUNC` and `EXTRACT` take every time a table stores.
 
-Up to version 0.5.1 a table stored only the times those nanoseconds hold. A database written by one of those versions opens, with one change made at the first open: its times before `1680-01-01` and from `2254-01-01` on are stored again as whole microseconds, the digits below dropped, so `2262-04-11 23:47:16.854775807` becomes `2262-04-11 23:47:16.854775`. The open checks the table as it will stand first. If two such times would become one key of a UNIQUE index, or one would fail a CHECK, the database does not open and no file is changed: open it with the version that wrote it and give those rows whole microseconds. A DEFAULT of such a time keeps its text; the rows that took it read whole microseconds, and an `INSERT` that takes it is an error until the DEFAULT is changed.
+Up to version 0.5.1 a table stored the times those nanoseconds hold, each to the nanosecond. A later version opens such a database and changes no value in it. One case stops the open: a row whose time lies before `1680-01-01` or from `2254-01-01` on and has digits below a microsecond, such as `2262-04-11 23:47:16.854775807`. No table stores that time now, and it is not rounded for you. The open fails before any file is written, and the error names the table, the column and a row. Open the database with the version that wrote it, round the column, then open it with the later version:
 
-There is no way back for those times. A table that holds a time outside `1680-01-01` to `2254-01-01` in a volume written by a later version is refused by version 0.5.1 and earlier, with an error on every statement, and so is every table the first open rewrote. A database whose log holds a time outside `1677-09-21` to `2262-04-11` does not open in those versions; a time of the log inside that range they read as it is.
+```sql
+UPDATE events SET ts = TIME_TRUNC('1us', ts) WHERE ts < '1680-01-01' OR ts >= '2254-01-01';
+```
+
+Times there that are whole microseconds already, and every time from `1680-01-01` up to `2254-01-01`, read as they were written. `PRAGMA RESTORE` refuses a backup that holds such a row in the same way, before the current data is touched. A column whose DEFAULT is such a time stops the open only when an earlier row reads it; otherwise an `INSERT` that takes it is an error until the DEFAULT is changed.
+
+An earlier version does not read a table in which a later one stored a time outside `1680-01-01` to `2254-01-01`: it refuses the table or the database, and never reads the time as another.
 
 Before version 0.5.0 a time outside the nanosecond range was accepted and, once its table was written to disk, read back as another time; `'9999-12-31 23:59:59'`, for example, came back as `1816-03-30 05:56:07.066277376`. A value written that way is still in its table.
 
