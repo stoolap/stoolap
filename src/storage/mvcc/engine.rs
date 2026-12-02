@@ -172,6 +172,9 @@ struct ReplayLog {
     /// The ids CreateTable records carried whose manifest the open did not
     /// find, though the table's files are made with it before its record
     lost: KeySet<crate::storage::volume::manifest::TableId>,
+    /// Whether a table took the files of an id no record before it carried:
+    /// one moved to its id's directory, which the log does not restate yet
+    adopted: bool,
 }
 
 /// A table's name as a log record spells it, its store and its segment manager
@@ -1749,7 +1752,8 @@ impl MVCCEngine {
 
             // Replay WAL entries after the checkpoint/snapshot LSN
             // A log of catalog records only adds nothing the files lack
-            if self.replay_wal(replay_from_lsn, log)? && !has_legacy_snapshots {
+            let (settled, adopted) = self.replay_wal(replay_from_lsn, log)?;
+            if settled && !has_legacy_snapshots {
                 let counters = (self.version_stores.read().values())
                     .map(|store| (Arc::downgrade(store), store.get_auto_increment_counter()))
                     .collect();
@@ -1821,6 +1825,17 @@ impl MVCCEngine {
                 }
 
                 // Set loading flag back so the code below clears it
+                self.loading_from_disk.store(true, Ordering::Release);
+            }
+
+            // Tables from before ids take ids when the files hold every
+            // row, and the log restates them before any statement runs
+            let moved = settled
+                && !has_legacy_snapshots
+                && self.move_older_tables_to_ids(replay_from_lsn)?;
+            if moved || adopted {
+                self.loading_from_disk.store(false, Ordering::Release);
+                self.record_adopted_ids(replay_from_lsn)?;
                 self.loading_from_disk.store(true, Ordering::Release);
             }
 
@@ -2494,12 +2509,13 @@ impl MVCCEngine {
     /// - Phase 2: Apply only entries from committed transactions
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
-    /// Returns whether the log held catalog records only, none left unapplied.
+    /// Returns whether the log held catalog records only, none left unapplied,
+    /// and whether a table took an id's files with no record of the id before.
     /// `log` holds the managers the open loaded from directories of table ids
-    fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<bool> {
+    fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<(bool, bool)> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok(false),
+            _ => return Ok((false, false)),
         };
 
         // Use two-phase recovery for crash consistency
@@ -2508,6 +2524,28 @@ impl MVCCEngine {
 
         match result {
             Ok(info) => {
+                let settled = !log.changed && info.skipped_entries == 0;
+                // A table whose directory moved to its id's before a record carried the id
+                let bare: Vec<String> = if settled {
+                    let stores = self.version_stores.read();
+                    let mgrs = self.segment_managers.read();
+                    (stores
+                        .keys()
+                        .filter(|name| !mgrs.contains_key(name.as_str())))
+                    .cloned()
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+                for name in bare {
+                    let mut ids = (log.unclaimed.iter())
+                        .filter(|(_, mgr)| mgr.table_name().as_str() == name)
+                        .map(|(id, _)| *id);
+                    if let (Some(id), None) = (ids.next(), ids.next()) {
+                        self.claim_table_files(&mut log, &name, id);
+                        log.adopted = true;
+                    }
+                }
                 if let Some((lsn, old, new, e)) = log.failed_renames.into_iter().next() {
                     return Err(Error::internal(format!(
                         "cannot replay the rename of table '{}' to '{}' at LSN {}: {} \
@@ -2568,7 +2606,7 @@ impl MVCCEngine {
                 // This is O(N + M) instead of O(N * M) when populating each index separately
                 self.populate_all_indexes();
 
-                Ok(!log.changed && info.skipped_entries == 0)
+                Ok((settled, log.adopted))
             }
             Err(e) => Err(e),
         }
@@ -2834,7 +2872,12 @@ impl MVCCEngine {
                 if let Ok(store) = self.get_version_store(&table_name) {
                     let held = (self.segment_managers.read().get(&table_name))
                         .and_then(|mgr| mgr.table_id());
-                    if held != table_id {
+                    let bare = !self.segment_managers.read().contains_key(&table_name);
+                    // A table moved to its id's directory, restated with the id
+                    if let (true, Some(table_id)) = (bare, table_id) {
+                        self.claim_table_files(log, &table_name, table_id);
+                        log.adopted = true;
+                    } else if held != table_id {
                         let id = |id: Option<crate::storage::volume::manifest::TableId>| {
                             id.map_or("none".to_string(), |id| id.to_string())
                         };
@@ -4846,7 +4889,11 @@ impl MVCCEngine {
                     any_loaded = true;
                     // The replay of the record that created it names its table
                     if let Some(table_id) = mgr.table_id() {
-                        if *entry.file_name() != *table_id.to_string() {
+                        // A move to the id's directory that stopped at the manifest is finished
+                        if *entry.file_name() != *table_id.to_string()
+                            && (mgr.table_name().as_str() != table_name
+                                || mgr.finish_adoption(&entry.path()).is_err())
+                        {
                             return Err(Error::internal(format!(
                                 "the manifest in volume directory '{}' is of table id {} \
                                  (refusing to open with a misplaced table)",
@@ -7489,6 +7536,66 @@ impl MVCCEngine {
             .read()
             .values()
             .any(|mgr| mgr.has_incomplete_change())
+    }
+
+    /// Gives every table created before ids an id and moves its directory
+    /// to the id's, when the log may be cut and each one's manifest holds
+    /// the boundary `from_lsn` the open replayed from; whether any moved.
+    /// A directory no table names stays, and stops the move when it lists a volume
+    fn move_older_tables_to_ids(&self, from_lsn: u64) -> Result<bool> {
+        if from_lsn == 0 || !self.may_cut() {
+            return Ok(false);
+        }
+        let _ddl = self.ddl_guard();
+        let (mut older, bare) = {
+            let stores = self.version_stores.read();
+            let mgrs = self.segment_managers.read();
+            let mut older = Vec::new();
+            for (name, mgr) in mgrs.iter().filter(|(_, mgr)| mgr.table_id().is_none()) {
+                if !stores.contains_key(name.as_str()) {
+                    if !mgr.manifest().segments.is_empty() {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                if mgr.table_name().as_str() != name || mgr.manifest().checkpoint_lsn != from_lsn {
+                    return Ok(false);
+                }
+                older.push((name.clone(), Arc::clone(mgr)));
+            }
+            let bare: Vec<String> = (stores.keys())
+                .filter(|name| !mgrs.contains_key(name.as_str()))
+                .cloned()
+                .collect();
+            (older, bare)
+        };
+        older.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, mgr) in &older {
+            mgr.adopt_id(crate::storage::volume::manifest::TableId::generate())?;
+        }
+        for name in &bare {
+            if let Some(mgr) = create_table_files(&self.persistence, name)? {
+                self.segment_managers.write().insert(name.clone(), mgr);
+            }
+        }
+        Ok(!older.is_empty() || !bare.is_empty())
+    }
+
+    /// Checkpoints so that the log restates every table with its id, and
+    /// fails unless the boundary passed `from_lsn`: the records up to it
+    /// name the tables moved to id directories without their ids
+    fn record_adopted_ids(&self, from_lsn: u64) -> Result<()> {
+        self.checkpoint_cycle_inner(true)?;
+        let cut = (self.segment_managers.read().values())
+            .map(|mgr| mgr.manifest().checkpoint_lsn)
+            .min();
+        if cut.is_some_and(|cut| cut > from_lsn) {
+            return Ok(());
+        }
+        Err(Error::internal(
+            "cannot record the ids of the tables moved to id directories: the checkpoint \
+             did not cut the log (the next open tries again)",
+        ))
     }
 
     /// Run compaction synchronously under the compaction_running flag.
@@ -11401,6 +11508,19 @@ impl TransactionEngineOperations for EngineOperations {
         // A table with an id keeps its files where they are
         let by_id = (self.segment_managers.read().get(&old_name_lower))
             .is_some_and(|mgr| mgr.table_id().is_some());
+        // A table from before ids would move its directory with its name,
+        // which a replay cannot always follow: it is renamed once it has an id
+        if !by_id
+            && !self.loading_from_disk.load(Ordering::Acquire)
+            && (self.persistence.as_ref().as_ref()).is_some_and(|pm| pm.is_enabled())
+            && self.schemas().read().contains_key(&old_name_lower)
+        {
+            return Err(Error::NotSupported(format!(
+                "renaming table '{}', created before tables had ids: close the database \
+                 and open it again, then rename it",
+                old_name_lower
+            )));
+        }
         // Files under the new name are taken over only by a replay whose
         // open loaded them there, from a manager that holds no rows
         let taken = !by_id && {

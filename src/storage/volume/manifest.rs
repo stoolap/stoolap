@@ -2058,9 +2058,9 @@ pub struct SegmentManager {
     /// definition; never taken back, so work prepared before one never
     /// publishes after it
     definition_epoch: std::sync::atomic::AtomicU64,
-    /// The table's id, naming its directory; None for a table created
-    /// before ids, whose directory is named after it
-    table_id: Option<TableId>,
+    /// The table's id, naming its directory; unset for a table created
+    /// before ids, whose directory is named after it, until `adopt_id`
+    table_id: std::sync::OnceLock<TableId>,
 }
 
 impl SegmentManager {
@@ -2098,14 +2098,14 @@ impl SegmentManager {
             cleanups_open: std::sync::atomic::AtomicUsize::new(0),
             cleanups_done: std::sync::atomic::AtomicU64::new(0),
             shortcut_trusted: std::sync::atomic::AtomicBool::new(true),
-            table_id: None,
+            table_id: std::sync::OnceLock::new(),
         }
     }
 
     /// A manager for table `table_name` created now with id `table_id`
     pub fn with_id(table_name: &str, table_id: TableId, volume_dir: Option<PathBuf>) -> Self {
         let mut mgr = Self::new(table_name, volume_dir);
-        mgr.table_id = Some(table_id);
+        mgr.table_id = std::sync::OnceLock::from(table_id);
         mgr.manifest.get_mut().table_id = Some(table_id);
         mgr
     }
@@ -2118,7 +2118,7 @@ impl SegmentManager {
             tombstones,
         } = stored;
         let table_name = manifest.table_name.clone();
-        let table_id = manifest.table_id;
+        let table_id = (manifest.table_id).map_or_else(std::sync::OnceLock::new, Into::into);
         let tombstone_map: KeyMap<i64, u64> = tombstones.into_iter().collect();
         let trusted = tombstone_map.is_empty();
         Self {
@@ -2164,7 +2164,7 @@ impl SegmentManager {
 
     /// The table's id; None for a table created before ids
     pub fn table_id(&self) -> Option<TableId> {
-        self.table_id
+        self.table_id.get().copied()
     }
 
     pub(crate) fn schema_generation(&self) -> u64 {
@@ -2566,7 +2566,7 @@ impl SegmentManager {
     /// The table's directory under `volume_dir`: its id's, or `table_name`'s
     /// for a table created before ids
     fn dir_in(&self, volume_dir: &Path, table_name: &str) -> PathBuf {
-        match self.table_id {
+        match self.table_id() {
             Some(id) => volume_dir.join(id.to_string()),
             None => volume_dir.join(table_name),
         }
@@ -3804,6 +3804,48 @@ impl SegmentManager {
         crate::test_failpoints::rename_directory_moved();
         self.rename(new_name);
         Ok(())
+    }
+
+    /// Gives a table created before ids the id `id`: the manifest takes it
+    /// in the directory named after the table, then that directory moves to
+    /// the id's under the reload lock, every holder of a file with it. A
+    /// stop between the two is finished by `finish_adoption` at the next open
+    pub fn adopt_id(&self, id: TableId) -> Result<()> {
+        let (Some(volume_dir), Some(old_dir)) = (self.volume_dir.as_ref(), self.table_dir()) else {
+            return Ok(());
+        };
+        self.manifest.write().table_id = Some(id);
+        self.persist_manifest_only()?;
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::test_failpoints::adoption_manifest_written();
+        let new_dir = volume_dir.join(id.to_string());
+        let _reload = self.reloading.lock();
+        super::writer::VolumeFile::relocate(&old_dir, &new_dir, || {
+            std::fs::rename(&old_dir, &new_dir)
+        })
+        .and_then(|()| sync_dir(volume_dir))
+        .map_err(|e| {
+            crate::core::Error::internal(format!(
+                "failed to move {} to {}: {}",
+                old_dir.display(),
+                new_dir.display(),
+                e
+            ))
+        })?;
+        let _ = self.table_id.set(id);
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::test_failpoints::adoption_directory_moved();
+        Ok(())
+    }
+
+    /// Moves `from`, the directory named after the table in which a stopped
+    /// `adopt_id` left this manager's manifest, to the id's
+    pub fn finish_adoption(&self, from: &Path) -> std::io::Result<()> {
+        let (Some(volume_dir), Some(to)) = (self.volume_dir.as_ref(), self.table_dir()) else {
+            return Ok(());
+        };
+        std::fs::rename(from, &to)?;
+        sync_dir(volume_dir)
     }
 
     /// Add tombstone row_ids with their commit_seq (when the tombstone was created).

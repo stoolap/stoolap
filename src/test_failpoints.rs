@@ -493,6 +493,8 @@ thread_local! {
     static KEY_READS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CATALOG_COPIES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static CATALOG_COPIES_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static ADOPTION_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static ADOPTION_DIRECTORY_MOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RETYPE_OUTPUTS_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RETYPE_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static ANALYZE_ROWS_COLLECTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -840,6 +842,26 @@ pub fn after_catalog_copies_written(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn catalog_copies_written() {
     run_hook(&CATALOG_COPIES_WRITTEN_HOOK);
+}
+
+/// Run once on this thread when the next table from before ids it gives an
+/// id has the id in its manifest, its directory still named after the table
+pub fn after_adoption_manifest_written(hook: impl FnOnce() + 'static) {
+    ADOPTION_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn adoption_manifest_written() {
+    run_hook(&ADOPTION_MANIFEST_WRITTEN_HOOK);
+}
+
+/// Run once on this thread when the next table from before ids it gives an
+/// id has its directory at the id's, before any record carries the id
+pub fn after_adoption_directory_moved(hook: impl FnOnce() + 'static) {
+    ADOPTION_DIRECTORY_MOVED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn adoption_directory_moved() {
+    run_hook(&ADOPTION_DIRECTORY_MOVED_HOOK);
 }
 
 /// Run once on this thread when its next column type change wrote the
@@ -4352,6 +4374,8 @@ pub fn reset_all() {
     KEY_READS_OFF.with(|off| off.set(false));
     CATALOG_COPIES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     CATALOG_COPIES_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    ADOPTION_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    ADOPTION_DIRECTORY_MOVED_HOOK.with(|slot| *slot.borrow_mut() = None);
     RETYPE_OUTPUTS_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     RETYPE_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     ANALYZE_ROWS_COLLECTED_HOOK.with(|slot| *slot.borrow_mut() = None);

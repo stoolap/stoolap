@@ -1,0 +1,51 @@
+// Writes the fixtures of releases v0.4.0, v0.4.2 and v0.5.1: a01 (closed) and a02_committed (killed after a commit).
+use stoolap::Database;
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else if entry.file_name() != "db.lock" {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+fn main() {
+    let out = std::env::args().nth(1).expect("output directory");
+    let case = std::env::args().nth(2).expect("case");
+    let open = format!("{out}/{case}.open");
+    let db = Database::open(&format!("file://{open}?checkpoint_interval=3600")).unwrap();
+    let run = |sqls: &[&str]| for sql in sqls { db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}")); };
+    run(&[
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO s SELECT value, value FROM generate_series(1, 100)",
+    ]);
+    let image = format!("{out}/{case}");
+    match case.as_str() {
+        "a01" => {
+            run(&[
+                "CREATE INDEX s_n ON s (n)",
+                "CREATE TABLE e (id INTEGER PRIMARY KEY, n INTEGER)",
+                "CREATE UNIQUE INDEX e_n ON e (n)",
+                "CREATE VIEW low AS SELECT id, n FROM s WHERE id <= 3",
+            ]);
+            db.close().unwrap();
+            copy_dir(open.as_ref(), image.as_ref());
+        }
+        "a02_committed" => {
+            run(&["PRAGMA CHECKPOINT", "INSERT INTO s VALUES (101, 101)"]);
+            copy_dir(open.as_ref(), image.as_ref());
+            db.close().unwrap();
+        }
+        "a02_uncommitted" => {
+            run(&["PRAGMA CHECKPOINT", "BEGIN", "INSERT INTO s VALUES (101, 101)"]);
+            copy_dir(open.as_ref(), image.as_ref());
+            let _ = db.execute("ROLLBACK", ());
+            db.close().unwrap();
+        }
+        other => panic!("unknown case {other}"),
+    }
+    std::fs::remove_dir_all(&open).unwrap();
+}
