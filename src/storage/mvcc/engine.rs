@@ -172,6 +172,11 @@ struct ReplayLog {
     /// The ids CreateTable records carried whose manifest the open did not
     /// find, though the table's files are made with it before its record
     lost: KeySet<crate::storage::volume::manifest::TableId>,
+    /// The LSN of the snapshot of a database from before volumes: its build
+    /// replays that record too, and passes by a record of a table it lacks
+    snapshot_lsn: Option<u64>,
+    /// The tables such a log names that nothing made, each warned of once
+    passed_by: KeySet<String>,
 }
 
 /// A table's name as a log record spells it, its store and its segment manager
@@ -1739,7 +1744,10 @@ impl MVCCEngine {
                     }
                 };
                 self.load_standalone_volumes();
-                snapshot_lsn
+                // Its build logged a row before it applied it, so the
+                // snapshot may lack the record at its own LSN
+                log.snapshot_lsn = Some(snapshot_lsn);
+                snapshot_lsn.saturating_sub(1)
             } else {
                 0
             };
@@ -2081,20 +2089,9 @@ impl MVCCEngine {
             // we can load the previous one and replay WAL from its LSN.
             let snapshot_paths = Self::find_snapshots_newest_first(&entry.path());
             for snapshot_path in &snapshot_paths {
-                let vol_path = snapshot_path.with_extension("vol");
-                let has_vol = vol_path.exists();
-
-                // Use volume loading for large snapshots (>16MB) or if a .vol file exists
-                let file_size = std::fs::metadata(snapshot_path)
-                    .map(|m| m.len())
-                    .unwrap_or(0);
-                let use_volume = has_vol || file_size > 16 * 1024 * 1024;
-
-                let load_result = if use_volume {
-                    self.load_table_snapshot_as_volume(&table_name, snapshot_path, false)?
-                } else {
-                    self.load_table_snapshot(&table_name, snapshot_path, false)
-                };
+                // Into the hot buffer whatever its size: the log is replayed
+                // over it, and the open seals it
+                let load_result = self.load_table_snapshot(&table_name, snapshot_path, false);
                 match load_result {
                     Ok(source_lsn) => {
                         any_snapshot_loaded = true;
@@ -2526,7 +2523,17 @@ impl MVCCEngine {
 
         // Use two-phase recovery for crash consistency
         // This ensures uncommitted transactions are NOT applied after a crash
-        let result = pm.replay_two_phase(from_lsn, |entry| self.apply_wal_entry(entry, &mut log));
+        let result = pm.replay_two_phase(from_lsn, |entry| {
+            // The snapshot may hold the record at its LSN already
+            let in_snapshot = log.snapshot_lsn == Some(entry.lsn);
+            match self.apply_wal_entry(entry, &mut log) {
+                Err(e) if in_snapshot => {
+                    eprintln!("Warning: the record at the snapshot's LSN was passed by: {e}");
+                    Ok(())
+                }
+                applied => applied,
+            }
+        });
 
         match result {
             Ok(info) => {
@@ -2851,6 +2858,9 @@ impl MVCCEngine {
         ) {
             log.table = None;
         }
+        if self.names_no_table(&entry, log) {
+            return Ok(());
+        }
         match entry.operation {
             WALOperationType::CreateTable => {
                 let (schema, table_id, auto_increment) =
@@ -3108,7 +3118,10 @@ impl MVCCEngine {
                     if entry.data.first() == Some(&ALTER_RENAME_TABLE) {
                         let new = renamed_to(&entry.data).unwrap_or_default().to_lowercase();
                         let old = entry.table_name.to_lowercase();
-                        log.failed_renames.push((entry.lsn, old, new, e));
+                        // At the snapshot's LSN the snapshot may hold the table renamed
+                        if log.snapshot_lsn != Some(entry.lsn) {
+                            log.failed_renames.push((entry.lsn, old, new, e));
+                        }
                         return Ok(());
                     }
                     eprintln!("Warning: Failed to replay ALTER TABLE: {}", e);
@@ -3160,6 +3173,40 @@ impl MVCCEngine {
         }
 
         Ok(())
+    }
+
+    /// Whether `entry`, in the log of a database from before volumes, is a
+    /// row or a column change of a table the catalog lacks: that build wrote
+    /// no record for a table a transaction created, and passed these by
+    fn names_no_table(
+        &self,
+        entry: &crate::storage::mvcc::wal_manager::WALEntry,
+        log: &mut ReplayLog,
+    ) -> bool {
+        use crate::storage::mvcc::wal_manager::WALOperationType::{
+            AlterTable, Delete, Insert, Update,
+        };
+        let renames = entry.data.first() == Some(&ALTER_RENAME_TABLE);
+        if log.snapshot_lsn.is_none()
+            || !matches!(entry.operation, Insert | Update | Delete | AlterTable)
+            || (entry.operation == AlterTable && renames)
+            || (log.table.as_ref()).is_some_and(|table| table.0 == entry.table_name)
+        {
+            return false;
+        }
+        let table = entry.table_name.to_lowercase();
+        if self.schemas.read().contains_key(&table) {
+            return false;
+        }
+        if !log.passed_by.contains(&table) {
+            eprintln!(
+                "Warning: the log names table '{}' from LSN {} and neither the snapshot nor \
+                 the log made it: its records are passed by",
+                table, entry.lsn
+            );
+            log.passed_by.insert(table);
+        }
+        true
     }
 
     /// The store and segment manager of the table a data record names, kept

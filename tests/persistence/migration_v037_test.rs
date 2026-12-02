@@ -1451,8 +1451,7 @@ fn test_migration_v037_large_snapshot_reads_from_volumes_after_snapshots_go() {
 }
 
 #[test]
-fn test_migration_v037_large_snapshot_that_cannot_be_promoted_fails_the_open() {
-    // Serialised with the test that makes promotion fail
+fn test_migration_v037_large_snapshot_whose_volume_directory_cannot_be_made_fails_the_open() {
     #[cfg(feature = "test-failpoints")]
     let _failpoints = stoolap::test_failpoints::FailpointGuard::new();
     let tmp = tempfile::tempdir().unwrap();
@@ -1462,12 +1461,9 @@ fn test_migration_v037_large_snapshot_that_cannot_be_promoted_fails_the_open() {
     std::fs::create_dir_all(db_dir.join("volumes")).unwrap();
     std::fs::write(db_dir.join("volumes").join("big"), b"not a directory").unwrap();
 
-    let Err(error) = Database::open(&format!("file://{}", db_dir.display())) else {
-        panic!("the open succeeded without the table's volume");
-    };
     assert!(
-        error.to_string().contains("could not be promoted"),
-        "{error}"
+        Database::open(&format!("file://{}", db_dir.display())).is_err(),
+        "the open succeeded without the table's volume"
     );
     assert!(
         db_dir.join("snapshots").join("big").exists(),
@@ -1475,44 +1471,63 @@ fn test_migration_v037_large_snapshot_that_cannot_be_promoted_fails_the_open() {
     );
 }
 
-#[cfg(feature = "test-failpoints")]
 #[test]
-fn test_migration_v037_a_promotion_that_failed_part_way_migrates_again_at_the_next_open() {
-    use std::sync::atomic::Ordering;
-    use stoolap::test_failpoints::{FailpointGuard, SNAPSHOT_VOLUME_COPY_FAIL};
+fn test_migration_v037_large_snapshot_row_from_before_an_added_column_reads_its_default() {
+    use stoolap::core::{DataType, Row, SchemaBuilder, Value};
+    use stoolap::storage::mvcc::{RowVersion, SnapshotReader, SnapshotWriter};
 
-    let _failpoints = FailpointGuard::new();
+    #[cfg(feature = "test-failpoints")]
+    let _failpoints = stoolap::test_failpoints::FailpointGuard::new();
     let tmp = tempfile::tempdir().unwrap();
-    let db_dir = tmp.path().join("retried");
-    copy_v037db_with_a_large_snapshot(&db_dir);
-    let dsn = format!("file://{}", db_dir.display());
+    let db_dir = tmp.path().join("widened");
+    copy_v037db(&db_dir);
+    let snapshots = db_dir.join("snapshots");
+    let users = std::fs::read_dir(snapshots.join("users"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "bin"))
+        .unwrap();
+    let lsn = SnapshotReader::open(&users).unwrap().source_lsn();
+    let path = snapshots.join("wide").join(users.file_name().unwrap());
+    // Rows of two values under a schema of three: written before the column was added
+    let schema = SchemaBuilder::new("wide")
+        .column("id", DataType::Integer, false, true)
+        .column("payload", DataType::Text, false, false)
+        .add_with_constraints(
+            "c",
+            DataType::Integer,
+            true,
+            false,
+            false,
+            Some("7".to_string()),
+            None,
+        )
+        .build();
+    let mut writer = SnapshotWriter::with_source_lsn(&path, lsn).unwrap();
+    writer.write_schema(&schema).unwrap();
+    for start in (1..=100_000i64).step_by(10_000) {
+        let batch: Vec<(i64, RowVersion)> = (start..start + 10_000)
+            .map(|id| {
+                let row = vec![Value::Integer(id), Value::text(payload(id))];
+                (id, RowVersion::new(-1, Row::from_values(row)))
+            })
+            .collect();
+        writer.append_batch(&batch).unwrap();
+    }
+    writer.finalize().unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > 16 * 1024 * 1024);
 
-    SNAPSHOT_VOLUME_COPY_FAIL.store(true, Ordering::Release);
-    let first = Database::open(&dsn);
-    SNAPSHOT_VOLUME_COPY_FAIL.store(false, Ordering::Release);
-    assert!(
-        first.is_err(),
-        "the open succeeded without the table's copy"
-    );
-    drop(first);
-
-    let db = Database::open(&dsn).unwrap();
-    assert!(
-        !db_dir.join("snapshots").exists(),
-        "the migration left snapshots/"
-    );
-    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM big"), 100_000);
+    let db = Database::open(&format!("file://{}", db_dir.display())).unwrap();
+    assert_eq!(query_i64(&db, "SELECT c FROM wide WHERE id = 5"), 7);
     assert_eq!(
-        query_i64(&db, "SELECT SUM(LENGTH(payload)) FROM big"),
-        200 * 100_000
+        query_i64(&db, "SELECT COUNT(*) FROM wide WHERE c = 7"),
+        100_000
     );
-    assert_eq!(
-        query_str(&db, "SELECT payload FROM big WHERE id = 77777"),
-        Some(payload(77777))
-    );
-    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM users"), 13);
-    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM orders"), 22);
     db.close().unwrap();
+
+    let db = Database::open(&format!("file://{}", db_dir.display())).unwrap();
+    assert_eq!(query_i64(&db, "SELECT c FROM wide WHERE id = 5"), 7);
 }
 
 #[cfg(feature = "test-failpoints")]
