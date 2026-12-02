@@ -8474,6 +8474,8 @@ impl MVCCEngine {
                 let mut deferred = false;
                 // The one V4 volume a cycle rewrites for its format alone
                 let mut v4_position: Option<usize> = None;
+                // A volume of a batch left out is no V4 pick, so the next V4 is
+                let deferred_ids = mgr.deferred_ids(definition);
                 {
                     // The map under the manifest guard: a volume a
                     // registration added is in both, with its birth
@@ -8517,6 +8519,7 @@ impl MVCCEngine {
                         let own_reason = oversized || tombstoned || shed_dead;
                         let v4 = v4_position.is_none()
                             && !own_reason
+                            && !deferred_ids.contains(&seg.segment_id)
                             && segs.get(&seg.segment_id).is_some_and(|cs| {
                                 cs.file.as_ref().is_some_and(|file| file.is_v4())
                             });

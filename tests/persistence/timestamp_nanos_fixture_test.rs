@@ -279,8 +279,7 @@ struct Case {
     outcome: Outcome,
 }
 
-const ROUND: &str = "give the row a time this version stores, such as its own rounded";
-const OWN: &str = "give the row a value of its own for the column: what that version reads";
+const ROUND: &str = "give the row a value of its own for the column: what that version reads";
 const BACK: &str = "ALTER TABLE t MODIFY COLUMN k TEXT";
 const WHOLE_ROWS: &[&str] = &[
     "1 2024-01-01T00:00:00.123456789+00:00",
@@ -385,7 +384,7 @@ const CASES: &[Case] = &[
         entrance: Entrance::Volume,
         cell: Cell::Absent,
         later: Later::Kept,
-        outcome: Outcome::Refused("row 1", OWN),
+        outcome: Outcome::Refused("row 1", ROUND),
     },
     Case {
         fixture: "v051/default_whole",
@@ -516,14 +515,14 @@ const CASES: &[Case] = &[
         entrance: Entrance::Backup,
         cell: Cell::Absent,
         later: Later::Kept,
-        outcome: Outcome::Refused("row 1", OWN),
+        outcome: Outcome::Refused("row 1", ROUND),
     },
     Case {
         fixture: "v040/backup_absent_spaced",
         entrance: Entrance::Backup,
         cell: Cell::Absent,
         later: Later::Kept,
-        outcome: Outcome::Refused("row 1", OWN),
+        outcome: Outcome::Refused("row 1", ROUND),
     },
     Case {
         fixture: "v040/backup_absent_whole",
@@ -904,4 +903,31 @@ fn a_batch_left_for_a_time_no_table_stores_is_read_again_once_a_delete_applies()
         "(batch read, compaction published) at each checkpoint"
     );
     assert_eq!(rows(&db, "SELECT id FROM t"), lines(&["2"]));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_batch_left_for_a_time_no_table_stores_leaves_the_next_older_volume_to_convert() {
+    use std::{cell::Cell, rc::Rc};
+    use stoolap::test_failpoints as fp;
+    let (_dir, dsn) = copied("v042/v4_default_hidden_second");
+    let db = Database::open(&format!("{dsn}&target_volume_rows=65536")).unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let (read, published) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let (r, p) = (Rc::clone(&read), Rc::clone(&published));
+        fp::after_compaction_dedup(move |_| r.set(true));
+        fp::after_compaction_published(move || p.set(true));
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        seen.push((read.get(), published.get()));
+    }
+    assert_eq!(
+        seen,
+        [(true, false), (true, true), (false, false)],
+        "(batch read, compaction published) at each checkpoint"
+    );
+    assert_eq!(
+        rows(&db, "SELECT COUNT(*), MIN(ts) FROM t"),
+        lines(&["65541 2024-01-01T00:00:00+00:00"])
+    );
 }

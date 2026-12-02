@@ -3359,11 +3359,17 @@ impl SegmentManager {
     /// Whether the batch `ids` was left out at definition epoch `epoch`,
     /// with no segment or tombstone changed since
     pub fn batch_deferred(&self, ids: &[u64], epoch: u64) -> bool {
+        !ids.is_empty() && self.deferred_ids(epoch) == ids
+    }
+
+    /// The volumes of the batch left out at definition epoch `epoch` while it
+    /// stands, with no segment or tombstone changed since; none otherwise
+    pub fn deferred_ids(&self, epoch: u64) -> Vec<u64> {
         let changes = self.change_epoch();
-        self.deferred_batch
-            .lock()
-            .as_ref()
-            .is_some_and(|(held, at, read)| held == ids && *at == epoch && *read == changes)
+        match &*self.deferred_batch.lock() {
+            Some((held, at, read)) if *at == epoch && *read == changes => held.clone(),
+            _ => Vec::new(),
+        }
     }
 
     /// Bumped after each published segment or tombstone change

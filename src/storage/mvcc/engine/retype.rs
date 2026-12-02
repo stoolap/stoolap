@@ -357,9 +357,7 @@ pub(super) fn unstored_source(column: &str, held: DataType) -> String {
             "holds no value of its own in column '{column}', whose DEFAULT this version reads \
              as a time it does not store"
         ),
-        _ => format!(
-            "holds in column '{column}' a time an earlier version stored and this version does not"
-        ),
+        _ => format!("gives column '{column}' a time this version does not store"),
     }
 }
 
@@ -367,15 +365,13 @@ pub(super) fn unstored_source(column: &str, held: DataType) -> String {
 /// that the row gives `column`, where it holds a `held`: an error's last words
 pub(super) fn mend_unstored(table: &str, column: &str, held: DataType) -> String {
     match held {
-        // That version may read the DEFAULT otherwise, as NULL among others
-        DataType::Null => "give the row a value of its own for the column: what that version \
-                           reads there, rounded to the microsecond if it is a time"
+        // A replayed row holds its DEFAULT, which that version may read otherwise, as NULL
+        // among others. A statement over the column can change other rows: 0.3.5 truncates a
+        // far time to 1970
+        DataType::Null | DataType::Timestamp => "give the row a value of its own for the \
+                                                 column: what that version reads there, \
+                                                 rounded to the microsecond if it is a time"
             .to_string(),
-        // A statement over the column can change other rows: 0.3.5 truncates a far time to 1970
-        DataType::Timestamp => {
-            "give the row a time this version stores, such as its own rounded to the microsecond"
-                .to_string()
-        }
         // That version changed the column's type alone and refuses an UPDATE of such a row
         held => format!(
             "delete the row or change the column back to the type its rows hold, as in ALTER \

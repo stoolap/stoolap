@@ -136,6 +136,11 @@ v4_default_hidden_apart
     the same with rows 2 to 5 logged after, so the copy that hides row 1
     seals into a volume a compaction does not batch with the first. From
     generator_default_hidden_apart_v042.rs.txt, run the same way.
+v4_default_hidden_second
+    v4_default_hidden_apart with a second volume sealed between, after ts
+    was added: rows 1000 to 66535, each with ts 2024-01-01, a volume a
+    compaction converts apart from the first with target_volume_rows=65536.
+    From generator_second_v4_v042.rs.txt, run the same way.
 v4_text_changed_back, v4_text_row_deleted
     v4_text_now_timestamp, then what that release can do about row 1: the
     column changed back with MODIFY COLUMN k TEXT, or the row deleted, and
