@@ -361,3 +361,32 @@ fn a_column_added_after_the_upgrade_begins_there_in_an_older_table() {
     let db = Database::open(&dsn).unwrap();
     assert_eq!(rows(&db, read), expected, "after a reopen");
 }
+
+#[test]
+fn an_added_column_name_the_history_cannot_keep_whole_is_refused() {
+    for (len, fits) in [(65_533, true), (65_534, false), (65_535, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+        let name = "c".repeat(len);
+        let db = Database::open(&dsn).unwrap();
+        run(&db, &SEALED_ROW);
+        let added = db.execute(
+            &format!("ALTER TABLE u ADD COLUMN {name} INTEGER DEFAULT 9"),
+            (),
+        );
+        assert_eq!(added.is_ok(), fits, "a name of {len} bytes");
+        let expected: Vec<Row> = if fits {
+            vec![vec![Some(1), Some(11), Some(22), Some(9)]]
+        } else {
+            vec![vec![Some(1), Some(11), Some(22)]]
+        };
+        assert_eq!(rows(&db, "SELECT * FROM u"), expected, "{len} bytes");
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        db.close().unwrap();
+
+        let db = Database::open(&dsn).unwrap();
+        assert_eq!(rows(&db, "SELECT * FROM u"), expected, "{len}, reopened");
+        db.execute("ALTER TABLE u ADD COLUMN z INTEGER", ())
+            .unwrap();
+    }
+}

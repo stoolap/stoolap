@@ -5633,6 +5633,12 @@ impl MVCCEngine {
         event: ColumnEvent<'_>,
     ) -> Result<()> {
         check_stored_schema(schema)?;
+        if let ColumnEvent::Added(column) = &event {
+            let mark = crate::storage::volume::writer::add_marker(column).len();
+            check_stored(mark, || {
+                "an added column's name with its history mark".into()
+            })?;
+        }
         let name = to_lowercase_cow(table_name);
         let Some(mgr) = self.segment_managers.read().get(name.as_ref()).cloned() else {
             return Ok(());
