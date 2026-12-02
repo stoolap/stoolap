@@ -1831,6 +1831,12 @@ impl MVCCEngine {
                 && !has_legacy_snapshots
                 && self.give_older_tables_ids(pm, replay_from_lsn)?;
             let awaiting = (self.segment_managers.read().values()).any(|mgr| mgr.awaits_move());
+            if awaiting && !settled {
+                return Err(Error::internal(
+                    "tables are being moved to id directories and the log no longer reads \
+                     as their catalog alone (refusing to cut it)",
+                ));
+            }
             if assigned || awaiting {
                 self.loading_from_disk.store(false, Ordering::Release);
                 self.move_tables_to_id_directories(replay_from_lsn)?;
@@ -2507,7 +2513,8 @@ impl MVCCEngine {
     /// - Phase 2: Apply only entries from committed transactions
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
-    /// Returns whether the log held catalog records only, none left unapplied.
+    /// Returns whether the log held catalog records only, none left unapplied
+    /// and none damaged.
     /// `log` holds the managers the open loaded from directories of table ids
     fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<bool> {
         let pm = match self.persistence.as_ref() {
@@ -2581,7 +2588,7 @@ impl MVCCEngine {
                 // This is O(N + M) instead of O(N * M) when populating each index separately
                 self.populate_all_indexes();
 
-                Ok(!log.changed && info.skipped_entries == 0)
+                Ok(!log.changed && info.skipped_entries == 0 && info.damaged_records == 0)
             }
             Err(e) => Err(e),
         }
@@ -7519,8 +7526,8 @@ impl MVCCEngine {
     /// Gives every table created before ids an id, written into its manifest
     /// where it lies, when the log may be cut and each one's manifest holds
     /// the boundary `from_lsn` the open replayed from; whether any took one.
-    /// A directory that lists a volume and has no table, or has a table and
-    /// no manifest, leaves every table as it is
+    /// A directory that lists a volume and has no table, or has a table, no
+    /// manifest and any file but an unfinished manifest, leaves all as it is
     fn give_older_tables_ids(&self, pm: &PersistenceManager, from_lsn: u64) -> Result<bool> {
         if !self.may_cut() {
             return Ok(false);
@@ -7550,8 +7557,14 @@ impl MVCCEngine {
                 .keys()
                 .filter(|name| !mgrs.contains_key(name.as_str()))
             {
-                if volumes.join(name).exists() {
-                    return Ok(false);
+                // A stopped write of the first manifest left its directory, at most with this
+                let unfinished = std::fs::read_dir(volumes.join(name)).map(|mut entries| {
+                    entries.all(|e| e.is_ok_and(|e| e.file_name() == "manifest.manifest.tmp"))
+                });
+                match unfinished {
+                    Ok(true) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Ok(false),
                 }
                 older.push(name.clone());
             }

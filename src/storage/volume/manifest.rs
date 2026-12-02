@@ -3823,13 +3823,22 @@ impl SegmentManager {
     }
 
     /// Gives a table created before ids the id `id`, written into its
-    /// manifest where it lies. The directory moves by `move_to_id_directory`,
-    /// once the log restates the table with the id
+    /// manifest where it lies, the directory's entry durable as for a table
+    /// created now. The directory moves by `move_to_id_directory`, once the
+    /// log restates the table with the id
     pub fn take_id(&self, id: TableId) -> Result<()> {
         self.loaded_under_name();
         self.manifest.write().table_id = Some(id);
         let _ = self.table_id.set(id);
         self.persist_manifest_only()?;
+        if let Some(volume_dir) = self.volume_dir.as_ref() {
+            for dir in [Some(volume_dir.as_path()), volume_dir.parent()] {
+                let Some(dir) = dir else { continue };
+                sync_dir(dir).map_err(|e| {
+                    crate::core::Error::internal(format!("failed to sync {}: {e}", dir.display()))
+                })?;
+            }
+        }
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::adoption_manifest_written();
         Ok(())

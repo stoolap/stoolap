@@ -413,3 +413,56 @@ fn a_kill_after_the_manifest_of_a_table_the_log_names_twice_is_finished() {
     let moved = table_dirs(&image);
     assert!(moved.len() == 1 && is_id(&moved[0]), "{moved:?}");
 }
+
+#[test]
+fn a_kill_before_the_first_manifest_of_a_table_without_a_directory_is_tried_again() {
+    for (left, file) in [
+        ("its directory", None),
+        ("an unfinished manifest", Some("manifest.manifest.tmp")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("db");
+        fixture("only_an_empty_table_v0_4_0", &db_dir);
+        std::fs::create_dir_all(db_dir.join("volumes/e")).unwrap();
+        if let Some(file) = file {
+            std::fs::write(db_dir.join("volumes/e").join(file), b"cut short").unwrap();
+        }
+
+        Database::open(&dsn(&db_dir)).unwrap().close().unwrap();
+        let db = Database::open(&dsn(&db_dir)).unwrap();
+        db.execute("ALTER TABLE e RENAME TO f", ())
+            .unwrap_or_else(|e| panic!("a kill that left {left}: {e}"));
+        let moved = table_dirs(&db_dir);
+        assert!(moved.len() == 1 && is_id(&moved[0]), "{left}: {moved:?}");
+    }
+}
+
+#[test]
+fn a_log_with_a_damaged_record_gives_no_table_an_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    fixture("closed_by_v0_5_1", &db_dir);
+    let log = std::fs::read_dir(db_dir.join("wal"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with("lsn-0.log"))
+        .unwrap();
+    let mut bytes = std::fs::read(&log).unwrap();
+    let view = (bytes.windows(6).rposition(|w| w == b"SELECT")).expect("the copy of the view");
+    bytes[view] ^= 0xFF;
+    std::fs::write(&log, &bytes).unwrap();
+    let logs_before = std::fs::read_dir(db_dir.join("wal")).unwrap().count();
+
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert_eq!(table_dirs(&db_dir), ["e", "s"], "a table took an id");
+    assert_eq!(
+        std::fs::read(&log).unwrap(),
+        bytes,
+        "the open's checkpoint cut the damaged log"
+    );
+    assert_eq!(
+        std::fs::read_dir(db_dir.join("wal")).unwrap().count(),
+        logs_before
+    );
+    assert_eq!(rows(&db, "SELECT id, n FROM s ORDER BY id"), hundred());
+}

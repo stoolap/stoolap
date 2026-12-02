@@ -618,6 +618,8 @@ pub struct TwoPhaseRecoveryInfo {
     pub applied_entries: u64,
     /// Number of WAL entries skipped (from aborted/in-doubt transactions)
     pub skipped_entries: u64,
+    /// Number of records that did not read whole, which the replay passed over
+    pub damaged_records: u64,
     /// The highest transaction id of any whole record replayed or not
     pub max_txn_id: i64,
 }
@@ -1992,6 +1994,7 @@ impl WALManager {
         // =====================================================
         let mut applied_count = 0u64;
         let mut skipped_count = 0u64;
+        let mut damaged_count = 0u64;
         // Every transaction id a whole record carries, committed or not: a
         // new transaction taking one would commit the old one's records too
         let mut max_txn_id = 0i64;
@@ -2061,6 +2064,7 @@ impl WALManager {
                     }
                 }
             }
+            damaged_count += scanned.damaged;
             if scanned.damaged > 0 {
                 eprintln!(
                     "Warning: WAL file {:?} held {} damaged records; recovery read on past them",
@@ -2079,6 +2083,7 @@ impl WALManager {
             aborted_transactions: aborted_txns.len(),
             applied_entries: applied_count,
             skipped_entries: skipped_count,
+            damaged_records: damaged_count,
             max_txn_id,
         })
     }
