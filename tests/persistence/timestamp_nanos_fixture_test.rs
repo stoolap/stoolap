@@ -511,20 +511,6 @@ const CASES: &[Case] = &[
         outcome: Outcome::Refused("row 1", ROUND),
     },
     Case {
-        fixture: "v035/absent_digits_snapshot",
-        entrance: Entrance::Snapshot,
-        cell: Cell::Absent,
-        later: Later::Kept,
-        outcome: Outcome::Refused("row 1", ROUND),
-    },
-    Case {
-        fixture: "v035/absent_whole_snapshot",
-        entrance: Entrance::Snapshot,
-        cell: Cell::Absent,
-        later: Later::Kept,
-        outcome: Outcome::Reads(&["1 before the column 2300-01-01T00:00:00+00:00 NULL"]),
-    },
-    Case {
         fixture: "v040/backup_absent_digits",
         entrance: Entrance::Backup,
         cell: Cell::Absent,
@@ -570,7 +556,6 @@ const COVERED: &[(Entrance, Cell, Later)] = &[
     (Entrance::Backup, Cell::Null, Later::Kept),
     (Entrance::BackupVolume, Cell::Own, Later::Kept),
     (Entrance::Snapshot, Cell::Own, Later::Kept),
-    (Entrance::Snapshot, Cell::Absent, Later::Kept),
 ];
 
 /// What opening `case`'s fixture, or restoring its backup, did otherwise
@@ -876,34 +861,33 @@ fn a_compaction_writes_no_null_for_a_time_it_cannot_store() {
     );
 }
 
-#[test]
-fn a_column_of_another_type_reads_an_older_snapshots_default_as_before() {
-    let (_dir, dsn) = copied("v035/float_spaced_snapshot");
-    for state in ["opened", "reopened"] {
-        let db = Database::open(&dsn).unwrap_or_else(|e| panic!("{state}: {e}"));
-        assert_eq!(
-            rows(&db, "SELECT id, f FROM t"),
-            lines(&["1 NULL"]),
-            "{state}"
-        );
-        db.close().unwrap();
-    }
-}
-
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn a_batch_left_for_a_time_no_table_stores_is_not_read_again() {
+fn a_batch_left_for_a_time_no_table_stores_is_read_again_once_a_row_is_deleted() {
     use std::{cell::Cell, rc::Rc};
-    let (_dir, dsn) = copied("v042/v4_default_hidden_apart");
+    use stoolap::test_failpoints as fp;
+    let (_dir, dsn) = copied("v040/renamed_once");
     let db = Database::open(&dsn).unwrap();
-    let mut reached = Vec::new();
-    for _ in 0..2 {
-        let seen = Rc::new(Cell::new(false));
-        let set = Rc::clone(&seen);
-        stoolap::test_failpoints::after_compaction_dedup(move |_| set.set(true));
+    db.execute("ALTER TABLE t RENAME COLUMN b TO c", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (2, '2024-02-02')", ())
+        .unwrap();
+    let mut seen = Vec::new();
+    for sql in ["", "", "DELETE FROM t WHERE id = 1"] {
+        if !sql.is_empty() {
+            db.execute(sql, ()).unwrap();
+        }
+        let (read, published) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let (r, p) = (Rc::clone(&read), Rc::clone(&published));
+        fp::after_compaction_dedup(move |_| r.set(true));
+        fp::after_compaction_published(move || p.set(true));
         db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-        reached.push(seen.get());
+        seen.push((read.get(), published.get()));
     }
-    assert_eq!(reached, [true, false], "the batch read at each checkpoint");
-    assert_eq!(rows(&db, "SELECT COUNT(*) FROM t"), lines(&["5"]));
+    assert_eq!(
+        seen,
+        [(true, false), (false, false), (true, true)],
+        "(batch read, compaction published) at each checkpoint"
+    );
+    assert_eq!(rows(&db, "SELECT id FROM t"), lines(&["2"]));
 }

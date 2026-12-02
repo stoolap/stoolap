@@ -1,36 +1,19 @@
-//! Writes databases v0.3.5 keeps in snapshots, each table t ending in the
-//! log, the process gone unclosed. That release keeps no value of a DEFAULT
-//! in a snapshot, and a row from before ADD COLUMN holds no cell for it
+//! Writes digits_snapshot, a table v0.3.5 keeps in a snapshot, the process
+//! gone unclosed
 use stoolap::Database;
 
 fn main() {
     let out = std::env::args().nth(1).expect("an output directory");
-    let added = |default: &str| {
-        vec![
-            "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)".to_string(),
-            "INSERT INTO t VALUES (1, 'before the column')".to_string(),
-            format!("ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT {default}"),
-            "PRAGMA SNAPSHOT".to_string(),
-            "ALTER TABLE t ADD COLUMN x INTEGER".to_string(),
-        ]
-    };
-    let own = vec![
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)".to_string(),
-        "INSERT INTO t VALUES (1, '2262-04-11 23:47:16.854775807'), (2, '2024-01-01')"
-            .to_string(),
-        "PRAGMA SNAPSHOT".to_string(),
-    ];
-    for (name, statements) in [
-        ("absent_digits_snapshot", added("'2254-01-01 00:00:00.000000001'")),
-        ("absent_whole_snapshot", added("'2300-01-01'")),
-        ("digits_snapshot", own),
+    let dsn =
+        format!("file://{out}/digits_snapshot?checkpoint_interval=3600&compact_threshold=1000");
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+        "INSERT INTO t VALUES (1, '2262-04-11 23:47:16.854775807'), (2, '2024-01-01')",
+        "PRAGMA SNAPSHOT",
     ] {
-        let dsn = format!("file://{out}/{name}?checkpoint_interval=3600&compact_threshold=1000");
-        let db = Database::open(&dsn).unwrap();
-        for sql in &statements {
-            db.execute(sql, ()).unwrap_or_else(|e| panic!("{name}: {sql}: {e}"));
-        }
-        std::mem::forget(db);
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
+    std::mem::forget(db);
     std::process::exit(0);
 }

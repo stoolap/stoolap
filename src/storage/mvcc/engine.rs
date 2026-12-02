@@ -1078,13 +1078,11 @@ fn unstored_in_backup(
     ))
 }
 
-/// Gives each column of `schema` with a DEFAULT expression and no value,
-/// of type `only` when given, the value of its expression, which
-/// `normalize_row_to_schema` reads
-fn fill_schema_defaults(schema: &mut Schema, only: Option<DataType>) {
+/// Gives each column of `schema` with a DEFAULT expression and no value
+/// the value of its expression, which `normalize_row_to_schema` reads
+fn fill_schema_defaults(schema: &mut Schema) {
     for col in &mut schema.columns {
         if col.default_value.is_none()
-            && only.is_none_or(|kind| kind == col.data_type)
             && let Some(ref expr) = col.default_expr
         {
             // Backward-compat fallback for WAL/snapshots written before
@@ -2275,20 +2273,17 @@ impl MVCCEngine {
     /// Load a single table's snapshot from disk into the hot buffer.
     /// Returns the source_lsn from the snapshot header (0 if v2 format or not available)
     fn load_table_snapshot(&self, _table_name: &str, snapshot_path: &Path) -> Result<u64> {
-        // A log replayed after it widens rows with these, which the open then judges
-        let (schema, version_store, source_lsn) =
-            self.read_table_snapshot(snapshot_path, Some(DataType::Timestamp))?;
+        let (schema, version_store, source_lsn) = self.read_table_snapshot(snapshot_path)?;
         self.install_table(schema, version_store, false)?;
         Ok(source_lsn)
     }
 
     /// Reads a table's snapshot into a version store no map holds: its
-    /// schema, with the values of its defaults of type `only` when given,
-    /// the store with the snapshot's rows, and the snapshot's source LSN
+    /// schema, the store with the snapshot's rows, and the snapshot's
+    /// source LSN
     fn read_table_snapshot(
         &self,
         snapshot_path: &Path,
-        only: Option<DataType>,
     ) -> Result<(Schema, Arc<VersionStore>, u64)> {
         let mut reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
 
@@ -2296,8 +2291,7 @@ impl MVCCEngine {
         let source_lsn = reader.source_lsn();
 
         // Get the schema from the snapshot
-        let mut schema = reader.schema().clone();
-        fill_schema_defaults(&mut schema, only);
+        let schema = reader.schema().clone();
         let version_store = self.empty_version_store(&schema);
 
         // Load all rows from the snapshot
@@ -2349,7 +2343,7 @@ impl MVCCEngine {
         let vol_path = snapshot_path.with_extension("vol");
         let file_size = std::fs::metadata(snapshot_path).map_or(0, |m| m.len());
         if !vol_path.exists() && file_size <= 16 * 1024 * 1024 {
-            let (schema, store, _) = self.read_table_snapshot(snapshot_path, None)?;
+            let (schema, store, _) = self.read_table_snapshot(snapshot_path)?;
             if let Some((row_id, at, held, t)) = store.unstored_timestamp() {
                 let column = &schema.columns[at].name;
                 return Err(unstored_in_backup(&schema, row_id, column, held, &t));
@@ -2362,8 +2356,7 @@ impl MVCCEngine {
             });
         }
         let reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
-        let mut schema = reader.schema().clone();
-        fill_schema_defaults(&mut schema, None);
+        let schema = reader.schema().clone();
         let (volume, vol_path, scratch) = match vol_path.exists() {
             true => {
                 let volume = crate::storage::volume::io::read_volume_from_disk(&vol_path)?;
@@ -2836,7 +2829,7 @@ impl MVCCEngine {
             if !needs_update {
                 continue;
             }
-            fill_schema_defaults(CompactArc::make_mut(&mut *schema_guard), None);
+            fill_schema_defaults(CompactArc::make_mut(&mut *schema_guard));
         }
         drop(stores);
 
@@ -8831,6 +8824,7 @@ impl MVCCEngine {
             drop(outside);
             // Let go of the full map: from here to the cleanup only the
             // applied pairs are needed
+            let tombstones_read = tombstones.len();
             drop(tombstones);
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::compaction_deduped(applied_tombstones.len());
@@ -9124,7 +9118,7 @@ impl MVCCEngine {
                     }
                     // A time no table stores stays in its volume until a batch holds the copy hiding it
                     if transfer.nulled_any() {
-                        mgr.defer_batch(&old_ids, definition);
+                        mgr.defer_batch(&old_ids, definition, tombstones_read);
                         break 'prepare;
                     }
                 }
@@ -14067,7 +14061,7 @@ mod tests {
             snapshot.append_row(1, &version).unwrap();
             snapshot.finalize().unwrap();
             drop(snapshot);
-            fill_schema_defaults(&mut schema, None);
+            fill_schema_defaults(&mut schema);
             let vol_path = path.with_extension("vol");
             let converted = SnapshotReader::open(&path)
                 .and_then(|reader| convert_backup_snapshot(reader, &schema, &vol_path));

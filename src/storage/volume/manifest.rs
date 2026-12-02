@@ -2010,8 +2010,8 @@ pub struct SegmentManager {
     /// volumes are immutable, so a verdict stands until the segment goes
     key_order_verdicts: parking_lot::Mutex<KeyMap<u64, (Vec<usize>, bool)>>,
     /// The compaction batch left for a time no table stores, with the
-    /// definition epoch it was read at
-    deferred_batch: parking_lot::Mutex<Option<(Vec<u64>, u64)>>,
+    /// definition epoch and the tombstone count it was read at
+    deferred_batch: parking_lot::Mutex<Option<(Vec<u64>, u64, usize)>>,
     /// Serializes reload attempts. Concurrent callers block on this mutex
     /// instead of spinning, preventing CPU waste during disk I/O.
     reloading: parking_lot::Mutex<()>,
@@ -3349,18 +3349,21 @@ impl SegmentManager {
         (requested != done).then_some(requested)
     }
 
-    /// Leaves the compaction batch `ids`, read at definition epoch `epoch`,
-    /// out of later compactions: it gives a time no table stores
-    pub fn defer_batch(&self, ids: &[u64], epoch: u64) {
-        *self.deferred_batch.lock() = Some((ids.to_vec(), epoch));
+    /// Leaves the compaction batch `ids`, read at definition epoch `epoch`
+    /// with `tombstones` tombstones, out of later compactions while both
+    /// stand: it gives a time no table stores
+    pub fn defer_batch(&self, ids: &[u64], epoch: u64, tombstones: usize) {
+        *self.deferred_batch.lock() = Some((ids.to_vec(), epoch, tombstones));
     }
 
-    /// Whether the batch `ids` was left out at definition epoch `epoch`
+    /// Whether the batch `ids` was left out at definition epoch `epoch`,
+    /// with the tombstones it was read with
     pub fn batch_deferred(&self, ids: &[u64], epoch: u64) -> bool {
+        let tombstones = self.tombstone_count();
         self.deferred_batch
             .lock()
             .as_ref()
-            .is_some_and(|(held, at)| held == ids && *at == epoch)
+            .is_some_and(|(held, at, read)| held == ids && *at == epoch && *read == tombstones)
     }
 
     /// Whether a recluster request is open

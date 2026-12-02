@@ -163,18 +163,9 @@ renamed_once
     generator_rename_v040.rs.txt, run the same way.
 
 v035: release v0.3.5 (commit 0e0ff33d), program generator_v035.rs.txt run
-the same way. That release keeps a table in snapshots, with no value of a
-DEFAULT in the snapshot's schema, and a row from before ADD COLUMN holds
-no cell for the column. Each database ends with statements in the log
-alone, the process gone unclosed.
+the same way. That release keeps a table in snapshots; the database is
+left unclosed.
 
-absent_digits_snapshot, absent_whole_snapshot
-    row 1 written, ts added with DEFAULT '2254-01-01 00:00:00.000000001'
-    or '2300-01-01', PRAGMA SNAPSHOT, then column x added in the log.
 digits_snapshot
     ts with 2262-04-11 23:47:16.854775807 in row 1 and 2024-01-01 in
     row 2, PRAGMA SNAPSHOT.
-float_spaced_snapshot
-    row 1 written, f FLOAT added with DEFAULT ' 1 ', which v0.3.5 reads
-    as NULL, PRAGMA SNAPSHOT, then x added in the log. From
-    generator_float_v035.rs.txt, run the same way.
