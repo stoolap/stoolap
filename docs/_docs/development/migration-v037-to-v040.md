@@ -38,14 +38,16 @@ When you open a v0.3.7 database with v0.4.0 for the first time, the engine perfo
 
 1. Detects `snapshots/` directory exists and `volumes/` does not
 2. Loads all snapshot `.bin` files into the hot buffer
-3. Replays WAL entries written after the last snapshot
+3. Replays the WAL entries from the last snapshot on, the one at the snapshot's own position included, as v0.3.7 does
 4. Seals all hot data into immutable `.vol` files under `volumes/<table>/`
 5. Creates `manifest.bin` for each table
 6. Removes the `snapshots/` directory entirely
 
 ### Data Safety
 
-- **Zero data loss**: All rows from snapshots and WAL are preserved
+- **Zero data loss**: All rows from snapshots and WAL are preserved, whatever the size of a snapshot file
+- **A first snapshot a crash cut short**: opens with the tables v0.3.7 itself finds. Records of a table that v0.3.7 created inside a transaction and never wrote a snapshot of are passed by with a warning, as v0.3.7 passes them by
+- **One difference from v0.3.7**: a table dropped inside a transaction and created again opens with the dropped table's rows beside the new ones. If you did that, drop and recreate the table again outside a transaction with v0.3.7 before upgrading, or delete the old rows after it
 - **Atomic**: If migration fails partway, the original `snapshots/` directory is untouched
 - **Idempotent**: If interrupted, the next open retries from scratch
 - **Indexes**: All indexes (BTree, Hash, Bitmap, HNSW) are rebuilt during recovery

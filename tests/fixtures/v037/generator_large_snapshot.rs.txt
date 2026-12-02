@@ -1,0 +1,44 @@
+// Issue 1308: table big, whose snapshot file is above 16 MiB, and table small,
+// the same statements with few rows. <out> [rows of big] [length of its text]. A column with a default is added before
+// the snapshot and one row is updated after it. <out>/killed is the files as
+// they stood before the close, <out>/closed after it.
+use stoolap::Database;
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else if entry.file_name() != "db.lock" {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+fn main() {
+    let out = std::env::args().nth(1).expect("output directory");
+    let open = format!("{out}/closed");
+    let db = Database::open(&format!("file://{open}")).unwrap();
+    let run = |sql: &str| {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    let rows: i64 = std::env::args().nth(2).map_or(200_000, |n| n.parse().unwrap());
+    let pad = "x".repeat(std::env::args().nth(3).map_or(120, |n| n.parse().unwrap()));
+    for (table, rows) in [("big", rows), ("small", 10)] {
+        run(&format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER, t TEXT)"));
+        let mut id = 1;
+        while id <= rows {
+            let last = (id + 999).min(rows);
+            let values: Vec<String> = (id..=last).map(|i| format!("({i}, {i}, '{pad}')")).collect();
+            run(&format!("INSERT INTO {table} VALUES {}", values.join(", ")));
+            id = last + 1;
+        }
+        run(&format!("ALTER TABLE {table} ADD COLUMN c INTEGER DEFAULT 7"));
+    }
+    db.create_snapshot().unwrap();
+    for table in ["big", "small"] {
+        run(&format!("UPDATE {table} SET n = -1 WHERE id = 5"));
+    }
+    copy_dir(open.as_ref(), format!("{out}/killed").as_ref());
+    db.close().unwrap();
+}
