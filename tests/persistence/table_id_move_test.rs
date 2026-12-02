@@ -465,4 +465,57 @@ fn a_log_with_a_damaged_record_gives_no_table_an_id() {
         logs_before
     );
     assert_eq!(rows(&db, "SELECT id, n FROM s ORDER BY id"), hundred());
+    db.close().unwrap();
+    assert_eq!(
+        std::fs::read(&log).unwrap(),
+        bytes,
+        "a close with nothing written cut the damaged log"
+    );
+
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert_eq!(
+        table_dirs(&db_dir),
+        ["e", "s"],
+        "a table took an id at the second open"
+    );
+    assert_eq!(
+        std::fs::read(&log).unwrap(),
+        bytes,
+        "the second open cut the damaged log"
+    );
+    assert_eq!(count(&db, "s"), 100);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_log_file_that_does_not_open_gives_no_table_an_id() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    fixture("killed_after_a_commit", &db_dir);
+    let wal = db_dir.join("wal");
+    let log = std::fs::read_dir(&wal)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with("lsn-105.log"))
+        .unwrap();
+    // A later file, so the one holding the committed row is not the one appended to
+    std::fs::write(wal.join("wal_00000002-20261201-224337-lsn-107.log"), b"").unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&log).is_ok() {
+        return; // a user no permission stops
+    }
+
+    if let Ok(db) = Database::open(&dsn(&db_dir)) {
+        assert_eq!(table_dirs(&db_dir), ["s"], "a table took an id");
+        db.close().unwrap();
+    }
+    assert_eq!(table_dirs(&db_dir), ["s"], "a table took an id");
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert_eq!(
+        count(&db, "s"),
+        101,
+        "the row in the file that did not open"
+    );
 }

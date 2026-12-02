@@ -620,6 +620,8 @@ pub struct TwoPhaseRecoveryInfo {
     pub skipped_entries: u64,
     /// Number of records that did not read whole, which the replay passed over
     pub damaged_records: u64,
+    /// Number of log files that did not open, which the replay passed over
+    pub unread_files: u64,
     /// The highest transaction id of any whole record replayed or not
     pub max_txn_id: i64,
 }
@@ -1944,6 +1946,7 @@ impl WALManager {
                 };
             }
         };
+        let mut unread_files = 0u64;
         let mut scans = Vec::with_capacity(wal_files.len());
         for wal_path in wal_files {
             // The file `cut_torn_tail` read, nothing appended to it since
@@ -1978,6 +1981,7 @@ impl WALManager {
                 }
                 None => {
                     let Ok(mut file) = File::open(&wal_path) else {
+                        unread_files += 1;
                         continue; // Skip files we can't open
                     };
                     scan_wal(&mut file, &mut room, &mut outcome)
@@ -2043,7 +2047,10 @@ impl WALManager {
         for (wal_path, scanned) in scans {
             let mut file = match File::open(&wal_path) {
                 Ok(f) => f,
-                Err(_) => continue,
+                Err(_) => {
+                    unread_files += 1;
+                    continue;
+                }
             };
             let mut records = WalRecords::new(&mut file).map_err(|e| read_error(&wal_path, e))?;
             match &scanned.index {
@@ -2084,6 +2091,7 @@ impl WALManager {
             applied_entries: applied_count,
             skipped_entries: skipped_count,
             damaged_records: damaged_count,
+            unread_files,
             max_txn_id,
         })
     }

@@ -1749,7 +1749,7 @@ impl MVCCEngine {
 
             // Replay WAL entries after the checkpoint/snapshot LSN
             // A log of catalog records only adds nothing the files lack
-            let settled = self.replay_wal(replay_from_lsn, log)?;
+            let (settled, whole) = self.replay_wal(replay_from_lsn, log)?;
             if settled && !has_legacy_snapshots {
                 let counters = (self.version_stores.read().values())
                     .map(|store| (Arc::downgrade(store), store.get_auto_increment_counter()))
@@ -1828,10 +1828,11 @@ impl MVCCEngine {
             // Tables from before ids take ids when the files hold every
             // row; their directories move once the log restates them
             let assigned = settled
+                && whole
                 && !has_legacy_snapshots
                 && self.give_older_tables_ids(pm, replay_from_lsn)?;
             let awaiting = (self.segment_managers.read().values()).any(|mgr| mgr.awaits_move());
-            if awaiting && !settled {
+            if awaiting && !(settled && whole) {
                 return Err(Error::internal(
                     "tables are being moved to id directories and the log no longer reads \
                      as their catalog alone (refusing to cut it)",
@@ -1839,7 +1840,7 @@ impl MVCCEngine {
             }
             if assigned || awaiting {
                 self.loading_from_disk.store(false, Ordering::Release);
-                self.move_tables_to_id_directories(replay_from_lsn)?;
+                self.move_tables_to_id_directories(pm, replay_from_lsn)?;
                 self.loading_from_disk.store(true, Ordering::Release);
             }
 
@@ -2513,13 +2514,13 @@ impl MVCCEngine {
     /// - Phase 2: Apply only entries from committed transactions
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
-    /// Returns whether the log held catalog records only, none left unapplied
-    /// and none damaged.
+    /// Returns whether the log held catalog records only, none left unapplied,
+    /// and whether it read whole: no record damaged, no file left unopened.
     /// `log` holds the managers the open loaded from directories of table ids
-    fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<bool> {
+    fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<(bool, bool)> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok(false),
+            _ => return Ok((false, false)),
         };
 
         // Use two-phase recovery for crash consistency
@@ -2588,7 +2589,10 @@ impl MVCCEngine {
                 // This is O(N + M) instead of O(N * M) when populating each index separately
                 self.populate_all_indexes();
 
-                Ok(!log.changed && info.skipped_entries == 0 && info.damaged_records == 0)
+                Ok((
+                    !log.changed && info.skipped_entries == 0,
+                    info.damaged_records == 0 && info.unread_files == 0,
+                ))
             }
             Err(e) => Err(e),
         }
@@ -7577,10 +7581,12 @@ impl MVCCEngine {
         Ok(!older.is_empty())
     }
 
-    /// Checkpoints so that the log restates every table with its id, fails
-    /// unless the boundary passed `from_lsn`, the records up to which may
-    /// name a table without its id, then moves each directory that awaits it
-    fn move_tables_to_id_directories(&self, from_lsn: u64) -> Result<()> {
+    /// Makes the directories of the tables that took ids durable, checkpoints
+    /// so that the log restates every table with its id, fails unless the
+    /// boundary passed `from_lsn`, the records up to which may name a table
+    /// without its id, then moves each directory that awaits it
+    fn move_tables_to_id_directories(&self, pm: &PersistenceManager, from_lsn: u64) -> Result<()> {
+        crate::storage::volume::manifest::sync_table_directories(&pm.path().join("volumes"))?;
         self.checkpoint_cycle_inner(true)?;
         let mut awaiting: Vec<_> = (self.segment_managers.read().values())
             .filter(|mgr| mgr.awaits_move())

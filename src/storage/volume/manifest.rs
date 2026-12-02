@@ -852,6 +852,18 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Makes durable the entries of the table directories in `volume_dir` and
+/// the entry of `volume_dir` itself in the database directory
+pub fn sync_table_directories(volume_dir: &Path) -> Result<()> {
+    for dir in [Some(volume_dir), volume_dir.parent()] {
+        let Some(dir) = dir else { continue };
+        sync_dir(dir).map_err(|e| {
+            crate::core::Error::internal(format!("failed to sync {}: {e}", dir.display()))
+        })?;
+    }
+    Ok(())
+}
+
 /// The directory under `volume_dir` whose manifest is of table
 /// `table_name`, as the manifest was last written: a table created with an
 /// id keeps its files under the id, not its name
@@ -3823,22 +3835,13 @@ impl SegmentManager {
     }
 
     /// Gives a table created before ids the id `id`, written into its
-    /// manifest where it lies, the directory's entry durable as for a table
-    /// created now. The directory moves by `move_to_id_directory`, once the
-    /// log restates the table with the id
+    /// manifest where it lies. The directory moves by `move_to_id_directory`,
+    /// once the log restates the table with the id
     pub fn take_id(&self, id: TableId) -> Result<()> {
         self.loaded_under_name();
         self.manifest.write().table_id = Some(id);
         let _ = self.table_id.set(id);
         self.persist_manifest_only()?;
-        if let Some(volume_dir) = self.volume_dir.as_ref() {
-            for dir in [Some(volume_dir.as_path()), volume_dir.parent()] {
-                let Some(dir) = dir else { continue };
-                sync_dir(dir).map_err(|e| {
-                    crate::core::Error::internal(format!("failed to sync {}: {e}", dir.display()))
-                })?;
-            }
-        }
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::adoption_manifest_written();
         Ok(())
