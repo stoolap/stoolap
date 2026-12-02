@@ -2498,10 +2498,7 @@ impl SegmentedTable {
     fn column_default(&self, col_idx: usize) -> Value {
         let schema = self.hot.schema();
         if col_idx < schema.columns.len() {
-            let col = &schema.columns[col_idx];
-            col.default_value
-                .clone()
-                .unwrap_or_else(|| Value::null(col.data_type))
+            crate::storage::mvcc::table::absent_cell(&schema.columns[col_idx])
         } else {
             Value::Null(crate::core::DataType::Null)
         }

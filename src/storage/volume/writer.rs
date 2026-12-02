@@ -2837,7 +2837,7 @@ impl Accumulators {
                 values: &self.float_cols[idx],
                 nulls,
             },
-            StorageKind::Timestamp(idx) => TypedCells::TimestampNanos {
+            StorageKind::Timestamp(idx) => TypedCells::TimestampWords {
                 values: &self.ts_cols[idx],
                 nulls,
             },
@@ -2869,7 +2869,9 @@ pub enum TypedCells<'a> {
         values: &'a [f64],
         nulls: &'a [bool],
     },
-    TimestampNanos {
+    /// Stored words, as `core::value::timestamp_code` gives them: not
+    /// nanoseconds outside 1680-01-01 to 2254-01-01
+    TimestampWords {
         values: &'a [i64],
         nulls: &'a [bool],
     },
@@ -2893,7 +2895,7 @@ impl<'a> TypedCells<'a> {
         match self {
             TypedCells::Int64 { nulls, .. }
             | TypedCells::Float64 { nulls, .. }
-            | TypedCells::TimestampNanos { nulls, .. }
+            | TypedCells::TimestampWords { nulls, .. }
             | TypedCells::Boolean { nulls, .. }
             | TypedCells::Dictionary { nulls, .. }
             | TypedCells::Bytes { nulls, .. } => nulls.len(),
@@ -2908,7 +2910,7 @@ impl<'a> TypedCells<'a> {
         match self {
             TypedCells::Int64 { nulls, .. }
             | TypedCells::Float64 { nulls, .. }
-            | TypedCells::TimestampNanos { nulls, .. }
+            | TypedCells::TimestampWords { nulls, .. }
             | TypedCells::Boolean { nulls, .. }
             | TypedCells::Dictionary { nulls, .. }
             | TypedCells::Bytes { nulls, .. } => nulls,
@@ -2927,7 +2929,7 @@ impl<'a> TypedCells<'a> {
                 values: &values[range.clone()],
                 nulls: &nulls[range],
             },
-            TypedCells::TimestampNanos { values, nulls } => TypedCells::TimestampNanos {
+            TypedCells::TimestampWords { values, nulls } => TypedCells::TimestampWords {
                 values: &values[range.clone()],
                 nulls: &nulls[range],
             },
@@ -3038,7 +3040,7 @@ fn group_zone_map(
                 (Value::Null(DataType::Float), Value::Null(DataType::Float))
             }
         }
-        TypedCells::TimestampNanos { values, nulls } => {
+        TypedCells::TimestampWords { values, nulls } => {
             let (mut lo, mut hi, mut seen) = (i64::MAX, i64::MIN, false);
             for (&v, &is_null) in values.iter().zip(*nulls) {
                 if is_null {
@@ -3400,7 +3402,7 @@ impl VolumeBuilder {
                         }
                     }
                 }
-                TypedCells::TimestampNanos { values, nulls } => {
+                TypedCells::TimestampWords { values, nulls } => {
                     for (&v, &null) in values.iter().zip(nulls) {
                         if !null {
                             bloom.add_timestamp_nanos(v);
@@ -3578,7 +3580,7 @@ impl VolumeBuilder {
                 (self.col_storage[col_idx], cells),
                 (StorageKind::Int64(_), TypedCells::Int64 { .. })
                     | (StorageKind::Float64(_), TypedCells::Float64 { .. })
-                    | (StorageKind::Timestamp(_), TypedCells::TimestampNanos { .. })
+                    | (StorageKind::Timestamp(_), TypedCells::TimestampWords { .. })
                     | (StorageKind::Boolean(_), TypedCells::Boolean { .. })
                     | (StorageKind::Dictionary(_), TypedCells::Dictionary { .. })
                     | (StorageKind::Bytes(..), TypedCells::Bytes { .. })
@@ -3594,7 +3596,7 @@ impl VolumeBuilder {
                 (StorageKind::Int64(idx), TypedCells::Int64 { values, nulls }) => {
                     self.append_i64_cells(col_idx, idx, false, values, nulls)
                 }
-                (StorageKind::Timestamp(idx), TypedCells::TimestampNanos { values, nulls }) => {
+                (StorageKind::Timestamp(idx), TypedCells::TimestampWords { values, nulls }) => {
                     self.append_i64_cells(col_idx, idx, true, values, nulls)
                 }
                 (StorageKind::Float64(idx), TypedCells::Float64 { values, nulls }) => {
@@ -5149,6 +5151,34 @@ impl FrozenVolume {
 mod tests {
     use super::*;
     use crate::core::SchemaBuilder;
+
+    #[test]
+    fn a_far_time_appended_as_its_word_reads_as_the_row_path_writes_it() {
+        let schema = SchemaBuilder::new("t")
+            .column("id", DataType::Integer, false, true)
+            .column("ts", DataType::Timestamp, true, false)
+            .build();
+        let t = crate::core::parse_timestamp("2254-01-01 00:00:00.000001").unwrap();
+        let row = Row::from_values(vec![Value::Integer(1), Value::Timestamp(t)]);
+        let mut by_row = VolumeBuilder::new(&schema);
+        by_row.add_row(1, &row);
+        let word = crate::core::value::timestamp_code(&t).unwrap();
+        let mut by_word = VolumeBuilder::new(&schema);
+        let cells = [
+            TypedCells::Int64 {
+                values: &[1],
+                nulls: &[false],
+            },
+            TypedCells::TimestampWords {
+                values: &[word],
+                nulls: &[false],
+            },
+        ];
+        by_word.append_typed(&[1], &cells).unwrap();
+        for builder in [by_row, by_word] {
+            assert_eq!(builder.finish().unwrap().get_row(0).unwrap(), row);
+        }
+    }
 
     fn test_schema() -> Schema {
         SchemaBuilder::new("test")

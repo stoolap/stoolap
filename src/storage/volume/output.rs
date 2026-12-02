@@ -493,7 +493,7 @@ impl VolumeFileWriter {
                             }
                             crate::core::Value::Float(values[row])
                         }
-                        TypedCells::TimestampNanos { values, nulls } => {
+                        TypedCells::TimestampWords { values, nulls } => {
                             if nulls[row] {
                                 continue 'rows;
                             }
@@ -917,7 +917,7 @@ mod tests {
             ColumnData::Int64 { values, nulls } => TypedCells::Int64 { values, nulls },
             ColumnData::Float64 { values, nulls } => TypedCells::Float64 { values, nulls },
             ColumnData::TimestampNanos { values, nulls } => {
-                TypedCells::TimestampNanos { values, nulls }
+                TypedCells::TimestampWords { values, nulls }
             }
             ColumnData::Boolean { values, nulls } => TypedCells::Boolean { values, nulls },
             ColumnData::Dictionary { ids, nulls, .. } => TypedCells::Dictionary { ids, nulls },
@@ -1248,7 +1248,7 @@ mod tests {
                         values: &[0.5],
                         nulls: &nulls,
                     },
-                    TypedCells::TimestampNanos {
+                    TypedCells::TimestampWords {
                         values: &[1],
                         nulls: &nulls,
                     },
@@ -1378,7 +1378,7 @@ mod tests {
                         values: &x,
                         nulls: &nulls,
                     },
-                    TypedCells::TimestampNanos {
+                    TypedCells::TimestampWords {
                         values: &at,
                         nulls: &nulls,
                     },
@@ -1616,7 +1616,7 @@ mod tests {
                 values: &values,
                 nulls: &nulls,
             },
-            TypedCells::TimestampNanos {
+            TypedCells::TimestampWords {
                 values: &values,
                 nulls: &nulls,
             },

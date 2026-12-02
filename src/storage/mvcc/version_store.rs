@@ -2081,12 +2081,8 @@ fn lay_out_values(
     if values.len() < width {
         let mut moved = Vec::with_capacity(width);
         moved.extend_from_slice(values);
-        moved.extend(schema.columns[values.len()..].iter().map(|column| {
-            column
-                .default_value
-                .clone()
-                .unwrap_or_else(|| Value::null(column.data_type))
-        }));
+        let absent = schema.columns[values.len()..].iter();
+        moved.extend(absent.map(super::table::absent_cell));
         return Some(CompactArc::from(moved));
     }
     match cut {

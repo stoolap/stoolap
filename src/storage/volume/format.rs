@@ -550,7 +550,7 @@ pub(crate) fn typed_block_len(cells: &super::writer::TypedCells<'_>) -> usize {
     use super::writer::TypedCells;
     let count = cells.len();
     match cells {
-        TypedCells::Int64 { .. } | TypedCells::TimestampNanos { .. } => count * 9,
+        TypedCells::Int64 { .. } | TypedCells::TimestampWords { .. } => count * 9,
         TypedCells::Float64 { .. } => count * 9,
         TypedCells::Boolean { .. } => count * 2,
         TypedCells::Dictionary { .. } => count * 5,
@@ -570,14 +570,14 @@ pub(crate) fn serialize_typed_block(cells: &super::writer::TypedCells<'_>) -> Ve
     use super::writer::TypedCells;
     let count = cells.len();
     let mut buf = Vec::with_capacity(match cells {
-        TypedCells::Int64 { .. } | TypedCells::TimestampNanos { .. } => count * 9,
+        TypedCells::Int64 { .. } | TypedCells::TimestampWords { .. } => count * 9,
         TypedCells::Float64 { .. } => count * 9,
         TypedCells::Boolean { .. } => count * 2,
         TypedCells::Dictionary { .. } => count * 5,
         TypedCells::Bytes { .. } => count * 17,
     });
     match cells {
-        TypedCells::Int64 { values, nulls } | TypedCells::TimestampNanos { values, nulls } => {
+        TypedCells::Int64 { values, nulls } | TypedCells::TimestampWords { values, nulls } => {
             write_nulls(&mut buf, nulls).unwrap();
             write_i64_bulk(&mut buf, values);
         }

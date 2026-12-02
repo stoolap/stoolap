@@ -8,7 +8,7 @@ a time of theirs outside that window with digits below a microsecond is
 one it does not store.
 
 The databases of each release are directories of one ustar archive,
-v051.tar, v042.tar and v040.tar, made from the program's output as
+v051.tar, v042.tar, v040.tar and v035.tar, made from the program's output as
 
     tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner \
         --mtime=@0 -cf v051.tar -C <out> .
@@ -127,6 +127,11 @@ v4_default_deleted_logged
     2024-01-01, and k changed to INTEGER, which leaves the volume for a
     later build to rewrite. From generator_default_deleted_v042.rs.txt, run
     the same way.
+v4_default_hidden
+    row 1 sealed with note alone, then in the log alone ts added with
+    DEFAULT '2254-01-01 00:00:00.000000001' and row 1 given ts 2024-01-01:
+    the volume's copy reads the default and the logged one hides it. From
+    generator_default_hidden_v042.rs.txt, run the same way.
 v4_text_changed_back, v4_text_row_deleted
     v4_text_now_timestamp, then what that release can do about row 1: the
     column changed back with MODIFY COLUMN k TEXT, or the row deleted, and
@@ -148,3 +153,16 @@ backup_absent_digits, backup_absent_whole
     the same with PRAGMA SNAPSHOT before any seal, then both rows deleted,
     row 9 inserted with ts 2024-06-01 and sealed: the backup holds the two
     rows, row 1 without a cell for ts.
+
+v035: release v0.3.5 (commit 0e0ff33d), program generator_v035.rs.txt run
+the same way. That release keeps a table in snapshots, with no value of a
+DEFAULT in the snapshot's schema, and a row from before ADD COLUMN holds
+no cell for the column. Each database ends with statements in the log
+alone, the process gone unclosed.
+
+absent_digits_snapshot, absent_whole_snapshot
+    row 1 written, ts added with DEFAULT '2254-01-01 00:00:00.000000001'
+    or '2300-01-01', PRAGMA SNAPSHOT, then column x added in the log.
+digits_snapshot
+    ts with 2262-04-11 23:47:16.854775807 in row 1 and 2024-01-01 in
+    row 2, PRAGMA SNAPSHOT.

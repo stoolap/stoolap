@@ -164,7 +164,7 @@ impl Scratch {
         match self {
             Scratch::Int64(values, nulls) => TypedCells::Int64 { values, nulls },
             Scratch::Float64(values, nulls) => TypedCells::Float64 { values, nulls },
-            Scratch::TimestampNanos(values, nulls) => TypedCells::TimestampNanos { values, nulls },
+            Scratch::TimestampNanos(values, nulls) => TypedCells::TimestampWords { values, nulls },
             Scratch::Boolean(values, nulls) => TypedCells::Boolean { values, nulls },
             Scratch::Dictionary(ids, nulls) => TypedCells::Dictionary { ids, nulls },
             Scratch::Bytes(data, offsets, nulls) => TypedCells::Bytes {

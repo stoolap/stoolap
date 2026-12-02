@@ -28,7 +28,7 @@ A table stores a TIMESTAMP from `0000-01-01 00:00:00` to `9999-12-31 23:59:59.99
 
 Three places take a time as nanoseconds since 1970-01-01, which hold `1677-09-21 00:12:43.145224192` to `2262-04-11 23:47:16.854775807` UTC: reading a table `AS OF TIMESTAMP`, `TIME_TRUNC`, and a TIMESTAMP handed to a driver through the C API. A time outside that range is an error there. `DATE_TRUNC` and `EXTRACT` take every time a table stores.
 
-Up to version 0.5.1 a table stored the times those nanoseconds hold, each to the nanosecond. A later version opens such a database and changes no value in it. One case stops the open: a row whose time lies before `1680-01-01` or from `2254-01-01` on and has digits below a microsecond, such as `2262-04-11 23:47:16.854775807`. No table stores that time now, and it is not rounded for you. The open fails before any file is written, and the error names the table, the column and a row. Open the database with the version that wrote it, round the column, then open it with the later version:
+Up to version 0.5.1 a table stored the times those nanoseconds hold, each to the nanosecond. A later version opens such a database and changes no value in it. One case stops the open: a row whose time lies before `1680-01-01` or from `2254-01-01` on and has digits below a microsecond, such as `2262-04-11 23:47:16.854775807`. No table stores that time now, and it is not rounded for you. The open fails before any table data is converted or written, and the error names the table, the column and a row. Open the database with the version that wrote it, round the column, then open it with the later version:
 
 ```sql
 UPDATE events SET ts = TIME_TRUNC('1us', ts) WHERE ts < '1680-01-01' OR ts >= '2254-01-01';

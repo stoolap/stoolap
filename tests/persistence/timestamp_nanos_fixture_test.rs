@@ -17,7 +17,7 @@
 //! value of it: a time it stores reads as it was written, from a volume and
 //! from the log, and a time it does not store, one outside 1680-01-01 to
 //! 2254-01-01 with digits below a microsecond, refuses the open or the
-//! restore before a file is written. The fixtures and the releases that
+//! restore before table data is written. The fixtures and the releases that
 //! wrote them are in tests/fixtures/timestamp_nanos
 
 use std::path::Path;
@@ -238,6 +238,8 @@ fn an_older_databases_whole_microseconds_outside_the_window_read_as_written() {
 enum Entrance {
     Volume,
     Log,
+    /// A snapshot an older build kept the table in, not a backup
+    Snapshot,
     Backup,
     /// The volume file beside a backup's snapshot
     BackupVolume,
@@ -395,6 +397,13 @@ const CASES: &[Case] = &[
         ]),
     },
     Case {
+        fixture: "v042/v4_default_hidden",
+        entrance: Entrance::Volume,
+        cell: Cell::Absent,
+        later: Later::Updated,
+        outcome: Outcome::Reads(&["1 before the column 2024-01-01T00:00:00+00:00"]),
+    },
+    Case {
         fixture: "v042/v4_default_deleted_logged",
         entrance: Entrance::Volume,
         cell: Cell::Absent,
@@ -482,6 +491,27 @@ const CASES: &[Case] = &[
         outcome: Outcome::Refused("row 1", BACK),
     },
     Case {
+        fixture: "v035/digits_snapshot",
+        entrance: Entrance::Snapshot,
+        cell: Cell::Own,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", ROUND),
+    },
+    Case {
+        fixture: "v035/absent_digits_snapshot",
+        entrance: Entrance::Snapshot,
+        cell: Cell::Absent,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", ROUND),
+    },
+    Case {
+        fixture: "v035/absent_whole_snapshot",
+        entrance: Entrance::Snapshot,
+        cell: Cell::Absent,
+        later: Later::Kept,
+        outcome: Outcome::Reads(&["1 before the column 2300-01-01T00:00:00+00:00 NULL"]),
+    },
+    Case {
         fixture: "v040/backup_absent_digits",
         entrance: Entrance::Backup,
         cell: Cell::Absent,
@@ -516,6 +546,7 @@ const COVERED: &[(Entrance, Cell, Later)] = &[
     (Entrance::Volume, Cell::Cast, Later::Updated),
     (Entrance::Volume, Cell::Absent, Later::Kept),
     (Entrance::Volume, Cell::Absent, Later::Deleted),
+    (Entrance::Volume, Cell::Absent, Later::Updated),
     (Entrance::Volume, Cell::Null, Later::Kept),
     (Entrance::Log, Cell::Own, Later::Kept),
     (Entrance::Log, Cell::Absent, Later::Kept),
@@ -525,6 +556,8 @@ const COVERED: &[(Entrance, Cell, Later)] = &[
     (Entrance::Backup, Cell::Absent, Later::Kept),
     (Entrance::Backup, Cell::Null, Later::Kept),
     (Entrance::BackupVolume, Cell::Own, Later::Kept),
+    (Entrance::Snapshot, Cell::Own, Later::Kept),
+    (Entrance::Snapshot, Cell::Absent, Later::Kept),
 ];
 
 /// What opening `case`'s fixture, or restoring its backup, did otherwise
@@ -567,12 +600,14 @@ fn deviation(case: &Case) -> Option<String> {
         (Outcome::Reads(want), Ok(())) => {
             let db = db.unwrap();
             let read = reads(&db);
+            let sealed = db.execute("PRAGMA CHECKPOINT", ()).map(|_| ());
             db.close().unwrap();
             let reopened = Database::open(&dsn).map_err(|e| e.to_string());
             let reread = reopened.and_then(|db| reads(&db));
             let want = lines(want);
-            (read != want || reread != want)
-                .then(|| format!("read {read:?}, reopened {reread:?}, want {want:?}"))
+            (read != want || sealed.is_err() || reread != want).then(|| {
+                format!("read {read:?}, checkpoint {sealed:?}, reopened {reread:?}, want {want:?}")
+            })
         }
         (_, tried) => Some(format!("gave {tried:?}")),
     }

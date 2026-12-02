@@ -2273,18 +2273,18 @@ impl MVCCEngine {
     /// Load a single table's snapshot from disk into the hot buffer.
     /// Returns the source_lsn from the snapshot header (0 if v2 format or not available)
     fn load_table_snapshot(&self, _table_name: &str, snapshot_path: &Path) -> Result<u64> {
-        let (schema, version_store, source_lsn) = self.read_table_snapshot(snapshot_path, false)?;
+        let (schema, version_store, source_lsn) = self.read_table_snapshot(snapshot_path)?;
         self.install_table(schema, version_store, false)?;
         Ok(source_lsn)
     }
 
     /// Reads a table's snapshot into a version store no map holds: its
-    /// schema, with the values of its defaults when `defaults`, the store
-    /// with the snapshot's rows, and the snapshot's source LSN
+    /// schema, with the values of its defaults, which a log replayed after
+    /// it gives a row it widens, the store with the snapshot's rows, and the
+    /// snapshot's source LSN
     fn read_table_snapshot(
         &self,
         snapshot_path: &Path,
-        defaults: bool,
     ) -> Result<(Schema, Arc<VersionStore>, u64)> {
         let mut reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
 
@@ -2293,9 +2293,7 @@ impl MVCCEngine {
 
         // Get the schema from the snapshot
         let mut schema = reader.schema().clone();
-        if defaults {
-            fill_schema_defaults(&mut schema);
-        }
+        fill_schema_defaults(&mut schema);
         let version_store = self.empty_version_store(&schema);
 
         // Load all rows from the snapshot
@@ -2347,7 +2345,7 @@ impl MVCCEngine {
         let vol_path = snapshot_path.with_extension("vol");
         let file_size = std::fs::metadata(snapshot_path).map_or(0, |m| m.len());
         if !vol_path.exists() && file_size <= 16 * 1024 * 1024 {
-            let (schema, store, _) = self.read_table_snapshot(snapshot_path, true)?;
+            let (schema, store, _) = self.read_table_snapshot(snapshot_path)?;
             if let Some((row_id, at, held, t)) = store.unstored_timestamp() {
                 let column = &schema.columns[at].name;
                 return Err(unstored_in_backup(&schema, row_id, column, held, &t));
@@ -9083,6 +9081,8 @@ impl MVCCEngine {
                 &vol_mappings,
                 &live_refs,
             )?;
+            // A copy giving a time no table stores is hidden: the open refused live ones
+            transfer.null_unstorable_casts();
             // Each output goes to its file as the batches arrive: one row
             // group of typed buffers at a time, the unique indexes built
             // from the batches, the volume published over the file
@@ -10618,16 +10618,8 @@ impl MVCCEngine {
         let generation = mgr.settled_seal_generation();
         let found = match mgr.has_segments() {
             true => {
-                let default =
-                    store
-                        .schema()
-                        .columns
-                        .get(column)
-                        .map_or(Value::null_unknown(), |c| {
-                            c.default_value
-                                .clone()
-                                .unwrap_or_else(|| Value::null(c.data_type))
-                        });
+                let default = (store.schema().columns.get(column))
+                    .map_or(Value::null_unknown(), super::table::absent_cell);
                 let snapshot = mgr.cold_snapshot();
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::unique_read_cold_snapshot_taken();
@@ -11237,12 +11229,7 @@ impl EngineOperations {
             .map(|(col_indices, col_names)| {
                 let defaults: Vec<crate::core::Value> = col_indices
                     .iter()
-                    .map(|&ci| {
-                        schema.columns[ci]
-                            .default_value
-                            .clone()
-                            .unwrap_or(crate::core::Value::null(schema.columns[ci].data_type))
-                    })
+                    .map(|&ci| super::table::absent_cell(&schema.columns[ci]))
                     .collect();
                 (col_indices, col_names, defaults)
             })

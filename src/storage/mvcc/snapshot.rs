@@ -1502,6 +1502,10 @@ impl DiskVersionStore {
                 let _ = fs::remove_file(&vol_path);
                 let _ = fs::remove_file(&marker_path);
             }
+            // A restore stopped before it ended leaves the volume it converted
+            let restoring = snap_file.with_extension("restore.vol");
+            let _ = fs::remove_file(restoring.with_extension("vol.promoted"));
+            let _ = fs::remove_file(restoring);
         }
 
         // Clean up HNSW graph files not matching any surviving snapshot.
@@ -1532,6 +1536,23 @@ mod tests {
     use super::*;
     use crate::core::{Row, Value};
     use tempfile::tempdir;
+
+    #[test]
+    fn a_snapshot_rotated_out_takes_the_volume_a_stopped_restore_left() {
+        let dir = tempdir().unwrap();
+        let store = DiskVersionStore::new(dir.path(), "t").unwrap();
+        let table_dir = store.snapshot_dir();
+        for name in [
+            "snapshot-20240101-000000.000.bin",
+            "snapshot-20240101-000000.000.restore.vol",
+            "snapshot-20240101-000000.000.restore.vol.promoted",
+        ] {
+            fs::write(table_dir.join(name), b"not a snapshot").unwrap();
+        }
+        store.cleanup_old_snapshots(1).unwrap();
+        let left: Vec<_> = fs::read_dir(&table_dir).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
 
     fn create_test_schema() -> Schema {
         Schema::new(

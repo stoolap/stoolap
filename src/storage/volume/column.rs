@@ -73,9 +73,9 @@ pub enum ColumnData {
     /// Used for FLOAT/DOUBLE columns.
     Float64 { values: Vec<f64>, nulls: Vec<bool> },
 
-    /// Timestamps stored as nanoseconds since Unix epoch.
-    /// Preserves sub-second precision while enabling integer comparison
-    /// and binary search without chrono overhead.
+    /// Timestamps as stored words (`core::value::timestamp_code`): nanoseconds
+    /// since the epoch from 1680-01-01 up to 2254-01-01, microseconds outside.
+    /// A word orders as its time does, for comparison and binary search.
     TimestampNanos { values: Vec<i64>, nulls: Vec<bool> },
 
     /// Booleans stored as bytes with null bitmap.
