@@ -2871,10 +2871,19 @@ impl MVCCEngine {
         }
         match entry.operation {
             WALOperationType::CreateTable => {
-                let (schema, table_id, auto_increment) =
+                let (schema, table_id, auto_increment, older) =
                     self.deserialize_schema(&entry.data).map_err(fail)?;
                 let table_name = schema.table_name_lower.clone();
                 log.settle_renames_to(&table_name);
+                // A build from before volumes wrote no copy and replaced a
+                // table at each record of it: one that exists is made again.
+                // A record with a later section is a later build's copy
+                if log.snapshot_lsn.is_some()
+                    && older
+                    && let Some(store) = self.version_stores.write().remove(&table_name)
+                {
+                    store.close();
+                }
                 // A table that has a store is a checkpoint's catalog copy: its rows stay
                 if let Ok(store) = self.get_version_store(&table_name) {
                     let mgr = self.segment_managers.read().get(&table_name).cloned();
@@ -3286,8 +3295,9 @@ impl MVCCEngine {
     }
 
     /// Deserialize a schema from binary format (WAL format), with the table
-    /// id its record carries and the id counter a checkpoint's catalog copy
-    /// ends with
+    /// id its record carries, the id counter a checkpoint's catalog copy
+    /// ends with, and whether it ends before the clustering key, as every
+    /// record of a build from before that section does
     fn deserialize_schema(
         &self,
         data: &[u8],
@@ -3295,6 +3305,7 @@ impl MVCCEngine {
         Schema,
         Option<crate::storage::volume::manifest::TableId>,
         Option<i64>,
+        bool,
     )> {
         use crate::core::SchemaColumn;
 
@@ -3539,6 +3550,7 @@ impl MVCCEngine {
         }
 
         // Clustering key (absent in schemas written before it existed)
+        let older = pos + 2 > data.len();
         let mut cluster_key = Vec::new();
         if pos + 2 <= data.len() {
             let count = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
@@ -3566,7 +3578,7 @@ impl MVCCEngine {
         let mut schema = Schema::with_foreign_keys(&table_name, columns, foreign_keys);
         schema.cluster_key = cluster_key;
         schema.table_checks = table_checks;
-        Ok((schema, table_id, auto_increment))
+        Ok((schema, table_id, auto_increment, older))
     }
 
     /// Closes the engine (inherent method)
@@ -12761,7 +12773,7 @@ mod tests {
             (record(table_id, None), (table_id, None)),
             (record(table_id, Some(41)), (table_id, Some(41))),
         ] {
-            let (_, read_id, read_counter) = engine.deserialize_schema(&data).unwrap();
+            let (_, read_id, read_counter, _) = engine.deserialize_schema(&data).unwrap();
             assert_eq!((read_id, read_counter), expected);
         }
         let mut cut = record(table_id, Some(41));

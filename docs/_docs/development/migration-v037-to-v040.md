@@ -47,7 +47,8 @@ When you open a v0.3.7 database with v0.4.0 for the first time, the engine perfo
 
 - **Zero data loss**: All rows from snapshots and WAL are preserved, whatever the size of a snapshot file
 - **A first snapshot a crash cut short**: opens with the tables v0.3.7 itself finds. Records of a table that v0.3.7 created inside a transaction and never wrote a snapshot of are passed by with a warning, as v0.3.7 passes them by
-- **One difference from v0.3.7**: a table dropped inside a transaction and created again opens with the dropped table's rows beside the new ones. If you did that, drop and recreate the table again outside a transaction with v0.3.7 before upgrading, or delete the old rows after it
+- **A table dropped inside a transaction and created again**: v0.3.7 logs no record for the drop. When v0.3.7 left a snapshot directory of any table (`snapshots/<table>/`), the table opens with the rows of the new table alone, as v0.3.7 reads it
+- **One difference from v0.3.7**: in a database with no snapshot directory of a table, one that never took a snapshot or took its only one while it held no table, such a table opens with the dropped table's rows beside the new ones: nothing on disk tells that log from one a later release wrote, in which a second record of a table is a copy and its rows must stay. If you did that, take a snapshot with v0.3.7 before upgrading (`PRAGMA SNAPSHOT`), or delete the old rows after it
 - **Atomic**: If migration fails partway, the original `snapshots/` directory is untouched
 - **Idempotent**: If interrupted, the next open retries from scratch
 - **Indexes**: All indexes (BTree, Hash, Bitmap, HNSW) are rebuilt during recovery

@@ -118,3 +118,23 @@ fn records_of_a_table_nothing_made_are_passed_by() {
         &[("a", Some(&[(1, 1)])), ("b", None)],
     );
 }
+
+#[test]
+fn a_table_dropped_in_a_transaction_and_created_again_opens_without_the_dropped_rows() {
+    for name in [
+        "recreated_after_a_snapshot",
+        "recreated_after_a_snapshot_at_0",
+        "recreated_before_a_snapshot_cut_short",
+    ] {
+        opens_as_v037(name, None, &[("t", Some(&[(2, 2)]))]);
+    }
+}
+
+/// Not the answer of v0.3.7, which is (2, 2): nothing on disk says it wrote
+/// these logs, and in a later release's a second record of a table is a copy
+#[test]
+fn a_second_record_of_a_table_drops_no_row_without_a_snapshot_directory_of_a_table() {
+    for name in ["recreated_in_the_log", "recreated_after_an_empty_snapshot"] {
+        opens_as_v037(name, None, &[("t", Some(&[(1, 1), (2, 2)]))]);
+    }
+}
