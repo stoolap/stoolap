@@ -519,3 +519,37 @@ fn a_log_file_that_does_not_open_gives_no_table_an_id() {
         "the row in the file that did not open"
     );
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_log_file_the_listing_does_not_give_gives_no_table_an_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    fixture("killed_after_a_commit", &db_dir);
+    // A later file, so the one holding the committed row is not the one appended to
+    std::fs::write(
+        db_dir.join("wal/wal_00000002-20261201-224337-lsn-107.log"),
+        b"",
+    )
+    .unwrap();
+
+    stoolap::test_failpoints::fail_wal_listing_of(Some("lsn-105.log"));
+    let opened = Database::open(&dsn(&db_dir));
+    stoolap::test_failpoints::fail_wal_listing_of(None);
+    assert_eq!(table_dirs(&db_dir), ["s"], "a table took an id");
+    if let Ok(db) = opened {
+        db.close().unwrap();
+    }
+    assert_eq!(
+        table_dirs(&db_dir),
+        ["s"],
+        "a table took an id at the close"
+    );
+
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert_eq!(
+        count(&db, "s"),
+        101,
+        "the row in the file the listing left out"
+    );
+}

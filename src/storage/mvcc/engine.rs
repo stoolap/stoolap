@@ -7581,17 +7581,21 @@ impl MVCCEngine {
         Ok(!older.is_empty())
     }
 
-    /// Makes the directories of the tables that took ids durable, checkpoints
-    /// so that the log restates every table with its id, fails unless the
-    /// boundary passed `from_lsn`, the records up to which may name a table
-    /// without its id, then moves each directory that awaits it
+    /// Makes durable the manifests of the tables that took ids and their
+    /// directories, checkpoints so that the log restates every table with its
+    /// id, fails unless the boundary passed `from_lsn`, the records up to which
+    /// may name a table without its id, then moves each directory that awaits it
     fn move_tables_to_id_directories(&self, pm: &PersistenceManager, from_lsn: u64) -> Result<()> {
-        crate::storage::volume::manifest::sync_table_directories(&pm.path().join("volumes"))?;
-        self.checkpoint_cycle_inner(true)?;
         let mut awaiting: Vec<_> = (self.segment_managers.read().values())
             .filter(|mgr| mgr.awaits_move())
             .cloned()
             .collect();
+        let dirs: Vec<_> = awaiting.iter().filter_map(|mgr| mgr.table_dir()).collect();
+        crate::storage::volume::manifest::sync_table_directories(
+            &pm.path().join("volumes"),
+            &dirs,
+        )?;
+        self.checkpoint_cycle_inner(true)?;
         let cut = (self.segment_managers.read().values())
             .map(|mgr| mgr.manifest().checkpoint_lsn)
             .min();

@@ -491,6 +491,7 @@ thread_local! {
     static INDEX_GET_IDS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static INDEX_GET_MANAGER_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static KEY_READS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WAL_LISTING_FAILS_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
     static CATALOG_COPIES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static CATALOG_COPIES_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static ADOPTION_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -822,6 +823,17 @@ pub fn plan_without_key_reads() {
 
 pub(crate) fn key_reads_off() -> bool {
     KEY_READS_OFF.with(std::cell::Cell::get)
+}
+
+/// On this thread, the listing of the log files fails for each entry whose
+/// name holds `part`, as a directory read that errs at it would; None ends it
+pub fn fail_wal_listing_of(part: Option<&str>) {
+    WAL_LISTING_FAILS_FOR.with(|slot| *slot.borrow_mut() = part.map(str::to_string));
+}
+
+pub(crate) fn wal_listing_fails_for(name: &str) -> bool {
+    WAL_LISTING_FAILS_FOR
+        .with(|slot| (slot.borrow().as_deref()).is_some_and(|part| name.contains(part)))
 }
 
 /// Run once on this thread when its next checkpoint took the catalog it
@@ -4372,6 +4384,7 @@ pub fn reset_all() {
     INDEX_GET_IDS_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_GET_MANAGER_HOOK.with(|slot| *slot.borrow_mut() = None);
     KEY_READS_OFF.with(|off| off.set(false));
+    WAL_LISTING_FAILS_FOR.with(|slot| *slot.borrow_mut() = None);
     CATALOG_COPIES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     CATALOG_COPIES_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     ADOPTION_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);

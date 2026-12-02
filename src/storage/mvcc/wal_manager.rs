@@ -620,7 +620,8 @@ pub struct TwoPhaseRecoveryInfo {
     pub skipped_entries: u64,
     /// Number of records that did not read whole, which the replay passed over
     pub damaged_records: u64,
-    /// Number of log files that did not open, which the replay passed over
+    /// Number of log files the replay passed over: ones that did not open,
+    /// and directory entries the listing of the log files did not give
     pub unread_files: u64,
     /// The highest transaction id of any whole record replayed or not
     pub max_txn_id: i64,
@@ -1884,14 +1885,28 @@ impl WALManager {
         // Collect WAL files to replay
         let mut wal_files: Vec<PathBuf> = Vec::new();
 
-        if let Ok(entries) = fs::read_dir(&self.path) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if (name.starts_with("wal-") || name.starts_with("wal_")) && name.ends_with(".log")
-                {
-                    wal_files.push(entry.path());
+        let mut unlisted = 0u64;
+        match fs::read_dir(&self.path) {
+            Ok(entries) => {
+                for entry in entries {
+                    let Ok(entry) = entry else {
+                        unlisted += 1;
+                        continue;
+                    };
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    #[cfg(any(test, feature = "test-failpoints"))]
+                    if crate::test_failpoints::wal_listing_fails_for(&name) {
+                        unlisted += 1;
+                        continue;
+                    }
+                    if (name.starts_with("wal-") || name.starts_with("wal_"))
+                        && name.ends_with(".log")
+                    {
+                        wal_files.push(entry.path());
+                    }
                 }
             }
+            Err(_) => unlisted += 1,
         }
 
         // Sort by embedded LSN for correct replay order.
@@ -1946,7 +1961,7 @@ impl WALManager {
                 };
             }
         };
-        let mut unread_files = 0u64;
+        let mut unread_files = unlisted;
         let mut scans = Vec::with_capacity(wal_files.len());
         for wal_path in wal_files {
             // The file `cut_torn_tail` read, nothing appended to it since

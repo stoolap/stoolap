@@ -852,10 +852,16 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Makes durable the entries of the table directories in `volume_dir` and
-/// the entry of `volume_dir` itself in the database directory
-pub fn sync_table_directories(volume_dir: &Path) -> Result<()> {
-    for dir in [Some(volume_dir), volume_dir.parent()] {
+/// Makes durable, in this order, the entries of each of `table_dirs` (a
+/// manifest renamed into one), their own entries in `volume_dir`, and the
+/// entry of `volume_dir` in the database directory
+pub fn sync_table_directories(volume_dir: &Path, table_dirs: &[PathBuf]) -> Result<()> {
+    let above = [Some(volume_dir), volume_dir.parent()];
+    for dir in table_dirs
+        .iter()
+        .map(|dir| Some(dir.as_path()))
+        .chain(above)
+    {
         let Some(dir) = dir else { continue };
         sync_dir(dir).map_err(|e| {
             crate::core::Error::internal(format!("failed to sync {}: {e}", dir.display()))
