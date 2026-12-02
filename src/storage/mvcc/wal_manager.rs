@@ -2122,10 +2122,7 @@ impl WALManager {
             }
             damaged_count += scanned.damaged;
             if scanned.damaged > 0 {
-                eprintln!(
-                    "Warning: WAL file {:?} held {} damaged records; recovery read on past them",
-                    wal_path, scanned.damaged
-                );
+                eprintln!("{}", scanned.damage_warning(&wal_path, from_lsn));
             }
         }
 
@@ -2883,12 +2880,68 @@ struct ScannedWal {
     valid_end: u64,
     /// Records passed over
     damaged: u64,
+    /// The first run of bytes between whole records that held none, and
+    /// how many such runs the file has
+    passed_over: Option<PassedOver>,
+    places: u64,
     /// Records whose header does not follow the record before them in the file
     disordered: u64,
     /// The LSN and the previous LSN of the file's first record
     first: Option<(u64, u64)>,
     /// None when keeping it would have passed the room the scan was given
     index: Option<WalIndex>,
+}
+
+/// Bytes of a WAL file that hold no whole record, with the records around them
+#[derive(Debug, PartialEq)]
+struct PassedOver {
+    offset: u64,
+    bytes: u64,
+    /// The LSN of the whole record before them, None at the start of the file
+    after: Option<u64>,
+    /// The LSN of the whole record that follows them
+    until: u64,
+}
+
+impl ScannedWal {
+    /// What a replay that started after `from_lsn` says of the bytes of
+    /// `path` it passed over
+    fn damage_warning(&self, path: &Path, from_lsn: u64) -> String {
+        let Some(first) = &self.passed_over else {
+            return format!(
+                "Warning: WAL file {:?}: the bytes after offset {}, past the last whole \
+                 record (LSN {}), hold no whole record. What they logged is lost. \
+                 Recovery read on past them.",
+                path, self.valid_end, self.last_lsn
+            );
+        };
+        let place = match first.after {
+            Some(after) => format!(
+                "between the records at LSN {} and LSN {}",
+                after, first.until
+            ),
+            None => format!("before the record at LSN {}", first.until),
+        };
+        let more = match self.places {
+            0 | 1 => String::new(),
+            places => format!(", as do bytes in {} more of its places", places - 1),
+        };
+        let effect = if self.places == 1 && first.until <= from_lsn {
+            format!(
+                "They lie before LSN {}, where the replay starts: nothing it needs is lost.",
+                from_lsn
+            )
+        } else {
+            "What they logged is lost: a transaction committed there may be missing or \
+             applied in part."
+                .to_string()
+        };
+        format!(
+            "Warning: WAL file {:?}: {} bytes at offset {}, {}, hold no whole record{}. {} \
+             Recovery read on past them.",
+            path, first.bytes, first.offset, place, more, effect
+        )
+    }
 }
 
 /// Where a scanned file's records lie, and its commit and abort markers
@@ -2963,9 +3016,19 @@ fn scan_wal(
     let mut index = Some(WalIndex::default());
     let (mut last_lsn, mut valid_end) = (0, 0);
     let (mut disordered, mut first, mut before) = (0, None, None);
+    let (mut passed_over, mut places) = (None, 0);
     while let Some(record) = records.next()? {
         if !follows(record.lsn, record.previous_lsn, before) {
             disordered += 1;
+        }
+        if record.start > valid_end {
+            places += 1;
+            passed_over.get_or_insert(PassedOver {
+                offset: valid_end,
+                bytes: record.start - valid_end,
+                after: before,
+                until: record.lsn,
+            });
         }
         first.get_or_insert((record.lsn, record.previous_lsn));
         before = Some(record.lsn);
@@ -2989,6 +3052,8 @@ fn scan_wal(
         last_lsn,
         valid_end,
         damaged: records.damaged,
+        passed_over,
+        places,
         disordered,
         first,
         index,
@@ -4027,6 +4092,68 @@ mod tests {
             "the records after the damaged one, where they end"
         );
         assert_eq!(records.damaged, 1);
+    }
+
+    #[test]
+    fn a_scan_says_where_the_bytes_it_passed_over_lie() {
+        let record = |lsn: u64| {
+            let entry = WALEntry::new(
+                lsn as i64,
+                "t".into(),
+                1,
+                WALOperationType::Insert,
+                vec![lsn as u8; 40],
+            );
+            let mut bytes = entry.encode();
+            WALEntry::stamp_lsns(&mut bytes, lsn, lsn - 1);
+            bytes
+        };
+        let len = record(1).len() as u64;
+        let scan = |damaged: &[u64]| {
+            let mut bytes = Vec::new();
+            for lsn in 1..=6 {
+                let mut one = record(lsn);
+                if damaged.contains(&lsn) {
+                    one[40] ^= 0xFF;
+                }
+                bytes.extend(one);
+            }
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("wal-0.log");
+            fs::write(&path, &bytes).unwrap();
+            scan_wal(&mut File::open(&path).unwrap(), &mut 0, |_, _| {}).unwrap()
+        };
+
+        let whole = scan(&[]);
+        assert_eq!((whole.passed_over, whole.places), (None, 0));
+
+        let middle = scan(&[3, 5]);
+        assert_eq!(
+            middle.passed_over,
+            Some(PassedOver {
+                offset: 2 * len,
+                bytes: len,
+                after: Some(2),
+                until: 4,
+            })
+        );
+        assert_eq!(middle.places, 2);
+
+        let start = scan(&[1, 2]);
+        assert_eq!(
+            start.passed_over,
+            Some(PassedOver {
+                offset: 0,
+                bytes: 2 * len,
+                after: None,
+                until: 3,
+            })
+        );
+        assert_eq!(start.places, 1);
+
+        let end = scan(&[6]);
+        assert_eq!((end.passed_over, end.places), (None, 0));
+        assert_eq!((end.damaged, end.valid_end), (1, 5 * len));
     }
 
     fn wal_file_names(wal_path: &Path) -> Vec<String> {
