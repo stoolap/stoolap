@@ -758,19 +758,6 @@ pub(crate) fn read_table_checks(data: &[u8], pos: &mut usize) -> Result<Vec<Stri
     Ok(checks)
 }
 
-/// The value of a DEFAULT kept as text alone: a literal as its build read
-/// it, else the text evaluated as an added column's DEFAULT is, when no
-/// call in it can answer differently now than when the column was made
-fn default_value_of_text(
-    expr: &str,
-    column: &str,
-    data_type: DataType,
-    leap_seconds: bool,
-) -> Option<Value> {
-    try_parse_default_literal(expr, data_type, leap_seconds)
-        .or_else(|| crate::executor::fixed_default_value(expr, column, data_type))
-}
-
 /// Try to parse a default expression as a simple literal value.
 /// Handles integers, floats, booleans, strings, and NULL without requiring the full SQL parser.
 /// Returns None for complex expressions (function calls, etc.) that can't be precomputed.
@@ -2832,9 +2819,12 @@ impl MVCCEngine {
                 if col.default_value.is_none()
                     && let Some(ref expr) = col.default_expr
                 {
-                    // A build that kept the text of a DEFAULT and not its value
-                    col.default_value =
-                        default_value_of_text(expr, &col.name, col.data_type, false);
+                    // Backward-compat fallback for WAL/snapshots written before
+                    // default_value persistence was added. Only handles simple
+                    // literals (integers, floats, booleans, strings, NULL).
+                    // Non-deterministic expressions (NOW(), CURRENT_TIMESTAMP)
+                    // cannot be recovered here — they require the new format.
+                    col.default_value = try_parse_default_literal(expr, col.data_type, false);
                 }
             }
         }
@@ -4709,12 +4699,11 @@ impl MVCCEngine {
                 // The rows the column is added to take its default now; a
                 // record that carries none has its text read as its build did
                 let leap_seconds = self.replayed_leap_seconds.load(Ordering::Acquire);
-                col.default_value = match (default_value, default_expr.as_deref()) {
-                    (None, Some(expr)) => {
-                        default_value_of_text(expr, &col.name, data_type, leap_seconds)
-                    }
-                    (value, _) => value,
-                };
+                col.default_value = default_value.or_else(|| {
+                    default_expr
+                        .as_deref()
+                        .and_then(|expr| try_parse_default_literal(expr, data_type, leap_seconds))
+                });
                 // A change the log replays was taken when it was made; one
                 // made now gives the rows what a write of it would store
                 if let (false, Some(Value::Timestamp(t))) = (

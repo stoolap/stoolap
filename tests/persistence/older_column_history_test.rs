@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Columns an older release renamed or added keep the values their rows
-//! were written with, and the DEFAULT their rows were given
+//! Columns an older release renamed keep the values their rows were
+//! written with
 
 use std::path::Path;
 
@@ -89,31 +89,4 @@ fn a_column_renamed_again_keeps_the_values_a_volume_of_v0_4_0_holds() {
 
     let db = Database::open(&dsn).unwrap();
     assert_eq!(rows(&db, read), written, "after a reopen");
-}
-
-#[test]
-fn a_row_from_before_a_column_of_v0_3_5_reads_the_default_its_text_gives() {
-    for name in [
-        "defaults_of_v0_3_5_in_the_log",
-        "defaults_of_v0_3_5_in_a_snapshot",
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        fixture(name, dir.path());
-        let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
-        for open in ["first", "second"] {
-            let db = Database::open(&dsn).unwrap();
-            let defaults = |id| (id, Some("2200-01-01T00:00:00+00:00".to_string()), Some(5));
-            assert_eq!(
-                rows(&db, "SELECT id, CAST(c AS TEXT), k FROM t ORDER BY id"),
-                [defaults(1), defaults(2)],
-                "{name}, {open} open: the defaults that are no plain literal"
-            );
-            assert_eq!(
-                rows(&db, "SELECT id, NULL, m FROM t ORDER BY id"),
-                [(1, None, Some(7)), (2, None, Some(7))],
-                "{name}, {open} open: the literal default"
-            );
-            db.close().unwrap();
-        }
-    }
 }
