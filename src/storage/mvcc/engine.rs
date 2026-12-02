@@ -1458,6 +1458,13 @@ fn get_or_create_segment_manager(
         .clone()
 }
 
+/// Whether the directory of `mgr` holds a volume file, whatever its
+/// manifest lists: a dropped table's can list volumes that went with it
+fn holds_volume_file(mgr: &crate::storage::volume::manifest::SegmentManager) -> bool {
+    mgr.table_dir()
+        .is_some_and(|dir| !crate::storage::volume::io::list_volumes(&dir).is_empty())
+}
+
 /// Removes a dropped table's files once its emptied manifest is durable:
 /// its volumes retire, then its manifest goes, then its directory if
 /// nothing a reader still holds is left in it
@@ -2597,12 +2604,13 @@ impl MVCCEngine {
                 // This is O(N + M) instead of O(N * M) when populating each index separately
                 self.populate_all_indexes();
 
-                Ok((
-                    !log.changed && info.skipped_entries == 0,
-                    info.damaged_records == 0
-                        && info.unread_files == 0
-                        && info.inconsistencies == 0,
-                ))
+                let whole = info.damaged_records == 0
+                    && info.unread_files == 0
+                    && info.inconsistencies == 0;
+                if whole {
+                    self.remove_directories_no_table_names();
+                }
+                Ok((!log.changed && info.skipped_entries == 0, whole))
             }
             Err(e) => Err(e),
         }
@@ -7577,11 +7585,41 @@ impl MVCCEngine {
             .any(|mgr| mgr.has_incomplete_change())
     }
 
+    /// Removes each directory from before ids that no table names and that
+    /// holds no volume file: a build that kept a dropped table's manifest
+    /// left it. The caller has read the whole log, so the catalog is whole
+    fn remove_directories_no_table_names(&self) {
+        let left: Vec<_> = {
+            let stores = self.version_stores.read();
+            let mgrs = self.segment_managers.read();
+            let named = |mgr: &Arc<crate::storage::volume::manifest::SegmentManager>| {
+                (mgrs.iter()).any(|(name, live)| {
+                    Arc::ptr_eq(live, mgr) && stores.contains_key(name.as_str())
+                })
+            };
+            (mgrs.iter())
+                .filter(|(_, mgr)| {
+                    mgr.table_id().is_none() && !named(mgr) && !holds_volume_file(mgr)
+                })
+                .map(|(name, mgr)| (name.to_string(), Arc::clone(mgr)))
+                .collect()
+        };
+        for (name, mgr) in left {
+            self.segment_managers.write().remove(name.as_str());
+            if let Err(e) = remove_dropped_table_files(&self.persistence, &name, Some(&mgr)) {
+                eprintln!(
+                    "Warning: Failed to remove the directory of '{}': {}",
+                    name, e
+                );
+            }
+        }
+    }
+
     /// Gives every table created before ids an id, written into its manifest
     /// where it lies, when the log may be cut and each one's manifest holds
     /// the boundary `from_lsn` the open replayed from; whether any took one.
-    /// A directory that lists a volume and has no table, or has a table, no
-    /// manifest and any file but an unfinished manifest, leaves all as it is
+    /// A directory that holds a volume file and has no table, or has a table,
+    /// no manifest and any file but an unfinished manifest, leaves all as it is
     fn give_older_tables_ids(&self, pm: &PersistenceManager, from_lsn: u64) -> Result<bool> {
         if !self.may_cut() {
             return Ok(false);
@@ -7593,7 +7631,7 @@ impl MVCCEngine {
             let mgrs = self.segment_managers.read();
             for (name, mgr) in mgrs.iter().filter(|(_, mgr)| mgr.table_id().is_none()) {
                 if !stores.contains_key(name.as_str()) {
-                    if !mgr.manifest().segments.is_empty() {
+                    if holds_volume_file(mgr) {
                         return Ok(false);
                     }
                     continue;
