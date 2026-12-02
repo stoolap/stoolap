@@ -640,6 +640,14 @@ fn gather(
         let physical = match &plans[input][column] {
             Source::Column(physical) => *physical,
             Source::Default(value) => {
+                // A default no volume stores is judged as a cast is, by the row
+                if let (Some(nulled), Value::Timestamp(t)) = (nulled.as_mut(), value)
+                    && !crate::core::value::timestamp_fits(t)
+                {
+                    scratch.push_null();
+                    nulled.push((row_id, *t));
+                    continue;
+                }
                 if let Scratch::Dictionary(ids, nulls) = scratch {
                     match value {
                         Value::Text(text) => {

@@ -121,6 +121,12 @@ v4_wrapped_bound
     2255-06-13 00:25:26.290448384, and that release finds row 2 with
     ts >= '2255-06-13 00:25:26.290448384'. From generator_bound_v042.rs.txt,
     run the same way.
+v4_default_deleted_logged
+    row 1 sealed with k TEXT, then in the log alone ts added with DEFAULT
+    '2254-01-01 00:00:00.000000001', row 1 deleted, row 2 written with ts
+    2024-01-01, and k changed to INTEGER, which leaves the volume for a
+    later build to rewrite. From generator_default_deleted_v042.rs.txt, run
+    the same way.
 v4_text_changed_back, v4_text_row_deleted
     v4_text_now_timestamp, then what that release can do about row 1: the
     column changed back with MODIFY COLUMN k TEXT, or the row deleted, and

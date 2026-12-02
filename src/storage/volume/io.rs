@@ -104,6 +104,16 @@ pub fn write_volume_to_disk(
         schema = schema.column(name, data_type, !row_ids, row_ids);
     }
     let schema = schema.build();
+    // A cell of an older file whose time no table stores is read rounded
+    if !volume.meta.legacy_timestamps.is_empty() {
+        let unstored = crate::storage::mvcc::engine::retype::unstored_volume_timestamp;
+        if let Some((row_id, column, _, t)) = unstored(&schema, volume)? {
+            return Err(crate::core::Error::internal(format!(
+                "row {row_id} holds in column '{column}' TIMESTAMP {t}, which an earlier \
+                 version stored and this version does not"
+            )));
+        }
+    }
     let rows = volume.meta.row_count;
     let mut writer = super::output::VolumeFileWriter::new(
         &dir.join(table_name),
@@ -207,11 +217,21 @@ fn serialize_v4_opts(
 
     let col_count = vol.columns.len();
     // A V4 TIMESTAMP cell is nanoseconds: the format has no far word
-    if (0..col_count).any(|col| !vol.meta.words_are_nanos(col)) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "a V4 volume holds no TIMESTAMP outside 1680-01-01 to 2254-01-01",
-        ));
+    use crate::core::value::{timestamp_code, timestamp_code_is_nanos};
+    for col in (0..col_count).filter(|&col| !vol.meta.words_are_nanos(col)) {
+        for idx in 0..vol.meta.row_count {
+            let row = vol
+                .get_row(idx)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if let Some(crate::core::Value::Timestamp(t)) = row.get(col)
+                && !timestamp_code(t).is_some_and(timestamp_code_is_nanos)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "a V4 volume holds no TIMESTAMP outside 1680-01-01 to 2254-01-01",
+                ));
+            }
+        }
     }
     let group_size = vol.meta.group_rows;
     let num_groups = if vol.meta.row_count == 0 {
@@ -1407,6 +1427,25 @@ mod tests {
         for (id, text) in times.iter().enumerate() {
             assert_eq!(read.get_row(id).unwrap(), row(id, text), "row {id}");
         }
+    }
+
+    #[test]
+    fn a_v4_volume_read_back_is_written_as_v4_again_when_its_times_are_nanoseconds() {
+        let schema = SchemaBuilder::new("test")
+            .column("id", DataType::Integer, false, true)
+            .column("ts", DataType::Timestamp, true, false)
+            .build();
+        let at = crate::core::parse_timestamp("2024-01-01 00:00:00.123456789").unwrap();
+        let row = Row::from_values(vec![Value::Integer(1), Value::Timestamp(at)]);
+        let mut builder = VolumeBuilder::new(&schema);
+        builder.add_row(1, &row);
+        let dir = tempfile::tempdir().unwrap();
+        let first = write_volume_to_disk_v4(dir.path(), "t", 1, &builder.finish().unwrap());
+        let read = read_volume_from_disk(&first.unwrap()).unwrap();
+        assert!(!read.meta.legacy_timestamps.is_empty());
+        let again = write_volume_to_disk_v4(dir.path(), "t", 2, &read).unwrap();
+        let reread = read_volume_from_disk(&again).unwrap();
+        assert_eq!(reread.get_row(0).unwrap(), row);
     }
 
     #[test]

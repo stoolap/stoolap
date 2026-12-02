@@ -374,7 +374,7 @@ pub(super) fn mend_unstored(
 
 /// A row that gives a TIMESTAMP column a time no table stores: its id, the
 /// column's name, the type the row holds the value in, and the time
-pub(super) type UnstoredRow = (i64, String, DataType, chrono::DateTime<chrono::Utc>);
+pub(crate) type UnstoredRow = (i64, String, DataType, chrono::DateTime<chrono::Utc>);
 
 /// What a row of one volume gives a TIMESTAMP column of the schema
 enum StampSource {
@@ -482,7 +482,7 @@ impl StampCells {
 /// The first row of `volume`, every one of them taken for live, that gives
 /// a TIMESTAMP column of `schema` a time no table stores. For a volume not
 /// yet a table's
-pub(super) fn unstored_volume_timestamp(
+pub(crate) fn unstored_volume_timestamp(
     schema: &Schema,
     volume: &FrozenVolume,
 ) -> Result<Option<UnstoredRow>> {

@@ -47,7 +47,7 @@ use crate::storage::traits::{Engine, Index, NewIndex, Table, Transaction};
 use crate::storage::volume::manifest::Pending;
 use crate::storage::volume::row_ids::RowIds;
 
-mod retype;
+pub(crate) mod retype;
 mod volume_load;
 pub use retype::{ColumnTypeChange, RowJudge};
 pub(crate) use volume_load::VolumeLoad;
@@ -1005,6 +1005,18 @@ struct BackupTable {
     store: Arc<VersionStore>,
     /// The volume file beside the snapshot that holds its rows, if any
     volume: Option<std::path::PathBuf>,
+    scratch: Option<RestoreScratch>,
+}
+
+/// A volume a restore converted beside a backup, removed with the mark its
+/// promotion leaves once the restore is done with it, whatever the outcome
+struct RestoreScratch(std::path::PathBuf);
+
+impl Drop for RestoreScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("vol.promoted"));
+    }
 }
 
 /// Writes the live rows of the backup snapshot `reader` reads to the volume
@@ -2329,8 +2341,8 @@ impl MVCCEngine {
     /// Reads the table a restore takes from the backup snapshot at
     /// `snapshot_path`, changing nothing of the live database: the volume
     /// file beside the snapshot, one converted from a snapshot above 16 MiB
-    /// and written there, or else the snapshot's rows. A row that gives a
-    /// TIMESTAMP column a time no table stores refuses it
+    /// and kept until the restore is done, or else the snapshot's rows. A
+    /// row that gives a TIMESTAMP column a time no table stores refuses it
     fn read_backup_table(&self, snapshot_path: &Path) -> Result<BackupTable> {
         let vol_path = snapshot_path.with_extension("vol");
         let file_size = std::fs::metadata(snapshot_path).map_or(0, |m| m.len());
@@ -2344,14 +2356,22 @@ impl MVCCEngine {
                 schema,
                 store,
                 volume: None,
+                scratch: None,
             });
         }
         let reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
         let mut schema = reader.schema().clone();
         fill_schema_defaults(&mut schema);
-        let volume = match vol_path.exists() {
-            true => crate::storage::volume::io::read_volume_from_disk(&vol_path)?,
-            false => convert_backup_snapshot(reader, &schema, &vol_path)?,
+        let (volume, vol_path, scratch) = match vol_path.exists() {
+            true => {
+                let volume = crate::storage::volume::io::read_volume_from_disk(&vol_path)?;
+                (volume, vol_path, None)
+            }
+            false => {
+                let scratch = RestoreScratch(snapshot_path.with_extension("restore.vol"));
+                let volume = convert_backup_snapshot(reader, &schema, &scratch.0)?;
+                (volume, scratch.0.clone(), Some(scratch))
+            }
         };
         if let Some((row_id, column, held, t)) =
             retype::unstored_volume_timestamp(&schema, &volume)?
@@ -2363,6 +2383,7 @@ impl MVCCEngine {
             store: self.empty_version_store(&schema),
             schema,
             volume: (rows > 0).then_some(vol_path),
+            scratch,
         })
     }
 
@@ -7150,6 +7171,7 @@ impl MVCCEngine {
                 schema,
                 store,
                 volume,
+                scratch: _scratch,
             } = table;
             let name = schema.table_name_lower.clone();
             let load_result = self
@@ -14113,35 +14135,45 @@ mod tests {
         tx.commit().unwrap();
 
         // Rows 100 to 119 of text no compression shortens take the backup
-        // past 16 MiB, and row 120 holds the last nanosecond older builds stored
-        let backup = dir
-            .path()
-            .join("db/snapshots/t/snapshot-20240101-000000.000.bin");
-        let mut snapshot = SnapshotWriter::new(&backup).unwrap();
-        snapshot.write_schema(&schema).unwrap();
-        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
-        for id in 100..120 {
-            let note = (0..1 << 20)
-                .map(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    char::from(b'a' + (seed % 26) as u8)
-                })
+        // past 16 MiB, and row 120 holds `last`
+        let backup_at = |name: &str, last: chrono::DateTime<chrono::Utc>| {
+            let backup = dir.path().join("db/snapshots/t").join(name);
+            let mut snapshot = SnapshotWriter::new(&backup).unwrap();
+            snapshot.write_schema(&schema).unwrap();
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+            for id in 100..120 {
+                let note = (0..1 << 20)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        char::from(b'a' + (seed % 26) as u8)
+                    })
+                    .collect();
+                let version = RowVersion::new(1, row(id, day, note));
+                snapshot.append_row(id, &version).unwrap();
+            }
+            let version = RowVersion::new(1, row(120, last, String::new()));
+            snapshot.append_row(120, &version).unwrap();
+            snapshot.finalize().unwrap();
+            drop(snapshot);
+            let size = std::fs::metadata(&backup).unwrap().len();
+            assert!(
+                size > 16 << 20,
+                "{size} bytes restore as rows, not a volume"
+            );
+            backup
+        };
+        let backup_names = || {
+            let listed = std::fs::read_dir(dir.path().join("db/snapshots/t")).unwrap();
+            let mut names: Vec<String> = listed
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
                 .collect();
-            let version = RowVersion::new(1, row(id, day, note));
-            snapshot.append_row(id, &version).unwrap();
-        }
+            names.sort();
+            names
+        };
         let last = chrono::DateTime::from_timestamp_nanos(i64::MAX);
-        let version = RowVersion::new(1, row(120, last, String::new()));
-        snapshot.append_row(120, &version).unwrap();
-        snapshot.finalize().unwrap();
-        drop(snapshot);
-        let size = std::fs::metadata(&backup).unwrap().len();
-        assert!(
-            size > 16 << 20,
-            "{size} bytes restore as rows, not a volume"
-        );
+        let backup = backup_at("snapshot-20240101-000000.000.bin", last);
 
         let restored = engine.restore_from_snapshot(None);
         assert!(
@@ -14151,15 +14183,32 @@ mod tests {
         );
         let live = vec![Some(Value::Integer(9))];
         assert_eq!(ids(&engine), live);
-        assert!(
-            !backup.with_extension("vol").exists(),
-            "the refused volume stayed"
+        let first = "snapshot-20240101-000000.000.bin";
+        assert_eq!(
+            backup_names(),
+            [first],
+            "a file of the refused restore stayed"
         );
+        assert!(backup.exists());
         engine.close_engine().unwrap();
         drop(engine);
         let engine = MVCCEngine::new(config);
         engine.open_engine().unwrap();
         assert_eq!(ids(&engine), live, "reopened");
+
+        // A time this build stores outside the window restores, and the
+        // volume converted for it leaves nothing an older build would read
+        let second = "snapshot-20240102-000000.000.bin";
+        let far = chrono::DateTime::from_timestamp(9_000_000_000, 0).unwrap();
+        backup_at(second, far);
+        engine.restore_from_snapshot(None).unwrap();
+        let restored: Vec<_> = (100..=120).map(|id| Some(Value::Integer(id))).collect();
+        assert_eq!(ids(&engine), restored);
+        assert_eq!(
+            backup_names(),
+            [first, second],
+            "the converted volume stayed"
+        );
         engine.close_engine().unwrap();
     }
 }

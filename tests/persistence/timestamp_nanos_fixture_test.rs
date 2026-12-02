@@ -395,6 +395,13 @@ const CASES: &[Case] = &[
         ]),
     },
     Case {
+        fixture: "v042/v4_default_deleted_logged",
+        entrance: Entrance::Volume,
+        cell: Cell::Absent,
+        later: Later::Deleted,
+        outcome: Outcome::Reads(&["2 2 2024-01-01T00:00:00+00:00"]),
+    },
+    Case {
         fixture: "v051/digits_logged",
         entrance: Entrance::Log,
         cell: Cell::Own,
@@ -508,6 +515,7 @@ const COVERED: &[(Entrance, Cell, Later)] = &[
     (Entrance::Volume, Cell::Cast, Later::Deleted),
     (Entrance::Volume, Cell::Cast, Later::Updated),
     (Entrance::Volume, Cell::Absent, Later::Kept),
+    (Entrance::Volume, Cell::Absent, Later::Deleted),
     (Entrance::Volume, Cell::Null, Later::Kept),
     (Entrance::Log, Cell::Own, Later::Kept),
     (Entrance::Log, Cell::Absent, Later::Kept),
@@ -771,4 +779,30 @@ fn a_backup_of_times_this_build_stores_reads_as_written_once_restored() {
     let db = Database::open(&dsn).unwrap();
     the_older_rows_read(&db, "restored and reopened", false, &mut wrong);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn an_older_volume_with_a_time_no_table_stores_is_not_written_again_rounded() {
+    use stoolap::storage::volume::io::{
+        read_volume_from_disk, write_volume_to_disk, write_volume_to_disk_v4,
+    };
+    let (dir, _dsn) = copied("v042/v4_digits");
+    let table_dir =
+        stoolap::storage::volume::manifest::table_dir_named(&dir.path().join("volumes"), "t")
+            .unwrap();
+    let file = std::fs::read_dir(&table_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "vol"))
+        .unwrap();
+    let volume = read_volume_from_disk(&file).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let v5 = write_volume_to_disk(out.path(), "t", 1, &volume).map(|_| ());
+    assert!(
+        matches!(&v5, Err(e) if e.to_string().contains("row 2")
+            && e.to_string().contains("which an earlier version stored")),
+        "{v5:?}"
+    );
+    let v4 = write_volume_to_disk_v4(out.path(), "t", 2, &volume).map(|_| ());
+    assert!(v4.is_err(), "{v4:?}");
 }
