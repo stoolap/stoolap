@@ -518,6 +518,13 @@ const CASES: &[Case] = &[
         outcome: Outcome::Refused("row 1", ROUND),
     },
     Case {
+        fixture: "v040/backup_absent_spaced",
+        entrance: Entrance::Backup,
+        cell: Cell::Absent,
+        later: Later::Kept,
+        outcome: Outcome::Refused("row 1", ROUND),
+    },
+    Case {
         fixture: "v040/backup_absent_whole",
         entrance: Entrance::Backup,
         cell: Cell::Absent,
@@ -863,7 +870,7 @@ fn a_compaction_writes_no_null_for_a_time_it_cannot_store() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn a_batch_left_for_a_time_no_table_stores_is_read_again_once_a_row_is_deleted() {
+fn a_batch_left_for_a_time_no_table_stores_is_read_again_once_a_delete_applies() {
     use std::{cell::Cell, rc::Rc};
     use stoolap::test_failpoints as fp;
     let (_dir, dsn) = copied("v040/renamed_once");
@@ -872,21 +879,27 @@ fn a_batch_left_for_a_time_no_table_stores_is_read_again_once_a_row_is_deleted()
         .unwrap();
     db.execute("INSERT INTO t VALUES (2, '2024-02-02')", ())
         .unwrap();
-    let mut seen = Vec::new();
-    for sql in ["", "", "DELETE FROM t WHERE id = 1"] {
-        if !sql.is_empty() {
-            db.execute(sql, ()).unwrap();
-        }
+    let checkpoint = || {
         let (read, published) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
         let (r, p) = (Rc::clone(&read), Rc::clone(&published));
         fp::after_compaction_dedup(move |_| r.set(true));
         fp::after_compaction_published(move || p.set(true));
         db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-        seen.push((read.get(), published.get()));
-    }
+        (read.get(), published.get())
+    };
+    let mut seen = vec![checkpoint(), checkpoint()];
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    let _: i64 = reader.query_one("SELECT COUNT(*) FROM t", ()).unwrap();
+    db.execute("DELETE FROM t WHERE id = 1", ()).unwrap();
+    seen.push(checkpoint());
+    reader.execute("COMMIT", ()).unwrap();
+    seen.push(checkpoint());
     assert_eq!(
         seen,
-        [(true, false), (false, false), (true, true)],
+        [(true, false), (false, false), (true, false), (true, true)],
         "(batch read, compaction published) at each checkpoint"
     );
     assert_eq!(rows(&db, "SELECT id FROM t"), lines(&["2"]));

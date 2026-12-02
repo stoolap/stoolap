@@ -2273,17 +2273,18 @@ impl MVCCEngine {
     /// Load a single table's snapshot from disk into the hot buffer.
     /// Returns the source_lsn from the snapshot header (0 if v2 format or not available)
     fn load_table_snapshot(&self, _table_name: &str, snapshot_path: &Path) -> Result<u64> {
-        let (schema, version_store, source_lsn) = self.read_table_snapshot(snapshot_path)?;
+        let (schema, version_store, source_lsn) = self.read_table_snapshot(snapshot_path, false)?;
         self.install_table(schema, version_store, false)?;
         Ok(source_lsn)
     }
 
     /// Reads a table's snapshot into a version store no map holds: its
-    /// schema, the store with the snapshot's rows, and the snapshot's
-    /// source LSN
+    /// schema, with the values of its defaults when `defaults`, the store
+    /// with the snapshot's rows, and the snapshot's source LSN
     fn read_table_snapshot(
         &self,
         snapshot_path: &Path,
+        defaults: bool,
     ) -> Result<(Schema, Arc<VersionStore>, u64)> {
         let mut reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
 
@@ -2291,7 +2292,10 @@ impl MVCCEngine {
         let source_lsn = reader.source_lsn();
 
         // Get the schema from the snapshot
-        let schema = reader.schema().clone();
+        let mut schema = reader.schema().clone();
+        if defaults {
+            fill_schema_defaults(&mut schema);
+        }
         let version_store = self.empty_version_store(&schema);
 
         // Load all rows from the snapshot
@@ -2343,7 +2347,8 @@ impl MVCCEngine {
         let vol_path = snapshot_path.with_extension("vol");
         let file_size = std::fs::metadata(snapshot_path).map_or(0, |m| m.len());
         if !vol_path.exists() && file_size <= 16 * 1024 * 1024 {
-            let (schema, store, _) = self.read_table_snapshot(snapshot_path)?;
+            // The rows are judged by the defaults the restore ends with, which a short row reads
+            let (schema, store, _) = self.read_table_snapshot(snapshot_path, true)?;
             if let Some((row_id, at, held, t)) = store.unstored_timestamp() {
                 let column = &schema.columns[at].name;
                 return Err(unstored_in_backup(&schema, row_id, column, held, &t));
@@ -2356,9 +2361,11 @@ impl MVCCEngine {
             });
         }
         let reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
-        let schema = reader.schema().clone();
+        let mut schema = reader.schema().clone();
         let (volume, vol_path, scratch) = match vol_path.exists() {
             true => {
+                // A cell the volume lacks reads the default the restore ends with
+                fill_schema_defaults(&mut schema);
                 let volume = crate::storage::volume::io::read_volume_from_disk(&vol_path)?;
                 (volume, vol_path, None)
             }
@@ -8825,6 +8832,8 @@ impl MVCCEngine {
             // Let go of the full map: from here to the cleanup only the
             // applied pairs are needed
             let tombstones_read = tombstones.len();
+            // One a reader still holds back applies later, with the same count
+            let tombstones_settled = tombstones.values().all(|&seq| seq < tombstone_limit);
             drop(tombstones);
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::compaction_deduped(applied_tombstones.len());
@@ -9118,7 +9127,9 @@ impl MVCCEngine {
                     }
                     // A time no table stores stays in its volume until a batch holds the copy hiding it
                     if transfer.nulled_any() {
-                        mgr.defer_batch(&old_ids, definition, tombstones_read);
+                        if tombstones_settled {
+                            mgr.defer_batch(&old_ids, definition, tombstones_read);
+                        }
                         break 'prepare;
                     }
                 }
