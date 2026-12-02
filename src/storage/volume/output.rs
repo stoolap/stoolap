@@ -916,7 +916,7 @@ mod tests {
         match col {
             ColumnData::Int64 { values, nulls } => TypedCells::Int64 { values, nulls },
             ColumnData::Float64 { values, nulls } => TypedCells::Float64 { values, nulls },
-            ColumnData::TimestampNanos { values, nulls } => {
+            ColumnData::TimestampWords { values, nulls } => {
                 TypedCells::TimestampWords { values, nulls }
             }
             ColumnData::Boolean { values, nulls } => TypedCells::Boolean { values, nulls },

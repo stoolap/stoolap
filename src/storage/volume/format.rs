@@ -629,7 +629,7 @@ pub(crate) fn serialize_typed_block(cells: &super::writer::TypedCells<'_>) -> Ve
 pub(crate) fn serialize_column_block(col: &ColumnData, start: usize, end: usize) -> Vec<u8> {
     let count = end - start;
     let estimated = match col {
-        ColumnData::Int64 { .. } | ColumnData::TimestampNanos { .. } => count * 9,
+        ColumnData::Int64 { .. } | ColumnData::TimestampWords { .. } => count * 9,
         ColumnData::Float64 { .. } => count * 9,
         ColumnData::Boolean { .. } => count * 2,
         ColumnData::Dictionary { .. } => count * 5,
@@ -645,7 +645,7 @@ pub(crate) fn serialize_column_block(col: &ColumnData, start: usize, end: usize)
             write_nulls(&mut buf, &nulls[start..end]).unwrap();
             write_f64_bulk(&mut buf, &values[start..end]);
         }
-        ColumnData::TimestampNanos { values, nulls } => {
+        ColumnData::TimestampWords { values, nulls } => {
             write_nulls(&mut buf, &nulls[start..end]).unwrap();
             write_i64_bulk(&mut buf, &values[start..end]);
         }
@@ -1060,7 +1060,7 @@ pub(crate) fn deserialize_column_block(
         COL_TIMESTAMP => {
             let nulls = read_nulls(data, &mut pos, row_count)?;
             let values = read_i64_bulk(data, &mut pos, row_count)?;
-            Ok(ColumnData::TimestampNanos { values, nulls })
+            Ok(ColumnData::TimestampWords { values, nulls })
         }
         COL_BOOLEAN => {
             let nulls = read_nulls(data, &mut pos, row_count)?;
@@ -1229,7 +1229,7 @@ fn column_kinds(vol: &FrozenVolume) -> io::Result<(Vec<(u8, u8)>, Vec<&[SmartStr
         kinds.push(match col {
             ColumnData::Int64 { .. } => (COL_INT64, 0),
             ColumnData::Float64 { .. } => (COL_FLOAT64, 0),
-            ColumnData::TimestampNanos { .. } => (COL_TIMESTAMP, 0),
+            ColumnData::TimestampWords { .. } => (COL_TIMESTAMP, 0),
             ColumnData::Boolean { .. } => (COL_BOOLEAN, 0),
             ColumnData::Dictionary { .. } => (COL_DICTIONARY, 0),
             ColumnData::Bytes { ext_type, .. } => (COL_BYTES, *ext_type as u8),

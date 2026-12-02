@@ -76,7 +76,7 @@ pub enum ColumnData {
     /// Timestamps as stored words (`core::value::timestamp_code`): nanoseconds
     /// since the epoch from 1680-01-01 up to 2254-01-01, microseconds outside.
     /// A word orders as its time does, for comparison and binary search.
-    TimestampNanos { values: Vec<i64>, nulls: Vec<bool> },
+    TimestampWords { values: Vec<i64>, nulls: Vec<bool> },
 
     /// Booleans stored as bytes with null bitmap.
     Boolean { values: Vec<bool>, nulls: Vec<bool> },
@@ -150,7 +150,7 @@ impl ColumnData {
         match self {
             ColumnData::Int64 { values, nulls } => values.len() * 8 + nulls.len(),
             ColumnData::Float64 { values, nulls } => values.len() * 8 + nulls.len(),
-            ColumnData::TimestampNanos { values, nulls } => values.len() * 8 + nulls.len(),
+            ColumnData::TimestampWords { values, nulls } => values.len() * 8 + nulls.len(),
             ColumnData::Boolean { values, nulls } => values.len() + nulls.len(),
             ColumnData::Dictionary {
                 ids,
@@ -248,7 +248,7 @@ impl ColumnData {
                     }
                 }
             }
-            ColumnData::TimestampNanos { values, nulls } => {
+            ColumnData::TimestampWords { values, nulls } => {
                 let mut min_val = i64::MAX;
                 let mut max_val = i64::MIN;
                 let mut has_value = false;
@@ -379,7 +379,7 @@ impl ColumnData {
         match self {
             ColumnData::Int64 { values, .. } => values.len(),
             ColumnData::Float64 { values, .. } => values.len(),
-            ColumnData::TimestampNanos { values, .. } => values.len(),
+            ColumnData::TimestampWords { values, .. } => values.len(),
             ColumnData::Boolean { values, .. } => values.len(),
             ColumnData::Dictionary { ids, .. } => ids.len(),
             ColumnData::Bytes { offsets, .. } => offsets.len(),
@@ -392,7 +392,7 @@ impl ColumnData {
         match self {
             ColumnData::Int64 { .. } => DataType::Integer,
             ColumnData::Float64 { .. } => DataType::Float,
-            ColumnData::TimestampNanos { .. } => DataType::Timestamp,
+            ColumnData::TimestampWords { .. } => DataType::Timestamp,
             ColumnData::Boolean { .. } => DataType::Boolean,
             ColumnData::Dictionary { .. } => DataType::Text,
             ColumnData::Bytes { ext_type, .. } => *ext_type,
@@ -461,7 +461,7 @@ impl ColumnData {
             (firsts, null)
         }
         match self {
-            ColumnData::Int64 { values, nulls } | ColumnData::TimestampNanos { values, nulls } => {
+            ColumnData::Int64 { values, nulls } | ColumnData::TimestampWords { values, nulls } => {
                 let mut seen = Seen::default();
                 firsts(positions, nulls, |i| seen.insert(values[i] as u64))
             }
@@ -508,7 +508,7 @@ impl ColumnData {
         match self {
             ColumnData::Int64 { nulls, .. }
             | ColumnData::Float64 { nulls, .. }
-            | ColumnData::TimestampNanos { nulls, .. }
+            | ColumnData::TimestampWords { nulls, .. }
             | ColumnData::Boolean { nulls, .. }
             | ColumnData::Dictionary { nulls, .. }
             | ColumnData::Bytes { nulls, .. } => nulls[idx],
@@ -525,7 +525,7 @@ impl ColumnData {
             ColumnData::Boolean { .. } => 1,
             ColumnData::Int64 { .. } | ColumnData::Float64 { .. } => 2,
             ColumnData::Dictionary { .. } => 3,
-            ColumnData::TimestampNanos { .. } => 4,
+            ColumnData::TimestampWords { .. } => 4,
             ColumnData::Bytes { .. } => 5,
         }
     }
@@ -556,7 +556,7 @@ impl ColumnData {
                 cmp_f64(self.get_f64(i), other.get_f64(j))
             }
             (ColumnData::Dictionary { .. }, _) => self.get_str(i).cmp(other.get_str(j)),
-            (ColumnData::TimestampNanos { .. }, _) => self.get_i64(i).cmp(&other.get_i64(j)),
+            (ColumnData::TimestampWords { .. }, _) => self.get_i64(i).cmp(&other.get_i64(j)),
             (ColumnData::Boolean { .. }, _) => self.get_bool(i).cmp(&other.get_bool(j)),
             _ => Ordering::Equal,
         }
@@ -581,7 +581,7 @@ impl ColumnData {
                 .unwrap_or(Ordering::Greater),
             (ColumnData::Float64 { .. }, Value::Float(v)) => cmp_f64(self.get_f64(i), *v),
             (ColumnData::Dictionary { .. }, Value::Text(s)) => self.get_str(i).cmp(s.as_str()),
-            (ColumnData::TimestampNanos { .. }, Value::Timestamp(ts)) => self
+            (ColumnData::TimestampWords { .. }, Value::Timestamp(ts)) => self
                 .get_i64(i)
                 .cmp(&crate::core::value::timestamp_code(ts).unwrap_or(i64::MAX)),
             (ColumnData::Boolean { .. }, Value::Boolean(b)) => self.get_bool(i).cmp(b),
@@ -610,7 +610,7 @@ impl ColumnData {
                     Value::Float(values[idx])
                 }
             }
-            ColumnData::TimestampNanos { values, nulls } => {
+            ColumnData::TimestampWords { values, nulls } => {
                 if nulls[idx] {
                     Value::Null(DataType::Timestamp)
                 } else {
@@ -660,12 +660,12 @@ impl ColumnData {
     // Fast typed accessors (no Value construction)
     // =========================================================================
 
-    /// Get raw i64 value. Works for Int64 and TimestampNanos columns.
+    /// Get raw i64 value. Works for Int64 and TimestampWords columns.
     /// Returns 0 on type mismatch (callers must guard with type checks).
     #[inline]
     pub fn get_i64(&self, idx: usize) -> i64 {
         match self {
-            ColumnData::Int64 { values, .. } | ColumnData::TimestampNanos { values, .. } => {
+            ColumnData::Int64 { values, .. } | ColumnData::TimestampWords { values, .. } => {
                 values[idx]
             }
             _ => 0,
@@ -812,7 +812,7 @@ impl ColumnData {
     /// Returns the index of the first element >= target.
     pub fn binary_search_ge(&self, target: i64) -> usize {
         match self {
-            ColumnData::Int64 { values, .. } | ColumnData::TimestampNanos { values, .. } => {
+            ColumnData::Int64 { values, .. } | ColumnData::TimestampWords { values, .. } => {
                 values.partition_point(|v| *v < target)
             }
             _ => 0,
@@ -823,7 +823,7 @@ impl ColumnData {
     /// Returns the index of the first element > target.
     pub fn binary_search_gt(&self, target: i64) -> usize {
         match self {
-            ColumnData::Int64 { values, .. } | ColumnData::TimestampNanos { values, .. } => {
+            ColumnData::Int64 { values, .. } | ColumnData::TimestampWords { values, .. } => {
                 values.partition_point(|v| *v <= target)
             }
             _ => 0,
@@ -894,7 +894,7 @@ impl ColumnBloomFilter {
         self.insert_hash(h);
     }
 
-    /// Add an i64 value (for Integer and TimestampNanos columns).
+    /// Add an i64 value (for Integer and TimestampWords columns).
     pub fn add_i64(&mut self, val: i64) {
         self.add_raw(1, &val.to_le_bytes());
     }
@@ -914,9 +914,9 @@ impl ColumnBloomFilter {
         self.add_raw(4, &[val as u8]);
     }
 
-    /// Add a timestamp value as nanoseconds (tag 5, matching hash_value for Value::Timestamp).
-    pub fn add_timestamp_nanos(&mut self, nanos: i64) {
-        self.add_raw(5, &nanos.to_le_bytes());
+    /// Add a timestamp's stored word (tag 5, matching hash_value for Value::Timestamp).
+    pub fn add_timestamp_word(&mut self, word: i64) {
+        self.add_raw(5, &word.to_le_bytes());
     }
 
     /// Add the no-op Extension hash (tag 0, no payload). All Extension
@@ -1380,7 +1380,7 @@ mod tests {
 
     #[test]
     fn test_binary_search() {
-        let col = ColumnData::TimestampNanos {
+        let col = ColumnData::TimestampWords {
             values: vec![100, 200, 300, 400, 500],
             nulls: vec![false; 5],
         };

@@ -690,7 +690,7 @@ fn gather(
             )
             | (
                 Scratch::TimestampNanos(values, nulls),
-                ColumnData::TimestampNanos {
+                ColumnData::TimestampWords {
                     values: v,
                     nulls: n,
                 },

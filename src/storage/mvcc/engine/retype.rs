@@ -299,7 +299,7 @@ pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Re
              earlier version stored and this version does not ({}). This version changes no \
              such value: open the database with the version that wrote it and {}",
             why.unwrap_or_default(),
-            mend_unstored(table, column, held, &t)
+            mend_unstored(table, column, held)
         ))
     };
     if let Some((row_id, column, held, t)) = store.unstored_timestamp() {
@@ -351,19 +351,13 @@ pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Re
 
 /// What the version that wrote a row does about the time no table stores
 /// that the row gives `column`, where it holds a `held`: an error's last words
-pub(super) fn mend_unstored(
-    table: &str,
-    column: &str,
-    held: DataType,
-    t: &chrono::DateTime<chrono::Utc>,
-) -> String {
+pub(super) fn mend_unstored(table: &str, column: &str, held: DataType) -> String {
     match held {
-        // Nanoseconds hold the time, so the version that wrote it can round it
-        DataType::Timestamp if t.timestamp_nanos_opt().is_some() => format!(
-            "give the column times this version stores, as in UPDATE {table} SET {column} = \
-             TIME_TRUNC('1us', {column}) WHERE {column} < '1680-01-01' OR {column} >= '2254-01-01'"
-        ),
-        DataType::Timestamp => "give the column times this version stores".to_string(),
+        // A statement over the column can change other rows: 0.3.5 truncates a far time to 1970
+        DataType::Timestamp => {
+            "give the row a time this version stores, such as its own rounded to the microsecond"
+                .to_string()
+        }
         // That version changed the column's type alone and refuses an UPDATE of such a row
         held => format!(
             "delete the row or change the column back to the type its rows hold, as in ALTER \

@@ -4504,7 +4504,7 @@ fn row_key(data: &super::column::ColumnData, i: usize) -> RowKey {
     use super::column::ColumnData;
     let null = |nulls: &[bool]| nulls.get(i).copied().unwrap_or(false);
     let key = match data {
-        ColumnData::Int64 { values, nulls } | ColumnData::TimestampNanos { values, nulls } => {
+        ColumnData::Int64 { values, nulls } | ColumnData::TimestampWords { values, nulls } => {
             if null(nulls) {
                 return RowKey::Absent;
             }
@@ -4670,7 +4670,7 @@ fn push_cell(data: &super::column::ColumnData, i: usize, out: &mut Vec<u8>) -> C
     use super::side_index::{push_bool, push_f64, push_i64, push_text};
     let short = Cell::Failed("row group shorter than its rows");
     match data {
-        ColumnData::Int64 { values, nulls } | ColumnData::TimestampNanos { values, nulls } => {
+        ColumnData::Int64 { values, nulls } | ColumnData::TimestampWords { values, nulls } => {
             match (nulls.get(i), values.get(i)) {
                 (Some(true), _) => Cell::Null,
                 (_, Some(&v)) => {

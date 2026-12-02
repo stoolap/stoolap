@@ -1502,10 +1502,17 @@ impl DiskVersionStore {
                 let _ = fs::remove_file(&vol_path);
                 let _ = fs::remove_file(&marker_path);
             }
-            // A restore stopped before it ended leaves the volume it converted
-            let restoring = snap_file.with_extension("restore.vol");
-            let _ = fs::remove_file(restoring.with_extension("vol.promoted"));
-            let _ = fs::remove_file(restoring);
+        }
+
+        // Run under the checkpoint lock, which a restore holds until its files go: any left are a stopped one's
+        if let Ok(entries) = fs::read_dir(&snapshot_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("snapshot-") && name.contains(".restore.") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
 
         // Clean up HNSW graph files not matching any surviving snapshot.
@@ -1538,7 +1545,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn a_snapshot_rotated_out_takes_the_volume_a_stopped_restore_left() {
+    fn a_rotation_takes_every_file_a_stopped_restore_left() {
         let dir = tempdir().unwrap();
         let store = DiskVersionStore::new(dir.path(), "t").unwrap();
         let table_dir = store.snapshot_dir();
@@ -1546,6 +1553,7 @@ mod tests {
             "snapshot-20240101-000000.000.bin",
             "snapshot-20240101-000000.000.restore.vol",
             "snapshot-20240101-000000.000.restore.vol.promoted",
+            "snapshot-20231231-000000.000.restore.blocks.tmp",
         ] {
             fs::write(table_dir.join(name), b"not a snapshot").unwrap();
         }

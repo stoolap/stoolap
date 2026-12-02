@@ -153,6 +153,10 @@ backup_absent_digits, backup_absent_whole
     the same with PRAGMA SNAPSHOT before any seal, then both rows deleted,
     row 9 inserted with ts 2024-06-01 and sealed: the backup holds the two
     rows, row 1 without a cell for ts.
+renamed_once
+    column a with DEFAULT '2254-01-01 00:00:00.000000001', row 1 given
+    2024-01-01 and sealed, then a renamed b and sealed again. From
+    generator_rename_v040.rs.txt, run the same way.
 
 v035: release v0.3.5 (commit 0e0ff33d), program generator_v035.rs.txt run
 the same way. That release keeps a table in snapshots, with no value of a

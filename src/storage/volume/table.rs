@@ -7205,7 +7205,7 @@ impl Table for SegmentedTable {
                                 overall_min = Some(Value::Float(v));
                             }
                         }
-                        crate::storage::volume::column::ColumnData::TimestampNanos {
+                        crate::storage::volume::column::ColumnData::TimestampWords {
                             values,
                             nulls,
                         } => {
@@ -7473,7 +7473,7 @@ impl Table for SegmentedTable {
                                 overall_max = Some(Value::Float(v));
                             }
                         }
-                        crate::storage::volume::column::ColumnData::TimestampNanos {
+                        crate::storage::volume::column::ColumnData::TimestampWords {
                             values,
                             nulls,
                         } => {

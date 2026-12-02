@@ -1074,7 +1074,7 @@ fn unstored_in_backup(
         "row {row_id} gives column '{column}' TIMESTAMP {t}, which an earlier version stored \
          and this version does not. Open the database the backup was taken from with the \
          version that wrote it, {}, and take a new backup",
-        retype::mend_unstored(&schema.table_name, column, held, t)
+        retype::mend_unstored(&schema.table_name, column, held)
     ))
 }
 
@@ -9081,8 +9081,6 @@ impl MVCCEngine {
                 &vol_mappings,
                 &live_refs,
             )?;
-            // A copy giving a time no table stores is hidden: the open refused live ones
-            transfer.null_unstorable_casts();
             // Each output goes to its file as the batches arrive: one row
             // group of typed buffers at a time, the unique indexes built
             // from the batches, the volume published over the file

@@ -800,7 +800,7 @@ impl CompressedBlockStore {
             let type_tag = match col {
                 ColumnData::Int64 { .. } => super::format::COL_INT64,
                 ColumnData::Float64 { .. } => super::format::COL_FLOAT64,
-                ColumnData::TimestampNanos { .. } => super::format::COL_TIMESTAMP,
+                ColumnData::TimestampWords { .. } => super::format::COL_TIMESTAMP,
                 ColumnData::Boolean { .. } => super::format::COL_BOOLEAN,
                 ColumnData::Dictionary { .. } => COL_DICTIONARY,
                 ColumnData::Bytes { .. } => COL_BYTES,
@@ -982,7 +982,7 @@ impl CompressedBlockStore {
         let tag = super::format::COL_TIMESTAMP;
         let kind = DataType::Timestamp;
         match self.decode_block(col_idx, group, block, tag, num_groups, None, kind)? {
-            ColumnData::TimestampNanos { values, .. } => Ok(Some(values)),
+            ColumnData::TimestampWords { values, .. } => Ok(Some(values)),
             _ => Ok(None),
         }
     }
@@ -1219,7 +1219,7 @@ impl CompressedBlockStore {
                         None,
                     )?;
                 }
-                ColumnData::TimestampNanos {
+                ColumnData::TimestampWords {
                     values: all_values,
                     nulls: all_nulls,
                 }
@@ -1399,7 +1399,7 @@ impl CompressedBlockStore {
     ) -> std::io::Result<ColumnData> {
         let mut column =
             self.decode_block(col_idx, gi, block, type_tag, num_groups, dict, ext_type)?;
-        if let ColumnData::TimestampNanos { values, .. } = &mut column
+        if let ColumnData::TimestampWords { values, .. } = &mut column
             && self.legacy_timestamps.contains(&col_idx)
         {
             stored_words_of_nanos(values);
@@ -3405,7 +3405,7 @@ impl VolumeBuilder {
                 TypedCells::TimestampWords { values, nulls } => {
                     for (&v, &null) in values.iter().zip(nulls) {
                         if !null {
-                            bloom.add_timestamp_nanos(v);
+                            bloom.add_timestamp_word(v);
                         }
                     }
                 }
@@ -4076,7 +4076,7 @@ impl VolumeBuilder {
                     values: std::mem::take(&mut self.acc.float_cols[idx]),
                     nulls,
                 },
-                StorageKind::Timestamp(idx) => ColumnData::TimestampNanos {
+                StorageKind::Timestamp(idx) => ColumnData::TimestampWords {
                     values: std::mem::take(&mut self.acc.ts_cols[idx]),
                     nulls,
                 },
@@ -4128,8 +4128,8 @@ impl VolumeBuilder {
                         super::column::ColumnData::Float64 { values, .. } => {
                             bf.add_f64(values[i]);
                         }
-                        super::column::ColumnData::TimestampNanos { values, .. } => {
-                            bf.add_timestamp_nanos(values[i]);
+                        super::column::ColumnData::TimestampWords { values, .. } => {
+                            bf.add_timestamp_word(values[i]);
                         }
                         super::column::ColumnData::Boolean { values, .. } => {
                             bf.add_bool(values[i]);
@@ -5175,8 +5175,11 @@ mod tests {
             },
         ];
         by_word.append_typed(&[1], &cells).unwrap();
+        let hash = super::super::column::ColumnBloomFilter::hash_value_static(&row[1]);
         for builder in [by_row, by_word] {
-            assert_eq!(builder.finish().unwrap().get_row(0).unwrap(), row);
+            let volume = builder.finish().unwrap();
+            assert_eq!(volume.get_row(0).unwrap(), row);
+            assert!(volume.blooms.might_contain_hash(1, hash).unwrap());
         }
     }
 

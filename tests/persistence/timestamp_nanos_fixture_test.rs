@@ -279,7 +279,7 @@ struct Case {
     outcome: Outcome,
 }
 
-const ROUND: &str = "UPDATE t SET ts = TIME_TRUNC('1us', ts)";
+const ROUND: &str = "give the row a time this version stores, such as its own rounded";
 const BACK: &str = "ALTER TABLE t MODIFY COLUMN k TEXT";
 const WHOLE_ROWS: &[&str] = &[
     "1 2024-01-01T00:00:00.123456789+00:00",
@@ -840,4 +840,25 @@ fn an_older_volume_with_a_time_no_table_stores_is_not_written_again_rounded() {
     );
     let v4 = write_volume_to_disk_v4(out.path(), "t", 2, &volume).map(|_| ());
     assert!(v4.is_err(), "{v4:?}");
+}
+
+#[test]
+fn a_compaction_writes_no_null_for_a_time_it_cannot_store() {
+    let (_dir, dsn) = copied("v040/renamed_once");
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(
+        rows(&db, "SELECT id, b FROM t"),
+        lines(&["1 2024-01-01T00:00:00+00:00"])
+    );
+    db.execute("ALTER TABLE t RENAME COLUMN b TO c", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (2, '2024-02-02')", ())
+        .unwrap();
+    let compacted = db.execute("PRAGMA CHECKPOINT", ()).map(|_| ());
+    let read = rows(&db, "SELECT id FROM t WHERE c IS NULL");
+    assert!(
+        compacted.is_err_and(|e| e.to_string().contains("digits below a microsecond")),
+        "the compaction wrote a value in place of the row's own time"
+    );
+    assert_eq!(read, lines(&[]));
 }
