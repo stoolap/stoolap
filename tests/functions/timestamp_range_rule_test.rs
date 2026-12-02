@@ -14,9 +14,9 @@
 
 //! A TIMESTAMP is computed with from year 0000 to 9999. A table stores one
 //! of those years when, outside 1680-01-01 to 2254-01-01, it is a whole
-//! number of microseconds, and reads it back as written. Storing any other,
-//! or reading a table AS OF a time outside 1677-09-21 to 2262-04-11, is an
-//! error, never a value moved to another time or an empty answer.
+//! number of microseconds, and reads it back as written. Storing any other
+//! is an error, never a value moved to another time. TIME_TRUNC and AS OF
+//! take every time in years 0000 to 9999.
 
 use stoolap::core::Value;
 use stoolap::Database;
@@ -384,11 +384,17 @@ fn a_time_no_table_stores_is_compared_as_the_time_it_is() {
             let got = line(prepared.query((Value::Timestamp(bound.with_timezone(&chrono::Utc)),)));
             expect(sql, got, "9, 10");
         }
-        let sql = "SELECT TIME_TRUNC('1h', ts), COUNT(*) FROM b GROUP BY TIME_TRUNC('1h', ts)";
+        let sql = "SELECT TIME_TRUNC('1h', ts), COUNT(*) FROM b WHERE ts IS NOT NULL \
+                   GROUP BY TIME_TRUNC('1h', ts) ORDER BY 1";
         let got = line(db.query(sql, ()));
-        if !got.contains("outside the range 1677-09-21") {
-            expect(sql, got, "an error");
-        }
+        expect(
+            sql,
+            got,
+            "0001-01-01T00:00:00+00:00 1, 1453-05-29T10:00:00+00:00 2, \
+             1679-12-31T23:00:00+00:00 1, 1680-01-01T00:00:00+00:00 1, \
+             2024-01-01T00:00:00+00:00 1, 2253-12-31T23:00:00+00:00 1, \
+             2254-01-01T00:00:00+00:00 2, 9999-12-31T23:00:00+00:00 1",
+        );
         for (sql, changed, read, want) in [
             (
                 "UPDATE b SET g = g + 10 WHERE ts > '2254-01-01 00:00:00.0000005'",
@@ -504,27 +510,92 @@ fn storing_a_timestamp_no_table_stores_is_an_error_and_writes_nothing() {
 }
 
 #[test]
-fn a_time_past_the_range_is_an_error_where_it_becomes_nanoseconds() {
+fn time_trunc_and_as_of_take_a_time_past_the_nanosecond_range() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open("timestamp_range_nanoseconds", false, &dir);
-    for sql in [
-        "SELECT id FROM t AS OF TIMESTAMP '2263-01-01 00:00:00'",
-        "SELECT id FROM t AS OF TIMESTAMP '1600-01-01 00:00:00'",
-        "SELECT TIME_TRUNC('1h', TIMESTAMP '9999-12-31')",
-    ] {
-        match rows(&db, sql) {
-            Err(e) if e.contains("outside the range") => {}
-            other => panic!("{sql} gave {other:?}, want an error"),
+    let mut wrong = Vec::new();
+    for sealed in [false, true] {
+        let (db, _) = open(
+            &format!("timestamp_range_nanoseconds_{sealed}"),
+            sealed,
+            &dir,
+        );
+        db.execute(
+            "INSERT INTO t VALUES (3, '1453-05-29 10:20:30.123456'), \
+             (4, '9999-12-31 23:59:59.999999')",
+            (),
+        )
+        .unwrap();
+        if sealed {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        let ids = |ids: &[i64]| Ok(ids.iter().map(|id| format!("Integer({id})")).collect());
+        for (sql, want) in [
+            (
+                "SELECT id, TIME_TRUNC('1h', ts) FROM t WHERE id > 2 ORDER BY id",
+                Ok(vec![
+                    "Integer(3) 1453-05-29T10:00:00+00:00".to_string(),
+                    "Integer(4) 9999-12-31T23:00:00+00:00".to_string(),
+                ]),
+            ),
+            (
+                "SELECT id FROM t WHERE TIME_TRUNC('15m', ts) = '1453-05-29 10:15:00'",
+                ids(&[3]),
+            ),
+            (
+                "SELECT TIME_TRUNC('1h', ts), COUNT(*) FROM t GROUP BY TIME_TRUNC('1h', ts) \
+                 HAVING TIME_TRUNC('1h', ts) > '9000-01-01'",
+                Ok(vec!["9999-12-31T23:00:00+00:00 Integer(1)".to_string()]),
+            ),
+            (
+                "SELECT id FROM t WHERE \
+                 CASE WHEN TIME_TRUNC('1h', ts) < '1500-01-01' THEN 1 ELSE 0 END = 1",
+                ids(&[3]),
+            ),
+            (
+                "SELECT id FROM t AS OF TIMESTAMP '9999-12-31' ORDER BY id",
+                ids(&[1, 2, 3, 4]),
+            ),
+            (
+                "SELECT TIME_TRUNC('168h', TIMESTAMP '0000-01-01 00:30:00')",
+                Err(
+                    "type error: TIME_TRUNC of 0000-01-01 00:30:00 UTC is out of range".to_string(),
+                ),
+            ),
+        ] {
+            let got = rows(&db, sql);
+            if got != want {
+                wrong.push(format!(
+                    "sealed {sealed}: {sql} gave {got:?}, want {want:?}"
+                ));
+            }
+        }
+        match rows(&db, "SELECT id FROM t AS OF TIMESTAMP '1453-01-01'") {
+            Err(e) if e.contains("before the oldest point the database keeps") => {}
+            other => wrong.push(format!("sealed {sealed}: AS OF 1453 gave {other:?}")),
+        }
+        let sql = "SELECT TIME_TRUNC('1h', $1)";
+        let got: Vec<String> = db
+            .query(sql, ("0000-01-01 00:30:00",))
+            .unwrap()
+            .map(|row| row.unwrap().get::<String>(0).unwrap())
+            .collect();
+        if got != ["0000-01-01T00:00:00Z"] {
+            wrong.push(format!("sealed {sealed}: {sql} gave {got:?}"));
+        }
+        let sql = "SELECT TIME_TRUNC('15m', ts) FROM t WHERE id = $1";
+        let prepared = db.prepare(sql).unwrap();
+        for _ in 0..2 {
+            let got: Vec<String> = prepared
+                .query((4,))
+                .unwrap()
+                .map(|row| row.unwrap().get::<String>(0).unwrap())
+                .collect();
+            if got != ["9999-12-31T23:45:00Z"] {
+                wrong.push(format!("sealed {sealed}: prepared {sql} gave {got:?}"));
+            }
         }
     }
-    assert_eq!(
-        rows(
-            &db,
-            "SELECT id FROM t AS OF TIMESTAMP '2262-01-01 00:00:00' ORDER BY id"
-        ),
-        Ok(vec!["Integer(1)".to_string(), "Integer(2)".to_string()]),
-        "a time inside the range reads the rows"
-    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]

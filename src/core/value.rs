@@ -1535,8 +1535,8 @@ fn unstored_cast(value: &Value) -> Option<DateTime<Utc>> {
     }
 }
 
-/// `t` as nanoseconds since the epoch, the form the C API, `AS OF` and
-/// `TIME_TRUNC` take; an error outside the range an i64 of them holds
+/// `t` as nanoseconds since the epoch; an error outside the range an i64 of
+/// them holds
 pub fn timestamp_nanos(t: &DateTime<Utc>) -> Result<i64> {
     t.timestamp_nanos_opt().ok_or_else(|| {
         Error::Type(format!(

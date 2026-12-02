@@ -107,6 +107,23 @@ impl ScalarFunction for DateTruncFunction {
     }
 }
 
+const NANOS: i128 = 1_000_000_000;
+
+/// The start of the `nanos`-long bucket, counted from the epoch, that holds
+/// the time `at` nanoseconds from it; before 1970 too
+#[inline]
+fn every_start(nanos: i64, at: i128) -> DateTime<Utc> {
+    if let Ok(at) = i64::try_from(at)
+        && let Some(start) = at.checked_sub(at.rem_euclid(nanos))
+    {
+        return DateTime::from_timestamp_nanos(start);
+    }
+    let start = at - at.rem_euclid(i128::from(nanos));
+    DateTime::UNIX_EPOCH
+        + Duration::seconds(start.div_euclid(NANOS) as i64)
+        + Duration::nanoseconds(start.rem_euclid(NANOS) as i64)
+}
+
 /// What DATE_TRUNC and TIME_TRUNC truncate a timestamp to: a calendar unit,
 /// or an interval in nanoseconds. Every reader of either call truncates by it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,14 +187,22 @@ impl TimeBucket {
         }
     }
 
-    /// `ts` truncated to the bucket; an interval reads it in nanoseconds,
-    /// which a timestamp outside their range has none of
+    /// `ts` truncated to the bucket; an error when an interval's bucket
+    /// starts before year 0000
     pub fn truncate(self, ts: DateTime<Utc>) -> Result<DateTime<Utc>> {
         match self {
             Self::Calendar(unit) => Ok(unit.truncate(ts)),
-            Self::Every(_) => {
-                crate::core::value::timestamp_nanos(&ts).map(|at| self.truncate_nanos(at))
-            }
+            // A bucket of a time in the i64 range starts after year 1385
+            Self::Every(nanos) => match ts.timestamp_nanos_opt() {
+                Some(at) => Ok(every_start(nanos, i128::from(at))),
+                None => {
+                    let at = i128::from(ts.timestamp()) * NANOS
+                        + i128::from(ts.timestamp_subsec_nanos());
+                    Some(every_start(nanos, at))
+                        .filter(crate::core::value::timestamp_computable)
+                        .ok_or_else(|| Error::Type(format!("TIME_TRUNC of {ts} is out of range")))
+                }
+            },
         }
     }
 
@@ -186,14 +211,7 @@ impl TimeBucket {
     pub fn truncate_nanos(self, at: i64) -> DateTime<Utc> {
         match self {
             Self::Calendar(unit) => unit.truncate(DateTime::from_timestamp_nanos(at)),
-            // Rounds down before 1970 too; a start before i64::MIN is subtracted as a time
-            Self::Every(nanos) => {
-                let past = at.rem_euclid(nanos);
-                match at.checked_sub(past) {
-                    Some(start) => DateTime::from_timestamp_nanos(start),
-                    None => DateTime::from_timestamp_nanos(at) - Duration::nanoseconds(past),
-                }
-            }
+            Self::Every(nanos) => every_start(nanos, i128::from(at)),
         }
     }
 

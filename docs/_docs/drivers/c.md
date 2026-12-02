@@ -675,6 +675,8 @@ stoolap_close(db);
 
 Any column can also be read as text via `stoolap_rows_column_text()`, which performs type coercion (integers, floats, booleans, timestamps, and vectors are converted to their string representation).
 
+A TIMESTAMP holds years 0000 to 9999, but nanoseconds since the epoch in an `int64_t` hold only `1677-09-21 00:12:43.145224192` to `2262-04-11 23:47:16.854775807` UTC. A TIMESTAMP outside that range is handed out as a TEXT cell: `stoolap_rows_column_type()` gives `STOOLAP_TYPE_TEXT`, `stoolap_rows_column_text()` gives its RFC 3339 text, such as `9999-12-31T00:00:00+00:00`, `stoolap_rows_column_timestamp()` gives 0, and the packed format writes it with tag 3.
+
 `stoolap_rows_column_blob()` only returns data for VECTOR columns. For JSON and other extension types it returns NULL. The returned bytes are the raw packed f32 payload without any internal headers.
 
 **Interior NUL bytes**: `stoolap_rows_column_text()` always sets `out_len` to the full byte length of the value, which may exceed `strlen()` if the text contains embedded `\0` bytes. Callers using `out_len` can access the complete data. Callers treating the pointer as a C string will see a truncated view at the first `\0`.

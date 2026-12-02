@@ -620,7 +620,11 @@ const char* stoolap_rows_column_text(StoolapRows* rows, int32_t index, int64_t* 
 /** Get a boolean value. Returns 0 (false) if NULL or not convertible. */
 int32_t stoolap_rows_column_bool(const StoolapRows* rows, int32_t index);
 
-/** Get a timestamp as nanoseconds since Unix epoch (UTC). Returns 0 if NULL. */
+/**
+ * Get a timestamp as nanoseconds since Unix epoch (UTC). Returns 0 if NULL.
+ * A timestamp before 1677-09-21 or after 2262-04-11 has no such int64: its
+ * cell is TEXT holding its RFC 3339 text, and this returns 0.
+ */
 int64_t stoolap_rows_column_timestamp(const StoolapRows* rows, int32_t index);
 
 /**
@@ -667,7 +671,8 @@ const char* stoolap_rows_errmsg(const StoolapRows* rows);
  *       FLOAT(2):     f64 LE (8 bytes)
  *       TEXT(3):      len:u32 LE + bytes
  *       BOOLEAN(4):   u8 (0 or 1)
- *       TIMESTAMP(5): i64 LE (8 bytes, nanos since epoch)
+ *       TIMESTAMP(5): i64 LE (8 bytes, nanos since epoch); one outside
+ *                     1677-09-21 to 2262-04-11 is TEXT(3), its RFC 3339 text
  *       JSON(6):      len:u32 LE + bytes
  *       BLOB(7):      len:u32 LE + bytes (packed f32 for vectors)
  *   ]
