@@ -117,3 +117,115 @@ fn columns_that_trade_names_keep_their_values() {
         &[&[Some(1), Some(11), Some(22)]],
     );
 }
+
+fn volume_files(dir: &std::path::Path) -> usize {
+    let mut count = 0;
+    for table in std::fs::read_dir(dir.join("volumes")).unwrap() {
+        for file in std::fs::read_dir(table.unwrap().path()).unwrap() {
+            count += usize::from(file.unwrap().path().extension().is_some_and(|e| e == "vol"));
+        }
+    }
+    count
+}
+
+#[test]
+fn a_compaction_writes_the_added_column_its_own_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?checkpoint_interval=3600&compact_threshold=2",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, y INTEGER)",
+        "INSERT INTO u VALUES (1, 11, 22)",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE u RENAME COLUMN a TO p",
+        "ALTER TABLE u DROP COLUMN p",
+        "ALTER TABLE u ADD COLUMN a INTEGER",
+        "INSERT INTO u VALUES (2, 44, 33)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let mut volumes = volume_files(dir.path());
+    assert_eq!(
+        volumes, 2,
+        "one volume from before the change, one from after"
+    );
+    for id in 3..12 {
+        db.execute(&format!("INSERT INTO u VALUES ({id}, {id}, {id})"), ())
+            .unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        let now = volume_files(dir.path());
+        if now < volumes {
+            volumes = 0;
+            break;
+        }
+        volumes = now;
+    }
+    assert_eq!(volumes, 0, "no checkpoint merged the volumes");
+    let read = "SELECT id, y, a FROM u WHERE id < 3 ORDER BY id";
+    let expected: [&[Option<i64>]; 2] =
+        [&[Some(1), Some(22), None], &[Some(2), Some(44), Some(33)]];
+    assert_eq!(rows(&db, read), expected, "after the merge");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(rows(&db, read), expected, "after a reopen");
+}
+
+fn fixture(name: &str, to: &std::path::Path) {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/reused_column_name")
+        .join(name);
+    copy(&from, to);
+}
+
+#[test]
+fn a_unique_index_an_earlier_build_made_over_another_columns_values_refuses_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("unique_index", dir.path());
+    let error = Database::open(&format!("file://{}", dir.path().display()))
+        .err()
+        .expect("the open reads two rows under one unique key")
+        .to_string();
+    assert!(
+        error.contains("unique index 'u_a' of table 'u'") && error.contains("rows 1 and 2"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_index_an_earlier_build_made_over_another_columns_values_finds_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("plain_index", dir.path());
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+    for open in ["first", "second"] {
+        let db = Database::open(&dsn).unwrap();
+        let both: [&[Option<i64>]; 2] = [&[Some(1), Some(9)], &[Some(2), Some(9)]];
+        assert_eq!(rows(&db, "SELECT id, a FROM u ORDER BY id"), both, "{open}");
+        assert_eq!(
+            rows(&db, "SELECT id, a FROM u WHERE a = 9 ORDER BY id"),
+            both,
+            "{open} open, by the index"
+        );
+        assert!(
+            rows(&db, "SELECT id FROM u WHERE a = 11").is_empty(),
+            "{open}"
+        );
+        db.close().unwrap();
+    }
+}
