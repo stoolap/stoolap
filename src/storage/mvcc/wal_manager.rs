@@ -623,8 +623,9 @@ pub struct TwoPhaseRecoveryInfo {
     /// Number of log files the replay passed over: ones that did not open,
     /// and directory entries the listing of the log files did not give
     pub unread_files: u64,
-    /// Number of signs that a log file is not as it was written: a record
-    /// whose LSN does not pass those before it, bytes after the last whole one
+    /// Number of signs that the log is not as it was written: a record whose
+    /// header does not follow the record before it, a marker flag on a record
+    /// of another operation, bytes after a file's last whole record
     pub inconsistencies: u64,
     /// The highest transaction id of any whole record replayed or not
     pub max_txn_id: i64,
@@ -1966,6 +1967,7 @@ impl WALManager {
         };
         let mut unread_files = unlisted;
         let mut inconsistencies = 0u64;
+        let mut before = None;
         let mut scans = Vec::with_capacity(wal_files.len());
         for wal_path in wal_files {
             // The file `cut_torn_tail` read, nothing appended to it since
@@ -2008,6 +2010,12 @@ impl WALManager {
                 }
             };
             inconsistencies += scanned.disordered;
+            if let Some((lsn, previous_lsn)) = scanned.first {
+                if !follows(lsn, previous_lsn, before) {
+                    inconsistencies += 1;
+                }
+                before = Some(scanned.last_lsn);
+            }
             if fs::metadata(&wal_path).is_ok_and(|m| m.len() > scanned.valid_end) {
                 inconsistencies += 1;
             }
@@ -2042,6 +2050,15 @@ impl WALManager {
                 }
             };
             max_txn_id = max_txn_id.max(entry.txn_id);
+            // The checksum covers the operation and not the flags
+            if !entry.is_marker_entry()
+                && ((entry.flags.contains(WalFlags::COMMIT_MARKER)
+                    && entry.operation != WALOperationType::Commit)
+                    || (entry.flags.contains(WalFlags::ABORT_MARKER)
+                        && entry.operation != WALOperationType::Rollback))
+            {
+                inconsistencies += 1;
+            }
             // Skip rotation/snapshot markers (internal WAL management), and
             // abort markers: aborted transactions don't need processing
             if entry.is_marker_entry() || entry.is_abort_marker() {
@@ -2857,8 +2874,10 @@ struct ScannedWal {
     valid_end: u64,
     /// Records passed over
     damaged: u64,
-    /// Records whose LSN does not pass those before them in the file
+    /// Records whose header does not follow the record before them in the file
     disordered: u64,
+    /// The LSN and the previous LSN of the file's first record
+    first: Option<(u64, u64)>,
     /// None when keeping it would have passed the room the scan was given
     index: Option<WalIndex>,
 }
@@ -2934,11 +2953,13 @@ fn scan_wal(
     let mut records = WalRecords::new(file)?;
     let mut index = Some(WalIndex::default());
     let (mut last_lsn, mut valid_end) = (0, 0);
-    let mut disordered = 0;
+    let (mut disordered, mut first, mut before) = (0, None, None);
     while let Some(record) = records.next()? {
-        if valid_end > 0 && record.lsn <= last_lsn {
+        if !follows(record.lsn, record.previous_lsn, before) {
             disordered += 1;
         }
+        first.get_or_insert((record.lsn, record.previous_lsn));
+        before = Some(record.lsn);
         last_lsn = last_lsn.max(record.lsn);
         valid_end = record.end;
         let outcome = marker_of(record.flags, records.body());
@@ -2960,8 +2981,16 @@ fn scan_wal(
         valid_end,
         damaged: records.damaged,
         disordered,
+        first,
         index,
     })
+}
+
+/// Whether a record's header agrees with the record before it: its LSN is
+/// past that one's and past its own previous LSN, which is that one's or 0
+fn follows(lsn: u64, previous_lsn: u64, before: Option<u64>) -> bool {
+    previous_lsn < lsn
+        && before.is_none_or(|before| lsn > before && (previous_lsn == 0 || previous_lsn == before))
 }
 
 #[cfg(test)]
