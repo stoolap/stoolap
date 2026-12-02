@@ -1,0 +1,18 @@
+//! Writes default_unused: a column whose DEFAULT has a digit below a
+//! microsecond after 2254-01-01, and a row with a time of its own sealed
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let dsn = format!("file://{out}/default_unused?checkpoint_interval=3600&compact_threshold=1000");
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, \
+         ts TIMESTAMP DEFAULT '2254-01-01 00:00:00.000000001')",
+        "INSERT INTO t VALUES (1, '2024-01-01')",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+}

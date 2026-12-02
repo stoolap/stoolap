@@ -101,9 +101,11 @@ pub(super) fn change_column_type(shared: &Shared<'_>, change: &ColumnTypeChange<
     let default = next.columns[column].default_value.take();
     next.columns[column].default_value =
         default.map(|value| value.coerce_to_type_logged(change.data_type, shared.leap_seconds));
-    // A change the log replays was taken when it was made
-    if let (false, Some(Value::Timestamp(t))) =
-        (shared.replaying, &next.columns[column].default_value)
+    // A change the log replays was taken when it was made; a column that
+    // keeps its type keeps the default it holds
+    let cast = current.columns[column].data_type != change.data_type;
+    if let (false, true, Some(Value::Timestamp(t))) =
+        (shared.replaying, cast, &next.columns[column].default_value)
     {
         crate::core::value::timestamp_in_range(*t)?;
     }
@@ -274,6 +276,237 @@ pub(super) fn repair_retyped_volumes(shared: &Shared<'_>, table: &str) -> Result
     cold.publish(&mgr, &schema)
 }
 
+/// Refuses `table` when a live row gives a TIMESTAMP column a time an older
+/// build stored that no table of this build does: a hot row, a cell of a
+/// volume in that build's nanoseconds or in a type the schema casts to
+/// TIMESTAMP, or the default a volume reads for a column added after it.
+/// It reads and changes nothing
+pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Result<()> {
+    use crate::core::value::timestamp_in_range;
+    let Some(store) = shared.version_stores.read().get(table).cloned() else {
+        return Ok(());
+    };
+    let schema = store.schema();
+    let stamps = schema.columns.iter().map(|column| column.data_type);
+    if !stamps.into_iter().any(|kind| kind == DataType::Timestamp) {
+        return Ok(());
+    }
+    let refused = |row_id: i64, column: usize, held: DataType, t| {
+        let column = schema.columns[column].name.as_str();
+        let why = timestamp_in_range(t).err().map(|e| e.to_string());
+        Error::internal(format!(
+            "table '{table}' cannot open: row {row_id} {} ({}). This version changes no such \
+             value: open the database with the version that wrote it and {}",
+            unstored_source(column, held),
+            why.unwrap_or_default(),
+            mend_unstored(table, column, held)
+        ))
+    };
+    if let Some((row_id, column, held, t)) = store.unstored_timestamp() {
+        return Err(refused(row_id, column, held, t));
+    }
+    let Some(mgr) = segment_manager(shared, table)?.filter(|mgr| mgr.has_segments()) else {
+        return Ok(());
+    };
+    let cold = ColdCast {
+        unrepaired: true,
+        ..ColdCast::default()
+    };
+    // The walk reads every row id of the table, so it runs only for a volume with a cell to read
+    let snapshot = mgr.cold_snapshot();
+    let (dropped, renames) = {
+        let manifest = mgr.manifest();
+        (
+            manifest.dropped_columns.clone(),
+            manifest.column_renames.clone(),
+        )
+    };
+    let mut read = false;
+    for &seg_id in &snapshot.seg_ids {
+        let input = sealed_input(&mgr, &snapshot, &cold, seg_id, &schema, &dropped, &renames)?;
+        read |= input.is_some_and(|(volume, mapping, ..)| {
+            !StampCells::of(&schema, &volume, &mapping).plan.is_empty()
+        });
+    }
+    if !read {
+        return Ok(());
+    }
+    let mut walked: Option<(Arc<FrozenVolume>, StampCells)> = None;
+    let heads = store.current_heads();
+    each_sealed_position(&heads, &mgr, &cold, &schema, |input, i, row_id| {
+        let (volume, mapping, ..) = input;
+        let cells = match &mut walked {
+            Some((held, cells)) if Arc::ptr_eq(held, volume) => cells,
+            other => {
+                let cells = StampCells::of(&schema, volume, mapping);
+                &mut other.insert((Arc::clone(volume), cells)).1
+            }
+        };
+        match cells.unstored(volume, i)? {
+            Some((column, held, t)) => Err(refused(row_id, column, held, t)),
+            None => Ok(()),
+        }
+    })
+}
+
+/// Where a row's time no table stores comes from: a value it holds as
+/// `held` in `column`, or, held as NULL, the column's DEFAULT
+pub(super) fn unstored_source(column: &str, held: DataType) -> String {
+    match held {
+        DataType::Null => format!(
+            "holds no value of its own in column '{column}', whose DEFAULT this version reads \
+             as a time it does not store"
+        ),
+        _ => format!("gives column '{column}' a time this version does not store"),
+    }
+}
+
+/// What the version that wrote a row does about the time no table stores
+/// that the row gives `column`, where it holds a `held`: an error's last words
+pub(super) fn mend_unstored(table: &str, column: &str, held: DataType) -> String {
+    match held {
+        // A replayed row holds its DEFAULT, which that version may read otherwise, as NULL
+        // among others. A statement over the column can change other rows: 0.3.5 truncates a
+        // far time to 1970
+        DataType::Null | DataType::Timestamp => "give the row a value of its own for the \
+                                                 column: what that version reads there, \
+                                                 rounded to the microsecond if it is a time"
+            .to_string(),
+        // That version changed the column's type alone and refuses an UPDATE of such a row
+        held => format!(
+            "delete the row or change the column back to the type its rows hold, as in ALTER \
+             TABLE {table} MODIFY COLUMN {column} {held}"
+        ),
+    }
+}
+
+/// A row that gives a TIMESTAMP column a time no table stores: its id, the
+/// column's name, the type the row holds the value in, and the time
+pub(crate) type UnstoredRow = (i64, String, DataType, chrono::DateTime<chrono::Utc>);
+
+/// What a row of one volume gives a TIMESTAMP column of the schema
+enum StampSource {
+    /// The cell of this physical column, in an older build's nanoseconds or
+    /// in the other type given, which the schema casts to TIMESTAMP
+    Cell(usize, DataType),
+    /// The schema's default, a time no table stores
+    Default(chrono::DateTime<chrono::Utc>),
+}
+
+/// One row group of a volume column, held while its rows are read
+enum StampGroup {
+    Nanos(Vec<i64>),
+    Cells(Arc<crate::storage::volume::column::ColumnData>),
+}
+
+/// Reads a volume's rows, in their order, for a TIMESTAMP no table stores,
+/// one row group of a column held at a time
+struct StampCells {
+    /// By schema column: where its value comes from; a TIMESTAMP held in
+    /// this build's form is left out, every word of it being stored
+    plan: Vec<(usize, StampSource)>,
+    /// By plan entry: the group held, with its index
+    held: Vec<Option<(usize, StampGroup)>>,
+}
+
+impl StampCells {
+    fn of(schema: &Schema, volume: &FrozenVolume, mapping: &ColumnMapping) -> Self {
+        use crate::storage::volume::writer::ColSource;
+        let mut plan = Vec::new();
+        for (column, definition) in schema.columns.iter().enumerate() {
+            if definition.data_type != DataType::Timestamp {
+                continue;
+            }
+            let physical = match mapping.sources.get(column) {
+                _ if mapping.is_identity => column,
+                Some(ColSource::Volume(physical)) => *physical,
+                Some(ColSource::Default(value)) => {
+                    let unstored = crate::core::value::unstored_timestamp(value);
+                    plan.extend(unstored.map(|t| (column, StampSource::Default(t))));
+                    continue;
+                }
+                None => continue,
+            };
+            let Some(&held) = volume.meta.column_types.get(physical) else {
+                continue;
+            };
+            if held != DataType::Timestamp || volume.meta.legacy_timestamps.contains(&physical) {
+                plan.push((column, StampSource::Cell(physical, held)));
+            }
+        }
+        let held = plan.iter().map(|_| None).collect();
+        Self { plan, held }
+    }
+
+    /// The first column for which row `i` gives a time no table stores, with
+    /// the type the row holds its value in
+    fn unstored(
+        &mut self,
+        volume: &FrozenVolume,
+        i: usize,
+    ) -> Result<Option<(usize, DataType, chrono::DateTime<chrono::Utc>)>> {
+        use crate::core::value::{timestamp_nanos_fit, unstored_timestamp};
+        let group = i >> volume.meta.group_shift();
+        let local = i - group * volume.meta.group_rows;
+        for ((column, source), held) in self.plan.iter().zip(&mut self.held) {
+            let (physical, kind) = match source {
+                StampSource::Default(t) => return Ok(Some((*column, DataType::Null, *t))),
+                StampSource::Cell(physical, kind) => (*physical, *kind),
+            };
+            let Some(blocks) = volume.columns.compressed_store() else {
+                // A volume held decoded is in this build's form: only a cast is left
+                let value = volume.columns.get(physical)?.get_value(i);
+                match unstored_timestamp(&value) {
+                    Some(t) => return Ok(Some((*column, kind, t))),
+                    None => continue,
+                }
+            };
+            if !matches!(held, Some((at, _)) if *at == group) {
+                let nanos = blocks.group_nanos(physical, group)?;
+                let read = match nanos {
+                    Some(nanos) => StampGroup::Nanos(nanos),
+                    None => StampGroup::Cells(blocks.group_column(physical, group)?),
+                };
+                *held = Some((group, read));
+            }
+            let unstored = match held {
+                Some((_, StampGroup::Nanos(cells))) => cells
+                    .get(local)
+                    .filter(|nanos| !timestamp_nanos_fit(**nanos))
+                    .map(|nanos| chrono::DateTime::from_timestamp_nanos(*nanos)),
+                Some((_, StampGroup::Cells(cells))) if local < cells.len() => {
+                    unstored_timestamp(&cells.get_value(local))
+                }
+                _ => None,
+            };
+            if let Some(t) = unstored {
+                return Ok(Some((*column, kind, t)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The first row of `volume`, every one of them taken for live, that gives
+/// a TIMESTAMP column of `schema` a time no table stores. For a volume not
+/// yet a table's
+pub(crate) fn unstored_volume_timestamp(
+    schema: &Schema,
+    volume: &FrozenVolume,
+) -> Result<Option<UnstoredRow>> {
+    let mapping = writer::compute_rewrite_mapping(schema, volume, &[], 0, &[])?;
+    let mut cells = StampCells::of(schema, volume, &mapping);
+    if cells.plan.is_empty() {
+        return Ok(None);
+    }
+    for (i, row_id) in volume.row_ids()?.iter().enumerate() {
+        if let Some((column, held, t)) = cells.unstored(volume, i)? {
+            return Ok(Some((row_id, schema.columns[column].name.clone(), held, t)));
+        }
+    }
+    Ok(None)
+}
+
 /// The change's log record, synced whatever the sync mode: the change is
 /// decided by its record being durable. Replay writes none
 fn record(shared: &Shared<'_>, change: &ColumnTypeChange<'_>) -> Result<()> {
@@ -407,6 +640,9 @@ struct ColdCast {
     dropped: Vec<(SmartString, u64)>,
     renames: Vec<(SmartString, SmartString)>,
     schema_version: u64,
+    /// Nothing is rewritten yet: a volume is read by the mapping a rewrite
+    /// reads it by, which takes a column held in another type
+    unrepaired: bool,
 }
 
 impl ColdCast {
@@ -490,6 +726,7 @@ fn prepare_cold(
         dropped,
         renames,
         schema_version: shared.ddl.schema_epoch.load(Ordering::Acquire),
+        unrepaired: false,
     };
     let unique: Vec<Vec<usize>> = store
         .get_unique_non_pk_index_columns()
@@ -757,6 +994,26 @@ fn each_sealed_row(
     wanted: &[usize],
     mut each: impl FnMut(i64, &Row) -> Result<()>,
 ) -> Result<()> {
+    let read = |(volume, mapping, _, nulled): &SealedInput<'_>, i: usize, row_id: i64| {
+        // A copy with authority never loses its value, at the open's repair too
+        if let Ok(at) = nulled.binary_search_by_key(&row_id, |&(id, _)| id) {
+            crate::core::value::timestamp_in_range(nulled[at].1)?;
+        }
+        let row = volume.get_row_mapped_projected(i, mapping, wanted)?;
+        each(row_id, &row)
+    };
+    each_sealed_position(cast, mgr, cold, schema, read)
+}
+
+/// `each_sealed_row`'s rows, each as the volume that holds its newest copy,
+/// its position there and its id
+fn each_sealed_position(
+    cast: &HotCast,
+    mgr: &SegmentManager,
+    cold: &ColdCast,
+    schema: &Schema,
+    mut each: impl FnMut(&SealedInput<'_>, usize, i64) -> Result<()>,
+) -> Result<()> {
     let snapshot = mgr.cold_snapshot();
     let (dropped, renames) = {
         let manifest = mgr.manifest();
@@ -766,26 +1023,20 @@ fn each_sealed_row(
         )
     };
     let mut seen = KeySet::default();
-    for &seg_id in snapshot.seg_ids.iter().rev() {
-        let Some((volume, mapping, dead, nulled)) =
-            sealed_input(mgr, &snapshot, cold, seg_id, schema, &dropped, &renames)?
+    for &seg_id in &snapshot.seg_ids {
+        let Some(input) = sealed_input(mgr, &snapshot, cold, seg_id, schema, &dropped, &renames)?
         else {
             continue;
         };
-        for (i, row_id) in volume.row_ids()?.iter().enumerate() {
-            if dead.binary_search(&(i as u32)).is_ok()
+        for (i, row_id) in input.0.row_ids()?.iter().enumerate() {
+            if input.2.binary_search(&(i as u32)).is_ok()
                 || cast.holds(row_id)
                 || snapshot.ts.contains_key(&row_id)
                 || !seen.insert(row_id)
             {
                 continue;
             }
-            // A copy with authority never loses its value, at the open's repair too
-            if let Ok(at) = nulled.binary_search_by_key(&row_id, |&(id, _)| id) {
-                crate::core::value::timestamp_in_range(nulled[at].1)?;
-            }
-            let row = volume.get_row_mapped_projected(i, &mapping, wanted)?;
-            each(row_id, &row)?;
+            each(&input, i, row_id)?;
         }
     }
     Ok(())
@@ -831,13 +1082,11 @@ fn sealed_input<'c>(
     let Some(volume) = mgr.ensure_volume(seg_id)? else {
         return Ok(None);
     };
-    let mapping = writer::compute_column_mapping_with_drops(
-        schema,
-        &volume,
-        dropped,
-        segment.schema_version,
-        renames,
-    )?;
+    let mapping_of = match cold.unrepaired {
+        true => writer::compute_rewrite_mapping,
+        false => writer::compute_column_mapping_with_drops,
+    };
+    let mapping = mapping_of(schema, &volume, dropped, segment.schema_version, renames)?;
     let dead = segment.dead.clone().unwrap_or_else(|| Arc::from([]));
     Ok(Some((volume, mapping, dead, &[])))
 }

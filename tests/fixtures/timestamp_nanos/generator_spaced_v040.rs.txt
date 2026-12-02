@@ -1,0 +1,23 @@
+//! Writes backup_absent_spaced: as backup_absent_digits, with a DEFAULT text
+//! v0.4.0 cannot read, '2254-01-01 00:00:00.000000001+00:00', so the backup
+//! keeps no value for it
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let dsn = format!("file://{out}/backup_absent_spaced?checkpoint_interval=3600&compact_threshold=1000");
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO t VALUES (1, 'before the column')",
+        "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2254-01-01 00:00:00.000000001+00:00'",
+        "INSERT INTO t VALUES (2, 'a NULL of its own', NULL)",
+        "PRAGMA SNAPSHOT",
+        "DELETE FROM t",
+        "INSERT INTO t VALUES (9, 'live', '2024-06-01')",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+}

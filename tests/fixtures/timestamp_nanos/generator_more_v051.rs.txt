@@ -1,0 +1,23 @@
+//! Writes digits_deleted_logged: digits_sealed, then the rows with digits
+//! below a microsecond deleted in the log alone, the process gone unclosed
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let dsn = format!(
+        "file://{out}/digits_deleted_logged?checkpoint_interval=3600&compact_threshold=1000"
+    );
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+        "CREATE INDEX t_ts ON t (ts)",
+        "INSERT INTO t VALUES (1, '2262-04-11 23:47:16.854775807'), (2, '2024-01-01'), \
+         (3, '1677-09-21 00:12:43.145224192')",
+        "PRAGMA CHECKPOINT",
+        "DELETE FROM t WHERE id <> 2",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    std::mem::forget(db);
+    std::process::exit(0);
+}

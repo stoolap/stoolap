@@ -1,0 +1,19 @@
+//! Writes renamed_once: a column with a DEFAULT no later build stores, row 1
+//! with a time of its own sealed, then the column renamed and sealed again
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let dsn = format!("file://{out}/renamed_once?checkpoint_interval=3600&compact_threshold=1000");
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TIMESTAMP DEFAULT '2254-01-01 00:00:00.000000001')",
+        "INSERT INTO t VALUES (1, '2024-01-01')",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t RENAME COLUMN a TO b",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+}

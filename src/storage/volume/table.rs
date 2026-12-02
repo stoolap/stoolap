@@ -2498,10 +2498,7 @@ impl SegmentedTable {
     fn column_default(&self, col_idx: usize) -> Value {
         let schema = self.hot.schema();
         if col_idx < schema.columns.len() {
-            let col = &schema.columns[col_idx];
-            col.default_value
-                .clone()
-                .unwrap_or_else(|| Value::null(col.data_type))
+            crate::storage::mvcc::table::absent_cell(&schema.columns[col_idx])
         } else {
             Value::Null(crate::core::DataType::Null)
         }
@@ -7208,7 +7205,7 @@ impl Table for SegmentedTable {
                                 overall_min = Some(Value::Float(v));
                             }
                         }
-                        crate::storage::volume::column::ColumnData::TimestampNanos {
+                        crate::storage::volume::column::ColumnData::TimestampWords {
                             values,
                             nulls,
                         } => {
@@ -7476,7 +7473,7 @@ impl Table for SegmentedTable {
                                 overall_max = Some(Value::Float(v));
                             }
                         }
-                        crate::storage::volume::column::ColumnData::TimestampNanos {
+                        crate::storage::volume::column::ColumnData::TimestampWords {
                             values,
                             nulls,
                         } => {
@@ -9171,7 +9168,6 @@ impl Table for SegmentedTable {
                         None => return Ok(None),
                     }
                 }
-                (DataType::Timestamp, Value::Integer(i)) => TypedTarget::Int64(*i),
                 (DataType::Float, Value::Float(f)) => TypedTarget::Float64(*f),
                 (DataType::Float, Value::Integer(i)) => {
                     match crate::core::value::lossless_f64_from_i64(*i) {
@@ -10059,6 +10055,12 @@ impl Table for SegmentedTable {
                             }
                         }
                         GroupColumn::Bucket(at, bucket) => match mapping.sources.get(at) {
+                            // A bucket is cut on nanoseconds, which a far word is not
+                            Some(super::writer::ColSource::Volume(phys))
+                                if !vol.meta.words_are_nanos(*phys) =>
+                            {
+                                false
+                            }
                             Some(super::writer::ColSource::Volume(phys)) => {
                                 let key = BucketGroups::new(vol.columns.get(*phys)?, bucket);
                                 scan_as(expressions, calls, rows, key, &mut part)?
@@ -10453,6 +10455,9 @@ impl<'v> ManyGroups<'v> {
                         Some(value) => KeySlots::Fixed(value),
                         None => return Ok(None),
                     }
+                }
+                (Some(ColSource::Volume(phys)), Some(_)) if !vol.meta.words_are_nanos(*phys) => {
+                    return Ok(None);
                 }
                 (Some(ColSource::Volume(phys)), Some(bucket)) => KeySlots::Bucket {
                     column: vol.columns.get(*phys)?,

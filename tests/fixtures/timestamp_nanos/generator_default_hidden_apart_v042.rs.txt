@@ -1,0 +1,24 @@
+//! Writes v4_default_hidden_apart, as v4_default_hidden with rows 2 to 5 logged after: row 1 sealed before ts was added with a DEFAULT
+//! no later build stores, then given a ts of its own in the log alone, the
+//! process gone unclosed: the first volume's copy reads the default and is
+//! hidden by the logged one
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let dsn =
+        format!("file://{out}/v4_default_hidden_apart?checkpoint_interval=3600&compact_threshold=1000");
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO t VALUES (1, 'before the column')",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2254-01-01 00:00:00.000000001'",
+        "UPDATE t SET ts = '2024-01-01' WHERE id = 1",
+        "INSERT INTO t VALUES (2, 'b', '2024-01-02'), (3, 'c', '2024-01-03'), (4, 'd', '2024-01-04'), (5, 'e', '2024-01-05')",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    std::mem::forget(db);
+    std::process::exit(0);
+}

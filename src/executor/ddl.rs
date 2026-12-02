@@ -1333,10 +1333,7 @@ impl Executor {
                     // Each row already there passes the CHECK, the column
                     // holding what the row takes for it
                     if let Some(check) = &check {
-                        let filler = column
-                            .default_value
-                            .clone()
-                            .unwrap_or_else(|| crate::core::Value::null(data_type));
+                        let filler = crate::storage::mvcc::table::absent_cell(&column);
                         let vm = std::cell::RefCell::new(super::expression::ExprVM::new());
                         let judge = |row: &crate::core::Row| {
                             if row.len() == names.len() {

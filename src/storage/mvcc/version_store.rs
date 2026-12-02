@@ -2081,12 +2081,8 @@ fn lay_out_values(
     if values.len() < width {
         let mut moved = Vec::with_capacity(width);
         moved.extend_from_slice(values);
-        moved.extend(schema.columns[values.len()..].iter().map(|column| {
-            column
-                .default_value
-                .clone()
-                .unwrap_or_else(|| Value::null(column.data_type))
-        }));
+        let absent = schema.columns[values.len()..].iter();
+        moved.extend(absent.map(super::table::absent_cell));
         return Some(CompactArc::from(moved));
     }
     match cut {
@@ -2612,6 +2608,40 @@ impl VersionStore {
             arena: Vec::new(),
             indexes: Vec::new(),
         }
+    }
+
+    /// The first live row that gives a TIMESTAMP column a time no table
+    /// stores, with the column, the type the row holds the value in and the
+    /// time: one a log or a backup of an older build held
+    pub fn unstored_timestamp(
+        &self,
+    ) -> Option<(i64, usize, DataType, chrono::DateTime<chrono::Utc>)> {
+        let schema = self.schema();
+        let stamps: Vec<usize> = (0..schema.columns.len())
+            .filter(|&at| schema.columns[at].data_type == DataType::Timestamp)
+            .collect();
+        if stamps.is_empty() {
+            return None;
+        }
+        let versions = self.versions.read();
+        let live = versions.iter().filter(|(_, e)| !e.version.is_deleted());
+        for (&row_id, entry) in live {
+            for &at in &stamps {
+                // A row written before the column was added reads its default, holding nothing
+                let absent;
+                let (value, held) = match entry.version.data.get(at) {
+                    Some(value) => (value, value.data_type()),
+                    None => {
+                        absent = super::table::absent_cell(&schema.columns[at]);
+                        (&absent, DataType::Null)
+                    }
+                };
+                if let Some(t) = crate::core::value::unstored_timestamp(value) {
+                    return Some((row_id, at, held, t));
+                }
+            }
+        }
+        None
     }
 
     /// Casts column `column` of every retained version to its type in

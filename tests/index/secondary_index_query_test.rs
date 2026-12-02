@@ -897,7 +897,7 @@ fn a_timestamp_bound_outside_the_range_compares_as_a_timestamp() {
         .unwrap();
     db.execute("CREATE INDEX idx_t_ts ON t(ts)", ()).unwrap();
     db.execute(
-        "INSERT INTO t VALUES (1, '2262-04-11 23:47:16.854775807'), (2, '1677-09-21 00:12:43.145224192'), (3, '2020-01-01')",
+        "INSERT INTO t VALUES (1, '2262-04-11 23:47:16.854775'), (2, '1677-09-21 00:12:43.145224'), (3, '2020-01-01')",
         (),
     )
     .unwrap();

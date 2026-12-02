@@ -1,0 +1,118 @@
+//! Writes databases that hold a TIMESTAMP outside 1680-01-01 to 2254-01-01,
+//! which a later build stores in another form: with whole microseconds, with
+//! digits below one, and with such a value then rounded, deleted or given as
+//! a column's default
+use stoolap::Database;
+
+const TABLE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)";
+const INDEX: &str = "CREATE INDEX t_ts ON t (ts)";
+const WHOLE: &str = "INSERT INTO t VALUES \
+    (1, '2024-01-01 00:00:00.123456789'), (2, '1677-09-21 00:12:43.145225'), \
+    (3, '2262-04-11 23:47:16.854775'), (4, '1678-06-01 12:00:00'), \
+    (5, '2261-12-31'), (6, '1679-12-31 23:59:59.999999'), (7, '2254-01-01'), (8, NULL)";
+const DIGITS: &str = "INSERT INTO t VALUES \
+    (1, '2262-04-11 23:47:16.854775807'), (2, '2024-01-01'), \
+    (3, '1677-09-21 00:12:43.145224192')";
+const ROUND: &str = "UPDATE t SET ts = TIME_TRUNC('1us', ts) \
+    WHERE ts < '1680-01-01' OR ts >= '2254-01-01'";
+const SEAL: &str = "PRAGMA CHECKPOINT";
+
+fn open(out: &str, name: &str) -> Database {
+    let dsn = format!("file://{out}/{name}?checkpoint_interval=3600&compact_threshold=1000");
+    Database::open(&dsn).unwrap()
+}
+
+fn run(db: &Database, name: &str, statements: &[&str]) {
+    for sql in statements {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{name}: {sql}: {e}"));
+    }
+    for row in db.query("SELECT * FROM t ORDER BY id", ()).unwrap() {
+        let row = row.unwrap();
+        println!("{name}: {:?} {:?}", row.get_value(0), row.get_value(1));
+    }
+}
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let closed: [(&str, &[&str]); 8] = [
+        ("whole_sealed", &[TABLE, INDEX, WHOLE, SEAL]),
+        ("digits_sealed", &[TABLE, INDEX, DIGITS, SEAL]),
+        ("digits_rounded", &[TABLE, INDEX, DIGITS, SEAL, ROUND, SEAL]),
+        (
+            "digits_deleted",
+            &[TABLE, DIGITS, SEAL, "DELETE FROM t WHERE id <> 2", SEAL],
+        ),
+        (
+            "default_digits",
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+                "INSERT INTO t VALUES (1)",
+                SEAL,
+                "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2254-01-01 00:00:00.000000001'",
+            ],
+        ),
+        (
+            "default_whole",
+            &[
+                "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+                "INSERT INTO t VALUES (1)",
+                SEAL,
+                "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2254-01-01 00:00:00.000001'",
+                "INSERT INTO t (id) VALUES (2)",
+                SEAL,
+            ],
+        ),
+        (
+            "backup_digits",
+            &[
+                TABLE,
+                DIGITS,
+                SEAL,
+                "PRAGMA SNAPSHOT",
+                "DELETE FROM t",
+                "INSERT INTO t VALUES (9, '2024-06-01')",
+                SEAL,
+            ],
+        ),
+        (
+            "backup_whole",
+            &[
+                TABLE,
+                WHOLE,
+                SEAL,
+                "PRAGMA SNAPSHOT",
+                "DELETE FROM t",
+                "INSERT INTO t VALUES (9, '2024-06-01')",
+                SEAL,
+            ],
+        ),
+    ];
+    for (name, statements) in closed {
+        let db = open(&out, name);
+        run(&db, name, statements);
+        db.close().unwrap();
+    }
+    // The rest end with rows in the log alone, the process gone unclosed
+    let logged: [(&str, &[&str]); 5] = [
+        ("whole_logged", &[TABLE, INDEX, WHOLE]),
+        ("digits_logged", &[TABLE, INDEX, DIGITS]),
+        ("digits_rounded_logged", &[TABLE, INDEX, DIGITS, SEAL, ROUND]),
+        (
+            "leap_edge_logged",
+            &[TABLE, "INSERT INTO t VALUES (1, '2253-12-31 23:59:60.000000001')"],
+        ),
+        (
+            "leap_logged",
+            &[
+                TABLE,
+                "INSERT INTO t VALUES (1, '2253-12-31 23:59:60.5'), (2, '2016-12-31 23:59:60.5')",
+            ],
+        ),
+    ];
+    for (name, statements) in logged {
+        let db = open(&out, name);
+        run(&db, name, statements);
+        std::mem::forget(db);
+    }
+    std::process::exit(0);
+}

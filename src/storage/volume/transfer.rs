@@ -95,6 +95,10 @@ struct Handle<'a> {
     /// By the input's physical column; None for a column the plan does
     /// not read
     columns: Vec<Option<Cell<'a>>>,
+    /// By the input's physical column: the group's nanoseconds as an older
+    /// file holds them, with the group's first row, for a cast out of
+    /// TIMESTAMP, which reads every digit
+    nanos: Vec<Option<(Vec<i64>, usize)>>,
     /// The decoded bytes the handle holds on its own, apart from the cache
     held_bytes: usize,
     used: bool,
@@ -160,7 +164,7 @@ impl Scratch {
         match self {
             Scratch::Int64(values, nulls) => TypedCells::Int64 { values, nulls },
             Scratch::Float64(values, nulls) => TypedCells::Float64 { values, nulls },
-            Scratch::TimestampNanos(values, nulls) => TypedCells::TimestampNanos { values, nulls },
+            Scratch::TimestampNanos(values, nulls) => TypedCells::TimestampWords { values, nulls },
             Scratch::Boolean(values, nulls) => TypedCells::Boolean { values, nulls },
             Scratch::Dictionary(ids, nulls) => TypedCells::Dictionary { ids, nulls },
             Scratch::Bytes(data, offsets, nulls) => TypedCells::Bytes {
@@ -392,11 +396,31 @@ impl<'a> Transfer<'a> {
         self.nulled.get_or_insert_with(Vec::new);
     }
 
+    /// Whether a row was written NULL so far
+    pub fn nulled_any(&self) -> bool {
+        self.nulled
+            .as_ref()
+            .is_some_and(|nulled| !nulled.is_empty())
+    }
+
     /// The rows written NULL so far, with the time each held, by row id
     pub fn take_nulled(&mut self) -> Vec<(i64, DateTime<Utc>)> {
         let mut nulled = self.nulled.as_mut().map(std::mem::take).unwrap_or_default();
         nulled.sort_unstable_by_key(|&(row_id, _)| row_id);
         nulled
+    }
+
+    /// Whether `physical` of `input` is a TIMESTAMP read into another type
+    fn leaves_timestamp(&self, input: usize, physical: usize) -> bool {
+        let held = self.inputs[input].1.meta.column_types.get(physical);
+        held == Some(&DataType::Timestamp)
+            && self.plans[input]
+                .iter()
+                .zip(&self.types)
+                .any(|(source, &target)| {
+                    matches!(source, Source::Column(at) if *at == physical)
+                        && target != DataType::Timestamp
+                })
     }
 
     /// The next output starts: the dictionary remaps belong to the
@@ -565,8 +589,16 @@ impl<'a> Transfer<'a> {
     fn open_handle(&mut self, input: usize, group: usize) -> Result<Handle<'a>> {
         let volume = &self.inputs[input].1;
         let mut columns = Vec::with_capacity(self.needed[input].len());
+        let mut nanos = Vec::with_capacity(self.needed[input].len());
         let mut held_bytes = 0;
         for (physical, &needed) in self.needed[input].iter().enumerate() {
+            let exact = match volume.columns.compressed_store() {
+                Some(store) if needed && self.leaves_timestamp(input, physical) => {
+                    store.group_nanos(physical, group)?
+                }
+                _ => None,
+            };
+            nanos.push(exact.map(|cells| (cells, group * volume.meta.group_rows)));
             if !needed {
                 columns.push(None);
                 continue;
@@ -587,6 +619,7 @@ impl<'a> Transfer<'a> {
             input,
             group,
             columns,
+            nanos,
             held_bytes,
             used: true,
             last_used: self.position,
@@ -614,6 +647,14 @@ fn gather(
         let physical = match &plans[input][column] {
             Source::Column(physical) => *physical,
             Source::Default(value) => {
+                // A default no volume stores is judged as a cast is, by the row
+                if let (Some(nulled), Value::Timestamp(t)) = (nulled.as_mut(), value)
+                    && !crate::core::value::timestamp_fits(t)
+                {
+                    scratch.push_null();
+                    nulled.push((row_id, *t));
+                    continue;
+                }
                 if let Scratch::Dictionary(ids, nulls) = scratch {
                     match value {
                         Value::Text(text) => {
@@ -656,7 +697,7 @@ fn gather(
             )
             | (
                 Scratch::TimestampNanos(values, nulls),
-                ColumnData::TimestampNanos {
+                ColumnData::TimestampWords {
                     values: v,
                     nulls: n,
                 },
@@ -738,7 +779,18 @@ fn gather(
             // column's type changed after the input was sealed): the cell
             // goes through its value, cast to the output's type
             (scratch, source) => {
-                let value = source.get_value(local).coerce_to_type(data_type);
+                let exact = handle.nanos.get(physical).and_then(Option::as_ref);
+                let held = match (source.get_value(local), exact) {
+                    (Value::Timestamp(_), Some((nanos, start))) => {
+                        let cell = row.checked_sub(*start).and_then(|at| nanos.get(at));
+                        let nanos = cell.ok_or_else(|| {
+                            Error::internal("an older volume's group holds fewer cells than rows")
+                        })?;
+                        Value::Timestamp(DateTime::from_timestamp_nanos(*nanos))
+                    }
+                    (held, _) => held,
+                };
+                let value = held.coerce_to_type(data_type);
                 if let (Some(nulled), Value::Timestamp(t)) = (nulled.as_mut(), &value)
                     && !crate::core::value::timestamp_fits(t)
                 {

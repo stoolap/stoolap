@@ -1,0 +1,29 @@
+//! Writes v4_default_deleted_logged: row 1 sealed with k TEXT, then, in the
+//! log alone, ts added with a DEFAULT no later build stores, row 1 deleted,
+//! row 2 written with a ts of its own, and k changed to INTEGER
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let dsn = format!(
+        "file://{out}/v4_default_deleted_logged?checkpoint_interval=3600&compact_threshold=1000"
+    );
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT)",
+        "INSERT INTO t VALUES (1, '1')",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2254-01-01 00:00:00.000000001'",
+        "DELETE FROM t WHERE id = 1",
+        "INSERT INTO t VALUES (2, '2', '2024-01-01')",
+        "ALTER TABLE t MODIFY COLUMN k INTEGER",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for row in db.query("SELECT * FROM t", ()).unwrap() {
+        let row = row.unwrap();
+        println!("{:?} {:?} {:?}", row.get_value(0), row.get_value(1), row.get_value(2));
+    }
+    std::mem::forget(db);
+    std::process::exit(0);
+}

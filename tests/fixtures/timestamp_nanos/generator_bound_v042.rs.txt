@@ -1,0 +1,26 @@
+//! Writes v4_wrapped_bound: 2840-01-01, which nanoseconds do not hold, and
+//! 2260-01-01 sealed in one volume, then the first row deleted and sealed.
+//! The volume's upper bound is what this release's writer made of
+//! 2840-01-01: 2255-06-13 00:25:26.290448384
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let dsn =
+        format!("file://{out}/v4_wrapped_bound?checkpoint_interval=3600&compact_threshold=1000");
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+        "INSERT INTO t VALUES (1, '2840-01-01'), (2, '2260-01-01')",
+        "PRAGMA CHECKPOINT",
+        "DELETE FROM t WHERE id = 1",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for row in db.query("SELECT * FROM t WHERE ts >= '2255-06-13 00:25:26.290448384'", ()).unwrap() {
+        let row = row.unwrap();
+        println!("v4_wrapped_bound: {:?} {:?}", row.get_value(0), row.get_value(1));
+    }
+    db.close().unwrap();
+}

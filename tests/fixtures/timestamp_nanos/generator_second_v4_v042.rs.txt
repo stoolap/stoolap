@@ -1,0 +1,31 @@
+//! Writes v4_default_hidden_second: v4_default_hidden_apart with a second
+//! volume between, rows 1000 to 66535 sealed after ts was added, each with
+//! a ts of its own, so a compaction can convert it apart from the first
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let dsn = format!(
+        "file://{out}/v4_default_hidden_second?checkpoint_interval=3600&compact_threshold=1000"
+    );
+    let db = Database::open(&dsn).unwrap();
+    let run = |sql: &str| {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    run("CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)");
+    run("INSERT INTO t VALUES (1, 'before the column')");
+    run("PRAGMA CHECKPOINT");
+    run("ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2254-01-01 00:00:00.000000001'");
+    for chunk in 0..64 {
+        let values: Vec<String> = (0..1024)
+            .map(|i| format!("({}, 'x', '2024-01-01')", 1000 + chunk * 1024 + i))
+            .collect();
+        run(&format!("INSERT INTO t VALUES {}", values.join(", ")));
+    }
+    run("PRAGMA CHECKPOINT");
+    run("PRAGMA CHECKPOINT");
+    run("UPDATE t SET ts = '2024-01-01' WHERE id = 1");
+    run("INSERT INTO t VALUES (2, 'b', '2024-01-02'), (3, 'c', '2024-01-03'), (4, 'd', '2024-01-04'), (5, 'e', '2024-01-05')");
+    std::mem::forget(db);
+    std::process::exit(0);
+}

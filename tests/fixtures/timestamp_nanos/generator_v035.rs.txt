@@ -1,0 +1,19 @@
+//! Writes digits_snapshot, a table v0.3.5 keeps in a snapshot, the process
+//! gone unclosed
+use stoolap::Database;
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+    let dsn =
+        format!("file://{out}/digits_snapshot?checkpoint_interval=3600&compact_threshold=1000");
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+        "INSERT INTO t VALUES (1, '2262-04-11 23:47:16.854775807'), (2, '2024-01-01')",
+        "PRAGMA SNAPSHOT",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    std::mem::forget(db);
+    std::process::exit(0);
+}

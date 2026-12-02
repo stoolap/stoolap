@@ -47,7 +47,7 @@ use crate::storage::traits::{Engine, Index, NewIndex, Table, Transaction};
 use crate::storage::volume::manifest::Pending;
 use crate::storage::volume::row_ids::RowIds;
 
-mod retype;
+pub(crate) mod retype;
 mod volume_load;
 pub use retype::{ColumnTypeChange, RowJudge};
 pub(crate) use volume_load::VolumeLoad;
@@ -999,6 +999,110 @@ fn remove_migration_volumes(vol_dir: &std::path::Path) {
     }
 }
 
+/// A table a restore has read from a backup before the live data goes
+struct BackupTable {
+    schema: Schema,
+    store: Arc<VersionStore>,
+    /// The volume file beside the snapshot that holds its rows, if any
+    volume: Option<std::path::PathBuf>,
+    scratch: Option<RestoreScratch>,
+}
+
+/// A volume a restore converted beside a backup, removed with the mark its
+/// promotion leaves once the restore is done with it, whatever the outcome
+struct RestoreScratch(std::path::PathBuf);
+
+impl Drop for RestoreScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("vol.promoted"));
+    }
+}
+
+/// Writes the live rows of the backup snapshot `reader` reads to the volume
+/// file `vol_path`, each as a seal writes it, and gives the volume; a row
+/// that gives a TIMESTAMP column a time no table stores refuses it
+fn convert_backup_snapshot(
+    mut reader: super::snapshot::SnapshotReader,
+    schema: &Schema,
+    vol_path: &Path,
+) -> Result<crate::storage::volume::writer::FrozenVolume> {
+    // The volume id is assigned when the file is promoted, so the root records none
+    let mut writer = crate::storage::volume::output::VolumeFileWriter::at(
+        vol_path.to_path_buf(),
+        0,
+        schema,
+        reader.row_count() as usize,
+        true,
+    )?;
+    let mut fed = Ok(());
+    reader.for_each(|row_id, version| {
+        if !version.is_deleted() {
+            let own = version.data.len();
+            let row = super::table::normalize_row_to_schema(version.data, schema);
+            let mut cells = schema.columns.iter().zip(row.iter()).enumerate();
+            let unstored = cells.find_map(|(at, (column, held))| {
+                let stamp = column.data_type == DataType::Timestamp;
+                let t = stamp.then(|| crate::core::value::unstored_timestamp(held))??;
+                // A cell past the row's own reads the column's DEFAULT
+                let held = if at < own {
+                    held.data_type()
+                } else {
+                    DataType::Null
+                };
+                Some((&column.name, held, t))
+            });
+            fed = match unstored {
+                Some((column, held, t)) => {
+                    Err(unstored_in_backup(schema, row_id, column, held, &t))
+                }
+                None => writer.add_row(row_id, &row),
+            };
+        }
+        fed.is_ok()
+    })?;
+    fed?;
+    if writer.rows() == 0 {
+        writer.abort();
+        return crate::storage::volume::writer::VolumeBuilder::new(schema).finish();
+    }
+    writer.finish().map(|(volume, _)| volume)
+}
+
+/// The error of a backup whose row `row_id` gives TIMESTAMP column `column`
+/// of table `schema` the time `t`, held as `held`, which no table stores
+fn unstored_in_backup(
+    schema: &Schema,
+    row_id: i64,
+    column: &str,
+    held: DataType,
+    t: &chrono::DateTime<chrono::Utc>,
+) -> Error {
+    Error::internal(format!(
+        "row {row_id} {}: TIMESTAMP {t}. Open the database the backup was taken from with the \
+         version that wrote it, {}, and take a new backup",
+        retype::unstored_source(column, held),
+        retype::mend_unstored(&schema.table_name, column, held)
+    ))
+}
+
+/// Gives each column of `schema` with a DEFAULT expression and no value
+/// the value of its expression, which `normalize_row_to_schema` reads
+fn fill_schema_defaults(schema: &mut Schema) {
+    for col in &mut schema.columns {
+        if col.default_value.is_none()
+            && let Some(ref expr) = col.default_expr
+        {
+            // Backward-compat fallback for WAL/snapshots written before
+            // default_value persistence was added. Only handles simple
+            // literals (integers, floats, booleans, strings, NULL).
+            // Non-deterministic expressions (NOW(), CURRENT_TIMESTAMP)
+            // cannot be recovered here — they require the new format.
+            col.default_value = try_parse_default_literal(expr, col.data_type, false);
+        }
+    }
+}
+
 /// Read snapshot LSN from either binary or JSON format (backward compatibility)
 fn read_snapshot_lsn(snapshot_dir: &std::path::Path) -> u64 {
     // First try new binary format
@@ -1790,6 +1894,8 @@ impl MVCCEngine {
 
             self.note_reserved_names();
 
+            // An older build's time no table stores refuses the open before anything is written
+            self.refuse_unstored_timestamps()?;
             // A volume an older build left holding a column in another
             // type than the schema's is rewritten before any mapping
             self.repair_retyped_volumes()?;
@@ -2099,7 +2205,7 @@ impl MVCCEngine {
             for snapshot_path in &snapshot_paths {
                 // Into the hot buffer whatever its size: the log is replayed
                 // over it, and the open seals it
-                let load_result = self.load_table_snapshot(&table_name, snapshot_path, false);
+                let load_result = self.load_table_snapshot(&table_name, snapshot_path);
                 match load_result {
                     Ok(source_lsn) => {
                         any_snapshot_loaded = true;
@@ -2180,33 +2286,33 @@ impl MVCCEngine {
         snapshots
     }
 
-    /// Load a single table's snapshot from disk; with `new_id`, as a table
-    /// a restore creates, with a new id and its files.
+    /// Load a single table's snapshot from disk into the hot buffer.
     /// Returns the source_lsn from the snapshot header (0 if v2 format or not available)
-    fn load_table_snapshot(
+    fn load_table_snapshot(&self, _table_name: &str, snapshot_path: &Path) -> Result<u64> {
+        let (schema, version_store, source_lsn) = self.read_table_snapshot(snapshot_path, false)?;
+        self.install_table(schema, version_store, false)?;
+        Ok(source_lsn)
+    }
+
+    /// Reads a table's snapshot into a version store no map holds: its
+    /// schema, with the values of its defaults when `defaults`, the store
+    /// with the snapshot's rows, and the snapshot's source LSN
+    fn read_table_snapshot(
         &self,
-        _table_name: &str,
-        snapshot_path: &std::path::Path,
-        new_id: bool,
-    ) -> Result<u64> {
+        snapshot_path: &Path,
+        defaults: bool,
+    ) -> Result<(Schema, Arc<VersionStore>, u64)> {
         let mut reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
 
         // Get the source LSN from the snapshot header (v3+ format)
         let source_lsn = reader.source_lsn();
 
         // Get the schema from the snapshot
-        let schema = reader.schema().clone();
-        let table_name_lower = schema.table_name_lower.clone();
-
-        // Create the version store
-        let version_store = Arc::new(VersionStore::with_visibility_checker(
-            schema.table_name.clone(),
-            schema.clone(),
-            registry_as_visibility_checker(&self.registry),
-        ));
-
-        // Register virtual PkIndex for INTEGER PRIMARY KEY
-        register_pk_index(&schema, &version_store);
+        let mut schema = reader.schema().clone();
+        if defaults {
+            fill_schema_defaults(&mut schema);
+        }
+        let version_store = self.empty_version_store(&schema);
 
         // Load all rows from the snapshot
         reader.for_each(|row_id, mut version| {
@@ -2217,154 +2323,86 @@ impl MVCCEngine {
             version_store.apply_recovered_version(row_id, version);
             true
         })?;
-
-        if new_id {
-            self.create_restored_table_files(&table_name_lower)?;
-        }
-        // Store the schema and version store
-        {
-            let mut schemas = self.schemas.write();
-            schemas.insert(table_name_lower.clone(), CompactArc::new(schema));
-        }
-        {
-            let mut stores = self.version_stores.write();
-            stores.insert(table_name_lower, version_store);
-        }
-
-        Ok(source_lsn)
+        Ok((schema, version_store, source_lsn))
     }
 
-    /// Loads a table's snapshot as a volume, the `.vol` beside it or one
-    /// converted from it, promoted to `volumes/`; returns its source LSN.
-    /// The inner error is a snapshot or file that cannot be read, so an
-    /// older snapshot may be tried; the outer one, writing or promoting
-    /// the volume, fails the caller, which would otherwise lose the table.
-    /// With `new_id`, as a table a restore creates, with a new id
-    fn load_table_snapshot_as_volume(
-        &self,
-        _table_name: &str,
-        snapshot_path: &std::path::Path,
-        new_id: bool,
-    ) -> Result<Result<u64>> {
-        // Derive the volume file path from the snapshot path:
-        // snapshot-20260314-001020.947.bin → snapshot-20260314-001020.947.vol
-        let vol_path = snapshot_path.with_extension("vol");
-
-        // Try loading a pre-built volume file first (instant startup)
-        if vol_path.exists() {
-            let volume = match crate::storage::volume::io::read_volume_from_disk(&vol_path) {
-                Ok(volume) => volume,
-                Err(e) => return Ok(Err(e)),
-            };
-            let vol_row_count = volume.meta.row_count;
-
-            // We still need the schema from the snapshot header
-            let reader = match super::snapshot::SnapshotReader::open(snapshot_path) {
-                Ok(reader) => reader,
-                Err(e) => return Ok(Err(e)),
-            };
-            let source_lsn = reader.source_lsn();
-            let schema = reader.schema().clone();
-            let table_name_lower = schema.table_name_lower.clone();
-
-            // Create empty version store (hot buffer for WAL data only)
-            let version_store = Arc::new(VersionStore::with_visibility_checker(
-                schema.table_name.clone(),
-                schema.clone(),
-                registry_as_visibility_checker(&self.registry),
-            ));
-            register_pk_index(&schema, &version_store);
-
-            if new_id {
-                self.create_restored_table_files(&table_name_lower)?;
-            }
-            // Store schema and version store
-            {
-                let mut schemas = self.schemas.write();
-                schemas.insert(table_name_lower.clone(), CompactArc::new(schema));
-            }
-            {
-                let mut stores = self.version_stores.write();
-                stores.insert(table_name_lower.clone(), version_store);
-            }
-
-            if vol_row_count > 0 {
-                drop(volume);
-                self.register_snapshot_volume(&table_name_lower, &vol_path)?;
-            }
-
-            return Ok(Ok(source_lsn));
-        }
-
-        // No pre-built volume — convert from snapshot
-        let mut reader = match super::snapshot::SnapshotReader::open(snapshot_path) {
-            Ok(reader) => reader,
-            Err(e) => return Ok(Err(e)),
-        };
-        let source_lsn = reader.source_lsn();
-        let schema = reader.schema().clone();
-        let table_name_lower = schema.table_name_lower.clone();
-
-        // Create an empty version store (hot buffer for WAL data only)
+    /// An empty version store of table `schema`, with its primary key index
+    fn empty_version_store(&self, schema: &Schema) -> Arc<VersionStore> {
         let version_store = Arc::new(VersionStore::with_visibility_checker(
             schema.table_name.clone(),
             schema.clone(),
             registry_as_visibility_checker(&self.registry),
         ));
-        register_pk_index(&schema, &version_store);
+        register_pk_index(schema, &version_store);
+        version_store
+    }
 
-        // The snapshot rows stream into a volume file next to it, whose
-        // columns the volume reads; the volume id is assigned when the
-        // file is promoted, so the root records none
-        let mut writer = crate::storage::volume::output::VolumeFileWriter::at(
-            vol_path.clone(),
-            0,
-            &schema,
-            reader.row_count() as usize,
-            true,
-        )?;
-        let mut fed = Ok(());
-        if let Err(e) = reader.for_each(|row_id, version| {
-            if !version.is_deleted() {
-                fed = writer.add_row(row_id, &version.data);
-            }
-            fed.is_ok()
-        }) {
-            return Ok(Err(e));
-        }
-        let converted = if fed.is_ok() && writer.rows() == 0 {
-            writer.abort();
-            crate::storage::volume::writer::VolumeBuilder::new(&schema).finish()
-        } else {
-            fed.and_then(|()| writer.finish()).map(|(volume, _)| volume)
-        };
-        let volume = converted.map_err(|e| {
-            Error::internal(format!(
-                "converting the snapshot of table {}: {e}",
-                schema.table_name
-            ))
-        })?;
-        let vol_row_count = volume.meta.row_count;
-        drop(volume);
-
+    /// Puts table `schema` with `version_store` in the engine's maps; with
+    /// `new_id`, as a table a restore creates, with a new id and its files
+    fn install_table(
+        &self,
+        schema: Schema,
+        version_store: Arc<VersionStore>,
+        new_id: bool,
+    ) -> Result<()> {
+        let table_name_lower = schema.table_name_lower.clone();
         if new_id {
             self.create_restored_table_files(&table_name_lower)?;
         }
-        // Store schema and empty version store
-        {
-            let mut schemas = self.schemas.write();
-            schemas.insert(table_name_lower.clone(), CompactArc::new(schema));
-        }
-        {
-            let mut stores = self.version_stores.write();
-            stores.insert(table_name_lower.clone(), version_store);
-        }
+        (self.schemas.write()).insert(table_name_lower.clone(), CompactArc::new(schema));
+        (self.version_stores.write()).insert(table_name_lower, version_store);
+        Ok(())
+    }
 
-        if vol_row_count > 0 {
-            self.register_snapshot_volume(&table_name_lower, &vol_path)?;
+    /// Reads the table a restore takes from the backup snapshot at
+    /// `snapshot_path`, changing nothing of the live database: the volume
+    /// file beside the snapshot, one converted from a snapshot above 16 MiB
+    /// and kept until the restore is done, or else the snapshot's rows. A
+    /// row that gives a TIMESTAMP column a time no table stores refuses it
+    fn read_backup_table(&self, snapshot_path: &Path) -> Result<BackupTable> {
+        let vol_path = snapshot_path.with_extension("vol");
+        let file_size = std::fs::metadata(snapshot_path).map_or(0, |m| m.len());
+        if !vol_path.exists() && file_size <= 16 * 1024 * 1024 {
+            // The rows are judged by the defaults the restore ends with, which a short row reads
+            let (schema, store, _) = self.read_table_snapshot(snapshot_path, true)?;
+            if let Some((row_id, at, held, t)) = store.unstored_timestamp() {
+                let column = &schema.columns[at].name;
+                return Err(unstored_in_backup(&schema, row_id, column, held, &t));
+            }
+            return Ok(BackupTable {
+                schema,
+                store,
+                volume: None,
+                scratch: None,
+            });
         }
-
-        Ok(Ok(source_lsn))
+        let reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
+        let mut schema = reader.schema().clone();
+        let (volume, vol_path, scratch) = match vol_path.exists() {
+            true => {
+                // A cell the volume lacks reads the default the restore ends with
+                fill_schema_defaults(&mut schema);
+                let volume = crate::storage::volume::io::read_volume_from_disk(&vol_path)?;
+                (volume, vol_path, None)
+            }
+            false => {
+                let scratch = RestoreScratch(snapshot_path.with_extension("restore.vol"));
+                let volume = convert_backup_snapshot(reader, &schema, &scratch.0)?;
+                (volume, scratch.0.clone(), Some(scratch))
+            }
+        };
+        if let Some((row_id, column, held, t)) =
+            retype::unstored_volume_timestamp(&schema, &volume)?
+        {
+            return Err(unstored_in_backup(&schema, row_id, &column, held, &t));
+        }
+        let rows = volume.meta.row_count;
+        Ok(BackupTable {
+            store: self.empty_version_store(&schema),
+            schema,
+            volume: (rows > 0).then_some(vol_path),
+            scratch,
+        })
     }
 
     /// Gives table `table_name`, which a restore loads, a new id, with its
@@ -2815,19 +2853,7 @@ impl MVCCEngine {
             if !needs_update {
                 continue;
             }
-            let schema = CompactArc::make_mut(&mut *schema_guard);
-            for col in &mut schema.columns {
-                if col.default_value.is_none()
-                    && let Some(ref expr) = col.default_expr
-                {
-                    // Backward-compat fallback for WAL/snapshots written before
-                    // default_value persistence was added. Only handles simple
-                    // literals (integers, floats, booleans, strings, NULL).
-                    // Non-deterministic expressions (NOW(), CURRENT_TIMESTAMP)
-                    // cannot be recovered here — they require the new format.
-                    col.default_value = try_parse_default_literal(expr, col.data_type, false);
-                }
-            }
+            fill_schema_defaults(CompactArc::make_mut(&mut *schema_guard));
         }
         drop(stores);
 
@@ -7067,17 +7093,20 @@ impl MVCCEngine {
             return Err(Error::internal("No matching snapshots found"));
         }
 
-        // Pre-validate: open all readers AND companion .vol files to catch corruption
-        // before the destructive step. Without this, a corrupt .vol would fail after
-        // WAL/volumes are already deleted, causing total data loss.
+        // Every table is read before the destructive step, so a snapshot or
+        // volume that cannot be read, or a row no table stores, fails the
+        // restore while the WAL and volumes are still there
+        let mut restored = Vec::with_capacity(snapshot_files.len());
         for (table_name, path) in &snapshot_files {
-            match super::snapshot::SnapshotReader::open(path) {
-                // A table of the row identity's name serves DDL alone from the
-                // moment it loads, should the restore stop after it
-                Ok(reader) if reader.schema().check_column_names().is_err() => {
-                    self.ddl.reserved_names.store(true, Ordering::Release);
+            match self.read_backup_table(path) {
+                Ok(table) => {
+                    // A table of the row identity's name serves DDL alone from the
+                    // moment it loads, should the restore stop after it
+                    if table.schema.check_column_names().is_err() {
+                        self.ddl.reserved_names.store(true, Ordering::Release);
+                    }
+                    restored.push(table);
                 }
-                Ok(_) => {}
                 Err(e) => {
                     self.registry.start_accepting_transactions();
                     return Err(Error::internal(format!(
@@ -7085,17 +7114,6 @@ impl MVCCEngine {
                         table_name, e
                     )));
                 }
-            }
-            // Also validate companion .vol if it exists (will be used by load_table_snapshot_as_volume)
-            let vol_path = path.with_extension("vol");
-            if vol_path.exists()
-                && let Err(e) = crate::storage::volume::io::read_volume_from_disk(&vol_path)
-            {
-                self.registry.start_accepting_transactions();
-                return Err(Error::internal(format!(
-                    "Snapshot volume validation failed for table {}: {}",
-                    table_name, e
-                )));
             }
         }
 
@@ -7237,19 +7255,20 @@ impl MVCCEngine {
         let mut total_tables = 0u32;
         let mut total_rows = 0u64;
 
-        for (table_name, snapshot_path) in &snapshot_files {
-            let file_size = std::fs::metadata(snapshot_path)
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let vol_path = snapshot_path.with_extension("vol");
-            let use_volume = vol_path.exists() || file_size > 16 * 1024 * 1024;
-
-            let load_result = if use_volume {
-                self.load_table_snapshot_as_volume(table_name, snapshot_path, true)
-                    .and_then(|loaded| loaded)
-            } else {
-                self.load_table_snapshot(table_name, snapshot_path, true)
-            };
+        for ((table_name, _), table) in snapshot_files.iter().zip(restored) {
+            let BackupTable {
+                schema,
+                store,
+                volume,
+                scratch: _scratch,
+            } = table;
+            let name = schema.table_name_lower.clone();
+            let load_result = self
+                .install_table(schema, store, true)
+                .and_then(|()| match volume {
+                    Some(vol_path) => self.register_snapshot_volume(&name, &vol_path),
+                    None => Ok(()),
+                });
             #[cfg(feature = "test-failpoints")]
             let load_result = match crate::test_failpoints::restore_load_fails() {
                 true => Err(Error::internal("injected restore load failure")),
@@ -7257,7 +7276,7 @@ impl MVCCEngine {
             };
 
             match load_result {
-                Ok(_source_lsn) => {
+                Ok(()) => {
                     total_tables += 1;
                     if let Some(store) = self.version_stores.read().get(table_name.as_str()) {
                         total_rows += store.committed_row_count() as u64;
@@ -7580,6 +7599,30 @@ impl MVCCEngine {
         manifest_error.map_or(Ok(()), Err)
     }
 
+    /// Refuses the open when a table holds a TIMESTAMP an older build stored
+    /// that this build does not (`retype::refuse_unstored_timestamps`);
+    /// called once the log is replayed, before anything is written
+    fn refuse_unstored_timestamps(&self) -> Result<()> {
+        // A table missing a listed volume is read at the open that has it
+        let tables: Vec<String> = {
+            let mgrs = self.segment_managers.read();
+            let unavailable = |table: &String| mgrs.get(table).is_some_and(|m| m.is_unavailable());
+            let stores = self.version_stores.read();
+            stores.keys().filter(|t| !unavailable(t)).cloned().collect()
+        };
+        let shared = retype::Shared {
+            version_stores: &self.version_stores,
+            segment_managers: &self.segment_managers,
+            persistence: &self.persistence,
+            registry: &self.registry,
+            schemas: &self.schemas,
+            ddl: &self.ddl,
+            replaying: false,
+            leap_seconds: false,
+        };
+        (tables.iter()).try_for_each(|table| retype::refuse_unstored_timestamps(&shared, table))
+    }
+
     /// Rewrites every table's volumes that hold a column in another type
     /// than its schema's, the table validated first; called at open once the
     /// log is replayed
@@ -7833,8 +7876,11 @@ impl MVCCEngine {
                         .map(|component| {
                             let physical = cs.physical_column(component.column as usize)?;
                             let stored = *cs.volume.meta.column_types.get(physical)?;
-                            (crate::storage::volume::side_index::Domain::of(stored)
-                                == Some(component.domain))
+                            // A side file `side_for` would not read is not built
+                            let read = !cs.volume.meta.legacy_timestamps.contains(&physical);
+                            (read
+                                && crate::storage::volume::side_index::Domain::of(stored)
+                                    == Some(component.domain))
                             .then_some((physical, component.domain))
                         })
                         .collect::<Option<_>>()?;
@@ -8518,7 +8564,7 @@ impl MVCCEngine {
             // - Sub-target (< target_volume_rows): small volumes to merge together
             // - Oversized (> target * 3/2): large volumes to split
             // - At-target: properly sized, never rewrite
-            let (old_ids, volumes, dead, tombstones, outside) = {
+            let (old_ids, volumes, dead, tombstones, outside, changes) = {
                 // Planning reads the manifest for metadata only and lets it
                 // go before any volume is read: a seal holds the table's
                 // fence while it waits for the manifest, and DML waits on
@@ -8537,6 +8583,8 @@ impl MVCCEngine {
                 let mut deferred = false;
                 // The one V4 volume a cycle rewrites for its format alone
                 let mut v4_position: Option<usize> = None;
+                // A volume of a batch left out is no V4 pick, so the next V4 is
+                let deferred_ids = mgr.deferred_ids(definition);
                 {
                     // The map under the manifest guard: a volume a
                     // registration added is in both, with its birth
@@ -8580,6 +8628,7 @@ impl MVCCEngine {
                         let own_reason = oversized || tombstoned || shed_dead;
                         let v4 = v4_position.is_none()
                             && !own_reason
+                            && !deferred_ids.contains(&seg.segment_id)
                             && segs.get(&seg.segment_id).is_some_and(|cs| {
                                 cs.file.as_ref().is_some_and(|file| file.is_v4())
                             });
@@ -8726,6 +8775,9 @@ impl MVCCEngine {
                 // Load only the merge-candidate volumes (not the entire table).
                 // Cold volumes are loaded on demand via ensure_volume.
                 let old_ids: Vec<u64> = merge.iter().map(|entry| entry.0).collect();
+                if mgr.batch_deferred(&old_ids, definition) {
+                    continue;
+                }
                 let segs = mgr.segments_raw();
                 // A volume some reader may not see is left out of every batch
                 if old_ids
@@ -8771,14 +8823,16 @@ impl MVCCEngine {
                 dead.reverse();
                 // Under the DDL guard, so no seal's transfer is halfway; the
                 // segments with them, to find the copies outside the batch
-                let (ts, segs_then) = {
+                let (ts, segs_then, changes) = {
                     let _ddl = self.ddl_guard();
+                    // Before the maps: a change published after them makes it stale
+                    let changes = mgr.change_epoch();
                     let ts = mgr.tombstone_set_arc();
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::compaction_tombstones_taken(
                         self.ddl.serial.is_locked(),
                     );
-                    (ts, mgr.segments_raw())
+                    (ts, mgr.segments_raw(), changes)
                 };
                 // Each with the id range the manifest records for it, when it
                 // still does, so a volume no candidate falls in is not read
@@ -8797,7 +8851,7 @@ impl MVCCEngine {
                         })
                         .collect()
                 };
-                (old_ids, Arc::new(vols), dead, ts, outside)
+                (old_ids, Arc::new(vols), dead, ts, outside, changes)
             };
             // Read after the tombstones were taken: one below it belongs to a
             // complete commit every snapshot and view sees
@@ -8843,6 +8897,8 @@ impl MVCCEngine {
             // The newest copy in the batch of each tombstoned row, until the
             // copies outside the batch are known
             let mut tombstoned: Vec<(i64, u64, usize, usize)> = Vec::new();
+            // A tombstone of the batch a reader holds back applies later, the table unchanged
+            let mut held_back = false;
 
             for (vol_idx, (_seg_id, vol)) in volumes.iter().enumerate() {
                 let dead = dead[vol_idx].as_deref().unwrap_or(&[]);
@@ -8857,13 +8913,15 @@ impl MVCCEngine {
                     // can still see it via versioned tombstone filtering.
                     // A tombstone names the row id, so every copy of it goes and
                     // its pair is taken once
-                    if let Some(commit_seq) =
-                        applied_commit_seq(&tombstones, row_id, tombstone_limit)
-                    {
-                        if seen.insert(row_id) {
-                            tombstoned.push((row_id, commit_seq, vol_idx, i));
+                    match applied_commit_seq(&tombstones, row_id, tombstone_limit) {
+                        Some(Ok(commit_seq)) => {
+                            if seen.insert(row_id) {
+                                tombstoned.push((row_id, commit_seq, vol_idx, i));
+                            }
+                            continue;
                         }
-                        continue;
+                        Some(Err(_)) => held_back = true,
+                        None => {}
                     }
                     if seen.insert(row_id) {
                         live_refs.push((row_id, vol_idx, i));
@@ -9156,6 +9214,7 @@ impl MVCCEngine {
                 &vol_mappings,
                 &live_refs,
             )?;
+            transfer.null_unstorable_casts();
             // Each output goes to its file as the batches arrive: one row
             // group of typed buffers at a time, the unique indexes built
             // from the batches, the volume published over the file
@@ -9187,6 +9246,13 @@ impl MVCCEngine {
                 for batch in chunk.chunks(crate::storage::volume::transfer::TRANSFER_BATCH_ROWS) {
                     if let Err(error) = transfer.append(batch, &mut writer) {
                         prepare_error = Some(error);
+                        break 'prepare;
+                    }
+                    // A time no table stores stays in its volume until a batch holds the copy hiding it
+                    if transfer.nulled_any() {
+                        if !held_back {
+                            mgr.defer_batch(&old_ids, definition, changes);
+                        }
                         break 'prepare;
                     }
                 }
@@ -9230,7 +9296,7 @@ impl MVCCEngine {
 
             let _ = key_held_peak;
 
-            if prepare_error.is_some() || new_volumes.is_empty() {
+            if prepare_error.is_some() || transfer.nulled_any() || new_volumes.is_empty() {
                 // Clean up any volumes we did write before failure, and
                 // their side files
                 drop(new_sides);
@@ -9574,11 +9640,7 @@ impl MVCCEngine {
             for (_row_id, row) in &mut all_rows {
                 if row.len() < schema_cols {
                     for col in &schema.columns[row.len()..schema_cols] {
-                        if let Some(ref default_val) = col.default_value {
-                            row.push(default_val.clone());
-                        } else {
-                            row.push(crate::core::Value::null(col.data_type));
-                        }
+                        row.push(super::table::absent_cell(col));
                     }
                 } else if row.len() > schema_cols {
                     row.truncate(schema_cols);
@@ -10695,16 +10757,8 @@ impl MVCCEngine {
         let generation = mgr.settled_seal_generation();
         let found = match mgr.has_segments() {
             true => {
-                let default =
-                    store
-                        .schema()
-                        .columns
-                        .get(column)
-                        .map_or(Value::null_unknown(), |c| {
-                            c.default_value
-                                .clone()
-                                .unwrap_or_else(|| Value::null(c.data_type))
-                        });
+                let default = (store.schema().columns.get(column))
+                    .map_or(Value::null_unknown(), super::table::absent_cell);
                 let snapshot = mgr.cold_snapshot();
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::unique_read_cold_snapshot_taken();
@@ -11314,12 +11368,7 @@ impl EngineOperations {
             .map(|(col_indices, col_names)| {
                 let defaults: Vec<crate::core::Value> = col_indices
                     .iter()
-                    .map(|&ci| {
-                        schema.columns[ci]
-                            .default_value
-                            .clone()
-                            .unwrap_or(crate::core::Value::null(schema.columns[ci].data_type))
-                    })
+                    .map(|&ci| super::table::absent_cell(&schema.columns[ci]))
                     .collect();
                 (col_indices, col_names, defaults)
             })
@@ -12518,13 +12567,19 @@ fn compaction_chunk_rows(target_volume_rows: usize) -> usize {
     (target_volume_rows / row_group_size).max(1) * row_group_size
 }
 
-/// The commit_seq of a row's tombstone when a compaction may apply it: one
-/// committed below the maintenance limit
-fn applied_commit_seq(tombstones: &KeyMap<i64, u64>, row_id: i64, limit: u64) -> Option<u64> {
-    tombstones
-        .get(&row_id)
-        .copied()
-        .filter(|&commit_seq| commit_seq < limit)
+/// The commit_seq of a row's tombstone, `Ok` when a compaction may apply it,
+/// one committed below the maintenance limit, and `Err` while a reader holds it back
+fn applied_commit_seq(
+    tombstones: &KeyMap<i64, u64>,
+    row_id: i64,
+    limit: u64,
+) -> Option<std::result::Result<u64, u64>> {
+    let commit_seq = *tombstones.get(&row_id)?;
+    Some(if commit_seq < limit {
+        Ok(commit_seq)
+    } else {
+        Err(commit_seq)
+    })
 }
 
 /// A volume outside a compaction's batch, with the id range its manifest
@@ -12950,9 +13005,13 @@ mod tests {
     #[test]
     fn a_compaction_applies_a_tombstone_only_below_the_maintenance_limit() {
         let tombstones: KeyMap<i64, u64> = [(1, 9), (2, 10), (3, 11)].into_iter().collect();
-        assert_eq!(applied_commit_seq(&tombstones, 1, 10), Some(9));
-        assert_eq!(applied_commit_seq(&tombstones, 2, 10), None, "at the limit");
-        assert_eq!(applied_commit_seq(&tombstones, 3, 10), None);
+        assert_eq!(applied_commit_seq(&tombstones, 1, 10), Some(Ok(9)));
+        assert_eq!(
+            applied_commit_seq(&tombstones, 2, 10),
+            Some(Err(10)),
+            "at the limit"
+        );
+        assert_eq!(applied_commit_seq(&tombstones, 3, 10), Some(Err(11)));
         assert_eq!(applied_commit_seq(&tombstones, 4, 12), None);
     }
 
@@ -14125,6 +14184,167 @@ mod tests {
             );
         }
 
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_backup_converted_to_a_volume_gives_a_row_from_before_a_column_its_default() {
+        use crate::storage::mvcc::snapshot::{SnapshotReader, SnapshotWriter};
+        let dir = tempfile::tempdir().unwrap();
+        let convert = |name: &str, default: &str| {
+            let mut schema = SchemaBuilder::new("t")
+                .column("id", DataType::Integer, false, true)
+                .column("ts", DataType::Timestamp, true, false)
+                .build();
+            schema.columns[1].default_expr = Some(default.to_string());
+            let path = dir.path().join(name).join("snapshot-1.bin");
+            let mut snapshot = SnapshotWriter::new(&path).unwrap();
+            snapshot.write_schema(&schema).unwrap();
+            let row = Row::from_values(vec![Value::Integer(1)]);
+            let version = crate::storage::mvcc::version_store::RowVersion::new(1, row);
+            snapshot.append_row(1, &version).unwrap();
+            snapshot.finalize().unwrap();
+            drop(snapshot);
+            fill_schema_defaults(&mut schema);
+            let vol_path = path.with_extension("vol");
+            let converted = SnapshotReader::open(&path)
+                .and_then(|reader| convert_backup_snapshot(reader, &schema, &vol_path));
+            (converted, vol_path.exists())
+        };
+
+        let (converted, written) = convert("stored", "'2024-01-01 00:00:00'");
+        let day = chrono::DateTime::from_timestamp(1_704_067_200, 0).unwrap();
+        let volume = converted.unwrap();
+        assert_eq!(
+            volume.get_row(0).unwrap().get(1),
+            Some(&Value::Timestamp(day))
+        );
+        assert!(written);
+
+        let (converted, written) = convert("refused", "'2254-01-01 00:00:00.000000001'");
+        assert!(
+            matches!(&converted, Err(e) if e.to_string().contains("holds no value of its own")),
+            "{:?}",
+            converted.map(|volume| volume.meta.row_count)
+        );
+        assert!(!written, "a refused conversion leaves its file");
+    }
+
+    #[test]
+    fn a_large_backup_with_a_time_no_table_stores_leaves_the_live_rows() {
+        use crate::storage::mvcc::snapshot::SnapshotWriter;
+        use crate::storage::mvcc::version_store::RowVersion;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::with_path(dir.path().join("db").to_string_lossy().as_ref());
+        let schema = SchemaBuilder::new("t")
+            .column("id", DataType::Integer, false, true)
+            .column("ts", DataType::Timestamp, true, false)
+            .column("note", DataType::Text, true, false)
+            .build();
+        let row = |id: i64, ts: chrono::DateTime<chrono::Utc>, note: String| {
+            Row::from_values(vec![
+                Value::Integer(id),
+                Value::Timestamp(ts),
+                Value::text(note),
+            ])
+        };
+        let day = chrono::DateTime::from_timestamp(1_717_200_000, 0).unwrap();
+        let ids = |engine: &MVCCEngine| {
+            let tx = engine.begin_transaction().unwrap();
+            let table = tx.get_table("t").unwrap();
+            let none = crate::common::deadline::Deadline::NONE;
+            let mut scanner = table.scan(&[0], None, none).unwrap();
+            let mut ids = Vec::new();
+            while scanner.next() {
+                ids.push(scanner.row().get(0).cloned());
+            }
+            ids
+        };
+        let engine = MVCCEngine::new(config.clone());
+        engine.open_engine().unwrap();
+        engine.create_table(schema.clone()).unwrap();
+        let mut tx = engine.begin_transaction().unwrap();
+        tx.get_table("t")
+            .unwrap()
+            .insert(row(9, day, "live".into()))
+            .unwrap();
+        tx.commit().unwrap();
+
+        // Rows 100 to 119 of text no compression shortens take the backup
+        // past 16 MiB, and row 120 holds `last`
+        let backup_at = |name: &str, last: chrono::DateTime<chrono::Utc>| {
+            let backup = dir.path().join("db/snapshots/t").join(name);
+            let mut snapshot = SnapshotWriter::new(&backup).unwrap();
+            snapshot.write_schema(&schema).unwrap();
+            let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+            for id in 100..120 {
+                let note = (0..1 << 20)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        char::from(b'a' + (seed % 26) as u8)
+                    })
+                    .collect();
+                let version = RowVersion::new(1, row(id, day, note));
+                snapshot.append_row(id, &version).unwrap();
+            }
+            let version = RowVersion::new(1, row(120, last, String::new()));
+            snapshot.append_row(120, &version).unwrap();
+            snapshot.finalize().unwrap();
+            drop(snapshot);
+            let size = std::fs::metadata(&backup).unwrap().len();
+            assert!(
+                size > 16 << 20,
+                "{size} bytes restore as rows, not a volume"
+            );
+            backup
+        };
+        let backup_names = || {
+            let listed = std::fs::read_dir(dir.path().join("db/snapshots/t")).unwrap();
+            let mut names: Vec<String> = listed
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let last = chrono::DateTime::from_timestamp_nanos(i64::MAX);
+        let backup = backup_at("snapshot-20240101-000000.000.bin", last);
+
+        let restored = engine.restore_from_snapshot(None);
+        assert!(
+            matches!(&restored, Err(e) if e.to_string().contains("row 120")
+                && e.to_string().contains("take a new backup")),
+            "{restored:?}"
+        );
+        let live = vec![Some(Value::Integer(9))];
+        assert_eq!(ids(&engine), live);
+        let first = "snapshot-20240101-000000.000.bin";
+        assert_eq!(
+            backup_names(),
+            [first],
+            "a file of the refused restore stayed"
+        );
+        assert!(backup.exists());
+        engine.close_engine().unwrap();
+        drop(engine);
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        assert_eq!(ids(&engine), live, "reopened");
+
+        // A time this build stores outside the window restores, and the
+        // volume converted for it leaves nothing an older build would read
+        let second = "snapshot-20240102-000000.000.bin";
+        let far = chrono::DateTime::from_timestamp(9_000_000_000, 0).unwrap();
+        backup_at(second, far);
+        engine.restore_from_snapshot(None).unwrap();
+        let restored: Vec<_> = (100..=120).map(|id| Some(Value::Integer(id))).collect();
+        assert_eq!(ids(&engine), restored);
+        assert_eq!(
+            backup_names(),
+            [first, second],
+            "the converted volume stayed"
+        );
         engine.close_engine().unwrap();
     }
 }
