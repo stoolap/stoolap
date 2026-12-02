@@ -1,0 +1,157 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use stoolap::Database;
+
+/// The first snapshot of a database of `statements` as a crash leaves it
+/// once every table file is in place: the log cut back to the snapshot's
+/// LSN, which checkpoint.meta holds, as it stood when no catalog record
+/// followed the snapshot yet, and no snapshot_meta.bin
+fn first_snapshot_cut_short(dir: &std::path::Path, statements: &[&str]) {
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in statements {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.create_snapshot().unwrap();
+    db.close().unwrap();
+    let wal = dir.join("wal");
+    let meta = std::fs::read(wal.join("checkpoint.meta")).unwrap();
+    let snapshot_lsn = u64::from_le_bytes(meta[8..16].try_into().unwrap());
+    for entry in std::fs::read_dir(&wal).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let mut end = 0;
+        // A record: a header of the length at 6 with the LSN at 8, the
+        // data of the length at 24, and a checksum
+        while end + 32 <= bytes.len() {
+            let lsn = u64::from_le_bytes(bytes[end + 8..end + 16].try_into().unwrap());
+            if lsn > snapshot_lsn {
+                break;
+            }
+            let header = u16::from_le_bytes(bytes[end + 6..end + 8].try_into().unwrap());
+            let data = u32::from_le_bytes(bytes[end + 24..end + 28].try_into().unwrap());
+            end += header as usize + data as usize + 4;
+        }
+        std::fs::write(&path, &bytes[..end]).unwrap();
+    }
+    std::fs::remove_file(dir.join("snapshots").join("snapshot_meta.bin")).unwrap();
+}
+
+
+fn main() {
+    let out = std::path::PathBuf::from(std::env::args().nth(1).expect("output directory"));
+
+    // A table dropped in a transaction after a snapshot, for which v0.3.7
+    // logs no record, and created again outside one, for which it does
+    let dir = out.join("recreated_after_a_snapshot");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.create_snapshot().unwrap();
+    for sql in [
+        "BEGIN",
+        "DROP TABLE t",
+        "COMMIT",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+
+    // The same without a snapshot: the log alone
+    let dir = out.join("recreated_in_the_log");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 1)",
+        "BEGIN",
+        "DROP TABLE t",
+        "COMMIT",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+
+    // The same after a snapshot of the database while it held no table,
+    // which leaves a checkpoint.meta and no table's snapshot
+    let dir = out.join("recreated_after_an_empty_snapshot");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    db.create_snapshot().unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 1)",
+        "BEGIN",
+        "DROP TABLE t",
+        "COMMIT",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+
+    // The same in the log alone, with the first snapshot cut short before
+    // the file of t took its name: checkpoint.meta holds the snapshot's LSN
+    let dir = out.join("recreated_before_a_snapshot_cut_short");
+    first_snapshot_cut_short(
+        &dir,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO t VALUES (1, 1)",
+            "BEGIN",
+            "DROP TABLE t",
+            "COMMIT",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO t VALUES (2, 2)",
+        ],
+    );
+    for entry in std::fs::read_dir(dir.join("snapshots").join("t")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::rename(&path, path.with_extension("bin.tmp")).unwrap();
+    }
+
+    // The same after a snapshot taken before any record was logged, of a
+    // table a transaction had created and not yet committed
+    let dir = out.join("recreated_after_a_snapshot_at_0");
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    for sql in [
+        "BEGIN",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.create_snapshot().unwrap();
+    for sql in [
+        "COMMIT",
+        "INSERT INTO t VALUES (1, 1)",
+        "BEGIN",
+        "DROP TABLE t",
+        "COMMIT",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+}
