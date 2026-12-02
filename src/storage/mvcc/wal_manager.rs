@@ -618,6 +618,16 @@ pub struct TwoPhaseRecoveryInfo {
     pub applied_entries: u64,
     /// Number of WAL entries skipped (from aborted/in-doubt transactions)
     pub skipped_entries: u64,
+    /// Number of records that did not read whole, which the replay passed over
+    pub damaged_records: u64,
+    /// Number of log files the replay passed over: ones that did not open,
+    /// and directory entries the listing of the log files did not give
+    pub unread_files: u64,
+    /// Number of signs that the log is not as it was written: a record whose
+    /// header does not follow the record before it, a marker flag on a record
+    /// of another operation, bytes after a file's last whole record, a file
+    /// named by an LSN the files before it do not reach
+    pub inconsistencies: u64,
     /// The highest transaction id of any whole record replayed or not
     pub max_txn_id: i64,
 }
@@ -1880,14 +1890,28 @@ impl WALManager {
         // Collect WAL files to replay
         let mut wal_files: Vec<PathBuf> = Vec::new();
 
-        if let Ok(entries) = fs::read_dir(&self.path) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if (name.starts_with("wal-") || name.starts_with("wal_")) && name.ends_with(".log")
-                {
-                    wal_files.push(entry.path());
+        let mut unlisted = 0u64;
+        match fs::read_dir(&self.path) {
+            Ok(entries) => {
+                for entry in entries {
+                    let Ok(entry) = entry else {
+                        unlisted += 1;
+                        continue;
+                    };
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    #[cfg(any(test, feature = "test-failpoints"))]
+                    if crate::test_failpoints::wal_listing_fails_for(&name) {
+                        unlisted += 1;
+                        continue;
+                    }
+                    if (name.starts_with("wal-") || name.starts_with("wal_"))
+                        && name.ends_with(".log")
+                    {
+                        wal_files.push(entry.path());
+                    }
                 }
             }
+            Err(_) => unlisted += 1,
         }
 
         // Sort by embedded LSN for correct replay order.
@@ -1942,6 +1966,9 @@ impl WALManager {
                 };
             }
         };
+        let mut unread_files = unlisted;
+        let mut inconsistencies = 0u64;
+        let mut before = None;
         let mut scans = Vec::with_capacity(wal_files.len());
         for wal_path in wal_files {
             // The file `cut_torn_tail` read, nothing appended to it since
@@ -1976,12 +2003,31 @@ impl WALManager {
                 }
                 None => {
                     let Ok(mut file) = File::open(&wal_path) else {
+                        unread_files += 1;
                         continue; // Skip files we can't open
                     };
                     scan_wal(&mut file, &mut room, &mut outcome)
                         .map_err(|e| read_error(&wal_path, e))?
                 }
             };
+            inconsistencies += scanned.disordered;
+            // A file is named by the last LSN written before it, which the
+            // files before it, or the boundary when none holds a record, reach
+            let reached = before.or((from_lsn > 0).then_some(from_lsn));
+            if let (Some(start), Some(reached)) = (start_of(&wal_path), reached)
+                && start > reached
+            {
+                inconsistencies += 1;
+            }
+            if let Some((lsn, previous_lsn)) = scanned.first {
+                if !follows(lsn, previous_lsn, before) {
+                    inconsistencies += 1;
+                }
+                before = Some(scanned.last_lsn);
+            }
+            if fs::metadata(&wal_path).is_ok_and(|m| m.len() > scanned.valid_end) {
+                inconsistencies += 1;
+            }
             last_lsn = last_lsn.max(scanned.last_lsn);
             scans.push((wal_path, scanned));
         }
@@ -1992,6 +2038,7 @@ impl WALManager {
         // =====================================================
         let mut applied_count = 0u64;
         let mut skipped_count = 0u64;
+        let mut damaged_count = 0u64;
         // Every transaction id a whole record carries, committed or not: a
         // new transaction taking one would commit the old one's records too
         let mut max_txn_id = 0i64;
@@ -2012,6 +2059,15 @@ impl WALManager {
                 }
             };
             max_txn_id = max_txn_id.max(entry.txn_id);
+            // The checksum covers the operation and not the flags
+            if !entry.is_marker_entry()
+                && ((entry.flags.contains(WalFlags::COMMIT_MARKER)
+                    && entry.operation != WALOperationType::Commit)
+                    || (entry.flags.contains(WalFlags::ABORT_MARKER)
+                        && entry.operation != WALOperationType::Rollback))
+            {
+                inconsistencies += 1;
+            }
             // Skip rotation/snapshot markers (internal WAL management), and
             // abort markers: aborted transactions don't need processing
             if entry.is_marker_entry() || entry.is_abort_marker() {
@@ -2040,7 +2096,10 @@ impl WALManager {
         for (wal_path, scanned) in scans {
             let mut file = match File::open(&wal_path) {
                 Ok(f) => f,
-                Err(_) => continue,
+                Err(_) => {
+                    unread_files += 1;
+                    continue;
+                }
             };
             let mut records = WalRecords::new(&mut file).map_err(|e| read_error(&wal_path, e))?;
             match &scanned.index {
@@ -2061,6 +2120,7 @@ impl WALManager {
                     }
                 }
             }
+            damaged_count += scanned.damaged;
             if scanned.damaged > 0 {
                 eprintln!(
                     "Warning: WAL file {:?} held {} damaged records; recovery read on past them",
@@ -2079,6 +2139,9 @@ impl WALManager {
             aborted_transactions: aborted_txns.len(),
             applied_entries: applied_count,
             skipped_entries: skipped_count,
+            damaged_records: damaged_count,
+            unread_files,
+            inconsistencies,
             max_txn_id,
         })
     }
@@ -2820,6 +2883,10 @@ struct ScannedWal {
     valid_end: u64,
     /// Records passed over
     damaged: u64,
+    /// Records whose header does not follow the record before them in the file
+    disordered: u64,
+    /// The LSN and the previous LSN of the file's first record
+    first: Option<(u64, u64)>,
     /// None when keeping it would have passed the room the scan was given
     index: Option<WalIndex>,
 }
@@ -2895,7 +2962,13 @@ fn scan_wal(
     let mut records = WalRecords::new(file)?;
     let mut index = Some(WalIndex::default());
     let (mut last_lsn, mut valid_end) = (0, 0);
+    let (mut disordered, mut first, mut before) = (0, None, None);
     while let Some(record) = records.next()? {
+        if !follows(record.lsn, record.previous_lsn, before) {
+            disordered += 1;
+        }
+        first.get_or_insert((record.lsn, record.previous_lsn));
+        before = Some(record.lsn);
         last_lsn = last_lsn.max(record.lsn);
         valid_end = record.end;
         let outcome = marker_of(record.flags, records.body());
@@ -2916,8 +2989,17 @@ fn scan_wal(
         last_lsn,
         valid_end,
         damaged: records.damaged,
+        disordered,
+        first,
         index,
     })
+}
+
+/// Whether a record's header agrees with the record before it: its LSN is
+/// past that one's and past its own previous LSN, which is that one's or 0
+fn follows(lsn: u64, previous_lsn: u64, before: Option<u64>) -> bool {
+    previous_lsn < lsn
+        && before.is_none_or(|before| lsn > before && (previous_lsn == 0 || previous_lsn == before))
 }
 
 #[cfg(test)]

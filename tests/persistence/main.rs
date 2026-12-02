@@ -57,6 +57,7 @@ mod rowid_fixture_test;
 mod snapshot_recovery_test;
 mod snapshot_system_test;
 mod stored_length_test;
+mod table_id_move_test;
 mod table_identity_test;
 mod transaction_table_replay_test;
 mod vacuum_test;

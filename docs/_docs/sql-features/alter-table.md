@@ -109,6 +109,8 @@ ALTER TABLE users RENAME TO system_users;
 
 All data is accessible via the new name. The old table name is no longer valid. The new name may not be one a table or a view already holds.
 
+A table created by a version that did not give tables ids has none until the database has been opened once after a clean close. Renaming it before that is an error that says to close the database and open it again; nothing is changed.
+
 ## AUTO_INCREMENT
 
 Set the next id a table's `AUTO_INCREMENT` column generates:
