@@ -553,3 +553,78 @@ fn a_log_file_the_listing_does_not_give_gives_no_table_an_id() {
         "the row in the file the listing left out"
     );
 }
+
+/// The offset in `log` of the record with LSN `lsn`: the header holds its own
+/// length at 6, the LSN at 8 and the data length at 24, and 4 bytes follow the data
+fn record_at(log: &[u8], lsn: u64) -> usize {
+    let mut at = 0;
+    loop {
+        let field = |from: usize, len: usize| {
+            let mut bytes = [0u8; 8];
+            bytes[..len].copy_from_slice(&log[at + from..at + from + len]);
+            u64::from_le_bytes(bytes)
+        };
+        if field(8, 8) == lsn {
+            return at;
+        }
+        at += (field(6, 2) + field(24, 4)) as usize + 4;
+    }
+}
+
+#[test]
+fn a_record_whose_lsn_falls_behind_the_one_before_it_gives_no_table_an_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    fixture("closed_by_v0_5_1", &db_dir);
+    let log = std::fs::read_dir(db_dir.join("wal"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with("lsn-0.log"))
+        .unwrap();
+    let written = std::fs::read(&log).unwrap();
+    let mut bytes = written.clone();
+    // The copy of the view, LSN 120, reads as 104, below the boundary 111
+    let view = record_at(&bytes, 120);
+    bytes[view + 8] ^= 0x10;
+    assert_eq!(
+        record_at(&bytes, 104),
+        record_at(&written, 104),
+        "104 twice"
+    );
+    std::fs::write(&log, &bytes).unwrap();
+
+    Database::open(&dsn(&db_dir)).unwrap().close().unwrap();
+    assert_eq!(table_dirs(&db_dir), ["e", "s"], "a table took an id");
+    assert_eq!(std::fs::read(&log).unwrap(), bytes, "the log was cut");
+
+    std::fs::write(&log, &written).unwrap();
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert_closed_fixture(&db, "with the header as written");
+}
+
+#[test]
+fn a_log_file_ending_in_bytes_no_record_holds_gives_no_table_an_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    fixture("closed_by_v0_5_1", &db_dir);
+    let log = std::fs::read_dir(db_dir.join("wal"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with("lsn-0.log"))
+        .unwrap();
+    let written = std::fs::read(&log).unwrap();
+    let mut bytes = written.clone();
+    bytes.push(0x57);
+    std::fs::write(&log, &bytes).unwrap();
+
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert_eq!(table_dirs(&db_dir), ["e", "s"], "a table took an id");
+    assert_closed_fixture(&db, "beside the byte");
+    db.close().unwrap();
+    assert_eq!(std::fs::read(&log).unwrap(), bytes, "the log was changed");
+
+    std::fs::write(&log, &written).unwrap();
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert!(table_dirs(&db_dir).iter().all(|dir| is_id(dir)));
+    assert_closed_fixture(&db, "without the byte");
+}

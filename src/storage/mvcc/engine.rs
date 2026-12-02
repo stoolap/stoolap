@@ -2515,7 +2515,8 @@ impl MVCCEngine {
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
     /// Returns whether the log held catalog records only, none left unapplied,
-    /// and whether it read whole: no record damaged, no file left unopened.
+    /// and whether it read whole: no record damaged or out of order, no file
+    /// left unread or ending in bytes no record holds.
     /// `log` holds the managers the open loaded from directories of table ids
     fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<(bool, bool)> {
         let pm = match self.persistence.as_ref() {
@@ -2591,7 +2592,9 @@ impl MVCCEngine {
 
                 Ok((
                     !log.changed && info.skipped_entries == 0,
-                    info.damaged_records == 0 && info.unread_files == 0,
+                    info.damaged_records == 0
+                        && info.unread_files == 0
+                        && info.inconsistencies == 0,
                 ))
             }
             Err(e) => Err(e),
