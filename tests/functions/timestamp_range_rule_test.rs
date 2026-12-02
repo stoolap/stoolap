@@ -558,7 +558,15 @@ fn time_trunc_and_as_of_take_a_time_past_the_nanosecond_range() {
             (
                 "SELECT TIME_TRUNC('168h', TIMESTAMP '0000-01-01 00:30:00')",
                 Err(
-                    "type error: TIME_TRUNC of 0000-01-01 00:30:00 UTC is out of range".to_string(),
+                    "type error: 0000-01-01 00:30:00 UTC truncated to its bucket is out of range"
+                        .to_string(),
+                ),
+            ),
+            (
+                "SELECT DATE_TRUNC('week', TIMESTAMP '0000-01-01')",
+                Err(
+                    "type error: 0000-01-01 00:00:00 UTC truncated to its bucket is out of range"
+                        .to_string(),
                 ),
             ),
         ] {
@@ -592,6 +600,41 @@ fn time_trunc_and_as_of_take_a_time_past_the_nanosecond_range() {
                 .collect();
             if got != ["9999-12-31T23:45:00Z"] {
                 wrong.push(format!("sealed {sealed}: prepared {sql} gave {got:?}"));
+            }
+        }
+        let year_10000 = chrono::NaiveDate::from_ymd_opt(10000, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        for (sql, at, needle) in [
+            (
+                "SELECT TIME_TRUNC('24h1ns', $1)",
+                chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                "truncated to its bucket is out of range",
+            ),
+            (
+                "SELECT TIME_TRUNC('1h', $1)",
+                chrono::DateTime::<chrono::Utc>::MAX_UTC,
+                "truncated to its bucket is out of range",
+            ),
+            (
+                "SELECT DATE_TRUNC('week', $1)",
+                chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                "truncated to its bucket is out of range",
+            ),
+            (
+                "SELECT id FROM t AS OF TIMESTAMP $1",
+                year_10000,
+                "outside years 0000 to 9999",
+            ),
+        ] {
+            let got = db
+                .query(sql, (Value::Timestamp(at),))
+                .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
+            match got {
+                Err(e) if e.to_string().contains(needle) => {}
+                other => wrong.push(format!("sealed {sealed}: {sql} with {at} gave {other:?}")),
             }
         }
     }

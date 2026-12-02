@@ -187,23 +187,27 @@ impl TimeBucket {
         }
     }
 
-    /// `ts` truncated to the bucket; an error when an interval's bucket
-    /// starts before year 0000
+    /// `ts` truncated to the bucket; an error when `ts` or the bucket's
+    /// start lies outside years 0000 to 9999
     pub fn truncate(self, ts: DateTime<Utc>) -> Result<DateTime<Utc>> {
-        match self {
-            Self::Calendar(unit) => Ok(unit.truncate(ts)),
-            // A bucket of a time in the i64 range starts after year 1385
+        use crate::core::value::timestamp_computable;
+        let out_of_range = || Error::Type(format!("{ts} truncated to its bucket is out of range"));
+        let start = match self {
+            Self::Calendar(unit) => unit.truncate(ts),
             Self::Every(nanos) => match ts.timestamp_nanos_opt() {
-                Some(at) => Ok(every_start(nanos, i128::from(at))),
-                None => {
-                    let at = i128::from(ts.timestamp()) * NANOS
-                        + i128::from(ts.timestamp_subsec_nanos());
-                    Some(every_start(nanos, at))
-                        .filter(crate::core::value::timestamp_computable)
-                        .ok_or_else(|| Error::Type(format!("TIME_TRUNC of {ts} is out of range")))
-                }
+                // A bucket of a time in the i64 range starts after year 1385
+                Some(at) => return Ok(every_start(nanos, i128::from(at))),
+                // Far outside those years a bucket's start is no time at all
+                None if !timestamp_computable(&ts) => return Err(out_of_range()),
+                None => every_start(
+                    nanos,
+                    i128::from(ts.timestamp()) * NANOS + i128::from(ts.timestamp_subsec_nanos()),
+                ),
             },
-        }
+        };
+        Some(start)
+            .filter(timestamp_computable)
+            .ok_or_else(out_of_range)
     }
 
     /// `truncate` for a timestamp of `at` nanoseconds. A later timestamp
@@ -266,7 +270,9 @@ impl CalendarUnit {
             Self::Quarter => day(ts.year(), ((ts.month() - 1) / 3) * 3 + 1, 1),
             Self::Month => day(ts.year(), ts.month(), 1),
             Self::Week => {
-                let start = ts - Duration::days(ts.weekday().num_days_from_monday() as i64);
+                let start = ts
+                    .checked_sub_signed(Duration::days(ts.weekday().num_days_from_monday() as i64))
+                    .unwrap_or(ts);
                 day(start.year(), start.month(), start.day())
             }
             Self::Day => day(ts.year(), ts.month(), ts.day()),

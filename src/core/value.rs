@@ -1490,7 +1490,7 @@ fn leap_second_folded(t: DateTime<Utc>) -> DateTime<Utc> {
 /// Whether `t` lies in years 0000 to 9999 UTC, the range a TIMESTAMP is
 /// computed in and its text form writes
 pub(crate) fn timestamp_computable(t: &DateTime<Utc>) -> bool {
-    (0..=9999).contains(&chrono::Datelike::year(t))
+    (0..=9999).contains(&chrono::Datelike::year(&t.naive_utc()))
 }
 
 /// Whether a table stores `t`: a time in years 0000 to 9999 UTC that,

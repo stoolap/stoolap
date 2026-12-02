@@ -39,7 +39,7 @@ Query data as it existed at a specific timestamp:
 SELECT * FROM table_name AS OF TIMESTAMP 'timestamp_string'
 ```
 
-The text is read in any form a TIMESTAMP accepts, from year 0000 to 9999. A time after the latest commit reads the latest state, so `AS OF TIMESTAMP '9999-12-31'` reads "as of now". A time before the oldest point the database keeps is an error rather than an empty answer.
+The text is read in any form a TIMESTAMP accepts, from year 0000 to 9999; a TIMESTAMP parameter outside those years is an error. A time after the latest commit reads the latest state, so `AS OF TIMESTAMP '9999-12-31'` reads "as of now". A time before the oldest point the database keeps is an error rather than an empty answer.
 
 ## Usage Examples
 
