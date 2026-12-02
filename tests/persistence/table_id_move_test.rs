@@ -210,11 +210,9 @@ fn a_directory_with_volumes_that_no_table_names_keeps_every_table_by_name() {
     assert_closed_fixture(&db, "at the second open");
 }
 
-#[test]
-fn a_directory_no_table_names_whose_manifest_lists_volumes_that_are_gone_stops_no_move() {
-    let dir = tempfile::tempdir().unwrap();
-    let db_dir = dir.path().join("db");
-    fixture("closed_by_v0_5_1", &db_dir);
+/// A directory no table names, holding the manifest of `s` and nothing else:
+/// what a table dropped by a build that kept its manifest leaves behind
+fn manifest_no_table_names(db_dir: &Path) -> std::path::PathBuf {
     let left = db_dir.join("volumes/left");
     crash_image(&db_dir.join("volumes/s"), &left);
     for entry in std::fs::read_dir(&left).unwrap() {
@@ -223,22 +221,87 @@ fn a_directory_no_table_names_whose_manifest_lists_volumes_that_are_gone_stops_n
             std::fs::remove_file(path).unwrap();
         }
     }
+    left
+}
+
+#[test]
+fn a_manifest_no_table_names_whose_volumes_are_gone_is_removed_and_the_tables_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    fixture("closed_by_v0_5_1", &db_dir);
+    let left = manifest_no_table_names(&db_dir);
 
     let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert!(
+        !left.exists(),
+        "the directory no table names is still there"
+    );
     let dirs = table_dirs(&db_dir);
-    assert_eq!(dirs.len(), 3, "{dirs:?}");
-    assert_eq!(
-        dirs.iter().filter(|dir| is_id(dir)).count(),
-        2,
+    assert!(
+        dirs.len() == 2 && dirs.iter().all(|dir| is_id(dir)),
         "the tables beside a manifest that lists volumes no longer there: {dirs:?}"
     );
-    assert!(dirs.contains(&"left".to_string()), "{dirs:?}");
     assert_closed_fixture(&db, "beside a manifest without its volumes");
     db.close().unwrap();
 
     let db = Database::open(&dsn(&db_dir)).unwrap();
     assert_eq!(table_dirs(&db_dir), dirs);
     assert_closed_fixture(&db, "at the second open");
+}
+
+#[test]
+fn a_manifest_no_table_names_stays_while_the_log_does_not_read_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    fixture("closed_by_v0_5_1", &db_dir);
+    let left = manifest_no_table_names(&db_dir);
+    let manifest = std::fs::read(left.join("manifest.bin")).unwrap();
+    let log = std::fs::read_dir(db_dir.join("wal"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with("lsn-0.log"))
+        .unwrap();
+    let written = std::fs::read(&log).unwrap();
+    let mut bytes = written.clone();
+    bytes.push(0x57);
+    std::fs::write(&log, &bytes).unwrap();
+
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert_eq!(
+        std::fs::read(left.join("manifest.bin")).unwrap(),
+        manifest,
+        "a manifest was removed on the word of a log that did not read whole"
+    );
+    assert_eq!(table_dirs(&db_dir), ["e", "left", "s"]);
+    assert_closed_fixture(&db, "beside the byte");
+    db.close().unwrap();
+
+    std::fs::write(&log, &written).unwrap();
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert!(
+        !left.exists(),
+        "the directory no table names is still there"
+    );
+    assert!(table_dirs(&db_dir).iter().all(|dir| is_id(dir)));
+    assert_closed_fixture(&db, "without the byte");
+}
+
+#[test]
+fn a_table_without_volumes_whose_directory_lies_under_another_name_keeps_its_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    fixture("closed_by_v0_5_1", &db_dir);
+    let other = db_dir.join("volumes/other");
+    std::fs::rename(db_dir.join("volumes/e"), &other).unwrap();
+    let manifest = std::fs::read(other.join("manifest.bin")).unwrap();
+
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert_eq!(
+        std::fs::read(other.join("manifest.bin")).unwrap(),
+        manifest,
+        "the manifest of a table the catalog names was taken for one no table names"
+    );
+    assert_closed_fixture(&db, "with a directory under another name");
 }
 
 #[test]
