@@ -8433,17 +8433,21 @@ impl MVCCEngine {
         Ok((!moved).then_some((boundary, written, counters)))
     }
 
-    /// Whether a compaction planned on `mgr` at `definition` may publish over
-    /// `inputs`; called under the DDL guard every table and column change takes
+    /// Whether a compaction planned on `mgr` and `store` at `definition` may
+    /// publish over `inputs`; called under the DDL guard every table and
+    /// column change takes
     fn compaction_stands(
         &self,
         table_name: &str,
         mgr: &Arc<crate::storage::volume::manifest::SegmentManager>,
+        store: &Arc<VersionStore>,
         definition: u64,
         inputs: &[u64],
     ) -> bool {
         (self.segment_managers.read().get(table_name))
             .is_some_and(|current| Arc::ptr_eq(current, mgr))
+            && (self.version_stores.read().get(table_name))
+                .is_some_and(|current| Arc::ptr_eq(current, store))
             && mgr.definition_epoch() == definition
             && mgr.holds_all(inputs)
     }
@@ -8520,22 +8524,39 @@ impl MVCCEngine {
         }
 
         'tables: for table_name in &tables_to_compact {
-            let mgr = self.get_or_create_segment_manager(table_name);
-            let generation = mgr.schema_generation();
-            if generation & 1 != 0 {
-                continue;
-            }
-            // Taken once: a preparation done again keeps it
-            let definition = mgr.definition_epoch();
-            // The request is read before the schema: a key set between the
-            // two opens a newer request, which this cycle cannot close
-            let recluster_request = mgr.recluster_request();
-            let (schema, schema_version) = {
-                let schemas = self.schemas.read();
-                match schemas.get(table_name) {
-                    Some(s) => (s.clone(), self.ddl.schema_epoch.load(Ordering::Acquire)),
-                    None => continue,
+            // The manager, schema and store of one table, under the DDL guard
+            // a rename takes; the publication checks the name still binds them
+            let (mgr, generation, definition, recluster_request, schema, schema_version, store) = {
+                let _ddl = self.ddl_guard();
+                let Some(mgr) = self.segment_managers.read().get(table_name).cloned() else {
+                    continue;
+                };
+                let generation = mgr.schema_generation();
+                if generation & 1 != 0 {
+                    continue;
                 }
+                // Taken once: a preparation done again keeps it
+                let definition = mgr.definition_epoch();
+                // The request is read before the schema: a key set between the
+                // two opens a newer request, which this cycle cannot close
+                let recluster_request = mgr.recluster_request();
+                let Some(store) = self.version_stores.read().get(table_name).cloned() else {
+                    continue;
+                };
+                let schemas = self.schemas.read();
+                let Some(schema) = schemas.get(table_name).cloned() else {
+                    continue;
+                };
+                let schema_version = self.ddl.schema_epoch.load(Ordering::Acquire);
+                (
+                    mgr,
+                    generation,
+                    definition,
+                    recluster_request,
+                    schema,
+                    schema_version,
+                    store,
+                )
             };
 
             #[cfg(feature = "test-failpoints")]
@@ -8853,27 +8874,16 @@ impl MVCCEngine {
                 .iter()
                 .map(|(seg_id, _)| mgr.get_volume_mapping(*seg_id, &schema))
                 .collect();
-            let store = self.version_stores.read().get(table_name).cloned();
             // Just before the rewrite is visible: a point that has not seen
             // every tombstone it applies would need the rows they hid
-            let raise_history_mark = || {
-                if let Some(store) = &store {
-                    store.raise_history_mark(tombstone_limit as i64 - 1);
-                }
-            };
-            let unique_columns = store
-                .as_ref()
-                .map(|store| store.get_unique_non_pk_index_columns())
-                .unwrap_or_default();
+            let raise_history_mark = || store.raise_history_mark(tombstone_limit as i64 - 1);
+            let unique_columns = store.get_unique_non_pk_index_columns();
             // The identities of the indexes to cover, read under the DDL
             // guard the index DDL runs under
-            let identities = store
-                .as_ref()
-                .map(|store| {
-                    let _ddl = self.ddl_guard();
-                    crate::storage::volume::side_index::schema_entries(&store.side_index_defs())
-                })
-                .unwrap_or_default();
+            let identities = {
+                let _ddl = self.ddl_guard();
+                crate::storage::volume::side_index::schema_entries(&store.side_index_defs())
+            };
             if mgr.check_schema_generation(generation).is_err() {
                 continue;
             }
@@ -8958,7 +8968,7 @@ impl MVCCEngine {
             if live_refs.is_empty() {
                 // Under the DDL guard, so no seal's transfer is halfway
                 let _ddl = self.ddl_guard();
-                if !self.compaction_stands(table_name, &mgr, definition, &old_ids) {
+                if !self.compaction_stands(table_name, &mgr, &store, definition, &old_ids) {
                     continue;
                 }
                 raise_history_mark();
@@ -9333,7 +9343,7 @@ impl MVCCEngine {
                 let ddl = self.ddl_guard();
                 // Written over a table, a column definition or inputs a change
                 // has replaced since: the outputs go and the volumes stay
-                if !self.compaction_stands(table_name, &mgr, definition, &old_ids) {
+                if !self.compaction_stands(table_name, &mgr, &store, definition, &old_ids) {
                     drop(ddl);
                     let (volumes, _, sides) = prepared.into_parts();
                     drop(sides);
@@ -9349,32 +9359,31 @@ impl MVCCEngine {
                     crate::test_failpoints::stale_publication_discarded();
                     continue 'tables;
                 }
-                if let Some(store) = store.as_ref() {
-                    let current = crate::storage::volume::side_index::schema_entries(
-                        &store.side_index_defs(),
-                    );
-                    let stale: Vec<u64> = prepared
-                        .sides()
-                        .filter(|(_, side)| {
-                            !crate::storage::volume::secondary::still_covers(side, &current)
-                        })
-                        .map(|(id, _)| id)
-                        .collect();
-                    for id in stale {
-                        stale_sides.extend(prepared.uncover(id));
-                    }
+                let current =
+                    crate::storage::volume::side_index::schema_entries(&store.side_index_defs());
+                let stale: Vec<u64> = prepared
+                    .sides()
+                    .filter(|(_, side)| {
+                        !crate::storage::volume::secondary::still_covers(side, &current)
+                    })
+                    .map(|(id, _)| id)
+                    .collect();
+                for id in stale {
+                    stale_sides.extend(prepared.uncover(id));
                 }
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::side_files_compared();
-                raise_history_mark();
                 // The outputs' mappings are computed against the schema current
                 // now, under the schema cache's read lock held until they are
                 // visible, as a seal's registration does: a change completing
                 // during the rewrite is then either before this publication,
                 // and its propagation covers the outputs, or after it
                 let schemas = self.schemas.read();
-                let outcome =
-                    mgr.commit_replacement(prepared, schemas.get(table_name).map(|s| &**s));
+                let outcome = mgr.commit_replacement(
+                    prepared,
+                    schemas.get(table_name).map(|s| &**s),
+                    raise_history_mark,
+                );
                 drop(schemas);
                 drop(ddl);
                 match outcome? {
@@ -11730,6 +11739,9 @@ impl TransactionEngineOperations for EngineOperations {
     }
 
     fn rename_table(&self, old_name: &str, new_name: &str) -> Result<()> {
+        // Taken here too, so a rename called past the SQL path, which holds
+        // it already, does not land inside a compaction's publication
+        let _ddl = self.ddl_guard();
         let old_name_lower = old_name.to_lowercase();
         let new_name_lower = new_name.to_lowercase();
 

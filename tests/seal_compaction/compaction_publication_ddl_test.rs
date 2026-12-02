@@ -191,9 +191,9 @@ fn a_column_change_while_deleted_rows_are_removed_keeps_them_deleted() {
     );
 }
 
-#[test]
-fn a_refused_publication_keeps_the_table_history() {
-    let dir = tempfile::tempdir().unwrap();
+/// Two sealed volumes of `t (id, v)`, rows 1 to 6, a commit on another table
+/// whose transaction id is returned, then row 5 deleted
+fn sealed_then_deleted(dir: &tempfile::TempDir) -> (Database, i64) {
     let dsn = format!(
         "file://{}/db?checkpoint_interval=3600&compact_threshold=1000",
         dir.path().display()
@@ -217,6 +217,13 @@ fn a_refused_publication_keeps_the_table_history() {
         id
     };
     db.execute("DELETE FROM t WHERE id = 5", ()).unwrap();
+    (db, before)
+}
+
+#[test]
+fn a_refused_publication_keeps_the_table_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, before) = sealed_then_deleted(&dir);
     let (ran, published) = checkpoint_with_ddl_at_outputs(&db, &["ALTER TABLE t RENAME TO u"]);
     assert_eq!(
         (ran, published),
@@ -231,6 +238,83 @@ fn a_refused_publication_keeps_the_table_history() {
         ["6"],
         "the point before the delete"
     );
+}
+
+#[test]
+fn a_table_renamed_away_and_back_during_the_rewrite_refuses_the_older_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, before) = sealed_then_deleted(&dir);
+    let rename = |sql: &'static str| {
+        let other = db.clone();
+        move || {
+            std::thread::spawn(move || other.execute(sql, ()).unwrap())
+                .join()
+                .unwrap();
+        }
+    };
+    fp::after_compaction_planned(rename("ALTER TABLE t RENAME TO u"));
+    let (ran, published) = checkpoint_with_ddl_at_outputs(&db, &["ALTER TABLE u RENAME TO t"]);
+    fp::after_compaction_planned(|| {});
+    assert_eq!((ran, published), (true, true), "(outputs built, published)");
+    let sql = format!("SELECT COUNT(*) FROM t AS OF TRANSACTION {before}");
+    let answer = db
+        .query(&sql, ())
+        .map(|mut rows| rows.next().map(|r| r.unwrap().get::<i64>(0)));
+    let refused = answer
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.to_string().contains("older than"));
+    assert!(
+        refused,
+        "a point before the applied delete answered: {answer:?}"
+    );
+}
+
+#[test]
+fn a_rename_through_the_engine_waits_for_the_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _dsn) = opened(&dir);
+    two_volumes(&db);
+    for sql in [
+        "CREATE TABLE spare (id INTEGER PRIMARY KEY, w TEXT DEFAULT 'spare')",
+        "INSERT INTO spare VALUES (100, 's')",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let (other, published) = (db.clone(), Rc::new(Cell::new(false)));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let renames = Rc::new(Cell::new(None));
+    let slot = Rc::clone(&renames);
+    // Armed from the compaction's own hook: a seal compares side files too
+    fp::after_compaction_outputs_built(move || {
+        fp::after_side_files_compared(move || {
+            let thread = std::thread::spawn(move || {
+                other.engine().rename_table("t", "u").unwrap();
+                other.engine().rename_table("spare", "t").unwrap();
+                let _ = done_tx.send(());
+            });
+            // Under the DDL guard the renames wait; without it they land here
+            let _ = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+            slot.set(Some(thread));
+        });
+    });
+    let p = Rc::clone(&published);
+    fp::after_compaction_published(move || p.set(true));
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    fp::after_compaction_outputs_built(|| {});
+    fp::after_side_files_compared(|| {});
+    fp::after_compaction_published(|| {});
+    renames
+        .take()
+        .expect("no publication compared its side files")
+        .join()
+        .unwrap();
+    assert!(published.get(), "the compaction did not publish");
+    assert_eq!(
+        rows(&db, "SELECT id, v FROM u ORDER BY id"),
+        ["1 1", "3 3", "4 4", "5 5", "6 6"]
+    );
+    assert_eq!(rows(&db, "SELECT id, w FROM t ORDER BY id"), ["100 s"]);
 }
 
 #[test]
