@@ -132,6 +132,10 @@ v4_default_hidden
     DEFAULT '2254-01-01 00:00:00.000000001' and row 1 given ts 2024-01-01:
     the volume's copy reads the default and the logged one hides it. From
     generator_default_hidden_v042.rs.txt, run the same way.
+v4_default_hidden_apart
+    the same with rows 2 to 5 logged after, so the copy that hides row 1
+    seals into a volume a compaction does not batch with the first. From
+    generator_default_hidden_apart_v042.rs.txt, run the same way.
 v4_text_changed_back, v4_text_row_deleted
     v4_text_now_timestamp, then what that release can do about row 1: the
     column changed back with MODIFY COLUMN k TEXT, or the row deleted, and

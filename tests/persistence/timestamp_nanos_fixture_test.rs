@@ -404,6 +404,19 @@ const CASES: &[Case] = &[
         outcome: Outcome::Reads(&["1 before the column 2024-01-01T00:00:00+00:00"]),
     },
     Case {
+        fixture: "v042/v4_default_hidden_apart",
+        entrance: Entrance::Volume,
+        cell: Cell::Absent,
+        later: Later::Updated,
+        outcome: Outcome::Reads(&[
+            "1 before the column 2024-01-01T00:00:00+00:00",
+            "2 b 2024-01-02T00:00:00+00:00",
+            "3 c 2024-01-03T00:00:00+00:00",
+            "4 d 2024-01-04T00:00:00+00:00",
+            "5 e 2024-01-05T00:00:00+00:00",
+        ]),
+    },
+    Case {
         fixture: "v042/v4_default_deleted_logged",
         entrance: Entrance::Volume,
         cell: Cell::Absent,
@@ -855,10 +868,10 @@ fn a_compaction_writes_no_null_for_a_time_it_cannot_store() {
     db.execute("INSERT INTO t VALUES (2, '2024-02-02')", ())
         .unwrap();
     let compacted = db.execute("PRAGMA CHECKPOINT", ()).map(|_| ());
-    let read = rows(&db, "SELECT id FROM t WHERE c IS NULL");
-    assert!(
-        compacted.is_err_and(|e| e.to_string().contains("digits below a microsecond")),
+    assert!(compacted.is_ok(), "{compacted:?}");
+    assert_eq!(
+        rows(&db, "SELECT id FROM t WHERE c IS NULL"),
+        lines(&[]),
         "the compaction wrote a value in place of the row's own time"
     );
-    assert_eq!(read, lines(&[]));
 }

@@ -9081,6 +9081,7 @@ impl MVCCEngine {
                 &vol_mappings,
                 &live_refs,
             )?;
+            transfer.null_unstorable_casts();
             // Each output goes to its file as the batches arrive: one row
             // group of typed buffers at a time, the unique indexes built
             // from the batches, the volume published over the file
@@ -9155,7 +9156,9 @@ impl MVCCEngine {
 
             let _ = key_held_peak;
 
-            if prepare_error.is_some() || new_volumes.is_empty() {
+            // A time no table stores stays in its volume until a batch holds the copy hiding it
+            let deferred = prepare_error.is_none() && !transfer.take_nulled().is_empty();
+            if prepare_error.is_some() || deferred || new_volumes.is_empty() {
                 // Clean up any volumes we did write before failure, and
                 // their side files
                 drop(new_sides);
