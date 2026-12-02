@@ -289,7 +289,7 @@ fn fixture(name: &str, to: &Path) {
     copy(&from, to);
 }
 
-/// The answers of the commit this change is based on, f639711c, read from
+/// The answers of the commit this change is based on, 0cf41200, read from
 /// each database: the scan, then the rows found with `a` equal to 9, 11, 22
 type BaseAnswers = (&'static str, [&'static [(i64, i64)]; 4]);
 

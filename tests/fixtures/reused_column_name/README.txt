@@ -1,7 +1,7 @@
 Databases written by builds from before an added column kept where it
 began (commit 046ae693 and tag v0.4.2), read by
 tests/cold_read/reused_column_name_test.rs. db.lock files were left out.
-The test holds each to what the commit before the change, f639711c, reads
+The test holds each to what the commit before the change, 0cf41200, reads
 from it, by a scan and by the index: an upgrade changes no answer.
 
 Generator: commit 046ae693, program generator.rs.txt placed at
