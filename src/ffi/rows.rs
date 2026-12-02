@@ -53,22 +53,6 @@ pub unsafe extern "C" fn stoolap_rows_next(rows: *mut StoolapRows) -> i32 {
 
             handle.row_gen += 1;
             if rows_inner.advance() {
-                // A TIMESTAMP the C API cannot carry as nanoseconds is an error,
-                // not the epoch a column read would give
-                let unrepresentable =
-                    rows_inner
-                        .current_row()
-                        .as_slice()
-                        .iter()
-                        .find_map(|value| match value {
-                            Value::Timestamp(t) => crate::core::value::timestamp_nanos(t).err(),
-                            _ => None,
-                        });
-                if let Some(err) = unrepresentable {
-                    handle.has_row = false;
-                    handle.set_error(&err.to_string());
-                    return STOOLAP_ERROR;
-                }
                 handle.has_row = true;
                 STOOLAP_ROW
             } else {
@@ -137,6 +121,12 @@ pub unsafe extern "C" fn stoolap_rows_column_name(
 }
 
 /// Get the current Value at a column index, if the row is valid.
+/// Whether the C API hands `value` out as its text: a TIMESTAMP with no
+/// nanoseconds since the epoch in an i64, before 1677-09-21 or after 2262-04-11
+fn timestamp_as_text(value: &Value) -> bool {
+    matches!(value, Value::Timestamp(t) if t.timestamp_nanos_opt().is_none())
+}
+
 unsafe fn get_current_value(handle: &StoolapRows, index: i32) -> Option<&Value> {
     if !handle.has_row || index < 0 {
         return None;
@@ -173,6 +163,7 @@ pub unsafe extern "C" fn stoolap_rows_column_type(rows: *const StoolapRows, inde
                     DataType::Float => STOOLAP_TYPE_FLOAT,
                     DataType::Text => STOOLAP_TYPE_TEXT,
                     DataType::Boolean => STOOLAP_TYPE_BOOLEAN,
+                    DataType::Timestamp if timestamp_as_text(val) => STOOLAP_TYPE_TEXT,
                     DataType::Timestamp => STOOLAP_TYPE_TIMESTAMP,
                     DataType::Json => STOOLAP_TYPE_JSON,
                     DataType::Vector => STOOLAP_TYPE_BLOB,
@@ -529,12 +520,15 @@ fn write_rows(
                             0
                         });
                     }
+                    DataType::Timestamp if timestamp_as_text(val) => {
+                        buf.push(3);
+                        let s = val.as_string().unwrap_or_default();
+                        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(s.as_bytes());
+                    }
                     DataType::Timestamp => {
                         buf.push(5);
-                        let nanos = match val.as_timestamp() {
-                            Some(ts) => crate::core::value::timestamp_nanos(&ts)?,
-                            None => 0,
-                        };
+                        let nanos = val.as_int64().unwrap_or(0);
                         buf.extend_from_slice(&nanos.to_le_bytes());
                     }
                     DataType::Json => {
