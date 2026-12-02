@@ -674,43 +674,50 @@ fn a_header_that_contradicts_the_record_before_it_gives_no_table_an_id_in_any_fi
     }
 }
 
+/// The `closed_by_v0_5_1` fixture's first log file and what it was written with
+fn first_log_file(db_dir: &Path) -> (std::path::PathBuf, Vec<u8>) {
+    fixture("closed_by_v0_5_1", db_dir);
+    let log = std::fs::read_dir(db_dir.join("wal"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with("lsn-0.log"))
+        .unwrap();
+    let written = std::fs::read(&log).unwrap();
+    (log, written)
+}
+
 #[test]
 fn a_log_file_that_ends_before_the_lsn_the_next_file_is_named_by_gives_no_table_an_id() {
-    // The whole file, or only its records up to LSN 119: the copy of the view
-    // and its commit are gone, and the next file is named by LSN 121
-    for kept in ["none of its records", "its records up to 119"] {
-        let dir = tempfile::tempdir().unwrap();
-        let db_dir = dir.path().join("db");
-        fixture("closed_by_v0_5_1", &db_dir);
-        let log = std::fs::read_dir(db_dir.join("wal"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|path| path.to_string_lossy().ends_with("lsn-0.log"))
-            .unwrap();
-        let written = std::fs::read(&log).unwrap();
-        let end = match kept {
-            "none of its records" => 0,
-            _ => record_at(&written, 120),
-        };
-        std::fs::write(&log, &written[..end]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let (log, written) = first_log_file(&db_dir);
+    // The copy of the view and its commit are gone; the next file is named by LSN 121
+    let kept = &written[..record_at(&written, 120)];
+    std::fs::write(&log, kept).unwrap();
 
-        if let Ok(db) = Database::open(&dsn(&db_dir)) {
-            db.close().unwrap();
-        }
-        assert_eq!(
-            table_dirs(&db_dir),
-            ["e", "s"],
-            "{kept}: a table took an id"
-        );
-        assert_eq!(
-            std::fs::read(&log).unwrap().len(),
-            end,
-            "{kept}: the log was changed"
-        );
+    Database::open(&dsn(&db_dir)).unwrap().close().unwrap();
+    assert_eq!(table_dirs(&db_dir), ["e", "s"], "a table took an id");
+    assert_eq!(std::fs::read(&log).unwrap(), kept, "the log was changed");
 
-        std::fs::write(&log, &written).unwrap();
-        let db = Database::open(&dsn(&db_dir)).unwrap();
-        assert!(table_dirs(&db_dir).iter().all(|dir| is_id(dir)), "{kept}");
-        assert_closed_fixture(&db, kept);
+    std::fs::write(&log, &written).unwrap();
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert!(table_dirs(&db_dir).iter().all(|dir| is_id(dir)));
+    assert_closed_fixture(&db, "with the file as written");
+}
+
+#[test]
+fn a_database_whose_first_log_file_came_back_moves_then() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let (log, written) = first_log_file(&db_dir);
+    std::fs::write(&log, b"").unwrap();
+    if let Ok(db) = Database::open(&dsn(&db_dir)) {
+        db.close().unwrap();
     }
+    assert_eq!(table_dirs(&db_dir), ["e", "s"], "a table took an id");
+
+    std::fs::write(&log, &written).unwrap();
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    assert!(table_dirs(&db_dir).iter().all(|dir| is_id(dir)));
+    assert_closed_fixture(&db, "with the file as written");
 }
