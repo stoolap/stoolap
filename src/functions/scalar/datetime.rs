@@ -107,6 +107,23 @@ impl ScalarFunction for DateTruncFunction {
     }
 }
 
+const NANOS: i128 = 1_000_000_000;
+
+/// The start of the `nanos`-long bucket, counted from the epoch, that holds
+/// the time `at` nanoseconds from it; before 1970 too
+#[inline]
+fn every_start(nanos: i64, at: i128) -> DateTime<Utc> {
+    if let Ok(at) = i64::try_from(at)
+        && let Some(start) = at.checked_sub(at.rem_euclid(nanos))
+    {
+        return DateTime::from_timestamp_nanos(start);
+    }
+    let start = at - at.rem_euclid(i128::from(nanos));
+    DateTime::UNIX_EPOCH
+        + Duration::seconds(start.div_euclid(NANOS) as i64)
+        + Duration::nanoseconds(start.rem_euclid(NANOS) as i64)
+}
+
 /// What DATE_TRUNC and TIME_TRUNC truncate a timestamp to: a calendar unit,
 /// or an interval in nanoseconds. Every reader of either call truncates by it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,15 +187,32 @@ impl TimeBucket {
         }
     }
 
-    /// `ts` truncated to the bucket; an interval reads it in nanoseconds,
-    /// which a timestamp outside their range has none of
+    /// `ts`, a leap second read as the next minute, truncated to the bucket;
+    /// an error when `ts` or the bucket's start lies outside years 0000 to 9999
     pub fn truncate(self, ts: DateTime<Utc>) -> Result<DateTime<Utc>> {
-        match self {
-            Self::Calendar(unit) => Ok(unit.truncate(ts)),
-            Self::Every(_) => {
-                crate::core::value::timestamp_nanos(&ts).map(|at| self.truncate_nanos(at))
+        use crate::core::value::{timestamp_computable, without_leap_second};
+        let ts = without_leap_second(ts);
+        let out_of_range = || Error::Type(format!("{ts} truncated to its bucket is out of range"));
+        let start = match self {
+            // Only a week starts in an earlier year than its time
+            Self::Calendar(CalendarUnit::Week) if !timestamp_computable(&ts) => {
+                return Err(out_of_range());
             }
-        }
+            Self::Calendar(unit) => unit.truncate(ts),
+            Self::Every(nanos) => match ts.timestamp_nanos_opt() {
+                // A bucket of a time in the i64 range starts after year 1385
+                Some(at) => return Ok(every_start(nanos, i128::from(at))),
+                // Far outside those years a bucket's start is no time at all
+                None if !timestamp_computable(&ts) => return Err(out_of_range()),
+                None => every_start(
+                    nanos,
+                    i128::from(ts.timestamp()) * NANOS + i128::from(ts.timestamp_subsec_nanos()),
+                ),
+            },
+        };
+        Some(start)
+            .filter(timestamp_computable)
+            .ok_or_else(out_of_range)
     }
 
     /// `truncate` for a timestamp of `at` nanoseconds. A later timestamp
@@ -186,14 +220,7 @@ impl TimeBucket {
     pub fn truncate_nanos(self, at: i64) -> DateTime<Utc> {
         match self {
             Self::Calendar(unit) => unit.truncate(DateTime::from_timestamp_nanos(at)),
-            // Rounds down before 1970 too; a start before i64::MIN is subtracted as a time
-            Self::Every(nanos) => {
-                let past = at.rem_euclid(nanos);
-                match at.checked_sub(past) {
-                    Some(start) => DateTime::from_timestamp_nanos(start),
-                    None => DateTime::from_timestamp_nanos(at) - Duration::nanoseconds(past),
-                }
-            }
+            Self::Every(nanos) => every_start(nanos, i128::from(at)),
         }
     }
 
@@ -248,7 +275,9 @@ impl CalendarUnit {
             Self::Quarter => day(ts.year(), ((ts.month() - 1) / 3) * 3 + 1, 1),
             Self::Month => day(ts.year(), ts.month(), 1),
             Self::Week => {
-                let start = ts - Duration::days(ts.weekday().num_days_from_monday() as i64);
+                let start = ts
+                    .checked_sub_signed(Duration::days(ts.weekday().num_days_from_monday() as i64))
+                    .unwrap_or(ts);
                 day(start.year(), start.month(), start.day())
             }
             Self::Day => day(ts.year(), ts.month(), ts.day()),

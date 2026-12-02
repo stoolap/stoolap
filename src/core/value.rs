@@ -1490,7 +1490,7 @@ fn leap_second_folded(t: DateTime<Utc>) -> DateTime<Utc> {
 /// Whether `t` lies in years 0000 to 9999 UTC, the range a TIMESTAMP is
 /// computed in and its text form writes
 pub(crate) fn timestamp_computable(t: &DateTime<Utc>) -> bool {
-    (0..=9999).contains(&chrono::Datelike::year(t))
+    (0..=9999).contains(&chrono::Datelike::year(&t.naive_utc()))
 }
 
 /// Whether a table stores `t`: a time in years 0000 to 9999 UTC that,
@@ -1535,8 +1535,8 @@ fn unstored_cast(value: &Value) -> Option<DateTime<Utc>> {
     }
 }
 
-/// `t` as nanoseconds since the epoch, the form the C API, `AS OF` and
-/// `TIME_TRUNC` take; an error outside the range an i64 of them holds
+/// `t` as nanoseconds since the epoch; an error outside the range an i64 of
+/// them holds
 pub fn timestamp_nanos(t: &DateTime<Utc>) -> Result<i64> {
     t.timestamp_nanos_opt().ok_or_else(|| {
         Error::Type(format!(

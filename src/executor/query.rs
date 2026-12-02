@@ -10372,12 +10372,18 @@ impl Executor {
                 )),
             },
             "TIMESTAMP" => {
-                // A time outside the TIMESTAMP range is an error, not an empty answer
+                // Commit times are nanoseconds: a time past their range reads as its end
+                let nanos = |ts: chrono::DateTime<chrono::Utc>| match ts.timestamp_nanos_opt() {
+                    Some(nanos) => Ok(nanos),
+                    None if !crate::core::value::timestamp_computable(&ts) => Err(Error::Type(
+                        format!("AS OF TIMESTAMP {ts} is outside years 0000 to 9999"),
+                    )),
+                    None if ts.timestamp() < 0 => Ok(i64::MIN),
+                    None => Ok(i64::MAX),
+                };
                 let nanos = match value {
-                    Value::Timestamp(ts) => crate::core::value::timestamp_nanos(&ts)?,
-                    Value::Text(s) => {
-                        crate::core::value::timestamp_nanos(&crate::core::parse_timestamp(&s)?)?
-                    }
+                    Value::Timestamp(ts) => nanos(crate::core::value::without_leap_second(ts))?,
+                    Value::Text(s) => nanos(crate::core::parse_timestamp(&s)?)?,
                     // Nanoseconds since the epoch
                     Value::Integer(i) => i,
                     _ => {
