@@ -854,7 +854,6 @@ impl Executor {
         if !self.engine.table_exists(table_name)? {
             return Err(Error::TableNotFound(table_name.to_string()));
         }
-        self.engine.check_table_writable(table_name)?;
 
         // Check if index already exists, under any spelling of its name
         if self
@@ -1120,7 +1119,6 @@ impl Executor {
             }
             return Err(Error::TableNotFound(table_name));
         }
-        self.engine.check_table_writable(&table_name)?;
 
         // The index the name refers to, by its stored name
         let Some(index_name) = self
@@ -1133,6 +1131,7 @@ impl Executor {
             }
             return Err(Error::IndexNotFound(index_name.to_string()));
         };
+        self.engine.check_table_writable(&table_name)?;
 
         // The table is opened before the drop is recorded: a refusal records nothing
         let tx = self.begin_transaction()?;
@@ -1438,6 +1437,8 @@ impl Executor {
             AlterTableOperation::RenameColumn => match (&stmt.column_name, &stmt.new_column_name) {
                 (Some(old_name), Some(new_name)) => {
                     self.check_views_keep_reserved_reads(&old_name.value)?;
+                    self.engine
+                        .check_referrers_writable(table_name, &old_name.value)?;
                     let mut change = self.engine.begin_column_change(table_name)?;
                     let previous_schema = self.engine.get_table_schema(table_name)?;
                     // Refused before anything changes when a volume would not map

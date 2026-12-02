@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use stoolap::storage::traits::Engine;
 use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::test_failpoints as fp;
 use stoolap::{Database, Error};
@@ -80,6 +81,10 @@ struct Closed {
 
 impl Closed {
     fn new(in_log: &str) -> Self {
+        Self::with_log(&[in_log])
+    }
+
+    fn with_log(in_log: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("db");
         let dsn = format!(
@@ -104,9 +109,9 @@ impl Closed {
                 "CREATE TABLE ok (id INTEGER PRIMARY KEY, v INTEGER)",
                 "INSERT INTO ok VALUES (1, 1)",
                 "PRAGMA CHECKPOINT",
-                in_log,
             ],
         );
+        run(&db, in_log);
         db.close().unwrap();
         Closed {
             _dir: dir,
@@ -122,8 +127,13 @@ impl Closed {
 
     /// Opens with `t` and `kept` left read-only
     fn open_read_only(&self) -> Database {
-        fp::read_only_at_next_open(&["t", "kept"]);
-        Database::open(&self.dsn).unwrap()
+        self.open_with(&["t", "kept"], "")
+    }
+
+    /// Opens with `tables` left read-only, `options` added to the DSN
+    fn open_with(&self, tables: &[&str], options: &str) -> Database {
+        fp::read_only_at_next_open(tables);
+        Database::open(&format!("{}{options}", self.dsn)).unwrap()
     }
 }
 
@@ -172,6 +182,14 @@ fn a_read_only_table_is_read_and_takes_no_row_change() {
         refused(&db, sql, "t");
     }
     refused(&db, "TRUNCATE TABLE kept", "kept");
+    // A key no row of `kept` holds removes nothing there
+    run(
+        &db,
+        &[
+            "INSERT INTO parent VALUES (2, 2)",
+            "DELETE FROM parent WHERE id = 2",
+        ],
+    );
     refused(&db, "DELETE FROM parent WHERE id = 1", "kept");
     assert_eq!(ints(&db, read), BOTH_ROWS);
     assert_eq!(ints(&db, "SELECT id FROM parent"), [[Some(1)]]);
@@ -290,7 +308,8 @@ fn a_load_from_a_file_into_a_read_only_table_is_refused() {
     let before = closed.files_of("t");
     let db = closed.open_read_only();
     let csv = closed.root.join("rows.csv");
-    std::fs::write(&csv, "3,30,300\n4,40,400\n").unwrap();
+    let rows: String = (3..70_003).map(|id| format!("{id},{id},{id}\n")).collect();
+    std::fs::write(&csv, rows).unwrap();
     let copy = format!(
         "COPY t FROM '{}' WITH (FORMAT CSV, HEADER false)",
         csv.display()
@@ -319,6 +338,186 @@ fn no_side_file_is_built_for_a_read_only_table() {
     let _ = ints(&db, "PRAGMA INDEX_BACKFILL");
     assert_eq!(ints(&db, "SELECT id FROM t WHERE k = 100"), [[Some(1)]]);
     assert_eq!(closed.files_of("t"), before, "a file of t changed");
+}
+
+#[test]
+fn a_drop_in_a_transaction_is_refused_as_one_outside_is() {
+    let closed = Closed::new(ROW_IN_LOG);
+    let before = closed.files_of("kept");
+    let db = closed.open_read_only();
+    let log = files(&closed.root.join("wal"));
+    run(&db, &["BEGIN"]);
+    refused(&db, "DROP TABLE kept", "kept");
+    refused(&db, "DROP TABLE parent CASCADE", "kept");
+    run(&db, &["ROLLBACK"]);
+    assert_eq!(
+        files(&closed.root.join("wal")),
+        log,
+        "the log took a record"
+    );
+    assert_eq!(ints(&db, "SELECT id, p_id FROM kept"), [[Some(1), Some(1)]]);
+    assert_eq!(ints(&db, "SELECT id FROM parent"), [[Some(1)]]);
+    // The key still stands: the cascade it asks for is what is refused
+    refused(&db, "DELETE FROM parent WHERE id = 1", "kept");
+    assert_eq!(closed.files_of("kept"), before, "a file of kept changed");
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_table_with_no_volume_yet_is_left_read_only_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/table_ids/only_an_empty_table_v0_4_0");
+    copy_tree(&fixture, dir.path());
+    fp::read_only_at_next_open(&["e"]);
+    let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
+    refused(&db, "INSERT INTO e VALUES (1, 1)", "e");
+    assert_eq!(ints(&db, "SELECT COUNT(*) FROM e"), [[Some(0)]]);
+}
+
+#[test]
+fn a_column_a_read_only_table_refers_to_keeps_its_name() {
+    let closed = Closed::new(ROW_IN_LOG);
+    let db = closed.open_read_only();
+    let log = files(&closed.root.join("wal"));
+    refused(&db, "ALTER TABLE parent RENAME COLUMN id TO new_id", "kept");
+    assert_eq!(
+        files(&closed.root.join("wal")),
+        log,
+        "the log took a record"
+    );
+    assert_eq!(ints(&db, "SELECT id FROM parent"), [[Some(1)]]);
+    run(&db, &["ALTER TABLE parent RENAME COLUMN v TO w"]);
+    assert_eq!(ints(&db, "SELECT id, w FROM parent"), [[Some(1), Some(1)]]);
+}
+
+#[test]
+fn a_table_handle_refuses_the_changes_a_statement_is_refused() {
+    let closed = Closed::new(ROW_IN_LOG);
+    let before = closed.files_of("t");
+    let db = closed.open_read_only();
+    let read_only = |result: stoolap::Result<()>, what: &str| match result {
+        Err(Error::TableReadOnly { .. }) => {}
+        other => panic!("{what}: {other:?}"),
+    };
+    let mut tx = db.engine().begin_transaction().unwrap();
+    let added =
+        stoolap::core::SchemaColumn::new(3, "n", stoolap::core::DataType::Integer, true, false);
+    read_only(tx.add_table_column("t", added), "add_table_column");
+    read_only(tx.drop_table_column("t", "v"), "drop_table_column");
+    read_only(tx.rename_table_column("t", "v", "w"), "rename_table_column");
+    let table = tx.get_table("t").unwrap();
+    read_only(table.drop_index("t_k"), "drop_index");
+    read_only(table.create_index("t_v", &["v"], false), "create_index");
+    read_only(
+        table.create_btree_index("v", false, None),
+        "create_btree_index",
+    );
+    let metric = stoolap::storage::index::HnswDistanceMetric::L2;
+    read_only(
+        table.create_hnsw_index("t_h", "v", false, 16, 64, 64, metric),
+        "create_hnsw_index",
+    );
+    drop(table);
+    tx.rollback().unwrap();
+    assert_eq!(ints(&db, "SELECT id, v, k FROM t ORDER BY id"), BOTH_ROWS);
+    assert_eq!(ints(&db, "SELECT id FROM t WHERE k = 200"), [[Some(2)]]);
+    assert_eq!(closed.files_of("t"), before, "a file of t changed");
+}
+
+#[test]
+fn a_statement_that_would_change_nothing_is_not_refused() {
+    let closed = Closed::new(ROW_IN_LOG);
+    let db = closed.open_read_only();
+    run(
+        &db,
+        &[
+            "DROP INDEX IF EXISTS none ON t",
+            "CREATE INDEX IF NOT EXISTS t_k ON t(k)",
+        ],
+    );
+}
+
+#[test]
+fn a_vacuum_leaves_the_hot_versions_of_a_read_only_table() {
+    let closed = Closed::with_log(&[
+        ROW_IN_LOG,
+        "UPDATE t SET v = 21 WHERE id = 2",
+        "INSERT INTO t VALUES (3, 30, 300)",
+        "DELETE FROM t WHERE id = 3",
+    ]);
+    let db = closed.open_with(&["t"], "&cleanup=off");
+    let chains = |db: &Database| {
+        (db.query("PRAGMA MEMORY_STATS", ()).unwrap())
+            .map(|row| row.unwrap())
+            .find(|row| row.get::<String>(0).unwrap() == "t")
+            .map(|row| row.get::<i64>(5).unwrap())
+    };
+    let before = chains(&db);
+    let cleaned = ints(&db, "VACUUM t");
+    assert_eq!(
+        cleaned[0][..2],
+        [Some(0), Some(0)],
+        "deleted rows and old versions cleaned"
+    );
+    assert_eq!(chains(&db), before, "chain entries of t");
+    assert_eq!(ints(&db, "SELECT v FROM t WHERE id = 2"), [[Some(21)]]);
+}
+
+#[test]
+fn a_database_still_in_an_older_version_s_snapshots_refuses_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+            "INSERT INTO t VALUES (1, 1), (2, 2)",
+            "CREATE TABLE ok (id INTEGER PRIMARY KEY, v INTEGER)",
+            "INSERT INTO ok VALUES (1, 1)",
+            "PRAGMA SNAPSHOT",
+        ],
+    );
+    db.close().unwrap();
+    // The shape a build before volumes left: table snapshots and no log
+    std::fs::remove_dir_all(dir.path().join("volumes")).unwrap();
+    std::fs::remove_dir_all(dir.path().join("wal")).unwrap();
+    for entry in std::fs::read_dir(dir.path().join("snapshots")).unwrap() {
+        let entry = entry.unwrap();
+        let file = entry.file_name().into_string().unwrap();
+        if entry.file_type().unwrap().is_file() && file != "snapshot_meta.bin" {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    fp::read_only_at_next_open(&["t"]);
+    let refused = match Database::open(&dsn) {
+        Ok(_) => panic!("opened with a read-only table that no volume holds"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refused.contains("table 't' was left read-only"),
+        "{refused}"
+    );
+
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(
+        ints(&db, "SELECT id FROM t ORDER BY id"),
+        [[Some(1)], [Some(2)]]
+    );
+    assert_eq!(ints(&db, "SELECT id FROM ok"), [[Some(1)]]);
 }
 
 #[test]

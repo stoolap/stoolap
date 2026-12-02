@@ -6746,7 +6746,7 @@ impl VersionStore {
     }
 
     /// Whether the open left the table unavailable or read-only: its hot
-    /// rows stay as the log gave them, unsealed
+    /// rows stay as the log gave them, unsealed and uncleaned
     #[inline]
     pub(crate) fn is_cold_restricted(&self) -> bool {
         self.is_cold_unavailable() || self.cold_read_only.load(Ordering::Acquire)
@@ -7452,7 +7452,7 @@ impl VersionStore {
     /// transaction and are older than the specified retention period.
     /// Also clears the arena slots to release memory.
     pub fn cleanup_deleted_rows(&self, retention_period: std::time::Duration) -> i32 {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || self.is_cold_restricted() {
             return 0;
         }
         // Held through the index and arena cleanup after the versions lock
@@ -7680,7 +7680,7 @@ impl VersionStore {
         &self,
         retention_period: std::time::Duration,
     ) -> i32 {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || self.is_cold_restricted() {
             return 0;
         }
 

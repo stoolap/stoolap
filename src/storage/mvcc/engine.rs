@@ -1952,6 +1952,18 @@ impl MVCCEngine {
             // Migration: if we loaded from legacy snapshots, seal all data
             // into volumes and remove the old snapshots/ directory.
             if has_legacy_snapshots {
+                // A read-only table takes no volume, and its rows are in
+                // the snapshots alone: nothing is sealed and nothing removed
+                let kept = (self.segment_managers.read().iter())
+                    .find(|(_, mgr)| mgr.is_read_only())
+                    .map(|(table, _)| table.clone());
+                if let Some(table) = kept {
+                    return Err(Error::internal(format!(
+                        "table '{table}' was left read-only while the database is still in \
+                         the snapshots of an older version: its rows cannot be moved to \
+                         volumes (nothing was changed)"
+                    )));
+                }
                 // Clear loading flag temporarily so checkpoint can write WAL
                 self.loading_from_disk.store(false, Ordering::Release);
 
@@ -5490,6 +5502,7 @@ impl MVCCEngine {
         }
 
         let table_name_lower = table_name.to_lowercase();
+        self.check_referrers_writable(&table_name_lower, old_name)?;
         let mut change = self.begin_column_change(table_name)?;
 
         // Validate under read lock first
@@ -5648,6 +5661,24 @@ impl MVCCEngine {
         }
     }
 
+    /// An error when a read-only table's foreign key names `column` of
+    /// `table`: renaming the column writes that key again
+    pub(crate) fn check_referrers_writable(&self, table: &str, column: &str) -> Result<()> {
+        let (table, column) = (table.to_lowercase(), column.to_lowercase());
+        let schemas = self.schemas.read();
+        let managers = self.segment_managers.read();
+        let referrers = schemas.iter().filter(|(_, schema)| {
+            (schema.foreign_keys.iter())
+                .any(|fk| fk.referenced_table == table && fk.referenced_column == column)
+        });
+        for (name, _) in referrers {
+            if let Some(mgr) = managers.get(name.as_str()) {
+                mgr.check_not_read_only()?;
+            }
+        }
+        Ok(())
+    }
+
     /// An error when `table_name` takes no change for the rest of this
     /// open; a statement that changes its schema or indexes asks first
     pub(crate) fn check_table_writable(&self, table_name: &str) -> Result<()> {
@@ -5676,9 +5707,9 @@ impl MVCCEngine {
     /// Leaves `table` read-only for the rest of the process, for `reason`
     fn mark_read_only(&self, table: &str, reason: String) {
         eprintln!("Warning: table '{table}' is read-only: {reason}");
-        if let Some(mgr) = self.segment_managers.read().get(table) {
-            mgr.mark_read_only(reason);
-        }
+        // A table with no volume yet has no manager until its first handle
+        self.get_or_create_segment_manager(table)
+            .mark_read_only(reason);
         if let Some(store) = self.version_stores.read().get(table) {
             store.mark_cold_read_only();
         }
@@ -11126,6 +11157,11 @@ impl EngineOperations {
     /// false when the name holds another table now
     fn drop_table_of(&self, txn_id: i64, name: &str, creation: Option<u64>) -> Result<bool> {
         let table_name_lower = name.to_lowercase();
+        check_name_changeable(
+            &self.schemas().read(),
+            &self.segment_managers.read(),
+            &table_name_lower,
+        )?;
         // A view taken before the rows go, or while they go, is overtaken
         let _destruction = self.registry.begin_destruction();
 

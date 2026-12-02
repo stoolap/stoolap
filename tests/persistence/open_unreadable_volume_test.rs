@@ -404,6 +404,15 @@ fn test_a_checkpoint_keeps_the_log_of_an_unavailable_table() {
 }
 
 #[test]
+fn test_a_drop_of_no_index_of_an_unavailable_table_still_does_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (dsn, volumes) = sealed(dir.path(), "no_index_to_drop");
+    std::fs::remove_file(&volumes[0]).unwrap();
+    let db = Database::open(&dsn).unwrap();
+    db.execute("DROP INDEX IF EXISTS none ON t", ()).unwrap();
+}
+
+#[test]
 fn test_an_unavailable_table_can_be_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let (dsn, volumes) = sealed(dir.path(), "dropped_volume");

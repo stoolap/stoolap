@@ -390,6 +390,45 @@ fn a_kill_at_any_step_of_the_move_is_finished_by_the_next_open() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
+fn a_stopped_move_refuses_the_open_while_a_table_is_left_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let image = dir.path().join("image");
+    fixture("closed_by_v0_5_1", &db_dir);
+    let (from, to) = (db_dir.clone(), image.clone());
+    stoolap::test_failpoints::after_adoption_manifest_written(move || crash_image(&from, &to));
+    Database::open(&dsn(&db_dir)).unwrap().close().unwrap();
+
+    let files_of_s = || {
+        let mut files: Vec<_> = std::fs::read_dir(image.join("volumes/s"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|path| (path.clone(), std::fs::read(&path).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files_of_s();
+    stoolap::test_failpoints::read_only_at_next_open(&["s"]);
+    let refused = match Database::open(&dsn(&image)) {
+        Ok(_) => panic!("the open ran with a move it could not finish"),
+        Err(e) => e.to_string(),
+    };
+    assert!(refused.contains("cannot record the ids"), "{refused}");
+    assert_eq!(
+        files_of_s(),
+        before,
+        "a file of the read-only table changed"
+    );
+
+    let db = Database::open(&dsn(&image)).unwrap_or_else(|e| panic!("the next open: {e}"));
+    let moved = table_dirs(&image);
+    assert!(moved.iter().all(|dir| is_id(dir)), "{moved:?}");
+    assert_closed_fixture(&db, "after the refused open");
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
 fn a_stopped_move_whose_ids_cannot_be_recorded_refuses_the_open_until_they_can() {
     let dir = tempfile::tempdir().unwrap();
     let db_dir = dir.path().join("db");
