@@ -1439,6 +1439,9 @@ pub struct MVCCEngine {
     /// Why a file database's persistence could not start: the open fails
     /// with it rather than go on without the WAL
     persistence_error: Option<Error>,
+    /// Why an open of this engine failed: it stays closed and every later
+    /// open fails the same way, its tables being loaded in part
+    open_error: std::sync::OnceLock<Error>,
     /// Flag to indicate we're loading from disk to avoid triggering redundant WAL writes
     /// (Arc-wrapped for safe sharing with transactions)
     loading_from_disk: Arc<AtomicBool>,
@@ -1740,6 +1743,7 @@ impl MVCCEngine {
             views: RwLock::new(KeyMap::default()),
             persistence: Arc::new(persistence),
             persistence_error,
+            open_error: std::sync::OnceLock::new(),
             loading_from_disk: Arc::new(AtomicBool::new(false)),
             replayed_leap_seconds: AtomicBool::new(false),
             file_lock: Mutex::new(None),
@@ -1780,8 +1784,22 @@ impl MVCCEngine {
         Self::new(Config::default())
     }
 
-    /// Opens the engine (inherent method)
+    /// Opens the engine (inherent method). An open that fails leaves the
+    /// engine closed for good: no transaction begins and no close writes
     pub fn open_engine(&self) -> Result<()> {
+        if let Some(error) = self.open_error.get() {
+            return Err(error.clone());
+        }
+        let opened = self.open_engine_once();
+        if let Err(error) = &opened {
+            let _ = self.open_error.set(error.clone());
+            self.registry.stop_accepting_transactions();
+            self.open.store(false, Ordering::Release);
+        }
+        opened
+    }
+
+    fn open_engine_once(&self) -> Result<()> {
         // A file database whose WAL could not start would lose every write
         if let Some(error) = &self.persistence_error {
             return Err(error.clone());
@@ -5709,9 +5727,9 @@ impl MVCCEngine {
         eprintln!("Warning: table '{table}' is read-only: {reason}");
         // A table with no volume yet has no manager until its first handle
         self.get_or_create_segment_manager(table)
-            .mark_read_only(reason);
+            .mark_read_only(reason.clone());
         if let Some(store) = self.version_stores.read().get(table) {
-            store.mark_cold_read_only();
+            store.mark_cold_read_only(reason);
         }
     }
 
@@ -7883,6 +7901,17 @@ impl MVCCEngine {
             .filter(|mgr| mgr.awaits_move())
             .cloned()
             .collect();
+        // A read-only table's manifest takes no boundary, so the log is not cut
+        let kept = (self.segment_managers.read().values())
+            .find(|mgr| mgr.is_read_only())
+            .cloned();
+        if let Some(kept) = kept {
+            return Err(Error::internal(format!(
+                "cannot record the ids of the tables that took one: table '{}' was left \
+                 read-only (the next open tries again)",
+                kept.table_name()
+            )));
+        }
         let dirs: Vec<_> = awaiting.iter().filter_map(|mgr| mgr.table_dir()).collect();
         crate::storage::volume::manifest::sync_table_directories(
             &pm.path().join("volumes"),
@@ -10433,6 +10462,7 @@ impl Engine for MVCCEngine {
     }
 
     fn record_truncate_table(&self, table_name: &str) -> Result<()> {
+        self.check_table_writable(table_name)?;
         let table_lower = table_name.to_lowercase();
 
         // WAL FIRST: record the truncate before deleting segment files.

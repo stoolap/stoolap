@@ -430,6 +430,13 @@ fn a_table_handle_refuses_the_changes_a_statement_is_refused() {
         table.create_hnsw_index("t_h", "v", false, 16, 64, 64, metric),
         "create_hnsw_index",
     );
+    // The two halves of a truncate the engine offers on their own
+    read_only(
+        db.engine().record_truncate_table("t"),
+        "record_truncate_table",
+    );
+    let store = db.engine().get_version_store("t").unwrap();
+    read_only(store.truncate_all().map(|_| ()), "truncate_all");
     drop(table);
     tx.rollback().unwrap();
     assert_eq!(ints(&db, "SELECT id, v, k FROM t ORDER BY id"), BOTH_ROWS);
@@ -476,10 +483,10 @@ fn a_vacuum_leaves_the_hot_versions_of_a_read_only_table() {
     assert_eq!(ints(&db, "SELECT v FROM t WHERE id = 2"), [[Some(21)]]);
 }
 
-#[test]
-fn a_database_still_in_an_older_version_s_snapshots_refuses_the_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let dsn = format!("file://{}", dir.path().display());
+/// A database in the shape a build before volumes left: tables `t` and
+/// `ok` in table snapshots, no volume and no log
+fn in_snapshots_alone(dir: &Path) -> String {
+    let dsn = format!("file://{}", dir.display());
     let db = Database::open(&dsn).unwrap();
     run(
         &db,
@@ -492,16 +499,56 @@ fn a_database_still_in_an_older_version_s_snapshots_refuses_the_open() {
         ],
     );
     db.close().unwrap();
-    // The shape a build before volumes left: table snapshots and no log
-    std::fs::remove_dir_all(dir.path().join("volumes")).unwrap();
-    std::fs::remove_dir_all(dir.path().join("wal")).unwrap();
-    for entry in std::fs::read_dir(dir.path().join("snapshots")).unwrap() {
+    std::fs::remove_dir_all(dir.join("volumes")).unwrap();
+    std::fs::remove_dir_all(dir.join("wal")).unwrap();
+    for entry in std::fs::read_dir(dir.join("snapshots")).unwrap() {
         let entry = entry.unwrap();
         let file = entry.file_name().into_string().unwrap();
         if entry.file_type().unwrap().is_file() && file != "snapshot_meta.bin" {
             std::fs::remove_file(entry.path()).unwrap();
         }
     }
+    dsn
+}
+
+#[test]
+fn an_engine_whose_open_was_refused_stays_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = in_snapshots_alone(dir.path());
+    let mut config = stoolap::storage::config::Config::with_path(dir.path().to_str().unwrap());
+    config.cleanup.enabled = false;
+    let engine = stoolap::storage::mvcc::MVCCEngine::new(config);
+    fp::read_only_at_next_open(&["t"]);
+    let first = engine.open_engine().unwrap_err().to_string();
+    assert!(first.contains("table 't' was left read-only"), "{first}");
+    assert_eq!(engine.open_engine().unwrap_err().to_string(), first);
+    assert!(
+        matches!(engine.begin_transaction(), Err(Error::EngineNotOpen)),
+        "a transaction began on an engine that did not open"
+    );
+    let kept = |dir: &Path| -> Files {
+        let lock = dir.join("db.lock");
+        (files(dir).into_iter())
+            .filter(|(path, _)| *path != lock)
+            .collect()
+    };
+    let before = kept(dir.path());
+    engine.close_engine().unwrap();
+    assert_eq!(kept(dir.path()), before, "the close wrote a file");
+    drop(engine);
+
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(
+        ints(&db, "SELECT id FROM t ORDER BY id"),
+        [[Some(1)], [Some(2)]]
+    );
+    assert_eq!(ints(&db, "SELECT id FROM ok"), [[Some(1)]]);
+}
+
+#[test]
+fn a_database_still_in_an_older_version_s_snapshots_refuses_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = in_snapshots_alone(dir.path());
     fp::read_only_at_next_open(&["t"]);
     let refused = match Database::open(&dsn) {
         Ok(_) => panic!("opened with a read-only table that no volume holds"),
