@@ -515,6 +515,26 @@ fn fk_neighbors(
     names
 }
 
+/// An error when `table`, or a table whose foreign key names it, was left
+/// read-only: a drop or a rename of `table` rewrites that table's catalog
+/// entry too
+fn check_name_changeable(
+    schemas: &KeyMap<String, CompactArc<Schema>>,
+    managers: &KeyMap<String, Arc<crate::storage::volume::manifest::SegmentManager>>,
+    table: &str,
+) -> Result<()> {
+    let touched = schemas.iter().filter(|(name, schema)| {
+        name.as_str() == table
+            || (schema.foreign_keys.iter()).any(|fk| fk.referenced_table == table)
+    });
+    for (name, _) in touched {
+        if let Some(mgr) = managers.get(name.as_str()) {
+            mgr.check_not_read_only()?;
+        }
+    }
+    Ok(())
+}
+
 /// Remove FK constraints referencing `parent_table_lower` from all child schemas.
 /// Updates both the schemas map and each affected VersionStore's schema.
 /// Caller must hold schemas as write-locked and version_stores as read-locked.
@@ -1899,6 +1919,9 @@ impl MVCCEngine {
             // A volume an older build left holding a column in another
             // type than the schema's is rewritten before any mapping
             self.repair_retyped_volumes()?;
+            for (table, reason) in self.read_only_at_open() {
+                self.mark_read_only(&table, reason);
+            }
 
             // Recompute cold volume column mappings now that schemas have
             // default_value populated. Volumes loaded from disk had identity
@@ -4561,6 +4584,12 @@ impl MVCCEngine {
         if !self.is_open() {
             return Err(Error::EngineNotOpen);
         }
+        let dropped = to_lowercase_cow(name);
+        check_name_changeable(
+            &self.schemas.read(),
+            &self.segment_managers.read(),
+            dropped.as_ref(),
+        )?;
         // A view taken before the rows go, or while they go, is overtaken
         let _destruction = self.registry.begin_destruction();
 
@@ -5610,10 +5639,57 @@ impl MVCCEngine {
     /// DROP leaves may be a later CREATE's, and a column dropped before
     /// the checkpoint moves the indexed column's schema position
     fn discard_uncovered_side_files_everywhere(&self) {
-        let tables: Vec<String> = self.segment_managers.read().keys().cloned().collect();
+        let tables: Vec<String> = (self.segment_managers.read().iter())
+            .filter(|(_, mgr)| !mgr.is_restricted())
+            .map(|(table, _)| table.clone())
+            .collect();
         for table in tables {
             self.discard_uncovered_side_files(&table);
         }
+    }
+
+    /// An error when `table_name` takes no change for the rest of this
+    /// open; a statement that changes its schema or indexes asks first
+    pub(crate) fn check_table_writable(&self, table_name: &str) -> Result<()> {
+        let name = to_lowercase_cow(table_name);
+        match self.segment_managers.read().get(name.as_ref()) {
+            Some(mgr) => mgr.check_writable(),
+            None => Ok(()),
+        }
+    }
+
+    /// An error when `table_name` was left read-only
+    pub(crate) fn check_table_not_read_only(&self, table_name: &str) -> Result<()> {
+        let name = to_lowercase_cow(table_name);
+        match self.segment_managers.read().get(name.as_ref()) {
+            Some(mgr) => mgr.check_not_read_only(),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `table_name` was left unavailable or read-only
+    pub(crate) fn table_is_restricted(&self, table_name: &str) -> bool {
+        let name = to_lowercase_cow(table_name);
+        (self.segment_managers.read().get(name.as_ref())).is_some_and(|mgr| mgr.is_restricted())
+    }
+
+    /// Leaves `table` read-only for the rest of the process, for `reason`
+    fn mark_read_only(&self, table: &str, reason: String) {
+        eprintln!("Warning: table '{table}' is read-only: {reason}");
+        if let Some(mgr) = self.segment_managers.read().get(table) {
+            mgr.mark_read_only(reason);
+        }
+        if let Some(store) = self.version_stores.read().get(table) {
+            store.mark_cold_read_only();
+        }
+    }
+
+    /// The tables this open leaves read-only, each with its reason
+    fn read_only_at_open(&self) -> Vec<(String, String)> {
+        #[cfg(feature = "test-failpoints")]
+        return crate::test_failpoints::read_only_at_open();
+        #[cfg(not(feature = "test-failpoints"))]
+        Vec::new()
     }
 
     pub(crate) fn begin_column_change(
@@ -5825,6 +5901,7 @@ impl MVCCEngine {
     /// has not committed. The change is logged before an insert can take an
     /// id under it
     pub fn set_auto_increment(&self, table_name: &str, next: i64) -> Result<()> {
+        self.check_table_writable(table_name)?;
         let store = self.get_version_store(table_name)?;
         let wanted = next.saturating_sub(1);
         if store.get_auto_increment_counter() <= wanted {
@@ -5884,6 +5961,7 @@ impl MVCCEngine {
         if !self.is_open() {
             return Err(Error::EngineNotOpen);
         }
+        self.check_table_writable(table_name)?;
         let table_name_lower = table_name.to_lowercase();
 
         // The version store schema is the source of truth; it validates the key
@@ -6926,6 +7004,10 @@ impl MVCCEngine {
         if !self.is_open() {
             return Err(Error::EngineNotOpen);
         }
+        // A restore replaces every table, and a read-only one takes no change
+        for mgr in self.segment_managers.read().values() {
+            mgr.check_not_read_only()?;
+        }
 
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
@@ -7510,7 +7592,8 @@ impl MVCCEngine {
             };
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::checkpoint_managers_taken();
-            for mgr in &mgr_arcs {
+            // A read-only table's manifest stays the file the open found
+            for mgr in mgr_arcs.iter().filter(|mgr| !mgr.is_read_only()) {
                 if checkpoint_lsn > 0 {
                     mgr.manifest_mut().checkpoint_lsn = checkpoint_lsn;
                 }
@@ -7662,7 +7745,7 @@ impl MVCCEngine {
             let stores = self.version_stores.read();
             stores
                 .values()
-                .all(|store| store.committed_row_count() == 0 && !store.is_cold_unavailable())
+                .all(|store| store.committed_row_count() == 0 && !store.is_cold_restricted())
         };
         sealed && !self.has_incomplete_change() && self.volume_loads.load(Ordering::Acquire) == 0
     }
@@ -7834,6 +7917,7 @@ impl MVCCEngine {
                 .iter()
                 .filter_map(|(name, store)| {
                     mgrs.get(name)
+                        .filter(|mgr| !mgr.is_restricted())
                         .map(|mgr| (name.clone(), Arc::clone(store), Arc::clone(mgr)))
                 })
                 .collect()
@@ -8457,8 +8541,9 @@ impl MVCCEngine {
             mgrs.iter()
                 .filter(|(_, mgr)| {
                     // Without a listed volume a rewrite cannot see every copy
-                    // of a row, so it could drop a tombstone that still hides one
-                    if mgr.is_unavailable() {
+                    // of a row, so it could drop a tombstone that still hides
+                    // one; a read-only table's files are left as they are
+                    if mgr.is_restricted() {
                         return false;
                     }
                     // Only count sub-target volumes toward threshold.
@@ -9487,8 +9572,9 @@ impl MVCCEngine {
                 .iter()
                 .filter_map(|(table_name, store)| {
                     // An unavailable table's rows stay hot until it is repaired:
-                    // a seal would weigh its tombstones against loaded volumes only
-                    if store.is_cold_unavailable() {
+                    // a seal would weigh its tombstones against loaded volumes
+                    // only. A read-only table takes no volume
+                    if store.is_cold_restricted() {
                         return None;
                     }
                     let row_count = store.committed_row_count();
@@ -11710,6 +11796,11 @@ impl TransactionEngineOperations for EngineOperations {
     fn rename_table(&self, old_name: &str, new_name: &str) -> Result<()> {
         let old_name_lower = old_name.to_lowercase();
         let new_name_lower = new_name.to_lowercase();
+        check_name_changeable(
+            &self.schemas().read(),
+            &self.segment_managers.read(),
+            &old_name_lower,
+        )?;
 
         // A table with an id keeps its files where they are
         let by_id = (self.segment_managers.read().get(&old_name_lower))

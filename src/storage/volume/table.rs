@@ -5961,6 +5961,7 @@ impl Table for SegmentedTable {
     // =========================================================================
 
     fn insert_with_id(&mut self, row: Row) -> Result<(i64, Row)> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
@@ -5978,6 +5979,7 @@ impl Table for SegmentedTable {
     }
 
     fn insert_discard(&mut self, row: Row) -> Result<i64> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let (_read, _seal_guard, _) = Self::fence_after_cold_check(
             &self.segment_mgr,
@@ -5996,6 +5998,7 @@ impl Table for SegmentedTable {
     }
 
     fn insert_batch(&mut self, rows: Vec<Row>) -> Result<()> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
@@ -6032,6 +6035,7 @@ impl Table for SegmentedTable {
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
         deadline: Deadline,
     ) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
@@ -6087,6 +6091,7 @@ impl Table for SegmentedTable {
         row_ids: &[i64],
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
     ) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
@@ -6094,6 +6099,7 @@ impl Table for SegmentedTable {
     }
 
     fn delete_by_row_ids(&mut self, row_ids: &[i64]) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let mgr = Arc::clone(&self.segment_mgr);
         // The sealed rows the ids name are read outside the fence
@@ -6119,6 +6125,7 @@ impl Table for SegmentedTable {
         changed: &mut Vec<(i64, Row, VersionMark)>,
         deadline: Deadline,
     ) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let mgr = Arc::clone(&self.segment_mgr);
         let handed = changed.len();
@@ -6216,6 +6223,7 @@ impl Table for SegmentedTable {
         where_expr: Option<&dyn Expression>,
         deadline: Deadline,
     ) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         // A bare `pk = k`, or a bare key IN list, names its rows: the hot half
         // keeps the predicate and the cold half resolves the ids instead of
@@ -6239,6 +6247,7 @@ impl Table for SegmentedTable {
     }
 
     fn truncate(&mut self) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let _seal_guard = self.segment_mgr.acquire_seal_read();
         // The hot rows leave after the segment set is cleared, and a reader

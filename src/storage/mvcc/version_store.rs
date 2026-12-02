@@ -1934,6 +1934,9 @@ pub struct VersionStore {
     /// Whether the open left one of the table's listed volumes unloaded; the
     /// reads that take no table handle check it here, beside the hot rows
     cold_unavailable: AtomicBool,
+    /// Whether the open left the table read-only, for the passes that walk
+    /// the stores
+    cold_read_only: AtomicBool,
     /// Auto-increment counter for tables without explicit PK
     auto_increment_counter: AtomicI64,
     /// Open transactions that may hold rows not yet published here, with
@@ -2180,6 +2183,7 @@ impl VersionStore {
             indexes: RwLock::new(KeyMap::default()),
             closed: AtomicBool::new(false),
             cold_unavailable: AtomicBool::new(false),
+            cold_read_only: AtomicBool::new(false),
             auto_increment_counter: AtomicI64::new(0),
             inserters: AtomicUsize::new(0),
             lowering: parking_lot::Mutex::new(()),
@@ -2227,6 +2231,7 @@ impl VersionStore {
             indexes: RwLock::new(KeyMap::default()),
             closed: AtomicBool::new(false),
             cold_unavailable: AtomicBool::new(false),
+            cold_read_only: AtomicBool::new(false),
             auto_increment_counter: AtomicI64::new(0),
             inserters: AtomicUsize::new(0),
             lowering: parking_lot::Mutex::new(()),
@@ -6733,6 +6738,18 @@ impl VersionStore {
     #[inline]
     pub(crate) fn is_cold_unavailable(&self) -> bool {
         self.cold_unavailable.load(Ordering::Acquire)
+    }
+
+    /// Marks the table read-only for the rest of the process
+    pub(crate) fn mark_cold_read_only(&self) {
+        self.cold_read_only.store(true, Ordering::Release);
+    }
+
+    /// Whether the open left the table unavailable or read-only: its hot
+    /// rows stay as the log gave them, unsealed
+    #[inline]
+    pub(crate) fn is_cold_restricted(&self) -> bool {
+        self.is_cold_unavailable() || self.cold_read_only.load(Ordering::Acquire)
     }
 
     // =========================================================================

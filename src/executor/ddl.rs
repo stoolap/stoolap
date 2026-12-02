@@ -854,6 +854,7 @@ impl Executor {
         if !self.engine.table_exists(table_name)? {
             return Err(Error::TableNotFound(table_name.to_string()));
         }
+        self.engine.check_table_writable(table_name)?;
 
         // Check if index already exists, under any spelling of its name
         if self
@@ -1119,6 +1120,7 @@ impl Executor {
             }
             return Err(Error::TableNotFound(table_name));
         }
+        self.engine.check_table_writable(&table_name)?;
 
         // The index the name refers to, by its stored name
         let Some(index_name) = self

@@ -162,7 +162,7 @@ fn takes_volume_load(schema: &Schema, store: &VersionStore) -> bool {
     schema.cluster_key.is_empty()
         && schema.foreign_keys.is_empty()
         && schema.pk_column_index().is_some()
-        && !store.is_cold_unavailable()
+        && !store.is_cold_restricted()
         && store.get_unique_non_pk_index_columns().is_empty()
         && !(store.get_all_indexes().iter()).any(|index| index.index_type() == IndexType::Hnsw)
 }

@@ -47,6 +47,23 @@ thread_local! {
     static AS_OF_HOT_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
+thread_local! {
+    static READ_ONLY_AT_OPEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The next database this thread opens leaves `tables` read-only
+pub fn read_only_at_next_open(tables: &[&str]) {
+    READ_ONLY_AT_OPEN.with(|slot| {
+        *slot.borrow_mut() = tables.iter().map(|table| table.to_lowercase()).collect();
+    });
+}
+
+pub(crate) fn read_only_at_open() -> Vec<(String, String)> {
+    let tables = READ_ONLY_AT_OPEN.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    let reason = || "a failpoint left it so".to_string();
+    tables.into_iter().map(|table| (table, reason())).collect()
+}
+
 /// Run once on this thread when its next read AS OF of a table with
 /// volumes has read the hot rows and not yet the volumes
 pub fn after_as_of_hot_read(hook: impl FnOnce() + 'static) {

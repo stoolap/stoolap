@@ -47,6 +47,9 @@ impl Executor {
         ctx: &ExecutionContext,
     ) -> Result<Box<dyn QueryResult>> {
         let deadline = ctx.deadline_of_call();
+        if let Some(ref table_name) = stmt.table_name {
+            self.engine.check_table_not_read_only(table_name)?;
+        }
         // Ensure system tables exist
         self.ensure_stats_tables_exist()?;
 
@@ -60,7 +63,7 @@ impl Executor {
             let all_tables = tx.list_tables()?;
             all_tables
                 .into_iter()
-                .filter(|name| !is_stats_table(name))
+                .filter(|name| !is_stats_table(name) && !self.engine.table_is_restricted(name))
                 .collect()
         };
 
