@@ -4229,29 +4229,34 @@ enum SchemaEvent<'a> {
     Dropped(&'a str),
 }
 
-/// The schema changes made after `volume_schema_version`, newest first,
-/// or None when a rename carries no version marker (recorded before the
-/// markers existed), in which case the history has no order to walk
-fn schema_events_since<'a>(
+/// A rename recorded before renames carried a version marker
+type UnorderedRename<'a> = (&'a str, &'a str);
+
+/// The schema changes made after `volume_schema_version` that carry a
+/// version, newest first, and the renames that carry none, as recorded
+fn schema_history<'a>(
     volume_schema_version: u64,
     dropped_columns: &'a [(crate::common::SmartString, u64)],
     column_renames: &'a [(crate::common::SmartString, crate::common::SmartString)],
-) -> Option<Vec<(u64, usize, SchemaEvent<'a>)>> {
+) -> (Vec<(u64, usize, SchemaEvent<'a>)>, Vec<UnorderedRename<'a>>) {
     let mut events = Vec::new();
+    let mut unordered = Vec::new();
     for (ordinal, (old, new)) in column_renames.iter().enumerate() {
         let marker = rename_marker(ordinal);
-        let (_, version) = dropped_columns
+        let version = dropped_columns
             .iter()
-            .find(|(name, _)| name.as_str() == marker)?;
-        if *version > volume_schema_version {
-            events.push((
+            .find(|(name, _)| name.as_str() == marker);
+        match version {
+            None => unordered.push((old.as_str(), new.as_str())),
+            Some((_, version)) if *version > volume_schema_version => events.push((
                 *version,
                 ordinal,
                 SchemaEvent::Renamed {
                     old: old.as_str(),
                     new: new.as_str(),
                 },
-            ));
+            )),
+            Some(_) => {}
         }
     }
     for (order, (name, version)) in dropped_columns.iter().enumerate() {
@@ -4260,20 +4265,26 @@ fn schema_events_since<'a>(
         }
     }
     events.sort_by_key(|event| std::cmp::Reverse((event.0, event.1)));
-    Some(events)
+    (events, unordered)
 }
 
-/// The volume column a schema column stands for, or None when the
-/// column's identity began after the seal (a drop ended the identity that
-/// carried the name, or the name never reached the volume). The name is
-/// walked back through the changes since the seal, newest first: a rename
-/// into the name takes the name it had before, a drop of the name ends
-/// the walk
-fn source_before_changes<'a>(
-    name_now: &'a str,
-    events: &[(u64, usize, SchemaEvent<'a>)],
-    volume: &FrozenVolume,
-) -> Option<usize> {
+/// The schema changes made after `volume_schema_version`, newest first,
+/// or None when a rename carries no version marker (recorded before the
+/// markers existed), in which case the history has no order to walk
+fn schema_events_since<'a>(
+    volume_schema_version: u64,
+    dropped_columns: &'a [(crate::common::SmartString, u64)],
+    column_renames: &'a [(crate::common::SmartString, crate::common::SmartString)],
+) -> Option<Vec<(u64, usize, SchemaEvent<'a>)>> {
+    let (events, unordered) =
+        schema_history(volume_schema_version, dropped_columns, column_renames);
+    unordered.is_empty().then_some(events)
+}
+
+/// The name a column had before `events`, walked newest first: a rename
+/// into the name takes the name it had before, and a drop of the name
+/// ends the identity that carried it, which gives None
+fn name_before<'a>(name_now: &'a str, events: &[(u64, usize, SchemaEvent<'a>)]) -> Option<&'a str> {
     let mut name = name_now;
     for (_, _, event) in events {
         match event {
@@ -4282,42 +4293,46 @@ fn source_before_changes<'a>(
             _ => {}
         }
     }
-    volume.column_index(name)
+    Some(name)
 }
 
-/// The resolution used before renames carried a version: one rename
-/// record back, the renamed column's old slot taking precedence over a
-/// column that reuses the name, then the name itself, then each rename
-/// before that, newest first, until the volume holds the name. A name
-/// dropped at or after the seal resolves to nothing
-fn source_without_order(
-    name_now: &str,
-    volume_schema_version: u64,
-    dropped_columns: &[(crate::common::SmartString, u64)],
-    column_renames: &[(crate::common::SmartString, crate::common::SmartString)],
+/// The volume column a schema column stands for, or None when the
+/// column's identity began after the seal (a drop ended the identity that
+/// carried the name, or the name never reached the volume). The name is
+/// walked back through the changes since the seal
+fn source_before_changes<'a>(
+    name_now: &'a str,
+    events: &[(u64, usize, SchemaEvent<'a>)],
     volume: &FrozenVolume,
 ) -> Option<usize> {
+    name_before(name_now, events).and_then(|name| volume.column_index(name))
+}
+
+/// The resolution for a table with renames that carry no version. The
+/// changes that carry one are walked back first, as they came later. Of
+/// the rest, one rename record back is tried, the renamed column's old
+/// slot taking precedence over a column that reuses the name, then the
+/// name itself. A name dropped at or after the seal resolves to nothing
+fn source_without_order<'a>(
+    name_now: &'a str,
+    events: &[(u64, usize, SchemaEvent<'a>)],
+    unordered: &[UnorderedRename<'a>],
+    volume_schema_version: u64,
+    dropped_columns: &[(crate::common::SmartString, u64)],
+    volume: &FrozenVolume,
+) -> Option<usize> {
+    let name = name_before(name_now, events)?;
     let was_dropped = dropped_columns
         .iter()
-        .any(|(d, drop_ver)| d.as_str() == name_now && volume_schema_version <= *drop_ver);
+        .any(|(d, drop_ver)| eq_names(d.as_str(), name) && volume_schema_version <= *drop_ver);
     if was_dropped {
         return None;
     }
-    column_renames
+    unordered
         .iter()
-        .find(|(_, new)| new.as_str() == name_now)
-        .and_then(|(old, _)| volume.column_index(old.as_str()))
-        .or_else(|| volume.column_index(name_now))
-        .or_else(|| {
-            let mut name = name_now;
-            column_renames.iter().rev().find_map(|(old, new)| {
-                if new.as_str() != name {
-                    return None;
-                }
-                name = old.as_str();
-                volume.column_index(name)
-            })
-        })
+        .find(|(_, new)| eq_names(new, name))
+        .and_then(|(old, _)| volume.column_index(old))
+        .or_else(|| volume.column_index(name))
 }
 
 /// Compute column mapping from current schema to a frozen volume.
@@ -4446,16 +4461,18 @@ fn column_mapping(
     // RENAME a→b then ADD COLUMN a, both "b" via rename and "a" via direct
     // match would hit the same old physical column without this guard).
     let mut used_vol_indices = smallvec::SmallVec::<[usize; 16]>::new();
-    let events = schema_events_since(volume_schema_version, dropped_columns, column_renames);
+    let (events, unordered) =
+        schema_history(volume_schema_version, dropped_columns, column_renames);
 
     for (pos, col) in schema.columns.iter().enumerate() {
-        let vol_idx = match &events {
-            Some(events) => source_before_changes(&col.name_lower, events, volume),
-            None => source_without_order(
+        let vol_idx = match unordered.is_empty() {
+            true => source_before_changes(&col.name_lower, &events, volume),
+            false => source_without_order(
                 &col.name_lower,
+                &events,
+                &unordered,
                 volume_schema_version,
                 dropped_columns,
-                column_renames,
                 volume,
             ),
         };

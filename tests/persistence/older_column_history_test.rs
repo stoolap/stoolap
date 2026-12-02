@@ -90,3 +90,61 @@ fn a_column_renamed_again_keeps_the_values_a_volume_of_v0_4_0_holds() {
     let db = Database::open(&dsn).unwrap();
     assert_eq!(rows(&db, read), written, "after a reopen");
 }
+
+/// Runs `statements` on the fixture and holds `read` to `expected`: at
+/// once, after a checkpoint and after a reopen
+fn reads_after(statements: &[&str], read: &str, expected: (i64, Option<String>, Option<i64>)) {
+    let dir = tempfile::tempdir().unwrap();
+    fixture("renamed_by_v0_4_0", dir.path());
+    let dsn = format!(
+        "file://{}?checkpoint_interval=3600&compact_threshold=1",
+        dir.path().display()
+    );
+    let expected = [expected];
+    let db = Database::open(&dsn).unwrap();
+    for sql in statements {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(rows(&db, read), expected, "{statements:?}");
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    assert_eq!(rows(&db, read), expected, "{statements:?}, checkpointed");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(rows(&db, read), expected, "{statements:?}, reopened");
+}
+
+#[test]
+fn a_column_added_under_a_dropped_name_and_renamed_reads_its_own_default() {
+    reads_after(
+        &[
+            "ALTER TABLE t DROP COLUMN y",
+            "ALTER TABLE t ADD COLUMN y INTEGER DEFAULT 9",
+            "ALTER TABLE t RENAME COLUMN y TO z",
+        ],
+        "SELECT id, NULL, z FROM t",
+        (1, None, Some(9)),
+    );
+}
+
+#[test]
+fn a_column_renamed_under_another_spelling_keeps_its_values() {
+    reads_after(
+        &["ALTER TABLE t RENAME COLUMN \"Y\" TO z"],
+        "SELECT id, NULL, z FROM t",
+        (1, None, Some(5)),
+    );
+}
+
+#[test]
+fn a_column_renamed_through_a_name_another_column_had_keeps_its_own_values() {
+    reads_after(
+        &[
+            "ALTER TABLE u RENAME COLUMN a TO x",
+            "ALTER TABLE u RENAME COLUMN x TO p",
+            "ALTER TABLE u RENAME COLUMN p TO q",
+        ],
+        "SELECT q, NULL, y FROM u",
+        (11, None, Some(22)),
+    );
+}

@@ -21,6 +21,10 @@ fn main() {
         "PRAGMA CHECKPOINT",
         "ALTER TABLE t RENAME COLUMN a TO b",
         "ALTER TABLE t RENAME COLUMN x TO y",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, x INTEGER)",
+        "INSERT INTO u VALUES (1, 11, 22)",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE u RENAME COLUMN x TO y",
         "PRAGMA CHECKPOINT",
     ] {
         db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
