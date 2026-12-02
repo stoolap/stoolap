@@ -2058,9 +2058,11 @@ pub struct SegmentManager {
     /// definition; never taken back, so work prepared before one never
     /// publishes after it
     definition_epoch: std::sync::atomic::AtomicU64,
-    /// The table's id, naming its directory; unset for a table created
-    /// before ids, whose directory is named after it, until `adopt_id`
+    /// The table's id; unset for a table created before ids until `take_id`
     table_id: std::sync::OnceLock<TableId>,
+    /// The table has its id and its files still lie in the directory named
+    /// after it: the log may not restate the table with the id yet
+    awaits_move: std::sync::atomic::AtomicBool,
 }
 
 impl SegmentManager {
@@ -2099,6 +2101,7 @@ impl SegmentManager {
             cleanups_done: std::sync::atomic::AtomicU64::new(0),
             shortcut_trusted: std::sync::atomic::AtomicBool::new(true),
             table_id: std::sync::OnceLock::new(),
+            awaits_move: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2154,6 +2157,7 @@ impl SegmentManager {
             cleanups_done: std::sync::atomic::AtomicU64::new(0),
             shortcut_trusted: std::sync::atomic::AtomicBool::new(trusted),
             table_id,
+            awaits_move: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2564,9 +2568,9 @@ impl SegmentManager {
     }
 
     /// The table's directory under `volume_dir`: its id's, or `table_name`'s
-    /// for a table created before ids
+    /// for a table created before ids and for one that awaits its move
     fn dir_in(&self, volume_dir: &Path, table_name: &str) -> PathBuf {
-        match self.table_id() {
+        match self.table_id().filter(|_| !self.awaits_move()) {
             Some(id) => volume_dir.join(id.to_string()),
             None => volume_dir.join(table_name),
         }
@@ -3806,18 +3810,39 @@ impl SegmentManager {
         Ok(())
     }
 
-    /// Gives a table created before ids the id `id`: the manifest takes it
-    /// in the directory named after the table, then that directory moves to
-    /// the id's under the reload lock, every holder of a file with it. A
-    /// stop between the two is finished by `finish_adoption` at the next open
-    pub fn adopt_id(&self, id: TableId) -> Result<()> {
-        let (Some(volume_dir), Some(old_dir)) = (self.volume_dir.as_ref(), self.table_dir()) else {
-            return Ok(());
-        };
+    /// Whether the table has its id while its files lie under its name
+    pub fn awaits_move(&self) -> bool {
+        self.awaits_move.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Notes that this manager was loaded from the directory named after
+    /// its table though its manifest carries an id: `take_id` stopped there
+    pub fn loaded_under_name(&self) {
+        self.awaits_move
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Gives a table created before ids the id `id`, written into its
+    /// manifest where it lies. The directory moves by `move_to_id_directory`,
+    /// once the log restates the table with the id
+    pub fn take_id(&self, id: TableId) -> Result<()> {
+        self.loaded_under_name();
         self.manifest.write().table_id = Some(id);
+        let _ = self.table_id.set(id);
         self.persist_manifest_only()?;
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::adoption_manifest_written();
+        Ok(())
+    }
+
+    /// Moves the directory named after the table to its id's, under the
+    /// reload lock, every holder of a file with it
+    pub fn move_to_id_directory(&self) -> Result<()> {
+        let (Some(volume_dir), Some(old_dir), Some(id)) =
+            (self.volume_dir.as_ref(), self.table_dir(), self.table_id())
+        else {
+            return Ok(());
+        };
         let new_dir = volume_dir.join(id.to_string());
         let _reload = self.reloading.lock();
         super::writer::VolumeFile::relocate(&old_dir, &new_dir, || {
@@ -3832,20 +3857,11 @@ impl SegmentManager {
                 e
             ))
         })?;
-        let _ = self.table_id.set(id);
+        self.awaits_move
+            .store(false, std::sync::atomic::Ordering::Release);
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::adoption_directory_moved();
         Ok(())
-    }
-
-    /// Moves `from`, the directory named after the table in which a stopped
-    /// `adopt_id` left this manager's manifest, to the id's
-    pub fn finish_adoption(&self, from: &Path) -> std::io::Result<()> {
-        let (Some(volume_dir), Some(to)) = (self.volume_dir.as_ref(), self.table_dir()) else {
-            return Ok(());
-        };
-        std::fs::rename(from, &to)?;
-        sync_dir(volume_dir)
     }
 
     /// Add tombstone row_ids with their commit_seq (when the tombstone was created).

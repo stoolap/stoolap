@@ -1,4 +1,4 @@
-// Writes the fixtures of releases v0.4.0, v0.4.2 and v0.5.1: a01 (closed) and a02_committed (killed after a commit).
+// Writes the fixtures of releases v0.4.0, v0.4.2 and v0.5.1: a01 (closed), a02_committed (killed after a commit), copied_twice and empty (one empty table, closed).
 use stoolap::Database;
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -18,6 +18,13 @@ fn main() {
     let open = format!("{out}/{case}.open");
     let db = Database::open(&format!("file://{open}?checkpoint_interval=3600")).unwrap();
     let run = |sqls: &[&str]| for sql in sqls { db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}")); };
+    if case == "empty" {
+        run(&["CREATE TABLE e (id INTEGER PRIMARY KEY, n INTEGER)"]);
+        db.close().unwrap();
+        copy_dir(open.as_ref(), format!("{out}/{case}").as_ref());
+        std::fs::remove_dir_all(&open).unwrap();
+        return;
+    }
     run(&[
         "CREATE TABLE s (id INTEGER PRIMARY KEY, n INTEGER)",
         "INSERT INTO s SELECT value, value FROM generate_series(1, 100)",
@@ -43,6 +50,11 @@ fn main() {
             run(&["PRAGMA CHECKPOINT", "BEGIN", "INSERT INTO s VALUES (101, 101)"]);
             copy_dir(open.as_ref(), image.as_ref());
             let _ = db.execute("ROLLBACK", ());
+            db.close().unwrap();
+        }
+        "copied_twice" => {
+            // Stopped by a debugger once the second checkpoint wrote its catalog copy
+            run(&["PRAGMA CHECKPOINT", "PRAGMA CHECKPOINT"]);
             db.close().unwrap();
         }
         other => panic!("unknown case {other}"),

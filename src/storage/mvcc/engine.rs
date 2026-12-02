@@ -172,9 +172,6 @@ struct ReplayLog {
     /// The ids CreateTable records carried whose manifest the open did not
     /// find, though the table's files are made with it before its record
     lost: KeySet<crate::storage::volume::manifest::TableId>,
-    /// Whether a table took the files of an id no record before it carried:
-    /// one moved to its id's directory, which the log does not restate yet
-    adopted: bool,
 }
 
 /// A table's name as a log record spells it, its store and its segment manager
@@ -1752,7 +1749,7 @@ impl MVCCEngine {
 
             // Replay WAL entries after the checkpoint/snapshot LSN
             // A log of catalog records only adds nothing the files lack
-            let (settled, adopted) = self.replay_wal(replay_from_lsn, log)?;
+            let settled = self.replay_wal(replay_from_lsn, log)?;
             if settled && !has_legacy_snapshots {
                 let counters = (self.version_stores.read().values())
                     .map(|store| (Arc::downgrade(store), store.get_auto_increment_counter()))
@@ -1829,13 +1826,14 @@ impl MVCCEngine {
             }
 
             // Tables from before ids take ids when the files hold every
-            // row, and the log restates them before any statement runs
-            let moved = settled
+            // row; their directories move once the log restates them
+            let assigned = settled
                 && !has_legacy_snapshots
-                && self.move_older_tables_to_ids(replay_from_lsn)?;
-            if moved || adopted {
+                && self.give_older_tables_ids(pm, replay_from_lsn)?;
+            let awaiting = (self.segment_managers.read().values()).any(|mgr| mgr.awaits_move());
+            if assigned || awaiting {
                 self.loading_from_disk.store(false, Ordering::Release);
-                self.record_adopted_ids(replay_from_lsn)?;
+                self.move_tables_to_id_directories(replay_from_lsn)?;
                 self.loading_from_disk.store(true, Ordering::Release);
             }
 
@@ -2509,13 +2507,12 @@ impl MVCCEngine {
     /// - Phase 2: Apply only entries from committed transactions
     ///
     /// This guarantees that after a crash, only committed transactions are visible.
-    /// Returns whether the log held catalog records only, none left unapplied,
-    /// and whether a table took an id's files with no record of the id before.
+    /// Returns whether the log held catalog records only, none left unapplied.
     /// `log` holds the managers the open loaded from directories of table ids
-    fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<(bool, bool)> {
+    fn replay_wal(&self, from_lsn: u64, mut log: ReplayLog) -> Result<bool> {
         let pm = match self.persistence.as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok((false, false)),
+            _ => return Ok(false),
         };
 
         // Use two-phase recovery for crash consistency
@@ -2524,28 +2521,6 @@ impl MVCCEngine {
 
         match result {
             Ok(info) => {
-                let settled = !log.changed && info.skipped_entries == 0;
-                // A table whose directory moved to its id's before a record carried the id
-                let bare: Vec<String> = if settled {
-                    let stores = self.version_stores.read();
-                    let mgrs = self.segment_managers.read();
-                    (stores
-                        .keys()
-                        .filter(|name| !mgrs.contains_key(name.as_str())))
-                    .cloned()
-                    .collect()
-                } else {
-                    Vec::new()
-                };
-                for name in bare {
-                    let mut ids = (log.unclaimed.iter())
-                        .filter(|(_, mgr)| mgr.table_name().as_str() == name)
-                        .map(|(id, _)| *id);
-                    if let (Some(id), None) = (ids.next(), ids.next()) {
-                        self.claim_table_files(&mut log, &name, id);
-                        log.adopted = true;
-                    }
-                }
                 if let Some((lsn, old, new, e)) = log.failed_renames.into_iter().next() {
                     return Err(Error::internal(format!(
                         "cannot replay the rename of table '{}' to '{}' at LSN {}: {} \
@@ -2606,7 +2581,7 @@ impl MVCCEngine {
                 // This is O(N + M) instead of O(N * M) when populating each index separately
                 self.populate_all_indexes();
 
-                Ok((settled, log.adopted))
+                Ok(!log.changed && info.skipped_entries == 0)
             }
             Err(e) => Err(e),
         }
@@ -2870,14 +2845,11 @@ impl MVCCEngine {
                 log.settle_renames_to(&table_name);
                 // A table that has a store is a checkpoint's catalog copy: its rows stay
                 if let Ok(store) = self.get_version_store(&table_name) {
-                    let held = (self.segment_managers.read().get(&table_name))
-                        .and_then(|mgr| mgr.table_id());
-                    let bare = !self.segment_managers.read().contains_key(&table_name);
-                    // A table moved to its id's directory, restated with the id
-                    if let (true, Some(table_id)) = (bare, table_id) {
-                        self.claim_table_files(log, &table_name, table_id);
-                        log.adopted = true;
-                    } else if held != table_id {
+                    let mgr = self.segment_managers.read().get(&table_name).cloned();
+                    let held = mgr.as_ref().and_then(|mgr| mgr.table_id());
+                    // A record from before the table took its id, its files not yet moved
+                    let older = table_id.is_none() && mgr.is_some_and(|mgr| mgr.awaits_move());
+                    if held != table_id && !older {
                         let id = |id: Option<crate::storage::volume::manifest::TableId>| {
                             id.map_or("none".to_string(), |id| id.to_string())
                         };
@@ -3204,6 +3176,12 @@ impl MVCCEngine {
         table_name: &str,
         table_id: crate::storage::volume::manifest::TableId,
     ) {
+        // A table that took this id and awaits its move has its files under its name
+        if (self.segment_managers.read().get(table_name))
+            .is_some_and(|mgr| mgr.table_id() == Some(table_id))
+        {
+            return;
+        }
         let mgr = log.unclaimed.remove(&table_id).unwrap_or_else(|| {
             log.lost.insert(table_id);
             let vol_dir = (self.persistence.as_ref().as_ref()).map(|pm| pm.path().join("volumes"));
@@ -4889,11 +4867,11 @@ impl MVCCEngine {
                     any_loaded = true;
                     // The replay of the record that created it names its table
                     if let Some(table_id) = mgr.table_id() {
-                        // A move to the id's directory that stopped at the manifest is finished
-                        if *entry.file_name() != *table_id.to_string()
-                            && (mgr.table_name().as_str() != table_name
-                                || mgr.finish_adoption(&entry.path()).is_err())
-                        {
+                        if *entry.file_name() == *table_id.to_string() {
+                            unclaimed.insert(table_id, Arc::new(mgr));
+                            continue;
+                        }
+                        if mgr.table_name().as_str() != table_name {
                             return Err(Error::internal(format!(
                                 "the manifest in volume directory '{}' is of table id {} \
                                  (refusing to open with a misplaced table)",
@@ -4901,8 +4879,8 @@ impl MVCCEngine {
                                 table_id
                             )));
                         }
-                        unclaimed.insert(table_id, Arc::new(mgr));
-                        continue;
+                        // The table took the id and its directory has not moved yet
+                        mgr.loaded_under_name();
                     }
                     // A rename moves the directory before its manifest is
                     // written again: the directory holds the table's name,
@@ -7538,19 +7516,20 @@ impl MVCCEngine {
             .any(|mgr| mgr.has_incomplete_change())
     }
 
-    /// Gives every table created before ids an id and moves its directory
-    /// to the id's, when the log may be cut and each one's manifest holds
-    /// the boundary `from_lsn` the open replayed from; whether any moved.
-    /// A directory no table names stays, and stops the move when it lists a volume
-    fn move_older_tables_to_ids(&self, from_lsn: u64) -> Result<bool> {
-        if from_lsn == 0 || !self.may_cut() {
+    /// Gives every table created before ids an id, written into its manifest
+    /// where it lies, when the log may be cut and each one's manifest holds
+    /// the boundary `from_lsn` the open replayed from; whether any took one.
+    /// A directory that lists a volume and has no table, or has a table and
+    /// no manifest, leaves every table as it is
+    fn give_older_tables_ids(&self, pm: &PersistenceManager, from_lsn: u64) -> Result<bool> {
+        if !self.may_cut() {
             return Ok(false);
         }
         let _ddl = self.ddl_guard();
-        let (mut older, bare) = {
+        let mut older: Vec<String> = Vec::new();
+        {
             let stores = self.version_stores.read();
             let mgrs = self.segment_managers.read();
-            let mut older = Vec::new();
             for (name, mgr) in mgrs.iter().filter(|(_, mgr)| mgr.table_id().is_none()) {
                 if !stores.contains_key(name.as_str()) {
                     if !mgr.manifest().segments.is_empty() {
@@ -7558,44 +7537,57 @@ impl MVCCEngine {
                     }
                     continue;
                 }
-                if mgr.table_name().as_str() != name || mgr.manifest().checkpoint_lsn != from_lsn {
+                if from_lsn == 0
+                    || mgr.table_name().as_str() != name
+                    || mgr.manifest().checkpoint_lsn != from_lsn
+                {
                     return Ok(false);
                 }
-                older.push((name.clone(), Arc::clone(mgr)));
+                older.push(name.clone());
             }
-            let bare: Vec<String> = (stores.keys())
+            let volumes = pm.path().join("volumes");
+            for name in stores
+                .keys()
                 .filter(|name| !mgrs.contains_key(name.as_str()))
-                .cloned()
-                .collect();
-            (older, bare)
-        };
-        older.sort_by(|a, b| a.0.cmp(&b.0));
-        for (_, mgr) in &older {
-            mgr.adopt_id(crate::storage::volume::manifest::TableId::generate())?;
-        }
-        for name in &bare {
-            if let Some(mgr) = create_table_files(&self.persistence, name)? {
-                self.segment_managers.write().insert(name.clone(), mgr);
+            {
+                if volumes.join(name).exists() {
+                    return Ok(false);
+                }
+                older.push(name.clone());
             }
         }
-        Ok(!older.is_empty() || !bare.is_empty())
+        older.sort();
+        for name in &older {
+            self.get_or_create_segment_manager(name)
+                .take_id(crate::storage::volume::manifest::TableId::generate())?;
+        }
+        Ok(!older.is_empty())
     }
 
-    /// Checkpoints so that the log restates every table with its id, and
-    /// fails unless the boundary passed `from_lsn`: the records up to it
-    /// name the tables moved to id directories without their ids
-    fn record_adopted_ids(&self, from_lsn: u64) -> Result<()> {
+    /// Checkpoints so that the log restates every table with its id, fails
+    /// unless the boundary passed `from_lsn`, the records up to which may
+    /// name a table without its id, then moves each directory that awaits it
+    fn move_tables_to_id_directories(&self, from_lsn: u64) -> Result<()> {
         self.checkpoint_cycle_inner(true)?;
+        let mut awaiting: Vec<_> = (self.segment_managers.read().values())
+            .filter(|mgr| mgr.awaits_move())
+            .cloned()
+            .collect();
         let cut = (self.segment_managers.read().values())
             .map(|mgr| mgr.manifest().checkpoint_lsn)
             .min();
-        if cut.is_some_and(|cut| cut > from_lsn) {
-            return Ok(());
+        if !cut.is_some_and(|cut| cut > from_lsn) {
+            return Err(Error::internal(
+                "cannot record the ids of the tables that took one: the checkpoint did \
+                 not cut the log (the next open tries again)",
+            ));
         }
-        Err(Error::internal(
-            "cannot record the ids of the tables moved to id directories: the checkpoint \
-             did not cut the log (the next open tries again)",
-        ))
+        awaiting.sort_by_key(|mgr| mgr.table_name());
+        let _ddl = self.ddl_guard();
+        for mgr in &awaiting {
+            mgr.move_to_id_directory()?;
+        }
+        Ok(())
     }
 
     /// Run compaction synchronously under the compaction_running flag.
