@@ -45,3 +45,56 @@ fn a_database_whose_wal_cannot_start_does_not_open() {
     assert_eq!(count, 1);
     db.close().unwrap();
 }
+
+fn engine_config(dir: &std::path::Path) -> stoolap::storage::config::Config {
+    let mut config = stoolap::storage::config::Config::with_path(dir.to_str().unwrap());
+    config.cleanup.enabled = false;
+    config.persistence.checkpoint_interval = 3600;
+    config
+}
+
+fn table_t_with_a_volume(dir: &std::path::Path) {
+    let db = Database::open(&format!("file://{}", dir.display())).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn an_engine_whose_lock_another_holder_had_opens_once_it_is_free() {
+    use stoolap::storage::traits::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    table_t_with_a_volume(dir.path());
+    let holder = stoolap::storage::mvcc::file_lock::FileLock::acquire(dir.path()).unwrap();
+    let engine = stoolap::storage::mvcc::MVCCEngine::new(engine_config(dir.path()));
+    assert!(engine.open_engine().is_err(), "the lock is held");
+    drop(holder);
+    engine.open_engine().unwrap();
+    let tx = engine.begin_transaction().unwrap();
+    assert!(tx.get_table("t").is_ok(), "the second open recovered t");
+    drop(tx);
+    engine.close_engine().unwrap();
+}
+
+#[test]
+fn an_engine_whose_open_failed_past_the_lock_fails_again_and_frees_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    table_t_with_a_volume(dir.path());
+    let table_dir = std::fs::read_dir(dir.path().join("volumes"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    std::fs::write(table_dir.join("manifest.bin"), b"damaged manifest").unwrap();
+    let engine = stoolap::storage::mvcc::MVCCEngine::new(engine_config(dir.path()));
+    let first = engine.open_engine().unwrap_err().to_string();
+    assert!(first.contains("failed to load manifest"), "{first}");
+    assert!(!engine.is_open());
+    let second = engine.open_engine().map_err(|e| e.to_string());
+    assert_eq!(second, Err(first), "a second open fails the same way");
+    assert!(
+        stoolap::storage::mvcc::file_lock::FileLock::acquire(dir.path()).is_ok(),
+        "the failed open let the lock go"
+    );
+}

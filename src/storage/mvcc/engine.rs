@@ -1419,6 +1419,9 @@ pub struct MVCCEngine {
     /// Why a file database's persistence could not start: the open fails
     /// with it rather than go on without the WAL
     persistence_error: Option<Error>,
+    /// Why an open failed after it took the database lock: the catalog may
+    /// be half loaded, so every later open fails with it
+    open_failure: Mutex<Option<Error>>,
     /// Flag to indicate we're loading from disk to avoid triggering redundant WAL writes
     /// (Arc-wrapped for safe sharing with transactions)
     loading_from_disk: Arc<AtomicBool>,
@@ -1720,6 +1723,7 @@ impl MVCCEngine {
             views: RwLock::new(KeyMap::default()),
             persistence: Arc::new(persistence),
             persistence_error,
+            open_failure: Mutex::new(None),
             loading_from_disk: Arc::new(AtomicBool::new(false)),
             replayed_leap_seconds: AtomicBool::new(false),
             file_lock: Mutex::new(None),
@@ -1766,6 +1770,9 @@ impl MVCCEngine {
         if let Some(error) = &self.persistence_error {
             return Err(error.clone());
         }
+        if let Some(error) = &*self.open_failure.lock() {
+            return Err(error.clone());
+        }
         // Use atomic swap to check and set open flag atomically
         if self.open.swap(true, Ordering::AcqRel) {
             return Ok(()); // Already open
@@ -1773,11 +1780,34 @@ impl MVCCEngine {
 
         // Acquire file lock for disk-based databases to prevent concurrent access
         if self.path != "memory://" {
-            let lock = FileLock::acquire(&self.path)?;
-            let mut file_lock = self.file_lock.lock();
-            *file_lock = Some(lock);
+            match FileLock::acquire(&self.path) {
+                Ok(lock) => *self.file_lock.lock() = Some(lock),
+                Err(e) => {
+                    self.open.store(false, Ordering::Release);
+                    return Err(e);
+                }
+            }
         }
 
+        let opened = self.recover_at_open();
+        if let Err(e) = &opened {
+            self.registry.stop_accepting_transactions();
+            self.loading_from_disk.store(false, Ordering::Release);
+            if let Some(ref pm) = *self.persistence
+                && pm.is_enabled()
+            {
+                // The open's own error is the one reported
+                let _ = pm.stop();
+            }
+            *self.file_lock.lock() = None;
+            *self.open_failure.lock() = Some(e.clone());
+            self.open.store(false, Ordering::Release);
+        }
+        opened
+    }
+
+    /// The open after the database lock: recovery from the files and the log
+    fn recover_at_open(&self) -> Result<()> {
         // Start accepting transactions
         self.registry.start_accepting_transactions();
 
