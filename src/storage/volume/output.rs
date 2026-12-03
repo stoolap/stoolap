@@ -644,7 +644,8 @@ impl VolumeFileWriter {
         drop(fed_blooms);
 
         let col_count = self.index.len();
-        let num_groups = self.index.first().map(Vec::len).unwrap_or(0);
+        // From the rows, as the group directory counts them: a volume may hold no column
+        let num_groups = meta.row_count.div_ceil(meta.group_rows);
         if self.index.iter().any(|col| col.len() != num_groups) {
             return Err(Error::internal(
                 "volume columns have different group counts",

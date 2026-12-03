@@ -19,7 +19,7 @@
 use super::retype::{rewrite_volume, Rewrite, Shared};
 use super::VersionStore;
 use crate::core::{Error, Result, Schema};
-use crate::storage::volume::io::{verify_volume_file, VolumeCheck};
+use crate::storage::volume::io::{read_volume_from_disk, verify_volume_file, VolumeCheck};
 use crate::storage::volume::manifest::SegmentManager;
 use crate::storage::volume::side_index::SideTarget;
 use crate::storage::volume::transfer::{Transfer, TypedSink, TRANSFER_BATCH_ROWS};
@@ -74,19 +74,23 @@ pub(super) fn pin_column_names(
     // From here the manager holds the outputs and the manifest may or may
     // not: a failure leaves the table unsettled, with both sets of files
     mgr.clear_column_history();
+    let replaced: Vec<u64> = outputs.iter().map(|output| output.source).collect();
+    let mut published = Vec::with_capacity(outputs.len());
+    let mut sides = Vec::with_capacity(outputs.len());
     let mut retired = Vec::with_capacity(outputs.len());
     for output in outputs {
-        mgr.replace_segments_atomic_multi(
-            vec![(output.id, output.volume, output.meta)],
-            &[output.source],
-            Some(&schema),
-            vec![output.side],
-        )
-        .map_err(PinFailure::Unsettled)?;
+        published.push((output.id, output.volume, output.meta));
+        sides.push(output.side);
         retired.push((output.source, output.source_volume, output.path));
+    }
+    if !published.is_empty() {
+        mgr.replace_segments_atomic_multi(published, &replaced, Some(&schema), sides)
+            .map_err(PinFailure::Unsettled)?;
     }
     mgr.invalidate_mappings(&schema)
         .map_err(PinFailure::Unsettled)?;
+    #[cfg(feature = "test-failpoints")]
+    crate::test_failpoints::pin_manifest_next();
     #[cfg(feature = "test-failpoints")]
     if crate::test_failpoints::PIN_MANIFEST_FAIL.load(Ordering::Acquire) {
         let failed = Error::internal("failpoint: manifest write failed");
@@ -101,7 +105,16 @@ pub(super) fn pin_column_names(
     Ok(true)
 }
 
-/// Every volume of `mgr` written again aside, none registered
+/// A volume that verified and read whole, with what a rewrite of it reads
+struct Source {
+    seg_id: u64,
+    volume: Arc<FrozenVolume>,
+    held: Held,
+    mapping: ColumnMapping,
+}
+
+/// Every volume of `mgr` written again aside in the manifest's order, none
+/// registered; no output is written until every source has read whole
 fn prepare(
     shared: &Shared<'_>,
     store: &VersionStore,
@@ -126,30 +139,45 @@ fn prepare(
         .collect();
     let indexes = store.side_index_defs();
     let snapshot = mgr.cold_snapshot();
-    let mut outputs: Vec<Rewrite> = Vec::with_capacity(snapshot.seg_ids.len());
-    for &seg_id in &snapshot.seg_ids {
+    let readable = |seg_id: u64| -> Result<Source> {
+        let unread = || Error::internal(format!("volume segment {seg_id} is not loaded"));
+        let segment = snapshot.segs.get(&seg_id).ok_or_else(unread)?;
+        let volume = mgr.ensure_volume(seg_id)?.ok_or_else(unread)?;
+        check_source(&volume, identities.get(&seg_id))?;
+        // The mapping every read of the volume goes through
+        let mapping = writer::compute_column_mapping_with_drops(
+            schema,
+            &volume,
+            &dropped,
+            segment.schema_version,
+            &renames,
+        )?;
+        let (held, mapping) = held_columns(schema, mapping);
+        reads_whole(&held.schema, &mapping, seg_id, &volume, |i| {
+            segment.is_dead(i)
+        })?;
+        Ok(Source {
+            seg_id,
+            volume,
+            held,
+            mapping,
+        })
+    };
+    let sources = (metas.iter())
+        .map(|meta| readable(meta.segment_id))
+        .collect::<Result<Vec<Source>>>()
+        .map_err(PinFailure::Unsettled)?;
+
+    // Every source read whole: what fails from here on is an output's
+    let mut outputs: Vec<Rewrite> = Vec::with_capacity(sources.len());
+    for source in sources {
         let written = (|| {
-            let unread = || Error::internal(format!("volume segment {seg_id} is not loaded"));
-            let segment =
-                (snapshot.segs.get(&seg_id)).ok_or_else(|| PinFailure::Unsettled(unread()))?;
-            let source = (mgr.ensure_volume(seg_id))
-                .and_then(|volume| volume.ok_or_else(unread))
-                .map_err(PinFailure::Unsettled)?;
-            check_source(&source, identities.get(&seg_id)).map_err(PinFailure::Unsettled)?;
-            // The mapping every read of the volume goes through
-            let mapping = writer::compute_column_mapping_with_drops(
-                schema,
-                &source,
-                &dropped,
-                segment.schema_version,
-                &renames,
-            )
-            .map_err(PinFailure::Unsettled)?;
-            let (held, mapping) = held_columns(schema, mapping);
-            let is_dead = |i: usize| segment.is_dead(i);
-            // Read whole first: what fails after it is the output's
-            reads_whole(&held.schema, &mapping, seg_id, &source, is_dead)
-                .map_err(PinFailure::Unsettled)?;
+            let Source {
+                seg_id,
+                volume,
+                held,
+                mapping,
+            } = source;
             let unique: Vec<Vec<usize>> = (unique.iter())
                 .filter_map(|set| set.iter().map(|&c| held.position_of(c)).collect())
                 .collect();
@@ -171,12 +199,13 @@ fn prepare(
                     "failpoint: volume write failed",
                 )));
             }
+            let segment = snapshot.segs.get(&seg_id);
             let output = rewrite_volume(
                 &dir,
                 &held.schema,
                 mapping,
-                (seg_id, &source),
-                is_dead,
+                (seg_id, &volume),
+                |i| segment.is_some_and(|segment| segment.is_dead(i)),
                 version,
                 metas.iter().find(|meta| meta.segment_id == seg_id),
                 &unique,
@@ -184,6 +213,11 @@ fn prepare(
                 pm.volume_compression(),
             )
             .map_err(PinFailure::OutputNotWritten)?;
+            // The file as the next open reads it, before it takes a source's place
+            if let Err(error) = read_volume_from_disk(&output.path) {
+                output.discard();
+                return Err(PinFailure::OutputNotWritten(error));
+            }
             // Read with no history, the output gives each column what it holds
             let read = writer::compute_column_mapping_with_drops(
                 schema,

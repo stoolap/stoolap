@@ -901,6 +901,59 @@ fn a_second_rename_after_the_open_keeps_the_row_s_time_and_its_compaction_publis
 
 #[cfg(feature = "test-failpoints")]
 #[test]
+fn a_batch_whose_time_no_table_stores_is_read_is_left_until_a_delete_applies() {
+    use std::{cell::Cell, rc::Rc};
+    use stoolap::test_failpoints as fp;
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}/db?checkpoint_interval=3600&compact_threshold=2",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO t VALUES (1, 'a')",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2024-01-01'",
+        "INSERT INTO t VALUES (2, 'b', '2024-02-02')",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO t VALUES (3, 'c', '2024-03-03')",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    fp::treat_default_time_as_unstored(&[1]);
+    let checkpoint = || {
+        let (read, published) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let (r, p) = (Rc::clone(&read), Rc::clone(&published));
+        fp::after_compaction_dedup(move |_| r.set(true));
+        fp::after_compaction_published(move || p.set(true));
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        (read.get(), published.get())
+    };
+    let mut seen = vec![checkpoint(), checkpoint()];
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    let _: i64 = reader.query_one("SELECT COUNT(*) FROM t", ()).unwrap();
+    db.execute("DELETE FROM t WHERE id = 1", ()).unwrap();
+    seen.push(checkpoint());
+    reader.execute("COMMIT", ()).unwrap();
+    seen.push(checkpoint());
+    fp::treat_default_time_as_unstored(&[]);
+    assert_eq!(
+        seen,
+        [(true, false), (true, false), (true, false), (true, true)],
+        "(batch read, compaction published) at each checkpoint"
+    );
+    assert_eq!(
+        rows(&db, "SELECT id FROM t ORDER BY id"),
+        lines(&["2", "3"])
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
 fn a_volume_whose_time_no_table_stores_a_newer_copy_hides_converts_at_once() {
     use std::{cell::Cell, rc::Rc};
     use stoolap::test_failpoints as fp;

@@ -555,6 +555,8 @@ thread_local! {
     static RETYPE_OUTPUTS_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RETYPE_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static PIN_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static PIN_MANIFEST_NEXT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLUMN_PINS_NEXT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static ANALYZE_ROWS_COLLECTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static SEAL_PASSED_CHANGING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_COUNTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -980,6 +982,33 @@ pub fn after_pin_manifest_written(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn pin_manifest_written() {
     let hook = PIN_MANIFEST_WRITTEN_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next pin of a table's column names is
+/// about to write its manifest, the manager holding the outputs and the
+/// DDL guard held
+pub fn before_pin_manifest(hook: impl FnOnce() + 'static) {
+    PIN_MANIFEST_NEXT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn pin_manifest_next() {
+    let hook = PIN_MANIFEST_NEXT_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next open is about to pin column
+/// names, before it takes the DDL guard
+pub fn before_column_pins(hook: impl FnOnce() + 'static) {
+    COLUMN_PINS_NEXT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn column_pins_next() {
+    let hook = COLUMN_PINS_NEXT_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -4480,6 +4509,8 @@ pub fn reset_all() {
     READ_ONLY_AT_OPEN.with(|slot| slot.borrow_mut().clear());
     READ_ONLY_AT_OPEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     PIN_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    PIN_MANIFEST_NEXT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLUMN_PINS_NEXT_HOOK.with(|slot| *slot.borrow_mut() = None);
     ANALYZE_ROWS_COLLECTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_COUNTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     AS_OF_HOT_READ_HOOK.with(|slot| *slot.borrow_mut() = None);

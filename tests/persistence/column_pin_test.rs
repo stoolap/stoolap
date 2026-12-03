@@ -318,6 +318,120 @@ fn a_column_added_under_a_reused_name_begins_there_in_a_pinned_table() {
     assert_eq!(texts(&db, read), ["1|-|own"], "after a reopen");
 }
 
+#[test]
+fn the_volumes_written_again_stand_in_their_sources_order() {
+    let (_dir, dsn) = fixture("two_volumes", "");
+    let db = Database::open(&dsn).unwrap();
+    // With no ORDER BY a scan reads the volumes as the manifest lists them
+    let read = "SELECT CAST(id AS TEXT), CAST(b AS TEXT), l FROM u";
+    assert_eq!(texts(&db, read), ["1|11|own", "2|12|two"]);
+}
+
+/// The volume files under `dir`, in the order of their names
+fn volume_files(dir: &Path) -> Vec<PathBuf> {
+    (files(dir).into_keys())
+        .filter(|path| path.extension().is_some_and(|e| e == "vol"))
+        .collect()
+}
+
+/// Flips the byte at `at` of `volume`: one of a column block, which the
+/// open does not read when it loads a volume of the current format
+fn damage(volume: &Path, at: usize) {
+    let mut bytes = std::fs::read(volume).unwrap();
+    bytes[at] ^= 0xFF;
+    std::fs::write(volume, &bytes).unwrap();
+}
+
+fn dir_of_table(root: &Path, table: &str) -> PathBuf {
+    table_dir_named(&root.join("volumes"), table).unwrap()
+}
+
+#[test]
+fn a_volume_left_with_no_column_reads_the_default_after_a_reopen() {
+    let (_dir, dsn) = fixture("no_column", "");
+    let read = "SELECT CAST(c AS TEXT), TYPEOF(c) FROM t";
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(texts(&db, read), ["7|INTEGER"], "what 54efcb62 read");
+    let checked = texts(&db, "PRAGMA VERIFY");
+    assert!(
+        checked.len() == 1 && checked[0].contains("|ok|"),
+        "{checked:?}"
+    );
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(texts(&db, read), ["7|INTEGER"], "after a reopen");
+    run(&db, &["INSERT INTO t VALUES (8)", "PRAGMA CHECKPOINT"]);
+    let mut all = texts(&db, "SELECT CAST(c AS TEXT) FROM t");
+    all.sort();
+    assert_eq!(all, ["7", "8"]);
+}
+
+#[test]
+fn a_table_whose_volume_is_gone_is_not_dropped_while_its_renames_have_no_order() {
+    // A volume of v0.4.0's format and one of the current format
+    for name in ["twice_int", "renamed_again"] {
+        let (dir, dsn) = fixture(name, "");
+        for volume in volume_files(&dir_of_table(dir.path(), "u")) {
+            std::fs::remove_file(volume).unwrap();
+        }
+        let before = files(&dir.path().join("volumes"));
+        let db = Database::open(&dsn).unwrap();
+        for sql in ["SELECT * FROM u", "DROP TABLE u"] {
+            let refused = db.execute(sql, ()).unwrap_err().to_string();
+            assert!(
+                refused.contains("table 'u' is unavailable")
+                    && refused.contains("no file of it is removed"),
+                "{name}: {sql}: {refused}"
+            );
+        }
+        run(
+            &db,
+            &[
+                "CREATE TABLE ok (id INTEGER PRIMARY KEY)",
+                "INSERT INTO ok VALUES (1)",
+                "PRAGMA CHECKPOINT",
+            ],
+        );
+        db.close().unwrap();
+        let after = files(&dir.path().join("volumes"));
+        for (path, bytes) in &before {
+            assert_eq!(after.get(path), Some(bytes), "{name}: {path:?} changed");
+        }
+    }
+}
+
+/// Table `damaged` is unavailable, and table ok, which holds (1, 10), is
+/// read and written beside it
+fn assert_the_other_table_works(db: &Database, damaged: &str, why: &str) {
+    let read = format!("SELECT * FROM {damaged}");
+    let refused = db.execute(&read, ()).unwrap_err().to_string();
+    assert!(
+        refused.contains(&format!("table '{damaged}' is unavailable")) && refused.contains(why),
+        "{refused}"
+    );
+    let ok = "SELECT id, n FROM ok ORDER BY id";
+    assert_eq!(ints(db, ok), [[Some(1), Some(10)]]);
+    run(db, &["INSERT INTO ok VALUES (2, 20)", "PRAGMA CHECKPOINT"]);
+    assert_eq!(ints(db, ok), [[Some(1), Some(10)], [Some(2), Some(20)]]);
+}
+
+#[test]
+fn a_vector_block_that_does_not_read_leaves_the_other_table_open() {
+    let (dir, dsn) = fixture("vector", "");
+    damage(&volume_files(&dir_of_table(dir.path(), "g"))[0], 60);
+    let db = Database::open(&dsn).unwrap();
+    assert_the_other_table_works(&db, "g", "not settled");
+}
+
+#[test]
+fn a_nanosecond_block_that_does_not_read_leaves_the_other_table_open() {
+    let (dir, dsn) = fixture("nanos_beside", "");
+    damage(&volume_files(&dir_of_table(dir.path(), "t"))[0], 36);
+    let db = Database::open(&dsn).unwrap();
+    assert_the_other_table_works(&db, "t", "does not read");
+}
+
 #[cfg(feature = "test-failpoints")]
 mod failures {
     use super::*;
@@ -407,6 +521,14 @@ mod failures {
                 "{sql}: {refused}"
             );
         }
+        // The files in memory are not the ones the manifest on disk lists
+        let checked = texts(&db, "PRAGMA VERIFY");
+        let of_u: Vec<&String> = checked.iter().filter(|row| row.starts_with("u|")).collect();
+        assert!(
+            !of_u.is_empty()
+                && (of_u.iter()).all(|row| row.contains("|failed|") && row.contains("not settled")),
+            "{checked:?}"
+        );
         run(
             &db,
             &[
@@ -518,5 +640,77 @@ mod failures {
                 "{column}: by a scan"
             );
         }
+    }
+
+    #[test]
+    fn an_output_that_fails_first_does_not_hide_a_source_that_does_not_read() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, dsn) = fixture("two_volumes", "");
+        let volumes = volume_files(&dir_of_table(dir.path(), "u"));
+        assert_eq!(volumes.len(), 2);
+        // The older volume: the open came to it after the newer one
+        damage(&volumes[0], 24);
+        fp::PIN_WRITES_BEFORE_FAIL.store(1, Ordering::SeqCst);
+        let opened = Database::open(&dsn);
+        fp::PIN_WRITES_BEFORE_FAIL.store(0, Ordering::SeqCst);
+        let db = opened.unwrap();
+        let refused = db.execute("SELECT * FROM u", ()).unwrap_err().to_string();
+        assert!(
+            refused.contains("table 'u' is unavailable") && refused.contains("not settled"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_begun_before_a_pin_failed_writes_no_manifest_of_the_table() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+        use stoolap::storage::traits::Engine;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, _dsn) = fixture("twice_int", "");
+        let manifests = |dir: &Path| -> Files {
+            (files(&dir.join("volumes")).into_iter())
+                .filter(|(path, _)| path.ends_with("manifest.bin"))
+                .collect()
+        };
+        let before = manifests(dir.path());
+        let mut config = stoolap::storage::config::Config::with_path(dir.path().to_str().unwrap());
+        config.cleanup.enabled = false;
+        let engine = Arc::new(stoolap::storage::mvcc::MVCCEngine::new(config));
+        let beside = Arc::clone(&engine);
+        let checkpoint = Arc::new(Mutex::new(None));
+        let started = Arc::clone(&checkpoint);
+        let (taken, managers_taken) = mpsc::channel();
+        let (go, pin_holds_guard) = mpsc::channel::<()>();
+        // Before the open takes the DDL guard for its pins, a checkpoint
+        // runs up to the managers it took and stays there
+        fp::before_column_pins(move || {
+            let handle = std::thread::spawn(move || {
+                fp::after_checkpoint_managers_taken(move || {
+                    let _ = taken.send(());
+                    let _ = pin_holds_guard.recv_timeout(Duration::from_secs(10));
+                });
+                beside.force_checkpoint_cycle()
+            });
+            managers_taken
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the checkpoint did not come to its managers");
+            *started.lock().unwrap() = Some(handle);
+        });
+        // The pin holds the guard and has not failed yet: the checkpoint
+        // goes on to the table and comes to wait for the guard
+        fp::before_pin_manifest(move || {
+            let _ = go.send(());
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        fp::PIN_MANIFEST_FAIL.store(true, Ordering::SeqCst);
+        let opened = engine.open_engine();
+        fp::PIN_MANIFEST_FAIL.store(false, Ordering::SeqCst);
+        opened.unwrap();
+        let handle = checkpoint.lock().unwrap().take();
+        let _ = handle.expect("the open pinned nothing").join().unwrap();
+        assert_eq!(manifests(dir.path()), before, "a manifest was written");
+        engine.close_engine().unwrap();
+        assert_eq!(manifests(dir.path()), before, "the close wrote a manifest");
     }
 }

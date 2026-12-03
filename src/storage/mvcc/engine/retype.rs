@@ -280,16 +280,20 @@ pub(super) fn repair_retyped_volumes(shared: &Shared<'_>, table: &str) -> Result
 /// build stored that no table of this build does: a hot row, a cell of a
 /// volume in that build's nanoseconds or in a type the schema casts to
 /// TIMESTAMP, or the default a volume reads for a column added after it.
-/// It reads and changes nothing
-pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Result<()> {
+/// It reads and changes nothing. The error a volume's cells did not read
+/// with is handed back: that table is left unread, and the open goes on
+pub(super) fn refuse_unstored_timestamps(
+    shared: &Shared<'_>,
+    table: &str,
+) -> Result<Option<Error>> {
     use crate::core::value::timestamp_in_range;
     let Some(store) = shared.version_stores.read().get(table).cloned() else {
-        return Ok(());
+        return Ok(None);
     };
     let schema = store.schema();
     let stamps = schema.columns.iter().map(|column| column.data_type);
     if !stamps.into_iter().any(|kind| kind == DataType::Timestamp) {
-        return Ok(());
+        return Ok(None);
     }
     let refused = |row_id: i64, column: usize, held: DataType, t| {
         let column = schema.columns[column].name.as_str();
@@ -306,7 +310,7 @@ pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Re
         return Err(refused(row_id, column, held, t));
     }
     let Some(mgr) = segment_manager(shared, table)?.filter(|mgr| mgr.has_segments()) else {
-        return Ok(());
+        return Ok(None);
     };
     let cold = ColdCast {
         unrepaired: true,
@@ -329,11 +333,15 @@ pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Re
         });
     }
     if !read {
-        return Ok(());
+        return Ok(None);
     }
     let mut walked: Option<(Arc<FrozenVolume>, StampCells)> = None;
+    let mut unread = None;
     let heads = store.current_heads();
     each_sealed_position(&heads, &mgr, &cold, &schema, |input, i, row_id| {
+        if unread.is_some() {
+            return Ok(());
+        }
         let (volume, mapping, ..) = input;
         let cells = match &mut walked {
             Some((held, cells)) if Arc::ptr_eq(held, volume) => cells,
@@ -342,11 +350,16 @@ pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Re
                 &mut other.insert((Arc::clone(volume), cells)).1
             }
         };
-        match cells.unstored(volume, i)? {
-            Some((column, held, t)) => Err(refused(row_id, column, held, t)),
-            None => Ok(()),
+        match cells.unstored(volume, i) {
+            Ok(Some((column, held, t))) => Err(refused(row_id, column, held, t)),
+            Ok(None) => Ok(()),
+            Err(error) => {
+                unread = Some(error);
+                Ok(())
+            }
         }
-    })
+    })?;
+    Ok(unread)
 }
 
 /// Where a row's time no table stores comes from: a value it holds as

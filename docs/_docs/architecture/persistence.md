@@ -362,7 +362,7 @@ What to know before upgrading:
 - **A column added with a DEFAULT of another type** (`ADD COLUMN s TEXT DEFAULT TRUE`) that the older release left in the WAL reads, for rows sealed before it, the DEFAULT as written (`TYPEOF` gives `BOOLEAN`). Release 0.5.1 read the same at its first open and the column's type (`TEXT`) from the second on. Now the first reading stays over a close and an open; a later compaction or `PRAGMA RESTORE` may still give the column's type.
 - **Indexes are not changed.** An index made before a rename by those releases is still listed under the column's old name and is not used for the new one, as before the upgrade. Drop it and create it again to use it.
 
-If the volumes cannot be written again (a full disk, for example) and the old ones read whole, the table is opened read-only for that session: it is read as before, every statement that would change it fails with the error kind `table_read_only`, `PRAGMA RESTORE` is refused, and the other tables work. The next open tries again. If an old volume does not read, or the new manifest may or may not have been written, the table is unavailable for that session: no statement reads, writes or drops it, no file of it is removed, and the next open goes by the manifest that is on disk.
+If the volumes cannot be written again (a full disk, for example) and every old one read whole, the table is opened read-only for that session: it is read as before, every statement that would change it fails with the error kind `table_read_only`, `PRAGMA RESTORE` is refused, and the other tables work. The next open tries again. If an old volume is missing or does not read, or the new manifest may or may not have been written, the table is unavailable for that session: no statement reads, writes or drops it, no file of it is removed, `PRAGMA VERIFY` reports none of its volumes `ok`, and the next open goes by the manifest that is on disk.
 
 ### Crash Safety
 
@@ -510,6 +510,8 @@ A volume that the manifest lists holds rows that exist nowhere else once the WAL
 ```bash
 stoolap -d "file:///path/to/db" --reset-volumes --restore
 ```
+
+Two cases differ. A table in which v0.4.0 or v0.4.1 renamed a column, and whose volumes were not yet written again, is not removed by `DROP TABLE` while a volume of it is missing or does not read: its files are kept as they are (see [Tables renamed by v0.4.0 or v0.4.1](#tables-renamed-by-v040-or-v041)). And a volume written up to 0.5.1 whose TIMESTAMP block does not read when the open checks its times leaves that table unavailable in the same way, instead of failing the open.
 
 ### Missing Manifest
 

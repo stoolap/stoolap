@@ -2772,7 +2772,8 @@ impl MVCCEngine {
         drop(stores);
 
         for (store, mgr) in tables {
-            if mgr.has_segments() {
+            // A table no statement reads gets no graph: its volumes may not read
+            if mgr.has_segments() && !mgr.is_unavailable() {
                 populate_hnsw_from_volumes(&store, &mgr, &store.get_all_indexes())?;
             }
         }
@@ -3833,20 +3834,28 @@ impl MVCCEngine {
     /// name and segment id; the segment managers' locks are let go before
     /// the first read
     pub fn verify_volumes(&self) -> Vec<(String, u64, crate::storage::volume::io::VolumeCheck)> {
-        let targets: Vec<(String, Vec<_>)> = {
+        let targets: Vec<(String, Option<String>, Vec<_>)> = {
             let mgrs = self.segment_managers.read();
-            let mut tables: Vec<(String, Vec<_>)> = mgrs
+            let mut tables: Vec<(String, Option<String>, Vec<_>)> = mgrs
                 .iter()
-                .map(|(name, mgr)| (name.clone(), mgr.verify_targets()))
+                .map(|(name, mgr)| (name.clone(), mgr.unsettled_reason(), mgr.verify_targets()))
                 .collect();
             tables.sort_by(|a, b| a.0.cmp(&b.0));
             tables
         };
+        use crate::storage::volume::io::VolumeCheck;
         let mut checks = Vec::new();
-        for (table, files) in targets {
+        for (table, unsettled, files) in targets {
             for (segment_id, file, recorded) in files {
                 let check =
                     crate::storage::volume::io::verify_volume_file(&file, recorded.as_ref());
+                // The files checked may not be the ones the manifest on disk lists
+                let check = match (check, &unsettled) {
+                    (VolumeCheck::Verified { .. }, Some(reason)) => {
+                        VolumeCheck::Failed(reason.clone())
+                    }
+                    (check, _) => check,
+                };
                 checks.push((table.clone(), segment_id, check));
             }
         }
@@ -5389,10 +5398,7 @@ impl MVCCEngine {
                 reason.push_str("; ");
                 reason.push_str(detail);
             }
-            mgr.mark_unavailable(reason);
-            if let Some(store) = self.version_stores.read().get(&table) {
-                store.mark_cold_unavailable();
-            }
+            self.mark_unread(&table, reason);
         }
     }
 
@@ -5765,6 +5771,22 @@ impl MVCCEngine {
             .mark_read_only(reason.clone());
         if let Some(store) = self.version_stores.read().get(table) {
             store.mark_cold_read_only(reason);
+        }
+    }
+
+    /// Leaves `table` unread for the rest of the process: a volume its
+    /// manifest lists did not load or does not read. Its files are kept too
+    /// when what reads them is a rename recorded without its order
+    fn mark_unread(&self, table: &str, reason: String) {
+        let mgr = self.get_or_create_segment_manager(table);
+        if mgr.has_unversioned_renames() {
+            let kept = "its column renames were recorded by an older version without their \
+                        order, so no file of it is removed";
+            return self.mark_unsettled(table, format!("{reason}; {kept}"));
+        }
+        mgr.mark_unavailable(reason);
+        if let Some(store) = self.version_stores.read().get(table) {
+            store.mark_cold_unavailable();
         }
     }
 
@@ -7687,15 +7709,19 @@ impl MVCCEngine {
             };
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::checkpoint_managers_taken();
-            // A read-only or unsettled table's manifest stays the file it is
-            for mgr in mgr_arcs.iter().filter(|mgr| !mgr.keeps_its_files()) {
-                if checkpoint_lsn > 0 {
-                    mgr.manifest_mut().checkpoint_lsn = checkpoint_lsn;
-                }
+            for mgr in mgr_arcs.iter() {
                 // Written out under the DDL guard, so the manifest never shows a
                 // statement halfway: its schema change, its log record and its
                 // manifest record go out together or not at all
                 let _ddl = self.ddl_guard();
+                // A read-only or unsettled table's manifest stays the file it
+                // is; asked under the guard the open leaves a table so under
+                if mgr.keeps_its_files() {
+                    continue;
+                }
+                if checkpoint_lsn > 0 {
+                    mgr.manifest_mut().checkpoint_lsn = checkpoint_lsn;
+                }
                 if let Err(e) = mgr.persist_manifest_only() {
                     eprintln!(
                         "Warning: Failed to persist manifest for {}: {}",
@@ -7775,7 +7801,12 @@ impl MVCCEngine {
             replaying: false,
             leap_seconds: false,
         };
-        (tables.iter()).try_for_each(|table| retype::refuse_unstored_timestamps(&shared, table))
+        for table in &tables {
+            if let Some(unread) = retype::refuse_unstored_timestamps(&shared, table)? {
+                self.mark_unread(table, format!("a volume does not read: {unread}"));
+            }
+        }
+        Ok(())
     }
 
     /// Rewrites every table's volumes that hold a column in another type
@@ -7816,6 +7847,8 @@ impl MVCCEngine {
             .filter(|(_, mgr)| !mgr.is_restricted())
             .map(|(table, _)| table.clone())
             .collect();
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::column_pins_next();
         let _ddl = self.ddl_guard();
         let shared = retype::Shared {
             version_stores: &self.version_stores,

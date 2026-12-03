@@ -2281,9 +2281,21 @@ impl SegmentManager {
         let _ = self.restriction.set(Restriction::Unsettled(reason));
     }
 
-    /// Whether the open left a listed segment unloaded
+    /// Whether the open left the table unread: a listed segment unloaded,
+    /// or what its manifest lists not known
     pub(crate) fn is_unavailable(&self) -> bool {
-        matches!(self.restriction.get(), Some(Restriction::Unloaded(_)))
+        matches!(
+            self.restriction.get(),
+            Some(Restriction::Unloaded(_) | Restriction::Unsettled(_))
+        )
+    }
+
+    /// Why the table was left unsettled, if it was
+    pub(crate) fn unsettled_reason(&self) -> Option<String> {
+        match self.restriction.get() {
+            Some(Restriction::Unsettled(reason)) => Some(reason.clone()),
+            _ => None,
+        }
     }
 
     /// Whether the open left the table's files to stay as they are: no
