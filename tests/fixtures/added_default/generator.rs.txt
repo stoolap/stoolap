@@ -61,6 +61,12 @@ fn main() {
     run(&db, "added_checkpointed", &["PRAGMA CHECKPOINT"]);
     std::mem::forget(db);
 
+    // added_logged opened again by this release, which takes a backup
+    copy_tree(&from, &std::path::Path::new(&out).join("added_backed_up"));
+    let db = open(&out, "added_backed_up");
+    run(&db, "added_backed_up", &["PRAGMA SNAPSHOT"]);
+    std::mem::forget(db);
+
     // Every add, then row 2, in the log alone
     let db = open(&out, "added_all_logged");
     run(&db, "added_all_logged", BEFORE);

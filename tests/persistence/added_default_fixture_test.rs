@@ -19,6 +19,7 @@
 use std::path::Path;
 
 use stoolap::core::Value;
+use stoolap::storage::traits::Engine;
 use stoolap::Database;
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -61,9 +62,8 @@ fn volume_files(dir: &Path) -> Vec<std::ffi::OsString> {
     names
 }
 
-/// The answers to `sql` on the first open, after a checkpoint that rewrites
-/// the volume, after a close and an open, and after a snapshot and a restore
-fn answers(fixture: &str, sql: &str) -> [Vec<String>; 4] {
+/// A copy of `fixture` in a directory of its own, and its DSN
+fn copied(fixture: &str) -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     copy_tree(
         &Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -72,6 +72,13 @@ fn answers(fixture: &str, sql: &str) -> [Vec<String>; 4] {
         dir.path(),
     );
     let dsn = format!("file://{}?compact_threshold=2", dir.path().display());
+    (dir, dsn)
+}
+
+/// The answers to `sql` on the first open, after a checkpoint that rewrites
+/// the volume, after a close and an open, and after a snapshot and a restore
+fn answers(fixture: &str, sql: &str) -> [Vec<String>; 4] {
+    let (dir, dsn) = copied(fixture);
     let written = volume_files(dir.path());
     let db = Database::open(&dsn).unwrap();
     let first = rows(&db, sql);
@@ -119,4 +126,23 @@ fn columns_added_with_defaults_of_other_types_read_their_own_type_at_every_step(
     assert_eq!(rewritten, expected, "after the volume is rewritten");
     assert_eq!(reopened, expected, "after a close and an open");
     assert_eq!(restored, expected, "after a restore");
+}
+
+#[test]
+fn a_restore_from_a_backup_v040_took_after_its_replay_keeps_the_default_in_the_column_type() {
+    let (_dir, dsn) = copied("added_backed_up");
+    let default = |db: &Database| {
+        let schema = db.engine().get_table_schema("u").unwrap();
+        let s = schema.columns.iter().find(|col| col.name == "s").unwrap();
+        s.default_value.clone()
+    };
+    let expected = Some(Value::text("true"));
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(default(&db), expected, "the first open");
+    db.execute("PRAGMA RESTORE", ()).unwrap();
+    assert_eq!(default(&db), expected, "after the restore");
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(default(&db), expected, "after a close and an open");
+    db.close().unwrap();
 }

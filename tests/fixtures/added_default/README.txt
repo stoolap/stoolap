@@ -11,7 +11,8 @@ placed at examples/upgrade_fixture.rs and run as
 
     cargo run --example upgrade_fixture -- <out>
 
-db.lock files were left out. Each database holds table u (id, a, x) with
+added_backed_up comes from a later run of the program as it stands, whose
+other outputs were not kept. db.lock files were left out. Each database holds table u (id, a, x) with
 row (1, 11, 22) sealed by two checkpoints, then the steps below, the
 process gone unclosed.
 
@@ -21,6 +22,9 @@ added_checkpointed
     added_logged opened again by the same release and checkpointed: the
     log holds the schema with the replayed BOOLEAN as its default value,
     and the volume of row 1 is the one added_logged has
+added_backed_up
+    added_logged opened again by the same release, which took a backup
+    with PRAGMA SNAPSHOT: the backup's schema holds the replayed BOOLEAN
 added_all_logged
     s TEXT DEFAULT TRUE, i INTEGER DEFAULT '7', f FLOAT DEFAULT 3,
     b BOOLEAN DEFAULT 1, ts TIMESTAMP DEFAULT '2024-05-05',

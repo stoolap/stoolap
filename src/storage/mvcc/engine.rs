@@ -778,9 +778,9 @@ pub(crate) fn read_table_checks(data: &[u8], pos: &mut usize) -> Result<Vec<Stri
     Ok(checks)
 }
 
-/// A DEFAULT value a schema record kept, in its column's type: a build
-/// that replayed `TRUE` kept a BOOLEAN for a column of another type
-fn stored_default(value: Value, data_type: DataType) -> Value {
+/// A DEFAULT value a schema record or a backup kept, in its column's type:
+/// a build that replayed `TRUE` kept a BOOLEAN for a column of another type
+pub(crate) fn stored_default(value: Value, data_type: DataType) -> Value {
     match value {
         Value::Boolean(_) if data_type != DataType::Boolean => value.coerce_to_type(data_type),
         value => value,
