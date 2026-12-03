@@ -1973,10 +1973,7 @@ impl MVCCTable {
 
             // Check NULL constraint
             if !col.nullable && value.is_null() {
-                return Err(Error::internal(format!(
-                    "NULL value in non-nullable column '{}'",
-                    col.name
-                )));
+                return Err(Error::not_null_constraint(&col.name));
             }
 
             // A TIMESTAMP the engine cannot store is refused, not wrapped

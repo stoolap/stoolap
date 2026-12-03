@@ -124,7 +124,7 @@ fn drop_default_leaves_null_for_new_rows_and_the_rows_there_untouched() {
             .unwrap();
         let got = outcome(db, "INSERT INTO t (id) VALUES (3)");
         assert!(
-            got.contains("non-nullable column 'name'"),
+            got.contains("not null constraint failed for column name"),
             "{layout}: {got}"
         );
         db.execute("INSERT INTO t (id, name) VALUES (3, 'b')", ())

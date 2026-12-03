@@ -61,7 +61,7 @@ fn a_default_followed_by_null_or_not_null_is_two_constraints() {
     );
     assert_eq!(
         error(&db, "INSERT INTO t (id, a) VALUES (2, NULL)"),
-        "NULL value in non-nullable column 'a'"
+        "not null constraint failed for column a"
     );
 
     db.execute("CREATE TABLE z (id INTEGER PRIMARY KEY)", ())
@@ -84,7 +84,7 @@ fn a_default_followed_by_null_or_not_null_is_two_constraints() {
     );
     assert_eq!(
         error(&db, "UPDATE z SET m = NULL"),
-        "NULL value in non-nullable column 'm'"
+        "not null constraint failed for column m"
     );
 }
 
@@ -125,7 +125,7 @@ fn a_like_default_with_escape_ends_before_not_null() {
     );
     assert_eq!(
         error(&db, "INSERT INTO t (id, b) VALUES (1, NULL)"),
-        "NULL value in non-nullable column 'b'"
+        "not null constraint failed for column b"
     );
     db.execute("CREATE TABLE z (id INTEGER PRIMARY KEY)", ())
         .unwrap();
@@ -138,7 +138,7 @@ fn a_like_default_with_escape_ends_before_not_null() {
     assert_eq!(values(&db, "SELECT b FROM z"), "true");
     assert_eq!(
         error(&db, "UPDATE z SET b = NULL"),
-        "NULL value in non-nullable column 'b'"
+        "not null constraint failed for column b"
     );
     assert_eq!(
         values(
