@@ -1,0 +1,29 @@
+// Throwaway: a table left with no physical column it reads, and a table
+// with a vector column beside a sound one.
+use stoolap::Database;
+fn main() {
+    let out = std::env::args().nth(1).unwrap();
+    let run = |name: &str, statements: &[&str]| {
+        let db = Database::open(&format!("file://{out}/{name}")).unwrap();
+        for sql in statements {
+            db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        db.close().unwrap();
+    };
+    run("no_column", &[
+        "CREATE TABLE t (a INTEGER DEFAULT 7)",
+        "INSERT INTO t VALUES (1)",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t RENAME COLUMN a TO b",
+        "ALTER TABLE t RENAME COLUMN b TO c",
+    ]);
+    run("vector_v0_4_0", &[
+        "CREATE TABLE g (id INTEGER PRIMARY KEY, x INTEGER, v VECTOR(2))",
+        "INSERT INTO g VALUES (1, 22, '[1.0, 0.0]')",
+        "INSERT INTO g VALUES (2, 23, '[0.0, 1.0]')",
+        "CREATE TABLE ok (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO ok VALUES (1, 10)",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE g RENAME COLUMN x TO y",
+    ]);
+}

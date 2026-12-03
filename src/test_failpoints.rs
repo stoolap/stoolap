@@ -203,6 +203,37 @@ pub(crate) fn retype_read_fails() -> bool {
     counted_down(&RETYPE_READS_BEFORE_FAIL)
 }
 
+thread_local! {
+    static PIN_WRITES_BEFORE_FAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PIN_MANIFEST_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the n-th volume this thread's pins of column names write fail to
+/// write; zero leaves the writes alone
+pub fn fail_pin_write(n: usize) {
+    PIN_WRITES_BEFORE_FAIL.with(|slot| slot.set(n));
+}
+
+pub(crate) fn pin_write_fails() -> bool {
+    PIN_WRITES_BEFORE_FAIL.with(|slot| match slot.get() {
+        0 => false,
+        left => {
+            slot.set(left - 1);
+            left == 1
+        }
+    })
+}
+
+/// Makes this thread's pins of column names fail where they would write
+/// their manifest, the outputs written and the manager holding them
+pub fn fail_pin_manifest(fails: bool) {
+    PIN_MANIFEST_FAILS.with(|slot| slot.set(fails));
+}
+
+pub(crate) fn pin_manifest_fails() -> bool {
+    PIN_MANIFEST_FAILS.with(|slot| slot.get())
+}
+
 pub(crate) fn snapshot_rename_fails() -> bool {
     counted_down(&SNAPSHOT_RENAMES_BEFORE_FAIL)
 }
@@ -543,6 +574,10 @@ thread_local! {
     static ADOPTION_DIRECTORY_MOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RETYPE_OUTPUTS_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RETYPE_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static PIN_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static PIN_MANIFEST_NEXT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLUMN_PINS_NEXT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static PIN_SOURCES_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static ANALYZE_ROWS_COLLECTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static SEAL_PASSED_CHANGING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_COUNTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -984,6 +1019,74 @@ pub(crate) fn retype_manifest_written() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+/// Run once on this thread when its next pin of a table's column names
+/// wrote its manifest, before the replaced volumes are retired
+pub fn after_pin_manifest_written(hook: impl FnOnce() + 'static) {
+    PIN_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn pin_manifest_written() {
+    let hook = PIN_MANIFEST_WRITTEN_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next pin of a table's column names is
+/// about to write its manifest, the manager holding the outputs and the
+/// DDL guard held
+pub fn before_pin_manifest(hook: impl FnOnce() + 'static) {
+    PIN_MANIFEST_NEXT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn pin_manifest_next() {
+    let hook = PIN_MANIFEST_NEXT_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next open is about to pin column
+/// names, before it takes the DDL guard
+pub fn before_column_pins(hook: impl FnOnce() + 'static) {
+    COLUMN_PINS_NEXT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn column_pins_next() {
+    let hook = COLUMN_PINS_NEXT_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next pin of a table's column names has
+/// read every source whole, before it writes the first output
+pub fn after_pin_sources_read(hook: impl FnOnce() + 'static) {
+    PIN_SOURCES_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn pin_sources_read() {
+    let hook = PIN_SOURCES_READ_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    static TIMESTAMP_CHECK_READ_FAILS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next read of a volume's cells by this thread's check of
+/// stored times at open fail
+pub fn fail_next_timestamp_check_read() {
+    TIMESTAMP_CHECK_READ_FAILS.with(|slot| slot.set(true));
+}
+
+pub(crate) fn timestamp_check_read_fails() -> bool {
+    TIMESTAMP_CHECK_READ_FAILS.with(|slot| slot.replace(false))
 }
 
 /// Run once on this thread when its next ANALYZE collected a table's rows,
@@ -4415,6 +4518,8 @@ pub fn reset_all() {
     MANIFEST_WRITE_FAIL.store(false, Release);
     SNAPSHOT_VOLUME_COPY_FAIL.store(false, Release);
     RETYPE_READS_BEFORE_FAIL.store(0, Release);
+    PIN_WRITES_BEFORE_FAIL.with(|slot| slot.set(0));
+    PIN_MANIFEST_FAILS.with(|slot| slot.set(false));
     SEAL_REGISTRATION_STALE_ROUNDS.store(0, Release);
     VERSION_ROOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAL_SYNC_HOOK.with(|slot| *slot.borrow_mut() = None);
@@ -4480,6 +4585,11 @@ pub fn reset_all() {
     RETYPE_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     READ_ONLY_AT_OPEN.with(|slot| slot.borrow_mut().clear());
     READ_ONLY_AT_OPEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    PIN_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    PIN_MANIFEST_NEXT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLUMN_PINS_NEXT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    PIN_SOURCES_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TIMESTAMP_CHECK_READ_FAILS.with(|slot| slot.set(false));
     ANALYZE_ROWS_COLLECTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_COUNTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     AS_OF_HOT_READ_HOOK.with(|slot| *slot.borrow_mut() = None);

@@ -280,16 +280,20 @@ pub(super) fn repair_retyped_volumes(shared: &Shared<'_>, table: &str) -> Result
 /// build stored that no table of this build does: a hot row, a cell of a
 /// volume in that build's nanoseconds or in a type the schema casts to
 /// TIMESTAMP, or the default a volume reads for a column added after it.
-/// It reads and changes nothing
-pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Result<()> {
+/// It reads and changes nothing. The error a volume's cells did not read
+/// with is handed back: that table is left unread, and the open goes on
+pub(super) fn refuse_unstored_timestamps(
+    shared: &Shared<'_>,
+    table: &str,
+) -> Result<Option<Error>> {
     use crate::core::value::timestamp_in_range;
     let Some(store) = shared.version_stores.read().get(table).cloned() else {
-        return Ok(());
+        return Ok(None);
     };
     let schema = store.schema();
     let stamps = schema.columns.iter().map(|column| column.data_type);
     if !stamps.into_iter().any(|kind| kind == DataType::Timestamp) {
-        return Ok(());
+        return Ok(None);
     }
     let refused = |row_id: i64, column: usize, held: DataType, t| {
         let column = schema.columns[column].name.as_str();
@@ -306,7 +310,7 @@ pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Re
         return Err(refused(row_id, column, held, t));
     }
     let Some(mgr) = segment_manager(shared, table)?.filter(|mgr| mgr.has_segments()) else {
-        return Ok(());
+        return Ok(None);
     };
     let cold = ColdCast {
         unrepaired: true,
@@ -329,11 +333,20 @@ pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Re
         });
     }
     if !read {
-        return Ok(());
+        return Ok(None);
     }
     let mut walked: Option<(Arc<FrozenVolume>, StampCells)> = None;
+    let mut unread = None;
     let heads = store.current_heads();
     each_sealed_position(&heads, &mgr, &cold, &schema, |input, i, row_id| {
+        if unread.is_some() {
+            return Ok(());
+        }
+        #[cfg(feature = "test-failpoints")]
+        if crate::test_failpoints::timestamp_check_read_fails() {
+            unread = Some(Error::internal("failpoint: volume read failed"));
+            return Ok(());
+        }
         let (volume, mapping, ..) = input;
         let cells = match &mut walked {
             Some((held, cells)) if Arc::ptr_eq(held, volume) => cells,
@@ -342,11 +355,16 @@ pub(super) fn refuse_unstored_timestamps(shared: &Shared<'_>, table: &str) -> Re
                 &mut other.insert((Arc::clone(volume), cells)).1
             }
         };
-        match cells.unstored(volume, i)? {
-            Some((column, held, t)) => Err(refused(row_id, column, held, t)),
-            None => Ok(()),
+        match cells.unstored(volume, i) {
+            Ok(Some((column, held, t))) => Err(refused(row_id, column, held, t)),
+            Ok(None) => Ok(()),
+            Err(error) => {
+                unread = Some(error);
+                Ok(())
+            }
         }
-    })
+    })?;
+    Ok(unread)
 }
 
 /// Where a row's time no table stores comes from: a value it holds as
@@ -615,19 +633,41 @@ fn check_policy(
     Ok(())
 }
 
-/// A volume rewritten in the new type, written and synced under its final
-/// name, not yet registered
-struct Rewrite {
-    source: u64,
-    source_volume: Arc<FrozenVolume>,
-    id: u64,
-    volume: Arc<FrozenVolume>,
-    meta: SegmentMeta,
-    side: Option<Arc<IndexFile>>,
-    path: PathBuf,
+/// A volume written again, written and synced under its final name, not
+/// yet registered
+pub(super) struct Rewrite {
+    pub(super) source: u64,
+    pub(super) source_volume: Arc<FrozenVolume>,
+    pub(super) id: u64,
+    pub(super) volume: Arc<FrozenVolume>,
+    pub(super) meta: SegmentMeta,
+    pub(super) side: Option<Arc<IndexFile>>,
+    pub(super) path: PathBuf,
     /// The copies whose cast TIMESTAMP no volume stores, written NULL, by
     /// row id: an error for a copy with authority
-    nulled: Vec<(i64, chrono::DateTime<chrono::Utc>)>,
+    pub(super) nulled: Vec<(i64, chrono::DateTime<chrono::Utc>)>,
+}
+
+impl Rewrite {
+    /// Removes an output nothing registered
+    pub(super) fn discard(self) {
+        drop(self.side);
+        let _ = std::fs::remove_file(&self.path);
+        crate::storage::volume::secondary::retire_side_of(&self.path);
+    }
+
+    /// Lets the source's files go once their last holder does: the manifest
+    /// that lists the output in its place is written
+    pub(super) fn retire_source(source: u64, volume: &FrozenVolume, output: &std::path::Path) {
+        let Some(dir) = output.parent() else {
+            return;
+        };
+        let path = dir.join(format!("vol_{:016x}.vol", source));
+        if !volume.retire_file() {
+            crate::storage::volume::writer::VolumeFile::shared(&path).retire();
+        }
+        crate::storage::volume::secondary::SideFiles::in_dir(dir).retire_for(&path);
+    }
 }
 
 /// The volumes of a table that hold the changed column in another type,
@@ -649,9 +689,7 @@ impl ColdCast {
     /// Removes the outputs of a refused change; nothing registered them
     fn discard(self) {
         for rewrite in self.rewrites {
-            drop(rewrite.side);
-            let _ = std::fs::remove_file(&rewrite.path);
-            crate::storage::volume::secondary::retire_side_of(&rewrite.path);
+            rewrite.discard();
         }
     }
 
@@ -677,14 +715,7 @@ impl ColdCast {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::retype_manifest_written();
         for (source, volume, output) in retired {
-            let Some(dir) = output.parent() else {
-                continue;
-            };
-            let path = dir.join(format!("vol_{:016x}.vol", source));
-            if !volume.retire_file() {
-                crate::storage::volume::writer::VolumeFile::shared(&path).retire();
-            }
-            crate::storage::volume::secondary::SideFiles::in_dir(dir).retire_for(&path);
+            Rewrite::retire_source(source, &volume, &output);
         }
         Ok(())
     }
@@ -794,13 +825,20 @@ fn prepare_cold(
             ) {
                 return Err(name_dropped_and_reused(table, column));
             }
+            let mapping = writer::compute_rewrite_mapping(
+                schema,
+                &source,
+                &cold.dropped,
+                segment.schema_version,
+                &cold.renames,
+            )?;
             let rewrite = rewrite_volume(
                 &dir,
                 schema,
+                mapping,
                 (seg_id, &source),
                 |i| segment.is_dead(i),
-                &cold,
-                segment.schema_version,
+                cold.schema_version,
                 metas.iter().find(|meta| meta.segment_id == seg_id),
                 &unique,
                 &identities,
@@ -827,28 +865,22 @@ fn prepare_cold(
     Ok(cold)
 }
 
-/// One volume rewritten through compaction's transfer, every copy that has
-/// authority kept in its physical order, the column cast to `schema`
+/// One volume rewritten through compaction's transfer into a volume of
+/// `schema`, read through `mapping`: every copy that has authority kept in
+/// its physical order, a column held in another type cast to `schema`
 #[allow(clippy::too_many_arguments)]
-fn rewrite_volume(
+pub(super) fn rewrite_volume(
     table_dir: &std::path::Path,
     schema: &Schema,
+    mapping: ColumnMapping,
     (seg_id, source): (u64, &Arc<FrozenVolume>),
     is_dead: impl Fn(usize) -> bool,
-    cold: &ColdCast,
-    source_schema_version: u64,
+    schema_version: u64,
     source_meta: Option<&SegmentMeta>,
     unique: &[Vec<usize>],
     identities: &[SideTarget],
     compress: bool,
 ) -> Result<Rewrite> {
-    let mapping = writer::compute_rewrite_mapping(
-        schema,
-        source,
-        &cold.dropped,
-        source_schema_version,
-        &cold.renames,
-    )?;
     let refs: Vec<(i64, usize, usize)> = source
         .row_ids()?
         .iter()
@@ -892,7 +924,7 @@ fn rewrite_volume(
         max_row_id,
         creation_lsn: source_meta.map_or(0, |meta| meta.creation_lsn),
         seal_seq: source_meta.map_or(0, |meta| meta.seal_seq),
-        schema_version: cold.schema_version,
+        schema_version,
     };
     Ok(Rewrite {
         source: seg_id,

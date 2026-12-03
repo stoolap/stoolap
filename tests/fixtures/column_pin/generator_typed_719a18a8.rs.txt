@@ -1,0 +1,18 @@
+// Throwaway: a volume that holds TEXT under a TIMESTAMP schema, beside a
+// table without one.
+use stoolap::Database;
+fn main() {
+    let dir = std::env::args().nth(1).unwrap();
+    let db = Database::open(&format!("file://{dir}?checkpoint_interval=3600&compact_threshold=1000")).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT)",
+        "INSERT INTO t VALUES (1, '2024-01-01 00:00:00'), (2, '2024-02-02 00:00:00')",
+        "CREATE TABLE ok (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO ok VALUES (1, 10)",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t MODIFY COLUMN k TIMESTAMP",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.close().unwrap();
+}

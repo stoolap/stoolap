@@ -870,7 +870,7 @@ fn a_compaction_writes_no_null_for_a_time_it_cannot_store() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn a_batch_whose_time_no_table_stores_is_read_is_left_until_a_delete_applies() {
+fn a_second_rename_after_the_open_keeps_the_row_s_time_and_its_compaction_publishes() {
     use std::{cell::Cell, rc::Rc};
     use stoolap::test_failpoints as fp;
     let (_dir, dsn) = copied("v040/renamed_once");
@@ -879,6 +879,49 @@ fn a_batch_whose_time_no_table_stores_is_read_is_left_until_a_delete_applies() {
         .unwrap();
     db.execute("INSERT INTO t VALUES (2, '2024-02-02')", ())
         .unwrap();
+    let (read, published) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+    let (r, p) = (Rc::clone(&read), Rc::clone(&published));
+    fp::after_compaction_dedup(move |_| r.set(true));
+    fp::after_compaction_published(move || p.set(true));
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    assert_eq!(
+        (read.get(), published.get()),
+        (true, true),
+        "(batch read, compaction published): the row holds its own time, not the DEFAULT"
+    );
+    assert_eq!(
+        rows(&db, "SELECT id FROM t WHERE c = '2024-01-01' ORDER BY id"),
+        lines(&["1"])
+    );
+    assert_eq!(
+        rows(&db, "SELECT id FROM t ORDER BY id"),
+        lines(&["1", "2"])
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_batch_whose_time_no_table_stores_is_read_is_left_until_a_delete_applies() {
+    use std::{cell::Cell, rc::Rc};
+    use stoolap::test_failpoints as fp;
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}/db?checkpoint_interval=3600&compact_threshold=2",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO t VALUES (1, 'a')",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2024-01-01'",
+        "INSERT INTO t VALUES (2, 'b', '2024-02-02')",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO t VALUES (3, 'c', '2024-03-03')",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    fp::treat_default_time_as_unstored(&[1]);
     let checkpoint = || {
         let (read, published) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
         let (r, p) = (Rc::clone(&read), Rc::clone(&published));
@@ -897,12 +940,16 @@ fn a_batch_whose_time_no_table_stores_is_read_is_left_until_a_delete_applies() {
     seen.push(checkpoint());
     reader.execute("COMMIT", ()).unwrap();
     seen.push(checkpoint());
+    fp::treat_default_time_as_unstored(&[]);
     assert_eq!(
         seen,
         [(true, false), (true, false), (true, false), (true, true)],
         "(batch read, compaction published) at each checkpoint"
     );
-    assert_eq!(rows(&db, "SELECT id FROM t"), lines(&["2"]));
+    assert_eq!(
+        rows(&db, "SELECT id FROM t ORDER BY id"),
+        lines(&["2", "3"])
+    );
 }
 
 #[cfg(feature = "test-failpoints")]

@@ -748,7 +748,8 @@ pub enum VolumeCheck {
     /// The file could not be read
     Unreadable(String),
     /// A V4 file the V4 reader refused, which does not tell a read error
-    /// from damage
+    /// from damage; or a file of a table whose manifest on disk may list
+    /// other files
     Failed(String),
 }
 

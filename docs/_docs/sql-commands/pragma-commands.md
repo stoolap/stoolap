@@ -387,7 +387,7 @@ Reads every volume file the tables list, through a descriptor of its own and pas
 |--------|---------|
 | `table_name` | The volume's table |
 | `segment_id` | The volume |
-| `status` | `ok`, `damaged` (a checksum, the structure or the identity does not match), `unreadable` (the file could not be read) or `failed` (a V4 file the V4 reader refused; it does not tell a read error from damage) |
+| `status` | `ok`, `damaged` (a checksum, the structure or the identity does not match), `unreadable` (the file could not be read) or `failed` (a V4 file the V4 reader refused, which does not tell a read error from damage; or a volume of a table whose manifest on disk may list other files, see [Tables renamed by v0.4.0 or v0.4.1](../architecture/persistence#tables-renamed-by-v040-or-v041)) |
 | `blocks` | The blocks checked when `ok` |
 | `detail` | What did not match, with the file, the column and the row group, or the read error; NULL when `ok` |
 

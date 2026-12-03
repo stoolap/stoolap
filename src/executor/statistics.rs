@@ -48,7 +48,7 @@ impl Executor {
     ) -> Result<Box<dyn QueryResult>> {
         let deadline = ctx.deadline_of_call();
         if let Some(ref table_name) = stmt.table_name {
-            self.engine.check_table_not_read_only(table_name)?;
+            self.engine.check_table_replaceable(table_name)?;
         }
         // Ensure system tables exist
         self.ensure_stats_tables_exist()?;

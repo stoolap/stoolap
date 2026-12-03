@@ -1,0 +1,27 @@
+// Throwaway: databases of v0.4.0 taken on by the last commit before column
+// names were pinned, which writes their volumes in the current format.
+use stoolap::Database;
+fn main() {
+    let dir = std::env::args().nth(1).unwrap();
+    let what = std::env::args().nth(2).unwrap();
+    let db = Database::open(&format!("file://{dir}?compact_threshold=100")).unwrap();
+    let show = |sql: &str| {
+        let rows: Vec<String> = db.query(sql, ()).unwrap().map(|r| {
+            let r = r.unwrap();
+            (0..r.len()).map(|i| r.get::<Option<String>>(i).unwrap().unwrap_or("-".into())).collect::<Vec<_>>().join("|")
+        }).collect();
+        println!("{sql}: {rows:?}");
+    };
+    let statements: &[&str] = match what.as_str() {
+        "read_t" => { show("SELECT CAST(c AS TEXT), TYPEOF(c) FROM t"); &[] }
+        "two_volumes" => &["PRAGMA CHECKPOINT", "INSERT INTO u VALUES (2, 12, 'two')", "PRAGMA CHECKPOINT"],
+        "vector" => &["CREATE INDEX g_v ON g(v) USING HNSW", "PRAGMA CHECKPOINT"],
+        other => panic!("{other}"),
+    };
+    for sql in statements {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    if what == "two_volumes" { show("SELECT CAST(id AS TEXT), CAST(b AS TEXT), l FROM u ORDER BY id"); }
+    if what == "vector" { show("SELECT CAST(id AS TEXT), CAST(y AS TEXT) FROM g ORDER BY VEC_DISTANCE_L2(v, '[1.0, 0.0]') LIMIT 2"); show("SHOW INDEXES FROM g"); }
+    db.close().unwrap();
+}

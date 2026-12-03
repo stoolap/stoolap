@@ -1,0 +1,16 @@
+// Throwaway: one sealed row, a checkpoint at the same point with or without a rename, then ADDs left in the log.
+use stoolap::Database;
+fn main() {
+    let dir = std::env::args().nth(1).unwrap();
+    let rename = std::env::args().nth(2).unwrap() == "rename";
+    let db = Database::open(&format!("file://{dir}")).unwrap();
+    let mut v: Vec<String> = vec!["CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, x INTEGER)".into(), "INSERT INTO u VALUES (1, 11, 22)".into(), "PRAGMA CHECKPOINT".into()];
+    if rename { v.push("ALTER TABLE u RENAME COLUMN x TO y".into()); }
+    v.push("PRAGMA CHECKPOINT".into());
+    for add in ["s TEXT DEFAULT TRUE", "n INTEGER DEFAULT '7'", "f FLOAT DEFAULT 3", "b BOOLEAN DEFAULT 1", "ts TIMESTAMP DEFAULT '2024-05-05'", "s2 TEXT DEFAULT 42", "j JSON DEFAULT '{\"k\":1}'", "nn INTEGER"] {
+        v.push(format!("ALTER TABLE u ADD COLUMN {add}"));
+    }
+    for sql in &v { if let Err(e) = db.execute(sql, ()) { println!("GEN {dir}: {sql}: ERROR {e}"); } }
+    std::mem::forget(db);
+    std::process::exit(0);
+}
