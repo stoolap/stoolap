@@ -613,3 +613,56 @@ fn test_restore_a_snapshot_past_16_mib_twice() {
         assert_eq!(read, payload(77777), "restore {restore}");
     }
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_restore_waits_for_a_rolled_back_drop_to_bring_its_table_back() {
+    use std::sync::mpsc;
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}/restore_rollback", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE keep (id INTEGER PRIMARY KEY)",
+        "INSERT INTO keep VALUES (1)",
+        "PRAGMA SNAPSHOT",
+        "CREATE TABLE late (id INTEGER PRIMARY KEY)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let dropping = db.clone();
+    dropping.execute("BEGIN", ()).unwrap();
+    dropping.execute("DROP TABLE late", ()).unwrap();
+    let (done, finished) = mpsc::channel();
+    let restoring = db.clone();
+    let restore = std::thread::spawn(move || {
+        let restored = restoring.execute("PRAGMA RESTORE", ()).map(|_| ());
+        let _ = done.send(());
+        restored
+    });
+    // The rollback has left the registry and not yet brought `late` back. A
+    // restore that waits for the active transactions alone finishes here
+    let (seen, early) = mpsc::channel();
+    stoolap::test_failpoints::after_rollback_left_registry(move || {
+        let finished_here = finished
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .is_ok();
+        let _ = seen.send(finished_here);
+    });
+    // The restore is waiting for the transaction that holds the drop
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    dropping.execute("ROLLBACK", ()).unwrap();
+    drop(dropping);
+    assert!(
+        !early.recv().unwrap(),
+        "the restore did not wait for the rollback"
+    );
+    restore.join().unwrap().unwrap();
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM keep"), 1);
+    assert!(
+        db.query("SELECT * FROM late", ()).is_err(),
+        "the table the snapshot does not hold came back"
+    );
+}
