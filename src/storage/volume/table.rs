@@ -2765,6 +2765,20 @@ impl SegmentedTable {
         (mgr.seal_generation(), mgr.cold_snapshot().seg_ids)
     }
 
+    /// Refuses a row the hot store would refuse before a volume sees its
+    /// keys; a handle whose schema moved on is told so first, as the fence
+    /// tells it when volumes exist
+    fn refuse_inadmissible(&self, row: &mut Row) -> Result<()> {
+        self.hot.check_admissible(row).map_err(|refused| {
+            let mgr = &self.segment_mgr;
+            if mgr.has_segments() && !mgr.schema_generation_is(self.schema_generation) {
+                mgr.schema_changed()
+            } else {
+                refused
+            }
+        })
+    }
+
     /// Runs `check` outside the fence on a cold snapshot at a settled
     /// generation, its volumes loaded through the snapshot's owners. Under
     /// the fence the schema is checked first, then the generation; the
@@ -5967,8 +5981,7 @@ impl Table for SegmentedTable {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
-        // A row the hot store refuses fails so before a volume sees its keys
-        self.hot.admit_row_values(&mut row)?;
+        self.refuse_inadmissible(&mut row)?;
         let (_read, _seal_guard, _) = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
@@ -5985,8 +5998,7 @@ impl Table for SegmentedTable {
     fn insert_discard(&mut self, mut row: Row) -> Result<i64> {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
-        // A row the hot store refuses fails so before a volume sees its keys
-        self.hot.admit_row_values(&mut row)?;
+        self.refuse_inadmissible(&mut row)?;
         let (_read, _seal_guard, _) = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
@@ -6008,9 +6020,8 @@ impl Table for SegmentedTable {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
-        // A row the hot store refuses fails so before a volume sees its keys
         for row in &mut rows {
-            self.hot.admit_row_values(row)?;
+            self.refuse_inadmissible(row)?;
         }
         let (_read, _seal_guard, _) = Self::fence_after_cold_check(
             &self.segment_mgr,
@@ -11193,9 +11204,6 @@ mod tests {
             for row in rows {
                 self.insert(row)?;
             }
-            Ok(())
-        }
-        fn admit_row_values(&mut self, _row: &mut Row) -> Result<()> {
             Ok(())
         }
         fn update(

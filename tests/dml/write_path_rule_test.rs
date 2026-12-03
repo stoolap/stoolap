@@ -16,7 +16,7 @@
 //! kept and enforced or refused when it is declared, and an evaluation
 //! error is the statement's error on every write path
 
-use stoolap::Database;
+use stoolap::{Database, Value};
 
 fn count(db: &Database, sql: &str) -> i64 {
     db.query_one(sql, ()).unwrap()
@@ -387,6 +387,46 @@ fn a_refused_row_fails_alike_whichever_layer_holds_the_key_it_repeats() {
     assert_eq!(
         table_rows(db.query("SELECT * FROM a ORDER BY id", ())),
         ["1|x", "2|y"]
+    );
+}
+
+#[test]
+fn a_reserved_key_fails_alike_whichever_layer_holds_the_value_it_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE q (id INTEGER PRIMARY KEY, u TEXT UNIQUE, v TEXT)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO q VALUES (1, 'sealed', 'x')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("INSERT INTO q VALUES (2, 'hot', 'x')", ())
+        .unwrap();
+    let mut answers = Vec::new();
+    for taken in ["sealed", "hot"] {
+        for arm in ["DO UPDATE SET v = 'changed'", "DO NOTHING"] {
+            let sql = format!("INSERT INTO q VALUES ($1, '{taken}', 'y') ON CONFLICT (u) {arm}");
+            let answer = match db.execute(&sql, vec![Value::Integer(i64::MIN)]) {
+                Ok(changed) => format!("changed {changed}"),
+                Err(error) => format!("error {error}"),
+            };
+            answers.push((arm, answer));
+        }
+    }
+    assert!(
+        answers
+            .iter()
+            .all(|(_, answer)| answer.contains("reserved")),
+        "{answers:?}"
+    );
+    assert_eq!(answers[0], answers[2], "{answers:?}");
+    assert_eq!(answers[1], answers[3], "{answers:?}");
+    assert_eq!(
+        table_rows(db.query("SELECT * FROM q ORDER BY id", ())),
+        ["1|sealed|x", "2|hot|x"]
     );
 }
 
