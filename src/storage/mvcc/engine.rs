@@ -1437,6 +1437,9 @@ pub struct MVCCEngine {
     registry: Arc<TransactionRegistry>,
     /// Whether the engine is open
     open: Arc<AtomicBool>,
+    /// Whether the open has finished: until then a table's volumes may not
+    /// read as its schema does, and no backup is taken or restored
+    opened: AtomicBool,
     /// The operations every transaction of the engine shares, built once
     operations: OnceLock<Arc<EngineOperations>>,
     /// Cache of transaction version stores per (txn_id, table_name) for proper commit/rollback
@@ -1749,6 +1752,7 @@ impl MVCCEngine {
             version_stores: Arc::new(RwLock::new(KeyMap::default())),
             registry: Arc::new(TransactionRegistry::new()),
             open: Arc::new(AtomicBool::new(false)),
+            opened: AtomicBool::new(false),
             operations: OnceLock::new(),
             txn_version_stores: Arc::new(RwLock::new(I64Map::new())),
             views: RwLock::new(KeyMap::default()),
@@ -1804,9 +1808,12 @@ impl MVCCEngine {
             return Err(error.clone());
         }
         let opened = self.open_engine_once();
-        if let Err(error) = &opened {
-            let _ = self.open_error.set(error.clone());
-            self.abandon_open();
+        match &opened {
+            Ok(()) => self.opened.store(true, Ordering::Release),
+            Err(error) => {
+                let _ = self.open_error.set(error.clone());
+                self.abandon_open();
+            }
         }
         opened
     }
@@ -3718,6 +3725,7 @@ impl MVCCEngine {
         let began = {
             let _ddl = self.ddl.guard();
             // Use CAS to atomically check and set closed
+            self.opened.store(false, Ordering::Release);
             self.open
                 .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
@@ -6466,7 +6474,7 @@ impl MVCCEngine {
     /// timestamped snapshot files. The keep_snapshots config limits how many backup
     /// files are retained per table.
     fn create_backup_snapshot(&self) -> Result<()> {
-        if !self.is_open() {
+        if !self.is_open() || !self.opened.load(Ordering::Acquire) {
             return Err(Error::EngineNotOpen);
         }
 
@@ -6510,10 +6518,6 @@ impl MVCCEngine {
         let _checkpoint_guard = self.checkpoint_mutex.lock();
         // No column, index or view change starts until ddl.bin is written
         let _ddl = self.ddl_guard();
-        // Asked again under the guard an open leaves a table unavailable under
-        for mgr in self.segment_managers.read().values() {
-            mgr.check_available()?;
-        }
 
         // Wait for all in-flight commits to complete before capturing state.
         // The commit path is: start_commit (alloc seq) → commit_all_tables
@@ -7125,7 +7129,7 @@ impl MVCCEngine {
 
     /// Restore the database from a backup snapshot, replacing all current data.
     fn restore_from_snapshot(&self, timestamp: Option<&str>) -> Result<String> {
-        if !self.is_open() {
+        if !self.is_open() || !self.opened.load(Ordering::Acquire) {
             return Err(Error::EngineNotOpen);
         }
         // A restore replaces every table, and a read-only one takes no change
@@ -7165,12 +7169,6 @@ impl MVCCEngine {
 
         // Acquire checkpoint_mutex to prevent concurrent seal/compact/snapshot
         let _checkpoint_guard = self.checkpoint_mutex.lock();
-        // Asked again under the guard an open leaves a table restricted
-        // under, and held: no column change lands inside the restore
-        let _ddl = self.ddl_guard();
-        for mgr in self.segment_managers.read().values() {
-            mgr.check_replaceable()?;
-        }
 
         // Stop accepting new transactions and wait for active ones to drain
         self.registry.stop_accepting_transactions();

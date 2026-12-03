@@ -227,16 +227,15 @@ fn a_rename_made_before_the_pin_keeps_the_default_the_row_read() {
     assert_eq!(texts(&db, renamed), ["1|9|dflt", "2|20|two"]);
 }
 
-/// The first read keeps its type over a close and an open. 2cee7aee read
-/// TEXT at the second open: its first checkpoint wrote the volume again
-/// and gave the DEFAULT the column's type (#1325). The pin leaves the
-/// column out of the volume, so the DEFAULT is read as the log gave it
+/// A DEFAULT of another type left in the log reads in the column's type at
+/// the first open and the second, as commit ad985bec reads it (#1333). The
+/// pin leaves the column out of the volume, so the DEFAULT is what is read
 #[test]
 fn a_default_of_another_type_reads_as_at_the_first_open_after_a_reopen() {
     let (_dir, dsn) = fixture("wal_rename", "");
     let read = "SELECT CAST(s AS TEXT), TYPEOF(s), CAST(n AS TEXT), TYPEOF(n), \
                 CAST(s2 AS TEXT), TYPEOF(s2), CAST(nn AS TEXT), CAST(y AS TEXT) FROM u";
-    let expected = ["true|BOOLEAN|7|INTEGER|42|TEXT|-|22"];
+    let expected = ["true|TEXT|7|INTEGER|42|TEXT|-|22"];
     let db = Database::open(&dsn).unwrap();
     assert_eq!(texts(&db, read), expected, "first open");
     db.close().unwrap();
@@ -654,8 +653,27 @@ mod failures {
         let (dir, dsn) = fixture("two_volumes", "");
         let volumes = volume_files(&dir_of_table(dir.path(), "u"));
         assert_eq!(volumes.len(), 2);
-        // The older volume: the open came to it after the newer one
-        damage(&volumes[0], 24);
+        // The second the manifest lists (their names sort in that order):
+        // the first output is written before the open comes to it
+        damage(&volumes[1], 24);
+        fp::PIN_WRITES_BEFORE_FAIL.store(1, Ordering::SeqCst);
+        let opened = Database::open(&dsn);
+        fp::PIN_WRITES_BEFORE_FAIL.store(0, Ordering::SeqCst);
+        let db = opened.unwrap();
+        let refused = db.execute("SELECT * FROM u", ()).unwrap_err().to_string();
+        assert!(
+            refused.contains("table 'u' is unavailable") && refused.contains("not settled"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_source_damaged_before_its_output_failed_leaves_the_table_unsettled() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, dsn) = fixture("renamed_again", "");
+        let volume = volume_files(&dir_of_table(dir.path(), "u"))[0].clone();
+        // Every source has read whole, from the cache too, when the file changes
+        fp::after_pin_sources_read(move || damage(&volume, 24));
         fp::PIN_WRITES_BEFORE_FAIL.store(1, Ordering::SeqCst);
         let opened = Database::open(&dsn);
         fp::PIN_WRITES_BEFORE_FAIL.store(0, Ordering::SeqCst);
@@ -720,13 +738,15 @@ mod failures {
         assert_eq!(manifests(dir.path()), before, "the close wrote a manifest");
     }
 
-    /// A raw engine opened on `dir` whose pin fails at its manifest, and
-    /// what `beside` answered: it starts on another thread once the pin
-    /// holds the DDL guard, 200 ms before the pin fails
-    fn beside_a_failing_pin(
+    /// What `beside` answered, run on another thread from the hook `install`
+    /// sets, 200 ms before the open of a raw engine on `dir` goes on; the
+    /// pin fails at its manifest when `manifest_fails`
+    fn beside_the_open<T: Send + 'static>(
         dir: &Path,
-        beside: impl FnOnce(&stoolap::storage::mvcc::MVCCEngine) -> Result<(), Error> + Send + 'static,
-    ) -> Result<(), Error> {
+        install: impl FnOnce(Box<dyn FnOnce()>),
+        manifest_fails: bool,
+        beside: impl FnOnce(&stoolap::storage::mvcc::MVCCEngine) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
         use std::sync::{Arc, Mutex};
         let mut config = stoolap::storage::config::Config::with_path(dir.to_str().unwrap());
         config.cleanup.enabled = false;
@@ -734,19 +754,49 @@ mod failures {
         let other = Arc::clone(&engine);
         let running = Arc::new(Mutex::new(None));
         let started = Arc::clone(&running);
-        fp::before_pin_manifest(move || {
+        install(Box::new(move || {
             let handle = std::thread::spawn(move || beside(&other));
             std::thread::sleep(std::time::Duration::from_millis(200));
             *started.lock().unwrap() = Some(handle);
-        });
-        fp::PIN_MANIFEST_FAIL.store(true, Ordering::SeqCst);
+        }));
+        fp::PIN_MANIFEST_FAIL.store(manifest_fails, Ordering::SeqCst);
         let opened = engine.open_engine();
         fp::PIN_MANIFEST_FAIL.store(false, Ordering::SeqCst);
         opened.unwrap();
         let handle = running.lock().unwrap().take();
-        let answered = handle.expect("the open pinned nothing").join().unwrap();
+        let answered = handle.expect("the open came to no hook").join().unwrap();
         engine.close_engine().unwrap();
         answered
+    }
+
+    /// A pin that fails at its manifest, with `beside` begun where it holds
+    /// the DDL guard
+    fn beside_a_failing_pin(
+        dir: &Path,
+        beside: impl FnOnce(&stoolap::storage::mvcc::MVCCEngine) -> Result<(), Error> + Send + 'static,
+    ) -> Result<(), Error> {
+        beside_the_open(dir, fp::before_pin_manifest, true, beside)
+    }
+
+    #[test]
+    fn a_snapshot_begun_before_the_open_mapped_the_volumes_backs_up_no_physical_cell() {
+        use stoolap::storage::traits::Engine;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, dsn) = fixture("no_column", "");
+        let taken = beside_the_open(dir.path(), fp::before_column_pins, false, |engine| {
+            engine.create_snapshot()
+        });
+        match taken {
+            Err(Error::EngineNotOpen) => {}
+            Err(other) => panic!("{other}"),
+            // A backup taken is one of what the table reads
+            Ok(()) => {
+                let db = Database::open(&dsn).unwrap();
+                run(&db, &["PRAGMA RESTORE"]);
+                let read = "SELECT CAST(c AS TEXT) FROM t";
+                assert_eq!(texts(&db, read), ["7"], "the backup holds the cell");
+            }
+        }
     }
 
     #[test]
@@ -755,9 +805,8 @@ mod failures {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, _dsn) = fixture("twice_int", "");
         let refused = beside_a_failing_pin(dir.path(), |engine| engine.create_snapshot())
-            .expect_err("a snapshot was taken of a table left unsettled")
-            .to_string();
-        assert!(refused.contains("is unavailable"), "{refused}");
+            .expect_err("a snapshot was taken of a table left unsettled");
+        assert!(matches!(refused, Error::EngineNotOpen), "{refused}");
         assert!(
             files(dir.path())
                 .keys()
@@ -784,9 +833,8 @@ mod failures {
         let restored = beside_a_failing_pin(dir.path(), |engine| {
             engine.restore_snapshot(None).map(|_| ())
         })
-        .expect_err("a table left unsettled was restored over")
-        .to_string();
-        assert!(restored.contains("is unavailable"), "{restored}");
+        .expect_err("a table left unsettled was restored over");
+        assert!(matches!(restored, Error::EngineNotOpen), "{restored}");
         let after = dir_of(dir.path(), "u");
         for (path, bytes) in &before {
             assert_eq!(after.get(path), Some(bytes), "{path:?} changed");

@@ -557,6 +557,7 @@ thread_local! {
     static PIN_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static PIN_MANIFEST_NEXT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COLUMN_PINS_NEXT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static PIN_SOURCES_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static ANALYZE_ROWS_COLLECTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static SEAL_PASSED_CHANGING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_COUNTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -1009,6 +1010,19 @@ pub fn before_column_pins(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn column_pins_next() {
     let hook = COLUMN_PINS_NEXT_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next pin of a table's column names has
+/// read every source whole, before it writes the first output
+pub fn after_pin_sources_read(hook: impl FnOnce() + 'static) {
+    PIN_SOURCES_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn pin_sources_read() {
+    let hook = PIN_SOURCES_READ_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -4526,6 +4540,7 @@ pub fn reset_all() {
     PIN_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     PIN_MANIFEST_NEXT_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLUMN_PINS_NEXT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    PIN_SOURCES_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
     TIMESTAMP_CHECK_READ_FAILS.with(|slot| slot.set(false));
     ANALYZE_ROWS_COLLECTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_COUNTED_HOOK.with(|slot| *slot.borrow_mut() = None);

@@ -168,7 +168,10 @@ fn prepare(
         .collect::<Result<Vec<Source>>>()
         .map_err(PinFailure::Unsettled)?;
 
-    // Every source read whole: what fails from here on is an output's
+    #[cfg(feature = "test-failpoints")]
+    crate::test_failpoints::pin_sources_read();
+    // Every source read whole: what fails from here on is an output's,
+    // unless the source's file no longer checks on disk
     let mut outputs: Vec<Rewrite> = Vec::with_capacity(sources.len());
     for source in sources {
         let written = (|| {
@@ -193,38 +196,35 @@ fn prepare(
                     })
                 })
                 .collect();
-            #[cfg(feature = "test-failpoints")]
-            if crate::test_failpoints::pin_write_fails() {
-                return Err(PinFailure::OutputNotWritten(Error::internal(
-                    "failpoint: volume write failed",
-                )));
-            }
             let segment = snapshot.segs.get(&seg_id);
-            let is_dead = |i: usize| segment.is_some_and(|segment| segment.is_dead(i));
-            let written = rewrite_volume(
-                &dir,
-                &held.schema,
-                mapping.clone(),
-                (seg_id, &volume),
-                is_dead,
-                version,
-                metas.iter().find(|meta| meta.segment_id == seg_id),
-                &unique,
-                &sides,
-                pm.volume_compression(),
-            );
-            // A rewrite reads its source too: the failure is the output's
-            // only when the source still reads whole
-            let output = written.map_err(|error| {
-                match reads_whole(&held.schema, &mapping, seg_id, &volume, is_dead) {
-                    Ok(()) => PinFailure::OutputNotWritten(error),
-                    Err(_) => PinFailure::Unsettled(error),
-                }
-            })?;
+            #[cfg(feature = "test-failpoints")]
+            let write_fails = crate::test_failpoints::pin_write_fails();
+            #[cfg(not(feature = "test-failpoints"))]
+            let write_fails = false;
+            let written = match write_fails {
+                true => Err(Error::internal("failpoint: volume write failed")),
+                false => rewrite_volume(
+                    &dir,
+                    &held.schema,
+                    mapping,
+                    (seg_id, &volume),
+                    |i| segment.is_some_and(|segment| segment.is_dead(i)),
+                    version,
+                    metas.iter().find(|meta| meta.segment_id == seg_id),
+                    &unique,
+                    &sides,
+                    pm.volume_compression(),
+                ),
+            };
+            let failed = |error| match check_source(&volume, identities.get(&seg_id)) {
+                Ok(()) => PinFailure::OutputNotWritten(error),
+                Err(_) => PinFailure::Unsettled(error),
+            };
+            let output = written.map_err(failed)?;
             // The file as the next open reads it, before it takes a source's place
             if let Err(error) = read_volume_from_disk(&output.path) {
                 output.discard();
-                return Err(PinFailure::OutputNotWritten(error));
+                return Err(failed(error));
             }
             // Read with no history, the output gives each column what it holds
             let read = writer::compute_column_mapping_with_drops(
