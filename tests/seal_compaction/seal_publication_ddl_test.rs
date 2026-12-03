@@ -89,3 +89,81 @@ fn a_seal_whose_table_name_another_table_took_publishes_nothing() {
     assert_eq!(rows(&db, "SELECT * FROM t ORDER BY id"), ["100 s"]);
     db.close().unwrap();
 }
+
+const RENAMED_AWAY: [&str; 2] = ["ALTER TABLE t RENAME TO u", "ALTER TABLE spare RENAME TO t"];
+const RENAMED_BACK: [&str; 2] = ["ALTER TABLE t RENAME TO spare", "ALTER TABLE u RENAME TO t"];
+
+fn run_elsewhere(db: &Database, statements: [&'static str; 2]) {
+    let other = db.clone();
+    std::thread::spawn(move || {
+        for sql in statements {
+            other.execute(sql, ()).unwrap();
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+/// `t (id, v)` with rows 1 to 3 sealed and row 4 hot, `spare (id)` sealed;
+/// a checkpoint once the seal chose `t` gives `t`'s name to `spare` and
+/// gives it back once a volume is built. The checkpoint's answer, and
+/// whether a volume was built
+fn checkpoint_with_the_name_lent(db: &Database, index: &str) -> (Result<(), String>, bool) {
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+        index,
+        "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
+        "CREATE TABLE spare (id INTEGER PRIMARY KEY)",
+        "INSERT INTO spare VALUES (100)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO t VALUES (4, 44)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let (away, back, built) = (db.clone(), db.clone(), Rc::new(Cell::new(false)));
+    let seen = Rc::clone(&built);
+    fp::after_seal_candidates_chosen(move || run_elsewhere(&away, RENAMED_AWAY));
+    fp::after_seal_volumes_built(move || {
+        run_elsewhere(&back, RENAMED_BACK);
+        seen.set(true);
+    });
+    let checkpoint = db.execute("PRAGMA CHECKPOINT", ()).map(|_| ());
+    fp::after_seal_candidates_chosen(|| {});
+    fp::after_seal_volumes_built(|| {});
+    if !built.get() {
+        run_elsewhere(db, RENAMED_BACK);
+    }
+    (checkpoint.map_err(|e| e.to_string()), built.get())
+}
+
+#[test]
+fn a_seal_whose_table_name_named_another_table_when_it_took_its_plan_seals_nothing() {
+    for index in ["SELECT 1", "CREATE UNIQUE INDEX t_v ON t (v)"] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "file://{}/db?checkpoint_interval=3600",
+            dir.path().display()
+        );
+        let db = Database::open(&dsn).unwrap();
+        let (checkpoint, built) = checkpoint_with_the_name_lent(&db, index);
+        assert_eq!(checkpoint, Ok(()), "{index}");
+        let all = ["1 1", "2 2", "3 3", "4 44"];
+        assert_eq!(rows(&db, "SELECT * FROM t ORDER BY id"), all, "{index}");
+        assert_eq!(rows(&db, "SELECT * FROM spare"), ["100"], "{index}");
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        assert_eq!(
+            rows(&db, "SELECT * FROM t ORDER BY id"),
+            all,
+            "{index}: sealed"
+        );
+        db.close().unwrap();
+        let db = Database::open(&dsn).unwrap();
+        assert_eq!(
+            rows(&db, "SELECT * FROM t ORDER BY id"),
+            all,
+            "{index}: reopened"
+        );
+        db.close().unwrap();
+        assert!(!built, "{index}: a volume was built for the plan");
+    }
+}

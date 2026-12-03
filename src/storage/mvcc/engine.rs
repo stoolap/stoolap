@@ -9771,7 +9771,17 @@ impl MVCCEngine {
         // Smaller batches = shorter write lock hold time per batch.
         const REMOVE_BATCH_SIZE: usize = 50_000;
 
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::seal_candidates_chosen();
         for (table_name, store, has_segments) in candidates {
+            // The manager and the schema are the store's table's: taken
+            // together under the DDL guard, while the name still names it
+            let ddl = self.ddl_guard();
+            if !(self.version_stores.read().get(&table_name))
+                .is_some_and(|current| Arc::ptr_eq(current, &store))
+            {
+                continue;
+            }
             let mgr = self.get_or_create_segment_manager(&table_name);
             let generation = mgr.schema_generation();
             if generation & 1 != 0 {
@@ -9790,6 +9800,7 @@ impl MVCCEngine {
                     None => continue,
                 }
             };
+            drop(ddl);
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::maintenance_schema_taken();
 
