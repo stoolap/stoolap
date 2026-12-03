@@ -8619,12 +8619,23 @@ impl MVCCEngine {
         definition: u64,
         inputs: &[u64],
     ) -> bool {
+        self.name_binds(table_name, mgr, store)
+            && mgr.definition_epoch() == definition
+            && mgr.holds_all(inputs)
+    }
+
+    /// Whether `table_name` still names `mgr` and `store`: a rename may
+    /// have given the name to another table since they were taken
+    fn name_binds(
+        &self,
+        table_name: &str,
+        mgr: &Arc<crate::storage::volume::manifest::SegmentManager>,
+        store: &Arc<VersionStore>,
+    ) -> bool {
         (self.segment_managers.read().get(table_name))
             .is_some_and(|current| Arc::ptr_eq(current, mgr))
             && (self.version_stores.read().get(table_name))
                 .is_some_and(|current| Arc::ptr_eq(current, store))
-            && mgr.definition_epoch() == definition
-            && mgr.holds_all(inputs)
     }
 
     fn compact_volumes(&self) -> Result<()> {
@@ -9929,9 +9940,10 @@ impl MVCCEngine {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::seal_volumes_built();
             let ddl = self.ddl_guard();
-            // Built before a change of a column's definition since: the
-            // volumes go and the rows stay hot for the next cycle
-            if mgr.definition_epoch() != definition {
+            // Built before a change of a column's definition, or of the
+            // table the name names, since: the volumes go and the rows stay
+            // hot for the next cycle
+            if !self.name_binds(&table_name, &mgr, &store) || mgr.definition_epoch() != definition {
                 drop(ddl);
                 for side in sealed_sides.iter_mut().filter_map(Option::take) {
                     crate::storage::volume::secondary::discard_side(side);

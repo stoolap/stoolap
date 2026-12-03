@@ -34,6 +34,7 @@ mod maintenance_limit_test;
 mod seal_dead_copy_test;
 mod seal_deferral_test;
 mod seal_fence_dml_test;
+mod seal_publication_ddl_test;
 mod seal_publication_window_test;
 mod sealed_index_visibility_test;
 mod sealed_window_columns_test;
