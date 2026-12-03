@@ -778,6 +778,15 @@ pub(crate) fn read_table_checks(data: &[u8], pos: &mut usize) -> Result<Vec<Stri
     Ok(checks)
 }
 
+/// A DEFAULT value a schema record kept, in its column's type: a build
+/// that replayed `TRUE` kept a BOOLEAN for a column of another type
+fn stored_default(value: Value, data_type: DataType) -> Value {
+    match value {
+        Value::Boolean(_) if data_type != DataType::Boolean => value.coerce_to_type(data_type),
+        value => value,
+    }
+}
+
 /// Try to parse a default expression as a simple literal value.
 /// Handles integers, floats, booleans, strings, and NULL without requiring the full SQL parser.
 /// Returns None for complex expressions (function calls, etc.) that can't be precomputed.
@@ -3646,7 +3655,9 @@ impl MVCCEngine {
                 pos += 2;
                 if val_len > 0 && pos + val_len <= data.len() {
                     use super::persistence::deserialize_value;
-                    columns[i].default_value = deserialize_value(&data[pos..pos + val_len]).ok();
+                    columns[i].default_value = deserialize_value(&data[pos..pos + val_len])
+                        .ok()
+                        .map(|value| stored_default(value, columns[i].data_type));
                     pos += val_len;
                 }
             }

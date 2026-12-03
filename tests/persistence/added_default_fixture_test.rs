@@ -47,9 +47,23 @@ fn rows(db: &Database, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// The answers to `sql` on the first open, after a close and an open, and
-/// after a snapshot and a restore
-fn answers(fixture: &str, sql: &str) -> [Vec<String>; 3] {
+/// The volume files of every table directory
+fn volume_files(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(dir.join("volumes"))
+        .unwrap()
+        .map(|table| table.unwrap().path())
+        .filter(|table| table.is_dir())
+        .flat_map(|table| std::fs::read_dir(table).unwrap())
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".vol"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The answers to `sql` on the first open, after a checkpoint that rewrites
+/// the volume, after a close and an open, and after a snapshot and a restore
+fn answers(fixture: &str, sql: &str) -> [Vec<String>; 4] {
     let dir = tempfile::tempdir().unwrap();
     copy_tree(
         &Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -58,8 +72,16 @@ fn answers(fixture: &str, sql: &str) -> [Vec<String>; 3] {
         dir.path(),
     );
     let dsn = format!("file://{}?compact_threshold=2", dir.path().display());
+    let written = volume_files(dir.path());
     let db = Database::open(&dsn).unwrap();
     let first = rows(&db, sql);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let kept = volume_files(dir.path());
+    assert!(
+        written.iter().all(|name| !kept.contains(name)),
+        "{fixture}: the checkpoint left {written:?} as it was"
+    );
+    let rewritten = rows(&db, sql);
     db.close().unwrap();
     let db = Database::open(&dsn).unwrap();
     let reopened = rows(&db, sql);
@@ -67,16 +89,20 @@ fn answers(fixture: &str, sql: &str) -> [Vec<String>; 3] {
     db.execute("PRAGMA RESTORE", ()).unwrap();
     let restored = rows(&db, sql);
     db.close().unwrap();
-    [first, reopened, restored]
+    [first, rewritten, reopened, restored]
 }
 
 #[test]
 fn a_text_column_added_with_default_true_reads_text_at_every_step() {
     let sql = "SELECT id, CAST(s AS TEXT), TYPEOF(s) FROM u ORDER BY id";
     let expected = vec!["1 true TEXT".to_string()];
-    for fixture in ["added_logged", "renamed_added_logged"] {
-        let [first, reopened, restored] = answers(fixture, sql);
+    for fixture in ["added_logged", "added_checkpointed", "renamed_added_logged"] {
+        let [first, rewritten, reopened, restored] = answers(fixture, sql);
         assert_eq!(first, expected, "{fixture}: the first open");
+        assert_eq!(
+            rewritten, expected,
+            "{fixture}: after the volume is rewritten"
+        );
         assert_eq!(reopened, expected, "{fixture}: after a close and an open");
         assert_eq!(restored, expected, "{fixture}: after a restore");
     }
@@ -88,8 +114,9 @@ fn columns_added_with_defaults_of_other_types_read_their_own_type_at_every_step(
                TYPEOF(ts), TYPEOF(n), TYPEOF(j) FROM u ORDER BY id";
     let row = |id| format!("{id} true TEXT INTEGER FLOAT BOOLEAN TIMESTAMP TEXT JSON");
     let expected = vec![row(1), row(2)];
-    let [first, reopened, restored] = answers("added_all_logged", sql);
+    let [first, rewritten, reopened, restored] = answers("added_all_logged", sql);
     assert_eq!(first, expected, "the first open");
+    assert_eq!(rewritten, expected, "after the volume is rewritten");
     assert_eq!(reopened, expected, "after a close and an open");
     assert_eq!(restored, expected, "after a restore");
 }

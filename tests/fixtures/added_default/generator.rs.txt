@@ -30,6 +30,19 @@ const ADDS: &[&str] = &[
     "ALTER TABLE u ADD COLUMN j JSON DEFAULT '{\"k\": 1}'",
 ];
 
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if entry.file_name() != "db.lock" {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 fn main() {
     let out = std::env::args().nth(1).expect("an output directory");
 
@@ -37,6 +50,15 @@ fn main() {
     let db = open(&out, "added_logged");
     run(&db, "added_logged", BEFORE);
     run(&db, "added_logged", &ADDS[..1]);
+
+    // added_logged opened again by this release and checkpointed, the
+    // volume left as it was, the process gone unclosed
+    let from = std::path::Path::new(&out).join("added_logged");
+    let to = std::path::Path::new(&out).join("added_checkpointed");
+    copy_tree(&from, &to);
+    std::mem::forget(db);
+    let db = open(&out, "added_checkpointed");
+    run(&db, "added_checkpointed", &["PRAGMA CHECKPOINT"]);
     std::mem::forget(db);
 
     // Every add, then row 2, in the log alone
