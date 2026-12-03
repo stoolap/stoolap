@@ -470,7 +470,11 @@ fn the_last_auto_increment_id_is_taken_alike_whichever_layer_holds_the_conflict(
         let rows = table_rows(db.query(&format!("SELECT * FROM {table} ORDER BY id"), ()));
         answers.push((answer, rows));
     }
-    assert_eq!(answers[0], answers[1], "sealed, then hot");
+    let left = (
+        "error invalid argument: AUTO_INCREMENT counter exhausted for column 'id'".to_string(),
+        vec!["1|a|0".to_string(), "2|b|0".to_string()],
+    );
+    assert_eq!(answers, [left.clone(), left], "sealed, then hot");
 }
 
 #[test]
@@ -491,7 +495,7 @@ fn a_refused_row_takes_an_id_alike_in_memory_and_in_a_file_without_volumes() {
         db.execute("INSERT INTO r (v) VALUES ('x')", ()).unwrap();
         ids.push(table_rows(db.query("SELECT id FROM r", ())));
     }
-    assert_eq!(ids[0], ids[1], "memory, then file");
+    assert_eq!(ids, [["2"], ["2"]], "memory, then file");
 }
 
 #[test]

@@ -2781,7 +2781,8 @@ impl SegmentedTable {
             return conflict;
         }
         match hot.admit_loaded_row(row) {
-            Ok(_) => conflict,
+            // A store that admits a row only by inserting it leaves the conflict
+            Ok(_) | Err(Error::NotSupported(_)) => conflict,
             Err(refused) => refused,
         }
     }
@@ -6033,12 +6034,13 @@ impl Table for SegmentedTable {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
-        // The row the check stopped at, whose conflict the batch answers
-        let mut stopped = 0;
+        // The row whose own check failed, in the round that answers
+        let mut stopped = None;
         let fenced = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
             |snapshot, loads| {
+                stopped = None;
                 // Snapshot once for the entire batch — eliminates 3 lock reads per row.
                 let unique_indexes = if rows.len() > 1 && self.hot.has_unique_non_pk_indexes() {
                     Some(self.cold_unique_indexes()?)
@@ -6046,25 +6048,28 @@ impl Table for SegmentedTable {
                     None
                 };
                 for (at, row) in rows.iter().enumerate() {
-                    stopped = at;
-                    self.check_segment_constraints_with_snapshot(
+                    if let Err(failed) = self.check_segment_constraints_with_snapshot(
                         snapshot,
                         loads,
                         row,
                         unique_indexes.as_deref(),
-                    )?;
+                    ) {
+                        stopped = Some(at);
+                        return Err(failed);
+                    }
                 }
                 Ok(())
             },
         );
         let (_read, _seal_guard, _) = match fenced {
             Ok(fenced) => fenced,
+            // The hot store takes a batch in order: a later row's conflict
+            // comes after the rows ahead of it, which this check cannot run
             Err(conflict) => {
-                return Err(Self::key_conflict(
-                    &mut self.hot,
-                    &mut rows[stopped],
-                    conflict,
-                ))
+                return Err(match stopped {
+                    Some(0) => Self::key_conflict(&mut self.hot, &mut rows[0], conflict),
+                    _ => conflict,
+                })
             }
         };
         // Before the hot batch, which keeps the rows written before a failing one
@@ -11572,6 +11577,32 @@ mod tests {
             ]))
             .unwrap();
         assert_eq!(table.row_count(Deadline::NONE).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_sealed_key_conflicts_through_a_hot_table_that_admits_no_row_apart() {
+        let schema = test_schema();
+        let hot = MockHotTable::new(schema.clone(), vec![]);
+        let seg_rows = vec![(
+            2,
+            Row::from_values(vec![Value::Integer(2), Value::Float(20.0)]),
+        )];
+        let mgr = make_segment_mgr(&schema, &seg_rows);
+        let mut table = SegmentedTable::new(Box::new(hot), mgr);
+        let again = || Row::from_values(vec![Value::Integer(2), Value::Float(30.0)]);
+        for inserted in [
+            table.insert_discard(again()).map(drop),
+            table.insert_with_id(again()).map(drop),
+            table.insert_batch(vec![again()]),
+        ] {
+            assert!(
+                matches!(
+                    inserted,
+                    Err(crate::core::Error::PrimaryKeyConstraint { row_id: 2 })
+                ),
+                "{inserted:?}"
+            );
+        }
     }
 
     #[test]

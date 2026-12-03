@@ -86,12 +86,48 @@ fn a_stale_handle_hears_its_schema_changed_before_its_row_is_judged() {
     let mut txn = db.engine().begin_transaction().unwrap();
     let mut table = txn.get_table("t").unwrap();
     db.execute("ALTER TABLE t DROP COLUMN w", ()).unwrap();
-    let narrow = Row::from_values(vec![Value::Integer(5), Value::text("b")]);
-    let inserted = table.insert_discard(narrow);
-    assert!(
-        matches!(inserted, Err(Error::SchemaChanged { .. })),
-        "{inserted:?}"
-    );
+    let narrow = || Row::from_values(vec![Value::Integer(5), Value::text("b")]);
+    for inserted in [
+        table.insert_discard(narrow()).map(drop),
+        table.insert_batch(vec![narrow()]),
+        table.insert_batch(Vec::new()),
+    ] {
+        assert!(
+            matches!(inserted, Err(Error::SchemaChanged { .. })),
+            "{inserted:?}"
+        );
+    }
     drop(table);
     txn.rollback().unwrap();
+}
+
+#[test]
+fn a_batch_conflict_after_its_first_row_moves_no_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_on_close=off",
+        dir.path().display()
+    ))
+    .unwrap();
+    db.execute(
+        "CREATE TABLE s (id INTEGER PRIMARY KEY AUTO_INCREMENT, u TEXT UNIQUE)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO s VALUES (1, 'cold')", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("INSERT INTO s VALUES (2, 'hot')", ()).unwrap();
+    let row = |id: i64, u: &str| Row::from_values(vec![Value::Integer(id), Value::text(u)]);
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let inserted = txn
+        .get_table("s")
+        .unwrap()
+        .insert_batch(vec![row(2, "new"), row(i64::MAX, "cold")]);
+    assert!(inserted.is_err(), "{inserted:?}");
+    txn.rollback().unwrap();
+    db.execute("INSERT INTO s (u) VALUES ('next')", ()).unwrap();
+    let id: i64 = db
+        .query_one("SELECT id FROM s WHERE u = 'next'", ())
+        .unwrap();
+    assert_eq!(id, 3);
 }
