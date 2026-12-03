@@ -5962,11 +5962,13 @@ impl Table for SegmentedTable {
     // DML — writes go to hot buffer, constraints checked against segments
     // =========================================================================
 
-    fn insert_with_id(&mut self, row: Row) -> Result<(i64, Row)> {
+    fn insert_with_id(&mut self, mut row: Row) -> Result<(i64, Row)> {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
+        // A row the hot store refuses fails so before a volume sees its keys
+        self.hot.admit_row_values(&mut row)?;
         let (_read, _seal_guard, _) = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
@@ -5980,9 +5982,11 @@ impl Table for SegmentedTable {
         Ok(result)
     }
 
-    fn insert_discard(&mut self, row: Row) -> Result<i64> {
+    fn insert_discard(&mut self, mut row: Row) -> Result<i64> {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
+        // A row the hot store refuses fails so before a volume sees its keys
+        self.hot.admit_row_values(&mut row)?;
         let (_read, _seal_guard, _) = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
@@ -5999,11 +6003,15 @@ impl Table for SegmentedTable {
         self.hot.admit_loaded_row(row)
     }
 
-    fn insert_batch(&mut self, rows: Vec<Row>) -> Result<()> {
+    fn insert_batch(&mut self, mut rows: Vec<Row>) -> Result<()> {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
+        // A row the hot store refuses fails so before a volume sees its keys
+        for row in &mut rows {
+            self.hot.admit_row_values(row)?;
+        }
         let (_read, _seal_guard, _) = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
@@ -11185,6 +11193,9 @@ mod tests {
             for row in rows {
                 self.insert(row)?;
             }
+            Ok(())
+        }
+        fn admit_row_values(&mut self, _row: &mut Row) -> Result<()> {
             Ok(())
         }
         fn update(

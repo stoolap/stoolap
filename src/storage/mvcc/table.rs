@@ -2251,6 +2251,32 @@ impl MVCCTable {
     /// given, the row validated and coerced; no key is checked
     #[inline]
     fn admit_row(&mut self, row: &mut Row) -> Result<i64> {
+        self.admit_values(row)?;
+
+        // Extract row ID
+        let row_id = self.extract_row_pk(row);
+
+        // An INTEGER PRIMARY KEY doubles as the row id. The row-id maps
+        // now store i64::MIN, but it is still the arena's and the
+        // segment layer's "no row" marker, so the value stays outside
+        // the addressable id space and is reported rather than accepted.
+        if row_id == i64::MIN {
+            return Err(Error::invalid_argument(format!(
+                "PRIMARY KEY value {} is out of range (reserved) for column '{}'",
+                i64::MIN,
+                self.cached_schema
+                    .pk_column_index()
+                    .map(|i| self.cached_schema.columns[i].name.as_str())
+                    .unwrap_or("?"),
+            )));
+        }
+        Ok(row_id)
+    }
+
+    /// The row as the table stores it, its id not taken: the auto-increment
+    /// id given, the row validated and coerced; no key is checked
+    #[inline]
+    fn admit_values(&mut self, row: &mut Row) -> Result<()> {
         // Before any id is taken: a lowering of the counter waits or sees it
         if !self.inserting {
             (self.local_store()?.read()).note_inserting();
@@ -2291,26 +2317,7 @@ impl MVCCTable {
         }
 
         // Validate and coerce row AFTER auto-increment has filled in the primary key
-        self.validate_and_coerce_row(row)?;
-
-        // Extract row ID
-        let row_id = self.extract_row_pk(row);
-
-        // An INTEGER PRIMARY KEY doubles as the row id. The row-id maps
-        // now store i64::MIN, but it is still the arena's and the
-        // segment layer's "no row" marker, so the value stays outside
-        // the addressable id space and is reported rather than accepted.
-        if row_id == i64::MIN {
-            return Err(Error::invalid_argument(format!(
-                "PRIMARY KEY value {} is out of range (reserved) for column '{}'",
-                i64::MIN,
-                self.cached_schema
-                    .pk_column_index()
-                    .map(|i| self.cached_schema.columns[i].name.as_str())
-                    .unwrap_or("?"),
-            )));
-        }
-        Ok(row_id)
+        self.validate_and_coerce_row(row)
     }
 
     /// Keeps the handle's changes with its transaction: the transaction's
@@ -3914,6 +3921,11 @@ impl Table for MVCCTable {
 
     fn validate_row(&self, row: &mut Row) -> Result<()> {
         self.validate_and_coerce_row(row)
+    }
+
+    fn admit_row_values(&mut self, row: &mut Row) -> Result<()> {
+        let _admitted = TxnGate::admit_for(&self.gate)?;
+        self.admit_values(row)
     }
 
     fn admit_loaded_row(&mut self, row: &mut Row) -> Result<i64> {

@@ -37,7 +37,7 @@ CREATE TABLE users (
 );
 ```
 
-A NOT NULL column refuses NULL on every write: INSERT, UPDATE and the update of an upsert (`ON CONFLICT DO UPDATE`, `ON DUPLICATE KEY UPDATE`), inside or outside a transaction, and COPY, whether the row is still in memory or already in a frozen volume. The statement fails with the NOT NULL constraint error, `not null constraint failed for column <name>`, and writes none of its rows.
+A NOT NULL column refuses NULL on every write: INSERT, UPDATE and the update of an upsert (`ON CONFLICT DO UPDATE`, `ON DUPLICATE KEY UPDATE`), inside or outside a transaction, and COPY, whether the row is still in memory or already in a frozen volume. The statement fails with the NOT NULL constraint error, `not null constraint failed for column <name>`, and writes none of its rows. An upsert's proposed row is checked too: a NULL in it fails the statement even when its key already exists, before `DO UPDATE` or `DO NOTHING` would run.
 
 ```sql
 UPDATE users SET name = NULL WHERE id = 1;

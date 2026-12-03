@@ -326,6 +326,71 @@ fn table_rows(rows: stoolap::Result<stoolap::Rows>) -> Vec<String> {
 }
 
 #[test]
+fn a_refused_row_fails_alike_whichever_layer_holds_the_key_it_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, u TEXT UNIQUE, v TEXT NOT NULL)",
+        (),
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO p VALUES (1, 'a1', 'x'), (2, 'a2', 'x'), (3, 'a3', 'x'), (4, 'a4', 'x'), (5, 'a5', 'x')",
+        (),
+    )
+    .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute(
+        "INSERT INTO p VALUES (11, 'b1', 'x'), (12, 'b2', 'x'), (13, 'b3', 'x'), (14, 'b4', 'x'), (15, 'b5', 'x')",
+        (),
+    )
+    .unwrap();
+    let before = table_rows(db.query("SELECT * FROM p ORDER BY id", ()));
+    let mut wrong = Vec::new();
+    for (sealed, hot) in [(1, 11), (2, 12), (3, 13), (4, 14), (5, 15)] {
+        for key in [sealed, hot] {
+            let sql = match key % 10 {
+                1 => format!("INSERT INTO p VALUES ({key}, 'n', NULL) ON CONFLICT (id) DO UPDATE SET v = 'y'"),
+                2 => format!("INSERT INTO p VALUES ({key}, 'n', NULL) ON DUPLICATE KEY UPDATE v = 'y'"),
+                3 => format!("INSERT INTO p VALUES ({key}, 'n', NULL) ON CONFLICT (id) DO NOTHING"),
+                4 => format!(
+                    "INSERT INTO p VALUES (30, '{}{}', NULL) ON CONFLICT (u) DO UPDATE SET v = 'y'",
+                    if key < 10 { 'a' } else { 'b' },
+                    key % 10
+                ),
+                _ => format!("INSERT INTO p VALUES ({key}, 'n', NULL)"),
+            };
+            match db.execute(&sql, ()) {
+                Err(stoolap::Error::NotNullConstraint { column }) if column == "v" => {}
+                other => wrong.push(format!("{sql}: {other:?}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(
+        table_rows(db.query("SELECT * FROM p ORDER BY id", ())),
+        before
+    );
+    db.execute(
+        "CREATE TABLE a (id INTEGER PRIMARY KEY AUTO_INCREMENT, v TEXT NOT NULL)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO a (v) VALUES ('x')", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute(
+        "INSERT INTO a VALUES (NULL, 'y') ON CONFLICT (id) DO UPDATE SET v = 'z'",
+        (),
+    )
+    .unwrap();
+    assert_eq!(
+        table_rows(db.query("SELECT * FROM a ORDER BY id", ())),
+        ["1|x", "2|y"]
+    );
+}
+
+#[test]
 fn a_cascade_stores_the_parent_value_in_the_child_type_or_fails() {
     let db = Database::open("memory://write_path_cascade_type").unwrap();
     db.execute(

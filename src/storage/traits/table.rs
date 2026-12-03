@@ -429,6 +429,12 @@ pub trait Table: Send + Sync {
         Err(Error::NotSupported("admit_loaded_row".to_string()))
     }
 
+    /// The row as an insert stores it, with no id taken and no key checked:
+    /// for a layer that checks keys of its own before the insert
+    fn admit_row_values(&mut self, _row: &mut Row) -> Result<()> {
+        Err(Error::NotSupported("admit_row_values".to_string()))
+    }
+
     /// Writes `plan`, every check done before the first write, so an error
     /// leaves none of it. The rows are taken out; the row ids stay
     fn publish_update(&mut self, plan: &mut PlannedUpdate) -> Result<i32> {
