@@ -2814,10 +2814,13 @@ impl SegmentedTable {
         Err(Self::cold_reads_unsettled(mgr))
     }
 
-    fn write_conflict(row_id: i64) -> crate::core::Error {
-        crate::core::Error::internal(format!(
-            "write conflict: row {row_id} was changed by another transaction while the statement read it"
-        ))
+    fn write_conflict(table: &str, row_id: i64) -> crate::core::Error {
+        crate::core::Error::write_conflict(
+            table,
+            Some(row_id),
+            None,
+            format!("row {row_id} of table '{table}' was changed by another transaction while the statement read it"),
+        )
     }
 
     /// The keys a primary key equality, or a primary key IN list, among the
@@ -3018,12 +3021,12 @@ impl SegmentedTable {
         read_from: &mut u64,
     ) -> Result<()> {
         let Some((seg_id, cs, idx)) = self.find_segment_row_in(snap, cut, row_id)? else {
-            return Err(Self::write_conflict(row_id));
+            return Err(Self::write_conflict(self.hot.name(), row_id));
         };
         if *read_from != seg_id {
             let mut reader = super::writer::RowReader::new(Arc::clone(&cs.volume));
             if reader.row(idx, &cs.mapping)? != *old_row {
-                return Err(Self::write_conflict(row_id));
+                return Err(Self::write_conflict(self.hot.name(), row_id));
             }
             *read_from = seg_id;
         }
@@ -3206,7 +3209,7 @@ impl SegmentedTable {
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::cold_claim_taken();
             if quiet.is_none() && hot.has_row_id(id)? {
-                return Err(Self::write_conflict(id));
+                return Err(Self::write_conflict(hot.name(), id));
             }
         }
         // No version published since the round read the hot store: no
@@ -3215,7 +3218,7 @@ impl SegmentedTable {
             for row in rows {
                 let id = row_id(row);
                 if hot.has_row_id(id)? {
-                    return Err(Self::write_conflict(id));
+                    return Err(Self::write_conflict(hot.name(), id));
                 }
             }
         }
@@ -3235,7 +3238,7 @@ impl SegmentedTable {
             .map(row_id)
             .find(|id| committed.contains_key(id))
         {
-            return Err(Self::write_conflict(id));
+            return Err(Self::write_conflict(hot.name(), id));
         }
         Ok(())
     }
@@ -5318,10 +5321,15 @@ impl SegmentedTable {
     }
 
     fn cold_reads_unsettled(mgr: &super::manifest::SegmentManager) -> crate::core::Error {
-        crate::core::Error::internal(format!(
-            "write conflict: the sealed volumes of table '{}' kept changing while the statement read them",
-            mgr.table_name()
-        ))
+        let table = mgr.table_name();
+        crate::core::Error::write_conflict(
+            table.as_str(),
+            None,
+            None,
+            format!(
+                "the sealed volumes of table '{table}' kept changing while the statement read them"
+            ),
+        )
     }
 
     /// The row at `idx` of a located volume, read through its mapping by a

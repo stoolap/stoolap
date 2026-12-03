@@ -578,20 +578,17 @@ Tuple parameters support up to 12 elements. For more, use `params![]` macro or `
 ```rust
 use stoolap::{Database, Error};
 
-match db.execute("INSERT INTO users VALUES (1, 'Alice')", ()) {
-    Ok(affected) => println!("Inserted {} rows", affected),
-    Err(e) => {
-        let msg = e.to_string();
-        if msg.contains("UNIQUE constraint") {
-            println!("Duplicate key");
-        } else if msg.contains("write-write conflict") {
-            println!("Transaction conflict, retry");
-        } else {
-            return Err(e.into());
-        }
-    }
+match db.execute("UPDATE jobs SET status = 'taken' WHERE id = $1 AND status = 'open'", (7,)) {
+    Ok(affected) => println!("Updated {} rows", affected),
+    Err(Error::UniqueConstraint { .. }) => println!("Duplicate key"),
+    // Another transaction holds or changed the row: run the statement, or
+    // the transaction, again
+    Err(e) if e.is_retryable() => println!("Retry: {e}"),
+    Err(e) => return Err(e.into()),
 }
 ```
+
+A write that meets another transaction's uncommitted change, or a SNAPSHOT commit over a row committed since the transaction began, fails at once with `Error::WriteConflict` (kind `write_conflict`). It carries the table, the row and the transaction holding it where they are known, and does not wait for that transaction. `Error::is_retryable()` is true for it, for `TransactionAborted`, and for `SchemaChanged` and `ViewOvertaken`, whose statements may succeed when run again.
 
 ## Thread Safety
 

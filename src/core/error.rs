@@ -203,6 +203,17 @@ pub enum Error {
     #[error("transaction aborted")]
     TransactionAborted,
 
+    /// Another transaction holds or changed what this write needs: the row
+    /// and the transaction holding it where one is known. The write does not
+    /// wait; retrying it, or the transaction, may succeed
+    #[error("write conflict: {detail}")]
+    WriteConflict {
+        table: String,
+        row_id: Option<i64>,
+        holder: Option<i64>,
+        detail: String,
+    },
+
     /// Transaction has already been committed
     #[error("transaction already committed")]
     TransactionCommitted,
@@ -395,6 +406,7 @@ impl Error {
             Error::TransactionAlreadyStarted => "transaction_already_started",
             Error::TransactionEnded => "transaction_ended",
             Error::TransactionAborted => "transaction_aborted",
+            Error::WriteConflict { .. } => "write_conflict",
             Error::TransactionCommitted => "transaction_committed",
             Error::TransactionClosed => "transaction_closed",
             Error::IndexNotFound(_) => "index_not_found",
@@ -515,6 +527,21 @@ impl Error {
         }
     }
 
+    /// Create a new WriteConflict error
+    pub fn write_conflict(
+        table: impl Into<String>,
+        row_id: Option<i64>,
+        holder: Option<i64>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Error::WriteConflict {
+            table: table.into(),
+            row_id,
+            holder,
+            detail: detail.into(),
+        }
+    }
+
     /// Create a new ExpressionEvaluationWithMessage error
     pub fn expression_evaluation(message: impl Into<String>) -> Self {
         Error::ExpressionEvaluationWithMessage {
@@ -578,6 +605,19 @@ impl Error {
                 | Error::TransactionClosed
         )
     }
+
+    /// Whether running the statement, or the transaction, again may succeed:
+    /// another transaction's write was in the way, or the statement's view
+    /// was overtaken by a change it cannot read through
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Error::WriteConflict { .. }
+                | Error::TransactionAborted
+                | Error::SchemaChanged { .. }
+                | Error::ViewOvertaken
+        )
+    }
 }
 
 impl From<std::io::Error> for Error {
@@ -601,6 +641,10 @@ mod tests {
             (
                 Error::table_columns_not_match(1, 2),
                 "table_columns_not_match",
+            ),
+            (
+                Error::write_conflict("t", Some(1), Some(2), "d"),
+                "write_conflict",
             ),
             (Error::DivisionByZero, "division_by_zero"),
         ];

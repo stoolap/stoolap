@@ -504,7 +504,7 @@ fn a_recheck_whose_volumes_keep_changing_fails_the_commit_and_undoes_it() {
     let records = table_wal_records();
     let committed = txn.commit();
     assert!(
-        matches!(&committed, Err(Error::Internal { message }) if message.contains("write conflict")),
+        matches!(&committed, Err(Error::WriteConflict { .. })),
         "{committed:?}"
     );
     assert_eq!(fences.get(), 4, "u once, then three rounds of t");

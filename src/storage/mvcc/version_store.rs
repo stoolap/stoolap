@@ -6199,7 +6199,7 @@ impl VersionStore {
             Entry::Occupied(e) => {
                 let existing_txn = *e.get();
                 if existing_txn != txn_id {
-                    return Err(Self::claim_refused(row_id, existing_txn));
+                    return Err(self.claim_refused(row_id, existing_txn));
                 }
                 Ok(())
             }
@@ -6250,7 +6250,7 @@ impl VersionStore {
             if let Some(&holder) = map.get(row_id)
                 && holder != txn_id
             {
-                return Err(Self::claim_refused(row_id, holder));
+                return Err(self.claim_refused(row_id, holder));
             }
         }
         for row_id in row_ids {
@@ -6261,11 +6261,16 @@ impl VersionStore {
         Ok(())
     }
 
-    fn claim_refused(row_id: i64, holder: i64) -> Error {
-        Error::internal(format!(
-            "row {} has uncommitted changes from transaction {}",
-            row_id, holder
-        ))
+    fn claim_refused(&self, row_id: i64, holder: i64) -> Error {
+        let table = self.table_name();
+        Error::write_conflict(
+            table,
+            Some(row_id),
+            Some(holder),
+            format!(
+                "row {row_id} of table '{table}' has uncommitted changes from transaction {holder}"
+            ),
+        )
     }
 
     /// Check if an index exists
@@ -9433,22 +9438,26 @@ impl TransactionVersionStore {
         };
         for change in &plan.cold {
             if latest(change.row_id).is_some() {
-                return Err(Self::written_since(change.row_id));
+                return Err(self.written_since(change.row_id));
             }
         }
         for (row_id, _, read) in &plan.hot {
             let read = (read.txn_id == self.txn_id).then_some(read.create_time);
             if latest(*row_id) != read {
-                return Err(Self::written_since(*row_id));
+                return Err(self.written_since(*row_id));
             }
         }
         Ok(layout)
     }
 
-    fn written_since(row_id: i64) -> Error {
-        Error::internal(format!(
-            "write conflict: row {row_id} was written since the statement read it"
-        ))
+    fn written_since(&self, row_id: i64) -> Error {
+        let table = self.parent_store.table_name();
+        Error::write_conflict(
+            table,
+            Some(row_id),
+            None,
+            format!("row {row_id} of table '{table}' was written since the statement read it"),
+        )
     }
 
     /// Writes a planned UPDATE `check_planned` passed, under the same hold
@@ -9770,10 +9779,13 @@ impl TransactionVersionStore {
                     self.txn_id.into(),
                     Deadline::NONE,
                 )? {
-                    return Err(Error::internal(format!(
-                        "write conflict: row {} was concurrently inserted by another transaction",
-                        row_id
-                    )));
+                    let table = self.parent_store.table_name();
+                    return Err(Error::write_conflict(
+                        table,
+                        Some(row_id),
+                        None,
+                        format!("row {row_id} of table '{table}' was concurrently inserted by another transaction"),
+                    ));
                 }
             }
         }
@@ -9786,10 +9798,13 @@ impl TransactionVersionStore {
                 // UPDATE path: check that the row hasn't been modified concurrently
                 match self.parent_store.get_latest_version_id(row_id) {
                     Some(latest_txn_id) if latest_txn_id != read_version.txn_id => {
-                        return Err(Error::internal(format!(
-                            "write conflict: row {} was modified by another transaction",
-                            row_id
-                        )));
+                        let table = self.parent_store.table_name();
+                        return Err(Error::write_conflict(
+                            table,
+                            Some(row_id),
+                            Some(latest_txn_id),
+                            format!("row {row_id} of table '{table}' was modified by another transaction"),
+                        ));
                     }
                     Some(_) => {}
                     None => {
@@ -9811,10 +9826,13 @@ impl TransactionVersionStore {
                     .has_any_visible_version(&[row_id], self.txn_id.into(), Deadline::NONE)?
                     .is_some()
                 {
-                    return Err(Error::internal(format!(
-                        "write conflict: row {} was concurrently inserted by another transaction",
-                        row_id
-                    )));
+                    let table = self.parent_store.table_name();
+                    return Err(Error::write_conflict(
+                        table,
+                        Some(row_id),
+                        None,
+                        format!("row {row_id} of table '{table}' was concurrently inserted by another transaction"),
+                    ));
                 }
             }
         }

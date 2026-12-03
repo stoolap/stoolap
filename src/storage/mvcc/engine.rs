@@ -11678,10 +11678,15 @@ impl EngineOperations {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::commit_round_moved();
         }
-        Err(Error::internal(format!(
-            "write conflict: the sealed volumes of table '{}' kept changing while the commit read them",
-            mgr.table_name()
-        )))
+        let table = mgr.table_name();
+        Err(Error::write_conflict(
+            table.as_str(),
+            None,
+            None,
+            format!(
+                "the sealed volumes of table '{table}' kept changing while the commit read them"
+            ),
+        ))
     }
 
     /// One round of the cold recheck against `snapshot`: the keys of the

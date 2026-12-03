@@ -3255,8 +3255,7 @@ impl MVCCTable {
             .iter()
             .filter_map(|(row_id, _, read)| (read.txn_id != self.txn_id).then_some(*row_id));
         self.version_store
-            .claim_rows_all_or_none(committed, self.txn_id)
-            .map_err(|e| Error::internal(e.to_string()))?;
+            .claim_rows_all_or_none(committed, self.txn_id)?;
         txn_versions.publish_planned(plan, layout);
         Ok(count)
     }
@@ -4034,9 +4033,7 @@ impl Table for MVCCTable {
         // The claim and its write set entry change together, so a failed
         // statement's release cannot fall between them
         let mut writes = self.writes()?;
-        self.version_store
-            .try_claim_row(row_id, self.txn_id)
-            .map_err(|e| Error::internal(e.to_string()))?;
+        self.version_store.try_claim_row(row_id, self.txn_id)?;
         // Track this claim in TransactionVersionStore's write_set so that
         // commit/rollback releases it. Without this, claims made directly
         // on VersionStore (for cold row UPDATE/DELETE) are never released

@@ -67,3 +67,4 @@ mod unique_statement_end_test;
 mod view_overtaken_test;
 mod view_removal_history_test;
 mod visible_row_race_test;
+mod write_conflict_error_test;

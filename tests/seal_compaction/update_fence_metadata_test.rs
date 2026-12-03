@@ -464,7 +464,7 @@ fn a_sealed_row_another_transaction_deleted_and_collected_while_prepared_is_not_
     );
     assert_eq!(left, 0, "the deleted row came back: {updated:?}");
     assert!(
-        matches!(&updated, Err(stoolap::core::Error::Internal { message }) if message.contains("write conflict")),
+        matches!(&updated, Err(stoolap::core::Error::WriteConflict { .. })),
         "{updated:?}"
     );
 }

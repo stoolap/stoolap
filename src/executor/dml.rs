@@ -3366,9 +3366,12 @@ impl Executor {
                         .zip(&scanned_values)
                         .any(|(&(_, c), values)| place.and_then(|p| values.get(p)) != row.get(c));
                     if !passes || moved {
-                        return Err(Error::internal(format!(
-                            "write conflict: row {row_id} of table '{table_name}' changed while the delete read it"
-                        )));
+                        return Err(Error::write_conflict(
+                            table_name.as_str(),
+                            Some(row_id),
+                            None,
+                            format!("row {row_id} of table '{table_name}' changed while the delete read it"),
+                        ));
                     }
                 }
                 if passes && has_returning {
@@ -3399,9 +3402,12 @@ impl Executor {
                     }
                     rounds += 1;
                     if rounds > CHANGED_ROUNDS {
-                        return Err(Error::internal(format!(
-                            "write conflict: the rows of table '{table_name}' kept changing while the delete read them"
-                        )));
+                        return Err(Error::write_conflict(
+                            table_name.as_str(),
+                            None,
+                            None,
+                            format!("the rows of table '{table_name}' kept changing while the delete read them"),
+                        ));
                     }
                     let mut refused: Option<I64Set> = None;
                     for (row_id, row, mark) in changed.drain(..) {
