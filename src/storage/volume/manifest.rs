@@ -1989,10 +1989,6 @@ impl Drop for ColumnSchemaChange {
 /// columns can equal
 const ROW_ID_ORDER: [usize; 1] = [usize::MAX];
 
-/// Compaction batches left out, by their volume ids, with the definition
-/// epoch and the change epoch they were read at
-type DeferredBatches = (u64, u64, Vec<Vec<u64>>);
-
 /// What an open decided a table may not do until the process ends
 enum Restriction {
     /// A listed volume did not load: no statement reads or writes the
@@ -2033,9 +2029,6 @@ pub struct SegmentManager {
     /// Per segment, the volume columns checked for order and the verdict;
     /// volumes are immutable, so a verdict stands until the segment goes
     key_order_verdicts: parking_lot::Mutex<KeyMap<u64, (Vec<usize>, bool)>>,
-    /// The compaction batches left for a time no table stores, with the
-    /// definition epoch and the change epoch they were read at
-    deferred_batches: parking_lot::Mutex<Option<DeferredBatches>>,
     /// Serializes reload attempts. Concurrent callers block on this mutex
     /// instead of spinning, preventing CPU waste during disk I/O.
     reloading: parking_lot::Mutex<()>,
@@ -2129,7 +2122,6 @@ impl SegmentManager {
             recluster_requested: std::sync::atomic::AtomicU64::new(1),
             recluster_done: std::sync::atomic::AtomicU64::new(0),
             key_order_verdicts: parking_lot::Mutex::new(KeyMap::default()),
-            deferred_batches: parking_lot::Mutex::new(None),
             current_eviction_epoch: std::sync::atomic::AtomicU64::new(0),
             reloading: parking_lot::Mutex::new(()),
             persisting: parking_lot::Mutex::new(()),
@@ -2186,7 +2178,6 @@ impl SegmentManager {
             recluster_requested: std::sync::atomic::AtomicU64::new(1),
             recluster_done: std::sync::atomic::AtomicU64::new(0),
             key_order_verdicts: parking_lot::Mutex::new(KeyMap::default()),
-            deferred_batches: parking_lot::Mutex::new(None),
             current_eviction_epoch: std::sync::atomic::AtomicU64::new(0),
             reloading: parking_lot::Mutex::new(()),
             persisting: parking_lot::Mutex::new(()),
@@ -3410,46 +3401,31 @@ impl SegmentManager {
         (requested != done).then_some(requested)
     }
 
-    /// Leaves the compaction batch `ids`, read at definition epoch `epoch`
-    /// and change epoch `changes`, out of later compactions while both stand:
-    /// it gives a time no table stores
-    pub fn defer_batch(&self, ids: &[u64], epoch: u64, changes: u64) {
-        let mut deferred = self.deferred_batches.lock();
-        match &mut *deferred {
-            Some((at, read, batches)) if *at == epoch && *read == changes => {
-                if !batches.iter().any(|held| held == ids) {
-                    batches.push(ids.to_vec());
-                }
-            }
-            _ => *deferred = Some((epoch, changes, vec![ids.to_vec()])),
-        }
-    }
-
-    /// Whether the batch `ids` was left out at definition epoch `epoch`,
-    /// with no segment or tombstone changed since
-    pub fn batch_deferred(&self, ids: &[u64], epoch: u64) -> bool {
-        let changes = self.change_epoch();
-        match &*self.deferred_batches.lock() {
-            Some((at, read, batches)) if *at == epoch && *read == changes => {
-                batches.iter().any(|held| held == ids)
-            }
-            _ => false,
-        }
-    }
-
-    /// The volumes of the batches left out at definition epoch `epoch` while
-    /// they stand, with no segment or tombstone changed since; none otherwise
-    pub fn deferred_ids(&self, epoch: u64) -> Vec<u64> {
-        let changes = self.change_epoch();
-        match &*self.deferred_batches.lock() {
-            Some((at, read, batches)) if *at == epoch && *read == changes => batches.concat(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Bumped after each published segment or tombstone change
-    pub fn change_epoch(&self) -> u64 {
-        self.count_epoch.load(std::sync::atomic::Ordering::Acquire)
+    /// Whether each of `rows` has a copy with authority in a volume after
+    /// volume `after` that every reader sees: reads take the newest copy, so
+    /// no reader reads its copies at or before `after`
+    pub fn hidden_after(&self, rows: &[i64], after: u64) -> bool {
+        // The order and the map under the guards; a lookup may read a file
+        let (segments, newer) = {
+            let manifest = self.manifest.read();
+            let segments = Arc::clone(&*self.segments.read());
+            let Some(at) = manifest.segments.iter().position(|m| m.segment_id == after) else {
+                return false;
+            };
+            let newer: Vec<(u64, i64, i64)> = manifest.segments[at + 1..]
+                .iter()
+                .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
+                .collect();
+            (segments, newer)
+        };
+        rows.iter().all(|&row_id| {
+            newer.iter().any(|&(id, min, max)| {
+                (min..=max).contains(&row_id)
+                    && segments.get(&id).is_some_and(|cs| {
+                        cs.born.is_none() && cs.locate_authoritative(row_id).is_some()
+                    })
+            })
+        })
     }
 
     /// Whether a recluster request is open
@@ -4963,6 +4939,17 @@ impl SegmentManager {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
+    /// Whether the manifest still lists every one of `ids`
+    pub fn holds_all(&self, ids: &[u64]) -> bool {
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        let manifest = self.manifest.read();
+        let held = (manifest.segments.iter())
+            .filter(|m| sorted.binary_search(&m.segment_id).is_ok())
+            .count();
+        held == sorted.len()
+    }
+
     /// Remove specific segments after compaction.
     pub fn remove_segments(&self, segment_ids: &[u64]) {
         self.remove_segments_inner(segment_ids, true);
@@ -5044,6 +5031,17 @@ impl SegmentManager {
         replacement: PreparedReplacement,
         schema: Option<&crate::core::Schema>,
     ) -> crate::core::Result<std::result::Result<(), Box<PreparedReplacement>>> {
+        self.commit_replacement_with(replacement, schema, || {})
+    }
+
+    /// `commit_replacement`, running `before_visible` once the replacement
+    /// is decided and mapped, under those locks, just before the change is made
+    pub(crate) fn commit_replacement_with(
+        &self,
+        replacement: PreparedReplacement,
+        schema: Option<&crate::core::Schema>,
+        before_visible: impl FnOnce(),
+    ) -> crate::core::Result<std::result::Result<(), Box<PreparedReplacement>>> {
         let PreparedReplacement {
             new_volumes,
             old_segment_ids,
@@ -5057,6 +5055,7 @@ impl SegmentManager {
             schema,
             &owners,
             false,
+            before_visible,
         )? {
             Ok(_) => {
                 self.forget_key_order(&old_segment_ids);
@@ -5093,6 +5092,7 @@ impl SegmentManager {
                 schema,
                 &owners,
                 true,
+                || {},
             )?
             .unwrap_or(false);
         self.forget_key_order(old_segment_ids);
@@ -5172,6 +5172,7 @@ impl SegmentManager {
     /// Publishes what `prepare_publication` built when the segments are
     /// still the snapshot it was built on; otherwise builds the map again
     /// under the locks. True when the prepared map was used
+    #[allow(clippy::too_many_arguments)]
     fn commit_publication(
         &self,
         prepared: PreparedPublication,
@@ -5180,6 +5181,7 @@ impl SegmentManager {
         schema: Option<&crate::core::Schema>,
         owners: &[Owners],
         rebuild: bool,
+        before_visible: impl FnOnce(),
     ) -> crate::core::Result<Publication> {
         let mut manifest = self.manifest.write();
         let mut segments = self.segments.write();
@@ -5198,6 +5200,7 @@ impl SegmentManager {
             .iter()
             .map(|(_, vol, meta)| mapping_for(&manifest, vol, meta.schema_version, schema))
             .collect::<crate::core::Result<Vec<_>>>()?;
+        before_visible();
         let born = newest_birth(&segments, old_segment_ids);
         let mut map = if fresh {
             prepared.map
@@ -6016,37 +6019,6 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_batch_is_read_again_when_its_tombstones_change_at_the_same_count() {
-        let mgr = SegmentManager::new("t", None);
-        mgr.add_tombstones(&[2], 1);
-        mgr.defer_batch(&[7, 8], 3, mgr.change_epoch());
-        assert!(mgr.batch_deferred(&[7, 8], 3));
-        mgr.remove_tombstones_for_rows(&[2].into_iter().collect());
-        mgr.add_tombstones(&[1], 2);
-        assert_eq!(mgr.tombstone_count(), 1);
-        assert!(
-            !mgr.batch_deferred(&[7, 8], 3),
-            "a batch deferred with tombstone 2 is still deferred with tombstone 1"
-        );
-    }
-
-    #[test]
-    fn two_batches_deferred_at_one_epoch_both_stay_deferred() {
-        let mgr = SegmentManager::new("t", None);
-        let changes = mgr.change_epoch();
-        mgr.defer_batch(&[7], 3, changes);
-        mgr.defer_batch(&[8], 3, changes);
-        assert!(
-            mgr.batch_deferred(&[7], 3),
-            "the second deferral dropped the first"
-        );
-        assert!(mgr.batch_deferred(&[8], 3));
-        assert_eq!(mgr.deferred_ids(3), [7, 8]);
-        mgr.add_tombstones(&[1], 1);
-        assert!(mgr.deferred_ids(3).is_empty());
-    }
-
-    #[test]
     fn a_small_cleanup_visits_its_batch_not_the_map() {
         let mgr = SegmentManager::new("t", None);
         let ids: Vec<i64> = (0..100_000).collect();
@@ -6788,7 +6760,7 @@ mod tests {
         let owners = mgr.output_owners(&outputs, Vec::new());
         let prepared = mgr.prepare_publication(&outputs, &[1], &owners);
         assert!(mgr
-            .commit_publication(prepared, &outputs, &[1], None, &owners, true)
+            .commit_publication(prepared, &outputs, &[1], None, &owners, true, || {})
             .unwrap()
             .is_ok_and(|fresh| fresh));
         let order: Vec<u64> = mgr
@@ -6975,6 +6947,31 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_handed_back_runs_nothing_before_it_is_visible() {
+        let mgr = SegmentManager::new("replacement_before_visible", None);
+        let a: Vec<i64> = (1..=70).collect();
+        mgr.register_segment(1, volume_of(&a), meta_for_ids(1, &a), None)
+            .unwrap();
+        let outputs = vec![(3, volume_of(&a), meta_for_ids(3, &a))];
+        let prepared = mgr.prepare_replacement(outputs, &[1], Vec::new());
+        let d: Vec<i64> = vec![2, 130];
+        mgr.register_segment(4, volume_of(&d), meta_for_ids(4, &d), None)
+            .unwrap();
+        let ran = std::cell::Cell::new(0);
+        let Ok(Err(stale)) = mgr.commit_replacement_with(prepared, None, || ran.set(ran.get() + 1))
+        else {
+            panic!("a preparation a seal moved under is handed back");
+        };
+        assert_eq!(ran.get(), 0, "ran for a replacement handed back");
+        let (volumes, ids, sides) = (*stale).into_parts();
+        let prepared = mgr.prepare_replacement(volumes, &ids, sides);
+        assert!(mgr
+            .commit_replacement_with(prepared, None, || ran.set(ran.get() + 1))
+            .is_ok_and(|done| done.is_ok()));
+        assert_eq!(ran.get(), 1, "ran once for the published replacement");
+    }
+
+    #[test]
     fn a_publication_prepared_on_a_stale_snapshot_is_computed_under_the_locks() {
         let mgr = SegmentManager::new("publish_stale", None);
         let a: Vec<i64> = (1..=70).collect();
@@ -6992,7 +6989,7 @@ mod tests {
         mgr.register_segment(4, volume_of(&d), meta_for_ids(4, &d), None)
             .unwrap();
         assert!(mgr
-            .commit_publication(prepared, &outputs, &[1], None, &owners, true)
+            .commit_publication(prepared, &outputs, &[1], None, &owners, true, || {})
             .unwrap()
             .is_ok_and(|fresh| !fresh));
         let order: Vec<u64> = mgr

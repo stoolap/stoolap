@@ -870,7 +870,7 @@ fn a_compaction_writes_no_null_for_a_time_it_cannot_store() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn a_batch_left_for_a_time_no_table_stores_is_read_again_once_a_delete_applies() {
+fn a_batch_whose_time_no_table_stores_is_read_is_left_until_a_delete_applies() {
     use std::{cell::Cell, rc::Rc};
     use stoolap::test_failpoints as fp;
     let (_dir, dsn) = copied("v040/renamed_once");
@@ -899,7 +899,7 @@ fn a_batch_left_for_a_time_no_table_stores_is_read_again_once_a_delete_applies()
     seen.push(checkpoint());
     assert_eq!(
         seen,
-        [(true, false), (false, false), (true, false), (true, true)],
+        [(true, false), (true, false), (true, false), (true, true)],
         "(batch read, compaction published) at each checkpoint"
     );
     assert_eq!(rows(&db, "SELECT id FROM t"), lines(&["2"]));
@@ -907,13 +907,25 @@ fn a_batch_left_for_a_time_no_table_stores_is_read_again_once_a_delete_applies()
 
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn a_batch_left_for_a_time_no_table_stores_leaves_the_next_older_volume_to_convert() {
+fn a_volume_whose_time_no_table_stores_a_newer_copy_hides_converts_at_once() {
     use std::{cell::Cell, rc::Rc};
     use stoolap::test_failpoints as fp;
-    let (_dir, dsn) = copied("v042/v4_default_hidden_second");
+    let (dir, dsn) = copied("v042/v4_default_hidden_second");
     let db = Database::open(&format!("{dsn}&target_volume_rows=65536")).unwrap();
+    let v4_files = || {
+        let table_dir =
+            stoolap::storage::volume::manifest::table_dir_named(&dir.path().join("volumes"), "t")
+                .unwrap();
+        std::fs::read_dir(table_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "vol"))
+            .filter(|path| std::fs::read(path).unwrap().starts_with(b"STV4"))
+            .count()
+    };
+    assert_eq!(v4_files(), 2, "the fixture's two older volumes");
     let mut seen = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let (read, published) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
         let (r, p) = (Rc::clone(&read), Rc::clone(&published));
         fp::after_compaction_dedup(move |_| r.set(true));
@@ -923,11 +935,265 @@ fn a_batch_left_for_a_time_no_table_stores_leaves_the_next_older_volume_to_conve
     }
     assert_eq!(
         seen,
-        [(true, false), (true, true), (false, false)],
+        [(true, true), (true, true), (false, false), (false, false)],
         "(batch read, compaction published) at each checkpoint"
+    );
+    assert_eq!(
+        v4_files(),
+        0,
+        "an older volume is left in its format with no write to the table"
     );
     assert_eq!(
         rows(&db, "SELECT COUNT(*), MIN(ts) FROM t"),
         lines(&["65541 2024-01-01T00:00:00+00:00"])
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_truncate_while_a_hidden_time_no_table_stores_is_rewritten_leaves_the_table_empty() {
+    use std::{cell::Cell, rc::Rc};
+    use stoolap::test_failpoints as fp;
+    let (_dir, dsn) = copied("v042/v4_default_hidden_second");
+    let dsn = format!("{dsn}&target_volume_rows=65536");
+    let db = Database::open(&dsn).unwrap();
+    let (other, ran, published) = (
+        db.clone(),
+        Rc::new(Cell::new(false)),
+        Rc::new(Cell::new(false)),
+    );
+    let (r, p) = (Rc::clone(&ran), Rc::clone(&published));
+    fp::after_compaction_outputs_built(move || {
+        std::thread::spawn(move || other.execute("TRUNCATE TABLE t", ()).unwrap())
+            .join()
+            .unwrap();
+        r.set(true);
+    });
+    fp::after_compaction_published(move || p.set(true));
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    fp::after_compaction_outputs_built(|| {});
+    fp::after_compaction_published(|| {});
+    assert_eq!(
+        (ran.get(), published.get()),
+        (true, false),
+        "(outputs built, published)"
+    );
+    assert_eq!(rows(&db, "SELECT COUNT(*) FROM t"), lines(&["0"]));
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(
+        rows(&db, "SELECT COUNT(*) FROM t"),
+        lines(&["0"]),
+        "reopened"
+    );
+}
+
+#[test]
+fn a_checkpoint_that_publishes_nothing_keeps_its_table_history() {
+    let (_dir, dsn) = copied("v040/renamed_once");
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "ALTER TABLE t RENAME COLUMN b TO c",
+        "INSERT INTO t VALUES (2, '2024-02-02')",
+        "PRAGMA CHECKPOINT",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let mut tx = db.begin().unwrap();
+    let a = tx.id();
+    tx.execute("INSERT INTO u VALUES (1)", ()).unwrap();
+    tx.commit().unwrap();
+    db.execute("INSERT INTO u VALUES (2)", ()).unwrap();
+    let sql = format!("SELECT id FROM t AS OF TRANSACTION {a} ORDER BY id");
+    assert_eq!(rows(&db, &sql), lines(&["1", "2"]));
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    assert_eq!(
+        rows(&db, &sql),
+        lines(&["1", "2"]),
+        "a checkpoint that left the table as it was dropped its history"
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_volume_batched_with_a_hidden_time_no_table_stores_is_rewritten_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}/db?checkpoint_interval=3600&compact_threshold=1000",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2024-01-01'",
+        "INSERT INTO t VALUES (11, 'k', '2024-02-01'), (12, 'l', '2024-02-01'), \
+         (13, 'm', '2024-02-01')",
+        "PRAGMA CHECKPOINT",
+        "UPDATE t SET note = 'z' WHERE id = 1",
+        "INSERT INTO t SELECT value, 'n', '2024-03-01' FROM generate_series(100, 2099)",
+        "PRAGMA CHECKPOINT",
+        "DELETE FROM t WHERE id IN (2, 12)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let volume_ids = || {
+        let mut ids: Vec<i64> = db
+            .query("PRAGMA VOLUME_STATS", ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(1).unwrap())
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let before = volume_ids();
+    stoolap::test_failpoints::treat_default_time_as_unstored(&[1]);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    stoolap::test_failpoints::treat_default_time_as_unstored(&[]);
+    let after = volume_ids();
+    assert!(
+        !after.contains(&before[0]) && !after.contains(&before[1]),
+        "the volumes of rows 1 to 3 and 11 to 13 were not rewritten: {before:?} then {after:?}"
+    );
+    assert!(
+        after.contains(&before[2]),
+        "the volume of row 1's newer copy joined the batch: {before:?} then {after:?}"
+    );
+    assert_eq!(
+        rows(&db, "SELECT id, note, ts FROM t WHERE id < 100 ORDER BY id"),
+        lines(&[
+            "1 z 2024-01-01T00:00:00+00:00",
+            "3 c 2024-01-01T00:00:00+00:00",
+            "11 k 2024-02-01T00:00:00+00:00",
+            "13 m 2024-02-01T00:00:00+00:00",
+        ])
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_output_with_a_key_written_null_is_put_in_the_key_order_again() {
+    use stoolap::storage::volume::io::read_volume_from_disk;
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}/db?checkpoint_interval=3600&compact_threshold=1000",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2024-01-01'",
+        "INSERT INTO t VALUES (11, 'k', '2023-12-01'), (12, 'l', '2023-12-01'), \
+         (13, 'm', '2023-12-01')",
+        "PRAGMA CHECKPOINT",
+        "UPDATE t SET note = 'z' WHERE id = 1",
+        "INSERT INTO t SELECT value, 'n', '2024-03-01' FROM generate_series(100, 2099)",
+        "PRAGMA CHECKPOINT",
+        "DELETE FROM t WHERE id IN (2, 12)",
+        "ALTER TABLE t CLUSTER BY (ts)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    stoolap::test_failpoints::treat_default_time_as_unstored(&[1]);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    stoolap::test_failpoints::treat_default_time_as_unstored(&[]);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let table_dir =
+        stoolap::storage::volume::manifest::table_dir_named(&dir.path().join("db/volumes"), "t")
+            .unwrap();
+    let live: Vec<i64> = db
+        .query("PRAGMA VOLUME_STATS", ())
+        .unwrap()
+        .map(|row| row.unwrap().get::<i64>(1).unwrap())
+        .collect();
+    let mut unordered = Vec::new();
+    for id in &live {
+        let path = table_dir.join(format!("vol_{id:016x}.vol"));
+        let volume = read_volume_from_disk(&path).unwrap();
+        if !volume.in_key_order(&[2]).unwrap() {
+            unordered.push(*id);
+        }
+    }
+    assert!(
+        unordered.is_empty(),
+        "volumes {unordered:?} of {live:?} are not in the key's order"
+    );
+    assert_eq!(
+        rows(&db, "SELECT id, note, ts FROM t WHERE id < 100 ORDER BY id"),
+        lines(&[
+            "1 z 2024-01-01T00:00:00+00:00",
+            "3 c 2024-01-01T00:00:00+00:00",
+            "11 k 2023-12-01T00:00:00+00:00",
+            "13 m 2023-12-01T00:00:00+00:00",
+        ])
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_snapshot_begun_before_the_newer_copy_reads_its_own_time() {
+    use std::{cell::Cell, rc::Rc};
+    use stoolap::test_failpoints as fp;
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}/db?checkpoint_interval=3600&compact_threshold=1000",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        "PRAGMA CHECKPOINT",
+        "ALTER TABLE t ADD COLUMN ts TIMESTAMP DEFAULT '2024-01-01'",
+        "DELETE FROM t WHERE id = 2",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let reader = db.clone();
+    reader
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    let _: i64 = reader.query_one("SELECT COUNT(*) FROM t", ()).unwrap();
+    db.execute(
+        "UPDATE t SET note = 'z', ts = '2024-03-01' WHERE id = 1",
+        (),
+    )
+    .unwrap();
+    fp::treat_default_time_as_unstored(&[1]);
+    let checkpoint = || {
+        let (read, published) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let (r, p) = (Rc::clone(&read), Rc::clone(&published));
+        fp::after_compaction_dedup(move |_| r.set(true));
+        fp::after_compaction_published(move || p.set(true));
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        (read.get(), published.get())
+    };
+    let mut seen = vec![checkpoint()];
+    assert_eq!(
+        rows(&reader, "SELECT id, note, ts FROM t ORDER BY id"),
+        lines(&[
+            "1 a 2024-01-01T00:00:00+00:00",
+            "3 c 2024-01-01T00:00:00+00:00"
+        ]),
+        "the snapshot reads the copy the newer volume hides from others"
+    );
+    reader.execute("COMMIT", ()).unwrap();
+    seen.push(checkpoint());
+    fp::treat_default_time_as_unstored(&[]);
+    assert_eq!(
+        seen,
+        [(false, false), (true, true)],
+        "(batch read, compaction published) at each checkpoint, the first behind the snapshot"
+    );
+    assert_eq!(
+        rows(&db, "SELECT id, note, ts FROM t ORDER BY id"),
+        lines(&[
+            "1 z 2024-03-01T00:00:00+00:00",
+            "3 c 2024-01-01T00:00:00+00:00"
+        ])
     );
 }

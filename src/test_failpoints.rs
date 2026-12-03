@@ -458,6 +458,20 @@ pub(crate) fn compaction_tombstones_taken(ddl_held: bool) {
     }
 }
 
+thread_local! {
+    static UNSTORED_DEFAULT_ROWS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Makes a rewrite on this thread judge the TIMESTAMP DEFAULT that each of
+/// `rows` reads as a time no table stores, until called again
+pub fn treat_default_time_as_unstored(rows: &[i64]) {
+    UNSTORED_DEFAULT_ROWS.with(|slot| *slot.borrow_mut() = rows.to_vec());
+}
+
+pub(crate) fn default_time_unstored(row_id: i64) -> bool {
+    UNSTORED_DEFAULT_ROWS.with(|slot| slot.borrow().contains(&row_id))
+}
+
 type CountHook = Box<dyn FnOnce(usize)>;
 
 thread_local! {
@@ -498,6 +512,7 @@ thread_local! {
     static SEAL_VOLUMES_BUILT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMPACTION_OUTPUTS_BUILT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMPACTION_PLANNED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COMPACTION_CANDIDATES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMPACTION_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static MANIFESTS_PERSISTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static BETWEEN_COUNT_CAPTURES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -567,6 +582,19 @@ pub fn after_compaction_planned(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn compaction_planned() {
     let hook = COMPACTION_PLANNED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next compaction chose the tables it
+/// rewrites, before it takes the first one's manager and schema
+pub fn after_compaction_candidates_chosen(hook: impl FnOnce() + 'static) {
+    COMPACTION_CANDIDATES_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn compaction_candidates_chosen() {
+    let hook = COMPACTION_CANDIDATES_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -4389,6 +4417,7 @@ pub fn reset_all() {
     SEAL_VOLUMES_BUILT_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMPACTION_OUTPUTS_BUILT_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMPACTION_PLANNED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMPACTION_CANDIDATES_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMPACTION_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     MANIFESTS_PERSISTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     BETWEEN_COUNT_CAPTURES_HOOK.with(|slot| *slot.borrow_mut() = None);
