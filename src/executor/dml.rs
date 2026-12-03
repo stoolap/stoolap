@@ -4096,14 +4096,39 @@ impl Executor {
     /// The value of column `column`'s default text, evaluated once; an
     /// error when the column's type cannot read it
     pub(crate) fn evaluate_default_expr(
-        &self,
         default_expr: &str,
         column: &str,
         target_type: crate::core::DataType,
     ) -> Result<Value> {
         let expr = parse_stored_expression(default_expr, "default", column)?;
+        Self::evaluate_parsed_default(&expr, column, target_type)
+    }
+
+    /// The value a DEFAULT text kept without its value gives, computed as
+    /// [`Self::evaluate_default_expr`] does; none for a text that does not
+    /// evaluate, or whose value depends on when it is evaluated
+    pub(crate) fn default_of_stored_text(
+        default_expr: &str,
+        column: &str,
+        target_type: crate::core::DataType,
+    ) -> Option<Value> {
+        let expr = parse_stored_expression(default_expr, "default", column).ok()?;
+        let registry = crate::functions::registry::global_registry();
+        if super::volatility::expression_volatility(&expr, registry)
+            != crate::functions::Volatility::Fixed
+        {
+            return None;
+        }
+        Self::evaluate_parsed_default(&expr, column, target_type).ok()
+    }
+
+    fn evaluate_parsed_default(
+        expr: &crate::parser::ast::Expression,
+        column: &str,
+        target_type: crate::core::DataType,
+    ) -> Result<Value> {
         // Constant expression - no row context needed
-        let value = super::expression::evaluate_once(&expr, None)?;
+        let value = super::expression::evaluate_once(expr, None)?;
         match value.try_coerce_to_type(target_type)? {
             read if !value.is_null() && read.is_null() => Err(super::utils::unconvertible_default(
                 &value,
@@ -4280,10 +4305,7 @@ mod tests {
             matches!(programs[1], Some((Err(_), ..))),
             "the DEFAULT, raised by a row that takes it"
         );
-        let executor = create_test_executor();
-        assert!(executor
-            .evaluate_default_expr("(((", "v", DataType::Integer)
-            .is_err());
+        assert!(Executor::evaluate_default_expr("(((", "v", DataType::Integer).is_err());
     }
 
     fn setup_test_table(executor: &Executor) {

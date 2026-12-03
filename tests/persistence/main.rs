@@ -28,6 +28,7 @@ mod close_wakes_cleanup_test;
 mod close_wal_files_test;
 mod column_pin_test;
 mod copy_into_volume_test;
+mod default_text_fixture_test;
 mod dml_lsn_receipt_test;
 mod drop_rename_replay_test;
 mod durability_test;

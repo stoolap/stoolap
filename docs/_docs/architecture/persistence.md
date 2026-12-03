@@ -363,6 +363,17 @@ What to know before upgrading:
 
 If the volumes cannot be written again (a full disk, for example) and every old one read whole, the table is opened read-only for that session: it is read as before, every statement that would change it fails with the error kind `table_read_only`, `PRAGMA RESTORE` is refused, and the other tables work. The next open tries again. If an old volume is missing or does not read, or the new manifest may or may not have been written, the table is unavailable for that session: no statement reads, writes or drops it, no file of it is removed, `PRAGMA VERIFY` reports none of its volumes `ok`, and the next open goes by the manifest that is on disk.
 
+### A DEFAULT kept as text
+
+Up to v0.4.2 an `ALTER TABLE ... ADD COLUMN` left in the WAL, every snapshot written before v0.3.7, and a v0.3.7 close kept a column's DEFAULT as its text, without the value the rows from before the column read. Those releases read the text back only when it was a plain literal; for an expression such as `2 + 3`, `UPPER('a')` or `CAST('2200-01-01' AS TIMESTAMP)` their rows read NULL after a reopen.
+
+A later release gives those rows the value `ADD COLUMN` computes from the text today, which is the value they read in the session that added the column: `5`, `'A'`, `2200-01-01`. The value is computed once at the open and kept by the next checkpoint. A plain literal is read as before.
+
+Two cases keep NULL:
+
+- **A DEFAULT whose value depends on when it is computed**, such as `NOW()`, `CURRENT_TIMESTAMP` or `RANDOM()`. Its value at the add is not known, and the time of the open would be another value. A row written afterwards still takes the DEFAULT as it is written.
+- **A row the older release already wrote with NULL.** Once such a database was opened by that release and checkpointed or closed, the release wrote NULL into the rows themselves, and that is the value they keep. `UPDATE t SET c = <value> WHERE c IS NULL` gives them a value.
+
 ### Crash Safety
 
 | Scenario | Recovery | Data loss? |
