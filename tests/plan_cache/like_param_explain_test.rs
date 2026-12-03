@@ -78,3 +78,28 @@ fn a_like_literal_with_a_prefix_reads_it() {
         );
     }
 }
+
+/// The paths EXPLAIN ANALYZE says the run of `sql` took
+fn paths(db: &Database, sql: &str, pattern: &str) -> String {
+    db.query(&format!("EXPLAIN ANALYZE {sql}"), (pattern,))
+        .unwrap()
+        .map(|row| row.unwrap().get::<String>(0).unwrap())
+        .find(|line| line.trim_start().starts_with("Paths:"))
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_like_literal_beside_a_parameter_without_a_range_is_read() {
+    let db = open("like_param_explain_unbounded");
+    let sql = "SELECT id FROM t WHERE name LIKE $1 AND name LIKE 'n1%'";
+    let read = paths(&db, sql, "n1\u{10FFFF}%");
+    assert!(read.contains("scan.index"), "{read}");
+}
+
+#[test]
+fn a_parameter_without_a_prefix_leaves_the_other_reads() {
+    let db = open("like_param_explain_other_reads");
+    let sql = "SELECT id FROM t WHERE name LIKE $1 AND v > 98";
+    let read = paths(&db, sql, "%son");
+    assert!(read.contains("scan.index"), "{read}");
+}

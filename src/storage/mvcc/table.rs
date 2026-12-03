@@ -1281,11 +1281,13 @@ impl MVCCTable {
                 Some(row_ids)
             }
             Read::LikePrefix { .. } => {
-                let prefix = scope.iter().find_map(|c| match c.get_like_prefix_info() {
-                    Some((name, prefix, false)) if named(name) => Some(prefix),
+                let (prefix, end) = scope.iter().find_map(|c| match c.get_like_prefix_info() {
+                    Some((name, prefix, false)) if named(name) => {
+                        let end = crate::core::pattern::Pattern::prefix_range_end(&prefix)?;
+                        Some((prefix, end))
+                    }
                     _ => None,
                 })?;
-                let end = crate::core::pattern::Pattern::prefix_range_end(&prefix)?;
                 let (min, max) = (Value::text(&prefix), Value::text(&end));
                 let entries = index
                     .find_range(
