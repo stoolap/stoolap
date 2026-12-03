@@ -49,6 +49,7 @@ thread_local! {
 
 thread_local! {
     static READ_ONLY_AT_OPEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static READ_ONLY_AT_OPEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// The next database this thread opens leaves `tables` read-only
@@ -58,7 +59,17 @@ pub fn read_only_at_next_open(tables: &[&str]) {
     });
 }
 
+/// Run once on this thread when its next open reaches the point where
+/// tables are left read-only, the log replayed and the open not yet done
+pub fn before_read_only_at_next_open(hook: impl FnOnce() + 'static) {
+    READ_ONLY_AT_OPEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
 pub(crate) fn read_only_at_open() -> Vec<(String, String)> {
+    let hook = READ_ONLY_AT_OPEN_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
     let tables = READ_ONLY_AT_OPEN.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
     let reason = || "a failpoint left it so".to_string();
     tables.into_iter().map(|table| (table, reason())).collect()
@@ -4408,6 +4419,8 @@ pub fn reset_all() {
     ADOPTION_DIRECTORY_MOVED_HOOK.with(|slot| *slot.borrow_mut() = None);
     RETYPE_OUTPUTS_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     RETYPE_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    READ_ONLY_AT_OPEN.with(|slot| slot.borrow_mut().clear());
+    READ_ONLY_AT_OPEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     ANALYZE_ROWS_COLLECTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_COUNTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     AS_OF_HOT_READ_HOOK.with(|slot| *slot.borrow_mut() = None);

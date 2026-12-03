@@ -533,16 +533,75 @@ fn an_engine_whose_open_was_refused_stays_closed() {
             .collect()
     };
     let before = kept(dir.path());
+    assert!(
+        matches!(engine.force_checkpoint_cycle(), Err(Error::EngineNotOpen)),
+        "a checkpoint ran on an engine that did not open"
+    );
     engine.close_engine().unwrap();
-    assert_eq!(kept(dir.path()), before, "the close wrote a file");
-    drop(engine);
+    assert_eq!(kept(dir.path()), before, "the engine wrote a file");
 
+    // The engine that did not open holds neither the lock nor the log
     let db = Database::open(&dsn).unwrap();
     assert_eq!(
         ints(&db, "SELECT id FROM t ORDER BY id"),
         [[Some(1)], [Some(2)]]
     );
     assert_eq!(ints(&db, "SELECT id FROM ok"), [[Some(1)]]);
+    drop(engine);
+}
+
+#[test]
+fn an_open_beside_one_that_is_refused_is_refused_with_it() {
+    use std::sync::mpsc::channel;
+    let dir = tempfile::tempdir().unwrap();
+    in_snapshots_alone(dir.path());
+    let config = stoolap::storage::config::Config::with_path(dir.path().to_str().unwrap());
+    let engine = std::sync::Arc::new(stoolap::storage::mvcc::MVCCEngine::new(config));
+    let (reached, at_the_point) = channel();
+    let (go_on, held) = channel::<()>();
+    let first = {
+        let engine = std::sync::Arc::clone(&engine);
+        std::thread::spawn(move || {
+            fp::read_only_at_next_open(&["t"]);
+            fp::before_read_only_at_next_open(move || {
+                reached.send(()).unwrap();
+                held.recv().unwrap();
+            });
+            engine.open_engine()
+        })
+    };
+    at_the_point.recv().unwrap();
+    let (done, second) = channel();
+    let beside = {
+        let engine = std::sync::Arc::clone(&engine);
+        std::thread::spawn(move || done.send(engine.open_engine()).unwrap())
+    };
+    let early = second.recv_timeout(std::time::Duration::from_millis(300));
+    assert!(
+        early.is_err(),
+        "answered while the first open ran: {early:?}"
+    );
+    go_on.send(()).unwrap();
+    let first = first.join().unwrap().unwrap_err().to_string();
+    let second = second.recv().unwrap().unwrap_err().to_string();
+    beside.join().unwrap();
+    assert!(first.contains("table 't' was left read-only"), "{first}");
+    assert_eq!(second, first);
+}
+
+#[test]
+fn the_two_halves_of_a_truncate_name_a_renamed_table_alike() {
+    let closed = Closed::with_log(&[ROW_IN_LOG, "ALTER TABLE ok RENAME TO fine"]);
+    let db = closed.open_with(&["fine"], "");
+    let recorded = db.engine().record_truncate_table("fine").unwrap_err();
+    let store = db.engine().get_version_store("fine").unwrap();
+    let truncated = store.truncate_all().unwrap_err();
+    assert_eq!(truncated.to_string(), recorded.to_string());
+    assert!(
+        recorded.to_string().starts_with("table 'fine'"),
+        "{recorded}"
+    );
+    assert_eq!(ints(&db, "SELECT id FROM fine"), [[Some(1)]]);
 }
 
 #[test]

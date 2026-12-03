@@ -1485,6 +1485,9 @@ pub struct MVCCEngine {
     /// Held across a whole close: a second close returns once the first is
     /// done, not once it has begun
     close_serial: Mutex<()>,
+    /// Held across a whole open: a second open returns what the first came
+    /// to, not Ok while the first still recovers
+    open_serial: Mutex<()>,
     /// Seal fence: commits acquire READ (shared, ~5ns), micro-seal acquires WRITE
     /// (exclusive, brief ~100ms) to create a quiet moment where all_hot_empty can
     /// be true. This enables WAL truncation under continuous writes.
@@ -1765,6 +1768,7 @@ impl MVCCEngine {
             hot_limits,
             checkpoint_mutex: Mutex::new(()),
             close_serial: Mutex::new(()),
+            open_serial: Mutex::new(()),
             seal_fence: Arc::new(parking_lot::RwLock::new(())),
             volume_loads: Arc::new(AtomicUsize::new(0)),
             renamed_since_cut: Arc::new(parking_lot::Mutex::new(KeySet::default())),
@@ -1785,18 +1789,37 @@ impl MVCCEngine {
     }
 
     /// Opens the engine (inherent method). An open that fails leaves the
-    /// engine closed for good: no transaction begins and no close writes
+    /// engine closed for good, with its log and its lock let go: no
+    /// transaction begins, nothing is written, and another engine may open
     pub fn open_engine(&self) -> Result<()> {
+        let _opening = self.open_serial.lock();
         if let Some(error) = self.open_error.get() {
             return Err(error.clone());
         }
         let opened = self.open_engine_once();
         if let Err(error) = &opened {
             let _ = self.open_error.set(error.clone());
-            self.registry.stop_accepting_transactions();
-            self.open.store(false, Ordering::Release);
+            self.abandon_open();
         }
         opened
+    }
+
+    /// Lets go of what a failed open took, with no checkpoint: the cleanup
+    /// thread, new transactions, the log and the database's lock
+    fn abandon_open(&self) {
+        if let Some(mut cleanup) = self.cleanup_handle.lock().take() {
+            cleanup.stop();
+        }
+        self.registry.stop_accepting_transactions();
+        self.open.store(false, Ordering::Release);
+        // A lock this engine did not get is another's, and so is the log
+        let lock = self.file_lock.lock().take();
+        if (lock.is_some() || self.path == "memory://")
+            && let Some(ref pm) = *self.persistence
+            && pm.is_enabled()
+        {
+            let _ = pm.stop();
+        }
     }
 
     fn open_engine_once(&self) -> Result<()> {
@@ -10194,6 +10217,9 @@ impl Engine for MVCCEngine {
     }
 
     fn force_checkpoint_cycle(&self) -> Result<()> {
+        if !self.is_open() {
+            return Err(Error::EngineNotOpen);
+        }
         self.refuse_inside_ddl_statement("a checkpoint")?;
         MVCCEngine::checkpoint_cycle_inner(self, true)?;
         self.compact_after_checkpoint_forced()
