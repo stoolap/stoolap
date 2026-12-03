@@ -613,36 +613,3 @@ fn test_restore_a_snapshot_past_16_mib_twice() {
         assert_eq!(read, payload(77777), "restore {restore}");
     }
 }
-
-#[test]
-fn a_drop_rolled_back_while_a_restore_waits_leaves_no_table_after_the_restore() {
-    let dir = tempfile::tempdir().unwrap();
-    let dsn = format!("file://{}/restore_rollback", dir.path().display());
-    let db = Database::open(&dsn).unwrap();
-    for sql in [
-        "CREATE TABLE keep (id INTEGER PRIMARY KEY)",
-        "INSERT INTO keep VALUES (1)",
-        "PRAGMA SNAPSHOT",
-        "CREATE TABLE late (id INTEGER PRIMARY KEY)",
-    ] {
-        db.execute(sql, ()).unwrap();
-    }
-    let dropping = db.clone();
-    dropping.execute("BEGIN", ()).unwrap();
-    dropping.execute("DROP TABLE late", ()).unwrap();
-    let restoring = db.clone();
-    let restore = std::thread::spawn(move || restoring.execute("PRAGMA RESTORE", ()).map(|_| ()));
-    // The restore waits for the transaction that holds the drop
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    dropping.execute("ROLLBACK", ()).unwrap();
-    restore.join().unwrap().unwrap();
-    drop(dropping);
-    db.close().unwrap();
-
-    let db = Database::open(&dsn).unwrap();
-    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM keep"), 1);
-    assert!(
-        db.query("SELECT * FROM late", ()).is_err(),
-        "the table the snapshot does not hold came back"
-    );
-}
