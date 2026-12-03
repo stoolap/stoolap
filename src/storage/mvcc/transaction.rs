@@ -24,7 +24,7 @@ use std::sync::{Arc, OnceLock};
 use crate::core::{Error, IsolationLevel, Result, RowVec, Schema, SchemaColumn};
 use crate::storage::mvcc::commit_log::ReadPoint;
 use crate::storage::mvcc::persistence::DDL_TXN_ID;
-use crate::storage::mvcc::registry::StatementView;
+use crate::storage::mvcc::registry::{ReaderAdmission, StatementView};
 use crate::storage::mvcc::txn_gate::{GateRef, TxnGate};
 use crate::storage::mvcc::TransactionRegistry;
 use crate::storage::traits::transaction::{StatementAccess, TableUse};
@@ -454,6 +454,13 @@ impl MvccTransaction {
         self.gate.get().cloned()
     }
 
+    /// Taken before the transaction leaves the registry when it has table
+    /// changes to undo: it counts as active until the hold drops, so a wait
+    /// for the active transactions (RESTORE) waits for the undo too
+    fn hold_while_undoing(&self) -> Option<ReaderAdmission> {
+        (!self.table_changes.is_empty()).then(|| self.registry.hold_active())
+    }
+
     /// Undoes `changes` of transaction `txn_id`, last first; every change is
     /// undone, and the first that fails is the error. A table this
     /// transaction created is restored under its id, any other on its own
@@ -659,6 +666,7 @@ impl Transaction for MvccTransaction {
                         hold.undo_publication();
                     }
                     ops.discard_pending_tombstones(self.id);
+                    let _undoing = self.hold_while_undoing();
                     self.registry.abort_transaction(self.id);
                     ops.rollback_all_tables(self.id, self.handed_out());
                     self.state = TransactionState::RolledBack;
@@ -690,6 +698,7 @@ impl Transaction for MvccTransaction {
                     // The cold rows the commit deleted or replaced stay: their
                     // tombstones were held back for this marker
                     ops.discard_pending_tombstones(self.id);
+                    let _undoing = self.hold_while_undoing();
                     self.registry.abort_transaction(self.id);
                     if self.handed_out() {
                         ops.finish_all_tables(self.id);
@@ -744,11 +753,14 @@ impl Transaction for MvccTransaction {
         let is_read_only = self.is_read_only();
 
         // Mark transaction as aborted in registry
+        let _undoing = self.hold_while_undoing();
         if is_read_only {
             self.registry.forget_transaction(self.id);
         } else {
             self.registry.abort_transaction(self.id);
         }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::rollback_left_registry();
 
         // Every step of the rollback runs; a table change it could not undo is its error
         let undone = match &self.engine_operations {
@@ -1058,6 +1070,7 @@ impl Drop for MvccTransaction {
             }
 
             // Silent rollback on drop
+            let undoing = self.hold_while_undoing();
             if self.is_read_only() {
                 self.registry.forget_transaction(self.id);
             } else {
@@ -1070,6 +1083,7 @@ impl Drop for MvccTransaction {
                     let changes = std::mem::take(&mut self.table_changes);
                     gate.finish_after_statements(Box::new(move || {
                         Self::undo_unreported(ops.as_ref(), id, &changes);
+                        drop(undoing);
                         ops.rollback_all_tables(id, true);
                         ops.release_keys(id);
                     }));

@@ -1775,6 +1775,13 @@ impl TransactionRegistry {
         Some(ReaderAdmission(Arc::clone(self)))
     }
 
+    /// Counts one more transaction active until the hold drops, accepting
+    /// or not: one that left the registry and still undoes its changes
+    pub(crate) fn hold_active(self: &Arc<Self>) -> ReaderAdmission {
+        self.active_txn_count.fetch_add(1, Ordering::Relaxed);
+        ReaderAdmission(Arc::clone(self))
+    }
+
     /// Gets the count of active transactions.
     #[inline]
     pub fn active_count(&self) -> usize {
