@@ -1981,7 +1981,10 @@ impl MVCCEngine {
                 let schemas = self.schemas.read();
                 let mgrs = self.segment_managers.read();
                 for (table_name, schema) in schemas.iter() {
-                    if let Some(mgr) = mgrs.get(table_name.as_str()) {
+                    // A table no statement reads keeps the mappings it has:
+                    // its volumes were not repaired and may not map
+                    let mapped = mgrs.get(table_name.as_str());
+                    if let Some(mgr) = mapped.filter(|mgr| !mgr.is_unavailable()) {
                         mgr.invalidate_mappings(schema)?;
                     }
                 }
@@ -5795,9 +5798,9 @@ impl MVCCEngine {
     fn mark_unsettled(&self, table: &str, reason: String) {
         eprintln!("Warning: table '{table}' is unavailable: {reason}");
         self.get_or_create_segment_manager(table)
-            .mark_unsettled(reason);
+            .mark_unsettled(reason.clone());
         if let Some(store) = self.version_stores.read().get(table) {
-            store.mark_cold_unavailable();
+            store.mark_cold_unsettled(reason);
         }
     }
 
@@ -6507,6 +6510,10 @@ impl MVCCEngine {
         let _checkpoint_guard = self.checkpoint_mutex.lock();
         // No column, index or view change starts until ddl.bin is written
         let _ddl = self.ddl_guard();
+        // Asked again under the guard an open leaves a table unavailable under
+        for mgr in self.segment_managers.read().values() {
+            mgr.check_available()?;
+        }
 
         // Wait for all in-flight commits to complete before capturing state.
         // The commit path is: start_commit (alloc seq) → commit_all_tables
@@ -7158,6 +7165,12 @@ impl MVCCEngine {
 
         // Acquire checkpoint_mutex to prevent concurrent seal/compact/snapshot
         let _checkpoint_guard = self.checkpoint_mutex.lock();
+        // Asked again under the guard an open leaves a table restricted
+        // under, and held: no column change lands inside the restore
+        let _ddl = self.ddl_guard();
+        for mgr in self.segment_managers.read().values() {
+            mgr.check_replaceable()?;
+        }
 
         // Stop accepting new transactions and wait for active ones to drain
         self.registry.stop_accepting_transactions();

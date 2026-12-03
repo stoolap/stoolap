@@ -1014,6 +1014,21 @@ pub(crate) fn column_pins_next() {
     }
 }
 
+thread_local! {
+    static TIMESTAMP_CHECK_READ_FAILS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next read of a volume's cells by this thread's check of
+/// stored times at open fail
+pub fn fail_next_timestamp_check_read() {
+    TIMESTAMP_CHECK_READ_FAILS.with(|slot| slot.set(true));
+}
+
+pub(crate) fn timestamp_check_read_fails() -> bool {
+    TIMESTAMP_CHECK_READ_FAILS.with(|slot| slot.replace(false))
+}
+
 /// Run once on this thread when its next ANALYZE collected a table's rows,
 /// before it builds the zone maps
 pub fn after_analyze_rows_collected(hook: impl FnOnce() + 'static) {
@@ -4511,6 +4526,7 @@ pub fn reset_all() {
     PIN_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     PIN_MANIFEST_NEXT_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLUMN_PINS_NEXT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TIMESTAMP_CHECK_READ_FAILS.with(|slot| slot.set(false));
     ANALYZE_ROWS_COLLECTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_COUNTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     AS_OF_HOT_READ_HOOK.with(|slot| *slot.borrow_mut() = None);

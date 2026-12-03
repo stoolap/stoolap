@@ -53,3 +53,9 @@ generator_nanos_v0_5_1.rs.txt (tag v0.5.1):
 10. nanos_beside: table t (id, ts TIMESTAMP) with times held as
     nanoseconds, one of them after 2254, which the open reads to check;
     table ok with (1, 10). No column was renamed.
+
+generator_typed_719a18a8.rs.txt (commit 719a18a8, from before a column
+type change rewrote its volumes):
+11. typed_beside: table t (id, k TEXT) with two rows sealed, then MODIFY
+    COLUMN k TIMESTAMP, so the volume holds TEXT under a TIMESTAMP schema;
+    table ok with (1, 10). No column was renamed.

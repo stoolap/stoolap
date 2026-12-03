@@ -342,6 +342,11 @@ pub(super) fn refuse_unstored_timestamps(
         if unread.is_some() {
             return Ok(());
         }
+        #[cfg(feature = "test-failpoints")]
+        if crate::test_failpoints::timestamp_check_read_fails() {
+            unread = Some(Error::internal("failpoint: volume read failed"));
+            return Ok(());
+        }
         let (volume, mapping, ..) = input;
         let cells = match &mut walked {
             Some((held, cells)) if Arc::ptr_eq(held, volume) => cells,

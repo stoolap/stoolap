@@ -1937,6 +1937,8 @@ pub struct VersionStore {
     /// Why the open left the table read-only, for the passes that walk the
     /// stores and for a truncate of the store itself
     cold_read_only: std::sync::OnceLock<String>,
+    /// Why the open left the table unsettled, for a truncate of the store itself
+    cold_unsettled: std::sync::OnceLock<String>,
     /// Auto-increment counter for tables without explicit PK
     auto_increment_counter: AtomicI64,
     /// Open transactions that may hold rows not yet published here, with
@@ -2184,6 +2186,7 @@ impl VersionStore {
             closed: AtomicBool::new(false),
             cold_unavailable: AtomicBool::new(false),
             cold_read_only: std::sync::OnceLock::new(),
+            cold_unsettled: std::sync::OnceLock::new(),
             auto_increment_counter: AtomicI64::new(0),
             inserters: AtomicUsize::new(0),
             lowering: parking_lot::Mutex::new(()),
@@ -2232,6 +2235,7 @@ impl VersionStore {
             closed: AtomicBool::new(false),
             cold_unavailable: AtomicBool::new(false),
             cold_read_only: std::sync::OnceLock::new(),
+            cold_unsettled: std::sync::OnceLock::new(),
             auto_increment_counter: AtomicI64::new(0),
             inserters: AtomicUsize::new(0),
             lowering: parking_lot::Mutex::new(()),
@@ -4960,6 +4964,12 @@ impl VersionStore {
                 reason: reason.clone(),
             });
         }
+        if let Some(reason) = self.cold_unsettled.get() {
+            let table = &self.schema().table_name_lower;
+            return Err(Error::internal(format!(
+                "table '{table}' is unavailable: {reason}"
+            )));
+        }
         let _history = self.begin_history_event();
         // Hold uncommitted_writes(W) for the ENTIRE check-and-clear sequence
         // to prevent TOCTOU race: without this, a concurrent try_claim_row()
@@ -6738,6 +6748,13 @@ impl VersionStore {
     /// Marks the table's volumes incomplete for the rest of the process
     pub(crate) fn mark_cold_unavailable(&self) {
         self.cold_unavailable.store(true, Ordering::Release);
+    }
+
+    /// Marks the table unsettled for the rest of the process, for `reason`:
+    /// its volumes are not read and its files stay as they are
+    pub(crate) fn mark_cold_unsettled(&self, reason: String) {
+        self.mark_cold_unavailable();
+        let _ = self.cold_unsettled.set(reason);
     }
 
     /// Whether the open left one of the table's listed volumes unloaded

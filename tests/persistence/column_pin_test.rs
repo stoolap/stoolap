@@ -529,6 +529,12 @@ mod failures {
                 && (of_u.iter()).all(|row| row.contains("|failed|") && row.contains("not settled")),
             "{checked:?}"
         );
+        let store = db.engine().get_version_store("u").unwrap();
+        let truncated = store.truncate_all().unwrap_err().to_string();
+        assert!(
+            truncated.contains("table 'u' is unavailable") && truncated.contains("not settled"),
+            "{truncated}"
+        );
         run(
             &db,
             &[
@@ -712,5 +718,86 @@ mod failures {
         assert_eq!(manifests(dir.path()), before, "a manifest was written");
         engine.close_engine().unwrap();
         assert_eq!(manifests(dir.path()), before, "the close wrote a manifest");
+    }
+
+    /// A raw engine opened on `dir` whose pin fails at its manifest, and
+    /// what `beside` answered: it starts on another thread once the pin
+    /// holds the DDL guard, 200 ms before the pin fails
+    fn beside_a_failing_pin(
+        dir: &Path,
+        beside: impl FnOnce(&stoolap::storage::mvcc::MVCCEngine) -> Result<(), Error> + Send + 'static,
+    ) -> Result<(), Error> {
+        use std::sync::{Arc, Mutex};
+        let mut config = stoolap::storage::config::Config::with_path(dir.to_str().unwrap());
+        config.cleanup.enabled = false;
+        let engine = Arc::new(stoolap::storage::mvcc::MVCCEngine::new(config));
+        let other = Arc::clone(&engine);
+        let running = Arc::new(Mutex::new(None));
+        let started = Arc::clone(&running);
+        fp::before_pin_manifest(move || {
+            let handle = std::thread::spawn(move || beside(&other));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            *started.lock().unwrap() = Some(handle);
+        });
+        fp::PIN_MANIFEST_FAIL.store(true, Ordering::SeqCst);
+        let opened = engine.open_engine();
+        fp::PIN_MANIFEST_FAIL.store(false, Ordering::SeqCst);
+        opened.unwrap();
+        let handle = running.lock().unwrap().take();
+        let answered = handle.expect("the open pinned nothing").join().unwrap();
+        engine.close_engine().unwrap();
+        answered
+    }
+
+    #[test]
+    fn a_snapshot_begun_before_a_pin_failed_is_refused() {
+        use stoolap::storage::traits::Engine;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, _dsn) = fixture("twice_int", "");
+        let refused = beside_a_failing_pin(dir.path(), |engine| engine.create_snapshot())
+            .expect_err("a snapshot was taken of a table left unsettled")
+            .to_string();
+        assert!(refused.contains("is unavailable"), "{refused}");
+        assert!(
+            files(dir.path())
+                .keys()
+                .all(|path| !path.starts_with(dir.path().join("snapshots"))),
+            "a snapshot file was written"
+        );
+    }
+
+    #[test]
+    fn a_restore_begun_before_a_pin_failed_is_refused() {
+        use stoolap::storage::traits::Engine;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, dsn) = fixture("row_in_log", "");
+        // A snapshot to restore from, taken while the table is read-only
+        fp::PIN_WRITES_BEFORE_FAIL.store(1, Ordering::SeqCst);
+        let opened = Database::open(&dsn);
+        fp::PIN_WRITES_BEFORE_FAIL.store(0, Ordering::SeqCst);
+        let db = opened.unwrap();
+        run(&db, &["PRAGMA SNAPSHOT"]);
+        db.close().unwrap();
+        drop(db);
+
+        let before = dir_of(dir.path(), "u");
+        let restored = beside_a_failing_pin(dir.path(), |engine| {
+            engine.restore_snapshot(None).map(|_| ())
+        })
+        .expect_err("a table left unsettled was restored over")
+        .to_string();
+        assert!(restored.contains("is unavailable"), "{restored}");
+        let after = dir_of(dir.path(), "u");
+        for (path, bytes) in &before {
+            assert_eq!(after.get(path), Some(bytes), "{path:?} changed");
+        }
+    }
+
+    #[test]
+    fn a_table_the_time_check_could_not_read_is_not_mapped_at_open() {
+        let (_dir, dsn) = fixture("typed_beside", "");
+        fp::fail_next_timestamp_check_read();
+        let db = Database::open(&dsn).unwrap();
+        assert_the_other_table_works(&db, "t", "does not read");
     }
 }

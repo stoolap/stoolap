@@ -200,19 +200,27 @@ fn prepare(
                 )));
             }
             let segment = snapshot.segs.get(&seg_id);
-            let output = rewrite_volume(
+            let is_dead = |i: usize| segment.is_some_and(|segment| segment.is_dead(i));
+            let written = rewrite_volume(
                 &dir,
                 &held.schema,
-                mapping,
+                mapping.clone(),
                 (seg_id, &volume),
-                |i| segment.is_some_and(|segment| segment.is_dead(i)),
+                is_dead,
                 version,
                 metas.iter().find(|meta| meta.segment_id == seg_id),
                 &unique,
                 &sides,
                 pm.volume_compression(),
-            )
-            .map_err(PinFailure::OutputNotWritten)?;
+            );
+            // A rewrite reads its source too: the failure is the output's
+            // only when the source still reads whole
+            let output = written.map_err(|error| {
+                match reads_whole(&held.schema, &mapping, seg_id, &volume, is_dead) {
+                    Ok(()) => PinFailure::OutputNotWritten(error),
+                    Err(_) => PinFailure::Unsettled(error),
+                }
+            })?;
             // The file as the next open reads it, before it takes a source's place
             if let Err(error) = read_volume_from_disk(&output.path) {
                 output.discard();
