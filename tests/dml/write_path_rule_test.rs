@@ -235,6 +235,97 @@ fn not_null_refuses_an_update_on_hot_and_sealed_rows() {
 }
 
 #[test]
+fn a_null_in_a_not_null_column_fails_with_the_not_null_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, u TEXT UNIQUE, v TEXT NOT NULL)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'a', 'x')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (2, 'b', 'y')", ())
+        .unwrap();
+    let path = dir.path().join("null_v.csv");
+    std::fs::write(&path, "id,u,v\n5,e,\n").unwrap();
+    let copy = format!(
+        "COPY t FROM '{}' WITH (FORMAT CSV, HEADER TRUE)",
+        path.display()
+    );
+    let statements = [
+        ("INSERT INTO t VALUES (3, 'c', NULL)", "v"),
+        ("INSERT INTO t (id, u) VALUES (3, 'c')", "v"),
+        ("INSERT INTO t SELECT 3, 'c', NULL", "v"),
+        ("UPDATE t SET v = NULL WHERE id = 1", "v"),
+        ("UPDATE t SET v = NULL WHERE id = 2", "v"),
+        (
+            "INSERT INTO t VALUES (1, 'a', 'z') ON CONFLICT (id) DO UPDATE SET v = NULL",
+            "v",
+        ),
+        (
+            "INSERT INTO t VALUES (2, 'b', 'z') ON DUPLICATE KEY UPDATE v = NULL",
+            "v",
+        ),
+        (copy.as_str(), "v"),
+        ("INSERT INTO t VALUES (NULL, 'c', 'z')", "id"),
+        ("INSERT INTO t (u, v) VALUES ('c', 'z')", "id"),
+        ("UPDATE t SET id = NULL WHERE id = 1", "id"),
+        ("UPDATE t SET id = NULL WHERE id = 2", "id"),
+    ];
+    let kept = ["1|a|x", "2|b|y"];
+    let mut wrong = Vec::new();
+    for (sql, refused) in statements {
+        match db.execute(sql, ()) {
+            Err(stoolap::Error::NotNullConstraint { column }) if column == refused => {}
+            other => wrong.push(format!("{sql}: {other:?}")),
+        }
+    }
+    assert_eq!(
+        table_rows(db.query("SELECT * FROM t ORDER BY id", ())),
+        kept
+    );
+    let mut tx = db.begin().unwrap();
+    // COPY does not run inside a transaction
+    for (sql, refused) in statements
+        .iter()
+        .filter(|(sql, _)| !sql.starts_with("COPY"))
+    {
+        match tx.execute(sql, ()) {
+            Err(stoolap::Error::NotNullConstraint { column }) if column == *refused => {}
+            other => wrong.push(format!("in a transaction {sql}: {other:?}")),
+        }
+    }
+    assert_eq!(
+        table_rows(tx.query("SELECT * FROM t ORDER BY id", ())),
+        kept
+    );
+    tx.rollback().unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    db.execute(
+        "CREATE TABLE a (id INTEGER PRIMARY KEY AUTO_INCREMENT, v TEXT)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO a VALUES (NULL, 'x')", ()).unwrap();
+    assert_eq!(table_rows(db.query("SELECT * FROM a", ())), ["1|x"]);
+}
+
+fn table_rows(rows: stoolap::Result<stoolap::Rows>) -> Vec<String> {
+    rows.unwrap()
+        .map(|row| {
+            let row = row.unwrap();
+            (0..row.len())
+                .map(|i| row.get_value(i).unwrap().to_string())
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+#[test]
 fn a_cascade_stores_the_parent_value_in_the_child_type_or_fails() {
     let db = Database::open("memory://write_path_cascade_type").unwrap();
     db.execute(
