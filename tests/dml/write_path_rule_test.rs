@@ -256,33 +256,73 @@ fn a_null_in_a_not_null_column_fails_with_the_not_null_error() {
         path.display()
     );
     let statements = [
-        "INSERT INTO t VALUES (3, 'c', NULL)",
-        "INSERT INTO t (id, u) VALUES (3, 'c')",
-        "INSERT INTO t SELECT 3, 'c', NULL",
-        "UPDATE t SET v = NULL WHERE id = 1",
-        "UPDATE t SET v = NULL WHERE id = 2",
-        "INSERT INTO t VALUES (1, 'a', 'z') ON CONFLICT (id) DO UPDATE SET v = NULL",
-        "INSERT INTO t VALUES (2, 'b', 'z') ON DUPLICATE KEY UPDATE v = NULL",
-        copy.as_str(),
+        ("INSERT INTO t VALUES (3, 'c', NULL)", "v"),
+        ("INSERT INTO t (id, u) VALUES (3, 'c')", "v"),
+        ("INSERT INTO t SELECT 3, 'c', NULL", "v"),
+        ("UPDATE t SET v = NULL WHERE id = 1", "v"),
+        ("UPDATE t SET v = NULL WHERE id = 2", "v"),
+        (
+            "INSERT INTO t VALUES (1, 'a', 'z') ON CONFLICT (id) DO UPDATE SET v = NULL",
+            "v",
+        ),
+        (
+            "INSERT INTO t VALUES (2, 'b', 'z') ON DUPLICATE KEY UPDATE v = NULL",
+            "v",
+        ),
+        (copy.as_str(), "v"),
+        ("INSERT INTO t VALUES (NULL, 'c', 'z')", "id"),
+        ("INSERT INTO t (u, v) VALUES ('c', 'z')", "id"),
+        ("UPDATE t SET id = NULL WHERE id = 1", "id"),
+        ("UPDATE t SET id = NULL WHERE id = 2", "id"),
     ];
+    let kept = ["1|a|x", "2|b|y"];
     let mut wrong = Vec::new();
-    for sql in statements {
+    for (sql, refused) in statements {
         match db.execute(sql, ()) {
-            Err(stoolap::Error::NotNullConstraint { column }) if column == "v" => {}
+            Err(stoolap::Error::NotNullConstraint { column }) if column == refused => {}
             other => wrong.push(format!("{sql}: {other:?}")),
         }
     }
+    assert_eq!(
+        table_rows(db.query("SELECT * FROM t ORDER BY id", ())),
+        kept
+    );
     let mut tx = db.begin().unwrap();
     // COPY does not run inside a transaction
-    for sql in statements.iter().filter(|sql| !sql.starts_with("COPY")) {
+    for (sql, refused) in statements
+        .iter()
+        .filter(|(sql, _)| !sql.starts_with("COPY"))
+    {
         match tx.execute(sql, ()) {
-            Err(stoolap::Error::NotNullConstraint { column }) if column == "v" => {}
+            Err(stoolap::Error::NotNullConstraint { column }) if column == *refused => {}
             other => wrong.push(format!("in a transaction {sql}: {other:?}")),
         }
     }
+    assert_eq!(
+        table_rows(tx.query("SELECT * FROM t ORDER BY id", ())),
+        kept
+    );
     tx.rollback().unwrap();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert_eq!(count(&db, "SELECT COUNT(*) FROM t WHERE v IS NOT NULL"), 2);
+    db.execute(
+        "CREATE TABLE a (id INTEGER PRIMARY KEY AUTO_INCREMENT, v TEXT)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO a VALUES (NULL, 'x')", ()).unwrap();
+    assert_eq!(table_rows(db.query("SELECT * FROM a", ())), ["1|x"]);
+}
+
+fn table_rows(rows: stoolap::Result<stoolap::Rows>) -> Vec<String> {
+    rows.unwrap()
+        .map(|row| {
+            let row = row.unwrap();
+            (0..row.len())
+                .map(|i| row.get_value(i).unwrap().to_string())
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
 }
 
 #[test]

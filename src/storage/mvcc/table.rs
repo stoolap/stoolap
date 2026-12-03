@@ -2277,11 +2277,7 @@ impl MVCCTable {
                                 })?;
                         let _ = row.set(pk_idx, Value::Integer(next_id));
                     } else {
-                        // Non-INTEGER PRIMARY KEY without AUTO_INCREMENT cannot be NULL
-                        return Err(Error::internal(format!(
-                            "NULL value not allowed for PRIMARY KEY column '{}'.",
-                            pk_col.name
-                        )));
+                        return Err(Error::not_null_constraint(&pk_col.name));
                     }
                 } else if let Some(pk_val) = value.as_int64() {
                     // Track max row_id for ORDER BY contiguous iteration optimization.
