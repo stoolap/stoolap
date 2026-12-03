@@ -2175,6 +2175,11 @@ impl MVCCEngine {
                 if stop_flag_clone.load(Ordering::Acquire) {
                     break;
                 }
+                // No maintenance while the open is still giving the volumes their mappings
+                if !engine.opened.load(Ordering::Acquire) {
+                    thread::park_timeout(check_interval);
+                    continue;
+                }
 
                 // Perform cleanup at the original cleanup interval
                 time_since_cleanup += elapsed;
@@ -10354,7 +10359,7 @@ impl Engine for MVCCEngine {
     }
 
     fn force_checkpoint_cycle(&self) -> Result<()> {
-        if !self.is_open() {
+        if !self.is_open() || !self.opened.load(Ordering::Acquire) {
             return Err(Error::EngineNotOpen);
         }
         self.refuse_inside_ddl_statement("a checkpoint")?;

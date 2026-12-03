@@ -203,18 +203,36 @@ pub(crate) fn retype_read_fails() -> bool {
     counted_down(&RETYPE_READS_BEFORE_FAIL)
 }
 
-/// The n-th volume a pin of column names writes fails to write; zero
-/// leaves the writes alone
-pub static PIN_WRITES_BEFORE_FAIL: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-pub(crate) fn pin_write_fails() -> bool {
-    counted_down(&PIN_WRITES_BEFORE_FAIL)
+thread_local! {
+    static PIN_WRITES_BEFORE_FAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PIN_MANIFEST_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A pin of column names fails where it would write its manifest, the
-/// outputs written and the manager holding them
-pub static PIN_MANIFEST_FAIL: AtomicBool = AtomicBool::new(false);
+/// Makes the n-th volume this thread's pins of column names write fail to
+/// write; zero leaves the writes alone
+pub fn fail_pin_write(n: usize) {
+    PIN_WRITES_BEFORE_FAIL.with(|slot| slot.set(n));
+}
+
+pub(crate) fn pin_write_fails() -> bool {
+    PIN_WRITES_BEFORE_FAIL.with(|slot| match slot.get() {
+        0 => false,
+        left => {
+            slot.set(left - 1);
+            left == 1
+        }
+    })
+}
+
+/// Makes this thread's pins of column names fail where they would write
+/// their manifest, the outputs written and the manager holding them
+pub fn fail_pin_manifest(fails: bool) {
+    PIN_MANIFEST_FAILS.with(|slot| slot.set(fails));
+}
+
+pub(crate) fn pin_manifest_fails() -> bool {
+    PIN_MANIFEST_FAILS.with(|slot| slot.get())
+}
 
 pub(crate) fn snapshot_rename_fails() -> bool {
     counted_down(&SNAPSHOT_RENAMES_BEFORE_FAIL)
@@ -4472,8 +4490,8 @@ pub fn reset_all() {
     MANIFEST_WRITE_FAIL.store(false, Release);
     SNAPSHOT_VOLUME_COPY_FAIL.store(false, Release);
     RETYPE_READS_BEFORE_FAIL.store(0, Release);
-    PIN_WRITES_BEFORE_FAIL.store(0, Release);
-    PIN_MANIFEST_FAIL.store(false, Release);
+    PIN_WRITES_BEFORE_FAIL.with(|slot| slot.set(0));
+    PIN_MANIFEST_FAILS.with(|slot| slot.set(false));
     SEAL_REGISTRATION_STALE_ROUNDS.store(0, Release);
     VERSION_ROOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAL_SYNC_HOOK.with(|slot| *slot.borrow_mut() = None);

@@ -434,12 +434,8 @@ fn a_nanosecond_block_that_does_not_read_leaves_the_other_table_open() {
 #[cfg(feature = "test-failpoints")]
 mod failures {
     use super::*;
-    use std::sync::atomic::Ordering;
     use stoolap::test_failpoints as fp;
     use stoolap::Error;
-
-    /// The failpoints below are the process's: one test holds them at a time
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn dir_of(root: &Path, table: &str) -> Files {
         files(&table_dir_named(&root.join("volumes"), table).unwrap())
@@ -451,12 +447,11 @@ mod failures {
 
     #[test]
     fn a_table_whose_volumes_could_not_be_written_is_read_and_takes_no_change() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, dsn) = fixture("row_in_log", "");
         let before = dir_of(dir.path(), "u");
-        fp::PIN_WRITES_BEFORE_FAIL.store(1, Ordering::SeqCst);
+        fp::fail_pin_write(1);
         let opened = Database::open(&dsn);
-        fp::PIN_WRITES_BEFORE_FAIL.store(0, Ordering::SeqCst);
+        fp::fail_pin_write(0);
         let db = opened.unwrap();
         assert_eq!(ints(&db, READ), BOTH_ROWS, "read as before");
         for sql in [
@@ -497,12 +492,11 @@ mod failures {
 
     #[test]
     fn a_pin_whose_manifest_was_not_written_leaves_both_sets_of_files() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, dsn) = fixture("row_in_log", "");
         let before = dir_of(dir.path(), "u");
-        fp::PIN_MANIFEST_FAIL.store(true, Ordering::SeqCst);
+        fp::fail_pin_manifest(true);
         let opened = Database::open(&dsn);
-        fp::PIN_MANIFEST_FAIL.store(false, Ordering::SeqCst);
+        fp::fail_pin_manifest(false);
         let db = opened.unwrap();
         let unsettled = dir_of(dir.path(), "u");
         assert_eq!(
@@ -649,16 +643,15 @@ mod failures {
 
     #[test]
     fn an_output_that_fails_first_does_not_hide_a_source_that_does_not_read() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, dsn) = fixture("two_volumes", "");
         let volumes = volume_files(&dir_of_table(dir.path(), "u"));
         assert_eq!(volumes.len(), 2);
         // The second the manifest lists (their names sort in that order):
         // the first output is written before the open comes to it
         damage(&volumes[1], 24);
-        fp::PIN_WRITES_BEFORE_FAIL.store(1, Ordering::SeqCst);
+        fp::fail_pin_write(1);
         let opened = Database::open(&dsn);
-        fp::PIN_WRITES_BEFORE_FAIL.store(0, Ordering::SeqCst);
+        fp::fail_pin_write(0);
         let db = opened.unwrap();
         let refused = db.execute("SELECT * FROM u", ()).unwrap_err().to_string();
         assert!(
@@ -669,14 +662,13 @@ mod failures {
 
     #[test]
     fn a_source_damaged_before_its_output_failed_leaves_the_table_unsettled() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, dsn) = fixture("renamed_again", "");
         let volume = volume_files(&dir_of_table(dir.path(), "u"))[0].clone();
         // Every source has read whole, from the cache too, when the file changes
         fp::after_pin_sources_read(move || damage(&volume, 24));
-        fp::PIN_WRITES_BEFORE_FAIL.store(1, Ordering::SeqCst);
+        fp::fail_pin_write(1);
         let opened = Database::open(&dsn);
-        fp::PIN_WRITES_BEFORE_FAIL.store(0, Ordering::SeqCst);
+        fp::fail_pin_write(0);
         let db = opened.unwrap();
         let refused = db.execute("SELECT * FROM u", ()).unwrap_err().to_string();
         assert!(
@@ -686,85 +678,75 @@ mod failures {
     }
 
     #[test]
-    fn a_checkpoint_begun_before_a_pin_failed_writes_no_manifest_of_the_table() {
-        use std::sync::{mpsc, Arc, Mutex};
-        use std::time::Duration;
+    fn a_checkpoint_begun_before_the_open_mapped_the_volumes_changes_no_cell() {
         use stoolap::storage::traits::Engine;
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let (dir, _dsn) = fixture("twice_int", "");
-        let manifests = |dir: &Path| -> Files {
-            (files(&dir.join("volumes")).into_iter())
-                .filter(|(path, _)| path.ends_with("manifest.bin"))
-                .collect()
-        };
-        let before = manifests(dir.path());
+        let (dir, dsn) = fixture("no_column", "");
+        let taken = beside_the_open(dir.path(), fp::before_column_pins, false, |engine| {
+            engine.force_checkpoint_cycle()
+        });
+        assert!(matches!(taken, Err(Error::EngineNotOpen)), "{taken:?}");
+        for open in ["first", "second"] {
+            let db = Database::open(&dsn).unwrap();
+            let read = texts(&db, "SELECT CAST(c AS TEXT) FROM t");
+            assert_eq!(read, ["7"], "{open} open");
+            db.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_maintenance_worker_started_before_the_open_waits_for_it() {
+        use std::sync::Arc;
+        let (dir, dsn) = fixture("no_column", "");
         let mut config = stoolap::storage::config::Config::with_path(dir.path().to_str().unwrap());
-        config.cleanup.enabled = false;
+        config.cleanup.interval_secs = 1;
+        config.persistence.checkpoint_interval = 1;
         let engine = Arc::new(stoolap::storage::mvcc::MVCCEngine::new(config));
-        let beside = Arc::clone(&engine);
-        let checkpoint = Arc::new(Mutex::new(None));
-        let started = Arc::clone(&checkpoint);
-        let (taken, managers_taken) = mpsc::channel();
-        let (go, pin_holds_guard) = mpsc::channel::<()>();
-        // Before the open takes the DDL guard for its pins, a checkpoint
-        // runs up to the managers it took and stays there
-        fp::before_column_pins(move || {
-            let handle = std::thread::spawn(move || {
-                fp::after_checkpoint_managers_taken(move || {
-                    let _ = taken.send(());
-                    let _ = pin_holds_guard.recv_timeout(Duration::from_secs(10));
-                });
-                beside.force_checkpoint_cycle()
-            });
-            managers_taken
-                .recv_timeout(Duration::from_secs(10))
-                .expect("the checkpoint did not come to its managers");
-            *started.lock().unwrap() = Some(handle);
-        });
-        // The pin holds the guard and has not failed yet: the checkpoint
-        // goes on to the table and comes to wait for the guard
-        fp::before_pin_manifest(move || {
-            let _ = go.send(());
-            std::thread::sleep(Duration::from_millis(200));
-        });
-        fp::PIN_MANIFEST_FAIL.store(true, Ordering::SeqCst);
-        let opened = engine.open_engine();
-        fp::PIN_MANIFEST_FAIL.store(false, Ordering::SeqCst);
-        opened.unwrap();
-        let handle = checkpoint.lock().unwrap().take();
-        let _ = handle.expect("the open pinned nothing").join().unwrap();
-        assert_eq!(manifests(dir.path()), before, "a manifest was written");
+        engine.start_cleanup();
+        // Long enough for a worker that does not wait to checkpoint
+        fp::before_column_pins(|| std::thread::sleep(std::time::Duration::from_millis(2500)));
+        engine.open_engine().unwrap();
         engine.close_engine().unwrap();
-        assert_eq!(manifests(dir.path()), before, "the close wrote a manifest");
+        drop(engine);
+        let db = Database::open(&dsn).unwrap();
+        assert_eq!(texts(&db, "SELECT CAST(c AS TEXT) FROM t"), ["7"]);
     }
 
     /// What `beside` answered, run on another thread from the hook `install`
-    /// sets, 200 ms before the open of a raw engine on `dir` goes on; the
-    /// pin fails at its manifest when `manifest_fails`
+    /// sets on a raw engine opened on `dir`; the open goes on once the call
+    /// answered, or after 10 s if the call waits on the open. The pin fails
+    /// at its manifest when `manifest_fails`
     fn beside_the_open<T: Send + 'static>(
         dir: &Path,
         install: impl FnOnce(Box<dyn FnOnce()>),
         manifest_fails: bool,
         beside: impl FnOnce(&stoolap::storage::mvcc::MVCCEngine) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        use std::sync::{Arc, Mutex};
+        use std::sync::{mpsc, Arc, Mutex};
+        type Waiting<T> = (Option<Result<T, Error>>, mpsc::Receiver<Result<T, Error>>);
         let mut config = stoolap::storage::config::Config::with_path(dir.to_str().unwrap());
         config.cleanup.enabled = false;
         let engine = Arc::new(stoolap::storage::mvcc::MVCCEngine::new(config));
         let other = Arc::clone(&engine);
-        let running = Arc::new(Mutex::new(None));
-        let started = Arc::clone(&running);
+        let slot: Arc<Mutex<Option<Waiting<T>>>> = Arc::new(Mutex::new(None));
+        let held = Arc::clone(&slot);
         install(Box::new(move || {
-            let handle = std::thread::spawn(move || beside(&other));
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            *started.lock().unwrap() = Some(handle);
+            let (sent, answer) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sent.send(beside(&other));
+            });
+            let early = answer.recv_timeout(std::time::Duration::from_secs(10)).ok();
+            *held.lock().unwrap() = Some((early, answer));
         }));
-        fp::PIN_MANIFEST_FAIL.store(manifest_fails, Ordering::SeqCst);
+        fp::fail_pin_manifest(manifest_fails);
         let opened = engine.open_engine();
-        fp::PIN_MANIFEST_FAIL.store(false, Ordering::SeqCst);
+        fp::fail_pin_manifest(false);
         opened.unwrap();
-        let handle = running.lock().unwrap().take();
-        let answered = handle.expect("the open came to no hook").join().unwrap();
+        let (early, answer) = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the open came to no hook");
+        let answered = early.unwrap_or_else(|| answer.recv().unwrap());
         engine.close_engine().unwrap();
         answered
     }
@@ -781,7 +763,6 @@ mod failures {
     #[test]
     fn a_snapshot_begun_before_the_open_mapped_the_volumes_backs_up_no_physical_cell() {
         use stoolap::storage::traits::Engine;
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, dsn) = fixture("no_column", "");
         let taken = beside_the_open(dir.path(), fp::before_column_pins, false, |engine| {
             engine.create_snapshot()
@@ -802,7 +783,6 @@ mod failures {
     #[test]
     fn a_snapshot_begun_before_a_pin_failed_is_refused() {
         use stoolap::storage::traits::Engine;
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, _dsn) = fixture("twice_int", "");
         let refused = beside_a_failing_pin(dir.path(), |engine| engine.create_snapshot())
             .expect_err("a snapshot was taken of a table left unsettled");
@@ -818,12 +798,11 @@ mod failures {
     #[test]
     fn a_restore_begun_before_a_pin_failed_is_refused() {
         use stoolap::storage::traits::Engine;
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, dsn) = fixture("row_in_log", "");
         // A snapshot to restore from, taken while the table is read-only
-        fp::PIN_WRITES_BEFORE_FAIL.store(1, Ordering::SeqCst);
+        fp::fail_pin_write(1);
         let opened = Database::open(&dsn);
-        fp::PIN_WRITES_BEFORE_FAIL.store(0, Ordering::SeqCst);
+        fp::fail_pin_write(0);
         let db = opened.unwrap();
         run(&db, &["PRAGMA SNAPSHOT"]);
         db.close().unwrap();

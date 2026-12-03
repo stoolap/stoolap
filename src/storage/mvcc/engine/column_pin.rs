@@ -92,7 +92,7 @@ pub(super) fn pin_column_names(
     #[cfg(feature = "test-failpoints")]
     crate::test_failpoints::pin_manifest_next();
     #[cfg(feature = "test-failpoints")]
-    if crate::test_failpoints::PIN_MANIFEST_FAIL.load(Ordering::Acquire) {
+    if crate::test_failpoints::pin_manifest_fails() {
         let failed = Error::internal("failpoint: manifest write failed");
         return Err(PinFailure::Unsettled(failed));
     }
