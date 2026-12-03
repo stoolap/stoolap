@@ -801,17 +801,6 @@ impl Executor {
         Ok(answers)
     }
 
-    /// The context a commit-time rerun of `ctx`'s statement reads through: a
-    /// view it was given is replaced by one taken now, which sees the commit
-    /// that refused the first run
-    fn rerun_context(&self, ctx: &ExecutionContext) -> ExecutionContext {
-        let rerun = ctx.with_incremented_query_depth();
-        if rerun.statement_view().is_some() {
-            return rerun.into_statement_view(self.capture_view());
-        }
-        rerun
-    }
-
     /// Execute an INSERT statement
     pub(crate) fn execute_insert(
         &self,
@@ -1415,7 +1404,8 @@ impl Executor {
                         drop(returning_result);
                         drop(_upsert_guard);
                         let (stmt, ctx, plan) = retry_of;
-                        return self.execute_insert(stmt, &self.rerun_context(ctx), plan);
+                        let rerun = ctx.with_incremented_query_depth();
+                        return self.execute_insert(stmt, &rerun, plan);
                     }
                     Err(e) => return Err(e),
                 }
@@ -1775,7 +1765,8 @@ impl Executor {
                     drop(returning_result);
                     drop(_upsert_guard);
                     let (stmt, ctx, plan) = retry_of;
-                    return self.execute_insert(stmt, &self.rerun_context(ctx), plan);
+                    let rerun = ctx.with_incremented_query_depth();
+                    return self.execute_insert(stmt, &rerun, plan);
                 }
                 Err(e) => return Err(e),
             }

@@ -3816,13 +3816,6 @@ impl VersionStore {
         None
     }
 
-    /// A key an insert may not take: its newest version is a live row
-    /// another transaction published
-    #[inline]
-    fn taken_by_other(head: &VersionChainEntry, txn_id: i64) -> bool {
-        head.version.deleted_at_txn_id == 0 && head.version.txn_id != txn_id
-    }
-
     /// The key lock stripes `stripes` names, taken in stripe order
     fn lock_key_stripes(&self, mut stripes: u64) -> KeyLocks<'_> {
         let mut held = KeyLocks::new();
@@ -3833,16 +3826,44 @@ impl VersionStore {
         held
     }
 
-    /// The first of `row_ids` whose key another transaction took, whatever
-    /// `txn_id`'s snapshot shows
-    pub fn first_taken(&self, row_ids: &[i64], txn_id: i64) -> Option<i64> {
+    /// Whether `txn_id` may publish new rows at `row_ids`: a key whose newest
+    /// version is another transaction's committed live row is taken, and one
+    /// whose writer, inserting or deleting, has not committed is a write
+    /// conflict with it. A store without a visibility checker judges none
+    pub fn check_new_keys(&self, row_ids: &[i64], txn_id: i64) -> Result<(), Error> {
+        let Some(checker) = self.visibility_checker.as_ref() else {
+            return Ok(());
+        };
         if self.closed.load(Ordering::Acquire) {
-            return None;
+            return Ok(());
         }
         let versions = self.versions.read();
-        (row_ids.iter().copied()).find(|&row_id| {
-            (versions.get(row_id)).is_some_and(|head| Self::taken_by_other(head, txn_id))
-        })
+        for &row_id in row_ids {
+            let Some(head) = versions.get(row_id) else {
+                continue;
+            };
+            let (writer, live) = match head.version.deleted_at_txn_id {
+                0 => (head.version.txn_id, true),
+                deleter => (deleter, false),
+            };
+            if writer == txn_id {
+                continue;
+            }
+            if matches!(checker.commit_of(writer), CommitOf::NotCommitted) {
+                drop(versions);
+                let table = self.name_now();
+                return Err(Error::write_conflict(
+                    table.as_str(),
+                    Some(row_id),
+                    Some(writer),
+                    format!("row {row_id} of table '{table}' has uncommitted changes from transaction {writer}"),
+                ));
+            }
+            if live {
+                return Err(Error::PrimaryKeyConstraint { row_id });
+            }
+        }
+        Ok(())
     }
 
     /// Check if any of the given row_ids have a visible version
@@ -9811,13 +9832,14 @@ impl TransactionVersionStore {
     /// For INSERT paths (read_version is None), we still check whether another
     /// transaction concurrently inserted the same row_id to prevent lost writes
     /// when explicit PK values are used.
-    ///
-    /// The stripes of the new keys are locked, in order, before the keys are
-    /// checked; the commit holds them until its rows are published
-    pub fn detect_conflicts_safe<'p>(
-        &self,
-        parent: &'p VersionStore,
-    ) -> Result<KeyLocks<'p>, Error> {
+    pub fn detect_conflicts_safe(&self) -> Result<(), Error> {
+        self.check_and_hold_keys(&self.parent_store).map(drop)
+    }
+
+    /// `detect_conflicts_safe` for the commit, which holds the stripes of
+    /// its new keys, locked in order before they are checked, until its rows
+    /// are published
+    fn check_and_hold_keys<'p>(&self, parent: &'p VersionStore) -> Result<KeyLocks<'p>, Error> {
         let mut stripes = 0u64;
         if let Some(fresh) = self.fresh.as_ref() {
             let ids = (fresh.iter().map(|(row_id, _)| row_id)).chain(fresh.moved.iter().copied());
@@ -9873,25 +9895,26 @@ impl TransactionVersionStore {
             while ids.peek().is_some() {
                 chunk.clear();
                 chunk.extend(ids.by_ref().take(4096));
-                if let Some(row_id) = self.parent_store.first_taken(&chunk, self.txn_id) {
-                    // A key another transaction took: the same answer a key
-                    // it sealed gives at the commit's recheck
-                    return Err(Error::PrimaryKeyConstraint { row_id });
-                }
+                // A key another transaction took: the same answer a key
+                // it sealed gives at the commit's recheck
+                self.parent_store.check_new_keys(&chunk, self.txn_id)?;
             }
         }
         // INSERT path: no other transaction took a row_id this one inserted
         // where it saw none, explicit or auto-increment; a lone one is asked
         // without walking the write set again
-        let taken = match (set_inserts, self.write_set.as_ref()) {
-            (0, _) | (_, None) => None,
-            (1, _) => self.parent_store.first_taken(&[first_insert], self.txn_id),
-            (_, Some(write_set)) => (write_set.iter())
-                .filter(|(_, entry)| entry.read_version.is_none())
-                .find_map(|(row_id, _)| self.parent_store.first_taken(&[row_id], self.txn_id)),
-        };
-        if let Some(row_id) = taken {
-            return Err(Error::PrimaryKeyConstraint { row_id });
+        match (set_inserts, self.write_set.as_ref()) {
+            (0, _) | (_, None) => {}
+            (1, _) => self
+                .parent_store
+                .check_new_keys(&[first_insert], self.txn_id)?,
+            (_, Some(write_set)) => {
+                for (row_id, entry) in write_set.iter() {
+                    if entry.read_version.is_none() {
+                        self.parent_store.check_new_keys(&[row_id], self.txn_id)?;
+                    }
+                }
+            }
         }
         Ok(keys)
     }
@@ -9916,7 +9939,7 @@ impl TransactionVersionStore {
         // OCC validation: detect concurrent write conflicts.
         // Rows removed by seal (missing from hot B-tree) are not conflicts —
         // they were moved to cold segments, not modified by another transaction.
-        let _keys = self.detect_conflicts_safe(&self.parent_store)?;
+        let _keys = self.check_and_hold_keys(&self.parent_store)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::commit_index_capture_next();
 
@@ -11719,6 +11742,19 @@ mod tests {
         // Should be visible in parent store now
         let visible = store.get_visible_version(100, 2.into());
         assert!(visible.is_some());
+    }
+
+    #[test]
+    fn test_delete_in_a_store_without_a_checker_commits() {
+        let store = Arc::new(VersionStore::new("test_table", test_schema()));
+        let mut first = TransactionVersionStore::new(Arc::clone(&store), 1);
+        first
+            .put(1, Row::from(vec![Value::from(42)]), false)
+            .unwrap();
+        first.commit().unwrap();
+        let mut second = TransactionVersionStore::new(Arc::clone(&store), 2);
+        second.put(1, Row::new(), true).unwrap();
+        second.commit().unwrap();
     }
 
     #[test]

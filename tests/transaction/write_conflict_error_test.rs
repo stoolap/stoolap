@@ -381,7 +381,12 @@ fn two_commits_of_one_new_key_publish_it_once() {
         assert!(
             matches!(
                 refused,
-                Error::PrimaryKeyConstraint { row_id: 2 } | Error::UniqueConstraint { .. }
+                Error::PrimaryKeyConstraint { row_id: 2 }
+                    | Error::UniqueConstraint { .. }
+                    | Error::WriteConflict {
+                        row_id: Some(2),
+                        ..
+                    }
             ),
             "after {before} rows: {refused:?}"
         );
@@ -401,4 +406,70 @@ fn two_commits_of_one_new_key_publish_it_once() {
             .collect();
         assert_eq!(by_u, [2], "after {before} rows: u's index");
     }
+}
+
+/// Runs `sql` in a transaction on another thread and holds its COMMIT after
+/// its rows are published, before its commit marker: its transaction id,
+/// the sender that lets it go, and the COMMIT's answer
+#[cfg(feature = "test-failpoints")]
+fn held_at_commit_marker(
+    db: &Database,
+    sql: &'static str,
+) -> (
+    i64,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<stoolap::Result<i64>>,
+) {
+    let wait = std::time::Duration::from_secs(10);
+    let other = db.clone();
+    let (paused_tx, paused) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let handle = std::thread::spawn(move || {
+        other.execute("BEGIN", ()).unwrap();
+        other.execute(sql, ()).unwrap();
+        let id = txn_id(&other);
+        stoolap::test_failpoints::before_commit_marker(move || {
+            let _ = paused_tx.send(id);
+            let _ = go_rx.recv_timeout(wait);
+        });
+        other.execute("COMMIT", ())
+    });
+    (paused.recv_timeout(wait).unwrap(), go, handle)
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_new_key_whose_delete_is_not_committed_yet_is_a_typed_conflict() {
+    let db = setup("memory://write_conflict_key_delete_undecided");
+    let second = db.clone();
+    second.execute("BEGIN", ()).unwrap();
+    second.execute("INSERT INTO t VALUES (7, 20)", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (7, 10)", ()).unwrap();
+    let (deleter, go, deleting) = held_at_commit_marker(&db, "DELETE FROM t WHERE id = 7");
+    let refused = second.execute("COMMIT", ()).unwrap_err();
+    go.send(()).unwrap();
+    assert_eq!(deleting.join().unwrap().unwrap(), 0);
+    assert_conflict(refused, Some(7), Some(deleter), "a delete not committed");
+    second.execute("INSERT INTO t VALUES (7, 20)", ()).unwrap();
+    assert_eq!(rows(&db), [(1, 0), (7, 20)]);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_new_key_whose_insert_is_not_committed_yet_is_a_typed_conflict() {
+    let db = setup("memory://write_conflict_key_insert_undecided");
+    let second = db.clone();
+    second.execute("BEGIN", ()).unwrap();
+    second.execute("INSERT INTO t VALUES (7, 20)", ()).unwrap();
+    let (inserter, go, inserting) = held_at_commit_marker(&db, "INSERT INTO t VALUES (7, 10)");
+    let refused = second.execute("COMMIT", ()).unwrap_err();
+    go.send(()).unwrap();
+    assert_eq!(inserting.join().unwrap().unwrap(), 0);
+    assert_conflict(refused, Some(7), Some(inserter), "an insert not committed");
+    let taken = db.execute("INSERT INTO t VALUES (7, 20)", ()).unwrap_err();
+    assert!(
+        matches!(taken, Error::PrimaryKeyConstraint { row_id: 7 }),
+        "{taken:?}"
+    );
+    assert_eq!(rows(&db), [(1, 0), (7, 10)]);
 }
