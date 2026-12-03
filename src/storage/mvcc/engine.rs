@@ -793,10 +793,10 @@ fn try_parse_default_literal(expr: &str, data_type: DataType, leap_seconds: bool
 
     // Boolean
     if expr.eq_ignore_ascii_case("true") {
-        return Some(Value::Boolean(true));
+        return Some(Value::Boolean(true).coerce_to_type(data_type));
     }
     if expr.eq_ignore_ascii_case("false") {
-        return Some(Value::Boolean(false));
+        return Some(Value::Boolean(false).coerce_to_type(data_type));
     }
 
     // A typed literal as a StringLiteral displays one, read as the executor reads it

@@ -14,6 +14,7 @@
 
 //! Durability: the WAL, snapshots, recovery and reopening a database
 
+mod added_default_fixture_test;
 mod alter_check_checkpoint_test;
 mod auto_increment_column_test;
 mod auto_increment_reopen_test;

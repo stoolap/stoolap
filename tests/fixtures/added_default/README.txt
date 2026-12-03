@@ -1,0 +1,24 @@
+Databases written by v0.4.0 with ADD COLUMN ... DEFAULT of another type
+than the column's, for a row sealed before the add, read by
+tests/persistence/added_default_fixture_test.rs. That release logged the
+default it evaluated without taking it to the column's type: TRUE stayed a
+BOOLEAN for a TEXT column.
+
+Generator: release v0.4.0 (commit 9134f441), program generator.rs.txt
+placed at examples/upgrade_fixture.rs and run as
+
+    cargo run --example upgrade_fixture -- <out>
+
+db.lock files were left out. Each database holds table u (id, a, x) with
+row (1, 11, 22) sealed by two checkpoints, then the steps below in the log
+alone, the process gone unclosed.
+
+added_logged
+    ALTER TABLE u ADD COLUMN s TEXT DEFAULT TRUE
+added_all_logged
+    s TEXT DEFAULT TRUE, i INTEGER DEFAULT '7', f FLOAT DEFAULT 3,
+    b BOOLEAN DEFAULT 1, ts TIMESTAMP DEFAULT '2024-05-05',
+    n TEXT DEFAULT 42 and j JSON DEFAULT '{"k": 1}' added, then
+    INSERT INTO u (id, a, x) VALUES (2, 33, 44)
+renamed_added_logged
+    ALTER TABLE u RENAME COLUMN a TO aa, then the add of added_logged
