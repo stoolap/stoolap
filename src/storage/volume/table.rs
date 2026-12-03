@@ -2814,9 +2814,11 @@ impl SegmentedTable {
         Err(Self::cold_reads_unsettled(mgr))
     }
 
-    /// `hot`'s schema names the table as a rename left it
-    fn write_conflict(hot: &dyn Table, row_id: i64) -> crate::core::Error {
-        let table = hot.schema().table_name_lower.as_str();
+    /// The manager names the table as a rename left it, which a handle taken
+    /// before the rename does not
+    fn write_conflict(mgr: &SegmentManager, row_id: i64) -> crate::core::Error {
+        let name = mgr.table_name();
+        let table = name.as_str();
         crate::core::Error::write_conflict(
             table,
             Some(row_id),
@@ -3023,12 +3025,12 @@ impl SegmentedTable {
         read_from: &mut u64,
     ) -> Result<()> {
         let Some((seg_id, cs, idx)) = self.find_segment_row_in(snap, cut, row_id)? else {
-            return Err(Self::write_conflict(self.hot.as_ref(), row_id));
+            return Err(Self::write_conflict(&self.segment_mgr, row_id));
         };
         if *read_from != seg_id {
             let mut reader = super::writer::RowReader::new(Arc::clone(&cs.volume));
             if reader.row(idx, &cs.mapping)? != *old_row {
-                return Err(Self::write_conflict(self.hot.as_ref(), row_id));
+                return Err(Self::write_conflict(&self.segment_mgr, row_id));
             }
             *read_from = seg_id;
         }
@@ -3211,7 +3213,7 @@ impl SegmentedTable {
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::cold_claim_taken();
             if quiet.is_none() && hot.has_row_id(id)? {
-                return Err(Self::write_conflict(hot, id));
+                return Err(Self::write_conflict(mgr, id));
             }
         }
         // No version published since the round read the hot store: no
@@ -3220,7 +3222,7 @@ impl SegmentedTable {
             for row in rows {
                 let id = row_id(row);
                 if hot.has_row_id(id)? {
-                    return Err(Self::write_conflict(hot, id));
+                    return Err(Self::write_conflict(mgr, id));
                 }
             }
         }
@@ -3240,7 +3242,7 @@ impl SegmentedTable {
             .map(row_id)
             .find(|id| committed.contains_key(id))
         {
-            return Err(Self::write_conflict(hot, id));
+            return Err(Self::write_conflict(mgr, id));
         }
         Ok(())
     }

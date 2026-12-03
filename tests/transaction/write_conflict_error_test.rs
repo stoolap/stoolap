@@ -309,3 +309,30 @@ fn a_conflict_names_the_table_as_a_rename_left_it() {
     }
     holder.execute("ROLLBACK", ()).unwrap();
 }
+
+#[test]
+fn a_snapshot_commit_over_a_key_committed_since_it_began_is_a_primary_key_violation() {
+    // The key as the transaction's first row, and as a row past its first
+    // 256, which the transaction keeps apart
+    for before in [0, 300] {
+        let dsn = format!("memory://write_conflict_snapshot_key_{before}");
+        let db = setup(&dsn);
+        let first = db.clone();
+        first
+            .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+            .unwrap();
+        for id in 0..before {
+            first
+                .execute(&format!("INSERT INTO t VALUES ({}, 0)", 1000 + id), ())
+                .unwrap();
+        }
+        first.execute("INSERT INTO t VALUES (2, 1)", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (2, 2)", ()).unwrap();
+        let refused = first.execute("COMMIT", ()).unwrap_err();
+        assert!(
+            matches!(refused, Error::PrimaryKeyConstraint { row_id: 2 }),
+            "after {before} rows: {refused:?}"
+        );
+        assert_eq!(rows(&db), [(1, 0), (2, 2)], "after {before} rows");
+    }
+}

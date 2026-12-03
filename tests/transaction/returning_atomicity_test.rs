@@ -288,3 +288,69 @@ fn select_upsert_retry_replaces_prepared_returning_after_commit_conflict() {
         true,
     );
 }
+
+/// Runs `sql` while a competing transaction holding `INSERT INTO t VALUES
+/// (1, 7, 50)` commits during its RETURNING, before the statement's commit
+fn beside_a_competing_insert(name: &str, sql: &str) -> (Database, Result<Vec<i64>>) {
+    let db = Database::open(&format!("memory://{name}")).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
+        (),
+    )
+    .unwrap();
+    let mut competing = db.begin().unwrap();
+    competing
+        .execute("INSERT INTO t VALUES (1, 7, 50)", ())
+        .unwrap();
+    let hook = ReturningHook::new(competing);
+    let returned = db.query(sql, ()).and_then(|rows| {
+        rows.map(|row| row.and_then(|row| row.get::<i64>(0)))
+            .collect::<Result<Vec<i64>>>()
+    });
+    assert!(
+        hook.calls() > 0,
+        "{name}: the competing insert did not commit"
+    );
+    (db, returned)
+}
+
+#[test]
+fn do_nothing_keeps_the_rows_a_commit_conflict_did_not_reach() {
+    for source in [
+        "VALUES (1, 8, 10), (2, 9, 20)",
+        "SELECT 1, 8, 10 UNION ALL SELECT 2, 9, 20",
+    ] {
+        let (db, returned) = beside_a_competing_insert(
+            "do_nothing_keeps_the_rows_a_commit_conflict_did_not_reach",
+            &format!(
+                "INSERT INTO t {source} ON CONFLICT (id) DO NOTHING \
+                 RETURNING id, COMMIT_DURING_RETURNING(v)"
+            ),
+        );
+        assert_eq!(returned.unwrap(), [2], "{source}");
+        assert_eq!(values(&db), [(1, 50), (2, 20)], "{source}");
+        db.close().unwrap();
+    }
+}
+
+#[test]
+fn a_commit_conflict_on_a_key_the_target_does_not_name_is_the_error() {
+    for source in ["VALUES (1, 8, 10)", "SELECT 1, 8, 10"] {
+        let (db, returned) = beside_a_competing_insert(
+            "a_commit_conflict_on_a_key_the_target_does_not_name_is_the_error",
+            &format!(
+                "INSERT INTO t {source} ON CONFLICT (u) DO NOTHING \
+                 RETURNING id, COMMIT_DURING_RETURNING(v)"
+            ),
+        );
+        assert!(
+            matches!(
+                returned,
+                Err(stoolap::core::Error::PrimaryKeyConstraint { row_id: 1 })
+            ),
+            "{source}: {returned:?}"
+        );
+        assert_eq!(values(&db), [(1, 50)], "{source}");
+        db.close().unwrap();
+    }
+}

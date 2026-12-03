@@ -1366,7 +1366,7 @@ impl Executor {
                 self.semantic_cache.invalidate_table(table_name);
             }
 
-            let mut returning_result = if let Some(column_names) = &schema_column_names_arc {
+            let returning_result = if let Some(column_names) = &schema_column_names_arc {
                 Some(self.build_returning_result(
                     &stmt.returning,
                     returning_rows,
@@ -1391,26 +1391,17 @@ impl Executor {
                         if (stmt.on_duplicate || stmt.do_nothing)
                             && e.is_pk_or_unique_violation() =>
                     {
-                        if stmt.on_duplicate && ctx.query_depth == 0 {
-                            // Commit-time PK/unique violation during upsert:
-                            // a concurrent plain INSERT committed first. Retry once.
+                        // A concurrent INSERT committed a key first, and the
+                        // commit took back every row: the statement runs once
+                        // more over that key, which its target meets or not
+                        if ctx.query_depth == 0 {
                             drop(returning_result);
                             drop(_upsert_guard);
                             let (stmt, ctx, plan) = retry_of;
                             let retry_ctx = ctx.with_incremented_query_depth();
                             return self.execute_insert(stmt, &retry_ctx, plan);
                         }
-                        if stmt.do_nothing {
-                            // DO NOTHING: returning 0 rows is the correct semantic
-                            rows_affected = 0;
-                            if let Some(result) = &mut returning_result {
-                                *result = Box::new(ExecutorResult::with_columns(
-                                    result.columns().to_vec(),
-                                ));
-                            }
-                        } else {
-                            return Err(e);
-                        }
+                        return Err(e);
                     }
                     Err(e) => return Err(e),
                 }
@@ -1739,7 +1730,7 @@ impl Executor {
             self.semantic_cache.invalidate_table(table_name);
         }
 
-        let mut returning_result = if let Some(column_names) = &schema_column_names_arc {
+        let returning_result = if let Some(column_names) = &schema_column_names_arc {
             Some(self.build_returning_result(
                 &stmt.returning,
                 returning_rows,
@@ -1763,23 +1754,15 @@ impl Executor {
                 Err(e)
                     if (stmt.on_duplicate || stmt.do_nothing) && e.is_pk_or_unique_violation() =>
                 {
-                    if stmt.on_duplicate && ctx.query_depth == 0 {
+                    // As above: the statement runs once more over the key
+                    if ctx.query_depth == 0 {
                         drop(returning_result);
                         drop(_upsert_guard);
                         let (stmt, ctx, plan) = retry_of;
                         let retry_ctx = ctx.with_incremented_query_depth();
                         return self.execute_insert(stmt, &retry_ctx, plan);
                     }
-                    if stmt.do_nothing {
-                        // DO NOTHING: returning 0 rows is the correct semantic
-                        rows_affected = 0;
-                        if let Some(result) = &mut returning_result {
-                            *result =
-                                Box::new(ExecutorResult::with_columns(result.columns().to_vec()));
-                        }
-                    } else {
-                        return Err(e);
-                    }
+                    return Err(e);
                 }
                 Err(e) => return Err(e),
             }

@@ -828,6 +828,13 @@ pub trait VisibilityChecker: Send + Sync {
         self.is_visible(version_txn_id, viewing_txn_id)
     }
 
+    /// Whether `version_txn_id`'s version is `viewing_txn_id`'s own or has
+    /// been committed by now, whatever the viewer's snapshot: what a commit
+    /// may not write a new row over
+    fn is_committed_now(&self, version_txn_id: i64, viewing_txn_id: i64) -> bool {
+        self.is_visible(version_txn_id, viewing_txn_id)
+    }
+
     /// Get the current global sequence number
     fn get_current_sequence(&self) -> i64;
 
@@ -3813,15 +3820,41 @@ impl VersionStore {
         reader: Reader<'_>,
         deadline: Deadline,
     ) -> crate::core::Result<Option<i64>> {
-        if self.closed.load(Ordering::Acquire) || row_ids.is_empty() {
-            return Ok(None);
-        }
-
         let Some(checker) = self.visibility_checker.as_ref() else {
             return Ok(None);
         };
         let checker = reader.over(&**checker);
-        let txn_id = reader.txn_id;
+        let visible = |version: i64, viewer: i64| checker.is_visible(version, viewer);
+        self.first_live(row_ids, reader.txn_id, visible, deadline)
+    }
+
+    /// The first of `row_ids` with a version that `txn_id` wrote, or another
+    /// transaction has committed by now, whatever `txn_id`'s snapshot: a key
+    /// a commit's new row may not be written over
+    pub fn has_any_committed_version(
+        &self,
+        row_ids: &[i64],
+        txn_id: i64,
+    ) -> crate::core::Result<Option<i64>> {
+        let Some(checker) = self.visibility_checker.as_ref() else {
+            return Ok(None);
+        };
+        let committed = |version: i64, viewer: i64| checker.is_committed_now(version, viewer);
+        self.first_live(row_ids, txn_id, committed, Deadline::NONE)
+    }
+
+    /// The first of `row_ids` whose newest version `visible` shows to
+    /// `txn_id` is not deleted by one it shows
+    fn first_live(
+        &self,
+        row_ids: &[i64],
+        txn_id: i64,
+        visible: impl Fn(i64, i64) -> bool,
+        deadline: Deadline,
+    ) -> crate::core::Result<Option<i64>> {
+        if self.closed.load(Ordering::Acquire) || row_ids.is_empty() {
+            return Ok(None);
+        }
 
         // Lock ordering: versions first, then arena (matches commit path)
         let versions = self.versions.read();
@@ -3834,10 +3867,8 @@ impl VersionStore {
                 let probe_idx = (row_id - 1) as usize;
                 if probe_idx < arena_meta.len() {
                     let meta = arena_meta[probe_idx];
-                    if meta.row_id == row_id && checker.is_visible(meta.txn_id, txn_id) {
-                        if meta.deleted_at_txn_id == 0
-                            || !checker.is_visible(meta.deleted_at_txn_id, txn_id)
-                        {
+                    if meta.row_id == row_id && visible(meta.txn_id, txn_id) {
+                        if meta.deleted_at_txn_id == 0 || !visible(meta.deleted_at_txn_id, txn_id) {
                             return Ok(Some(row_id)); // Conflict!
                         }
                         continue; // Deleted, check next
@@ -3850,8 +3881,8 @@ impl VersionStore {
                 let head_txn_id = chain.version.txn_id;
                 let head_deleted_at = chain.version.deleted_at_txn_id;
 
-                if checker.is_visible(head_txn_id, txn_id) {
-                    if head_deleted_at == 0 || !checker.is_visible(head_deleted_at, txn_id) {
+                if visible(head_txn_id, txn_id) {
+                    if head_deleted_at == 0 || !visible(head_deleted_at, txn_id) {
                         return Ok(Some(row_id)); // Found visible version - conflict!
                     }
                     continue; // Deleted, check next
@@ -3863,9 +3894,9 @@ impl VersionStore {
 
                 while let Some(e) = current {
                     deadline.charge(DeadlineSite::StorageRead, 1)?;
-                    if checker.is_visible(e.version.txn_id, txn_id) {
+                    if visible(e.version.txn_id, txn_id) {
                         if e.version.deleted_at_txn_id == 0
-                            || !checker.is_visible(e.version.deleted_at_txn_id, txn_id)
+                            || !visible(e.version.deleted_at_txn_id, txn_id)
                         {
                             return Ok(Some(row_id)); // Found visible version - conflict!
                         }
@@ -9780,11 +9811,10 @@ impl TransactionVersionStore {
             while ids.peek().is_some() {
                 chunk.clear();
                 chunk.extend(ids.by_ref().take(4096));
-                if let Some(row_id) = self.parent_store.has_any_visible_version(
-                    &chunk,
-                    self.txn_id.into(),
-                    Deadline::NONE,
-                )? {
+                if let Some(row_id) = self
+                    .parent_store
+                    .has_any_committed_version(&chunk, self.txn_id)?
+                {
                     // A key another transaction committed: the same answer a
                     // key it sealed gives at the commit's recheck
                     return Err(Error::PrimaryKeyConstraint { row_id });
@@ -9825,7 +9855,7 @@ impl TransactionVersionStore {
                 // uniqueness), but it is the safety net for user-supplied PKs.
                 if self
                     .parent_store
-                    .has_any_visible_version(&[row_id], self.txn_id.into(), Deadline::NONE)?
+                    .has_any_committed_version(&[row_id], self.txn_id)?
                     .is_some()
                 {
                     return Err(Error::PrimaryKeyConstraint { row_id });
