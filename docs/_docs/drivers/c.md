@@ -209,6 +209,7 @@ After a successful `stoolap_rows_next()` call, read column values by 0-based ind
 | `stoolap_rows_column_text(rows, i, &len)` | `const char*` (len = full byte length) | NULL |
 | `stoolap_rows_column_bool(rows, i)` | `int32_t` | 0 |
 | `stoolap_rows_column_timestamp(rows, i)` | `int64_t` (nanos since epoch) | 0 |
+| `stoolap_rows_column_timestamp_wide(rows, i, &secs, &nanos)` | `int32_t` status (seconds and nanos written) | `STOOLAP_ERROR` |
 | `stoolap_rows_column_blob(rows, i, &len)` | `const uint8_t*` (VECTOR only, packed f32) | NULL |
 | `stoolap_rows_column_is_null(rows, i)` | `int32_t` (1=NULL, 0=not) | 1 |
 | `stoolap_rows_column_type(rows, i)` | `int32_t` (`STOOLAP_TYPE_*`) | `STOOLAP_TYPE_NULL` |
@@ -498,6 +499,9 @@ StoolapValue v_bool = { .value_type = STOOLAP_TYPE_BOOLEAN, 0, { .boolean = 1 } 
 /* Timestamp (nanoseconds since Unix epoch, UTC) */
 StoolapValue v_ts = { .value_type = STOOLAP_TYPE_TIMESTAMP, 0, { .timestamp_nanos = 1705312200000000000LL } };
 
+/* Any timestamp of years 0000 to 9999 (seconds since Unix epoch and nanoseconds past the second) */
+StoolapValue v_far = { .value_type = STOOLAP_TYPE_TIMESTAMP_WIDE, 0, { .timestamp_wide = { -14813323200LL, 123456000 } } };
+
 /* JSON (pointer + byte length, valid JSON text) */
 const char* json = "{\"key\": \"value\"}";
 StoolapValue v_json = { .value_type = STOOLAP_TYPE_JSON, 0, { .text = { json, 16 } } };
@@ -675,7 +679,7 @@ stoolap_close(db);
 
 Any column can also be read as text via `stoolap_rows_column_text()`, which performs type coercion (integers, floats, booleans, timestamps, and vectors are converted to their string representation).
 
-A TIMESTAMP holds years 0000 to 9999, but nanoseconds since the epoch in an `int64_t` hold only `1677-09-21 00:12:43.145224192` to `2262-04-11 23:47:16.854775807` UTC. A TIMESTAMP outside that range is handed out as a TEXT cell: `stoolap_rows_column_type()` gives `STOOLAP_TYPE_TEXT`, `stoolap_rows_column_text()` gives its RFC 3339 text, such as `9999-12-31T00:00:00+00:00`, `stoolap_rows_column_timestamp()` gives 0, and the packed format writes it with tag 3.
+A TIMESTAMP holds years 0000 to 9999, but nanoseconds since the epoch in an `int64_t` hold only `1677-09-21 00:12:43.145224192` to `2262-04-11 23:47:16.854775807` UTC. A TIMESTAMP outside that range is handed out as a wide cell: `stoolap_rows_column_type()` gives `STOOLAP_TYPE_TIMESTAMP_WIDE`, `stoolap_rows_column_timestamp_wide()` gives its seconds since the epoch and the nanoseconds past that second, `stoolap_rows_column_timestamp()` gives 0, and the packed format writes it with tag 8 as an `int64` of seconds and a `uint32` of nanoseconds. `stoolap_rows_column_timestamp_wide()` reads a TIMESTAMP inside the range too. To pass such a time as a parameter, set `value_type` to `STOOLAP_TYPE_TIMESTAMP_WIDE` and fill `timestamp_wide`; it takes any time in years 0000 to 9999, and a time outside those years or nanoseconds outside 0 to 999999999 are an error.
 
 `stoolap_rows_column_blob()` only returns data for VECTOR columns. For JSON and other extension types it returns NULL. The returned bytes are the raw packed f32 payload without any internal headers.
 
@@ -733,6 +737,7 @@ The buffer layout is:
     TIMESTAMP(5): i64 LE (8 bytes, nanos since epoch)
     JSON(6):      len:u32 LE + bytes
     BLOB(7):      len:u32 LE + bytes (packed f32 for vectors)
+    TIMESTAMP_WIDE(8): seconds:i64 LE + nanos:u32 LE (12 bytes)
 ]
 ```
 
@@ -875,6 +880,7 @@ stoolap_tx_commit(tx);
 | `stoolap_rows_column_text(rows, i, &len)` | `const char*` | Text value (NULL if NULL column) |
 | `stoolap_rows_column_bool(rows, i)` | `int32_t` | Boolean value (0 if NULL) |
 | `stoolap_rows_column_timestamp(rows, i)` | `int64_t` | Nanoseconds since epoch (0 if NULL) |
+| `stoolap_rows_column_timestamp_wide(rows, i, &secs, &nanos)` | `int32_t` | Seconds since epoch and nanoseconds, for any TIMESTAMP (`STOOLAP_ERROR` if NULL) |
 | `stoolap_rows_column_blob(rows, i, &len)` | `const uint8_t*` | Vector payload as packed f32 (NULL if not VECTOR) |
 | `stoolap_rows_column_is_null(rows, i)` | `int32_t` | 1 if NULL, 0 otherwise |
 | `stoolap_rows_affected(rows)` | `int64_t` | Rows affected (for DML results) |

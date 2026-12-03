@@ -25,7 +25,7 @@ use super::types::StoolapRows;
 use super::{
     STOOLAP_DONE, STOOLAP_ERROR, STOOLAP_OK, STOOLAP_ROW, STOOLAP_TYPE_BLOB, STOOLAP_TYPE_BOOLEAN,
     STOOLAP_TYPE_FLOAT, STOOLAP_TYPE_INTEGER, STOOLAP_TYPE_JSON, STOOLAP_TYPE_NULL,
-    STOOLAP_TYPE_TEXT, STOOLAP_TYPE_TIMESTAMP,
+    STOOLAP_TYPE_TEXT, STOOLAP_TYPE_TIMESTAMP, STOOLAP_TYPE_TIMESTAMP_WIDE,
 };
 
 /// Advance to the next row.
@@ -121,9 +121,9 @@ pub unsafe extern "C" fn stoolap_rows_column_name(
 }
 
 /// Get the current Value at a column index, if the row is valid.
-/// Whether the C API hands `value` out as its text: a TIMESTAMP with no
+/// Whether the C API hands `value` out as a wide cell: a TIMESTAMP with no
 /// nanoseconds since the epoch in an i64, before 1677-09-21 or after 2262-04-11
-fn timestamp_as_text(value: &Value) -> bool {
+fn timestamp_is_wide(value: &Value) -> bool {
     matches!(value, Value::Timestamp(t) if t.timestamp_nanos_opt().is_none())
 }
 
@@ -163,7 +163,7 @@ pub unsafe extern "C" fn stoolap_rows_column_type(rows: *const StoolapRows, inde
                     DataType::Float => STOOLAP_TYPE_FLOAT,
                     DataType::Text => STOOLAP_TYPE_TEXT,
                     DataType::Boolean => STOOLAP_TYPE_BOOLEAN,
-                    DataType::Timestamp if timestamp_as_text(val) => STOOLAP_TYPE_TEXT,
+                    DataType::Timestamp if timestamp_is_wide(val) => STOOLAP_TYPE_TIMESTAMP_WIDE,
                     DataType::Timestamp => STOOLAP_TYPE_TIMESTAMP,
                     DataType::Json => STOOLAP_TYPE_JSON,
                     DataType::Vector => STOOLAP_TYPE_BLOB,
@@ -335,6 +335,38 @@ pub unsafe extern "C" fn stoolap_rows_column_timestamp(
                 None => 0,
             },
             None => 0,
+        }
+    }
+}
+
+/// Get any timestamp as seconds since Unix epoch (UTC) and the nanoseconds
+/// past that second. Returns `STOOLAP_ERROR` and writes nothing if the cell
+/// is NULL or not a timestamp.
+///
+/// # Safety
+///
+/// `rows` must be a valid `StoolapRows` pointer. `out_seconds` and
+/// `out_nanos` must not be NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stoolap_rows_column_timestamp_wide(
+    rows: *const StoolapRows,
+    index: i32,
+    out_seconds: *mut i64,
+    out_nanos: *mut i32,
+) -> i32 {
+    // SAFETY: the caller upholds the contract in this function's `# Safety` section.
+    unsafe {
+        let time = rows
+            .as_ref()
+            .and_then(|handle| get_current_value(handle, index))
+            .and_then(|val| val.as_timestamp());
+        match time {
+            Some(ts) if !out_seconds.is_null() && !out_nanos.is_null() => {
+                *out_seconds = ts.timestamp();
+                *out_nanos = ts.timestamp_subsec_nanos() as i32;
+                STOOLAP_OK
+            }
+            _ => STOOLAP_ERROR,
         }
     }
 }
@@ -520,11 +552,14 @@ fn write_rows(
                             0
                         });
                     }
-                    DataType::Timestamp if timestamp_as_text(val) => {
-                        buf.push(3);
-                        let s = val.as_string().unwrap_or_default();
-                        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                        buf.extend_from_slice(s.as_bytes());
+                    DataType::Timestamp if timestamp_is_wide(val) => {
+                        buf.push(8);
+                        let (secs, nanos) = match val {
+                            Value::Timestamp(t) => (t.timestamp(), t.timestamp_subsec_nanos()),
+                            _ => (0, 0),
+                        };
+                        buf.extend_from_slice(&secs.to_le_bytes());
+                        buf.extend_from_slice(&nanos.to_le_bytes());
                     }
                     DataType::Timestamp => {
                         buf.push(5);
@@ -591,6 +626,8 @@ pub(crate) fn pack_all(rows: &mut Rows, buf: &mut Vec<u8>) -> Result<u32> {
 ///     TIMESTAMP(5): i64 LE (8 bytes, nanos since epoch)
 ///     JSON(6): len:u32 LE + bytes:u8[len]
 ///     BLOB(7): len:u32 LE + bytes:u8[len]
+///     TIMESTAMP_WIDE(8): seconds:i64 LE + nanos:u32 LE (12 bytes), a
+///       timestamp before 1677-09-21 or after 2262-04-11
 /// ]
 /// ```
 ///

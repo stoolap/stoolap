@@ -34,7 +34,7 @@ pub use statement::*;
 pub use transaction::*;
 pub use types::{
     StoolapBlobData, StoolapDB, StoolapNamedParam, StoolapRows, StoolapStmt, StoolapTextData,
-    StoolapTx, StoolapValue, StoolapValueData,
+    StoolapTimestampWide, StoolapTx, StoolapValue, StoolapValueData,
 };
 
 // Status codes
@@ -52,6 +52,9 @@ pub const STOOLAP_TYPE_BOOLEAN: i32 = 4;
 pub const STOOLAP_TYPE_TIMESTAMP: i32 = 5;
 pub const STOOLAP_TYPE_JSON: i32 = 6;
 pub const STOOLAP_TYPE_BLOB: i32 = 7;
+/// A TIMESTAMP as seconds and nanoseconds since the epoch: any time as a
+/// parameter, and the cell of a time an i64 of nanoseconds cannot hold
+pub const STOOLAP_TYPE_TIMESTAMP_WIDE: i32 = 8;
 
 // Isolation levels (match IsolationLevel repr)
 pub const STOOLAP_ISOLATION_READ_COMMITTED: i32 = 0;

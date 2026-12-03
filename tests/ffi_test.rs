@@ -3342,6 +3342,11 @@ unsafe fn decode_packed(buf: *const u8, len: i64) -> (Vec<String>, Vec<Vec<Strin
                     2 => f64::from_le_bytes(take(8).try_into().unwrap()).to_string(),
                     4 => (take(1)[0] != 0).to_string(),
                     5 => format!("ts:{}", i64::from_le_bytes(take(8).try_into().unwrap())),
+                    8 => {
+                        let secs = i64::from_le_bytes(take(8).try_into().unwrap());
+                        let nanos = u32::from_le_bytes(take(4).try_into().unwrap());
+                        format!("wide:{secs}.{nanos}")
+                    }
                     tag => {
                         let n = u32::from_le_bytes(take(4).try_into().unwrap()) as usize;
                         format!("{}:{}", tag, String::from_utf8_lossy(take(n)))
@@ -4562,7 +4567,7 @@ fn test_a_long_named_array_binds_every_slot_by_name() {
 }
 
 #[test]
-fn test_a_timestamp_past_the_nanosecond_range_reads_as_its_text() {
+fn test_a_timestamp_past_the_nanosecond_range_reads_as_a_wide_cell() {
     unsafe {
         let mut db: *mut StoolapDB = std::ptr::null_mut();
         stoolap_open_in_memory(&mut db);
@@ -4579,25 +4584,39 @@ fn test_a_timestamp_past_the_nanosecond_range_reads_as_its_text() {
             "9999-12-31T00:00:00+00:00",
             "1600-01-01T00:00:00.000001+00:00",
         ];
+        let wide = [(253_402_214_400_i64, 0_i32), (-11_676_096_000, 1_000)];
+        let parts = |rows: *mut StoolapRows, i: i32| {
+            let (mut secs, mut nanos) = (-1_i64, -1_i32);
+            let rc = stoolap_rows_column_timestamp_wide(rows, i, &mut secs, &mut nanos);
+            (rc, secs, nanos)
+        };
 
         let rows = open();
         assert_eq!(stoolap_rows_next(rows), STOOLAP_ROW);
         for (i, text) in texts.iter().enumerate() {
-            assert_eq!(stoolap_rows_column_type(rows, i as i32), STOOLAP_TYPE_TEXT);
-            let read = stoolap_rows_column_text(rows, i as i32, std::ptr::null_mut());
+            let i = i as i32;
+            assert_eq!(
+                stoolap_rows_column_type(rows, i),
+                STOOLAP_TYPE_TIMESTAMP_WIDE
+            );
+            let read = stoolap_rows_column_text(rows, i, std::ptr::null_mut());
             assert_eq!(read_cstr(read), *text);
-            assert_eq!(stoolap_rows_column_timestamp(rows, i as i32), 0);
+            assert_eq!(stoolap_rows_column_timestamp(rows, i), 0);
+            let (secs, nanos) = wide[i as usize];
+            assert_eq!(parts(rows, i), (STOOLAP_OK, secs, nanos));
         }
         assert_eq!(stoolap_rows_column_type(rows, 2), STOOLAP_TYPE_TIMESTAMP);
         assert_eq!(
             stoolap_rows_column_timestamp(rows, 2),
             9_214_646_400_000_000_000
         );
+        assert_eq!(parts(rows, 2), (STOOLAP_OK, 9_214_646_400, 0));
+        assert_eq!(parts(rows, 3), (STOOLAP_ERROR, -1, -1), "no such column");
         stoolap_rows_close(rows);
 
         let packed = vec![
-            format!("3:{}", texts[0]),
-            format!("3:{}", texts[1]),
+            "wide:253402214400.0".to_string(),
+            "wide:-11676096000.1000".to_string(),
             "ts:9214646400000000000".to_string(),
         ];
         let rows = open();
@@ -4619,6 +4638,82 @@ fn test_a_timestamp_past_the_nanosecond_range_reads_as_its_text() {
         assert_eq!(rc, STOOLAP_OK);
         assert_eq!(decode_packed(chunk, len).1, [packed], "fetch chunk");
         stoolap_rows_close(rows);
+        stoolap_close(db);
+    }
+}
+
+#[test]
+fn test_a_wide_timestamp_parameter_passes_any_time_in_years_0000_to_9999() {
+    unsafe {
+        let mut db: *mut StoolapDB = std::ptr::null_mut();
+        assert_eq!(stoolap_open_in_memory(&mut db), STOOLAP_OK);
+        let sql = cstr("CREATE TABLE t (id INTEGER PRIMARY KEY AUTO_INCREMENT, at TIMESTAMP)");
+        assert_eq!(
+            stoolap_exec(db, sql.as_ptr(), std::ptr::null_mut()),
+            STOOLAP_OK
+        );
+        let wide = |seconds: i64, nanos: i32| StoolapValue {
+            value_type: STOOLAP_TYPE_TIMESTAMP_WIDE,
+            _padding: 0,
+            v: StoolapValueData {
+                timestamp_wide: StoolapTimestampWide { seconds, nanos },
+            },
+        };
+        let insert = cstr("INSERT INTO t (at) VALUES ($1)");
+        let times = [
+            (-62_167_219_200_i64, 0_i32, "0000-01-01T00:00:00+00:00"),
+            (
+                -14_831_769_600,
+                123_456_000,
+                "1500-01-01T00:00:00.123456+00:00",
+            ),
+            (
+                1_700_000_000,
+                123_456_789,
+                "2023-11-14T22:13:20.123456789+00:00",
+            ),
+            (
+                253_402_300_799,
+                999_999_000,
+                "9999-12-31T23:59:59.999999+00:00",
+            ),
+        ];
+        for (seconds, nanos, _) in times {
+            let param = wide(seconds, nanos);
+            let rc = stoolap_exec_params(db, insert.as_ptr(), &param, 1, std::ptr::null_mut());
+            let why = read_cstr(stoolap_errmsg(db));
+            assert_eq!(rc, STOOLAP_OK, "{seconds}.{nanos}: {why}");
+        }
+
+        let sql = cstr("SELECT at FROM t ORDER BY id");
+        let mut rows: *mut StoolapRows = std::ptr::null_mut();
+        assert_eq!(stoolap_query(db, sql.as_ptr(), &mut rows), STOOLAP_OK);
+        for (seconds, nanos, text) in times {
+            assert_eq!(stoolap_rows_next(rows), STOOLAP_ROW);
+            let (mut secs, mut ns) = (0_i64, 0_i32);
+            let rc = stoolap_rows_column_timestamp_wide(rows, 0, &mut secs, &mut ns);
+            assert_eq!((rc, secs, ns), (STOOLAP_OK, seconds, nanos), "{text}");
+            let read = stoolap_rows_column_text(rows, 0, std::ptr::null_mut());
+            assert_eq!(read_cstr(read), text);
+        }
+        stoolap_rows_close(rows);
+
+        for (seconds, nanos) in [
+            (0_i64, -1_i32),
+            (0, 1_000_000_000),
+            (-62_167_219_201, 0),
+            (253_402_300_800, 0),
+            (i64::MAX, 0),
+        ] {
+            let param = wide(seconds, nanos);
+            let rc = stoolap_exec_params(db, insert.as_ptr(), &param, 1, std::ptr::null_mut());
+            assert_eq!(rc, STOOLAP_ERROR, "{seconds}.{nanos}");
+            assert!(
+                read_cstr(stoolap_errmsg(db)).contains("timestamp parameter is not a time"),
+                "{seconds}.{nanos}: {}",
+                read_cstr(stoolap_errmsg(db))
+            );
+        }
         stoolap_close(db);
     }
 }
