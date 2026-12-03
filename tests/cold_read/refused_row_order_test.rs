@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A row an insert refuses is checked before the volumes see its keys,
-//! with no id taken and no counter moved, and a stale handle still hears
-//! that its schema changed
+//! A key a volume holds is answered as a hot key is: the conflicting row is
+//! admitted first, the rows after it are not, and a stale handle still
+//! hears that its schema changed
 
 use std::path::Path;
 
-use stoolap::core::{Error, Row, Value};
+use stoolap::core::{DataType, Error, Row, Value};
 use stoolap::storage::traits::Engine;
 use stoolap::Database;
 
@@ -56,6 +56,27 @@ fn a_refused_batch_moves_no_counter_for_the_rows_after_its_refusal() {
     db.execute("INSERT INTO t (v) VALUES ('c')", ()).unwrap();
     let id: i64 = db.query_one("SELECT MAX(id) FROM t", ()).unwrap();
     assert_eq!(id, 2);
+}
+
+#[test]
+fn a_batch_answers_its_first_conflict_before_a_later_row_is_judged() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let refused = Row::from_values(vec![
+        Value::Integer(9),
+        Value::null(DataType::Text),
+        Value::text("b"),
+    ]);
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let inserted = txn
+        .get_table("t")
+        .unwrap()
+        .insert_batch(vec![row(1), refused]);
+    assert!(
+        matches!(inserted, Err(Error::PrimaryKeyConstraint { row_id: 1 })),
+        "{inserted:?}"
+    );
+    txn.rollback().unwrap();
 }
 
 #[test]

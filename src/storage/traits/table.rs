@@ -429,14 +429,6 @@ pub trait Table: Send + Sync {
         Err(Error::NotSupported("admit_loaded_row".to_string()))
     }
 
-    /// Refuses `row` as an insert would, coercing it, with no id taken, no
-    /// counter moved and no key checked: for a layer that checks keys of its
-    /// own before the insert. A table that checks nothing here leaves the
-    /// refusal to its insert
-    fn check_admissible(&self, _row: &mut Row) -> Result<()> {
-        Ok(())
-    }
-
     /// Writes `plan`, every check done before the first write, so an error
     /// leaves none of it. The rows are taken out; the row ids stay
     fn publish_update(&mut self, plan: &mut PlannedUpdate) -> Result<i32> {

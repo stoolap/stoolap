@@ -481,13 +481,6 @@ pub(crate) fn absent_cell(column: &crate::core::SchemaColumn) -> Value {
     }
 }
 
-/// The refusal of a NULL AUTO_INCREMENT key once the counter has no id left
-fn auto_increment_exhausted(column: &str) -> Error {
-    Error::invalid_argument(format!(
-        "AUTO_INCREMENT counter exhausted for column '{column}'"
-    ))
-}
-
 impl MVCCTable {
     /// Creates a new MVCC table with an owned transaction version store
     /// (wraps it in a shared `TxnTableStore` internally)
@@ -1922,18 +1915,13 @@ impl MVCCTable {
     /// and no leap second is valid as is
     #[inline(always)]
     fn validate_and_coerce_row(&self, row: &mut Row) -> Result<()> {
-        self.validate_and_coerce_values(row, None)
-    }
-
-    /// As `validate_and_coerce_row`, the column at `open_key` free to hold
-    /// a NULL its insert has yet to fill
-    #[inline(always)]
-    fn validate_and_coerce_values(&self, row: &mut Row, open_key: Option<usize>) -> Result<()> {
         let columns = &self.cached_schema.columns;
         if row.len() == columns.len()
-            && columns.iter().zip(row.as_slice()).enumerate().all(
-                |(at, (col, value))| match value {
-                    Value::Null(_) => col.nullable || open_key == Some(at),
+            && columns
+                .iter()
+                .zip(row.as_slice())
+                .all(|(col, value)| match value {
+                    Value::Null(_) => col.nullable,
                     Value::Timestamp(t) => {
                         col.data_type == DataType::Timestamp
                             && crate::core::value::timestamp_fits(t)
@@ -1946,19 +1934,18 @@ impl MVCCTable {
                                 .is_ok()
                     }
                     _ => value.data_type() == col.data_type,
-                },
-            )
+                })
         {
             return Ok(());
         }
-        self.coerce_row(row, open_key)
+        self.coerce_row(row)
     }
 
     /// Validates and coerces a row against the schema
     /// Returns the coerced row if successful
     #[cold]
     #[inline(never)]
-    fn coerce_row(&self, row: &mut Row, open_key: Option<usize>) -> Result<()> {
+    fn coerce_row(&self, row: &mut Row) -> Result<()> {
         // OPTIMIZATION: Use cached_schema instead of version_store.schema() to avoid clone
         let schema = &self.cached_schema;
 
@@ -1985,7 +1972,7 @@ impl MVCCTable {
             })?;
 
             // Check NULL constraint
-            if !col.nullable && value.is_null() && open_key != Some(i) {
+            if !col.nullable && value.is_null() {
                 return Err(Error::not_null_constraint(&col.name));
             }
 
@@ -2279,10 +2266,15 @@ impl MVCCTable {
                 if value.is_null() {
                     if is_auto_increment {
                         // Generate new ID for NULL primary key
-                        let next_id = self
-                            .version_store
-                            .try_next_auto_increment_id()
-                            .ok_or_else(|| auto_increment_exhausted(&pk_col.name))?;
+                        let next_id =
+                            self.version_store
+                                .try_next_auto_increment_id()
+                                .ok_or_else(|| {
+                                    Error::invalid_argument(format!(
+                                        "AUTO_INCREMENT counter exhausted for column '{}'",
+                                        pk_col.name
+                                    ))
+                                })?;
                         let _ = row.set(pk_idx, Value::Integer(next_id));
                     } else {
                         return Err(Error::not_null_constraint(&pk_col.name));
@@ -2309,51 +2301,16 @@ impl MVCCTable {
         // segment layer's "no row" marker, so the value stays outside
         // the addressable id space and is reported rather than accepted.
         if row_id == i64::MIN {
-            return Err(self.reserved_row_id());
+            return Err(Error::invalid_argument(format!(
+                "PRIMARY KEY value {} is out of range (reserved) for column '{}'",
+                i64::MIN,
+                self.cached_schema
+                    .pk_column_index()
+                    .map(|i| self.cached_schema.columns[i].name.as_str())
+                    .unwrap_or("?"),
+            )));
         }
         Ok(row_id)
-    }
-
-    /// Refuses `row` as `admit_row` would, with no id taken and no counter
-    /// moved: an AUTO_INCREMENT key left NULL stays for the insert to give
-    fn check_admissible(&self, row: &mut Row) -> Result<()> {
-        let schema = &self.cached_schema;
-        let exhausted = || self.version_store.get_auto_increment_counter() == i64::MAX;
-        let pk = schema.pk_column_index();
-        let open_key = match pk {
-            Some(at) if row.get(at).is_some_and(Value::is_null) => {
-                let column = &schema.columns[at];
-                if !column.auto_increment {
-                    return Err(Error::not_null_constraint(&column.name));
-                }
-                if exhausted() {
-                    return Err(auto_increment_exhausted(&column.name));
-                }
-                Some(at)
-            }
-            _ => None,
-        };
-        self.validate_and_coerce_values(row, open_key)?;
-        let reserved = match pk {
-            Some(at) => matches!(row.get(at), Some(Value::Integer(i64::MIN))),
-            None => exhausted(),
-        };
-        if reserved {
-            return Err(self.reserved_row_id());
-        }
-        Ok(())
-    }
-
-    /// The refusal of a row whose id would be `i64::MIN`, the "no row" marker
-    fn reserved_row_id(&self) -> Error {
-        Error::invalid_argument(format!(
-            "PRIMARY KEY value {} is out of range (reserved) for column '{}'",
-            i64::MIN,
-            self.cached_schema
-                .pk_column_index()
-                .map(|i| self.cached_schema.columns[i].name.as_str())
-                .unwrap_or("?"),
-        ))
     }
 
     /// Keeps the handle's changes with its transaction: the transaction's
@@ -3957,10 +3914,6 @@ impl Table for MVCCTable {
 
     fn validate_row(&self, row: &mut Row) -> Result<()> {
         self.validate_and_coerce_row(row)
-    }
-
-    fn check_admissible(&self, row: &mut Row) -> Result<()> {
-        MVCCTable::check_admissible(self, row)
     }
 
     fn admit_loaded_row(&mut self, row: &mut Row) -> Result<i64> {

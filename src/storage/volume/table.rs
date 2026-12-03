@@ -2765,18 +2765,25 @@ impl SegmentedTable {
         (mgr.seal_generation(), mgr.cold_snapshot().seg_ids)
     }
 
-    /// Refuses a row the hot store would refuse before a volume sees its
-    /// keys; a handle whose schema moved on is told so first, as the fence
-    /// tells it when volumes exist
-    fn refuse_inadmissible(&self, row: &mut Row) -> Result<()> {
-        self.hot.check_admissible(row).map_err(|refused| {
-            let mgr = &self.segment_mgr;
-            if mgr.has_segments() && !mgr.schema_generation_is(self.schema_generation) {
-                mgr.schema_changed()
-            } else {
-                refused
-            }
-        })
+    /// A key conflict a volume found for `row`, answered as the hot store
+    /// answers one of its own: the row is admitted first, its id taken, and
+    /// a row the store refuses fails with that refusal instead
+    fn key_conflict(
+        hot: &mut Box<dyn Table>,
+        row: &mut Row,
+        conflict: crate::core::Error,
+    ) -> crate::core::Error {
+        use crate::core::Error;
+        if !matches!(
+            conflict,
+            Error::PrimaryKeyConstraint { .. } | Error::UniqueConstraint { .. }
+        ) {
+            return conflict;
+        }
+        match hot.admit_loaded_row(row) {
+            Ok(_) => conflict,
+            Err(refused) => refused,
+        }
     }
 
     /// Runs `check` outside the fence on a cold snapshot at a settled
@@ -5981,14 +5988,17 @@ impl Table for SegmentedTable {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
-        self.refuse_inadmissible(&mut row)?;
-        let (_read, _seal_guard, _) = Self::fence_after_cold_check(
+        let fenced = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
             |snapshot, loads| {
                 self.check_segment_constraints_with_snapshot(snapshot, loads, &row, None)
             },
-        )?;
+        );
+        let (_read, _seal_guard, _) = match fenced {
+            Ok(fenced) => fenced,
+            Err(conflict) => return Err(Self::key_conflict(&mut self.hot, &mut row, conflict)),
+        };
         let result = self.hot.insert_with_id(row)?;
         // Checked at this generation, trivially when no volume exists yet
         self.segment_mgr.record_txn_seal_generation(self.txn_id());
@@ -5998,14 +6008,17 @@ impl Table for SegmentedTable {
     fn insert_discard(&mut self, mut row: Row) -> Result<i64> {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
-        self.refuse_inadmissible(&mut row)?;
-        let (_read, _seal_guard, _) = Self::fence_after_cold_check(
+        let fenced = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
             |snapshot, loads| {
                 self.check_segment_constraints_with_snapshot(snapshot, loads, &row, None)
             },
-        )?;
+        );
+        let (_read, _seal_guard, _) = match fenced {
+            Ok(fenced) => fenced,
+            Err(conflict) => return Err(Self::key_conflict(&mut self.hot, &mut row, conflict)),
+        };
         let row_id = self.hot.insert_discard(row)?;
         self.segment_mgr.record_txn_seal_generation(self.txn_id());
         Ok(row_id)
@@ -6020,10 +6033,9 @@ impl Table for SegmentedTable {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
-        for row in &mut rows {
-            self.refuse_inadmissible(row)?;
-        }
-        let (_read, _seal_guard, _) = Self::fence_after_cold_check(
+        // The row the check stopped at, whose conflict the batch answers
+        let mut stopped = 0;
+        let fenced = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
             |snapshot, loads| {
@@ -6033,7 +6045,8 @@ impl Table for SegmentedTable {
                 } else {
                     None
                 };
-                for row in &rows {
+                for (at, row) in rows.iter().enumerate() {
+                    stopped = at;
                     self.check_segment_constraints_with_snapshot(
                         snapshot,
                         loads,
@@ -6043,7 +6056,17 @@ impl Table for SegmentedTable {
                 }
                 Ok(())
             },
-        )?;
+        );
+        let (_read, _seal_guard, _) = match fenced {
+            Ok(fenced) => fenced,
+            Err(conflict) => {
+                return Err(Self::key_conflict(
+                    &mut self.hot,
+                    &mut rows[stopped],
+                    conflict,
+                ))
+            }
+        };
         // Before the hot batch, which keeps the rows written before a failing one
         self.segment_mgr.record_txn_seal_generation(self.txn_id());
         self.hot.insert_batch(rows)

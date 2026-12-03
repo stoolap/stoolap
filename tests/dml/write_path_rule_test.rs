@@ -431,6 +431,70 @@ fn a_reserved_key_fails_alike_whichever_layer_holds_the_value_it_repeats() {
 }
 
 #[test]
+fn the_last_auto_increment_id_is_taken_alike_whichever_layer_holds_the_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    let mut answers = Vec::new();
+    for (table, sealed) in [("ts", true), ("th", false)] {
+        db.execute(
+            &format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY AUTO_INCREMENT, u TEXT UNIQUE, v INTEGER)"
+            ),
+            (),
+        )
+        .unwrap();
+        db.execute(
+            &format!("INSERT INTO {table} VALUES (1, 'a', 0), (2, 'b', 0)"),
+            (),
+        )
+        .unwrap();
+        if sealed {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        db.execute(
+            &format!("ALTER TABLE {table} AUTO_INCREMENT = 9223372036854775807"),
+            (),
+        )
+        .unwrap();
+        let upsert = db.execute(
+            &format!(
+                "INSERT INTO {table} (u, v) VALUES ('a', 1), ('b', 1) ON CONFLICT (u) DO UPDATE SET v = 1"
+            ),
+            (),
+        );
+        let answer = match upsert {
+            Ok(changed) => format!("changed {changed}"),
+            Err(error) => format!("error {error}"),
+        };
+        let rows = table_rows(db.query(&format!("SELECT * FROM {table} ORDER BY id"), ()));
+        answers.push((answer, rows));
+    }
+    assert_eq!(answers[0], answers[1], "sealed, then hot");
+}
+
+#[test]
+fn a_refused_row_takes_an_id_alike_in_memory_and_in_a_file_without_volumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ids = Vec::new();
+    for dsn in [
+        "memory://write_path_refused_row_id".to_string(),
+        format!("file://{}", dir.path().display()),
+    ] {
+        let db = Database::open(&dsn).unwrap();
+        db.execute(
+            "CREATE TABLE r (id INTEGER PRIMARY KEY AUTO_INCREMENT, v TEXT NOT NULL)",
+            (),
+        )
+        .unwrap();
+        assert!(db.execute("INSERT INTO r VALUES (NULL, NULL)", ()).is_err());
+        db.execute("INSERT INTO r (v) VALUES ('x')", ()).unwrap();
+        ids.push(table_rows(db.query("SELECT id FROM r", ())));
+    }
+    assert_eq!(ids[0], ids[1], "memory, then file");
+}
+
+#[test]
 fn a_cascade_stores_the_parent_value_in_the_child_type_or_fails() {
     let db = Database::open("memory://write_path_cascade_type").unwrap();
     db.execute(
