@@ -820,6 +820,17 @@ pub enum CommitOf {
     Unknown,
 }
 
+/// Where a writer stands, from one read of its status
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriterState {
+    /// Active or committing: its versions may still commit or go
+    Open,
+    /// Rolled back: its versions stand for nothing
+    RolledBack,
+    /// Committed, or no longer recorded
+    Ended,
+}
+
 /// Visibility checker trait - will be implemented by TransactionRegistry
 ///
 /// This allows VersionStore to check visibility without circular dependencies
@@ -891,9 +902,9 @@ pub trait VisibilityChecker: Send + Sync {
         CommitOf::Unknown
     }
 
-    /// Whether `txn_id` rolled back, so its versions stand for nothing
-    fn rolled_back(&self, _txn_id: i64) -> bool {
-        false
+    /// Where `txn_id` stands, from one read of its status
+    fn writer_state(&self, _txn_id: i64) -> WriterState {
+        WriterState::Ended
     }
 
     /// The point a retention pass takes for `time` (nanoseconds): a version
@@ -3854,19 +3865,22 @@ impl VersionStore {
                 if writer == txn_id {
                     break;
                 }
-                if matches!(checker.commit_of(writer), CommitOf::NotCommitted) {
-                    if checker.rolled_back(writer) {
+                match checker.writer_state(writer) {
+                    WriterState::RolledBack => {
                         entry = entry.and_then(|e| e.prev.as_deref());
                         continue;
                     }
-                    drop(versions);
-                    let table = self.name_now();
-                    return Err(Error::write_conflict(
-                        table.as_str(),
-                        Some(row_id),
-                        Some(writer),
-                        format!("row {row_id} of table '{table}' has uncommitted changes from transaction {writer}"),
-                    ));
+                    WriterState::Open => {
+                        drop(versions);
+                        let table = self.name_now();
+                        return Err(Error::write_conflict(
+                            table.as_str(),
+                            Some(row_id),
+                            Some(writer),
+                            format!("row {row_id} of table '{table}' has uncommitted changes from transaction {writer}"),
+                        ));
+                    }
+                    WriterState::Ended => {}
                 }
                 if live {
                     return Err(Error::PrimaryKeyConstraint { row_id });
@@ -9321,6 +9335,23 @@ impl TransactionVersionStore {
     }
 
     pub fn put(&mut self, row_id: i64, data: Row, is_delete: bool) -> Result<(), Error> {
+        self.put_row(row_id, data, is_delete, false)
+    }
+
+    /// Inserts `row_id` where the statement found no row: a live row another
+    /// transaction committed there since is a primary key violation, not a
+    /// version this insert replaces
+    pub fn put_new(&mut self, row_id: i64, data: Row) -> Result<(), Error> {
+        self.put_row(row_id, data, false, true)
+    }
+
+    fn put_row(
+        &mut self,
+        row_id: i64,
+        data: Row,
+        is_delete: bool,
+        new_key: bool,
+    ) -> Result<(), Error> {
         self.local_written(row_id);
         self.promote(row_id);
         // Convert to Shared (Arc) storage immediately for efficient Arc sharing:
@@ -9365,6 +9396,9 @@ impl TransactionVersionStore {
                     .parent_store
                     .get_visible_version(row_id, self.txn_id.into());
                 let row_exists = read_version.is_some();
+                if new_key && read_version.as_ref().is_some_and(|v| !v.is_deleted()) {
+                    return Err(Error::PrimaryKeyConstraint { row_id });
+                }
 
                 // A new row past the first ones needs neither entry; it
                 // changes no key a version held

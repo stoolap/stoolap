@@ -473,3 +473,19 @@ fn a_new_key_whose_insert_is_not_committed_yet_is_a_typed_conflict() {
     );
     assert_eq!(rows(&db), [(1, 0), (7, 10)]);
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_insert_over_a_key_committed_after_its_index_check_is_a_primary_key_violation() {
+    let db = setup("memory://write_conflict_key_after_index_check");
+    let other = db.clone();
+    stoolap::test_failpoints::after_unique_index_found(move || {
+        other.execute("INSERT INTO t VALUES (7, 10)", ()).unwrap();
+    });
+    let refused = db.execute("INSERT INTO t VALUES (7, 20)", ()).unwrap_err();
+    assert!(
+        matches!(refused, Error::PrimaryKeyConstraint { row_id: 7 }),
+        "{refused:?}"
+    );
+    assert_eq!(rows(&db), [(1, 0), (7, 10)]);
+}

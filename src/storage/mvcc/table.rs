@@ -2207,7 +2207,7 @@ impl MVCCTable {
     /// the keys its check entered back out
     fn put_inserted(&self, row_id: i64, row: Row) -> Result<()> {
         let mut store = self.writes()?;
-        let put = store.put(row_id, row, false);
+        let put = store.put_new(row_id, row);
         if put.is_err() {
             store.release_keys(row_id);
         }

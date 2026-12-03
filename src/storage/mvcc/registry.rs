@@ -1965,13 +1965,17 @@ impl VisibilityChecker for TransactionRegistry {
         }
     }
 
-    fn rolled_back(&self, txn_id: i64) -> bool {
+    fn writer_state(&self, txn_id: i64) -> crate::storage::mvcc::version_store::WriterState {
+        use crate::storage::mvcc::version_store::WriterState;
         match self.status.get(txn_id) {
-            Some(SLOT_ABORTED) => true,
-            Some(SLOT_UNKNOWN) | None => {
-                (self.transactions.lock().get(txn_id)).is_some_and(|state| state.is_aborted())
-            }
-            Some(_) => false,
+            Some(SLOT_ABORTED) => WriterState::RolledBack,
+            Some(slot) if slot > 0 => WriterState::Ended,
+            Some(SLOT_UNKNOWN) | None => match self.transactions.lock().get(txn_id) {
+                Some(state) if state.is_aborted() => WriterState::RolledBack,
+                Some(_) => WriterState::Open,
+                None => WriterState::Ended,
+            },
+            Some(_) => WriterState::Open,
         }
     }
 
