@@ -427,8 +427,13 @@ fn a_seal_begun_inside_a_transaction_column_change_takes_the_new_schema() {
     let slot = Rc::clone(&seal);
     fp::on_column_change_waiting(move || {
         let (seen, saw) = mpsc::channel();
-        let passed = seen.clone();
+        let (passed, waiting) = (seen.clone(), seen.clone());
         let handle = std::thread::spawn(move || {
+            fp::after_seal_candidates_chosen(move || {
+                fp::on_ddl_guard_waiting(move || {
+                    let _ = waiting.send("waits for the guard");
+                });
+            });
             fp::on_seal_passed_changing_table(move || {
                 let _ = passed.send("passed the table by");
             });
@@ -440,7 +445,7 @@ fn a_seal_begun_inside_a_transaction_column_change_takes_the_new_schema() {
         let what = saw
             .recv_timeout(Duration::from_secs(5))
             .expect("the seal reached the table");
-        assert_eq!(what, "passed the table by", "the seal inside the change");
+        assert_eq!(what, "waits for the guard", "the seal inside the change");
         *slot.borrow_mut() = Some(handle);
     });
     let mut column = db.engine().get_table_schema("t").unwrap().columns[1].clone();
@@ -450,14 +455,30 @@ fn a_seal_begun_inside_a_transaction_column_change_takes_the_new_schema() {
     txn.commit().unwrap();
     let sealed = seal.borrow_mut().take().unwrap().join().unwrap();
     assert!(sealed.is_ok(), "{sealed:?}");
+    let volumes: Vec<(String, usize)> = (db.engine().volume_stats().into_iter())
+        .map(|volume| (volume.0, volume.3))
+        .collect();
     assert_eq!(
-        db.engine().volume_stats().len(),
-        0,
-        "a seal begun inside the change published under the old schema"
+        volumes,
+        [("t".to_string(), 2)],
+        "the seal published the rows"
     );
     assert_eq!(
         k_type(&db),
         DataType::Text,
         "the schema cache was refreshed"
+    );
+    let rows: Vec<(i64, Value)> = db
+        .query("SELECT id, k FROM t ORDER BY id", ())
+        .unwrap()
+        .map(|row| {
+            let row = row.unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [(1, Value::text("7")), (2, Value::text("8"))],
+        "the rows the seal took read in the new type"
     );
 }

@@ -8619,12 +8619,23 @@ impl MVCCEngine {
         definition: u64,
         inputs: &[u64],
     ) -> bool {
+        self.name_binds(table_name, mgr, store)
+            && mgr.definition_epoch() == definition
+            && mgr.holds_all(inputs)
+    }
+
+    /// Whether `table_name` still names `mgr` and `store`: a rename may
+    /// have given the name to another table since they were taken
+    fn name_binds(
+        &self,
+        table_name: &str,
+        mgr: &Arc<crate::storage::volume::manifest::SegmentManager>,
+        store: &Arc<VersionStore>,
+    ) -> bool {
         (self.segment_managers.read().get(table_name))
             .is_some_and(|current| Arc::ptr_eq(current, mgr))
             && (self.version_stores.read().get(table_name))
                 .is_some_and(|current| Arc::ptr_eq(current, store))
-            && mgr.definition_epoch() == definition
-            && mgr.holds_all(inputs)
     }
 
     fn compact_volumes(&self) -> Result<()> {
@@ -9760,7 +9771,17 @@ impl MVCCEngine {
         // Smaller batches = shorter write lock hold time per batch.
         const REMOVE_BATCH_SIZE: usize = 50_000;
 
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::seal_candidates_chosen();
         for (table_name, store, has_segments) in candidates {
+            // The manager and the schema are the store's table's: taken
+            // together under the DDL guard, while the name still names it
+            let ddl = self.ddl_guard();
+            if !(self.version_stores.read().get(&table_name))
+                .is_some_and(|current| Arc::ptr_eq(current, &store))
+            {
+                continue;
+            }
             let mgr = self.get_or_create_segment_manager(&table_name);
             let generation = mgr.schema_generation();
             if generation & 1 != 0 {
@@ -9769,6 +9790,8 @@ impl MVCCEngine {
                 continue;
             }
             let definition = mgr.definition_epoch();
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::seal_manager_taken();
             let (schema, sealed_schema_version) = {
                 let schemas = self.schemas.read();
                 match schemas.get(&table_name) {
@@ -9779,6 +9802,7 @@ impl MVCCEngine {
                     None => continue,
                 }
             };
+            drop(ddl);
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::maintenance_schema_taken();
 
@@ -9929,9 +9953,10 @@ impl MVCCEngine {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::seal_volumes_built();
             let ddl = self.ddl_guard();
-            // Built before a change of a column's definition since: the
-            // volumes go and the rows stay hot for the next cycle
-            if mgr.definition_epoch() != definition {
+            // Built before a change of a column's definition, or of the
+            // table the name names, since: the volumes go and the rows stay
+            // hot for the next cycle
+            if !self.name_binds(&table_name, &mgr, &store) || mgr.definition_epoch() != definition {
                 drop(ddl);
                 for side in sealed_sides.iter_mut().filter_map(Option::take) {
                     crate::storage::volume::secondary::discard_side(side);

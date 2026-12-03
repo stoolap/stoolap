@@ -513,6 +513,8 @@ thread_local! {
     static COMPACTION_OUTPUTS_BUILT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMPACTION_PLANNED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMPACTION_CANDIDATES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SEAL_CANDIDATES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SEAL_MANAGER_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMPACTION_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static MANIFESTS_PERSISTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static BETWEEN_COUNT_CAPTURES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -595,6 +597,32 @@ pub fn after_compaction_candidates_chosen(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn compaction_candidates_chosen() {
     let hook = COMPACTION_CANDIDATES_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next seal chose the tables it seals,
+/// before it takes the first one's manager and schema
+pub fn after_seal_candidates_chosen(hook: impl FnOnce() + 'static) {
+    SEAL_CANDIDATES_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn seal_candidates_chosen() {
+    let hook = SEAL_CANDIDATES_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next seal took a table's manager,
+/// before it reads the table's schema
+pub fn after_seal_manager_taken(hook: impl FnOnce() + 'static) {
+    SEAL_MANAGER_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn seal_manager_taken() {
+    let hook = SEAL_MANAGER_TAKEN_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -4418,6 +4446,8 @@ pub fn reset_all() {
     COMPACTION_OUTPUTS_BUILT_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMPACTION_PLANNED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMPACTION_CANDIDATES_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SEAL_CANDIDATES_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SEAL_MANAGER_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMPACTION_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     MANIFESTS_PERSISTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     BETWEEN_COUNT_CAPTURES_HOOK.with(|slot| *slot.borrow_mut() = None);
