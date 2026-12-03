@@ -2777,46 +2777,64 @@ impl SegmentedTable {
     /// Inserts `row` in the hot store's order: admitted with its id taken,
     /// its keys then checked in the volumes and the hot rows, then written.
     /// `kept` takes what the caller keeps of the row as stored
-    fn insert_in_order<T>(
-        &mut self,
-        mut row: Row,
-        kept: impl FnOnce(&Row) -> T,
-    ) -> Result<(i64, T)> {
+    fn insert_in_order<T>(&mut self, row: Row, kept: impl FnOnce(&Row) -> T) -> Result<(i64, T)> {
         self.check_insert_schema()?;
         let generated = (self.hot.schema().pk_column_index())
             .is_some_and(|at| row.get(at).is_some_and(Value::is_null));
-        let row_id = self.hot.admit_loaded_row(&mut row)?;
+        // A volume published after this may hold the id the admission takes
+        let admitted_at = self.segment_mgr.seal_generation();
+        let admitted = self.hot.admit_insert(row)?;
+        let unkeyed = (generated || self.hot.schema().pk_column_index().is_none())
+            && !self.hot.has_unique_non_pk_indexes();
         let (_read, _seal_guard, _) = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
-            |snapshot, loads| {
-                self.check_segment_constraints_with_snapshot(snapshot, loads, &row, generated)
+            unkeyed.then_some(admitted_at),
+            |snapshot, loads, generation| {
+                let unsealed_since = generated && generation == admitted_at;
+                self.check_segment_constraints_with_snapshot(
+                    snapshot,
+                    loads,
+                    admitted.row(),
+                    unsealed_since,
+                )
             },
         )?;
-        let stored = kept(&row);
-        self.hot.insert_admitted_row(row_id, row)?;
+        let row_id = admitted.row_id();
+        let stored = kept(admitted.row());
+        self.hot.write_admitted(admitted)?;
         // Checked at this generation, trivially when no volume exists yet
         self.segment_mgr.record_txn_seal_generation(self.txn_id());
         Ok((row_id, stored))
     }
 
     /// Runs `check` outside the fence on a cold snapshot at a settled
-    /// generation, its volumes loaded through the snapshot's owners. Under
-    /// the fence the schema is checked first, then the generation; the
-    /// check's result stands when it is the same. The snapshot comes back
-    /// to be let go after the fence; three rounds that move are a conflict
+    /// generation, which it is given, its volumes loaded through the
+    /// snapshot's owners. Under the fence the schema is checked first, then
+    /// the generation; the check's result stands when it is the same. The
+    /// snapshot comes back to be let go after the fence; three rounds that
+    /// move are a conflict. `idle_at` is a generation the check reads nothing at
     fn fence_after_cold_check<'m, T>(
         mgr: &'m super::manifest::SegmentManager,
         schema_generation: u64,
-        mut check: impl FnMut(&super::manifest::ColdSnapshot, &super::manifest::ColdLoads) -> Result<T>,
+        idle_at: Option<u64>,
+        mut check: impl FnMut(
+            &super::manifest::ColdSnapshot,
+            &super::manifest::ColdLoads,
+            u64,
+        ) -> Result<T>,
     ) -> Result<(
         Option<super::manifest::ColdSnapshot>,
         super::manifest::SealRead<'m>,
         Option<T>,
     )> {
-        if !mgr.has_segments() {
+        if !mgr.has_segments() || idle_at.is_some() {
             let guard = mgr.acquire_seal_read();
             if !mgr.has_segments() {
+                return Ok((None, guard, None));
+            }
+            if idle_at == Some(mgr.seal_generation()) && mgr.schema_generation_is(schema_generation)
+            {
                 return Ok((None, guard, None));
             }
             drop(guard);
@@ -2827,7 +2845,7 @@ impl SegmentedTable {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::insert_cold_snapshot_taken();
             let loads = super::manifest::ColdLoads::default();
-            let checked = check(&snapshot, &loads);
+            let checked = check(&snapshot, &loads, generation);
             mgr.publish_loaded(loads.take());
             let guard = mgr.acquire_seal_read();
             #[cfg(feature = "test-failpoints")]
@@ -3355,19 +3373,19 @@ impl SegmentedTable {
         Ok(count)
     }
 
-    /// Checks an admitted row's keys against the volumes; a primary key the
-    /// admission generated is not looked up there
+    /// Checks an admitted row's keys against the volumes; `skip_pk` when its
+    /// primary key was generated and no volume was published since
     fn check_segment_constraints_with_snapshot(
         &self,
         snapshot: &super::manifest::ColdSnapshot,
         loads: &super::manifest::ColdLoads,
         row: &Row,
-        key_generated: bool,
+        skip_pk: bool,
     ) -> Result<()> {
         let schema = self.hot.schema();
 
         // 1. PK constraint: binary search on sorted INT column
-        if !key_generated
+        if !skip_pk
             && let Some(pk_idx) = schema.pk_column_index()
             && let Some(pk_value) = row.get(pk_idx)
             && !pk_value.is_null()
@@ -10950,6 +10968,7 @@ mod tests {
     use super::super::writer::VolumeBuilder;
     use super::*;
     use crate::core::SchemaBuilder;
+    use crate::storage::traits::AdmittedRow;
     use std::path::PathBuf;
 
     use super::super::manifest::SegmentMeta;
@@ -11172,10 +11191,12 @@ mod tests {
             self.rows.push((id, row.clone()));
             Ok((id, row))
         }
-        fn admit_loaded_row(&mut self, _: &mut Row) -> Result<i64> {
-            Ok(self.rows.len() as i64 + 1000)
+        fn admit_insert(&mut self, row: Row) -> Result<AdmittedRow> {
+            let id = self.rows.len() as i64 + 1000;
+            Ok(AdmittedRow::new(id, row, LayoutToken::unissued()))
         }
-        fn insert_admitted_row(&mut self, row_id: i64, row: Row) -> Result<()> {
+        fn write_admitted(&mut self, admitted: AdmittedRow) -> Result<()> {
+            let (row_id, row, _) = admitted.into_parts();
             self.rows.push((row_id, row));
             Ok(())
         }

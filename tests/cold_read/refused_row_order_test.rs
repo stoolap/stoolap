@@ -213,3 +213,51 @@ fn an_empty_batch_leaves_a_truncate_free_to_lower_the_counter() {
     txn.rollback().unwrap();
     assert_eq!(ids_and_keys(&db), [(1, "b".to_string())]);
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_generated_key_sealed_after_its_admission_is_a_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = keyed(dir.path());
+    db.execute("INSERT INTO c VALUES (1, 'a')", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let other = db.clone();
+    stoolap::test_failpoints::after_insert_cold_snapshot(move || {
+        other.execute("INSERT INTO c VALUES (2, 'b')", ()).unwrap();
+        other.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    });
+    let inserted = db.execute("INSERT INTO c (u) VALUES ('x')", ());
+    assert!(
+        matches!(&inserted, Err(Error::PrimaryKeyConstraint { row_id: 2 })),
+        "{inserted:?}"
+    );
+    assert_eq!(
+        ids_and_keys(&db),
+        [(1, "a".to_string()), (2, "b".to_string())]
+    );
+}
+
+#[cfg(not(feature = "test-filedb"))]
+#[test]
+fn an_admitted_row_is_not_written_past_a_change_of_its_layout() {
+    let db = Database::open("memory://refused_row_order_layout").unwrap();
+    db.execute(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+        (),
+    )
+    .unwrap();
+    let txn = db.engine().begin_transaction().unwrap();
+    let mut table = txn.get_table("p").unwrap();
+    let row = Row::from_values(vec![
+        Value::Integer(1),
+        Value::Integer(10),
+        Value::Integer(20),
+    ]);
+    let admitted = table.admit_insert(row).unwrap();
+    table.drop_column("a").unwrap();
+    let written = table.write_admitted(admitted);
+    assert!(
+        matches!(written, Err(Error::SchemaChanged { .. })),
+        "{written:?}"
+    );
+}

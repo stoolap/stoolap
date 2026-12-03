@@ -31,6 +31,38 @@ use crate::storage::mvcc::version_store::{AggregateCall, GroupBy, LayoutToken};
 use crate::storage::mvcc::VersionStore;
 use crate::storage::traits::{CappedEqual, Index, QueryResult, Scanner};
 
+/// A row an insert admitted with its id taken, which only a handle at the
+/// same row layout writes
+pub struct AdmittedRow {
+    row_id: i64,
+    row: Row,
+    layout: LayoutToken,
+}
+
+impl AdmittedRow {
+    pub(crate) fn new(row_id: i64, row: Row, layout: LayoutToken) -> Self {
+        Self {
+            row_id,
+            row,
+            layout,
+        }
+    }
+
+    /// The id the admission took
+    pub fn row_id(&self) -> i64 {
+        self.row_id
+    }
+
+    /// The row as the table stores it
+    pub fn row(&self) -> &Row {
+        &self.row
+    }
+
+    pub(crate) fn into_parts(self) -> (i64, Row, LayoutToken) {
+        (self.row_id, self.row, self.layout)
+    }
+}
+
 /// How a scan finds its rows, as the statement's plan chose it
 #[derive(Clone, Copy)]
 pub enum ScanAccess<'a> {
@@ -429,10 +461,16 @@ pub trait Table: Send + Sync {
         Err(Error::NotSupported("admit_loaded_row".to_string()))
     }
 
-    /// Writes a row `admit_loaded_row` admitted as `row_id`, its keys
-    /// checked as an insert checks them
-    fn insert_admitted_row(&mut self, _row_id: i64, _row: Row) -> Result<()> {
-        Err(Error::NotSupported("insert_admitted_row".to_string()))
+    /// Admits `row` as an insert does, its id taken and the row validated,
+    /// with no key checked yet
+    fn admit_insert(&mut self, _row: Row) -> Result<AdmittedRow> {
+        Err(Error::NotSupported("admit_insert".to_string()))
+    }
+
+    /// Checks the keys of a row `admit_insert` admitted, as an insert checks
+    /// them, and writes it; a row admitted at another layout is refused
+    fn write_admitted(&mut self, _admitted: AdmittedRow) -> Result<()> {
+        Err(Error::NotSupported("write_admitted".to_string()))
     }
 
     /// Writes `plan`, every check done before the first write, so an error
