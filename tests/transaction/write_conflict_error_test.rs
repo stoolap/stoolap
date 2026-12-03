@@ -336,3 +336,69 @@ fn a_snapshot_commit_over_a_key_committed_since_it_began_is_a_primary_key_violat
         assert_eq!(rows(&db), [(1, 0), (2, 2)], "after {before} rows");
     }
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn two_commits_of_one_new_key_publish_it_once() {
+    // The key as the transaction's only row, and with 300 rows before it
+    for before in [0, 300] {
+        let db =
+            Database::open(&format!("memory://write_conflict_key_after_check_{before}")).unwrap();
+        db.execute(
+            "CREATE TABLE w (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
+            (),
+        )
+        .unwrap();
+        let first = db.clone();
+        first.execute("BEGIN", ()).unwrap();
+        for id in 0..before {
+            first
+                .execute(
+                    &format!("INSERT INTO w VALUES ({}, NULL, 0)", 1000 + id),
+                    (),
+                )
+                .unwrap();
+        }
+        first.execute("INSERT INTO w VALUES (2, 5, 1)", ()).unwrap();
+        let other = db.clone();
+        let second = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = std::sync::Arc::clone(&second);
+        stoolap::test_failpoints::before_commit_index_capture(move || {
+            let (done, finished) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let inserted = other.execute("INSERT INTO w VALUES (2, 5, 2)", ());
+                let _ = done.send(());
+                inserted
+            });
+            // The other commit either finishes now or waits for this one
+            let _ = finished.recv_timeout(std::time::Duration::from_millis(300));
+            *slot.lock().unwrap() = Some(handle);
+        });
+        let committed = first.execute("COMMIT", ());
+        let handle = second.lock().unwrap().take().unwrap();
+        let refused = handle.join().unwrap().unwrap_err();
+        assert!(committed.is_ok(), "after {before} rows: {committed:?}");
+        assert!(
+            matches!(
+                refused,
+                Error::PrimaryKeyConstraint { row_id: 2 } | Error::UniqueConstraint { .. }
+            ),
+            "after {before} rows: {refused:?}"
+        );
+        let rows: Vec<(i64, i64)> = db
+            .query("SELECT id, v FROM w WHERE id < 1000", ())
+            .unwrap()
+            .map(|row| {
+                let row = row.unwrap();
+                (row.get(0).unwrap(), row.get(1).unwrap())
+            })
+            .collect();
+        assert_eq!(rows, [(2, 1)], "after {before} rows");
+        let by_u: Vec<i64> = db
+            .query("SELECT id FROM w WHERE u = 5", ())
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert_eq!(by_u, [2], "after {before} rows: u's index");
+    }
+}

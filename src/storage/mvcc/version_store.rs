@@ -68,6 +68,15 @@ use smallvec::{smallvec, SmallVec};
 /// for the common case of a single version per row within a transaction.
 type VersionList = SmallVec<[RowVersion; 1]>;
 
+/// The key lock stripes a commit holds, inline for a commit of one or two
+pub type KeyLocks<'a> = SmallVec<[parking_lot::MutexGuard<'a, ()>; 2]>;
+
+/// The bit of `row_id`'s key lock stripe, one of 64
+#[inline]
+fn key_stripe(row_id: i64) -> u64 {
+    1 << ((row_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
+}
+
 /// Represents a specific version of a row with complete data
 ///
 
@@ -825,13 +834,6 @@ pub trait VisibilityChecker: Send + Sync {
         viewing_txn_id: i64,
         _view: &StatementView,
     ) -> bool {
-        self.is_visible(version_txn_id, viewing_txn_id)
-    }
-
-    /// Whether `version_txn_id`'s version is `viewing_txn_id`'s own or has
-    /// been committed by now, whatever the viewer's snapshot: what a commit
-    /// may not write a new row over
-    fn is_committed_now(&self, version_txn_id: i64, viewing_txn_id: i64) -> bool {
         self.is_visible(version_txn_id, viewing_txn_id)
     }
 
@@ -1938,6 +1940,9 @@ pub struct VersionStore {
     indexes: RwLock<KeyMap<String, IndexEntry>>,
     /// Whether this store has been closed
     closed: AtomicBool,
+    /// Held by a commit with new keys, the stripes of its keys, from its key
+    /// check to its publication: two commits of one key cannot both publish it
+    key_stripes: Box<[Mutex<()>; 64]>,
     /// Whether the open left one of the table's listed volumes unloaded; the
     /// reads that take no table handle check it here, beside the hot rows
     cold_unavailable: AtomicBool,
@@ -2191,6 +2196,7 @@ impl VersionStore {
             schema: RwLock::new(CompactArc::new(schema)),
             indexes: RwLock::new(KeyMap::default()),
             closed: AtomicBool::new(false),
+            key_stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             cold_unavailable: AtomicBool::new(false),
             cold_read_only: std::sync::OnceLock::new(),
             cold_unsettled: std::sync::OnceLock::new(),
@@ -2240,6 +2246,7 @@ impl VersionStore {
             schema: RwLock::new(CompactArc::new(schema)),
             indexes: RwLock::new(KeyMap::default()),
             closed: AtomicBool::new(false),
+            key_stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             cold_unavailable: AtomicBool::new(false),
             cold_read_only: std::sync::OnceLock::new(),
             cold_unsettled: std::sync::OnceLock::new(),
@@ -3809,6 +3816,35 @@ impl VersionStore {
         None
     }
 
+    /// A key an insert may not take: its newest version is a live row
+    /// another transaction published
+    #[inline]
+    fn taken_by_other(head: &VersionChainEntry, txn_id: i64) -> bool {
+        head.version.deleted_at_txn_id == 0 && head.version.txn_id != txn_id
+    }
+
+    /// The key lock stripes `stripes` names, taken in stripe order
+    fn lock_key_stripes(&self, mut stripes: u64) -> KeyLocks<'_> {
+        let mut held = KeyLocks::new();
+        while stripes != 0 {
+            held.push(self.key_stripes[stripes.trailing_zeros() as usize].lock());
+            stripes &= stripes - 1;
+        }
+        held
+    }
+
+    /// The first of `row_ids` whose key another transaction took, whatever
+    /// `txn_id`'s snapshot shows
+    pub fn first_taken(&self, row_ids: &[i64], txn_id: i64) -> Option<i64> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let versions = self.versions.read();
+        (row_ids.iter().copied()).find(|&row_id| {
+            (versions.get(row_id)).is_some_and(|head| Self::taken_by_other(head, txn_id))
+        })
+    }
+
     /// Check if any of the given row_ids have a visible version
     /// Returns the first row_id that has a visible version, or None if none exist
     /// OPTIMIZATION: Used for conflict detection - stops at first hit, no data fetch
@@ -3820,41 +3856,15 @@ impl VersionStore {
         reader: Reader<'_>,
         deadline: Deadline,
     ) -> crate::core::Result<Option<i64>> {
+        if self.closed.load(Ordering::Acquire) || row_ids.is_empty() {
+            return Ok(None);
+        }
+
         let Some(checker) = self.visibility_checker.as_ref() else {
             return Ok(None);
         };
         let checker = reader.over(&**checker);
-        let visible = |version: i64, viewer: i64| checker.is_visible(version, viewer);
-        self.first_live(row_ids, reader.txn_id, visible, deadline)
-    }
-
-    /// The first of `row_ids` with a version that `txn_id` wrote, or another
-    /// transaction has committed by now, whatever `txn_id`'s snapshot: a key
-    /// a commit's new row may not be written over
-    pub fn has_any_committed_version(
-        &self,
-        row_ids: &[i64],
-        txn_id: i64,
-    ) -> crate::core::Result<Option<i64>> {
-        let Some(checker) = self.visibility_checker.as_ref() else {
-            return Ok(None);
-        };
-        let committed = |version: i64, viewer: i64| checker.is_committed_now(version, viewer);
-        self.first_live(row_ids, txn_id, committed, Deadline::NONE)
-    }
-
-    /// The first of `row_ids` whose newest version `visible` shows to
-    /// `txn_id` is not deleted by one it shows
-    fn first_live(
-        &self,
-        row_ids: &[i64],
-        txn_id: i64,
-        visible: impl Fn(i64, i64) -> bool,
-        deadline: Deadline,
-    ) -> crate::core::Result<Option<i64>> {
-        if self.closed.load(Ordering::Acquire) || row_ids.is_empty() {
-            return Ok(None);
-        }
+        let txn_id = reader.txn_id;
 
         // Lock ordering: versions first, then arena (matches commit path)
         let versions = self.versions.read();
@@ -3867,8 +3877,10 @@ impl VersionStore {
                 let probe_idx = (row_id - 1) as usize;
                 if probe_idx < arena_meta.len() {
                     let meta = arena_meta[probe_idx];
-                    if meta.row_id == row_id && visible(meta.txn_id, txn_id) {
-                        if meta.deleted_at_txn_id == 0 || !visible(meta.deleted_at_txn_id, txn_id) {
+                    if meta.row_id == row_id && checker.is_visible(meta.txn_id, txn_id) {
+                        if meta.deleted_at_txn_id == 0
+                            || !checker.is_visible(meta.deleted_at_txn_id, txn_id)
+                        {
                             return Ok(Some(row_id)); // Conflict!
                         }
                         continue; // Deleted, check next
@@ -3881,8 +3893,8 @@ impl VersionStore {
                 let head_txn_id = chain.version.txn_id;
                 let head_deleted_at = chain.version.deleted_at_txn_id;
 
-                if visible(head_txn_id, txn_id) {
-                    if head_deleted_at == 0 || !visible(head_deleted_at, txn_id) {
+                if checker.is_visible(head_txn_id, txn_id) {
+                    if head_deleted_at == 0 || !checker.is_visible(head_deleted_at, txn_id) {
                         return Ok(Some(row_id)); // Found visible version - conflict!
                     }
                     continue; // Deleted, check next
@@ -3894,9 +3906,9 @@ impl VersionStore {
 
                 while let Some(e) = current {
                     deadline.charge(DeadlineSite::StorageRead, 1)?;
-                    if visible(e.version.txn_id, txn_id) {
+                    if checker.is_visible(e.version.txn_id, txn_id) {
                         if e.version.deleted_at_txn_id == 0
-                            || !visible(e.version.deleted_at_txn_id, txn_id)
+                            || !checker.is_visible(e.version.deleted_at_txn_id, txn_id)
                         {
                             return Ok(Some(row_id)); // Found visible version - conflict!
                         }
@@ -9799,34 +9811,33 @@ impl TransactionVersionStore {
     /// For INSERT paths (read_version is None), we still check whether another
     /// transaction concurrently inserted the same row_id to prevent lost writes
     /// when explicit PK values are used.
-    pub fn detect_conflicts_safe(&self) -> Result<(), Error> {
-        // A fresh row, or one moved out of the fresh rows, is an insert where
-        // none was seen, asked as one, a chunk under one hold of the
-        // parent's versions
+    ///
+    /// The stripes of the new keys are locked, in order, before the keys are
+    /// checked; the commit holds them until its rows are published
+    pub fn detect_conflicts_safe<'p>(
+        &self,
+        parent: &'p VersionStore,
+    ) -> Result<KeyLocks<'p>, Error> {
+        let mut stripes = 0u64;
         if let Some(fresh) = self.fresh.as_ref() {
-            let mut chunk = Vec::with_capacity((fresh.len() + fresh.moved.len()).min(4096));
-            let mut ids = (fresh.iter().map(|(row_id, _)| row_id))
-                .chain(fresh.moved.iter().copied())
-                .peekable();
-            while ids.peek().is_some() {
-                chunk.clear();
-                chunk.extend(ids.by_ref().take(4096));
-                if let Some(row_id) = self
-                    .parent_store
-                    .has_any_committed_version(&chunk, self.txn_id)?
-                {
-                    // A key another transaction committed: the same answer a
-                    // key it sealed gives at the commit's recheck
-                    return Err(Error::PrimaryKeyConstraint { row_id });
+            let ids = (fresh.iter().map(|(row_id, _)| row_id)).chain(fresh.moved.iter().copied());
+            for row_id in ids {
+                stripes |= key_stripe(row_id);
+                if stripes == u64::MAX {
+                    break;
                 }
             }
         }
-        let Some(write_set) = self.write_set.as_ref() else {
-            return Ok(());
-        };
-
-        for (row_id, write_entry) in write_set.iter() {
-            if let Some(read_version) = &write_entry.read_version {
+        // The write set's new keys: how many, and the first
+        let (mut set_inserts, mut first_insert) = (0usize, 0i64);
+        if let Some(write_set) = self.write_set.as_ref() {
+            for (row_id, write_entry) in write_set.iter() {
+                let Some(read_version) = &write_entry.read_version else {
+                    stripes |= key_stripe(row_id);
+                    set_inserts += 1;
+                    first_insert = row_id;
+                    continue;
+                };
                 // UPDATE path: check that the row hasn't been modified concurrently
                 match self.parent_store.get_latest_version_id(row_id) {
                     Some(latest_txn_id) if latest_txn_id != read_version.txn_id => {
@@ -9848,22 +9859,41 @@ impl TransactionVersionStore {
                         // skip-set mechanism at scan time handles dedup with cold.
                     }
                 }
-            } else {
-                // INSERT path: check that no other transaction concurrently inserted
-                // the same row_id. This guards against TOCTOU races with explicit PK values.
-                // For auto-increment IDs this is effectively a no-op (AtomicI64 guarantees
-                // uniqueness), but it is the safety net for user-supplied PKs.
-                if self
-                    .parent_store
-                    .has_any_committed_version(&[row_id], self.txn_id)?
-                    .is_some()
-                {
+            }
+        }
+        let keys = parent.lock_key_stripes(stripes);
+        // A fresh row, or one moved out of the fresh rows, is an insert where
+        // none was seen, asked as one, a chunk under one hold of the
+        // parent's versions
+        if let Some(fresh) = self.fresh.as_ref() {
+            let mut chunk = Vec::with_capacity((fresh.len() + fresh.moved.len()).min(4096));
+            let mut ids = (fresh.iter().map(|(row_id, _)| row_id))
+                .chain(fresh.moved.iter().copied())
+                .peekable();
+            while ids.peek().is_some() {
+                chunk.clear();
+                chunk.extend(ids.by_ref().take(4096));
+                if let Some(row_id) = self.parent_store.first_taken(&chunk, self.txn_id) {
+                    // A key another transaction took: the same answer a key
+                    // it sealed gives at the commit's recheck
                     return Err(Error::PrimaryKeyConstraint { row_id });
                 }
             }
         }
-
-        Ok(())
+        // INSERT path: no other transaction took a row_id this one inserted
+        // where it saw none, explicit or auto-increment; a lone one is asked
+        // without walking the write set again
+        let taken = match (set_inserts, self.write_set.as_ref()) {
+            (0, _) | (_, None) => None,
+            (1, _) => self.parent_store.first_taken(&[first_insert], self.txn_id),
+            (_, Some(write_set)) => (write_set.iter())
+                .filter(|(_, entry)| entry.read_version.is_none())
+                .find_map(|(row_id, _)| self.parent_store.first_taken(&[row_id], self.txn_id)),
+        };
+        if let Some(row_id) = taken {
+            return Err(Error::PrimaryKeyConstraint { row_id });
+        }
+        Ok(keys)
     }
 
     /// Commit local changes to parent store
@@ -9886,7 +9916,7 @@ impl TransactionVersionStore {
         // OCC validation: detect concurrent write conflicts.
         // Rows removed by seal (missing from hot B-tree) are not conflicts —
         // they were moved to cold segments, not modified by another transaction.
-        self.detect_conflicts_safe()?;
+        let _keys = self.detect_conflicts_safe(&self.parent_store)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::commit_index_capture_next();
 

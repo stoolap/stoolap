@@ -801,6 +801,17 @@ impl Executor {
         Ok(answers)
     }
 
+    /// The context a commit-time rerun of `ctx`'s statement reads through: a
+    /// view it was given is replaced by one taken now, which sees the commit
+    /// that refused the first run
+    fn rerun_context(&self, ctx: &ExecutionContext) -> ExecutionContext {
+        let rerun = ctx.with_incremented_query_depth();
+        if rerun.statement_view().is_some() {
+            return rerun.into_statement_view(self.capture_view());
+        }
+        rerun
+    }
+
     /// Execute an INSERT statement
     pub(crate) fn execute_insert(
         &self,
@@ -808,6 +819,8 @@ impl Executor {
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
     ) -> Result<Box<dyn QueryResult>> {
+        // A commit-time rerun starts from the context the statement was given
+        let retry_of = (stmt, ctx, plan);
         let plan_cache = plan.map(NestedPlan::slot);
         // OPTIMIZATION: Use pre-computed lowercase name to avoid allocation per query
         let table_name = &stmt.table_name.value_lower;
@@ -892,8 +905,7 @@ impl Executor {
         }
 
         // Prepared subqueries are read before the first write, through this
-        // statement's transaction; a commit-time retry runs the statement again
-        let retry_of = (stmt, ctx, plan);
+        // statement's transaction
         let prepared;
         let mut runner = None;
         let conflict_run;
@@ -1388,20 +1400,22 @@ impl Executor {
                 match tx.commit() {
                     Ok(()) => {}
                     Err(e)
-                        if (stmt.on_duplicate || stmt.do_nothing)
-                            && e.is_pk_or_unique_violation() =>
+                        if stmt.on_duplicate
+                            && ctx.query_depth == 0
+                            && e.is_pk_or_unique_violation()
+                            && conflict_matches_target(
+                                &stmt.conflict_target,
+                                table.schema(),
+                                &e,
+                            ) =>
                     {
-                        // A concurrent INSERT committed a key first, and the
-                        // commit took back every row: the statement runs once
-                        // more over that key, which its target meets or not
-                        if ctx.query_depth == 0 {
-                            drop(returning_result);
-                            drop(_upsert_guard);
-                            let (stmt, ctx, plan) = retry_of;
-                            let retry_ctx = ctx.with_incremented_query_depth();
-                            return self.execute_insert(stmt, &retry_ctx, plan);
-                        }
-                        return Err(e);
+                        // A concurrent INSERT committed a key the target names
+                        // first, and the commit took back every row: the
+                        // statement runs once more, over that key
+                        drop(returning_result);
+                        drop(_upsert_guard);
+                        let (stmt, ctx, plan) = retry_of;
+                        return self.execute_insert(stmt, &self.rerun_context(ctx), plan);
                     }
                     Err(e) => return Err(e),
                 }
@@ -1752,17 +1766,16 @@ impl Executor {
             match tx.commit() {
                 Ok(()) => {}
                 Err(e)
-                    if (stmt.on_duplicate || stmt.do_nothing) && e.is_pk_or_unique_violation() =>
+                    if stmt.on_duplicate
+                        && ctx.query_depth == 0
+                        && e.is_pk_or_unique_violation()
+                        && conflict_matches_target(&stmt.conflict_target, table.schema(), &e) =>
                 {
                     // As above: the statement runs once more over the key
-                    if ctx.query_depth == 0 {
-                        drop(returning_result);
-                        drop(_upsert_guard);
-                        let (stmt, ctx, plan) = retry_of;
-                        let retry_ctx = ctx.with_incremented_query_depth();
-                        return self.execute_insert(stmt, &retry_ctx, plan);
-                    }
-                    return Err(e);
+                    drop(returning_result);
+                    drop(_upsert_guard);
+                    let (stmt, ctx, plan) = retry_of;
+                    return self.execute_insert(stmt, &self.rerun_context(ctx), plan);
                 }
                 Err(e) => return Err(e),
             }

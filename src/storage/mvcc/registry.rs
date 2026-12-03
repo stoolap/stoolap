@@ -1230,27 +1230,24 @@ impl TransactionRegistry {
     /// Hot path - optimized with single lock acquisition.
     #[inline(always)]
     pub fn is_visible(&self, version_txn_id: i64, viewer_txn_id: i64) -> bool {
-        // Own writes and recovery's are visible to every snapshot too
-        if version_txn_id != viewer_txn_id
-            && version_txn_id != RECOVERY_TRANSACTION_ID
-            && self.snapshot_count.load(Ordering::Acquire) > 0
-        {
+        // FAST PATH 1: Own writes always visible
+        if version_txn_id == viewer_txn_id {
+            return true;
+        }
+
+        // FAST PATH 2: Recovery transactions always visible
+        if version_txn_id == RECOVERY_TRANSACTION_ID {
+            return true;
+        }
+
+        if self.snapshot_count.load(Ordering::Acquire) > 0 {
             let snapshots = self.snapshots.lock();
             if let Some(snapshot) = snapshots.get(viewer_txn_id) {
                 return self
                     .is_visible_from(version_txn_id, snapshot.base, |seq| snapshot.cut.sees(seq));
             }
         }
-        self.is_committed_now(version_txn_id, viewer_txn_id)
-    }
-
-    /// READ COMMITTED's visibility, whatever the viewer's snapshot: its own
-    /// writes, recovery's, and every commit complete by now
-    #[inline(always)]
-    pub fn is_committed_now(&self, version_txn_id: i64, viewer_txn_id: i64) -> bool {
-        version_txn_id == viewer_txn_id
-            || version_txn_id == RECOVERY_TRANSACTION_ID
-            || self.check_committed(version_txn_id)
+        self.check_committed(version_txn_id)
     }
 
     /// Checks if a transaction is committed (READ COMMITTED visibility).
@@ -1891,10 +1888,6 @@ impl VisibilityChecker for TransactionRegistry {
         view: &StatementView,
     ) -> bool {
         TransactionRegistry::is_visible_at(self, version_txn_id, viewing_txn_id, view)
-    }
-
-    fn is_committed_now(&self, version_txn_id: i64, viewing_txn_id: i64) -> bool {
-        TransactionRegistry::is_committed_now(self, version_txn_id, viewing_txn_id)
     }
 
     fn get_current_sequence(&self) -> i64 {

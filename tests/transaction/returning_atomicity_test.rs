@@ -15,7 +15,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use stoolap::api::Transaction;
-use stoolap::core::{Result, Value};
+use stoolap::core::{Error, Result, Value};
 use stoolap::functions::scalar::SleepFunction;
 use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
 use stoolap::Database;
@@ -153,6 +153,8 @@ fn failed_cold_delete_returning_restores_cascade_after_reopen() {
 
 static HOOK_LOCK: Mutex<()> = Mutex::new(());
 static HOOK_STATE: Mutex<(Option<Transaction>, usize)> = Mutex::new((None, 0));
+/// A statement the competing transaction runs in the hook before it commits
+static HOOK_SQL: Mutex<Option<&'static str>> = Mutex::new(None);
 
 #[derive(Default)]
 struct CommitDuringReturning;
@@ -176,6 +178,9 @@ impl ScalarFunction for CommitDuringReturning {
             state.0.take()
         };
         if let Some(mut transaction) = transaction {
+            if let Some(sql) = HOOK_SQL.lock().unwrap().take() {
+                transaction.execute(sql, ()).unwrap();
+            }
             transaction.commit().unwrap();
         }
         Ok(args[0].clone())
@@ -192,8 +197,13 @@ struct ReturningHook {
 
 impl ReturningHook {
     fn new(transaction: Transaction) -> Self {
+        Self::running(transaction, None)
+    }
+
+    fn running(transaction: Transaction, sql: Option<&'static str>) -> Self {
         let serial = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *HOOK_STATE.lock().unwrap() = (Some(transaction), 0);
+        *HOOK_SQL.lock().unwrap() = sql;
         global_registry()
             .register_scalar::<CommitDuringReturning>()
             .unwrap();
@@ -229,28 +239,32 @@ fn check_commit_conflict(name: &str, source: &str, upsert: bool) {
     } else {
         "DO NOTHING"
     };
-    let mut rows = db
-        .query(
-            &format!(
-                "INSERT INTO t {source} ON CONFLICT (u) {action} \
-                 RETURNING id, v, COMMIT_DURING_RETURNING(v)"
-            ),
-            (),
-        )
-        .unwrap();
-    assert_eq!(rows.columns(), ["id", "v", "COMMIT_DURING_RETURNING(v)"]);
+    let returned = db.query(
+        &format!(
+            "INSERT INTO t {source} ON CONFLICT (u) {action} \
+             RETURNING id, v, COMMIT_DURING_RETURNING(v)"
+        ),
+        (),
+    );
     if upsert {
+        let mut rows = returned.unwrap();
+        assert_eq!(rows.columns(), ["id", "v", "COMMIT_DURING_RETURNING(v)"]);
         let row = rows.next().unwrap().unwrap();
         assert_eq!(row.get::<i64>(0).unwrap(), 1);
         assert_eq!(row.get::<i64>(1).unwrap(), 20);
         assert_eq!(row.get::<i64>(2).unwrap(), 20);
+        assert!(rows.next().is_none());
         assert_eq!(hook.calls(), 2);
         assert_eq!(values(&db), [(1, 20)]);
     } else {
+        assert!(
+            matches!(returned, Err(Error::UniqueConstraint { .. })),
+            "{:?}",
+            returned.err()
+        );
         assert_eq!(hook.calls(), 1);
         assert_eq!(values(&db), [(1, 50)]);
     }
-    assert!(rows.next().is_none());
 }
 
 #[test]
@@ -290,67 +304,121 @@ fn select_upsert_retry_replaces_prepared_returning_after_commit_conflict() {
 }
 
 /// Runs `sql` while a competing transaction holding `INSERT INTO t VALUES
-/// (1, 7, 50)` commits during its RETURNING, before the statement's commit
-fn beside_a_competing_insert(name: &str, sql: &str) -> (Database, Result<Vec<i64>>) {
+/// (1, 7, 50)`, and then `hook_sql`, commits during its RETURNING
+fn beside_a_competing_insert(
+    name: &str,
+    hook_sql: Option<&'static str>,
+    sql: &str,
+) -> (Database, Result<Vec<i64>>) {
     let db = Database::open(&format!("memory://{name}")).unwrap();
     db.execute(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY AUTO_INCREMENT, u INTEGER UNIQUE, v INTEGER)",
         (),
     )
     .unwrap();
     let mut competing = db.begin().unwrap();
-    competing
-        .execute("INSERT INTO t VALUES (1, 7, 50)", ())
-        .unwrap();
-    let hook = ReturningHook::new(competing);
+    if hook_sql.is_none() {
+        competing
+            .execute("INSERT INTO t VALUES (1, 7, 50)", ())
+            .unwrap();
+    }
+    let hook = ReturningHook::running(competing, hook_sql);
     let returned = db.query(sql, ()).and_then(|rows| {
         rows.map(|row| row.and_then(|row| row.get::<i64>(0)))
             .collect::<Result<Vec<i64>>>()
     });
     assert!(
         hook.calls() > 0,
-        "{name}: the competing insert did not commit"
+        "{name}: the competing insert did not commit: {returned:?}"
     );
     (db, returned)
 }
 
 #[test]
-fn do_nothing_keeps_the_rows_a_commit_conflict_did_not_reach() {
+fn do_nothing_refused_at_commit_writes_none_of_its_rows_and_says_so() {
     for source in [
         "VALUES (1, 8, 10), (2, 9, 20)",
         "SELECT 1, 8, 10 UNION ALL SELECT 2, 9, 20",
     ] {
         let (db, returned) = beside_a_competing_insert(
-            "do_nothing_keeps_the_rows_a_commit_conflict_did_not_reach",
+            "do_nothing_refused_at_commit_writes_none_of_its_rows_and_says_so",
+            None,
             &format!(
                 "INSERT INTO t {source} ON CONFLICT (id) DO NOTHING \
                  RETURNING id, COMMIT_DURING_RETURNING(v)"
             ),
         );
-        assert_eq!(returned.unwrap(), [2], "{source}");
-        assert_eq!(values(&db), [(1, 50), (2, 20)], "{source}");
+        assert!(
+            matches!(returned, Err(Error::PrimaryKeyConstraint { row_id: 1 })),
+            "{source}: {returned:?}"
+        );
+        assert_eq!(values(&db), [(1, 50)], "{source}");
         db.close().unwrap();
     }
 }
 
 #[test]
-fn a_commit_conflict_on_a_key_the_target_does_not_name_is_the_error() {
-    for source in ["VALUES (1, 8, 10)", "SELECT 1, 8, 10"] {
+fn an_upsert_refused_at_commit_on_a_key_its_target_does_not_name_is_not_run_again() {
+    for source in ["VALUES (8, 10)", "SELECT 8, 10"] {
         let (db, returned) = beside_a_competing_insert(
-            "a_commit_conflict_on_a_key_the_target_does_not_name_is_the_error",
+            "an_upsert_refused_at_commit_on_a_key_its_target_does_not_name_is_not_run_again",
+            Some("INSERT INTO t VALUES (1, 7, 50)"),
             &format!(
-                "INSERT INTO t {source} ON CONFLICT (u) DO NOTHING \
+                "INSERT INTO t (u, v) {source} ON CONFLICT (u) DO UPDATE SET v = 99 \
                  RETURNING id, COMMIT_DURING_RETURNING(v)"
             ),
         );
         assert!(
-            matches!(
-                returned,
-                Err(stoolap::core::Error::PrimaryKeyConstraint { row_id: 1 })
-            ),
+            matches!(returned, Err(Error::PrimaryKeyConstraint { row_id: 1 })),
             "{source}: {returned:?}"
         );
         assert_eq!(values(&db), [(1, 50)], "{source}");
         db.close().unwrap();
+    }
+}
+
+#[test]
+fn an_upsert_run_again_reads_its_source_as_the_refusing_commit_left_it() {
+    for (at, value) in ["v", "(SELECT s.v FROM src s WHERE s.id = src.id)"]
+        .into_iter()
+        .enumerate()
+    {
+        let db = Database::open(&format!(
+            "memory://an_upsert_run_again_reads_its_source_as_the_refusing_commit_left_it_{at}"
+        ))
+        .unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
+            (),
+        )
+        .unwrap();
+        db.execute("CREATE TABLE src (id INTEGER PRIMARY KEY, v INTEGER)", ())
+            .unwrap();
+        db.execute("INSERT INTO src VALUES (1, 10), (2, 20)", ())
+            .unwrap();
+        let mut competing = db.begin().unwrap();
+        competing
+            .execute("INSERT INTO t VALUES (1, 7, 50)", ())
+            .unwrap();
+        competing
+            .execute("UPDATE src SET v = 99 WHERE id = 2", ())
+            .unwrap();
+        let hook = ReturningHook::new(competing);
+        let returned: Vec<i64> = db
+            .query(
+                &format!(
+                    "INSERT INTO t SELECT id, id + 100, {value} FROM src \
+                     ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v \
+                     RETURNING id, COMMIT_DURING_RETURNING(v)"
+                ),
+                (),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect();
+        assert_eq!(hook.calls(), 4, "{value}");
+        assert_eq!(returned, [1, 2], "{value}");
+        assert_eq!(values(&db), [(1, 10), (2, 99)], "{value}");
+        drop(hook);
     }
 }
