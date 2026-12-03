@@ -422,6 +422,11 @@ fn a_table_missing_a_volume_renamed_onto_a_chosen_name_is_not_planned() {
     fp::after_compaction_candidates_chosen(|| {});
     fp::after_compaction_planned(|| {});
     assert!(!planned.get(), "a rewrite planned on m, missing a volume");
+    assert_eq!(
+        rows(&db, "SELECT id, v FROM park ORDER BY id"),
+        ["1 1", "3 3", "4 4", "5 5", "6 6"],
+        "the chosen table, renamed once the tables were chosen"
+    );
 }
 
 #[test]
