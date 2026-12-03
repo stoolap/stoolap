@@ -830,7 +830,7 @@ For a planned single-table SELECT:
 | PkGet | Reads the one row the primary key names |
 | UniqueGet | Reads the one row a unique index of one column names for its equality |
 | IndexScan | Reads the rows the indexes under it name, each judged by the condition after the table name |
-| Index | One index and what it reads: an equality (`=`), an `IN` list, a `LIKE prefix` or a `range`, the last two on a B-tree only, since a Hash or Bitmap index reads no range. For a LIKE whose pattern is a parameter, `LIKE prefix, if the bound pattern has one`: a run whose pattern has no prefix does not take that read, and finds its rows by the plan's other reads or a scan |
+| Index | One index and what it reads: an equality (`=`), an `IN` list, a `LIKE prefix` or a `range`. A Hash or Bitmap index supports neither a `LIKE prefix` nor a `range` read. For a LIKE whose pattern is a parameter, `LIKE prefix, if the bound pattern has one`: a run whose pattern has no prefix does not take that read, and finds its rows by the plan's other reads or a scan |
 | CompositeIndex | A multi-column index: equalities on its leading columns, a range on the next one |
 | PkKey, PkKeys | Rows a primary key equality or IN list names, inside an IndexScan |
 | Intersect, Union | The rows every index under it names, read from the index holding the fewest rows, or the rows any of them names |
