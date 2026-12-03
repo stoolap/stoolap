@@ -203,6 +203,19 @@ pub(crate) fn retype_read_fails() -> bool {
     counted_down(&RETYPE_READS_BEFORE_FAIL)
 }
 
+/// The n-th volume a pin of column names writes fails to write; zero
+/// leaves the writes alone
+pub static PIN_WRITES_BEFORE_FAIL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn pin_write_fails() -> bool {
+    counted_down(&PIN_WRITES_BEFORE_FAIL)
+}
+
+/// A pin of column names fails where it would write its manifest, the
+/// outputs written and the manager holding them
+pub static PIN_MANIFEST_FAIL: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn snapshot_rename_fails() -> bool {
     counted_down(&SNAPSHOT_RENAMES_BEFORE_FAIL)
 }
@@ -541,6 +554,7 @@ thread_local! {
     static ADOPTION_DIRECTORY_MOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RETYPE_OUTPUTS_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RETYPE_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static PIN_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static ANALYZE_ROWS_COLLECTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static SEAL_PASSED_CHANGING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_COUNTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -953,6 +967,19 @@ pub fn after_retype_manifest_written(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn retype_manifest_written() {
     let hook = RETYPE_MANIFEST_WRITTEN_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next pin of a table's column names
+/// wrote its manifest, before the replaced volumes are retired
+pub fn after_pin_manifest_written(hook: impl FnOnce() + 'static) {
+    PIN_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn pin_manifest_written() {
+    let hook = PIN_MANIFEST_WRITTEN_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -4387,6 +4414,8 @@ pub fn reset_all() {
     MANIFEST_WRITE_FAIL.store(false, Release);
     SNAPSHOT_VOLUME_COPY_FAIL.store(false, Release);
     RETYPE_READS_BEFORE_FAIL.store(0, Release);
+    PIN_WRITES_BEFORE_FAIL.store(0, Release);
+    PIN_MANIFEST_FAIL.store(false, Release);
     SEAL_REGISTRATION_STALE_ROUNDS.store(0, Release);
     VERSION_ROOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAL_SYNC_HOOK.with(|slot| *slot.borrow_mut() = None);
@@ -4450,6 +4479,7 @@ pub fn reset_all() {
     RETYPE_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     READ_ONLY_AT_OPEN.with(|slot| slot.borrow_mut().clear());
     READ_ONLY_AT_OPEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    PIN_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     ANALYZE_ROWS_COLLECTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_COUNTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     AS_OF_HOT_READ_HOOK.with(|slot| *slot.borrow_mut() = None);

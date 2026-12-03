@@ -434,7 +434,7 @@ fn refused_with_a_read_only_table(arm: impl FnOnce(Box<dyn FnOnce()>), step: &st
     };
     // Refused before the move's checkpoint, which would write the other table
     assert!(
-        refused.contains("cannot record the ids") && refused.contains("was left read-only"),
+        refused.contains("cannot record the ids") && refused.contains("takes no change"),
         "{step}: {refused}"
     );
     assert_eq!(volumes(), before, "{step}: a file under volumes/ changed");

@@ -350,6 +350,20 @@ Databases created with Stoolap v0.3.7 or earlier used a different persistence fo
 
 Migration is automatic and one-time. You will see `[migration]` messages on stderr during this process. No user intervention is required.
 
+### Tables renamed by v0.4.0 or v0.4.1
+
+v0.4.0 and v0.4.1 recorded `ALTER TABLE ... RENAME COLUMN` without its place among the table's other column changes. Which volume column a name stands for is then not always known, and a release up to 0.5.1 could read a column's DEFAULT, or another column's values, for rows in a volume sealed before a later rename, drop or add; a compaction wrote that reading into the volume.
+
+The first open by a later release writes each volume of such a table again, once, under the names it is read by at that open, and clears the unordered history. From then on every column change of the table is kept in order, a rename keeps the column's values, and `ALTER TABLE ... MODIFY COLUMN` is accepted for it. The open takes time and disk space in proportion to the table's volumes, and the old volume files are removed when it is done. Nothing is rewritten at later opens.
+
+What to know before upgrading:
+
+- **The table keeps what it reads, right or wrong.** A row that already reads a DEFAULT in place of its own value keeps the DEFAULT. Before the open, the row's own value may still be in the old volume file; after it, it is not. A copy of the database directory taken before the upgrade is what keeps it.
+- **A column added with a DEFAULT of another type** (`ADD COLUMN s TEXT DEFAULT TRUE`) that the older release left in the WAL reads, for rows sealed before it, the DEFAULT as written (`TYPEOF` gives `BOOLEAN`). Release 0.5.1 read the same at its first open and the column's type (`TEXT`) from the second on. Now the first reading stays over a close and an open; a later compaction or `PRAGMA RESTORE` may still give the column's type.
+- **Indexes are not changed.** An index made before a rename by those releases is still listed under the column's old name and is not used for the new one, as before the upgrade. Drop it and create it again to use it.
+
+If the volumes cannot be written again (a full disk, for example) and the old ones read whole, the table is opened read-only for that session: it is read as before, every statement that would change it fails with the error kind `table_read_only`, `PRAGMA RESTORE` is refused, and the other tables work. The next open tries again. If an old volume does not read, or the new manifest may or may not have been written, the table is unavailable for that session: no statement reads, writes or drops it, no file of it is removed, and the next open goes by the manifest that is on disk.
+
 ### Crash Safety
 
 | Scenario | Recovery | Data loss? |

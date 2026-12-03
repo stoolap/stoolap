@@ -1,0 +1,91 @@
+// Throwaway: databases written by v0.4.0 for the #1316 measurement.
+use stoolap::Database;
+fn run(dir: &str, close: bool, stmts: &[String]) {
+    let db = Database::open(&format!("file://{dir}")).unwrap();
+    for sql in stmts {
+        if let Err(e) = db.execute(sql, ()) { println!("GEN {dir}: {sql}: ERROR {e}"); }
+    }
+    if close { db.close().unwrap(); } else { std::mem::forget(db); }
+}
+fn s(v: &[&str]) -> Vec<String> { v.iter().map(|x| x.to_string()).collect() }
+struct Rng(u64);
+impl Rng { fn next(&mut self, n: usize) -> usize { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; (self.0 % n as u64) as usize } }
+fn main() {
+    let out = std::env::args().nth(1).unwrap();
+    let what = std::env::args().nth(2).unwrap();
+    let typed = |t: &str, rename: bool| {
+        let mut v = vec![format!("CREATE TABLE {t} (id INTEGER PRIMARY KEY, a INTEGER, x INTEGER)"), format!("INSERT INTO {t} VALUES (1, 11, 22)"), "PRAGMA CHECKPOINT".into()];
+        if rename { v.push(format!("ALTER TABLE {t} RENAME COLUMN x TO y")); }
+        for add in ["s TEXT DEFAULT TRUE", "n INTEGER DEFAULT '7'", "f FLOAT DEFAULT 3", "b BOOLEAN DEFAULT 1", "ts TIMESTAMP DEFAULT '2024-05-05'", "s2 TEXT DEFAULT 42", "j JSON DEFAULT '{\"k\":1}'"] {
+            v.push(format!("ALTER TABLE {t} ADD COLUMN {add}"));
+        }
+        v.push(format!("INSERT INTO {t} (id, a) VALUES (2, 12)"));
+        v
+    };
+    match what.as_str() {
+        "typed_ckpt" | "typed_wal" => {
+            let mut v = typed("s1", true); v.extend(typed("s0", false));
+            if what == "typed_ckpt" { v.push("PRAGMA CHECKPOINT".into()); }
+            run(&out, what == "typed_ckpt", &v);
+        }
+        "index" => run(&out, true, &s(&[
+            "CREATE TABLE i1 (id INTEGER PRIMARY KEY, a INTEGER, x INTEGER, t TEXT, v VECTOR(2))",
+            "INSERT INTO i1 VALUES (1, 11, 22, 'k1', '[1.0, 0.0]')",
+            "INSERT INTO i1 VALUES (2, 12, 23, 'k2', '[0.0, 1.0]')",
+            "CREATE INDEX i1_a ON i1(a)", "CREATE INDEX i1_x ON i1(x)", "CREATE INDEX i1_t ON i1(t)",
+            "CREATE INDEX i1_v ON i1(v) USING HNSW",
+            "PRAGMA CHECKPOINT",
+            "ALTER TABLE i1 RENAME COLUMN x TO y",
+            "ALTER TABLE i1 RENAME COLUMN t TO u",
+            "ALTER TABLE i1 RENAME COLUMN v TO w",
+            "ALTER TABLE i1 ADD COLUMN d INTEGER DEFAULT 5",
+            "CREATE INDEX i1_d ON i1(d)",
+            "ALTER TABLE i1 ADD COLUMN e VECTOR(2) DEFAULT '[1.0, 0.0]'",
+            "CREATE INDEX i1_e ON i1(e) USING HNSW",
+            "INSERT INTO i1 (id, a, y, u, w) VALUES (3, 13, 24, 'k3', '[0.5, 0.5]')",
+            "PRAGMA CHECKPOINT",
+        ])),
+        "twice" => run(&out, true, &s(&[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TIMESTAMP DEFAULT '2254-01-01 00:00:00.000000001')",
+            "INSERT INTO t VALUES (1, '2024-01-01')", "PRAGMA CHECKPOINT", "ALTER TABLE t RENAME COLUMN a TO b",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER DEFAULT 9)",
+            "INSERT INTO u VALUES (1, 11)", "PRAGMA CHECKPOINT", "ALTER TABLE u RENAME COLUMN a TO b",
+            "CREATE TABLE z (id INTEGER PRIMARY KEY, a INTEGER, x INTEGER)",
+            "ALTER TABLE z RENAME COLUMN a TO b", "ALTER TABLE z DROP COLUMN x",
+            "PRAGMA CHECKPOINT",
+        ])),
+        "twice_int" => run(&out, true, &s(&[
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER DEFAULT 9, k TEXT DEFAULT 'dflt')",
+            "INSERT INTO u VALUES (1, 11, 'own')", "PRAGMA CHECKPOINT", "ALTER TABLE u RENAME COLUMN a TO b", "ALTER TABLE u RENAME COLUMN k TO l",
+            "CREATE TABLE z (id INTEGER PRIMARY KEY, a INTEGER, x INTEGER)",
+            "ALTER TABLE z RENAME COLUMN a TO b", "ALTER TABLE z DROP COLUMN x",
+            "PRAGMA CHECKPOINT",
+        ])),
+        "random" => {
+            let n: u64 = std::env::args().nth(3).unwrap().parse().unwrap();
+            let names = ["a", "x", "y", "p", "q"];
+            for seed in 1..=n {
+                let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+                let mut cols: Vec<String> = vec!["a".into(), "y".into()];
+                let mut next_id = 2i64;
+                let mut v = s(&["CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, y INTEGER)", "INSERT INTO u VALUES (1, 11, 22)", "PRAGMA CHECKPOINT"]);
+                for _ in 0..14 {
+                    let free: Vec<&str> = names.iter().copied().filter(|n| !cols.iter().any(|c| c == n)).collect();
+                    let sql = match rng.next(8) {
+                        0 | 1 | 2 if !free.is_empty() && !cols.is_empty() => { let c = rng.next(cols.len()); let to = free[rng.next(free.len())]; let q = format!("ALTER TABLE u RENAME COLUMN {} TO {}", cols[c], to); cols[c] = to.into(); q }
+                        3 if !free.is_empty() => { let to = free[rng.next(free.len())]; cols.push(to.into()); if rng.next(2) == 0 { format!("ALTER TABLE u ADD COLUMN {to} INTEGER") } else { format!("ALTER TABLE u ADD COLUMN {to} INTEGER DEFAULT {}", 70 + rng.next(9)) } }
+                        4 if cols.len() > 1 => { let c = rng.next(cols.len()); let n = cols.remove(c); format!("ALTER TABLE u DROP COLUMN {n}") }
+                        5 | 6 => { let id = next_id; next_id += 1; format!("INSERT INTO u (id, {}) VALUES ({id}, {})", cols.join(", "), (0..cols.len()).map(|i| (id * 100 + i as i64).to_string()).collect::<Vec<_>>().join(", ")) }
+                        _ => "PRAGMA CHECKPOINT".to_string(),
+                    };
+                    v.push(sql);
+                }
+                let dir = format!("{out}/h{seed:03}");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(format!("{dir}.sql"), v.join(";\n")).unwrap();
+                run(&dir, true, &v);
+            }
+        }
+        _ => panic!("what"),
+    }
+}

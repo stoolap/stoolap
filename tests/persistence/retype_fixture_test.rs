@@ -156,7 +156,7 @@ fn replay_casts_at_each_change_in_order() {
 }
 
 #[test]
-fn a_type_change_over_unversioned_renames_is_refused_and_changes_no_file() {
+fn a_type_change_of_a_table_whose_names_the_open_pinned_is_accepted() {
     for (name, column) in [
         ("unversioned_renames", "k"),
         ("sealed_between_renames", "k"),
@@ -168,19 +168,15 @@ fn a_type_change_over_unversioned_renames_is_refused_and_changes_no_file() {
         copy_tree(&fixture(name), dir.path());
         let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
         let db = Database::open(&dsn).unwrap_or_else(|error| panic!("{name}: {error}"));
-        let before = contents(dir.path());
-        let refused = db.execute(&format!("ALTER TABLE t MODIFY COLUMN {column} TEXT"), ());
-        let message = match refused {
-            Err(stoolap::Error::NotSupported(message)) => message,
-            other => panic!("{name}: {other:?}"),
-        };
-        assert!(
-            message.contains("table 't'") && message.contains("recreate the table"),
-            "{name}: {message}"
-        );
-        assert_eq!(contents(dir.path()), before, "{name}: a file changed");
+        let held = format!("SELECT COUNT(*) FROM t WHERE {column} IS NOT NULL");
+        let before = rows(&db, &held);
+        db.execute(&format!("ALTER TABLE t MODIFY COLUMN {column} TEXT"), ())
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let texts = format!("SELECT COUNT(*) FROM t WHERE TYPEOF({column}) = 'TEXT'");
+        assert_eq!(rows(&db, &texts), before, "{name}: rows held as TEXT");
         db.close().unwrap();
-        Database::open(&dsn).unwrap_or_else(|error| panic!("{name} reopened: {error}"));
+        let db = Database::open(&dsn).unwrap_or_else(|error| panic!("{name} reopened: {error}"));
+        assert_eq!(rows(&db, &texts), before, "{name}: after a reopen");
     }
 }
 

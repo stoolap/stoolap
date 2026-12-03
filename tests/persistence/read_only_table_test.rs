@@ -520,7 +520,7 @@ fn an_engine_whose_open_was_refused_stays_closed() {
     let engine = stoolap::storage::mvcc::MVCCEngine::new(config);
     fp::read_only_at_next_open(&["t"]);
     let first = engine.open_engine().unwrap_err().to_string();
-    assert!(first.contains("table 't' was left read-only"), "{first}");
+    assert!(first.contains("table 't' takes no change"), "{first}");
     assert_eq!(engine.open_engine().unwrap_err().to_string(), first);
     assert!(
         matches!(engine.begin_transaction(), Err(Error::EngineNotOpen)),
@@ -624,7 +624,7 @@ fn an_open_beside_one_that_is_refused_is_refused_with_it() {
     let first = first.join().unwrap().unwrap_err().to_string();
     let second = second.recv().unwrap().unwrap_err().to_string();
     beside.join().unwrap();
-    assert!(first.contains("table 't' was left read-only"), "{first}");
+    assert!(first.contains("table 't' takes no change"), "{first}");
     assert_eq!(second, first);
 }
 
@@ -652,10 +652,7 @@ fn a_database_still_in_an_older_version_s_snapshots_refuses_the_open() {
         Ok(_) => panic!("opened with a read-only table that no volume holds"),
         Err(error) => error.to_string(),
     };
-    assert!(
-        refused.contains("table 't' was left read-only"),
-        "{refused}"
-    );
+    assert!(refused.contains("table 't' takes no change"), "{refused}");
 
     let db = Database::open(&dsn).unwrap();
     assert_eq!(

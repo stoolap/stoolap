@@ -1996,6 +1996,9 @@ enum Restriction {
     Unloaded(String),
     /// Its files are whole and are read; nothing writes it or its files
     ReadOnly(String),
+    /// Which of two sets of volumes its manifest lists is not known: no
+    /// statement reads or writes it, and neither set of files is touched
+    Unsettled(String),
 }
 
 pub struct SegmentManager {
@@ -2272,54 +2275,66 @@ impl SegmentManager {
         let _ = self.restriction.set(Restriction::ReadOnly(reason));
     }
 
+    /// Marks the table unreadable for the rest of the process, its files
+    /// kept as they are: what its manifest lists is not known, for `reason`
+    pub(crate) fn mark_unsettled(&self, reason: String) {
+        let _ = self.restriction.set(Restriction::Unsettled(reason));
+    }
+
     /// Whether the open left a listed segment unloaded
     pub(crate) fn is_unavailable(&self) -> bool {
         matches!(self.restriction.get(), Some(Restriction::Unloaded(_)))
     }
 
-    /// Whether the open left the table read-only
-    pub(crate) fn is_read_only(&self) -> bool {
-        matches!(self.restriction.get(), Some(Restriction::ReadOnly(_)))
+    /// Whether the open left the table's files to stay as they are: no
+    /// manifest of it is written and none of its files goes
+    pub(crate) fn keeps_its_files(&self) -> bool {
+        matches!(
+            self.restriction.get(),
+            Some(Restriction::ReadOnly(_) | Restriction::Unsettled(_))
+        )
     }
 
-    /// Whether the open left the table unavailable or read-only: no seal,
+    /// Whether the open left the table restricted in any way: no seal,
     /// compaction, cleanup or side file build touches it
     pub(crate) fn is_restricted(&self) -> bool {
         self.restriction.get().is_some()
     }
 
-    /// An error while the open left a listed segment unloaded, so no
-    /// statement reads the table without that segment's rows
+    /// An error while no statement may read the table: a listed segment
+    /// did not load, or what its manifest lists is not known
     pub(crate) fn check_available(&self) -> Result<()> {
-        match self.restriction.get() {
-            Some(Restriction::Unloaded(reason)) => Err(crate::core::Error::Internal {
-                message: format!(
-                    "table '{}' is unavailable: {}; refusing to serve partial data",
-                    self.table_name.read(),
-                    reason
-                ),
-            }),
-            _ => Ok(()),
-        }
+        let tail = match self.restriction.get() {
+            Some(Restriction::Unloaded(reason)) => {
+                format!("{reason}; refusing to serve partial data")
+            }
+            Some(Restriction::Unsettled(reason)) => reason.clone(),
+            _ => return Ok(()),
+        };
+        Err(crate::core::Error::Internal {
+            message: format!("table '{}' is unavailable: {tail}", self.table_name.read()),
+        })
     }
 
-    /// An error while the open left the table read-only. An unavailable
-    /// table passes: it may still be dropped
-    pub(crate) fn check_not_read_only(&self) -> Result<()> {
+    /// An error while the table's entry and files may not be replaced: it
+    /// was left read-only or unsettled. A table whose volume did not load
+    /// passes: it may still be dropped
+    pub(crate) fn check_replaceable(&self) -> Result<()> {
         match self.restriction.get() {
             Some(Restriction::ReadOnly(reason)) => Err(crate::core::Error::TableReadOnly {
                 table: self.table_name.read().to_string(),
                 reason: reason.clone(),
             }),
+            Some(Restriction::Unsettled(_)) => self.check_available(),
             _ => Ok(()),
         }
     }
 
-    /// An error while the open left the table unavailable or read-only:
-    /// asked before a statement changes its rows, its schema or its indexes
+    /// An error while the open left the table restricted in any way: asked
+    /// before a statement changes its rows, its schema or its indexes
     pub(crate) fn check_writable(&self) -> Result<()> {
         self.check_available()?;
-        self.check_not_read_only()
+        self.check_replaceable()
     }
 
     /// Whether `generation` is the settled schema generation now; allocates
@@ -4662,6 +4677,15 @@ impl SegmentManager {
     /// Notes that the manifest holds every column change up to `lsn`
     pub fn note_ddl_lsn(&self, lsn: u64) {
         Self::note_ddl_lsn_in(&mut self.manifest.write(), lsn);
+    }
+
+    /// Forgets every rename, drop and add: each volume is one written under
+    /// the schema's names since. The log position the history reached stays
+    pub fn clear_column_history(&self) {
+        let mut manifest = self.manifest.write();
+        manifest.column_renames.clear();
+        (manifest.dropped_columns)
+            .retain(|(name, _)| name.as_str() == super::writer::DDL_LSN_MARKER);
     }
 
     /// The log position up to which this manifest holds every rename and

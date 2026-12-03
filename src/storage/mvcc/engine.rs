@@ -47,6 +47,7 @@ use crate::storage::traits::{Engine, Index, NewIndex, Table, Transaction};
 use crate::storage::volume::manifest::Pending;
 use crate::storage::volume::row_ids::RowIds;
 
+mod column_pin;
 pub(crate) mod retype;
 mod volume_load;
 pub use retype::{ColumnTypeChange, RowJudge};
@@ -529,7 +530,7 @@ fn check_name_changeable(
     });
     for (name, _) in touched {
         if let Some(mgr) = managers.get(name.as_str()) {
-            mgr.check_not_read_only()?;
+            mgr.check_replaceable()?;
         }
     }
     Ok(())
@@ -1966,6 +1967,9 @@ impl MVCCEngine {
             // A volume an older build left holding a column in another
             // type than the schema's is rewritten before any mapping
             self.repair_retyped_volumes()?;
+            // A table an older build renamed a column of, leaving no order,
+            // is written again under the names it is read by
+            self.pin_column_names();
             for (table, reason) in self.read_only_at_open() {
                 self.mark_read_only(&table, reason);
             }
@@ -2002,13 +2006,13 @@ impl MVCCEngine {
                 // A read-only table takes no volume, and its rows are in
                 // the snapshots alone: nothing is sealed and nothing removed
                 let kept = (self.segment_managers.read().iter())
-                    .find(|(_, mgr)| mgr.is_read_only())
+                    .find(|(_, mgr)| mgr.keeps_its_files())
                     .map(|(table, _)| table.clone());
                 if let Some(table) = kept {
                     return Err(Error::internal(format!(
-                        "table '{table}' was left read-only while the database is still in \
-                         the snapshots of an older version: its rows cannot be moved to \
-                         volumes (nothing was changed)"
+                        "table '{table}' takes no change in this open while the database is \
+                         still in the snapshots of an older version: its rows cannot be \
+                         moved to volumes (nothing was changed)"
                     )));
                 }
                 // Clear loading flag temporarily so checkpoint can write WAL
@@ -5722,7 +5726,7 @@ impl MVCCEngine {
         });
         for (name, _) in referrers {
             if let Some(mgr) = managers.get(name.as_str()) {
-                mgr.check_not_read_only()?;
+                mgr.check_replaceable()?;
             }
         }
         Ok(())
@@ -5738,11 +5742,11 @@ impl MVCCEngine {
         }
     }
 
-    /// An error when `table_name` was left read-only
-    pub(crate) fn check_table_not_read_only(&self, table_name: &str) -> Result<()> {
+    /// An error when `table_name` was left read-only or unsettled
+    pub(crate) fn check_table_replaceable(&self, table_name: &str) -> Result<()> {
         let name = to_lowercase_cow(table_name);
         match self.segment_managers.read().get(name.as_ref()) {
-            Some(mgr) => mgr.check_not_read_only(),
+            Some(mgr) => mgr.check_replaceable(),
             None => Ok(()),
         }
     }
@@ -5761,6 +5765,17 @@ impl MVCCEngine {
             .mark_read_only(reason.clone());
         if let Some(store) = self.version_stores.read().get(table) {
             store.mark_cold_read_only(reason);
+        }
+    }
+
+    /// Leaves `table` unread and unwritten for the rest of the process,
+    /// with every file it has: what its manifest lists is not known
+    fn mark_unsettled(&self, table: &str, reason: String) {
+        eprintln!("Warning: table '{table}' is unavailable: {reason}");
+        self.get_or_create_segment_manager(table)
+            .mark_unsettled(reason);
+        if let Some(store) = self.version_stores.read().get(table) {
+            store.mark_cold_unavailable();
         }
     }
 
@@ -7086,7 +7101,7 @@ impl MVCCEngine {
         }
         // A restore replaces every table, and a read-only one takes no change
         for mgr in self.segment_managers.read().values() {
-            mgr.check_not_read_only()?;
+            mgr.check_replaceable()?;
         }
 
         let pm = match self.persistence.as_ref() {
@@ -7672,8 +7687,8 @@ impl MVCCEngine {
             };
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::checkpoint_managers_taken();
-            // A read-only table's manifest stays the file the open found
-            for mgr in mgr_arcs.iter().filter(|mgr| !mgr.is_read_only()) {
+            // A read-only or unsettled table's manifest stays the file it is
+            for mgr in mgr_arcs.iter().filter(|mgr| !mgr.keeps_its_files()) {
                 if checkpoint_lsn > 0 {
                     mgr.manifest_mut().checkpoint_lsn = checkpoint_lsn;
                 }
@@ -7790,6 +7805,39 @@ impl MVCCEngine {
             retype::repair_retyped_volumes(&shared, &table)?;
         }
         Ok(())
+    }
+
+    /// Pins the column names of every table whose manifest holds a rename
+    /// with no version (`column_pin`); called at open once the volumes are
+    /// repaired. A table whose outputs could not be written is left
+    /// read-only, one that cannot be settled unavailable
+    fn pin_column_names(&self) {
+        let tables: Vec<String> = (self.segment_managers.read().iter())
+            .filter(|(_, mgr)| !mgr.is_restricted())
+            .map(|(table, _)| table.clone())
+            .collect();
+        let _ddl = self.ddl_guard();
+        let shared = retype::Shared {
+            version_stores: &self.version_stores,
+            segment_managers: &self.segment_managers,
+            persistence: &self.persistence,
+            registry: &self.registry,
+            schemas: &self.schemas,
+            ddl: &self.ddl,
+            replaying: false,
+            leap_seconds: false,
+        };
+        for table in tables {
+            match column_pin::pin_column_names(&shared, &table) {
+                Ok(_) => {}
+                Err(failure @ column_pin::PinFailure::OutputNotWritten(_)) => {
+                    self.mark_read_only(&table, failure.reason());
+                }
+                Err(failure @ column_pin::PinFailure::Unsettled(_)) => {
+                    self.mark_unsettled(&table, failure.reason());
+                }
+            }
+        }
     }
 
     /// Whether the files hold every change: no commit in flight, and the
@@ -7934,12 +7982,12 @@ impl MVCCEngine {
             .collect();
         // A read-only table's manifest takes no boundary, so the log is not cut
         let kept = (self.segment_managers.read().values())
-            .find(|mgr| mgr.is_read_only())
+            .find(|mgr| mgr.keeps_its_files())
             .cloned();
         if let Some(kept) = kept {
             return Err(Error::internal(format!(
-                "cannot record the ids of the tables that took one: table '{}' was left \
-                 read-only (the next open tries again)",
+                "cannot record the ids of the tables that took one: table '{}' takes no \
+                 change in this open (the next open tries again)",
                 kept.table_name()
             )));
         }
