@@ -153,38 +153,63 @@ fn a_batch_answers_its_first_rows_refusal_before_its_sealed_key() {
     txn.rollback().unwrap();
 }
 
-#[cfg(feature = "test-failpoints")]
-#[test]
-fn a_truncate_between_a_sealed_conflict_and_its_admission_keeps_the_counter() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(&format!(
-        "file://{}?checkpoint_on_close=off",
-        dir.path().display()
-    ))
-    .unwrap();
+fn keyed(dir: &Path) -> Database {
+    let db = Database::open(&format!("file://{}?checkpoint_on_close=off", dir.display())).unwrap();
     db.execute(
         "CREATE TABLE c (id INTEGER PRIMARY KEY AUTO_INCREMENT, u TEXT UNIQUE)",
         (),
     )
     .unwrap();
-    db.execute(
-        "INSERT INTO c VALUES (1, 'a'), (9223372036854775807, 'z')",
-        (),
-    )
-    .unwrap();
+    db
+}
+
+fn ids_and_keys(db: &Database) -> Vec<(i64, String)> {
+    let rows = db.query("SELECT id, u FROM c ORDER BY id", ()).unwrap();
+    let mut out = Vec::new();
+    for row in rows {
+        let row = row.unwrap();
+        out.push((row.get(0).unwrap(), row.get(1).unwrap()));
+    }
+    out
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_sealed_key_is_judged_after_the_id_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = keyed(dir.path());
+    db.execute("INSERT INTO c VALUES (1, 'a')", ()).unwrap();
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     let other = db.clone();
-    stoolap::test_failpoints::on_cold_key_conflict(move || {
-        other.execute("TRUNCATE TABLE c", ()).unwrap();
+    stoolap::test_failpoints::after_insert_cold_snapshot(move || {
+        other.execute("DELETE FROM c WHERE id = 1", ()).unwrap();
+        other.execute("INSERT INTO c (u) VALUES ('b')", ()).unwrap();
     });
-    let upsert = db.execute(
-        "INSERT INTO c (u) VALUES ('a') ON CONFLICT (u) DO NOTHING",
-        (),
-    );
-    assert!(
-        matches!(&upsert, Err(e) if e.to_string().contains("AUTO_INCREMENT counter exhausted")),
-        "{upsert:?}"
-    );
-    let rows: i64 = db.query_one("SELECT COUNT(*) FROM c", ()).unwrap();
-    assert_eq!(rows, 0);
+    let upsert = db
+        .execute(
+            "INSERT INTO c (u) VALUES ('a') ON CONFLICT (u) DO NOTHING",
+            (),
+        )
+        .unwrap();
+    let expected: Vec<(i64, String)> = match upsert {
+        0 => vec![(3, "b".into())],
+        _ => vec![(2, "a".into()), (3, "b".into())],
+    };
+    assert_eq!(ids_and_keys(&db), expected, "the upsert changed {upsert}");
+}
+
+#[test]
+fn an_empty_batch_leaves_a_truncate_free_to_lower_the_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = keyed(dir.path());
+    db.execute("INSERT INTO c VALUES (7, 'a')", ()).unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    txn.get_table("c")
+        .unwrap()
+        .insert_batch(Vec::new())
+        .unwrap();
+    db.execute("TRUNCATE TABLE c", ()).unwrap();
+    db.execute("INSERT INTO c (u) VALUES ('b')", ()).unwrap();
+    txn.rollback().unwrap();
+    assert_eq!(ids_and_keys(&db), [(1, "b".to_string())]);
 }

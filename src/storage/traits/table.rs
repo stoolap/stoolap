@@ -429,10 +429,10 @@ pub trait Table: Send + Sync {
         Err(Error::NotSupported("admit_loaded_row".to_string()))
     }
 
-    /// Counts the transaction among the store's inserters before a row of
-    /// it takes an id, so a lowering of the id counter waits or sees it
-    fn note_inserting(&mut self) -> Result<()> {
-        Ok(())
+    /// Writes a row `admit_loaded_row` admitted as `row_id`, its keys
+    /// checked as an insert checks them
+    fn insert_admitted_row(&mut self, _row_id: i64, _row: Row) -> Result<()> {
+        Err(Error::NotSupported("insert_admitted_row".to_string()))
     }
 
     /// Writes `plan`, every check done before the first write, so an error

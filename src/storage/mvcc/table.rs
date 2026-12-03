@@ -2216,7 +2216,13 @@ impl MVCCTable {
     #[inline]
     fn prepare_insert(&mut self, row: &mut Row) -> Result<i64> {
         let row_id = self.admit_row(row)?;
+        self.check_new_row_keys(row, row_id)?;
+        Ok(row_id)
+    }
 
+    /// Checks the keys of a row `admit_row` admitted as `row_id`
+    #[inline]
+    fn check_new_row_keys(&self, row: &Row, row_id: i64) -> Result<()> {
         // Check if row already exists in local versions. A row this
         // transaction has deleted is gone for it, whatever the global
         // store still holds, so the key may be taken again
@@ -2242,9 +2248,7 @@ impl MVCCTable {
         }
 
         // Check unique index constraints (READ lock).
-        self.check_unique_constraints(row, row_id)?;
-
-        Ok(row_id)
+        self.check_unique_constraints(row, row_id)
     }
 
     /// The row as the table stores it, its id taken: the auto-increment id
@@ -2252,7 +2256,10 @@ impl MVCCTable {
     #[inline]
     fn admit_row(&mut self, row: &mut Row) -> Result<i64> {
         // Before any id is taken: a lowering of the counter waits or sees it
-        self.note_inserting()?;
+        if !self.inserting {
+            (self.local_store()?.read()).note_inserting();
+            self.inserting = true;
+        }
         // Handle auto-increment for primary key BEFORE validation
         // This allows inserting without specifying the primary key (only if AUTO_INCREMENT)
         if let Some(pk_idx) = self.find_pk_column_index() {
@@ -3918,12 +3925,10 @@ impl Table for MVCCTable {
         self.admit_row(row)
     }
 
-    fn note_inserting(&mut self) -> Result<()> {
-        if !self.inserting {
-            (self.local_store()?.read()).note_inserting();
-            self.inserting = true;
-        }
-        Ok(())
+    fn insert_admitted_row(&mut self, row_id: i64, row: Row) -> Result<()> {
+        let _admitted = TxnGate::admit_for(&self.gate)?;
+        self.check_new_row_keys(&row, row_id)?;
+        self.put_inserted(row_id, row)
     }
 
     fn publish_update(&mut self, plan: &mut PlannedUpdate) -> Result<i32> {

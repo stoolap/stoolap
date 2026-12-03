@@ -3433,7 +3433,6 @@ type BatchRowHook = (usize, Box<dyn FnOnce()>);
 thread_local! {
     static TABLE_WAL_RECORDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static STATEMENT_ADMITTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    static COLD_KEY_CONFLICT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static BATCH_ROW_HOOK: RefCell<Option<BatchRowHook>> = RefCell::new(None);
     static HOT_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static TXN_GATE_WAIT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -3665,16 +3664,6 @@ pub fn after_statement_admitted(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn statement_admitted() {
     run_hook(&STATEMENT_ADMITTED_HOOK);
-}
-
-/// Run once on this thread when its next insert found a key a volume holds,
-/// before the row is admitted
-pub fn on_cold_key_conflict(hook: impl FnOnce() + 'static) {
-    COLD_KEY_CONFLICT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-}
-
-pub(crate) fn cold_key_conflict_found() {
-    run_hook(&COLD_KEY_CONFLICT_HOOK);
 }
 
 /// Run once on this thread when a batch insert has written `rows` rows to
