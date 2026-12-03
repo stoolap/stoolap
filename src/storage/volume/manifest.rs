@@ -4917,6 +4917,17 @@ impl SegmentManager {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
+    /// Whether the manifest still lists every one of `ids`
+    pub fn holds_all(&self, ids: &[u64]) -> bool {
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        let manifest = self.manifest.read();
+        let held = (manifest.segments.iter())
+            .filter(|m| sorted.binary_search(&m.segment_id).is_ok())
+            .count();
+        held == sorted.len()
+    }
+
     /// Remove specific segments after compaction.
     pub fn remove_segments(&self, segment_ids: &[u64]) {
         self.remove_segments_inner(segment_ids, true);
@@ -4998,6 +5009,17 @@ impl SegmentManager {
         replacement: PreparedReplacement,
         schema: Option<&crate::core::Schema>,
     ) -> crate::core::Result<std::result::Result<(), Box<PreparedReplacement>>> {
+        self.commit_replacement_with(replacement, schema, || {})
+    }
+
+    /// `commit_replacement`, running `before_visible` once the replacement
+    /// is decided and mapped, under those locks, just before the change is made
+    pub(crate) fn commit_replacement_with(
+        &self,
+        replacement: PreparedReplacement,
+        schema: Option<&crate::core::Schema>,
+        before_visible: impl FnOnce(),
+    ) -> crate::core::Result<std::result::Result<(), Box<PreparedReplacement>>> {
         let PreparedReplacement {
             new_volumes,
             old_segment_ids,
@@ -5011,6 +5033,7 @@ impl SegmentManager {
             schema,
             &owners,
             false,
+            before_visible,
         )? {
             Ok(_) => {
                 self.forget_key_order(&old_segment_ids);
@@ -5047,6 +5070,7 @@ impl SegmentManager {
                 schema,
                 &owners,
                 true,
+                || {},
             )?
             .unwrap_or(false);
         self.forget_key_order(old_segment_ids);
@@ -5126,6 +5150,7 @@ impl SegmentManager {
     /// Publishes what `prepare_publication` built when the segments are
     /// still the snapshot it was built on; otherwise builds the map again
     /// under the locks. True when the prepared map was used
+    #[allow(clippy::too_many_arguments)]
     fn commit_publication(
         &self,
         prepared: PreparedPublication,
@@ -5134,6 +5159,7 @@ impl SegmentManager {
         schema: Option<&crate::core::Schema>,
         owners: &[Owners],
         rebuild: bool,
+        before_visible: impl FnOnce(),
     ) -> crate::core::Result<Publication> {
         let mut manifest = self.manifest.write();
         let mut segments = self.segments.write();
@@ -5152,6 +5178,7 @@ impl SegmentManager {
             .iter()
             .map(|(_, vol, meta)| mapping_for(&manifest, vol, meta.schema_version, schema))
             .collect::<crate::core::Result<Vec<_>>>()?;
+        before_visible();
         let born = newest_birth(&segments, old_segment_ids);
         let mut map = if fresh {
             prepared.map
@@ -6742,7 +6769,7 @@ mod tests {
         let owners = mgr.output_owners(&outputs, Vec::new());
         let prepared = mgr.prepare_publication(&outputs, &[1], &owners);
         assert!(mgr
-            .commit_publication(prepared, &outputs, &[1], None, &owners, true)
+            .commit_publication(prepared, &outputs, &[1], None, &owners, true, || {})
             .unwrap()
             .is_ok_and(|fresh| fresh));
         let order: Vec<u64> = mgr
@@ -6929,6 +6956,31 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_handed_back_runs_nothing_before_it_is_visible() {
+        let mgr = SegmentManager::new("replacement_before_visible", None);
+        let a: Vec<i64> = (1..=70).collect();
+        mgr.register_segment(1, volume_of(&a), meta_for_ids(1, &a), None)
+            .unwrap();
+        let outputs = vec![(3, volume_of(&a), meta_for_ids(3, &a))];
+        let prepared = mgr.prepare_replacement(outputs, &[1], Vec::new());
+        let d: Vec<i64> = vec![2, 130];
+        mgr.register_segment(4, volume_of(&d), meta_for_ids(4, &d), None)
+            .unwrap();
+        let ran = std::cell::Cell::new(0);
+        let Ok(Err(stale)) = mgr.commit_replacement_with(prepared, None, || ran.set(ran.get() + 1))
+        else {
+            panic!("a preparation a seal moved under is handed back");
+        };
+        assert_eq!(ran.get(), 0, "ran for a replacement handed back");
+        let (volumes, ids, sides) = (*stale).into_parts();
+        let prepared = mgr.prepare_replacement(volumes, &ids, sides);
+        assert!(mgr
+            .commit_replacement_with(prepared, None, || ran.set(ran.get() + 1))
+            .is_ok_and(|done| done.is_ok()));
+        assert_eq!(ran.get(), 1, "ran once for the published replacement");
+    }
+
+    #[test]
     fn a_publication_prepared_on_a_stale_snapshot_is_computed_under_the_locks() {
         let mgr = SegmentManager::new("publish_stale", None);
         let a: Vec<i64> = (1..=70).collect();
@@ -6946,7 +6998,7 @@ mod tests {
         mgr.register_segment(4, volume_of(&d), meta_for_ids(4, &d), None)
             .unwrap();
         assert!(mgr
-            .commit_publication(prepared, &outputs, &[1], None, &owners, true)
+            .commit_publication(prepared, &outputs, &[1], None, &owners, true, || {})
             .unwrap()
             .is_ok_and(|fresh| !fresh));
         let order: Vec<u64> = mgr
