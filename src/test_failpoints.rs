@@ -430,6 +430,20 @@ pub(crate) fn compaction_tombstones_taken(ddl_held: bool) {
     }
 }
 
+thread_local! {
+    static UNSTORED_DEFAULT_ROWS: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Makes a rewrite on this thread judge the TIMESTAMP DEFAULT that each of
+/// `rows` reads as a time no table stores, until called again
+pub fn treat_default_time_as_unstored(rows: &[i64]) {
+    UNSTORED_DEFAULT_ROWS.with(|slot| *slot.borrow_mut() = rows.to_vec());
+}
+
+pub(crate) fn default_time_unstored(row_id: i64) -> bool {
+    UNSTORED_DEFAULT_ROWS.with(|slot| slot.borrow().contains(&row_id))
+}
+
 type CountHook = Box<dyn FnOnce(usize)>;
 
 thread_local! {

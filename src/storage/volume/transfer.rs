@@ -396,11 +396,16 @@ impl<'a> Transfer<'a> {
         self.nulled.get_or_insert_with(Vec::new);
     }
 
-    /// Whether a row was written NULL so far
-    pub fn nulled_any(&self) -> bool {
-        self.nulled
-            .as_ref()
-            .is_some_and(|nulled| !nulled.is_empty())
+    /// The ids of the rows written NULL since the last `clear_nulled`
+    pub fn nulled_rows(&self) -> impl Iterator<Item = i64> + '_ {
+        self.nulled.iter().flatten().map(|&(row_id, _)| row_id)
+    }
+
+    /// Forgets the rows written NULL so far, keeping the buffer
+    pub fn clear_nulled(&mut self) {
+        if let Some(nulled) = &mut self.nulled {
+            nulled.clear();
+        }
     }
 
     /// The rows written NULL so far, with the time each held, by row id
@@ -647,9 +652,13 @@ fn gather(
         let physical = match &plans[input][column] {
             Source::Column(physical) => *physical,
             Source::Default(value) => {
+                #[cfg(feature = "test-failpoints")]
+                let unstored = crate::test_failpoints::default_time_unstored(row_id);
+                #[cfg(not(feature = "test-failpoints"))]
+                let unstored = false;
                 // A default no volume stores is judged as a cast is, by the row
                 if let (Some(nulled), Value::Timestamp(t)) = (nulled.as_mut(), value)
-                    && !crate::core::value::timestamp_fits(t)
+                    && (unstored || !crate::core::value::timestamp_fits(t))
                 {
                     scratch.push_null();
                     nulled.push((row_id, *t));

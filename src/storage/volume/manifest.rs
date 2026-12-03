@@ -1989,10 +1989,6 @@ impl Drop for ColumnSchemaChange {
 /// columns can equal
 const ROW_ID_ORDER: [usize; 1] = [usize::MAX];
 
-/// Compaction batches left out, by their volume ids, with the definition
-/// epoch and the change epoch they were read at
-type DeferredBatches = (u64, u64, Vec<Vec<u64>>);
-
 pub struct SegmentManager {
     /// Table name; a rename changes it under every open handle
     table_name: RwLock<SmartString>,
@@ -2024,9 +2020,6 @@ pub struct SegmentManager {
     /// Per segment, the volume columns checked for order and the verdict;
     /// volumes are immutable, so a verdict stands until the segment goes
     key_order_verdicts: parking_lot::Mutex<KeyMap<u64, (Vec<usize>, bool)>>,
-    /// The compaction batches left for a time no table stores, with the
-    /// definition epoch and the change epoch they were read at
-    deferred_batches: parking_lot::Mutex<Option<DeferredBatches>>,
     /// Serializes reload attempts. Concurrent callers block on this mutex
     /// instead of spinning, preventing CPU waste during disk I/O.
     reloading: parking_lot::Mutex<()>,
@@ -2120,7 +2113,6 @@ impl SegmentManager {
             recluster_requested: std::sync::atomic::AtomicU64::new(1),
             recluster_done: std::sync::atomic::AtomicU64::new(0),
             key_order_verdicts: parking_lot::Mutex::new(KeyMap::default()),
-            deferred_batches: parking_lot::Mutex::new(None),
             current_eviction_epoch: std::sync::atomic::AtomicU64::new(0),
             reloading: parking_lot::Mutex::new(()),
             persisting: parking_lot::Mutex::new(()),
@@ -2177,7 +2169,6 @@ impl SegmentManager {
             recluster_requested: std::sync::atomic::AtomicU64::new(1),
             recluster_done: std::sync::atomic::AtomicU64::new(0),
             key_order_verdicts: parking_lot::Mutex::new(KeyMap::default()),
-            deferred_batches: parking_lot::Mutex::new(None),
             current_eviction_epoch: std::sync::atomic::AtomicU64::new(0),
             reloading: parking_lot::Mutex::new(()),
             persisting: parking_lot::Mutex::new(()),
@@ -3364,46 +3355,31 @@ impl SegmentManager {
         (requested != done).then_some(requested)
     }
 
-    /// Leaves the compaction batch `ids`, read at definition epoch `epoch`
-    /// and change epoch `changes`, out of later compactions while both stand:
-    /// it gives a time no table stores
-    pub fn defer_batch(&self, ids: &[u64], epoch: u64, changes: u64) {
-        let mut deferred = self.deferred_batches.lock();
-        match &mut *deferred {
-            Some((at, read, batches)) if *at == epoch && *read == changes => {
-                if !batches.iter().any(|held| held == ids) {
-                    batches.push(ids.to_vec());
-                }
-            }
-            _ => *deferred = Some((epoch, changes, vec![ids.to_vec()])),
-        }
-    }
-
-    /// Whether the batch `ids` was left out at definition epoch `epoch`,
-    /// with no segment or tombstone changed since
-    pub fn batch_deferred(&self, ids: &[u64], epoch: u64) -> bool {
-        let changes = self.change_epoch();
-        match &*self.deferred_batches.lock() {
-            Some((at, read, batches)) if *at == epoch && *read == changes => {
-                batches.iter().any(|held| held == ids)
-            }
-            _ => false,
-        }
-    }
-
-    /// The volumes of the batches left out at definition epoch `epoch` while
-    /// they stand, with no segment or tombstone changed since; none otherwise
-    pub fn deferred_ids(&self, epoch: u64) -> Vec<u64> {
-        let changes = self.change_epoch();
-        match &*self.deferred_batches.lock() {
-            Some((at, read, batches)) if *at == epoch && *read == changes => batches.concat(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Bumped after each published segment or tombstone change
-    pub fn change_epoch(&self) -> u64 {
-        self.count_epoch.load(std::sync::atomic::Ordering::Acquire)
+    /// Whether each of `rows` has a copy with authority in a volume after
+    /// volume `after` that every reader sees: reads take the newest copy, so
+    /// no reader reads its copies at or before `after`
+    pub fn hidden_after(&self, rows: &[i64], after: u64) -> bool {
+        // The order and the map under the guards; a lookup may read a file
+        let (segments, newer) = {
+            let manifest = self.manifest.read();
+            let segments = Arc::clone(&*self.segments.read());
+            let Some(at) = manifest.segments.iter().position(|m| m.segment_id == after) else {
+                return false;
+            };
+            let newer: Vec<(u64, i64, i64)> = manifest.segments[at + 1..]
+                .iter()
+                .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
+                .collect();
+            (segments, newer)
+        };
+        rows.iter().all(|&row_id| {
+            newer.iter().any(|&(id, min, max)| {
+                (min..=max).contains(&row_id)
+                    && segments.get(&id).is_some_and(|cs| {
+                        cs.born.is_none() && cs.locate_authoritative(row_id).is_some()
+                    })
+            })
+        })
     }
 
     /// Whether a recluster request is open
@@ -5994,37 +5970,6 @@ mod tests {
             "a cleanup whose sequences all changed copied the map"
         );
         assert_eq!(mgr.tombstone_count(), 1_000);
-    }
-
-    #[test]
-    fn a_deferred_batch_is_read_again_when_its_tombstones_change_at_the_same_count() {
-        let mgr = SegmentManager::new("t", None);
-        mgr.add_tombstones(&[2], 1);
-        mgr.defer_batch(&[7, 8], 3, mgr.change_epoch());
-        assert!(mgr.batch_deferred(&[7, 8], 3));
-        mgr.remove_tombstones_for_rows(&[2].into_iter().collect());
-        mgr.add_tombstones(&[1], 2);
-        assert_eq!(mgr.tombstone_count(), 1);
-        assert!(
-            !mgr.batch_deferred(&[7, 8], 3),
-            "a batch deferred with tombstone 2 is still deferred with tombstone 1"
-        );
-    }
-
-    #[test]
-    fn two_batches_deferred_at_one_epoch_both_stay_deferred() {
-        let mgr = SegmentManager::new("t", None);
-        let changes = mgr.change_epoch();
-        mgr.defer_batch(&[7], 3, changes);
-        mgr.defer_batch(&[8], 3, changes);
-        assert!(
-            mgr.batch_deferred(&[7], 3),
-            "the second deferral dropped the first"
-        );
-        assert!(mgr.batch_deferred(&[8], 3));
-        assert_eq!(mgr.deferred_ids(3), [7, 8]);
-        mgr.add_tombstones(&[1], 1);
-        assert!(mgr.deferred_ids(3).is_empty());
     }
 
     #[test]
