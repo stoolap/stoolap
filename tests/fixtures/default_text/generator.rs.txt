@@ -1,0 +1,32 @@
+// Throwaway: row 1 written and checkpointed, row 2 left in memory, then
+// columns added with DEFAULTs given as expressions, a literal and NOW().
+use stoolap::Database;
+const COLS: &[(&str, &str, &str)] = &[
+    ("a", "INTEGER", "2 + 3"), ("b", "TIMESTAMP", "CAST('2200-01-01' AS TIMESTAMP)"),
+    ("c", "TEXT", "UPPER('a')"), ("d", "FLOAT", "10 / 4"), ("e", "INTEGER", "7"),
+    ("f", "TIMESTAMP", "NOW()"),
+];
+fn show(db: &Database, when: &str) {
+    let mut rows = db.query("SELECT id, a, b, c, d, e, f IS NULL FROM t ORDER BY id", ()).unwrap();
+    while let Some(Ok(r)) = rows.next() {
+        let s = format!("{:?}", r);
+        println!("{when}: {}", s.split("([").nth(1).unwrap_or(&s).split("])").next().unwrap_or(""));
+    }
+}
+fn main() {
+    let dir = std::env::args().nth(1).unwrap();
+    let mode = std::env::args().nth(2).unwrap();
+    let db = Database::open(&format!("file://{dir}")).unwrap();
+    if mode == "read" { show(&db, "reopen"); db.close().unwrap(); return; }
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    if mode == "snapshot" { db.create_snapshot().unwrap(); } else { db.execute("PRAGMA CHECKPOINT", ()).unwrap(); }
+    db.execute("INSERT INTO t VALUES (2)", ()).unwrap();
+    for (n, ty, d) in COLS { db.execute(&format!("ALTER TABLE t ADD COLUMN {n} {ty} DEFAULT {d}"), ()).unwrap(); }
+    show(&db, "session");
+    match mode.as_str() {
+        "logged" => { std::mem::forget(db); std::process::exit(0); }
+        "snapshot" => { db.create_snapshot().unwrap(); db.close().unwrap(); }
+        _ => db.close().unwrap(),
+    }
+}

@@ -1241,7 +1241,7 @@ impl Executor {
                     // The default_expr string is also stored for new INSERTs
                     let default_value = if let Some(ref expr_str) = default_expr {
                         let val =
-                            self.evaluate_default_expr(expr_str, &col_def.name.value, data_type)?;
+                            Self::evaluate_default_expr(expr_str, &col_def.name.value, data_type)?;
                         if val.is_null() {
                             None
                         } else {

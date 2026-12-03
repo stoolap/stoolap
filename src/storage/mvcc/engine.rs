@@ -719,7 +719,7 @@ pub(crate) fn check_stored_schema(schema: &Schema) -> Result<()> {
         }
         let read_back = match (&col.default_value, &col.default_expr) {
             (Some(_), _) | (None, None) => None,
-            (None, Some(expr)) => try_parse_default_literal(expr, col.data_type, false),
+            (None, Some(expr)) => default_of_text(expr, &col.name, col.data_type, false),
         };
         if let Some(Ok(bytes)) = col
             .default_value
@@ -786,6 +786,19 @@ pub(crate) fn stored_default(value: Value, data_type: DataType) -> Value {
         Value::Boolean(_) if data_type != DataType::Boolean => value.coerce_to_type(data_type),
         value => value,
     }
+}
+
+/// The value a DEFAULT text kept without its value gives: a literal as its
+/// build read it, else the text evaluated once as ADD COLUMN evaluates it,
+/// unless its value depends on when it is evaluated
+fn default_of_text(
+    expr: &str,
+    column: &str,
+    data_type: DataType,
+    leap_seconds: bool,
+) -> Option<Value> {
+    try_parse_default_literal(expr, data_type, leap_seconds)
+        .or_else(|| crate::executor::Executor::default_of_stored_text(expr, column, data_type))
 }
 
 /// Try to parse a default expression as a simple literal value.
@@ -1123,12 +1136,9 @@ fn fill_schema_defaults(schema: &mut Schema) {
         if col.default_value.is_none()
             && let Some(ref expr) = col.default_expr
         {
-            // Backward-compat fallback for WAL/snapshots written before
-            // default_value persistence was added. Only handles simple
-            // literals (integers, floats, booleans, strings, NULL).
-            // Non-deterministic expressions (NOW(), CURRENT_TIMESTAMP)
-            // cannot be recovered here — they require the new format.
-            col.default_value = try_parse_default_literal(expr, col.data_type, false);
+            // A record from before the value was kept, or one whose build
+            // could not compute it
+            col.default_value = default_of_text(expr, &col.name, col.data_type, false);
         }
     }
 }
@@ -4853,9 +4863,9 @@ impl MVCCEngine {
                 // record that carries none has its text read as its build did
                 let leap_seconds = self.replayed_leap_seconds.load(Ordering::Acquire);
                 col.default_value = default_value.or_else(|| {
-                    default_expr
-                        .as_deref()
-                        .and_then(|expr| try_parse_default_literal(expr, data_type, leap_seconds))
+                    default_expr.as_deref().and_then(|expr| {
+                        default_of_text(expr, column_name, data_type, leap_seconds)
+                    })
                 });
                 // A change the log replays was taken when it was made; one
                 // made now gives the rows what a write of it would store
