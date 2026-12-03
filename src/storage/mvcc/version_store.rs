@@ -4956,7 +4956,7 @@ impl VersionStore {
     pub fn truncate_all_then(&self, after_check: impl FnOnce()) -> crate::core::Result<i32> {
         if let Some(reason) = self.cold_read_only.get() {
             return Err(Error::TableReadOnly {
-                table: self.schema().table_name.clone(),
+                table: self.schema().table_name_lower.clone(),
                 reason: reason.clone(),
             });
         }

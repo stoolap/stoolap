@@ -1482,12 +1482,10 @@ pub struct MVCCEngine {
     /// Without this, two concurrent seal+compact runs can each read the same old
     /// segments, produce overlapping compacted volumes, and delete each other's data.
     checkpoint_mutex: Mutex<()>,
-    /// Held across a whole close: a second close returns once the first is
-    /// done, not once it has begun
+    /// Held across a whole open and a whole close: a second caller returns
+    /// once the first is done, not once it has begun, and an open never
+    /// meets the lock and the log of a close still running
     close_serial: Mutex<()>,
-    /// Held across a whole open: a second open returns what the first came
-    /// to, not Ok while the first still recovers
-    open_serial: Mutex<()>,
     /// Seal fence: commits acquire READ (shared, ~5ns), micro-seal acquires WRITE
     /// (exclusive, brief ~100ms) to create a quiet moment where all_hot_empty can
     /// be true. This enables WAL truncation under continuous writes.
@@ -1768,7 +1766,6 @@ impl MVCCEngine {
             hot_limits,
             checkpoint_mutex: Mutex::new(()),
             close_serial: Mutex::new(()),
-            open_serial: Mutex::new(()),
             seal_fence: Arc::new(parking_lot::RwLock::new(())),
             volume_loads: Arc::new(AtomicUsize::new(0)),
             renamed_since_cut: Arc::new(parking_lot::Mutex::new(KeySet::default())),
@@ -1792,7 +1789,7 @@ impl MVCCEngine {
     /// engine closed for good, with its log and its lock let go: no
     /// transaction begins, nothing is written, and another engine may open
     pub fn open_engine(&self) -> Result<()> {
-        let _opening = self.open_serial.lock();
+        let _opening = self.close_serial.lock();
         if let Some(error) = self.open_error.get() {
             return Err(error.clone());
         }
@@ -10525,6 +10522,9 @@ impl Engine for MVCCEngine {
     }
 
     fn record_truncate_table(&self, table_name: &str) -> Result<()> {
+        if !self.is_open() {
+            return Err(Error::EngineNotOpen);
+        }
         self.check_table_writable(table_name)?;
         let table_lower = table_name.to_lowercase();
 

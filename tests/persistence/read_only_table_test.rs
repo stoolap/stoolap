@@ -547,7 +547,46 @@ fn an_engine_whose_open_was_refused_stays_closed() {
         [[Some(1)], [Some(2)]]
     );
     assert_eq!(ints(&db, "SELECT id FROM ok"), [[Some(1)]]);
+    // The directory is another engine's now: this one changes no file of it
+    assert!(
+        matches!(
+            engine.record_truncate_table("ok"),
+            Err(Error::EngineNotOpen)
+        ),
+        "a truncate was recorded by an engine that did not open"
+    );
     drop(engine);
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(
+        ints(&db, "SELECT id FROM ok"),
+        [[Some(1)]],
+        "after a reopen"
+    );
+}
+
+#[test]
+fn an_open_waits_for_a_close_of_the_same_engine_to_finish() {
+    use std::sync::mpsc::channel;
+    let dir = tempfile::tempdir().unwrap();
+    let config = stoolap::storage::config::Config::with_path(dir.path().to_str().unwrap());
+    let engine = std::sync::Arc::new(stoolap::storage::mvcc::MVCCEngine::new(config));
+    engine.open_engine().unwrap();
+    let (answered, answer) = channel();
+    let (back, after) = channel();
+    let beside = std::sync::Arc::clone(&engine);
+    fp::after_close_began(move || {
+        std::thread::spawn(move || answered.send(beside.open_engine()).unwrap());
+        let early = answer.recv_timeout(std::time::Duration::from_millis(300));
+        back.send((early.map(|r| r.map_err(|e| e.to_string())), answer))
+            .unwrap();
+    });
+    engine.close_engine().unwrap();
+    let (early, answer) = after.recv().unwrap();
+    assert!(early.is_err(), "answered while the close ran: {early:?}");
+    // What an open of a closed engine comes to is not this test's: it ran
+    // after the close let its lock and its log go
+    let _after_the_close = answer.recv().unwrap();
 }
 
 #[test]
@@ -591,9 +630,9 @@ fn an_open_beside_one_that_is_refused_is_refused_with_it() {
 
 #[test]
 fn the_two_halves_of_a_truncate_name_a_renamed_table_alike() {
-    let closed = Closed::with_log(&[ROW_IN_LOG, "ALTER TABLE ok RENAME TO fine"]);
+    let closed = Closed::with_log(&[ROW_IN_LOG, "ALTER TABLE ok RENAME TO \"FiNe\""]);
     let db = closed.open_with(&["fine"], "");
-    let recorded = db.engine().record_truncate_table("fine").unwrap_err();
+    let recorded = db.engine().record_truncate_table("FiNe").unwrap_err();
     let store = db.engine().get_version_store("fine").unwrap();
     let truncated = store.truncate_all().unwrap_err();
     assert_eq!(truncated.to_string(), recorded.to_string());
@@ -601,7 +640,7 @@ fn the_two_halves_of_a_truncate_name_a_renamed_table_alike() {
         recorded.to_string().starts_with("table 'fine'"),
         "{recorded}"
     );
-    assert_eq!(ints(&db, "SELECT id FROM fine"), [[Some(1)]]);
+    assert_eq!(ints(&db, "SELECT id FROM \"FiNe\""), [[Some(1)]]);
 }
 
 #[test]
