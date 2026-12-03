@@ -726,7 +726,9 @@ fn deserialize_snapshot_schema(data: &[u8]) -> Result<Schema> {
             pos += 2;
             if val_len > 0 && pos + val_len <= data.len() {
                 use super::persistence::deserialize_value;
-                columns[i].default_value = deserialize_value(&data[pos..pos + val_len]).ok();
+                columns[i].default_value = deserialize_value(&data[pos..pos + val_len])
+                    .ok()
+                    .map(|value| super::engine::stored_default(value, columns[i].data_type));
                 pos += val_len;
             }
         }

@@ -1,0 +1,87 @@
+//! Writes what v0.4.0 leaves of ADD COLUMN ... DEFAULT of another type
+//! than the column's, for a row sealed before the add
+use stoolap::Database;
+
+fn open(out: &str, name: &str) -> Database {
+    let dsn = format!("file://{out}/{name}?checkpoint_interval=3600&compact_threshold=1000");
+    Database::open(&dsn).unwrap()
+}
+
+fn run(db: &Database, name: &str, statements: &[&str]) {
+    for sql in statements {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{name}: {sql}: {e}"));
+    }
+}
+
+const BEFORE: &[&str] = &[
+    "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER, x INTEGER)",
+    "INSERT INTO u VALUES (1, 11, 22)",
+    "PRAGMA CHECKPOINT",
+    "PRAGMA CHECKPOINT",
+];
+
+const ADDS: &[&str] = &[
+    "ALTER TABLE u ADD COLUMN s TEXT DEFAULT TRUE",
+    "ALTER TABLE u ADD COLUMN i INTEGER DEFAULT '7'",
+    "ALTER TABLE u ADD COLUMN f FLOAT DEFAULT 3",
+    "ALTER TABLE u ADD COLUMN b BOOLEAN DEFAULT 1",
+    "ALTER TABLE u ADD COLUMN ts TIMESTAMP DEFAULT '2024-05-05'",
+    "ALTER TABLE u ADD COLUMN n TEXT DEFAULT 42",
+    "ALTER TABLE u ADD COLUMN j JSON DEFAULT '{\"k\": 1}'",
+];
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if entry.file_name() != "db.lock" {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn main() {
+    let out = std::env::args().nth(1).expect("an output directory");
+
+    // The add in the log alone, the process gone unclosed
+    let db = open(&out, "added_logged");
+    run(&db, "added_logged", BEFORE);
+    run(&db, "added_logged", &ADDS[..1]);
+
+    // added_logged opened again by this release and checkpointed, the
+    // volume left as it was, the process gone unclosed
+    let from = std::path::Path::new(&out).join("added_logged");
+    let to = std::path::Path::new(&out).join("added_checkpointed");
+    copy_tree(&from, &to);
+    std::mem::forget(db);
+    let db = open(&out, "added_checkpointed");
+    run(&db, "added_checkpointed", &["PRAGMA CHECKPOINT"]);
+    std::mem::forget(db);
+
+    // added_logged opened again by this release, which takes a backup
+    copy_tree(&from, &std::path::Path::new(&out).join("added_backed_up"));
+    let db = open(&out, "added_backed_up");
+    run(&db, "added_backed_up", &["PRAGMA SNAPSHOT"]);
+    std::mem::forget(db);
+
+    // Every add, then row 2, in the log alone
+    let db = open(&out, "added_all_logged");
+    run(&db, "added_all_logged", BEFORE);
+    run(&db, "added_all_logged", ADDS);
+    run(&db, "added_all_logged", &["INSERT INTO u (id, a, x) VALUES (2, 33, 44)"]);
+    std::mem::forget(db);
+
+    // A column renamed before the add, both in the log alone
+    let db = open(&out, "renamed_added_logged");
+    run(&db, "renamed_added_logged", BEFORE);
+    run(
+        &db,
+        "renamed_added_logged",
+        &["ALTER TABLE u RENAME COLUMN a TO aa", ADDS[0]],
+    );
+    std::mem::forget(db);
+    std::process::exit(0);
+}
