@@ -9790,6 +9790,8 @@ impl MVCCEngine {
                 continue;
             }
             let definition = mgr.definition_epoch();
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::seal_manager_taken();
             let (schema, sealed_schema_version) = {
                 let schemas = self.schemas.read();
                 match schemas.get(&table_name) {

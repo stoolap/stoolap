@@ -17,8 +17,10 @@
 
 #![cfg(feature = "test-failpoints")]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use stoolap::test_failpoints as fp;
 use stoolap::Database;
@@ -166,4 +168,61 @@ fn a_seal_whose_table_name_named_another_table_when_it_took_its_plan_seals_nothi
         db.close().unwrap();
         assert!(!built, "{index}: a volume was built for the plan");
     }
+}
+
+#[test]
+fn a_rename_waits_for_a_seal_that_took_the_manager_until_it_took_the_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}/db?checkpoint_interval=3600",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)",
+        "CREATE TABLE spare (id INTEGER PRIMARY KEY)",
+        "INSERT INTO spare VALUES (100)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO t VALUES (4, 44)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let (renamer, waited) = (db.clone(), Rc::new(Cell::new(false)));
+    let (seen, handle) = (Rc::clone(&waited), Rc::new(RefCell::new(None)));
+    let slot = Rc::clone(&handle);
+    fp::after_seal_manager_taken(move || {
+        let (waiting, waits) = mpsc::channel();
+        *slot.borrow_mut() = Some(std::thread::spawn(move || {
+            fp::on_ddl_guard_waiting(move || {
+                let _ = waiting.send(());
+            });
+            for sql in RENAMED_AWAY {
+                renamer.execute(sql, ()).unwrap();
+            }
+        }));
+        seen.set(waits.recv_timeout(Duration::from_secs(5)).is_ok());
+    });
+    let checkpoint = db.execute("PRAGMA CHECKPOINT", ()).map(|_| ());
+    fp::after_seal_manager_taken(|| {});
+    let renamed = handle
+        .borrow_mut()
+        .take()
+        .expect("the seal took the manager");
+    renamed.join().unwrap();
+    assert!(
+        waited.get(),
+        "the rename ran while the seal took the table's schema"
+    );
+    assert!(checkpoint.is_ok(), "{checkpoint:?}");
+    run_elsewhere(&db, RENAMED_BACK);
+    let all = ["1 1", "2 2", "3 3", "4 44"];
+    assert_eq!(rows(&db, "SELECT * FROM t ORDER BY id"), all);
+    assert_eq!(rows(&db, "SELECT * FROM spare"), ["100"]);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM t ORDER BY id"), all, "sealed");
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM t ORDER BY id"), all, "reopened");
+    db.close().unwrap();
 }

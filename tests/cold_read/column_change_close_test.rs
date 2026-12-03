@@ -427,8 +427,13 @@ fn a_seal_begun_inside_a_transaction_column_change_takes_the_new_schema() {
     let slot = Rc::clone(&seal);
     fp::on_column_change_waiting(move || {
         let (seen, saw) = mpsc::channel();
-        let passed = seen.clone();
+        let (passed, waiting) = (seen.clone(), seen.clone());
         let handle = std::thread::spawn(move || {
+            fp::after_seal_candidates_chosen(move || {
+                fp::on_ddl_guard_waiting(move || {
+                    let _ = waiting.send("waits for the guard");
+                });
+            });
             fp::on_seal_passed_changing_table(move || {
                 let _ = passed.send("passed the table by");
             });
@@ -437,11 +442,10 @@ fn a_seal_begun_inside_a_transaction_column_change_takes_the_new_schema() {
             });
             sealer.execute("PRAGMA CHECKPOINT", ())
         });
-        let early = saw.recv_timeout(Duration::from_millis(300));
-        assert!(
-            early.is_err(),
-            "the seal reached the table inside the change: {early:?}"
-        );
+        let what = saw
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the seal reached the table");
+        assert_eq!(what, "waits for the guard", "the seal inside the change");
         *slot.borrow_mut() = Some(handle);
     });
     let mut column = db.engine().get_table_schema("t").unwrap().columns[1].clone();
@@ -451,6 +455,14 @@ fn a_seal_begun_inside_a_transaction_column_change_takes_the_new_schema() {
     txn.commit().unwrap();
     let sealed = seal.borrow_mut().take().unwrap().join().unwrap();
     assert!(sealed.is_ok(), "{sealed:?}");
+    let volumes: Vec<(String, usize)> = (db.engine().volume_stats().into_iter())
+        .map(|volume| (volume.0, volume.3))
+        .collect();
+    assert_eq!(
+        volumes,
+        [("t".to_string(), 2)],
+        "the seal published the rows"
+    );
     assert_eq!(
         k_type(&db),
         DataType::Text,
