@@ -8586,7 +8586,7 @@ impl MVCCEngine {
             // - Sub-target (< target_volume_rows): small volumes to merge together
             // - Oversized (> target * 3/2): large volumes to split
             // - At-target: properly sized, never rewrite
-            let (old_ids, volumes, dead, tombstones, outside, changes) = {
+            let (old_ids, volumes, dead, tombstones, outside) = {
                 // Planning reads the manifest for metadata only and lets it
                 // go before any volume is read: a seal holds the table's
                 // fence while it waits for the manifest, and DML waits on
@@ -8605,8 +8605,6 @@ impl MVCCEngine {
                 let mut deferred = false;
                 // The one V4 volume a cycle rewrites for its format alone
                 let mut v4_position: Option<usize> = None;
-                // A volume of a batch left out is no V4 pick, so the next V4 is
-                let deferred_ids = mgr.deferred_ids(definition);
                 {
                     // The map under the manifest guard: a volume a
                     // registration added is in both, with its birth
@@ -8650,7 +8648,6 @@ impl MVCCEngine {
                         let own_reason = oversized || tombstoned || shed_dead;
                         let v4 = v4_position.is_none()
                             && !own_reason
-                            && !deferred_ids.contains(&seg.segment_id)
                             && segs.get(&seg.segment_id).is_some_and(|cs| {
                                 cs.file.as_ref().is_some_and(|file| file.is_v4())
                             });
@@ -8797,9 +8794,6 @@ impl MVCCEngine {
                 // Load only the merge-candidate volumes (not the entire table).
                 // Cold volumes are loaded on demand via ensure_volume.
                 let old_ids: Vec<u64> = merge.iter().map(|entry| entry.0).collect();
-                if mgr.batch_deferred(&old_ids, definition) {
-                    continue;
-                }
                 let segs = mgr.segments_raw();
                 // A volume some reader may not see is left out of every batch
                 if old_ids
@@ -8845,16 +8839,14 @@ impl MVCCEngine {
                 dead.reverse();
                 // Under the DDL guard, so no seal's transfer is halfway; the
                 // segments with them, to find the copies outside the batch
-                let (ts, segs_then, changes) = {
+                let (ts, segs_then) = {
                     let _ddl = self.ddl_guard();
-                    // Before the maps: a change published after them makes it stale
-                    let changes = mgr.change_epoch();
                     let ts = mgr.tombstone_set_arc();
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::compaction_tombstones_taken(
                         self.ddl.serial.is_locked(),
                     );
-                    (ts, mgr.segments_raw(), changes)
+                    (ts, mgr.segments_raw())
                 };
                 // Each with the id range the manifest records for it, when it
                 // still does, so a volume no candidate falls in is not read
@@ -8873,7 +8865,7 @@ impl MVCCEngine {
                         })
                         .collect()
                 };
-                (old_ids, Arc::new(vols), dead, ts, outside, changes)
+                (old_ids, Arc::new(vols), dead, ts, outside)
             };
             // Read after the tombstones were taken: one below it belongs to a
             // complete commit every snapshot and view sees
@@ -8910,8 +8902,6 @@ impl MVCCEngine {
             // The newest copy in the batch of each tombstoned row, until the
             // copies outside the batch are known
             let mut tombstoned: Vec<(i64, u64, usize, usize)> = Vec::new();
-            // A tombstone of the batch a reader holds back applies later, the table unchanged
-            let mut held_back = false;
 
             for (vol_idx, (_seg_id, vol)) in volumes.iter().enumerate() {
                 let dead = dead[vol_idx].as_deref().unwrap_or(&[]);
@@ -8926,15 +8916,13 @@ impl MVCCEngine {
                     // can still see it via versioned tombstone filtering.
                     // A tombstone names the row id, so every copy of it goes and
                     // its pair is taken once
-                    match applied_commit_seq(&tombstones, row_id, tombstone_limit) {
-                        Some(Ok(commit_seq)) => {
-                            if seen.insert(row_id) {
-                                tombstoned.push((row_id, commit_seq, vol_idx, i));
-                            }
-                            continue;
+                    if let Some(commit_seq) =
+                        applied_commit_seq(&tombstones, row_id, tombstone_limit)
+                    {
+                        if seen.insert(row_id) {
+                            tombstoned.push((row_id, commit_seq, vol_idx, i));
                         }
-                        Some(Err(_)) => held_back = true,
-                        None => {}
+                        continue;
                     }
                     if seen.insert(row_id) {
                         live_refs.push((row_id, vol_idx, i));
@@ -9232,6 +9220,8 @@ impl MVCCEngine {
                 &live_refs,
             )?;
             transfer.null_unstorable_casts();
+            // Whether a row was written NULL, and whether one is read by some reader
+            let (mut nulled, mut nulled_read) = (false, false);
             // Each output goes to its file as the batches arrive: one row
             // group of typed buffers at a time, the unique indexes built
             // from the batches, the volume published over the file
@@ -9265,12 +9255,16 @@ impl MVCCEngine {
                         prepare_error = Some(error);
                         break 'prepare;
                     }
-                    // A time no table stores stays in its volume until a batch holds the copy hiding it
-                    if transfer.nulled_any() {
-                        if !held_back {
-                            mgr.defer_batch(&old_ids, definition, changes);
+                    // A time no table stores goes NULL only in a copy a newer one hides from every reader
+                    let fresh: Vec<i64> = transfer.nulled_rows().collect();
+                    if !fresh.is_empty() {
+                        nulled = true;
+                        transfer.clear_nulled();
+                        let newest = old_ids.last().copied().unwrap_or_default();
+                        if !mgr.hidden_after(&fresh, newest) {
+                            nulled_read = true;
+                            break 'prepare;
                         }
-                        break 'prepare;
                     }
                 }
                 let (compacted, compacted_path) = match writer.finish() {
@@ -9313,7 +9307,7 @@ impl MVCCEngine {
 
             let _ = key_held_peak;
 
-            if prepare_error.is_some() || transfer.nulled_any() || new_volumes.is_empty() {
+            if prepare_error.is_some() || nulled_read || new_volumes.is_empty() {
                 // Clean up any volumes we did write before failure, and
                 // their side files
                 drop(new_sides);
@@ -9411,11 +9405,14 @@ impl MVCCEngine {
             // The volumes just written are in the key's order. They were
             // built in the rewrite schema's column order, so the key's
             // positions in that schema are their physical columns, whatever
-            // the schema has become since
-            if !schema.cluster_key.is_empty() {
+            // the schema has become since. A row written NULL was ordered by
+            // the time it held: the outputs are checked again, by their data
+            if !schema.cluster_key.is_empty() && !nulled {
                 for id in new_ids {
                     mgr.record_key_order(id, &schema.cluster_key);
                 }
+            } else if !schema.cluster_key.is_empty() {
+                mgr.request_recluster();
             }
 
             // Under the DDL guard, so no seal's transfer is halfway
@@ -12593,19 +12590,13 @@ fn compaction_chunk_rows(target_volume_rows: usize) -> usize {
     (target_volume_rows / row_group_size).max(1) * row_group_size
 }
 
-/// The commit_seq of a row's tombstone, `Ok` when a compaction may apply it,
-/// one committed below the maintenance limit, and `Err` while a reader holds it back
-fn applied_commit_seq(
-    tombstones: &KeyMap<i64, u64>,
-    row_id: i64,
-    limit: u64,
-) -> Option<std::result::Result<u64, u64>> {
-    let commit_seq = *tombstones.get(&row_id)?;
-    Some(if commit_seq < limit {
-        Ok(commit_seq)
-    } else {
-        Err(commit_seq)
-    })
+/// The commit_seq of a row's tombstone when a compaction may apply it: one
+/// committed below the maintenance limit
+fn applied_commit_seq(tombstones: &KeyMap<i64, u64>, row_id: i64, limit: u64) -> Option<u64> {
+    tombstones
+        .get(&row_id)
+        .copied()
+        .filter(|&commit_seq| commit_seq < limit)
 }
 
 /// A volume outside a compaction's batch, with the id range its manifest
@@ -13031,13 +13022,9 @@ mod tests {
     #[test]
     fn a_compaction_applies_a_tombstone_only_below_the_maintenance_limit() {
         let tombstones: KeyMap<i64, u64> = [(1, 9), (2, 10), (3, 11)].into_iter().collect();
-        assert_eq!(applied_commit_seq(&tombstones, 1, 10), Some(Ok(9)));
-        assert_eq!(
-            applied_commit_seq(&tombstones, 2, 10),
-            Some(Err(10)),
-            "at the limit"
-        );
-        assert_eq!(applied_commit_seq(&tombstones, 3, 10), Some(Err(11)));
+        assert_eq!(applied_commit_seq(&tombstones, 1, 10), Some(9));
+        assert_eq!(applied_commit_seq(&tombstones, 2, 10), None, "at the limit");
+        assert_eq!(applied_commit_seq(&tombstones, 3, 10), None);
         assert_eq!(applied_commit_seq(&tombstones, 4, 12), None);
     }
 
