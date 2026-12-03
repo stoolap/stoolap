@@ -2767,7 +2767,8 @@ impl SegmentedTable {
 
     /// A key conflict a volume found for `row`, answered as the hot store
     /// answers one of its own: the row is admitted first, its id taken, and
-    /// a row the store refuses fails with that refusal instead
+    /// a row the store refuses fails with that refusal instead. The caller
+    /// counted the transaction among the inserters before the volume check
     fn key_conflict(
         hot: &mut Box<dyn Table>,
         row: &mut Row,
@@ -2780,9 +2781,12 @@ impl SegmentedTable {
         ) {
             return conflict;
         }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::cold_key_conflict_found();
         match hot.admit_loaded_row(row) {
+            Ok(_) => conflict,
             // A store that admits a row only by inserting it leaves the conflict
-            Ok(_) | Err(Error::NotSupported(_)) => conflict,
+            Err(Error::NotSupported(what)) if what == "admit_loaded_row" => conflict,
             Err(refused) => refused,
         }
     }
@@ -5989,6 +5993,7 @@ impl Table for SegmentedTable {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
+        self.hot.note_inserting()?;
         let fenced = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
@@ -6009,6 +6014,7 @@ impl Table for SegmentedTable {
     fn insert_discard(&mut self, mut row: Row) -> Result<i64> {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
+        self.hot.note_inserting()?;
         let fenced = Self::fence_after_cold_check(
             &self.segment_mgr,
             self.schema_generation,
@@ -6034,6 +6040,7 @@ impl Table for SegmentedTable {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
+        self.hot.note_inserting()?;
         // The row whose own check failed, in the round that answers
         let mut stopped = None;
         let fenced = Self::fence_after_cold_check(

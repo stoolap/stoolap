@@ -429,6 +429,12 @@ pub trait Table: Send + Sync {
         Err(Error::NotSupported("admit_loaded_row".to_string()))
     }
 
+    /// Counts the transaction among the store's inserters before a row of
+    /// it takes an id, so a lowering of the id counter waits or sees it
+    fn note_inserting(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Writes `plan`, every check done before the first write, so an error
     /// leaves none of it. The rows are taken out; the row ids stay
     fn publish_update(&mut self, plan: &mut PlannedUpdate) -> Result<i32> {

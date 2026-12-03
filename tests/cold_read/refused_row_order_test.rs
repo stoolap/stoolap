@@ -131,3 +131,60 @@ fn a_batch_conflict_after_its_first_row_moves_no_counter() {
         .unwrap();
     assert_eq!(id, 3);
 }
+
+#[test]
+fn a_batch_answers_its_first_rows_refusal_before_its_sealed_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let refused = Row::from_values(vec![
+        Value::Integer(1),
+        Value::null(DataType::Text),
+        Value::text("b"),
+    ]);
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let inserted = txn
+        .get_table("t")
+        .unwrap()
+        .insert_batch(vec![refused, row(9)]);
+    assert!(
+        matches!(&inserted, Err(Error::NotNullConstraint { column }) if column == "v"),
+        "{inserted:?}"
+    );
+    txn.rollback().unwrap();
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_truncate_between_a_sealed_conflict_and_its_admission_keeps_the_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_on_close=off",
+        dir.path().display()
+    ))
+    .unwrap();
+    db.execute(
+        "CREATE TABLE c (id INTEGER PRIMARY KEY AUTO_INCREMENT, u TEXT UNIQUE)",
+        (),
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO c VALUES (1, 'a'), (9223372036854775807, 'z')",
+        (),
+    )
+    .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let other = db.clone();
+    stoolap::test_failpoints::on_cold_key_conflict(move || {
+        other.execute("TRUNCATE TABLE c", ()).unwrap();
+    });
+    let upsert = db.execute(
+        "INSERT INTO c (u) VALUES ('a') ON CONFLICT (u) DO NOTHING",
+        (),
+    );
+    assert!(
+        matches!(&upsert, Err(e) if e.to_string().contains("AUTO_INCREMENT counter exhausted")),
+        "{upsert:?}"
+    );
+    let rows: i64 = db.query_one("SELECT COUNT(*) FROM c", ()).unwrap();
+    assert_eq!(rows, 0);
+}

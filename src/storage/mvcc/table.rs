@@ -2252,10 +2252,7 @@ impl MVCCTable {
     #[inline]
     fn admit_row(&mut self, row: &mut Row) -> Result<i64> {
         // Before any id is taken: a lowering of the counter waits or sees it
-        if !self.inserting {
-            (self.local_store()?.read()).note_inserting();
-            self.inserting = true;
-        }
+        self.note_inserting()?;
         // Handle auto-increment for primary key BEFORE validation
         // This allows inserting without specifying the primary key (only if AUTO_INCREMENT)
         if let Some(pk_idx) = self.find_pk_column_index() {
@@ -3919,6 +3916,14 @@ impl Table for MVCCTable {
     fn admit_loaded_row(&mut self, row: &mut Row) -> Result<i64> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         self.admit_row(row)
+    }
+
+    fn note_inserting(&mut self) -> Result<()> {
+        if !self.inserting {
+            (self.local_store()?.read()).note_inserting();
+            self.inserting = true;
+        }
+        Ok(())
     }
 
     fn publish_update(&mut self, plan: &mut PlannedUpdate) -> Result<i32> {
