@@ -241,7 +241,9 @@ fn reads_through_a_view(statement: &Statement) -> bool {
         |expr: &Option<Box<Expression>>| expr.as_deref().is_some_and(Executor::has_subqueries);
     match statement {
         Statement::Select(_) => true,
-        Statement::Insert(stmt) => insert_reads_through_a_view(stmt),
+        // An INSERT takes its own view, and takes a new one when it runs
+        // again after a commit-time key conflict
+        Statement::Insert(_) => false,
         Statement::Update(stmt) => {
             stmt.with.is_some()
                 || maybe(&stmt.where_clause)

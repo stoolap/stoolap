@@ -1965,6 +1965,16 @@ impl VisibilityChecker for TransactionRegistry {
         }
     }
 
+    fn rolled_back(&self, txn_id: i64) -> bool {
+        match self.status.get(txn_id) {
+            Some(SLOT_ABORTED) => true,
+            Some(SLOT_UNKNOWN) | None => {
+                (self.transactions.lock().get(txn_id)).is_some_and(|state| state.is_aborted())
+            }
+            Some(_) => false,
+        }
+    }
+
     /// When the log does not reach `time`, the point that sees what no
     /// AS OF can still read
     fn retention_point(&self, time: i64) -> Option<ReadPoint> {

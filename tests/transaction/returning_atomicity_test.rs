@@ -379,10 +379,11 @@ fn an_upsert_refused_at_commit_on_a_key_its_target_does_not_name_is_not_run_agai
 
 #[test]
 fn an_upsert_run_again_reads_its_source_as_the_refusing_commit_left_it() {
-    for (at, value) in ["v", "(SELECT s.v FROM src s WHERE s.id = src.id)"]
+    let values_read = ["v", "(SELECT s.v FROM src s WHERE s.id = src.id)"];
+    let cases = ["", "SELECT 1; "]
         .into_iter()
-        .enumerate()
-    {
+        .flat_map(|before| values_read.map(|value| (before, value)));
+    for (at, (before, value)) in cases.enumerate() {
         let db = Database::open(&format!(
             "memory://an_upsert_run_again_reads_its_source_as_the_refusing_commit_left_it_{at}"
         ))
@@ -407,7 +408,7 @@ fn an_upsert_run_again_reads_its_source_as_the_refusing_commit_left_it() {
         let returned: Vec<i64> = db
             .query(
                 &format!(
-                    "INSERT INTO t SELECT id, id + 100, {value} FROM src \
+                    "{before}INSERT INTO t SELECT id, id + 100, {value} FROM src \
                      ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v \
                      RETURNING id, COMMIT_DURING_RETURNING(v)"
                 ),
@@ -416,9 +417,9 @@ fn an_upsert_run_again_reads_its_source_as_the_refusing_commit_left_it() {
             .unwrap()
             .map(|row| row.unwrap().get::<i64>(0).unwrap())
             .collect();
-        assert_eq!(hook.calls(), 4, "{value}");
-        assert_eq!(returned, [1, 2], "{value}");
-        assert_eq!(values(&db), [(1, 10), (2, 99)], "{value}");
+        assert_eq!(hook.calls(), 4, "{before}{value}");
+        assert_eq!(returned, [1, 2], "{before}{value}");
+        assert_eq!(values(&db), [(1, 10), (2, 99)], "{before}{value}");
         drop(hook);
     }
 }

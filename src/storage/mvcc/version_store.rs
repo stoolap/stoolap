@@ -891,6 +891,11 @@ pub trait VisibilityChecker: Send + Sync {
         CommitOf::Unknown
     }
 
+    /// Whether `txn_id` rolled back, so its versions stand for nothing
+    fn rolled_back(&self, _txn_id: i64) -> bool {
+        false
+    }
+
     /// The point a retention pass takes for `time` (nanoseconds): a version
     /// it sees is older than the retention. None: no history is kept for
     /// AS OF, so every version is older
@@ -3828,8 +3833,9 @@ impl VersionStore {
 
     /// Whether `txn_id` may publish new rows at `row_ids`: a key whose newest
     /// version is another transaction's committed live row is taken, and one
-    /// whose writer, inserting or deleting, has not committed is a write
-    /// conflict with it. A store without a visibility checker judges none
+    /// whose writer, inserting or deleting, has not ended is a write conflict
+    /// with it. A rolled back writer's version is passed over for the one
+    /// before it. A store without a visibility checker judges none
     pub fn check_new_keys(&self, row_ids: &[i64], txn_id: i64) -> Result<(), Error> {
         let Some(checker) = self.visibility_checker.as_ref() else {
             return Ok(());
@@ -3839,28 +3845,33 @@ impl VersionStore {
         }
         let versions = self.versions.read();
         for &row_id in row_ids {
-            let Some(head) = versions.get(row_id) else {
-                continue;
-            };
-            let (writer, live) = match head.version.deleted_at_txn_id {
-                0 => (head.version.txn_id, true),
-                deleter => (deleter, false),
-            };
-            if writer == txn_id {
-                continue;
-            }
-            if matches!(checker.commit_of(writer), CommitOf::NotCommitted) {
-                drop(versions);
-                let table = self.name_now();
-                return Err(Error::write_conflict(
-                    table.as_str(),
-                    Some(row_id),
-                    Some(writer),
-                    format!("row {row_id} of table '{table}' has uncommitted changes from transaction {writer}"),
-                ));
-            }
-            if live {
-                return Err(Error::PrimaryKeyConstraint { row_id });
+            let mut entry = versions.get(row_id);
+            while let Some(version) = entry.map(|e| &e.version) {
+                let (writer, live) = match version.deleted_at_txn_id {
+                    0 => (version.txn_id, true),
+                    deleter => (deleter, false),
+                };
+                if writer == txn_id {
+                    break;
+                }
+                if matches!(checker.commit_of(writer), CommitOf::NotCommitted) {
+                    if checker.rolled_back(writer) {
+                        entry = entry.and_then(|e| e.prev.as_deref());
+                        continue;
+                    }
+                    drop(versions);
+                    let table = self.name_now();
+                    return Err(Error::write_conflict(
+                        table.as_str(),
+                        Some(row_id),
+                        Some(writer),
+                        format!("row {row_id} of table '{table}' has uncommitted changes from transaction {writer}"),
+                    ));
+                }
+                if live {
+                    return Err(Error::PrimaryKeyConstraint { row_id });
+                }
+                break;
             }
         }
         Ok(())

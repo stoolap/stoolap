@@ -212,3 +212,26 @@ fn a_late_publication_cannot_take_the_slot_of_the_transaction_that_reused_it() {
     let mut reused = reused.unwrap();
     assert!(reused.rollback().is_ok());
 }
+
+#[test]
+fn a_key_a_rolled_back_transaction_inserted_and_deleted_is_free_for_the_next_insert() {
+    let db = table("memory://txn_status_rolled_back_key");
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let local = TransactionVersionStore::new(Arc::clone(&store), txn.id());
+    let mut handle = MVCCTable::new(txn.id(), store, local);
+    handle
+        .insert(Row::from(vec![Value::Integer(1), Value::Integer(7)]))
+        .unwrap();
+    handle.delete_by_row_ids(&[1]).unwrap();
+    handle
+        .txn_versions()
+        .unwrap()
+        .write_store()
+        .commit()
+        .unwrap();
+    drop(handle);
+    txn.rollback().unwrap();
+    db.execute("INSERT INTO t VALUES (1, 9)", ()).unwrap();
+    assert_eq!(rows(&db), 1);
+}
