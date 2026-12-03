@@ -166,3 +166,146 @@ fn a_write_meeting_an_uncommitted_change_of_a_sealed_row_is_a_typed_conflict() {
     holder.execute("COMMIT", ()).unwrap();
     db.execute("UPDATE t SET v = 2 WHERE id = 1", ()).unwrap();
 }
+
+fn rows(db: &Database) -> Vec<(i64, i64)> {
+    db.query("SELECT id, v FROM t ORDER BY id", ())
+        .unwrap()
+        .map(|row| {
+            let row = row.unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn a_refused_commit_rolls_the_transaction_back_and_a_new_one_redoes_it() {
+    let db = setup("memory://write_conflict_commit_redo");
+    db.execute("INSERT INTO t VALUES (2, 0)", ()).unwrap();
+    let (first, second) = (db.clone(), db.clone());
+    for session in [&first, &second] {
+        session
+            .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+            .unwrap();
+    }
+    first
+        .execute("UPDATE t SET v = 1 WHERE id = 1", ())
+        .unwrap();
+    first.execute("COMMIT", ()).unwrap();
+    second
+        .execute("UPDATE t SET v = 2 WHERE id = 1", ())
+        .unwrap();
+    second
+        .execute("UPDATE t SET v = 2 WHERE id = 2", ())
+        .unwrap();
+    assert!(second.execute("COMMIT", ()).unwrap_err().is_retryable());
+    // A second COMMIT finds no transaction and writes nothing
+    second.execute("COMMIT", ()).unwrap();
+    assert_eq!(rows(&db), [(1, 1), (2, 0)]);
+    second
+        .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+        .unwrap();
+    second
+        .execute("UPDATE t SET v = 2 WHERE id = 1", ())
+        .unwrap();
+    second
+        .execute("UPDATE t SET v = 2 WHERE id = 2", ())
+        .unwrap();
+    second.execute("COMMIT", ()).unwrap();
+    assert_eq!(rows(&db), [(1, 2), (2, 2)]);
+}
+
+#[test]
+fn a_refused_statement_leaves_its_transaction_open_and_may_run_again() {
+    let db = setup("memory://write_conflict_statement_again");
+    db.execute("INSERT INTO t VALUES (2, 0)", ()).unwrap();
+    let (holder, other) = (db.clone(), db.clone());
+    holder.execute("BEGIN", ()).unwrap();
+    holder
+        .execute("UPDATE t SET v = 5 WHERE id = 1", ())
+        .unwrap();
+    other.execute("BEGIN", ()).unwrap();
+    other
+        .execute("UPDATE t SET v = 6 WHERE id = 2", ())
+        .unwrap();
+    let refused = other
+        .execute("UPDATE t SET v = 6 WHERE id = 1", ())
+        .unwrap_err();
+    assert!(refused.is_retryable(), "{refused}");
+    holder.execute("COMMIT", ()).unwrap();
+    other
+        .execute("UPDATE t SET v = 6 WHERE id = 1", ())
+        .unwrap();
+    other.execute("COMMIT", ()).unwrap();
+    assert_eq!(rows(&db), [(1, 6), (2, 6)]);
+}
+
+#[test]
+fn a_string_of_statements_keeps_those_before_the_refused_one() {
+    let db = setup("memory://write_conflict_string");
+    db.execute("INSERT INTO t VALUES (2, 0)", ()).unwrap();
+    let holder = db.clone();
+    holder.execute("BEGIN", ()).unwrap();
+    holder
+        .execute("UPDATE t SET v = 7 WHERE id = 2", ())
+        .unwrap();
+    let refused = db
+        .execute(
+            "UPDATE t SET v = v + 100 WHERE id = 1; UPDATE t SET v = 8 WHERE id = 2",
+            (),
+        )
+        .unwrap_err();
+    assert_eq!(refused.kind(), "write_conflict");
+    holder.execute("ROLLBACK", ()).unwrap();
+    assert_eq!(rows(&db), [(1, 100), (2, 0)]);
+}
+
+#[test]
+fn a_key_another_transaction_committed_first_is_a_primary_key_violation_sealed_or_not() {
+    for seal in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+        let db = setup(&dsn);
+        let first = db.clone();
+        first.execute("BEGIN", ()).unwrap();
+        first.execute("INSERT INTO t VALUES (2, 1)", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (2, 2)", ()).unwrap();
+        if seal {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        let refused = first.execute("COMMIT", ()).unwrap_err();
+        assert!(
+            matches!(refused, Error::PrimaryKeyConstraint { row_id: 2 }),
+            "sealed {seal}: {refused:?}"
+        );
+        assert!(!refused.is_retryable(), "sealed {seal}");
+        assert_eq!(rows(&db), [(1, 0), (2, 2)], "sealed {seal}");
+    }
+}
+
+#[test]
+fn a_conflict_names_the_table_as_a_rename_left_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+    let db = setup(&dsn);
+    db.execute("INSERT INTO t VALUES (2, 0)", ()).unwrap();
+    db.execute("ALTER TABLE t RENAME TO jobs", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("INSERT INTO jobs VALUES (3, 0)", ()).unwrap();
+    let holder = db.clone();
+    holder.execute("BEGIN", ()).unwrap();
+    // Row 1 is sealed, row 3 in memory
+    for id in [1, 3] {
+        holder
+            .execute(&format!("UPDATE jobs SET v = 1 WHERE id = {id}"), ())
+            .unwrap();
+        let refused = db
+            .execute(&format!("UPDATE jobs SET v = 2 WHERE id = {id}"), ())
+            .unwrap_err();
+        match &refused {
+            Error::WriteConflict { table, .. } => assert_eq!(table, "jobs", "row {id}"),
+            other => panic!("row {id}: {other:?}"),
+        }
+        assert!(refused.to_string().contains("table 'jobs'"), "{refused}");
+    }
+    holder.execute("ROLLBACK", ()).unwrap();
+}

@@ -6261,10 +6261,16 @@ impl VersionStore {
         Ok(())
     }
 
+    /// The table's name as its schema has it now: a rename moves the store
+    /// under the new name and changes the schema, not `table_name`
+    fn name_now(&self) -> String {
+        self.schema().table_name_lower.clone()
+    }
+
     fn claim_refused(&self, row_id: i64, holder: i64) -> Error {
-        let table = self.table_name();
+        let table = self.name_now();
         Error::write_conflict(
-            table,
+            table.as_str(),
             Some(row_id),
             Some(holder),
             format!(
@@ -9451,9 +9457,9 @@ impl TransactionVersionStore {
     }
 
     fn written_since(&self, row_id: i64) -> Error {
-        let table = self.parent_store.table_name();
+        let table = self.parent_store.name_now();
         Error::write_conflict(
-            table,
+            table.as_str(),
             Some(row_id),
             None,
             format!("row {row_id} of table '{table}' was written since the statement read it"),
@@ -9779,13 +9785,9 @@ impl TransactionVersionStore {
                     self.txn_id.into(),
                     Deadline::NONE,
                 )? {
-                    let table = self.parent_store.table_name();
-                    return Err(Error::write_conflict(
-                        table,
-                        Some(row_id),
-                        None,
-                        format!("row {row_id} of table '{table}' was concurrently inserted by another transaction"),
-                    ));
+                    // A key another transaction committed: the same answer a
+                    // key it sealed gives at the commit's recheck
+                    return Err(Error::PrimaryKeyConstraint { row_id });
                 }
             }
         }
@@ -9798,9 +9800,9 @@ impl TransactionVersionStore {
                 // UPDATE path: check that the row hasn't been modified concurrently
                 match self.parent_store.get_latest_version_id(row_id) {
                     Some(latest_txn_id) if latest_txn_id != read_version.txn_id => {
-                        let table = self.parent_store.table_name();
+                        let table = self.parent_store.name_now();
                         return Err(Error::write_conflict(
-                            table,
+                            table.as_str(),
                             Some(row_id),
                             Some(latest_txn_id),
                             format!("row {row_id} of table '{table}' was modified by another transaction"),
@@ -9826,13 +9828,7 @@ impl TransactionVersionStore {
                     .has_any_visible_version(&[row_id], self.txn_id.into(), Deadline::NONE)?
                     .is_some()
                 {
-                    let table = self.parent_store.table_name();
-                    return Err(Error::write_conflict(
-                        table,
-                        Some(row_id),
-                        None,
-                        format!("row {row_id} of table '{table}' was concurrently inserted by another transaction"),
-                    ));
+                    return Err(Error::PrimaryKeyConstraint { row_id });
                 }
             }
         }

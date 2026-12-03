@@ -191,7 +191,7 @@ Stoolap uses optimistic concurrency control with lock-free design:
 3. A write that meets another transaction's uncommitted change to the same row fails at once; it does not wait
 4. At commit time, a SNAPSHOT transaction checks for write-write conflicts
 
-Both fail with `Error::WriteConflict`, whose kind is `write_conflict` and for which `Error::is_retryable()` is true: run the statement, or the transaction, again. The error names the table, and the row and the transaction holding it where they are known.
+Both fail with `Error::WriteConflict`, whose kind is `write_conflict` and for which `Error::is_retryable()` is true. The error names the table, and the row and the transaction holding it where they are known. A refused statement keeps nothing and leaves its transaction open, so it may be run again. A refused COMMIT rolls the transaction back: begin a new one and run its reads and writes again, since a second COMMIT finds no transaction and writes nothing. See [Error Handling](../getting-started/api-reference#error-handling).
 
 ### Write-Write Conflict Detection
 

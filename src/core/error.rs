@@ -205,7 +205,7 @@ pub enum Error {
 
     /// Another transaction holds or changed what this write needs: the row
     /// and the transaction holding it where one is known. The write does not
-    /// wait; retrying it, or the transaction, may succeed
+    /// wait. A refused COMMIT has rolled the transaction back
     #[error("write conflict: {detail}")]
     WriteConflict {
         table: String,
@@ -606,9 +606,10 @@ impl Error {
         )
     }
 
-    /// Whether running the statement, or the transaction, again may succeed:
-    /// another transaction's write was in the way, or the statement's view
-    /// was overtaken by a change it cannot read through
+    /// Whether the statement that failed may succeed when run again: another
+    /// transaction's write was in the way, or its view was overtaken. After a
+    /// failed COMMIT that is the whole transaction, from a new BEGIN; never
+    /// a statement that already succeeded
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,

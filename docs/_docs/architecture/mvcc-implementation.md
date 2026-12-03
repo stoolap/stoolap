@@ -156,7 +156,7 @@ let isolation_level = registry.get_isolation_level(txn_id);
 
 ### SNAPSHOT Isolation Conflicts
 
-Write-write conflict detection during commit: a row the transaction updates that another transaction committed since it read the row fails the commit with `Error::WriteConflict`, kind `write_conflict`, naming the table, the row and the transaction that committed it. A write that meets another transaction's uncommitted change fails at once with the same error, at both isolation levels, without waiting for it.
+Write-write conflict detection during commit: a row the transaction updates that another transaction committed since it read the row fails the commit with `Error::WriteConflict`, kind `write_conflict`, naming the table, the row and the transaction that committed it, and the transaction is rolled back. A write that meets another transaction's uncommitted change fails at once with the same error, at both isolation levels, without waiting for it.
 
 ### Lock-Free Commit Process
 

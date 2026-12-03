@@ -581,14 +581,20 @@ use stoolap::{Database, Error};
 match db.execute("UPDATE jobs SET status = 'taken' WHERE id = $1 AND status = 'open'", (7,)) {
     Ok(affected) => println!("Updated {} rows", affected),
     Err(Error::UniqueConstraint { .. }) => println!("Duplicate key"),
-    // Another transaction holds or changed the row: run the statement, or
-    // the transaction, again
+    // Another transaction holds or changed the row: this statement may be
+    // run again
     Err(e) if e.is_retryable() => println!("Retry: {e}"),
     Err(e) => return Err(e.into()),
 }
 ```
 
-A write that meets another transaction's uncommitted change, or a SNAPSHOT commit over a row committed since the transaction began, fails at once with `Error::WriteConflict` (kind `write_conflict`). It carries the table, the row and the transaction holding it where they are known, and does not wait for that transaction. `Error::is_retryable()` is true for it, for `TransactionAborted`, and for `SchemaChanged` and `ViewOvertaken`, whose statements may succeed when run again.
+A write that meets another transaction's uncommitted change, or a SNAPSHOT commit over a row committed since the transaction began, fails at once with `Error::WriteConflict` (kind `write_conflict`). It carries the table, the row and the transaction holding it where they are known, and does not wait for that transaction. `Error::is_retryable()` is true for it, for `TransactionAborted`, and for `SchemaChanged` and `ViewOvertaken`.
+
+What may be run again depends on what failed:
+
+- **A statement.** Nothing it changed is kept. Inside a transaction, the transaction stays open with its earlier statements; the statement may be run again in it.
+- **A COMMIT.** The transaction is rolled back. A COMMIT after it finds no transaction and returns without writing anything, so retrying the COMMIT alone loses the work: begin a new transaction and run its reads and writes again.
+- **A string of several statements.** They run one by one, and outside a transaction each commits on its own: the ones before the failed statement are kept. Running the whole string again runs them twice.
 
 ## Thread Safety
 

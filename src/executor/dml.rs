@@ -30,7 +30,7 @@ use crate::parser::ast::*;
 use crate::storage::expression::{ComparisonExpr, Expression as StorageExpr};
 use crate::storage::mvcc::version_store::LayoutToken;
 use crate::storage::traits::transaction::StatementTable;
-use crate::storage::traits::{Engine, QueryResult, ScanAccess, Table, Transaction};
+use crate::storage::traits::{Engine, QueryResult, ScanAccess, Table, Transaction, VersionMark};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
@@ -3331,7 +3331,8 @@ impl Executor {
             let judge_widens = dml_run.as_ref().is_some_and(|r| r.widens());
             let whole_storage = where_expr.as_deref().filter(|_| !needs_memory_filter);
             let mut returned: KeyMap<i64, Row> = KeyMap::default();
-            let mut judge = |row_id: i64, row: &Row| -> Result<bool> {
+            // `writer`: the transaction whose version the row now reads, when known
+            let mut judge = |row_id: i64, row: &Row, writer: Option<i64>| -> Result<bool> {
                 let widened;
                 let row = match judge_widens {
                     true => {
@@ -3369,7 +3370,7 @@ impl Executor {
                         return Err(Error::write_conflict(
                             table_name.as_str(),
                             Some(row_id),
-                            None,
+                            writer,
                             format!("row {row_id} of table '{table_name}' changed while the delete read it"),
                         ));
                     }
@@ -3411,7 +3412,11 @@ impl Executor {
                     }
                     let mut refused: Option<I64Set> = None;
                     for (row_id, row, mark) in changed.drain(..) {
-                        match judge(row_id, &row)? {
+                        let writer = match mark {
+                            VersionMark::Hot(txn_id) => Some(txn_id),
+                            VersionMark::Sealed(_) => None,
+                        };
+                        match judge(row_id, &row, writer)? {
                             true => {
                                 found.judged.insert(row_id, mark);
                             }
