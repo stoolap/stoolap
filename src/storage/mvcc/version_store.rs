@@ -1934,6 +1934,9 @@ pub struct VersionStore {
     /// Whether the open left one of the table's listed volumes unloaded; the
     /// reads that take no table handle check it here, beside the hot rows
     cold_unavailable: AtomicBool,
+    /// Why the open left the table read-only, for the passes that walk the
+    /// stores and for a truncate of the store itself
+    cold_read_only: std::sync::OnceLock<String>,
     /// Auto-increment counter for tables without explicit PK
     auto_increment_counter: AtomicI64,
     /// Open transactions that may hold rows not yet published here, with
@@ -2180,6 +2183,7 @@ impl VersionStore {
             indexes: RwLock::new(KeyMap::default()),
             closed: AtomicBool::new(false),
             cold_unavailable: AtomicBool::new(false),
+            cold_read_only: std::sync::OnceLock::new(),
             auto_increment_counter: AtomicI64::new(0),
             inserters: AtomicUsize::new(0),
             lowering: parking_lot::Mutex::new(()),
@@ -2227,6 +2231,7 @@ impl VersionStore {
             indexes: RwLock::new(KeyMap::default()),
             closed: AtomicBool::new(false),
             cold_unavailable: AtomicBool::new(false),
+            cold_read_only: std::sync::OnceLock::new(),
             auto_increment_counter: AtomicI64::new(0),
             inserters: AtomicUsize::new(0),
             lowering: parking_lot::Mutex::new(()),
@@ -4949,6 +4954,12 @@ impl VersionStore {
     /// `truncate_all`, running `after_check` once no claim refuses it and
     /// before any row goes, with the claims still shut out
     pub fn truncate_all_then(&self, after_check: impl FnOnce()) -> crate::core::Result<i32> {
+        if let Some(reason) = self.cold_read_only.get() {
+            return Err(Error::TableReadOnly {
+                table: self.schema().table_name_lower.clone(),
+                reason: reason.clone(),
+            });
+        }
         let _history = self.begin_history_event();
         // Hold uncommitted_writes(W) for the ENTIRE check-and-clear sequence
         // to prevent TOCTOU race: without this, a concurrent try_claim_row()
@@ -6735,6 +6746,18 @@ impl VersionStore {
         self.cold_unavailable.load(Ordering::Acquire)
     }
 
+    /// Marks the table read-only for the rest of the process, for `reason`
+    pub(crate) fn mark_cold_read_only(&self, reason: String) {
+        let _ = self.cold_read_only.set(reason);
+    }
+
+    /// Whether the open left the table unavailable or read-only: its hot
+    /// rows stay as the log gave them, unsealed and uncleaned
+    #[inline]
+    pub(crate) fn is_cold_restricted(&self) -> bool {
+        self.is_cold_unavailable() || self.cold_read_only.get().is_some()
+    }
+
     // =========================================================================
     // Recovery Functions (for WAL replay)
     // =========================================================================
@@ -7435,7 +7458,7 @@ impl VersionStore {
     /// transaction and are older than the specified retention period.
     /// Also clears the arena slots to release memory.
     pub fn cleanup_deleted_rows(&self, retention_period: std::time::Duration) -> i32 {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || self.is_cold_restricted() {
             return 0;
         }
         // Held through the index and arena cleanup after the versions lock
@@ -7663,7 +7686,7 @@ impl VersionStore {
         &self,
         retention_period: std::time::Duration,
     ) -> i32 {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || self.is_cold_restricted() {
             return 0;
         }
 

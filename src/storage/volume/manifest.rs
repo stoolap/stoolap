@@ -1989,6 +1989,15 @@ impl Drop for ColumnSchemaChange {
 /// columns can equal
 const ROW_ID_ORDER: [usize; 1] = [usize::MAX];
 
+/// What an open decided a table may not do until the process ends
+enum Restriction {
+    /// A listed volume did not load: no statement reads or writes the
+    /// table, and it may be dropped
+    Unloaded(String),
+    /// Its files are whole and are read; nothing writes it or its files
+    ReadOnly(String),
+}
+
 pub struct SegmentManager {
     /// Table name; a rename changes it under every open handle
     table_name: RwLock<SmartString>,
@@ -2010,9 +2019,9 @@ pub struct SegmentManager {
     pub current_eviction_epoch: std::sync::atomic::AtomicU64,
     /// True when any segment in the map is cold (metadata only, needs reload).
     has_cold: std::sync::atomic::AtomicBool,
-    /// Why the open could not load every segment the manifest lists; while
-    /// set, every statement on the table is refused
-    unavailable: std::sync::OnceLock<String>,
+    /// What the open decided the table may not do, for the rest of the
+    /// process; the store's `cold_unavailable` and `cold_read_only` mirror it
+    restriction: std::sync::OnceLock<Restriction>,
     /// Recluster requests, one at construction and one per key change, and
     /// the last request a full check of the volumes closed
     recluster_requested: std::sync::atomic::AtomicU64,
@@ -2109,7 +2118,7 @@ impl SegmentManager {
             has_segments_flag: std::sync::atomic::AtomicBool::new(false),
             has_unborn: std::sync::atomic::AtomicBool::new(false),
             has_cold: std::sync::atomic::AtomicBool::new(false),
-            unavailable: std::sync::OnceLock::new(),
+            restriction: std::sync::OnceLock::new(),
             recluster_requested: std::sync::atomic::AtomicU64::new(1),
             recluster_done: std::sync::atomic::AtomicU64::new(0),
             key_order_verdicts: parking_lot::Mutex::new(KeyMap::default()),
@@ -2165,7 +2174,7 @@ impl SegmentManager {
             has_segments_flag: std::sync::atomic::AtomicBool::new(false),
             has_unborn: std::sync::atomic::AtomicBool::new(false),
             has_cold: std::sync::atomic::AtomicBool::new(false),
-            unavailable: std::sync::OnceLock::new(),
+            restriction: std::sync::OnceLock::new(),
             recluster_requested: std::sync::atomic::AtomicU64::new(1),
             recluster_done: std::sync::atomic::AtomicU64::new(0),
             key_order_verdicts: parking_lot::Mutex::new(KeyMap::default()),
@@ -2221,6 +2230,7 @@ impl SegmentManager {
     }
 
     pub(crate) fn begin_column_change(self: &Arc<Self>) -> Result<ColumnSchemaChange> {
+        self.check_writable()?;
         let generation = self.schema_generation();
         if generation & 1 != 0
             || self
@@ -2253,27 +2263,63 @@ impl SegmentManager {
     /// Marks the table unreadable for the rest of the process: the open could
     /// not load a segment the manifest lists, for `reason`
     pub(crate) fn mark_unavailable(&self, reason: String) {
-        let _ = self.unavailable.set(reason);
+        let _ = self.restriction.set(Restriction::Unloaded(reason));
+    }
+
+    /// Marks the table read-only for the rest of the process, for `reason`:
+    /// its files are whole and are read as they are, and nothing writes them
+    pub(crate) fn mark_read_only(&self, reason: String) {
+        let _ = self.restriction.set(Restriction::ReadOnly(reason));
     }
 
     /// Whether the open left a listed segment unloaded
     pub(crate) fn is_unavailable(&self) -> bool {
-        self.unavailable.get().is_some()
+        matches!(self.restriction.get(), Some(Restriction::Unloaded(_)))
+    }
+
+    /// Whether the open left the table read-only
+    pub(crate) fn is_read_only(&self) -> bool {
+        matches!(self.restriction.get(), Some(Restriction::ReadOnly(_)))
+    }
+
+    /// Whether the open left the table unavailable or read-only: no seal,
+    /// compaction, cleanup or side file build touches it
+    pub(crate) fn is_restricted(&self) -> bool {
+        self.restriction.get().is_some()
     }
 
     /// An error while the open left a listed segment unloaded, so no
     /// statement reads the table without that segment's rows
     pub(crate) fn check_available(&self) -> Result<()> {
-        match self.unavailable.get() {
-            Some(reason) => Err(crate::core::Error::Internal {
+        match self.restriction.get() {
+            Some(Restriction::Unloaded(reason)) => Err(crate::core::Error::Internal {
                 message: format!(
                     "table '{}' is unavailable: {}; refusing to serve partial data",
                     self.table_name.read(),
                     reason
                 ),
             }),
-            None => Ok(()),
+            _ => Ok(()),
         }
+    }
+
+    /// An error while the open left the table read-only. An unavailable
+    /// table passes: it may still be dropped
+    pub(crate) fn check_not_read_only(&self) -> Result<()> {
+        match self.restriction.get() {
+            Some(Restriction::ReadOnly(reason)) => Err(crate::core::Error::TableReadOnly {
+                table: self.table_name.read().to_string(),
+                reason: reason.clone(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// An error while the open left the table unavailable or read-only:
+    /// asked before a statement changes its rows, its schema or its indexes
+    pub(crate) fn check_writable(&self) -> Result<()> {
+        self.check_available()?;
+        self.check_not_read_only()
     }
 
     /// Whether `generation` is the settled schema generation now; allocates

@@ -5949,10 +5949,12 @@ impl Table for SegmentedTable {
     // =========================================================================
 
     fn create_column(&mut self, name: &str, column_type: DataType, nullable: bool) -> Result<()> {
+        self.segment_mgr.check_writable()?;
         self.hot.create_column(name, column_type, nullable)
     }
 
     fn drop_column(&mut self, name: &str) -> Result<()> {
+        self.segment_mgr.check_writable()?;
         self.hot.drop_column(name)
     }
 
@@ -5961,6 +5963,7 @@ impl Table for SegmentedTable {
     // =========================================================================
 
     fn insert_with_id(&mut self, row: Row) -> Result<(i64, Row)> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
@@ -5978,6 +5981,7 @@ impl Table for SegmentedTable {
     }
 
     fn insert_discard(&mut self, row: Row) -> Result<i64> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let (_read, _seal_guard, _) = Self::fence_after_cold_check(
             &self.segment_mgr,
@@ -5996,6 +6000,7 @@ impl Table for SegmentedTable {
     }
 
     fn insert_batch(&mut self, rows: Vec<Row>) -> Result<()> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
@@ -6032,6 +6037,7 @@ impl Table for SegmentedTable {
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
         deadline: Deadline,
     ) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
@@ -6087,6 +6093,7 @@ impl Table for SegmentedTable {
         row_ids: &[i64],
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
     ) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
@@ -6094,6 +6101,7 @@ impl Table for SegmentedTable {
     }
 
     fn delete_by_row_ids(&mut self, row_ids: &[i64]) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let mgr = Arc::clone(&self.segment_mgr);
         // The sealed rows the ids name are read outside the fence
@@ -6119,6 +6127,7 @@ impl Table for SegmentedTable {
         changed: &mut Vec<(i64, Row, VersionMark)>,
         deadline: Deadline,
     ) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let mgr = Arc::clone(&self.segment_mgr);
         let handed = changed.len();
@@ -6216,6 +6225,7 @@ impl Table for SegmentedTable {
         where_expr: Option<&dyn Expression>,
         deadline: Deadline,
     ) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         // A bare `pk = k`, or a bare key IN list, names its rows: the hot half
         // keeps the predicate and the cold half resolves the ids instead of
@@ -6239,6 +6249,7 @@ impl Table for SegmentedTable {
     }
 
     fn truncate(&mut self) -> Result<i32> {
+        self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let _seal_guard = self.segment_mgr.acquire_seal_read();
         // The hot rows leave after the segment set is cleared, and a reader
@@ -8488,6 +8499,7 @@ impl Table for SegmentedTable {
     // =========================================================================
 
     fn create_index(&self, name: &str, columns: &[&str], is_unique: bool) -> Result<()> {
+        self.segment_mgr.check_writable()?;
         // For unique indexes, validate cold data has no duplicates first.
         if is_unique && self.segment_mgr.has_segments() {
             self.validate_cold_unique(name, columns)?;
@@ -8514,6 +8526,7 @@ impl Table for SegmentedTable {
         index_type: Option<IndexType>,
         beside: Option<&str>,
     ) -> Result<()> {
+        self.segment_mgr.check_writable()?;
         // For unique indexes (non-HNSW), validate cold data has no duplicates first.
         // HNSW unique validation happens during populate_index_from_cold via index.add().
         if is_unique && index_type != Some(IndexType::Hnsw) && self.segment_mgr.has_segments() {
@@ -8535,6 +8548,7 @@ impl Table for SegmentedTable {
         ef_search: usize,
         metric: crate::storage::index::HnswDistanceMetric,
     ) -> Result<()> {
+        self.segment_mgr.check_writable()?;
         // Delegate to hot store which creates the HNSW with custom params
         self.hot.create_hnsw_index(
             name,
@@ -8560,6 +8574,7 @@ impl Table for SegmentedTable {
     }
 
     fn drop_index(&self, name: &str) -> Result<()> {
+        self.segment_mgr.check_writable()?;
         self.hot.drop_index(name)
     }
 
@@ -8569,6 +8584,7 @@ impl Table for SegmentedTable {
         is_unique: bool,
         custom_name: Option<&str>,
     ) -> Result<()> {
+        self.segment_mgr.check_writable()?;
         if is_unique && self.segment_mgr.has_segments() {
             self.validate_cold_unique(custom_name.unwrap_or(column_name), &[column_name])?;
         }
@@ -8994,6 +9010,7 @@ impl Table for SegmentedTable {
     // =========================================================================
 
     fn rename_column(&mut self, old_name: &str, new_name: &str) -> Result<()> {
+        self.segment_mgr.check_writable()?;
         self.hot.rename_column(old_name, new_name)
     }
 

@@ -85,6 +85,11 @@ pub enum Error {
     #[error("table '{table}' schema changed; retry the statement")]
     SchemaChanged { table: String },
 
+    /// The open left the table to be read only: no statement changes it
+    /// until an open decides otherwise
+    #[error("table '{table}' is read-only: {reason}")]
+    TableReadOnly { table: String, reason: String },
+
     /// A truncate or drop took rows away from under a statement's view
     #[error("a truncate or drop overtook the statement's view; retry the statement")]
     ViewOvertaken,
@@ -368,6 +373,7 @@ impl Error {
             Error::TableAlreadyExists(_) => "table_already_exists",
             Error::TableClosed => "table_closed",
             Error::SchemaChanged { .. } => "schema_changed",
+            Error::TableReadOnly { .. } => "table_read_only",
             Error::ViewOvertaken => "view_overtaken",
             Error::TableColumnsNotMatch { .. } => "table_columns_not_match",
             Error::TableHasActiveTransactions => "table_has_active_transactions",

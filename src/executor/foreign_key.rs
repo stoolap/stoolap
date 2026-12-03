@@ -445,7 +445,10 @@ impl DeletePlan {
         let column = key_position(&schema, fk)?;
         let cascade = fk.on_delete == ForeignKeyAction::Cascade;
         let keys = cascade.then(|| find_referencing_fks(engine, &reached.table));
-        if keys.as_ref().is_some_and(|keys| keys.is_empty()) {
+        // A read-only table's rows are found first: a key none of them holds
+        // removes nothing, and the delete is not refused for it
+        let unread = !engine.table_is_restricted(&reached.table);
+        if unread && keys.as_ref().is_some_and(|keys| keys.is_empty()) {
             for value in &values {
                 deadline.charge(DeadlineSite::ForeignKey, 1)?;
                 check_children_seen(engine, txn_id, &reached.table, fk, value, deadline)?;
