@@ -1211,7 +1211,7 @@ impl MVCCTable {
                     }
                     continue;
                 };
-                if matches!(how, Read::Range | Read::LikePrefix) != ranged {
+                if matches!(how, Read::Range | Read::LikePrefix { .. }) != ranged {
                     continue;
                 }
                 let cap = if ranged { fewest } else { usize::MAX };
@@ -1280,7 +1280,7 @@ impl MVCCTable {
                 }
                 Some(row_ids)
             }
-            Read::LikePrefix => {
+            Read::LikePrefix { .. } => {
                 let prefix = scope.iter().find_map(|c| match c.get_like_prefix_info() {
                     Some((name, prefix, false)) if named(name) => Some(prefix),
                     _ => None,
@@ -1473,7 +1473,7 @@ fn count_column(
             (None, None) => None,
             (lower, upper) => index.count_capped(bound(lower), bound(upper), max),
         },
-        Read::LikePrefix => None,
+        Read::LikePrefix { .. } => None,
     }
 }
 

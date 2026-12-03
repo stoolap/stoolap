@@ -899,7 +899,10 @@ impl IndexTerm for Expression {
                     _ => false,
                 };
                 match column(&like.left).filter(|_| prefixed) {
-                    Some(column) => Term::LikePrefix { column },
+                    Some(column) => Term::LikePrefix {
+                        column,
+                        per_run: matches!(like.pattern.as_ref(), Expression::Parameter(_)),
+                    },
                     None => Term::Other,
                 }
             }

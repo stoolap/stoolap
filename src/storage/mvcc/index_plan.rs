@@ -45,9 +45,11 @@ pub enum Term<'a> {
     In {
         column: &'a str,
     },
-    /// `column LIKE pattern`, its pattern a prefix or bound per run
+    /// `column LIKE pattern`, its pattern a prefix or, when `per_run`, a
+    /// parameter whose bound pattern may have none
     LikePrefix {
         column: &'a str,
+        per_run: bool,
     },
     Other,
 }
@@ -88,7 +90,10 @@ impl<'e> IndexTerm for dyn Expression + 'e {
             Some((column, prefix, false))
                 if crate::core::pattern::Pattern::prefix_range_end(&prefix).is_some() =>
             {
-                Term::LikePrefix { column }
+                Term::LikePrefix {
+                    column,
+                    per_run: false,
+                }
             }
             _ => Term::Other,
         }
@@ -107,7 +112,11 @@ impl<'e> IndexTerm for dyn Expression + 'e {
 pub enum Read {
     Equal,
     In,
-    LikePrefix,
+    /// The LIKE pattern's prefix; read only for a bound pattern that has
+    /// one when `per_run`, a scan taking the rows otherwise
+    LikePrefix {
+        per_run: bool,
+    },
     Range,
 }
 
@@ -177,7 +186,9 @@ impl IndexPlan {
                 match read {
                     Read::Equal => "=",
                     Read::In => "IN",
-                    Read::LikePrefix => "LIKE prefix",
+                    Read::LikePrefix { per_run: false } => "LIKE prefix",
+                    Read::LikePrefix { per_run: true } =>
+                        "LIKE prefix, if the bound pattern has one",
                     Read::Range => "range",
                 }
             )),
@@ -243,7 +254,8 @@ struct Asked<'a> {
     lower: bool,
     upper: bool,
     listed: bool,
-    prefixed: bool,
+    /// A LIKE prefix, `Some(true)` when each one is a parameter's
+    prefixed: Option<bool>,
 }
 
 /// The indexes that find the rows of `where_` on a table of `schema`, None
@@ -292,7 +304,7 @@ fn decide_scope<T: IndexTerm + ?Sized>(
         let term = conjunct.term(schema);
         let (column, operator) = match term {
             Term::Compare { column, operator } => (column, Some(operator)),
-            Term::Between { column } | Term::In { column } | Term::LikePrefix { column } => {
+            Term::Between { column } | Term::In { column } | Term::LikePrefix { column, .. } => {
                 (column, None)
             }
             Term::Or => {
@@ -313,7 +325,7 @@ fn decide_scope<T: IndexTerm + ?Sized>(
                     lower: false,
                     upper: false,
                     listed: false,
-                    prefixed: false,
+                    prefixed: None,
                 });
                 asked.len() - 1
             }
@@ -325,7 +337,9 @@ fn decide_scope<T: IndexTerm + ?Sized>(
             (_, Some(Operator::Lt | Operator::Lte)) => a.upper = true,
             (Term::Between { .. }, _) => (a.lower, a.upper) = (true, true),
             (Term::In { .. }, _) => a.listed = true,
-            (Term::LikePrefix { .. }, _) => a.prefixed = true,
+            (Term::LikePrefix { per_run, .. }, _) => {
+                a.prefixed = Some(a.prefixed.unwrap_or(true) && per_run)
+            }
             _ => {}
         }
     }
@@ -363,8 +377,11 @@ fn decide_scope<T: IndexTerm + ?Sized>(
             Read::Equal
         } else if a.listed {
             Read::In
-        } else if a.prefixed && index.data_types() == [DataType::Text] {
-            Read::LikePrefix
+        } else if let Some(per_run) = a
+            .prefixed
+            .filter(|_| index.data_types() == [DataType::Text])
+        {
+            Read::LikePrefix { per_run }
         } else if (a.lower || a.upper)
             && !matches!(index.index_type(), IndexType::Hash | IndexType::Bitmap)
         {
@@ -422,9 +439,9 @@ pub fn excludes_null<T: IndexTerm + ?Sized>(where_: &T, schema: &Schema, column:
             column: c,
             operator,
         } => operator != Operator::IsNull && eq_names(c, column),
-        Term::Between { column: c } | Term::In { column: c } | Term::LikePrefix { column: c } => {
-            eq_names(c, column)
-        }
+        Term::Between { column: c }
+        | Term::In { column: c }
+        | Term::LikePrefix { column: c, .. } => eq_names(c, column),
         Term::And | Term::Or | Term::Other => false,
     })
 }

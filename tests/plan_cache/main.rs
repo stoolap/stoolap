@@ -23,6 +23,7 @@ mod explain_plan_test;
 mod explain_test;
 mod expression_pushdown_test;
 mod filter_pushdown_test;
+mod like_param_explain_test;
 mod parallel_execution_tests;
 mod parallel_regexp_test;
 mod plan_lock_reentry_test;

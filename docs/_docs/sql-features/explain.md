@@ -114,7 +114,7 @@ Update users SET email = 'new@example.com'
     PkKey
 ```
 
-Any other UPDATE or DELETE shows the rows it reads as a SELECT of its WHERE shows them: a primary key range or IN list, or an index, under an `IndexScan` line, else a `SeqScan`. A parameter counts as the value it is bound to, as in a run, except a LIKE pattern: `name LIKE $1` shows the index's prefix read even when the bound pattern starts with `%`, which the run reads by a scan; the `Paths:` line of EXPLAIN ANALYZE shows the read the run took. A WHERE whose subquery gives the keys shows `Scan` and `read chosen per run, over its sets`, as a SELECT does: each run picks its read once the subquery's rows are known. Every row it reads is judged by the whole WHERE, sealed rows included:
+Any other UPDATE or DELETE shows the rows it reads as a SELECT of its WHERE shows them: a primary key range or IN list, or an index, under an `IndexScan` line, else a `SeqScan`. A parameter counts as the value it is bound to, as in a run, except a LIKE pattern: `name LIKE $1` shows `LIKE prefix, if the bound pattern has one`, since a run whose pattern starts with `%` reads by a scan; the `Paths:` line of EXPLAIN ANALYZE shows the read the run took. A WHERE whose subquery gives the keys shows `Scan` and `read chosen per run, over its sets`, as a SELECT does: each run picks its read once the subquery's rows are known. Every row it reads is judged by the whole WHERE, sealed rows included:
 
 ```sql
 EXPLAIN UPDATE users SET name = 'x' WHERE email = 'a';
@@ -830,7 +830,7 @@ For a planned single-table SELECT:
 | PkGet | Reads the one row the primary key names |
 | UniqueGet | Reads the one row a unique index of one column names for its equality |
 | IndexScan | Reads the rows the indexes under it name, each judged by the condition after the table name |
-| Index | One index and what it reads: an equality (`=`), an `IN` list, a `LIKE prefix` or a `range` |
+| Index | One index and what it reads: an equality (`=`), an `IN` list, a `LIKE prefix` or a `range`. For a LIKE whose pattern is a parameter, `LIKE prefix, if the bound pattern has one`: a run whose pattern has no prefix scans instead |
 | CompositeIndex | A multi-column index: equalities on its leading columns, a range on the next one |
 | PkKey, PkKeys | Rows a primary key equality or IN list names, inside an IndexScan |
 | Intersect, Union | The rows every index under it names, read from the index holding the fewest rows, or the rows any of them names |
