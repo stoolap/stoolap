@@ -373,18 +373,17 @@ fn decide_scope<T: IndexTerm + ?Sized>(
             continue;
         };
         let truth = index.data_types() == [DataType::Boolean];
+        let ranges = !matches!(index.index_type(), IndexType::Hash | IndexType::Bitmap);
         let read = if a.equal && !truth {
             Read::Equal
         } else if a.listed {
             Read::In
         } else if let Some(per_run) = a
             .prefixed
-            .filter(|_| index.data_types() == [DataType::Text])
+            .filter(|_| ranges && index.data_types() == [DataType::Text])
         {
             Read::LikePrefix { per_run }
-        } else if (a.lower || a.upper)
-            && !matches!(index.index_type(), IndexType::Hash | IndexType::Bitmap)
-        {
+        } else if (a.lower || a.upper) && ranges {
             Read::Range
         } else {
             continue;
