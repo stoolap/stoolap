@@ -69,7 +69,7 @@ impl ComputedConditionExpr {
     }
 
     /// The answer for `row`: None when it is UNKNOWN
-    fn answer(&self, row: &Row) -> Result<Option<bool>> {
+    pub(crate) fn truth(&self, row: &Row) -> Result<Option<bool>> {
         let Some(indices) = &self.indices else {
             return Err(Error::internal(
                 "computed condition read before its columns",
@@ -84,11 +84,11 @@ impl ComputedConditionExpr {
 
 impl Expression for ComputedConditionExpr {
     fn evaluate(&self, row: &Row) -> Result<bool> {
-        Ok(self.answer(row)?.unwrap_or(false))
+        Ok(self.truth(row)?.unwrap_or(false))
     }
 
     fn evaluate_fast(&self, row: &Row) -> bool {
-        self.answer(row).ok().flatten().unwrap_or(false)
+        self.truth(row).ok().flatten().unwrap_or(false)
     }
 
     fn can_fail(&self) -> bool {
@@ -133,7 +133,7 @@ impl Expression for ComputedConditionExpr {
     }
 
     fn is_unknown_due_to_null(&self, row: &Row) -> bool {
-        matches!(self.answer(row), Ok(None))
+        matches!(self.truth(row), Ok(None))
     }
 
     fn as_any(&self) -> &dyn Any {

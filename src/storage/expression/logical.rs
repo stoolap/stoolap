@@ -41,14 +41,25 @@ fn child_answer(expr: &dyn Expression, row: &Row) -> Result<bool> {
 pub struct AndExpr {
     /// Child expressions
     expressions: Vec<Box<dyn Expression>>,
+    /// The place of the first computed condition, past which an UNKNOWN
+    /// child does not end the AND; the children's count when none is
+    computed_from: usize,
     /// Whether schema preparation has been done
     is_prepared: bool,
+}
+
+/// The place of the first computed condition among `expressions`
+fn computed_from(expressions: &[Box<dyn Expression>]) -> usize {
+    (expressions.iter())
+        .position(|expr| expr.computed_condition().is_some())
+        .unwrap_or(expressions.len())
 }
 
 impl AndExpr {
     /// Create a new AND expression from a list of expressions
     pub fn new(expressions: Vec<Box<dyn Expression>>) -> Self {
         Self {
+            computed_from: computed_from(&expressions),
             expressions,
             is_prepared: false,
         }
@@ -57,6 +68,7 @@ impl AndExpr {
     /// Add an expression to the AND
     pub fn push(&mut self, expr: Box<dyn Expression>) {
         self.expressions.push(expr);
+        self.computed_from = computed_from(&self.expressions);
         self.is_prepared = false;
     }
 
@@ -81,12 +93,29 @@ impl AndExpr {
 
 impl Expression for AndExpr {
     fn evaluate(&self, row: &Row) -> Result<bool> {
-        for expr in &self.expressions {
+        let (plain, computed) = self.expressions.split_at(self.computed_from);
+        for expr in plain {
             if !child_answer(expr.as_ref(), row)? {
                 return Ok(false); // Short-circuit on first false
             }
         }
-        Ok(true) // All expressions were true
+        // Only FALSE ends the AND, as the statement's does: past an UNKNOWN
+        // computed condition the conditions after it still run, and fail
+        let mut unknown = false;
+        for expr in computed {
+            match expr.computed_condition() {
+                Some(condition) => match condition.truth(row)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(false),
+                    None => unknown = true,
+                },
+                // Another child ends it at UNKNOWN too, as the statement's
+                // scan drops a row its pushed comparison does not pass
+                None if !child_answer(expr.as_ref(), row)? => return Ok(false),
+                None => {}
+            }
+        }
+        Ok(!unknown)
     }
 
     fn can_fail(&self) -> bool {

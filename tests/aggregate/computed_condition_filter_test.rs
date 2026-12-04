@@ -510,3 +510,75 @@ fn a_failing_row_fails_the_statement_with_the_error_its_read_meets_first() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+const UNKNOWN: oracle::Answers = answers!("computed_condition_filter_unknown");
+
+/// Only FALSE ends an AND: a computed condition that is UNKNOWN for a row
+/// leaves the conditions after it to run, and their error fails the
+/// statement, in the hot rows, the volumes and the side file's walk
+#[test]
+fn an_unknown_computed_condition_leaves_the_conditions_after_it_to_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let max = "9223372036854775807";
+    let mut wrong = Vec::new();
+    for context in ["memory", "sealed", "mixed", "walked"] {
+        let db = match context {
+            "memory" => Database::open("memory://computed_unknown").unwrap(),
+            _ => file(&dir, &format!("unknown_{context}")),
+        };
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, x INTEGER)",
+            (),
+        )
+        .unwrap();
+        // Row 1 holds a NULL a and a b whose double overflows
+        let failing = format!("(1, NULL, {max}, 1)");
+        match context {
+            "memory" | "sealed" => {
+                db.execute(&format!("INSERT INTO t VALUES {failing}, (2, 5, 1, 2)"), ())
+                    .unwrap();
+            }
+            "mixed" => {
+                db.execute("INSERT INTO t VALUES (2, 5, 1, 2)", ()).unwrap();
+                db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+                db.execute(&format!("INSERT INTO t VALUES {failing}"), ())
+                    .unwrap();
+            }
+            _ => {
+                db.execute("CREATE INDEX t_x ON t (x)", ()).unwrap();
+                db.execute(
+                    "INSERT INTO t SELECT value, 5, 1, value FROM generate_series(2, 300000)",
+                    (),
+                )
+                .unwrap();
+                db.execute(&format!("INSERT INTO t VALUES {failing}"), ())
+                    .unwrap();
+            }
+        }
+        if context == "sealed" || context == "walked" {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        for sql in [
+            "SELECT COUNT(*) FROM t WHERE x = 1 AND a * 2 > 0 AND b * 2 > 0",
+            "SELECT x, COUNT(*) FROM t WHERE x = 1 AND a * 2 > 0 AND b * 2 > 0 GROUP BY x",
+            "SELECT COUNT(*) FROM t WHERE x >= 1 AND a * 2 > 0 AND b * 2 > 0",
+            "SELECT COUNT(*) FROM t WHERE x >= 1 AND b * 2 > 0 AND a * 2 > 0",
+            // FALSE past the UNKNOWN ends the AND before the overflow
+            "SELECT COUNT(*) FROM t WHERE x >= 1 AND a * 2 > 0 AND x * 2 < 0 AND b * 2 > 0",
+            // A comparison of a column with a value ends it at UNKNOWN
+            "SELECT COUNT(*) FROM t WHERE x >= 1 AND a > 0 AND b * 2 > 0",
+            // So does a comparison of two columns, before or after an
+            // UNKNOWN computed condition
+            "SELECT COUNT(*) FROM t WHERE x >= 1 AND a > id AND b * 2 > 0",
+            "SELECT COUNT(*) FROM t WHERE x >= 1 AND a * 2 > 0 AND a > id AND b * 2 > 0",
+        ] {
+            let (got, _) = run(&db, sql);
+            let confirm = || run(&db, &format!("{sql} AND RANDOM() >= 0")).0;
+            let key = format!("{context}: {sql}");
+            if let Some(error) = oracle::check_confirmed(&UNKNOWN, &key, &got, confirm) {
+                wrong.push(error);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

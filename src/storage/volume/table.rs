@@ -9502,7 +9502,8 @@ impl Table for SegmentedTable {
             }
             // Whether row `i` passes every computed condition, its cells read
             // into `values`; a condition's error is kept in `part` and the
-            // row does not pass
+            // row does not pass. Only FALSE ends the AND, as the statement's
+            // does: past an UNKNOWN the conditions after it still run
             #[inline(never)]
             fn computed_pass(
                 vol: &FrozenVolume,
@@ -9511,6 +9512,7 @@ impl Table for SegmentedTable {
                 values: &mut Vec<Value>,
                 part: &mut GroupedAggregates,
             ) -> std::io::Result<bool> {
+                let mut unknown = false;
                 for each in computed {
                     values.clear();
                     for cell in &each.cells {
@@ -9521,14 +9523,15 @@ impl Table for SegmentedTable {
                     }
                     match each.condition.answer_cells(values.iter()) {
                         Ok(Some(true)) => {}
-                        Ok(_) => return Ok(false),
+                        Ok(Some(false)) => return Ok(false),
+                        Ok(None) => unknown = true,
                         Err(error) => {
                             part.fail(error);
                             return Ok(false);
                         }
                     }
                 }
-                Ok(true)
+                Ok(!unknown)
             }
             // Whether row `i` passes every comparison of two columns, as
             // `sql_compare_op` answers their values
@@ -10181,7 +10184,9 @@ impl Table for SegmentedTable {
                                 all_pass = crate::core::predicate::sql_compare_op(&left, pair.op, &right)
                                     == Some(true);
                             }
-                            // A computed condition, its cells read from their row groups
+                            // A computed condition, its cells read from their row
+                            // groups; past an UNKNOWN the conditions after it run
+                            let mut unknown = false;
                             for (each, held) in computed.iter().zip(computed_held.iter_mut()) {
                                 if !all_pass {
                                     break;
@@ -10197,6 +10202,7 @@ impl Table for SegmentedTable {
                                     });
                                 }
                                 match each.condition.answer_cells(values.iter()) {
+                                    Ok(None) => unknown = true,
                                     Ok(answer) => all_pass = answer == Some(true),
                                     Err(error) => {
                                         part.fail(error);
@@ -10204,7 +10210,7 @@ impl Table for SegmentedTable {
                                     }
                                 }
                             }
-                            if !all_pass {
+                            if !all_pass || unknown {
                                 continue;
                             }
                             if calls.is_none() {
