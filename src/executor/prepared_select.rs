@@ -4923,6 +4923,10 @@ struct BlockOrder {
     distinct: Vec<SharedProgram>,
     limit: Option<SharedProgram>,
     offset: Option<SharedProgram>,
+    /// The table column that is the one key, as it stands: a call whose
+    /// pushed conditions are its whole WHERE reads its first rows in that
+    /// column's order from the table's top-k read, as the statement does
+    column: Option<usize>,
 }
 
 impl BlockOrder {
@@ -5107,7 +5111,13 @@ impl PreparedSubquery {
             }
             _ if self.point.is_some() => "the row its key names".to_string(),
             (_, []) => "a scan".to_string(),
-            _ => "its pushed conditions".to_string(),
+            _ => match self.order.as_deref().and_then(|order| order.column) {
+                Some(at) if self.pushed_whole => format!(
+                    "its pushed conditions, the first rows by {} where the table reads them in that order",
+                    column(at)
+                ),
+                _ => "its pushed conditions".to_string(),
+            },
         };
         let keyed = kept
             .keyed
@@ -7639,6 +7649,12 @@ impl Builder<'_> {
                         .collect::<Result<Vec<_>>>()?,
                     limit: count(&sq.limit)?,
                     offset: count(&sq.offset)?,
+                    column: match (order_keys.as_slice(), &distinct_keys[..]) {
+                        ([(key, ..)], []) if table.is_some() && source.is_none() => {
+                            key.as_ref().or(projection).and_then(bound_column)
+                        }
+                        _ => None,
+                    },
                 }))
             }
             false => None,
@@ -15806,6 +15822,47 @@ impl<'a> PreparedRunner<'a> {
         self.scan(index, expr)
     }
 
+    /// The first `keep` rows of block `index` in the order of its one key,
+    /// from the table's top-k read under the call's bound pushdown, which is
+    /// its whole WHERE; None when the key is no column, the call's candidates
+    /// were counted already, or the table cannot read them in that order
+    fn top_rows(&self, index: usize, order: &BlockOrder, keep: usize) -> Result<Option<RowVec>> {
+        let (Some(column), [(_, ascending, nulls)]) = (order.column, order.keys.as_slice()) else {
+            return Ok(None);
+        };
+        if keep == usize::MAX || self.blocks[index].counted.get() {
+            return Ok(None);
+        }
+        let sq = &self.prepared.subqueries[index];
+        let table = self.tables[index].as_ref().and_then(BlockInput::table);
+        let bound = self.blocks[index].bound.borrow();
+        let (Some(table), Some(expr), Some(read)) = (
+            table,
+            bound.as_ref().map(BoundPushdown::expr),
+            sq.schema.columns.get(column),
+        ) else {
+            return Ok(None);
+        };
+        let walk = table.top_k_walk(expr, &read.name);
+        let rows = table.scan_top_k(
+            walk.as_ref(),
+            Some(expr),
+            &read.name,
+            *ascending,
+            crate::core::value::nulls_first(*ascending, *nulls),
+            keep,
+            0,
+            None,
+            self.ctx.deadline_of_call(),
+        )?;
+        // A read whose last charge read no clock is checked once more
+        self.ctx.check_deadline()?;
+        if rows.is_some() {
+            super::result::OrderLimitPath::PreparedBlockTopK.taken();
+        }
+        Ok(rows)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         executor: &'a Executor,
@@ -17905,13 +17962,19 @@ impl PreparedRunner<'_> {
             keep = keep.min(offset.saturating_add(1));
         }
         let pushed = slots_failed.is_empty() && self.bind_pushdown(index, &params);
-        let mut scanner = if pushed {
-            let bound = self.blocks[index].bound.borrow();
-            self.point_or_scan(index, bound.as_ref().map(BoundPushdown::expr))?
-        } else {
-            self.scan(index, None)?
-        };
         let decided = pushed && sq.pushed_whole;
+        let top = match decided {
+            true => self.top_rows(index, order, keep)?,
+            false => None,
+        };
+        let mut scanner = match top {
+            Some(rows) => self.widened_block(index, Box::new(PointRows { rows, at: None })),
+            None if pushed => {
+                let bound = self.blocks[index].bound.borrow();
+                self.point_or_scan(index, bound.as_ref().map(BoundPushdown::expr))?
+            }
+            None => self.scan(index, None)?,
+        };
         let (mut kept, mut all) = (Vec::new(), Vec::new());
         // The worst row held on top, which a better one replaces
         let mut held = std::collections::BinaryHeap::new();

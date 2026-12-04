@@ -309,6 +309,27 @@ const CASES: &[Case] = &[
          LIMIT 1 + 0 OFFSET 1) AS y FROM t ORDER BY t.id",
         None,
     ),
+    // A call whose pushed conditions are its whole WHERE reads its first
+    // rows by the one key from the table, NULL keys and a NULL outer value
+    // among them
+    case(
+        "memory",
+        "prepared_block_top_k",
+        "SELECT t.id, (SELECT x FROM w WHERE w.k = t.a ORDER BY x DESC LIMIT 1 OFFSET 1) \
+         AS y FROM t ORDER BY t.id",
+        "SELECT t.id, (SELECT x FROM w WHERE w.k = t.a ORDER BY x + 0 DESC \
+         LIMIT 1 OFFSET 1) AS y FROM t ORDER BY t.id",
+        None,
+    ),
+    case(
+        "sealed",
+        "prepared_block_top_k",
+        "SELECT t.id, (SELECT w.id FROM w WHERE w.k = t.a ORDER BY x NULLS FIRST LIMIT 1) \
+         AS y FROM t ORDER BY t.id",
+        "SELECT t.id, (SELECT w.id FROM w WHERE w.k = t.a ORDER BY x + 0 NULLS FIRST \
+         LIMIT 1) AS y FROM t ORDER BY t.id",
+        None,
+    ),
 ];
 
 fn setup(db: &Database) {
@@ -324,6 +345,10 @@ fn setup(db: &Database) {
         "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
         "INSERT INTO u SELECT value, value % 17, (value * 13) % 97 FROM generate_series(1, 100)",
         "CREATE INDEX u_k ON u (k)",
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+        "INSERT INTO w SELECT value, value % 17, CASE WHEN value % 13 = 0 THEN NULL \
+         ELSE value * 7 END FROM generate_series(1, 200)",
+        "CREATE INDEX w_kx ON w (k, x)",
         "CREATE TABLE docs (id INTEGER PRIMARY KEY, v VECTOR(3))",
         "CREATE TABLE near (id INTEGER PRIMARY KEY, v VECTOR(3))",
         "CREATE INDEX near_v ON near (v) USING HNSW",
