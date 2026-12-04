@@ -8276,7 +8276,11 @@ impl Table for SegmentedTable {
             let sealed_copies_checked = hot_top.is_some();
             let hot_rows = match hot_top {
                 Some(rows) => rows,
-                None if walked_only => return Ok(Some(None)),
+                // Hot rows no walk reads would be read whole; none, the volumes answer
+                None if walked_only => match self.hot.fast_row_count()? {
+                    Some(0) => RowVec::new(),
+                    _ => return Ok(Some(None)),
+                },
                 None => self
                     .hot
                     .collect_access_rows(ScanAccess::Seq, where_expr, deadline)?,

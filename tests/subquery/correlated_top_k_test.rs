@@ -119,9 +119,21 @@ fn took_top_k(tx: &mut Transaction, sql: &str) -> bool {
     order_limit_paths_taken().contains(&"prepared_block_top_k")
 }
 
-/// Hot rows beside sealed ones are read by the top-k read only where an
-/// index walks them in order and the transaction wrote none: else every
-/// call would read every hot row, and the block reads by its index
+/// Each outer row's id and its call's value, by `sql`
+#[cfg(feature = "test-failpoints")]
+fn pairs(tx: &mut Transaction, sql: &str) -> Vec<(i64, i64)> {
+    let rows = tx.query(sql, ()).unwrap();
+    rows.map(|row| {
+        let row = row.unwrap();
+        (row.get(0).unwrap(), row.get(1).unwrap())
+    })
+    .collect()
+}
+
+/// The top-k read takes sealed rows beside hot ones only where an index
+/// walks the hot rows in order and the transaction wrote none, else every
+/// call would read every hot row; with no hot row left, the volumes answer
+/// whatever the index
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
@@ -133,17 +145,14 @@ fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
         "CREATE INDEX ek_k ON ek (k)",
         "INSERT INTO ek SELECT value, 'k' || CAST(value % 10 AS TEXT), value \
          FROM generate_series(0, 999)",
-        "PRAGMA CHECKPOINT",
-        "INSERT INTO ek SELECT value, 'k' || CAST(value % 10 AS TEXT), value \
-         FROM generate_series(1000, 1999)",
-        "INSERT INTO ev VALUES (4000, 'k7', TIMESTAMP '2029-01-01 00:00:00', 1.5)",
         "CREATE TABLE ef (id INTEGER PRIMARY KEY, k TEXT NOT NULL, v FLOAT NOT NULL)",
         "CREATE INDEX ef_kv ON ef (k, v)",
         "INSERT INTO ef SELECT value, 'k' || CAST(value % 10 AS TEXT), value * 0.5 \
          FROM generate_series(0, 999)",
+        // Even ids only, so a hot row can fall inside a range
+        "CREATE TABLE ez (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+        "INSERT INTO ez SELECT value * 2, value * 20 FROM generate_series(0, 499)",
         "PRAGMA CHECKPOINT",
-        "INSERT INTO ef SELECT value, 'k' || CAST(value % 10 AS TEXT), value * 0.5 \
-         FROM generate_series(1000, 1999)",
     ] {
         db.execute(sql, ()).unwrap();
     }
@@ -153,28 +162,62 @@ fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
     let by_float = "SELECT q.k, (SELECT e.id FROM ef e WHERE e.k = q.k ORDER BY e.v DESC LIMIT 1) \
                     FROM keys q ORDER BY q.id";
     // A primary key range, whose index has no ordered walk
-    let by_range = "SELECT q.k, (SELECT e.id FROM ek e WHERE e.id >= q.id * 300 \
-                    AND e.id <= q.id * 300 + 400 ORDER BY e.id DESC LIMIT 1) FROM keys q ORDER BY q.id";
+    let by_range = "SELECT q.id, (SELECT e.v FROM ez e WHERE e.id >= q.id * 100 \
+                    AND e.id <= q.id * 100 + 51 ORDER BY e.id DESC LIMIT 1) FROM keys q ORDER BY q.id";
     // A NULL key the index cannot walk
     let by_null = "SELECT q.k, (SELECT e.v FROM ev e WHERE e.k = q.k ORDER BY e.ts DESC LIMIT 1) \
                    FROM keys q WHERE q.k IS NULL";
-    let mut tx = db.begin().unwrap();
     let mut wrong = Vec::new();
-    for (sql, expected) in [
+    let mut check = |tx: &mut Transaction, context: &str, cases: &[(&str, bool)]| {
+        for &(sql, expected) in cases {
+            if took_top_k(tx, sql) != expected {
+                wrong.push(format!("{context}: {sql}: top-k read {}", !expected));
+            }
+        }
+    };
+
+    // Every row sealed: the volumes answer, the range's last even id each
+    let mut tx = db.begin().unwrap();
+    let sealed: Vec<(i64, i64)> = (1..=6).map(|q| (q, (q * 100 + 50) * 10)).collect();
+    assert_eq!(pairs(&mut tx, by_range), sealed, "{by_range}");
+    let all = [
+        (TOP, true),
+        (by_k, true),
+        (by_float, true),
+        (by_range, true),
+    ];
+    check(&mut tx, "sealed", &all);
+    tx.rollback().unwrap();
+
+    // Hot rows beside them, one inside the first range
+    for sql in [
+        "INSERT INTO ek SELECT value, 'k' || CAST(value % 10 AS TEXT), value \
+         FROM generate_series(1000, 1999)",
+        "INSERT INTO ef SELECT value, 'k' || CAST(value % 10 AS TEXT), value * 0.5 \
+         FROM generate_series(1000, 1999)",
+        "INSERT INTO ev VALUES (4000, 'k7', TIMESTAMP '2029-01-01 00:00:00', 1.5)",
+        "INSERT INTO ez VALUES (151, 9999)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let mut tx = db.begin().unwrap();
+    let mut mixed = sealed.clone();
+    mixed[0].1 = 9999;
+    assert_eq!(
+        pairs(&mut tx, by_range),
+        mixed,
+        "{by_range} beside a hot row"
+    );
+    let hot = [
         (TOP, true),
         (by_k, false),
         (by_float, false),
         (by_null, false),
         (by_range, false),
-    ] {
-        if took_top_k(&mut tx, sql) != expected {
-            wrong.push(format!("{sql}: top-k read {}", !expected));
-        }
-    }
+    ];
+    check(&mut tx, "sealed and hot", &hot);
     tx.execute("DELETE FROM ev WHERE id = 3", ()).unwrap();
-    if took_top_k(&mut tx, TOP) {
-        wrong.push(format!("{TOP} after a write: top-k read"));
-    }
+    check(&mut tx, "after a write", &[(TOP, false)]);
     tx.rollback().unwrap();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

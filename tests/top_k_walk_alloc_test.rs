@@ -130,3 +130,58 @@ fn a_top_k_read_through_an_index_walk_allocates_a_bounded_count_per_call() {
         "(layout, allocations per call, per statement): {costs:?}, bounds {bounds:?}"
     );
 }
+
+/// A call whose hot rows no walk reads costs no index plan: a FLOAT key's,
+/// and one in a transaction that wrote to the table
+#[cfg(not(feature = "test-filedb"))]
+#[test]
+fn a_call_the_top_k_read_cannot_take_plans_no_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
+    setup(&db, true);
+    for sql in [
+        "CREATE TABLE f (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, x FLOAT NOT NULL)",
+        "CREATE INDEX f_kx ON f (k, x)",
+        "INSERT INTO f SELECT value, value % 50, value * 0.5 FROM generate_series(0, 4999)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO f SELECT value, value % 50, value * 0.5 FROM generate_series(5000, 5999)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = |table: &str, order: &str, outer: usize| {
+        format!(
+            "SELECT q.id, (SELECT t.id FROM {table} t WHERE t.k = q.k ORDER BY t.{order} DESC \
+             LIMIT 1) FROM q WHERE q.id <= {outer}"
+        )
+    };
+    let float = (per_run(&db, &sql("f", "x", 20)) - per_run(&db, &sql("f", "x", 10))) / 10;
+
+    let mut tx = db.begin().unwrap();
+    tx.execute("DELETE FROM e WHERE id = 1", ()).unwrap();
+    // Run as written each time: its parse and plan cost the same at 10 and 20
+    let mut written = |outer: usize| {
+        let statement = sql("e", "ts", outer);
+        let mut run = || {
+            for row in tx.query(&statement, ()).unwrap() {
+                row.unwrap();
+            }
+        };
+        run();
+        let before = ALLOCATIONS.with(Cell::get);
+        for _ in 0..RUNS {
+            run();
+        }
+        (ALLOCATIONS.with(Cell::get) - before) / RUNS
+    };
+    let local = (written(20) - written(10)) / 10;
+    tx.rollback().unwrap();
+
+    // As counted: planning the walk anyway added four allocations to each
+    // FLOAT key's call and two to each call after a write
+    let (float_bound, local_bound) = (126, 159);
+    assert!(
+        float <= float_bound && local <= local_bound,
+        "allocations per call, FLOAT key {float}, after a write {local}; bounds \
+         {float_bound}, {local_bound}"
+    );
+}
