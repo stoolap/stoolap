@@ -59,7 +59,12 @@ impl ComputedConditionExpr {
         &self,
         cells: impl IntoIterator<Item = &'c Value>,
     ) -> Result<Option<bool>> {
-        let value = RUN.with(|run| run.borrow_mut().evaluate_cells(&self.program, cells))?;
+        // A program calling a function that runs a condition again on this
+        // thread gets a fresh run
+        let value = RUN.with(|run| match run.try_borrow_mut() {
+            Ok(mut run) => run.evaluate_cells(&self.program, cells),
+            Err(_) => ArgumentRun::default().evaluate_cells(&self.program, cells),
+        })?;
         Ok(condition_truth(&value)?)
     }
 
@@ -133,5 +138,40 @@ impl Expression for ComputedConditionExpr {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{DataType, SchemaBuilder};
+    use crate::parser::ast::Statement;
+
+    /// A condition asked while this thread's run is taken, as by a function
+    /// its program calls, answers with a fresh run
+    #[test]
+    fn a_condition_asked_inside_another_s_run_answers() {
+        let schema = SchemaBuilder::new("t")
+            .add_primary_key("id", DataType::Integer)
+            .add("a", DataType::Integer)
+            .add("b", DataType::Integer)
+            .build();
+        let Ok(mut statements) = crate::parser::parse_sql("SELECT 1 FROM t WHERE a * b > 6") else {
+            panic!("parses");
+        };
+        let Some(Statement::Select(select)) = statements.pop() else {
+            panic!("a SELECT");
+        };
+        let filter = select.where_clause.expect("a WHERE");
+        let (pushed, _) =
+            crate::executor::pushdown::try_pushdown_computed(&filter, &schema, None, None);
+        let pushed = pushed.expect("pushed");
+        let condition = pushed.computed_condition().expect("computed");
+        let cells = [Value::integer(2), Value::integer(4)];
+        let answer = RUN.with(|run| {
+            let _taken = run.borrow_mut();
+            condition.answer_cells(&cells)
+        });
+        assert_eq!(answer.ok(), Some(Some(true)));
     }
 }
