@@ -73,6 +73,13 @@ const CASES: &[(&str, &str, &str)] = &[
         "SELECT a FROM n WHERE a IN (SELECT i.a FROM k i WHERE i.id = n.a * 10)",
         "SELECT a FROM n WHERE a IN (SELECT i.a FROM k i WHERE i.id + 0 = n.a * 10)",
     ),
+    // An ordered call with a LIMIT reads its one row by the key, not by the
+    // top-k read over every hot row
+    (
+        "block_point_rows",
+        "SELECT o.id, (SELECT i.b FROM h i WHERE i.id = o.id ORDER BY i.a LIMIT 1) AS v FROM h o",
+        "SELECT o.id, (SELECT i.b FROM h i WHERE i.id + 0 = o.id ORDER BY i.a LIMIT 1) AS v FROM h o",
+    ),
     (
         "block_point_value",
         "SELECT o.a, (SELECT i.b FROM k i WHERE i.id = o.id) AS v FROM k o",
@@ -107,6 +114,10 @@ fn open(dsn: &str, sealed: bool) -> Database {
         "CREATE TABLE n (a INTEGER, b TEXT)",
         "CREATE TABLE m (id INTEGER PRIMARY KEY, g INTEGER, b TEXT)",
         "CREATE INDEX mg ON m (g)",
+        "CREATE TABLE h (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)",
+        // Its top-k read could walk this, so the key read is chosen first
+        "CREATE INDEX h_ia ON h (id, a)",
+        "INSERT INTO h VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')",
         "INSERT INTO k VALUES (10, 1, 'x', 100), (20, 2, 'y', 200), (30, 3, 'z', 300)",
         "INSERT INTO n VALUES (1, 'x'), (2, 'y'), (3, 'z')",
         "INSERT INTO m VALUES (1, 1, 'p'), (2, 2, 'q'), (3, 1, 'r'), (4, 1, 's'), (5, 2, 't')",
@@ -115,6 +126,13 @@ fn open(dsn: &str, sealed: bool) -> Database {
     }
     if sealed {
         db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    // Hot rows beside the sealed ones, an updated sealed row among them
+    for sql in [
+        "INSERT INTO h VALUES (4, 40, 'd'), (5, 50, 'e')",
+        "UPDATE h SET b = 'bb' WHERE id = 2",
+    ] {
+        db.execute(sql, ()).unwrap();
     }
     db
 }

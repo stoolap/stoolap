@@ -4436,14 +4436,29 @@ impl Table for MVCCTable {
 
     /// Answered by walking a multi-column index whose leading columns the
     /// WHERE pins with equalities and whose next column is the order column:
-    /// the rows come out in key order and the walk stops at the limit
+    /// the rows come out in key order and the walk stops at the limit. None
+    /// where `scan_top_k` could not walk it: rows this transaction wrote, a
+    /// FLOAT column, or a key the WHERE leaves NULL
     fn top_k_walk(&self, where_expr: &dyn Expression, column_name: &str) -> Option<IndexPlan> {
-        index_plan::top_k_walk(
+        if self.local().has_local_changes() {
+            return None;
+        }
+        let column = self
+            .cached_schema
+            .columns
+            .iter()
+            .find(|c| eq_names(&c.name, column_name))?;
+        if column.data_type == DataType::Float {
+            return None;
+        }
+        let walk = index_plan::top_k_walk(
             &self.version_store,
             &self.cached_schema,
             where_expr,
             column_name,
-        )
+        )?;
+        self.walk_keys(&walk, where_expr)?;
+        Some(walk)
     }
 
     fn scan_top_k(

@@ -11,6 +11,7 @@
 4	1b1d1ac637daf3c4	hot: SELECT id, b FROM m WHERE g = 1
 4	0c23011114032c2b	hot: SELECT o.a, (SELECT i.b FROM k i WHERE i.id = o.id AND i.a > 1) AS v FROM k o
 4	e5c8fa1f65bf783a	hot: SELECT o.a, (SELECT i.b FROM k i WHERE i.id = o.id) AS v FROM k o
+6	9ba33f0531b6da27	hot: SELECT o.id, (SELECT i.b FROM h i WHERE i.id = o.id ORDER BY i.a LIMIT 1) AS v FROM h o
 3	f7b6f208096e7088	sealed: SELECT a FROM k WHERE id IN (10, 30, 40)
 4	aa654ebc2e35087a	sealed: SELECT a FROM n WHERE a IN (SELECT i.a FROM k i WHERE i.id = n.a * 10)
 3	98b6abccf352989b	sealed: SELECT a, _rowid_ FROM k WHERE _rowid_ IN (30, 10)
@@ -24,3 +25,4 @@
 4	1b1d1ac637daf3c4	sealed: SELECT id, b FROM m WHERE g = 1
 4	0c23011114032c2b	sealed: SELECT o.a, (SELECT i.b FROM k i WHERE i.id = o.id AND i.a > 1) AS v FROM k o
 4	e5c8fa1f65bf783a	sealed: SELECT o.a, (SELECT i.b FROM k i WHERE i.id = o.id) AS v FROM k o
+6	9ba33f0531b6da27	sealed: SELECT o.id, (SELECT i.b FROM h i WHERE i.id = o.id ORDER BY i.a LIMIT 1) AS v FROM h o
