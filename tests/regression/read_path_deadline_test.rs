@@ -130,6 +130,10 @@ const CASES: &[(&str, Case)] = &[
         ),
     ),
     (
+        "seg.hide_hot_copies",
+        Stops(Sealed, false, "SELECT DISTINCT k FROM t", StorageRead),
+    ),
+    (
         "seg.max_column",
         Stops(Sealed, false, "SELECT MAX(v) FROM t", StorageAggregate),
     ),
