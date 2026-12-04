@@ -7673,14 +7673,15 @@ impl Table for SegmentedTable {
     fn collect_rows_grouped_by_partition(
         &self,
         column_name: &str,
+        needed: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<Vec<(Value, RowVec)>>> {
         self.newest_across_seals(|generation| {
             let cut = self.read_cut();
             if !self.segment_mgr.has_segments() {
-                let hot = self
-                    .hot
-                    .collect_rows_grouped_by_partition(column_name, deadline)?;
+                let hot =
+                    self.hot
+                        .collect_rows_grouped_by_partition(column_name, None, deadline)?;
                 return Ok((!self.seal_moved(generation)).then_some(hot));
             }
 
@@ -7696,9 +7697,9 @@ impl Table for SegmentedTable {
             // Start from hot grouped data; a hot side that cannot answer,
             // with local writes among others, leaves the whole to the scan
             let mut groups: ValueMap<RowVec> = ValueMap::default();
-            let Some(hot_groups) = self
-                .hot
-                .collect_rows_grouped_by_partition(column_name, deadline)?
+            let Some(hot_groups) =
+                self.hot
+                    .collect_rows_grouped_by_partition(column_name, None, deadline)?
             else {
                 return Ok(Some(None));
             };
@@ -7752,7 +7753,7 @@ impl Table for SegmentedTable {
                     } else {
                         default_val.clone()
                     };
-                    let row = reader.row(i, mapping)?;
+                    let row = reader.row_needed(i, None, mapping, needed)?;
                     groups.entry(val).or_default().push((rid, row));
                 }
             }
@@ -7782,6 +7783,7 @@ impl Table for SegmentedTable {
         nulls_first: bool,
         limit: usize,
         offset: usize,
+        columns_read: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<RowVec>> {
         if let Some(result) = self.unsealed(|hot| {
@@ -7791,6 +7793,7 @@ impl Table for SegmentedTable {
                 nulls_first,
                 limit,
                 offset,
+                None,
                 deadline,
             )
         }) {
@@ -7831,6 +7834,7 @@ impl Table for SegmentedTable {
                 nulls_first,
                 needed,
                 0,
+                None,
                 deadline,
             )? {
                 Some(rows) => rows,
@@ -8036,7 +8040,9 @@ impl Table for SegmentedTable {
                     }
 
                     // Materialize the row
-                    let row = vs.reader.row_with_id(idx, Some(rid), &vs.mapping)?;
+                    let row = vs
+                        .reader
+                        .row_needed(idx, Some(rid), &vs.mapping, columns_read)?;
 
                     if skipped < offset {
                         skipped += 1;
@@ -11721,7 +11727,15 @@ mod tests {
         // not in the order the rows were added
         let first = |ascending: bool| -> Vec<i64> {
             table
-                .collect_rows_ordered_by_index("id", ascending, !ascending, 3, 0, Deadline::NONE)
+                .collect_rows_ordered_by_index(
+                    "id",
+                    ascending,
+                    !ascending,
+                    3,
+                    0,
+                    None,
+                    Deadline::NONE,
+                )
                 .unwrap()
                 .expect("the merge path answers a primary key order")
                 .iter()

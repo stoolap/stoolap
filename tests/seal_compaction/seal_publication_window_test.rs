@@ -252,6 +252,7 @@ fn ordered_pk_rows_inside_a_seal_keep_a_cold_row_updated_before_it() {
                 false,
                 100,
                 0,
+                None,
                 stoolap::executor::Deadline::NONE,
             )
             .unwrap()

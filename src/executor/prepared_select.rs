@@ -9456,8 +9456,13 @@ impl PreparedSelect {
                 // A block reads columns of the row that the WHERE's own
                 // names do not show
                 if blocks.subqueries.is_empty() {
-                    // An aggregate's calls read only the columns it names
-                    let reads = if aggregated { written } else { stmt };
+                    // An aggregate's or a window's calls read only the
+                    // columns the statement as written names
+                    let reads = if aggregated || windowed {
+                        written
+                    } else {
+                        stmt
+                    };
                     where_.needed = needed_columns(
                         reads,
                         reads.where_clause.as_deref(),
@@ -14169,15 +14174,24 @@ impl Executor {
         let widen = prepared.where_.widen;
         let indexed = match prepared.read.and_then(Read::window) {
             Some(read) if !keeps_none && !widen => {
-                self.read_window_rows(read, (stmt, plan, prepared.windows), ctx, table, names)?
+                let read_columns = (names, prepared.where_.needed.as_deref());
+                self.read_window_rows(
+                    read,
+                    (stmt, plan, prepared.windows),
+                    ctx,
+                    table,
+                    read_columns,
+                )?
             }
             _ => None,
         };
         if let Some(rows) = indexed {
             return Ok(rows);
         }
-        // Without a WHERE the table hands over every row at once
-        if prepared.where_.conjuncts == 0 && !widen {
+        // Without a WHERE the table hands over every row at once, unless
+        // its scan leaves the columns the statement does not read out
+        let narrowed = prepared.where_.needed.is_some() && table.narrows_scans();
+        if prepared.where_.conjuncts == 0 && !widen && !narrowed {
             let rows = table.collect_access_rows(ScanAccess::Seq, None, ctx.deadline_of_call())?;
             return Ok(WindowRows::Rows(rows, None, None));
         }
@@ -16414,6 +16428,7 @@ impl<'a> PreparedRunner<'a> {
                     nulls_first,
                     limit,
                     offset,
+                    None,
                     ctx.deadline_of_call(),
                 )?
             }

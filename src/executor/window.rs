@@ -1219,7 +1219,8 @@ impl Executor {
     /// The rows `read` takes of `table`, holding `columns`, for the window
     /// functions of `stmt`, by its `plan` or one made now holding the
     /// programs `held` keeps, or a partition-at-a-time read's whole answer;
-    /// None when the table cannot read them so in this run
+    /// None when the table cannot read them so in this run. A row decoded
+    /// from a volume reads only the columns `needed` marks
     pub(crate) fn read_window_rows(
         &self,
         read: &crate::planner::WindowRead,
@@ -1230,7 +1231,7 @@ impl Executor {
         ),
         ctx: &ExecutionContext,
         table: &dyn Table,
-        columns: &[String],
+        (columns, needed): (&[String], Option<&[bool]>),
     ) -> Result<Option<WindowRows>> {
         use crate::planner::WindowRead;
         match read {
@@ -1257,8 +1258,8 @@ impl Executor {
                     }
                 }
                 let deadline = ctx.deadline_of_call();
-                let Some(grouped) = table.collect_rows_grouped_by_partition(column, deadline)?
-                else {
+                let grouped = table.collect_rows_grouped_by_partition(column, needed, deadline)?;
+                let Some(grouped) = grouped else {
                     return Ok(None);
                 };
                 let mut rows = RowVec::new();
@@ -1289,6 +1290,7 @@ impl Executor {
                     !*ascending,
                     limit,
                     0,
+                    needed,
                     ctx.deadline_of_call(),
                 )?;
                 Ok(sorted.map(|rows| {

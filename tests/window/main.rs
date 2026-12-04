@@ -36,6 +36,7 @@ mod window_columns_nulls_test;
 mod window_coverage_test;
 mod window_function_test;
 mod window_named_set_operation_test;
+mod window_needed_columns_test;
 mod window_over_group_by_aggregate_test;
 mod window_over_groups_order_by_test;
 mod window_over_groups_rule_test;
