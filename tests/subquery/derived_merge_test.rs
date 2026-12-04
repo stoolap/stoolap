@@ -220,3 +220,29 @@ fn derived_merge_gives_its_recorded_answers_in_memory_and_over_sealed_rows() {
     db.execute("UPDATE ev SET v = 0 WHERE id = 5", ()).unwrap();
     check(&db, "sealed");
 }
+
+#[test]
+fn a_held_merge_is_decided_again_after_the_table_changes() {
+    let db = Database::open("memory://derived_merge_held").unwrap();
+    let sql = "SELECT id FROM (SELECT id, b FROM h) q WHERE b IS DISTINCT FROM 'garbage' \
+               ORDER BY id";
+    db.execute("CREATE TABLE h (id INTEGER PRIMARY KEY, b TEXT)", ())
+        .unwrap();
+    db.execute(
+        "INSERT INTO h VALUES (1, NULL), (2, 'garbage'), (3, 'x')",
+        (),
+    )
+    .unwrap();
+    let statement = db.prepare(sql).unwrap();
+    let run = || collect(statement.query(()));
+    assert_eq!(run(), collect(db.query(&kept(sql), ())));
+    assert!(!derived(&db, sql));
+    // A BOOLEAN column, whose comparison with text the merge refuses
+    db.execute("DROP TABLE h", ()).unwrap();
+    db.execute("CREATE TABLE h (id INTEGER PRIMARY KEY, b BOOLEAN)", ())
+        .unwrap();
+    db.execute("INSERT INTO h VALUES (1, NULL), (2, TRUE), (3, FALSE)", ())
+        .unwrap();
+    assert!(derived(&db, sql));
+    assert_eq!(run(), collect(db.query(&kept(sql), ())));
+}

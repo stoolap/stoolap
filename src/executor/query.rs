@@ -1971,7 +1971,7 @@ impl Executor {
 
         // A FROM subquery that only names columns and filters is read as
         // its table, under every path the table's statement takes
-        if let Some(merged) = self.merge_derived(stmt, ctx) {
+        if let Some(merged) = self.held_merge(stmt, ctx, compiled) {
             return self.select_with_plan(&merged, ctx, None, compiled);
         }
 
