@@ -313,7 +313,7 @@ fn an_insert_whose_volumes_keep_changing_reads_no_file_under_the_fence() {
     assert_eq!(under, 0, "file reads under the seal fence");
     assert!(outside > 0, "the rounds read no volume");
     assert!(
-        matches!(&inserted, Err(Error::Internal { message }) if message.contains("write conflict")),
+        matches!(&inserted, Err(Error::WriteConflict { message }) if message.contains("write conflict")),
         "{inserted:?}"
     );
 }
@@ -331,7 +331,7 @@ fn an_insert_whose_volumes_keep_changing_writes_nothing() {
     seal_in_three_rounds(db.clone(), Rc::clone(&rounds));
     let inserted = txn.execute("INSERT INTO t VALUES (2, 0, 20, 0)", ());
     assert!(
-        matches!(&inserted, Err(Error::Internal { message }) if message.contains("write conflict")),
+        matches!(&inserted, Err(Error::WriteConflict { message }) if message.contains("write conflict")),
         "{inserted:?}"
     );
     txn.commit().unwrap();

@@ -664,7 +664,7 @@ impl Reached {
         }
         let seen = engine.get_table_to_check(txn_id, &self.table)?;
         match seen.collect_rows_by_ids(&self.cascaded)?.iter().next() {
-            Some((id, _)) => Err(Error::internal(format!(
+            Some((id, _)) => Err(Error::write_conflict(format!(
                 "write conflict: row {id} of table '{}' changed while the delete read it",
                 self.table
             ))),
@@ -899,7 +899,7 @@ fn check_children_seen(
     let newest = ids(engine.get_table_to_check(txn_id, child_table)?)?;
     let unseen = newest.iter().find(|&id| !seen.contains(id));
     match unseen {
-        Some(id) => Err(Error::internal(format!(
+        Some(id) => Err(Error::write_conflict(format!(
             "write conflict: row {id} of table '{child_table}' was committed after the transaction's snapshot"
         ))),
         None => Ok(()),

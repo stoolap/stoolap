@@ -3366,7 +3366,7 @@ impl Executor {
                         .zip(&scanned_values)
                         .any(|(&(_, c), values)| place.and_then(|p| values.get(p)) != row.get(c));
                     if !passes || moved {
-                        return Err(Error::internal(format!(
+                        return Err(Error::write_conflict(format!(
                             "write conflict: row {row_id} of table '{table_name}' changed while the delete read it"
                         )));
                     }
@@ -3399,7 +3399,7 @@ impl Executor {
                     }
                     rounds += 1;
                     if rounds > CHANGED_ROUNDS {
-                        return Err(Error::internal(format!(
+                        return Err(Error::write_conflict(format!(
                             "write conflict: the rows of table '{table_name}' kept changing while the delete read them"
                         )));
                     }

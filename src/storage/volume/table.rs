@@ -2815,7 +2815,7 @@ impl SegmentedTable {
     }
 
     fn write_conflict(row_id: i64) -> crate::core::Error {
-        crate::core::Error::internal(format!(
+        crate::core::Error::write_conflict(format!(
             "write conflict: row {row_id} was changed by another transaction while the statement read it"
         ))
     }
@@ -5318,7 +5318,7 @@ impl SegmentedTable {
     }
 
     fn cold_reads_unsettled(mgr: &super::manifest::SegmentManager) -> crate::core::Error {
-        crate::core::Error::internal(format!(
+        crate::core::Error::write_conflict(format!(
             "write conflict: the sealed volumes of table '{}' kept changing while the statement read them",
             mgr.table_name()
         ))

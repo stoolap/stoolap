@@ -11678,7 +11678,7 @@ impl EngineOperations {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::commit_round_moved();
         }
-        Err(Error::internal(format!(
+        Err(Error::write_conflict(format!(
             "write conflict: the sealed volumes of table '{}' kept changing while the commit read them",
             mgr.table_name()
         )))

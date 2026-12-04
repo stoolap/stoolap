@@ -198,7 +198,9 @@ For SNAPSHOT isolation, Stoolap implements write-write conflict detection to pre
 - When a transaction begins, it records a begin timestamp
 - When rows are modified, write timestamps are tracked
 - At commit time, if any row being written has a write timestamp greater than the transaction's begin timestamp, a conflict is detected
-- The transaction is aborted with: `transaction aborted due to write-write conflict`
+- The commit fails with `Error::WriteConflict` (kind `write_conflict`), whose message names the row
+
+A write that meets a row another open transaction has changed and not yet committed does not wait: the statement fails at once with `Error::WriteConflict`. `Error::is_retryable()` is true for it, so the caller can run the statement or the transaction again.
 
 This ensures that concurrent transactions cannot overwrite each other's changes without detection.
 
@@ -292,7 +294,7 @@ COMMIT; -- Success
 
 -- Connection 2
 UPDATE accounts SET balance = 800 WHERE id = 1;
-COMMIT; -- Fails with: transaction aborted due to write-write conflict
+COMMIT; -- Fails with Error::WriteConflict: write conflict: row 1 was modified by another transaction
 ```
 
 In this example, both transactions read the same initial value (1000) but Connection 2's commit fails because Connection 1 already modified the row after Connection 2's transaction began.

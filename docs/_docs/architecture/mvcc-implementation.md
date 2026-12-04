@@ -161,9 +161,9 @@ Write-write conflict detection during commit:
 ```rust
 // Check for conflicts before commit
 if version_store.check_write_conflict(&written_rows, begin_seq) {
-    return Err(StoolapError::Transaction(
-        "transaction aborted due to write-write conflict".to_string()
-    ));
+    return Err(Error::write_conflict(format!(
+        "write conflict: row {row_id} was modified by another transaction"
+    )));
 }
 
 // Set write sequences after successful commit

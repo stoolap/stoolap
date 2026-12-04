@@ -79,7 +79,7 @@ fn count(db: &Database, sql: &str) -> i64 {
 }
 
 fn is_write_conflict<T: std::fmt::Debug>(result: &stoolap::core::Result<T>) -> bool {
-    matches!(result, Err(Error::Internal { message }) if message.contains("write conflict"))
+    matches!(result, Err(Error::WriteConflict { message }) if message.contains("write conflict"))
 }
 
 /// File reads on this thread, whole volumes and blocks, as (outside, under)

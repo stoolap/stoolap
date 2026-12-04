@@ -203,6 +203,11 @@ pub enum Error {
     #[error("transaction aborted")]
     TransactionAborted,
 
+    /// A write met a row or key another transaction holds or changed: the
+    /// statement or commit may succeed when run again
+    #[error("{message}")]
+    WriteConflict { message: String },
+
     /// Transaction has already been committed
     #[error("transaction already committed")]
     TransactionCommitted,
@@ -395,6 +400,7 @@ impl Error {
             Error::TransactionAlreadyStarted => "transaction_already_started",
             Error::TransactionEnded => "transaction_ended",
             Error::TransactionAborted => "transaction_aborted",
+            Error::WriteConflict { .. } => "write_conflict",
             Error::TransactionCommitted => "transaction_committed",
             Error::TransactionClosed => "transaction_closed",
             Error::IndexNotFound(_) => "index_not_found",
@@ -515,6 +521,13 @@ impl Error {
         }
     }
 
+    /// Create a new WriteConflict error
+    pub fn write_conflict(message: impl Into<String>) -> Self {
+        Error::WriteConflict {
+            message: message.into(),
+        }
+    }
+
     /// Create a new ExpressionEvaluationWithMessage error
     pub fn expression_evaluation(message: impl Into<String>) -> Self {
         Error::ExpressionEvaluationWithMessage {
@@ -576,6 +589,16 @@ impl Error {
                 | Error::TransactionAborted
                 | Error::TransactionCommitted
                 | Error::TransactionClosed
+                | Error::WriteConflict { .. }
+        )
+    }
+
+    /// Whether running the statement or transaction again may succeed: a
+    /// write conflict or an aborted transaction
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Error::WriteConflict { .. } | Error::TransactionAborted
         )
     }
 }

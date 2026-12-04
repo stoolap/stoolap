@@ -6262,7 +6262,7 @@ impl VersionStore {
     }
 
     fn claim_refused(row_id: i64, holder: i64) -> Error {
-        Error::internal(format!(
+        Error::write_conflict(format!(
             "row {} has uncommitted changes from transaction {}",
             row_id, holder
         ))
@@ -9446,7 +9446,7 @@ impl TransactionVersionStore {
     }
 
     fn written_since(row_id: i64) -> Error {
-        Error::internal(format!(
+        Error::write_conflict(format!(
             "write conflict: row {row_id} was written since the statement read it"
         ))
     }
@@ -9770,7 +9770,7 @@ impl TransactionVersionStore {
                     self.txn_id.into(),
                     Deadline::NONE,
                 )? {
-                    return Err(Error::internal(format!(
+                    return Err(Error::write_conflict(format!(
                         "write conflict: row {} was concurrently inserted by another transaction",
                         row_id
                     )));
@@ -9786,7 +9786,7 @@ impl TransactionVersionStore {
                 // UPDATE path: check that the row hasn't been modified concurrently
                 match self.parent_store.get_latest_version_id(row_id) {
                     Some(latest_txn_id) if latest_txn_id != read_version.txn_id => {
-                        return Err(Error::internal(format!(
+                        return Err(Error::write_conflict(format!(
                             "write conflict: row {} was modified by another transaction",
                             row_id
                         )));
@@ -9811,7 +9811,7 @@ impl TransactionVersionStore {
                     .has_any_visible_version(&[row_id], self.txn_id.into(), Deadline::NONE)?
                     .is_some()
                 {
-                    return Err(Error::internal(format!(
+                    return Err(Error::write_conflict(format!(
                         "write conflict: row {} was concurrently inserted by another transaction",
                         row_id
                     )));

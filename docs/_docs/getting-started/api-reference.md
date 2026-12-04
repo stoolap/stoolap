@@ -581,10 +581,10 @@ use stoolap::{Database, Error};
 match db.execute("INSERT INTO users VALUES (1, 'Alice')", ()) {
     Ok(affected) => println!("Inserted {} rows", affected),
     Err(e) => {
-        let msg = e.to_string();
-        if msg.contains("UNIQUE constraint") {
+        if e.is_pk_or_unique_violation() {
             println!("Duplicate key");
-        } else if msg.contains("write-write conflict") {
+        } else if e.is_retryable() {
+            // Error::WriteConflict: another transaction holds or changed the row
             println!("Transaction conflict, retry");
         } else {
             return Err(e.into());
