@@ -251,3 +251,38 @@ fn a_generated_key_with_a_null_unique_key_reads_no_volume() {
     db.execute("INSERT INTO c (u) VALUES (NULL)", ()).unwrap();
     assert!(!read.get(), "the insert took a cold snapshot");
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_unique_index_created_after_a_row_found_nothing_to_look_up_is_checked() {
+    let _guard = stoolap::test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_on_close=off",
+        dir.path().display()
+    ))
+    .unwrap();
+    db.execute(
+        "CREATE TABLE w (id INTEGER PRIMARY KEY AUTO_INCREMENT, a INTEGER UNIQUE, b INTEGER)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO w (a, b) VALUES (1, 7)", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let other = db.clone();
+    stoolap::test_failpoints::after_insert_row_classified(move || {
+        other
+            .execute("CREATE UNIQUE INDEX uq_b ON w (b)", ())
+            .unwrap();
+    });
+    let inserted = db.execute("INSERT INTO w (a, b) VALUES (NULL, 7)", ());
+    assert!(
+        matches!(&inserted, Err(Error::UniqueConstraint { .. })),
+        "{inserted:?}"
+    );
+    let sevens: i64 = db
+        .query_one("SELECT COUNT(*) FROM w WHERE b = 7", ())
+        .unwrap();
+    assert_eq!(sevens, 1);
+}

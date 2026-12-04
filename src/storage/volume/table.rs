@@ -2812,13 +2812,21 @@ impl SegmentedTable {
         // The fence, then the snapshot it lets go after, held until the write
         let mut held = None;
         let mut check = |hot: &dyn Table, row: &Row| {
-            let unkeyed = (generated || key_at.is_none())
-                && mgr.has_segments()
-                && Self::no_unique_key(hot, row)?;
+            let key_unread = generated || key_at.is_none();
+            let unique_at = key_unread.then(|| hot.unique_generation()).flatten();
+            let unkeyed =
+                unique_at.is_some() && mgr.has_segments() && Self::no_unique_key(hot, row)?;
+            #[cfg(feature = "test-failpoints")]
+            if unkeyed {
+                crate::test_failpoints::insert_row_classified();
+            }
+            // Still so under the fence when no volume and no unique index came since
+            let unchanged =
+                || mgr.seal_generation() == admitted_at && hot.unique_generation() == unique_at;
             let (read, seal_guard, _) = Self::fence_after_cold_check(
                 mgr,
                 schema_generation,
-                unkeyed.then_some(admitted_at),
+                unkeyed.then_some(unchanged),
                 |snapshot, loads, generation| {
                     let unsealed_since = generated && generation == admitted_at;
                     Self::check_segment_constraints_with_snapshot(
@@ -2861,11 +2869,12 @@ impl SegmentedTable {
     /// snapshot's owners. Under the fence the schema is checked first, then
     /// the generation; the check's result stands when it is the same. The
     /// snapshot comes back to be let go after the fence; three rounds that
-    /// move are a conflict. `idle_at` is a generation the check reads nothing at
+    /// move are a conflict. `idle` tells, under the fence, that the check
+    /// would read nothing
     fn fence_after_cold_check<'m, T>(
         mgr: &'m super::manifest::SegmentManager,
         schema_generation: u64,
-        idle_at: Option<u64>,
+        idle: Option<impl FnOnce() -> bool>,
         mut check: impl FnMut(
             &super::manifest::ColdSnapshot,
             &super::manifest::ColdLoads,
@@ -2876,13 +2885,12 @@ impl SegmentedTable {
         super::manifest::SealRead<'m>,
         Option<T>,
     )> {
-        if !mgr.has_segments() || idle_at.is_some() {
+        if !mgr.has_segments() || idle.is_some() {
             let guard = mgr.acquire_seal_read();
             if !mgr.has_segments() {
                 return Ok((None, guard, None));
             }
-            if idle_at == Some(mgr.seal_generation()) && mgr.schema_generation_is(schema_generation)
-            {
+            if idle.is_some_and(|idle| idle()) && mgr.schema_generation_is(schema_generation) {
                 return Ok((None, guard, None));
             }
             drop(guard);

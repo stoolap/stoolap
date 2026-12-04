@@ -57,11 +57,13 @@ impl<'a> InsertCheck<'a> {
         Self { check, kept }
     }
 
-    pub(crate) fn check(&mut self, table: &dyn Table, row: &Row) -> Result<()> {
+    /// Judges `row` as `table` admitted it, before the table checks its keys
+    pub fn check(&mut self, table: &dyn Table, row: &Row) -> Result<()> {
         (self.check)(table, row)
     }
 
-    pub(crate) fn keep(&mut self, row: &Row) {
+    /// Keeps `row` as stored, once its keys passed
+    pub fn keep(&mut self, row: &Row) {
         (self.kept)(row)
     }
 }
@@ -1197,6 +1199,12 @@ pub trait Table: Send + Sync + AsTable {
     /// Used as a fast bail-out to avoid allocating get_unique_indexes().
     fn has_unique_non_pk_indexes(&self) -> bool {
         false // Default: no
+    }
+
+    /// A count moved by each change that may change the unique indexes;
+    /// None for a table that keeps none
+    fn unique_generation(&self) -> Option<u64> {
+        None
     }
 
     /// Acquire per-table upsert mutex for ON CONFLICT serialization.

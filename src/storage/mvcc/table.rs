@@ -5347,6 +5347,10 @@ impl Table for MVCCTable {
             .any(|entry| unique_beside_key(&*entry.index, key))
     }
 
+    fn unique_generation(&self) -> Option<u64> {
+        Some(self.version_store.unique_generation())
+    }
+
     fn acquire_upsert_lock(&self) -> Option<Box<dyn std::any::Any>> {
         Some(Box::new(self.version_store.acquire_upsert_lock()))
     }
