@@ -3863,6 +3863,15 @@ impl VersionStore {
 
     /// The key lock stripes `stripes` names, taken in stripe order
     fn lock_key_stripes(&self, mut stripes: u64) -> KeyLocks<'_> {
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::key_stripes_locking({
+            let (mut held, mut rest) = (false, stripes);
+            while rest != 0 {
+                held |= self.key_stripes[rest.trailing_zeros() as usize].is_locked();
+                rest &= rest - 1;
+            }
+            held
+        });
         let mut held = KeyLocks::new();
         while stripes != 0 {
             held.push(self.key_stripes[stripes.trailing_zeros() as usize].lock());

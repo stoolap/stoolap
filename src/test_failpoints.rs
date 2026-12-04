@@ -2037,6 +2037,7 @@ thread_local! {
     static COMMIT_CAPTURE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static VIOLATED_INDEX_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static KEY_HELD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static STRIPES_LOCKING_HOOK: RefCell<Option<FlagHook>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next unique check has looked a value
@@ -2075,6 +2076,19 @@ pub(crate) fn key_publication_held() {
     let hook = KEY_HELD_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
+    }
+}
+
+/// Run once on this thread when its next commit is about to take its key
+/// stripes, told whether another holds one of them
+pub fn before_key_stripes_locked(hook: impl FnOnce(bool) + 'static) {
+    STRIPES_LOCKING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn key_stripes_locking(held: bool) {
+    let hook = STRIPES_LOCKING_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(held);
     }
 }
 
