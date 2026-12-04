@@ -876,6 +876,8 @@ pub(crate) enum OrderLimitPath {
     /// A prepared statement's rows read in the order of several columns, by
     /// walking the index they lead
     PreparedIndexKeys,
+    /// A prepared subquery call's rows read by the table's top-k scan
+    PreparedBlockTopK,
 }
 
 impl OrderLimitPath {
@@ -900,13 +902,14 @@ impl OrderLimitPath {
             OrderLimitPath::PreparedProjectFirst => "prepared_project_first",
             OrderLimitPath::PreparedBlockCut => "prepared_block_cut",
             OrderLimitPath::PreparedIndexKeys => "prepared_index_keys",
+            OrderLimitPath::PreparedBlockTopK => "prepared_block_top_k",
         }
     }
 }
 
 #[cfg(any(test, feature = "test-failpoints"))]
 impl OrderLimitPath {
-    pub(crate) const ALL: [OrderLimitPath; 12] = [
+    pub(crate) const ALL: [OrderLimitPath; 13] = [
         OrderLimitPath::TopN,
         OrderLimitPath::ComputedKeys,
         OrderLimitPath::VectorSearch,
@@ -919,6 +922,7 @@ impl OrderLimitPath {
         OrderLimitPath::PreparedProjectFirst,
         OrderLimitPath::PreparedBlockCut,
         OrderLimitPath::PreparedIndexKeys,
+        OrderLimitPath::PreparedBlockTopK,
     ];
 }
 

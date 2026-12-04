@@ -14,6 +14,10 @@
 
 //! ORDER BY, LIMIT, OFFSET and top-k reads
 
+#[macro_use]
+#[path = "../oracle/mod.rs"]
+mod oracle;
+
 mod bug_contains_orderby_params_test;
 mod general_order_limit_test;
 mod index_keys_order_test;

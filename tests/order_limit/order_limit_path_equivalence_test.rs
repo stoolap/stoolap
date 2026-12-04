@@ -13,8 +13,9 @@
 // limitations under the License.
 
 //! Every path that chooses the rows an ORDER BY with a LIMIT or OFFSET
-//! keeps answers the places the whole sort gives them, and every path is
-//! exercised: a path added without a case here fails the coverage check
+//! keeps gives its recorded answer, recorded only when the whole sort gives
+//! the same places, and every path is exercised: a path added without a
+//! case here fails the coverage check
 
 #![cfg(feature = "test-failpoints")]
 
@@ -22,6 +23,10 @@ use stoolap::test_failpoints::{
     order_limit_paths, order_limit_paths_taken, reset_order_limit_paths,
 };
 use stoolap::Database;
+
+use crate::oracle;
+
+const RECORDED: oracle::Answers = answers!("order_limit_path_equivalence");
 
 /// One statement on a path, against a statement every path agrees on
 struct Case {
@@ -309,6 +314,27 @@ const CASES: &[Case] = &[
          LIMIT 1 + 0 OFFSET 1) AS y FROM t ORDER BY t.id",
         None,
     ),
+    // A call whose pushed conditions are its whole WHERE reads its first
+    // rows by the one key from the table, NULL keys and a NULL outer value
+    // among them
+    case(
+        "memory",
+        "prepared_block_top_k",
+        "SELECT t.id, (SELECT x FROM w WHERE w.k = t.a ORDER BY x DESC LIMIT 1 OFFSET 1) \
+         AS y FROM t ORDER BY t.id",
+        "SELECT t.id, (SELECT x FROM w WHERE w.k = t.a ORDER BY x + 0 DESC \
+         LIMIT 1 OFFSET 1) AS y FROM t ORDER BY t.id",
+        None,
+    ),
+    case(
+        "sealed",
+        "prepared_block_top_k",
+        "SELECT t.id, (SELECT w.id FROM w WHERE w.k = t.a ORDER BY x NULLS FIRST LIMIT 1) \
+         AS y FROM t ORDER BY t.id",
+        "SELECT t.id, (SELECT w.id FROM w WHERE w.k = t.a ORDER BY x + 0 NULLS FIRST \
+         LIMIT 1) AS y FROM t ORDER BY t.id",
+        None,
+    ),
 ];
 
 fn setup(db: &Database) {
@@ -324,6 +350,10 @@ fn setup(db: &Database) {
         "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
         "INSERT INTO u SELECT value, value % 17, (value * 13) % 97 FROM generate_series(1, 100)",
         "CREATE INDEX u_k ON u (k)",
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, k INTEGER, x INTEGER)",
+        "INSERT INTO w SELECT value, value % 17, CASE WHEN value % 13 = 0 THEN NULL \
+         ELSE value * 7 END FROM generate_series(1, 200)",
+        "CREATE INDEX w_kx ON w (k, x)",
         "CREATE TABLE docs (id INTEGER PRIMARY KEY, v VECTOR(3))",
         "CREATE TABLE near (id INTEGER PRIMARY KEY, v VECTOR(3))",
         "CREATE INDEX near_v ON near (v) USING HNSW",
@@ -392,39 +422,38 @@ fn every_order_limit_path_answers_as_the_whole_sort() {
             false => &memory,
         };
         let (got, taken) = run(db, case.sql);
-        let (whole, reference_taken) = run(db, case.reference);
-        let want: Vec<String> = match case.cut {
-            Some((limit, offset)) => {
-                let mut whole = whole.into_iter();
-                whole
-                    .next()
-                    .into_iter()
-                    .chain(whole.skip(offset).take(limit))
-                    .collect()
-            }
-            None => whole,
-        };
         if !taken.contains(&case.path) {
             wrong.push(format!(
                 "{}: {}: took {taken:?}, expected {}",
                 case.ctx, case.sql, case.path
             ));
         }
-        let reference_wrong = match case.cut {
-            Some(_) => !reference_taken.is_empty(),
-            None => reference_taken.contains(&case.path),
-        };
-        if reference_wrong {
-            wrong.push(format!(
+        let confirm = || {
+            let (whole, reference_taken) = run(db, case.reference);
+            let reference_wrong = match case.cut {
+                Some(_) => !reference_taken.is_empty(),
+                None => reference_taken.contains(&case.path),
+            };
+            assert!(
+                !reference_wrong,
                 "{}: {}: took {reference_taken:?}",
                 case.ctx, case.reference
-            ));
-        }
-        if got != want {
-            wrong.push(format!(
-                "{}: {}\n  got   {got:?}\n  whole {want:?}",
-                case.ctx, case.sql
-            ));
+            );
+            Ok(match case.cut {
+                Some((limit, offset)) => {
+                    let mut whole = whole.into_iter();
+                    whole
+                        .next()
+                        .into_iter()
+                        .chain(whole.skip(offset).take(limit))
+                        .collect()
+                }
+                None => whole,
+            })
+        };
+        let key = format!("{}: {}", case.ctx, case.sql);
+        if let Some(error) = oracle::check_confirmed(&RECORDED, &key, &Ok(got), confirm) {
+            wrong.push(error);
         }
         covered.extend(taken);
     }
