@@ -951,6 +951,87 @@ fn do_nothing_over_a_value_whose_sealed_row_update_published_only_its_index_is_r
     assert_eq!(inserted, [2]);
 }
 
+/// A transaction moving row 1 of `a` onto `v = 7` whose commit fails on
+/// `b`, whose key `key` another commit takes first; its commit stops after
+/// the indexes of `a` are published until the sender goes
+#[cfg(feature = "test-failpoints")]
+fn failing_writer(
+    db: &Database,
+    key: i64,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<stoolap::Result<()>>,
+) {
+    let wait = std::time::Duration::from_secs(10);
+    let (session, rival) = (db.clone(), db.clone());
+    let (indexed_tx, indexed) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let writing = std::thread::spawn(move || {
+        session.execute("BEGIN", ())?;
+        session.execute("UPDATE a SET v = 7 WHERE id = 1", ())?;
+        session.execute(&format!("INSERT INTO b VALUES ({key}, {key})"), ())?;
+        rival.execute(&format!("INSERT INTO b VALUES ({}, {key})", key + 1), ())?;
+        stoolap::test_failpoints::after_indexes_published(move || {
+            let _ = indexed_tx.send(());
+            let _ = go_rx.recv_timeout(wait);
+        });
+        session.execute("COMMIT", ()).map(drop)
+    });
+    (indexed, go, writing)
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn do_nothing_over_a_value_two_rolled_back_updates_of_a_sealed_row_published_is_retryable() {
+    let wait = std::time::Duration::from_secs(10);
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?sync_mode=full&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    let skip = "INSERT INTO a VALUES (2, 7) ON CONFLICT (v) DO NOTHING RETURNING id";
+    for sql in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, w INTEGER UNIQUE)",
+        "INSERT INTO a VALUES (1, 10)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let (indexed, go, first) = failing_writer(&db, 100);
+    indexed.recv_timeout(wait).unwrap();
+    let (second_tx, second) = std::sync::mpsc::channel();
+    let (other, writers) = (db.clone(), db.clone());
+    let skipping = std::thread::spawn(move || {
+        // The statement read the first writer's entry; that writer rolls back
+        stoolap::test_failpoints::after_unique_index_found(move || {
+            go.send(()).unwrap();
+            assert!(first.join().unwrap().is_err(), "the first writer failed");
+        });
+        // Holding the key, the statement lets a second writer try to publish
+        stoolap::test_failpoints::after_key_publication_held(move || {
+            let (indexed, go, writing) = failing_writer(&writers, 200);
+            let _ = indexed.recv_timeout(std::time::Duration::from_millis(500));
+            second_tx.send((go, writing)).unwrap();
+        });
+        other
+            .query(skip, ())
+            .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
+            .map(|rows| rows.len())
+    });
+    let refused = skipping.join().unwrap();
+    let (go, writing) = second.recv_timeout(wait).unwrap();
+    go.send(()).unwrap();
+    assert!(writing.join().unwrap().is_err(), "the second writer failed");
+    assert_retryable_conflict(refused);
+    let inserted: Vec<i64> = (db.query(skip, ()).unwrap())
+        .map(|row| row.unwrap().get(0).unwrap())
+        .collect();
+    assert_eq!(inserted, [2]);
+}
+
 /// Runs `sql` while `replace`, on another session, replaces index `ix` of
 /// table `w` at the point `at` sets the hook of
 #[cfg(feature = "test-failpoints")]

@@ -415,6 +415,7 @@ fn a_commit_that_fails_on_a_later_table_leaves_the_earlier_ones_as_they_were() {
             );
             assert!(rows.len() <= 3 && rows.get(2).is_none_or(|row| *row == (3, 999)));
             let taken = rows.len() == 3;
+            assert_eq!(taken, table == "b", "{when}: {table} holds the other row");
             let sum = if taken { 1029 } else { 30 };
             assert_eq!(
                 pairs(db, &format!("SELECT COUNT(*), SUM(v) FROM {table}")),

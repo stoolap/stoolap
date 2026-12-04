@@ -3871,10 +3871,11 @@ impl VersionStore {
         held
     }
 
-    /// Waits until no commit holds the key lock stripe of `row_id`: one that
-    /// published an index entry for it before its row has published both
-    pub(crate) fn wait_key_publication(&self, row_id: i64) {
-        drop(self.key_stripes[key_stripe(row_id).trailing_zeros() as usize].lock());
+    /// The key lock stripe of `row_id`, once no commit holds it: one that
+    /// published an index entry for it before its row has published both.
+    /// Held, no commit publishes an entry for it
+    pub(crate) fn hold_key_publication(&self, row_id: i64) -> parking_lot::MutexGuard<'_, ()> {
+        self.key_stripes[key_stripe(row_id).trailing_zeros() as usize].lock()
     }
 
     /// Whether `txn_id` may publish new rows at `row_ids`: a key whose newest
@@ -9929,8 +9930,11 @@ impl TransactionVersionStore {
         if self.get_latest_local(row_id).is_some() {
             return None;
         }
-        // A commit publishes a row's index entries before the row
-        self.parent_store.wait_key_publication(row_id);
+        // A commit publishes a row's index entries before the row; the key
+        // is judged before another can
+        let published = self.parent_store.hold_key_publication(row_id);
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::key_publication_held();
         let holds = |row: &Row| {
             key.is_none_or(|(index, values)| row_holds(row, index.column_ids(), values))
         };
@@ -9945,6 +9949,7 @@ impl TransactionVersionStore {
                 !index_holds(index, values, row_id)
             }
         };
+        drop(published);
         gone.then(|| {
             let table = self.parent_store.name_now();
             crate::storage::traits::table::row_changed_unseen(&table, row_id)

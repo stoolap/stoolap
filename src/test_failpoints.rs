@@ -2036,6 +2036,7 @@ thread_local! {
     static UNIQUE_FOUND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_CAPTURE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static VIOLATED_INDEX_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static KEY_HELD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next unique check has looked a value
@@ -2052,13 +2053,26 @@ pub(crate) fn unique_index_found() {
 }
 
 /// Run once on this thread when its next ON CONFLICT has taken the index a
-/// violation names and has not yet read the schema epoch
+/// violation names and has not yet read the table's index generation
 pub fn after_violated_index_taken(hook: impl FnOnce() + 'static) {
     VIOLATED_INDEX_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
 pub(crate) fn violated_index_taken() {
     let hook = VIOLATED_INDEX_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next judgment of a key a unique check
+/// met has taken the key's stripe and has not yet read the row or index
+pub fn after_key_publication_held(hook: impl FnOnce() + 'static) {
+    KEY_HELD_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn key_publication_held() {
+    let hook = KEY_HELD_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
