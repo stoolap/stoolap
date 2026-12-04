@@ -53,14 +53,15 @@ impl Executor {
         let mut plan_lines: Vec<String>;
 
         // For SELECT statements with CTEs, try to get the inlined version for accurate EXPLAIN
+        // and a FROM subquery merged as a run merges it
         let inlined_statement: Option<Box<Statement>> =
             if let Statement::Select(select) = &*stmt.statement {
-                if let Some(ref with_clause) = select.with {
-                    self.try_inline_ctes(select, with_clause)
-                        .map(|inlined| Box::new(Statement::Select(inlined)))
-                } else {
-                    None
-                }
+                let inlined = (select.with.as_ref())
+                    .and_then(|with_clause| self.try_inline_ctes(select, with_clause));
+                let merged = self.merge_derived(inlined.as_ref().unwrap_or(select), ctx);
+                merged
+                    .or(inlined)
+                    .map(|statement| Box::new(Statement::Select(statement)))
             } else {
                 None
             };

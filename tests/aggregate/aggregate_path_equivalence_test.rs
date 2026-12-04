@@ -282,13 +282,13 @@ const CASES: &[(&str, &str, &str, &str)] = &[
     (
         "memory",
         "hash_groups",
-        "SELECT COUNT(*) AS n, s, COUNT(*) FROM (SELECT s FROM t) d GROUP BY s",
+        "SELECT COUNT(*) AS n, s, COUNT(*) FROM (SELECT s FROM t OFFSET 0) d GROUP BY s",
         "SELECT COUNT(*) AS n, s, COUNT(*) FROM (SELECT s FROM t) d WHERE s = s GROUP BY s",
     ),
     (
         "sealed",
         "hash_groups",
-        "SELECT s, MIN(a), MIN(a) AS lo FROM (SELECT s, a FROM t) d GROUP BY s",
+        "SELECT s, MIN(a), MIN(a) AS lo FROM (SELECT s, a FROM t OFFSET 0) d GROUP BY s",
         "SELECT s, MIN(a), MIN(a) AS lo FROM (SELECT s, a FROM t) d WHERE s = s GROUP BY s",
     ),
     (
@@ -556,19 +556,19 @@ const CASES: &[(&str, &str, &str, &str)] = &[
     (
         "empty",
         "hash_groups",
-        "SELECT COUNT(*) AS n, s, COUNT(*) AS m FROM (SELECT s FROM t) d GROUP BY s",
+        "SELECT COUNT(*) AS n, s, COUNT(*) AS m FROM (SELECT s FROM t OFFSET 0) d GROUP BY s",
         "SELECT COUNT(*) AS n, s, COUNT(*) AS m FROM (SELECT s FROM t) d WHERE s = s GROUP BY s",
     ),
     (
         "memory",
         "hash_groups",
-        "SELECT COUNT(*), SUM(a), MAX(s) FROM (SELECT s, a FROM t WHERE a > 0) d",
+        "SELECT COUNT(*), SUM(a), MAX(s) FROM (SELECT s, a FROM t WHERE a > 0 OFFSET 0) d",
         "SELECT COUNT(*), SUM(a), MAX(s) FROM (SELECT s, a FROM t WHERE a > 0) d WHERE s = s",
     ),
     (
         "sealed",
         "hash_groups",
-        "SELECT g, SUM(a) FROM (SELECT g, a, s FROM t) d WHERE a > 0 GROUP BY g \
+        "SELECT g, SUM(a) FROM (SELECT g, a, s FROM t OFFSET 0) d WHERE a > 0 GROUP BY g \
          HAVING COUNT(*) > 0 ORDER BY g",
         "SELECT g, SUM(a) FROM (SELECT g, a, s FROM t) d WHERE a > 0 AND s = s GROUP BY g \
          HAVING COUNT(*) > 0 ORDER BY g",
@@ -603,13 +603,13 @@ const CASES: &[(&str, &str, &str, &str)] = &[
     (
         "sealed",
         "hash_groups",
-        "SELECT DISTINCT COUNT(*) FROM (SELECT g FROM t) d GROUP BY g",
+        "SELECT DISTINCT COUNT(*) FROM (SELECT g FROM t OFFSET 0) d GROUP BY g",
         "SELECT DISTINCT COUNT(*) FROM (SELECT g FROM t) d WHERE g = g GROUP BY g",
     ),
     (
         "empty",
         "hash_groups",
-        "SELECT COUNT(*), SUM(a) FROM (SELECT a FROM t) d",
+        "SELECT COUNT(*), SUM(a) FROM (SELECT a FROM t OFFSET 0) d",
         "SELECT COUNT(*), SUM(a) FROM (SELECT a FROM t) d WHERE a = a",
     ),
     (

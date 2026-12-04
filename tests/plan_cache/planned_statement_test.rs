@@ -686,7 +686,7 @@ fn explain_names_the_source_a_statement_reads() {
     };
     for (sql, plan) in [
         (
-            "SELECT a FROM (SELECT id AS a, v FROM t) d WHERE v > 1 ORDER BY a LIMIT 2",
+            "SELECT a FROM (SELECT id AS a, v FROM t OFFSET 0) d WHERE v > 1 ORDER BY a LIMIT 2",
             vec![
                 "Limit 2",
                 "  TopN a ASC",
@@ -708,6 +708,10 @@ fn explain_names_the_source_a_statement_reads() {
         ),
         (
             "WITH c AS (SELECT id, v FROM t) SELECT id FROM c WHERE v = 2",
+            vec!["Project id", "  SeqScan t (v = 2)"],
+        ),
+        (
+            "WITH c AS (SELECT id, v FROM t OFFSET 0) SELECT id FROM c WHERE v = 2",
             vec![
                 "Project id",
                 "  Derived c (v = 2)",
@@ -742,7 +746,7 @@ fn explain_names_the_source_a_statement_reads() {
             vec!["Project value", "  Function generate_series (value > 2)"],
         ),
         (
-            "SELECT id FROM (SELECT id, v FROM t WHERE id = 2) t WHERE v = 2",
+            "SELECT id FROM (SELECT id, v FROM t WHERE id = 2 OFFSET 0) t WHERE v = 2",
             vec![
                 "Project id",
                 "  Derived t (v = 2)",

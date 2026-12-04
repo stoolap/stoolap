@@ -1,0 +1,348 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A FROM subquery that only names columns of one table and filters its rows,
+//! merged into the statement that reads it, which then reads the table
+
+use crate::common::SmartString;
+use crate::parser::ast::{
+    AliasedExpression, Expression, GroupByModifier, Identifier, InfixExpression, InfixOperator,
+    PrefixOperator, SelectStatement,
+};
+use crate::parser::token::{Token, TokenType};
+use crate::storage::traits::Engine;
+
+use super::context::ExecutionContext;
+use super::utils::item_name;
+use super::Executor;
+
+/// A column the subquery gives: its name as the statement reads it, and the
+/// item that names it in the subquery
+struct Given<'a> {
+    name: &'a str,
+    item: &'a Expression,
+    read: &'a Expression,
+}
+
+impl Executor {
+    /// `stmt` over its FROM subquery's table, the subquery's columns read in
+    /// its place and its WHERE before the statement's; None when the merge
+    /// could change an answer, a name or an error, which the subquery's own
+    /// run then gives
+    pub(crate) fn merge_derived(
+        &self,
+        stmt: &SelectStatement,
+        ctx: &ExecutionContext,
+    ) -> Option<SelectStatement> {
+        let Some(Expression::SubquerySource(source)) = stmt.table_expr.as_deref() else {
+            return None;
+        };
+        let inner = &*source.subquery;
+        if source.keeps_names
+            || ctx.cte_data().is_some()
+            || stmt.with.is_some()
+            || !stmt.set_operations.is_empty()
+            || !stmt.window_defs.is_empty()
+            || !matches!(stmt.group_by.modifier, GroupByModifier::None)
+            || !merges_inner(inner)
+        {
+            return None;
+        }
+        let Some(Expression::TableSource(table)) = inner.table_expr.as_deref() else {
+            return None;
+        };
+        let schema = self.engine.get_table_schema(&table.name.value_lower).ok()?;
+        let own = |qualifier: &Identifier| {
+            let named = table.alias.as_ref().unwrap_or(&table.name);
+            qualifier.value_lower == named.value_lower
+        };
+        let mut given: Vec<Given<'_>> = Vec::with_capacity(inner.columns.len());
+        for item in &inner.columns {
+            let (read, name) = match item {
+                Expression::Aliased(aliased) => (&*aliased.expression, &aliased.alias.value_lower),
+                other => (other, column_named(other)?),
+            };
+            let column = match read {
+                Expression::Identifier(id) => &id.value_lower,
+                Expression::QualifiedIdentifier(q) if own(&q.qualifier) => &q.name.value_lower,
+                _ => return None,
+            };
+            if !schema.has_column(column) || given.iter().any(|g| g.name == name.as_str()) {
+                return None;
+            }
+            given.push(Given {
+                name: name.as_str(),
+                item,
+                read,
+            });
+        }
+        let derived = source
+            .alias
+            .as_ref()
+            .map(|alias| alias.value_lower.as_str());
+        let aliases: Vec<&str> = (stmt.columns.iter())
+            .filter_map(|item| match item {
+                Expression::Aliased(aliased) => Some(aliased.alias.value_lower.as_str()),
+                _ => None,
+            })
+            .collect();
+        if aliases.iter().any(|a| given.iter().any(|g| g.name == *a)) {
+            return None;
+        }
+        let read = Reads {
+            given: &given,
+            derived,
+            aliases: &[],
+        };
+        let after = Reads {
+            aliases: &aliases,
+            ..read
+        };
+
+        let mut columns = Vec::with_capacity(stmt.columns.len());
+        for item in &stmt.columns {
+            match item {
+                Expression::Star(_) => columns.extend(given.iter().map(|g| g.item.clone())),
+                Expression::QualifiedStar(star)
+                    if derived.is_some_and(|d| star.qualifier.to_lowercase() == d) =>
+                {
+                    columns.extend(given.iter().map(|g| g.item.clone()))
+                }
+                Expression::Aliased(aliased) => {
+                    columns.push(Expression::Aliased(AliasedExpression {
+                        expression: Box::new(read.map(&aliased.expression)?),
+                        ..aliased.clone()
+                    }))
+                }
+                other => {
+                    let mapped = read.map(other)?;
+                    columns.push(match mapped == *other {
+                        true => mapped,
+                        false => named(mapped, item_name(other)),
+                    });
+                }
+            }
+        }
+        let outer_where = match stmt.where_clause.as_deref() {
+            Some(condition) if !cannot_fail(condition) => return None,
+            Some(condition) => Some(read.map(condition)?),
+            None => None,
+        };
+        let where_clause = match (inner.where_clause.as_deref(), outer_where) {
+            (Some(inner), Some(outer)) => Some(Box::new(Expression::Infix(InfixExpression::new(
+                stmt.token.clone(),
+                Box::new(inner.clone()),
+                "AND",
+                Box::new(outer),
+            )))),
+            (Some(inner), None) => Some(Box::new(inner.clone())),
+            (None, outer) => outer.map(Box::new),
+        };
+        let mut group_by = stmt.group_by.clone();
+        for column in &mut group_by.columns {
+            *column = after.map(column)?;
+        }
+        let having = match stmt.having.as_deref() {
+            Some(having) => Some(Box::new(after.map(having)?)),
+            None => None,
+        };
+        let mut order_by = stmt.order_by.clone();
+        for order in &mut order_by {
+            order.expression = after.map(&order.expression)?;
+        }
+        let mut distinct_on = stmt.distinct_on.clone();
+        for on in &mut distinct_on {
+            *on = read.map(on)?;
+        }
+        for bound in [stmt.limit.as_deref(), stmt.offset.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            read.map(bound)?;
+        }
+        Some(SelectStatement {
+            columns,
+            table_expr: inner.table_expr.clone(),
+            where_clause,
+            group_by,
+            having,
+            order_by,
+            distinct_on,
+            ..stmt.clone()
+        })
+    }
+}
+
+/// Whether `inner` only names columns of one table and filters its rows
+fn merges_inner(inner: &SelectStatement) -> bool {
+    inner.with.is_none()
+        && !inner.distinct
+        && inner.distinct_on.is_empty()
+        && inner.group_by.columns.is_empty()
+        && matches!(inner.group_by.modifier, GroupByModifier::None)
+        && inner.having.is_none()
+        && inner.window_defs.is_empty()
+        && inner.order_by.is_empty()
+        && inner.limit.is_none()
+        && inner.offset.is_none()
+        && inner.set_operations.is_empty()
+        && inner.where_clause.as_deref().is_none_or(reads_no_statement)
+}
+
+/// The name a subquery's unaliased column item gives its column
+fn column_named(item: &Expression) -> Option<&SmartString> {
+    match item {
+        Expression::Identifier(id) => Some(&id.value_lower),
+        Expression::QualifiedIdentifier(q) => Some(&q.name.value_lower),
+        _ => None,
+    }
+}
+
+/// Whether `expr` holds no subquery and no window
+fn reads_no_statement(expr: &Expression) -> bool {
+    match expr {
+        Expression::Exists(_)
+        | Expression::ScalarSubquery(_)
+        | Expression::AllAny(_)
+        | Expression::QuantifiedSet(_)
+        | Expression::Window(_)
+        | Expression::SubquerySource(_) => false,
+        other => other
+            .try_for_each_child(&mut |child| match reads_no_statement(child) {
+                true => Ok(()),
+                false => Err(()),
+            })
+            .is_ok(),
+    }
+}
+
+/// `expr` under the name `name` it had before the merge
+fn named(expr: Expression, name: String) -> Expression {
+    let position = expr.position();
+    Expression::Aliased(AliasedExpression {
+        token: Token {
+            token_type: TokenType::Identifier,
+            literal: name.as_str().into(),
+            position,
+            quoted: true,
+            keyword: None,
+        },
+        expression: Box::new(expr),
+        alias: Identifier {
+            value_lower: name.to_lowercase().into(),
+            value: name.into(),
+            position,
+            quoted: true,
+        },
+    })
+}
+
+/// Whether `condition` gives a truth value for every row without an error:
+/// comparisons, IS tests, IN lists and BETWEENs of columns, literals and
+/// parameters, joined by AND, OR and NOT
+fn cannot_fail(condition: &Expression) -> bool {
+    match condition {
+        Expression::Infix(infix) => match infix.op_type {
+            InfixOperator::And | InfixOperator::Or => {
+                cannot_fail(&infix.left) && cannot_fail(&infix.right)
+            }
+            InfixOperator::Equal
+            | InfixOperator::NotEqual
+            | InfixOperator::LessThan
+            | InfixOperator::LessEqual
+            | InfixOperator::GreaterThan
+            | InfixOperator::GreaterEqual
+            | InfixOperator::Is
+            | InfixOperator::IsNot
+            | InfixOperator::IsDistinctFrom
+            | InfixOperator::IsNotDistinctFrom => atom(&infix.left) && atom(&infix.right),
+            _ => false,
+        },
+        Expression::Prefix(prefix) => {
+            matches!(prefix.op_type, PrefixOperator::Not) && cannot_fail(&prefix.right)
+        }
+        Expression::In(list) => {
+            atom(&list.left)
+                && match list.right.as_ref() {
+                    Expression::List(l) => l.elements.iter().all(atom),
+                    Expression::ExpressionList(l) => l.expressions.iter().all(atom),
+                    _ => false,
+                }
+        }
+        Expression::Between(between) => {
+            atom(&between.expr) && atom(&between.lower) && atom(&between.upper)
+        }
+        _ => false,
+    }
+}
+
+/// A column, a literal or a parameter
+fn atom(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::Identifier(_)
+            | Expression::QualifiedIdentifier(_)
+            | Expression::IntegerLiteral(_)
+            | Expression::FloatLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::Parameter(_)
+    )
+}
+
+/// How the statement's names read the subquery's columns: `given` by name or
+/// under the subquery's name `derived`, and in GROUP BY, HAVING and ORDER BY
+/// also its own select aliases
+#[derive(Clone, Copy)]
+struct Reads<'r, 'a> {
+    given: &'r [Given<'a>],
+    derived: Option<&'r str>,
+    aliases: &'r [&'r str],
+}
+
+impl Reads<'_, '_> {
+    /// `expr` with each name of a subquery column replaced by the column it
+    /// reads; None for a name it does not give, a subquery or a window
+    fn map(&self, expr: &Expression) -> Option<Expression> {
+        let given = |name: &str| self.given.iter().find(|g| g.name == name);
+        match expr {
+            Expression::Identifier(id) => match given(&id.value_lower) {
+                Some(g) => Some(g.read.clone()),
+                None if self.aliases.contains(&id.value_lower.as_str()) => Some(expr.clone()),
+                None => None,
+            },
+            Expression::QualifiedIdentifier(q) => (self.derived
+                == Some(q.qualifier.value_lower.as_str()))
+            .then(|| given(&q.name.value_lower))
+            .flatten()
+            .map(|g| g.read.clone()),
+            Expression::Exists(_)
+            | Expression::ScalarSubquery(_)
+            | Expression::AllAny(_)
+            | Expression::QuantifiedSet(_)
+            | Expression::Window(_)
+            | Expression::Column(_)
+            | Expression::QualifiedStar(_)
+            | Expression::TableSource(_)
+            | Expression::JoinSource(_)
+            | Expression::SubquerySource(_)
+            | Expression::ValuesSource(_)
+            | Expression::FunctionTableSource(_) => None,
+            other => other
+                .try_map_children(&mut |child| self.map(child).ok_or(()))
+                .ok(),
+        }
+    }
+}
