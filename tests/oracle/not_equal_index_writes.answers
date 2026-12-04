@@ -1,0 +1,3 @@
+93	d80383da6626487f	after DELETE WHERE status <> "done"
+101	c92ac7f47909b600	after UPDATE WHERE status <> "done"
+101	d3446aa7e514540a	after UPDATE WHERE status <> "open"

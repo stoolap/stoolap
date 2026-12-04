@@ -14,6 +14,10 @@
 
 //! Plans and caches: query and semantic caches, EXPLAIN, PRAGMA and the optimizer
 
+#[macro_use]
+#[path = "../oracle/mod.rs"]
+mod oracle;
+
 mod adaptive_execution_test;
 mod bug_now_stale_cache_test;
 mod cardinality_feedback_test;
