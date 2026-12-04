@@ -1965,6 +1965,20 @@ impl VisibilityChecker for TransactionRegistry {
         }
     }
 
+    fn writer_state(&self, txn_id: i64) -> crate::storage::mvcc::version_store::WriterState {
+        use crate::storage::mvcc::version_store::WriterState;
+        match self.status.get(txn_id) {
+            Some(SLOT_ABORTED) => WriterState::RolledBack,
+            Some(slot) if slot > 0 => WriterState::Ended,
+            Some(SLOT_UNKNOWN) | None => match self.transactions.lock().get(txn_id) {
+                Some(state) if state.is_aborted() => WriterState::RolledBack,
+                Some(_) => WriterState::Open,
+                None => WriterState::Ended,
+            },
+            Some(_) => WriterState::Open,
+        }
+    }
+
     /// When the log does not reach `time`, the point that sees what no
     /// AS OF can still read
     fn retention_point(&self, time: i64) -> Option<ReadPoint> {

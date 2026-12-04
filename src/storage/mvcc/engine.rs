@@ -398,11 +398,10 @@ fn check_statement_keys(
     }
     for (at, row_id, values) in &keys {
         if let Some(holder) = store.claim_key(&*indexes[*at], values, *row_id)? {
-            return Err(super::version_store::unique_error(
-                &*indexes[*at],
-                values,
-                holder,
-            ));
+            let key = Some((&*indexes[*at], values.as_slice()));
+            return Err((store.open_holder(holder, key)).unwrap_or_else(|| {
+                super::version_store::unique_error(&*indexes[*at], values, holder)
+            }));
         }
     }
     let Some(mgr) = mgr.filter(|mgr| mgr.has_segments() && !keys.is_empty()) else {
@@ -11678,10 +11677,15 @@ impl EngineOperations {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::commit_round_moved();
         }
-        Err(Error::internal(format!(
-            "write conflict: the sealed volumes of table '{}' kept changing while the commit read them",
-            mgr.table_name()
-        )))
+        let table = mgr.table_name();
+        Err(Error::write_conflict(
+            table.as_str(),
+            None,
+            None,
+            format!(
+                "the sealed volumes of table '{table}' kept changing while the commit read them"
+            ),
+        ))
     }
 
     /// One round of the cold recheck against `snapshot`: the keys of the

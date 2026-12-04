@@ -68,6 +68,15 @@ use smallvec::{smallvec, SmallVec};
 /// for the common case of a single version per row within a transaction.
 type VersionList = SmallVec<[RowVersion; 1]>;
 
+/// The key lock stripes a commit holds, inline for a commit of one or two
+pub type KeyLocks<'a> = SmallVec<[parking_lot::MutexGuard<'a, ()>; 2]>;
+
+/// The bit of `row_id`'s key lock stripe, one of 64
+#[inline]
+fn key_stripe(row_id: i64) -> u64 {
+    1 << ((row_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
+}
+
 /// Represents a specific version of a row with complete data
 ///
 
@@ -811,6 +820,46 @@ pub enum CommitOf {
     Unknown,
 }
 
+/// Where a writer stands, from one read of its status
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriterState {
+    /// Active or committing: its versions may still commit or go
+    Open,
+    /// Rolled back: its versions stand for nothing
+    RolledBack,
+    /// Committed, or no longer recorded
+    Ended,
+}
+
+/// The newest write in a version chain that is not rolled back, as a key
+/// check judges it
+enum NewestWrite<'v> {
+    /// The checking transaction's own
+    Own,
+    /// Another transaction's, not ended
+    Open(i64),
+    /// A committed live row
+    Live(&'v RowVersion),
+    /// A committed delete, or rolled back writes only
+    Ended,
+    /// No chain, or no visibility checker
+    Absent,
+}
+
+/// How a key a unique check met at a row stands
+pub(crate) enum MetKey {
+    /// Another transaction's write to the row is open
+    Open(Error),
+    /// A committed live row holds it, or the transaction's own
+    Held,
+    /// The row no longer holds it
+    Gone,
+    /// The row has no version in memory
+    Absent,
+    /// The store has no visibility checker
+    Unjudged,
+}
+
 /// Visibility checker trait - will be implemented by TransactionRegistry
 ///
 /// This allows VersionStore to check visibility without circular dependencies
@@ -880,6 +929,11 @@ pub trait VisibilityChecker: Send + Sync {
     /// sequence and so carrying [`UNSTAMPED`]
     fn commit_of(&self, _txn_id: i64) -> CommitOf {
         CommitOf::Unknown
+    }
+
+    /// Where `txn_id` stands, from one read of its status
+    fn writer_state(&self, _txn_id: i64) -> WriterState {
+        WriterState::Ended
     }
 
     /// The point a retention pass takes for `time` (nanoseconds): a version
@@ -1931,6 +1985,9 @@ pub struct VersionStore {
     indexes: RwLock<KeyMap<String, IndexEntry>>,
     /// Whether this store has been closed
     closed: AtomicBool,
+    /// Held by a commit with new keys, the stripes of its keys, from its key
+    /// check to its publication: two commits of one key cannot both publish it
+    key_stripes: Box<[Mutex<()>; 64]>,
     /// Whether the open left one of the table's listed volumes unloaded; the
     /// reads that take no table handle check it here, beside the hot rows
     cold_unavailable: AtomicBool,
@@ -2184,6 +2241,7 @@ impl VersionStore {
             schema: RwLock::new(CompactArc::new(schema)),
             indexes: RwLock::new(KeyMap::default()),
             closed: AtomicBool::new(false),
+            key_stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             cold_unavailable: AtomicBool::new(false),
             cold_read_only: std::sync::OnceLock::new(),
             cold_unsettled: std::sync::OnceLock::new(),
@@ -2233,6 +2291,7 @@ impl VersionStore {
             schema: RwLock::new(CompactArc::new(schema)),
             indexes: RwLock::new(KeyMap::default()),
             closed: AtomicBool::new(false),
+            key_stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             cold_unavailable: AtomicBool::new(false),
             cold_read_only: std::sync::OnceLock::new(),
             cold_unsettled: std::sync::OnceLock::new(),
@@ -3800,6 +3859,116 @@ impl VersionStore {
         }
 
         None
+    }
+
+    /// The key lock stripes `stripes` names, taken in stripe order
+    fn lock_key_stripes(&self, mut stripes: u64) -> KeyLocks<'_> {
+        let mut held = KeyLocks::new();
+        while stripes != 0 {
+            held.push(self.key_stripes[stripes.trailing_zeros() as usize].lock());
+            stripes &= stripes - 1;
+        }
+        held
+    }
+
+    /// The key lock stripe of `row_id`, once no commit holds it: one that
+    /// published an index entry for it before its row has published both.
+    /// Held, no commit publishes an entry for it
+    pub(crate) fn hold_key_publication(&self, row_id: i64) -> parking_lot::MutexGuard<'_, ()> {
+        self.key_stripes[key_stripe(row_id).trailing_zeros() as usize].lock()
+    }
+
+    /// Whether `txn_id` may publish new rows at `row_ids`: a key whose newest
+    /// version is another transaction's committed live row is taken, and one
+    /// whose writer, inserting or deleting, has not ended is a write conflict
+    /// with it. A rolled back writer's version is passed over for the one
+    /// before it. A store without a visibility checker judges none
+    pub fn check_new_keys(&self, row_ids: &[i64], txn_id: i64) -> Result<(), Error> {
+        if self.visibility_checker.is_none() || self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let versions = self.versions.read();
+        for &row_id in row_ids {
+            match self.newest_write(versions.get(row_id), txn_id) {
+                NewestWrite::Open(writer) => {
+                    drop(versions);
+                    return Err(self.open_write(row_id, writer));
+                }
+                NewestWrite::Live(_) => return Err(Error::PrimaryKeyConstraint { row_id }),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// How the key a unique check met at `row_id` stands for `txn_id`;
+    /// `holds` tells whether a committed live row's values hold it
+    pub(crate) fn met_key(
+        &self,
+        row_id: i64,
+        txn_id: i64,
+        holds: impl FnOnce(&Row) -> bool,
+    ) -> MetKey {
+        if self.visibility_checker.is_none() || self.closed.load(Ordering::Acquire) {
+            return MetKey::Unjudged;
+        }
+        let versions = self.versions.read();
+        match self.newest_write(versions.get(row_id), txn_id) {
+            NewestWrite::Open(writer) => {
+                drop(versions);
+                MetKey::Open(self.open_write(row_id, writer))
+            }
+            NewestWrite::Live(version) if holds(&version.data) => MetKey::Held,
+            NewestWrite::Live(_) | NewestWrite::Ended => MetKey::Gone,
+            NewestWrite::Own => MetKey::Held,
+            NewestWrite::Absent => MetKey::Absent,
+        }
+    }
+
+    /// The newest write in `entry`'s chain that is not rolled back, as a key
+    /// check judges it for `txn_id`; the store has a visibility checker
+    #[inline]
+    fn newest_write<'v>(
+        &self,
+        mut entry: Option<&'v VersionChainEntry>,
+        txn_id: i64,
+    ) -> NewestWrite<'v> {
+        let Some(checker) = self.visibility_checker.as_ref() else {
+            return NewestWrite::Absent;
+        };
+        if entry.is_none() {
+            return NewestWrite::Absent;
+        }
+        while let Some(version) = entry.map(|e| &e.version) {
+            let (writer, live) = match version.deleted_at_txn_id {
+                0 => (version.txn_id, true),
+                deleter => (deleter, false),
+            };
+            if writer == txn_id {
+                return NewestWrite::Own;
+            }
+            match checker.writer_state(writer) {
+                WriterState::RolledBack => entry = entry.and_then(|e| e.prev.as_deref()),
+                WriterState::Open => return NewestWrite::Open(writer),
+                WriterState::Ended if live => return NewestWrite::Live(version),
+                WriterState::Ended => return NewestWrite::Ended,
+            }
+        }
+        NewestWrite::Ended
+    }
+
+    /// The write conflict with `writer`, whose write to `row_id` is open
+    #[cold]
+    fn open_write(&self, row_id: i64, writer: i64) -> Error {
+        let table = self.name_now();
+        Error::write_conflict(
+            table.as_str(),
+            Some(row_id),
+            Some(writer),
+            format!(
+                "row {row_id} of table '{table}' has uncommitted changes from transaction {writer}"
+            ),
+        )
     }
 
     /// Check if any of the given row_ids have a visible version
@@ -6199,7 +6368,7 @@ impl VersionStore {
             Entry::Occupied(e) => {
                 let existing_txn = *e.get();
                 if existing_txn != txn_id {
-                    return Err(Self::claim_refused(row_id, existing_txn));
+                    return Err(self.claim_refused(row_id, existing_txn));
                 }
                 Ok(())
             }
@@ -6250,7 +6419,7 @@ impl VersionStore {
             if let Some(&holder) = map.get(row_id)
                 && holder != txn_id
             {
-                return Err(Self::claim_refused(row_id, holder));
+                return Err(self.claim_refused(row_id, holder));
             }
         }
         for row_id in row_ids {
@@ -6261,11 +6430,22 @@ impl VersionStore {
         Ok(())
     }
 
-    fn claim_refused(row_id: i64, holder: i64) -> Error {
-        Error::internal(format!(
-            "row {} has uncommitted changes from transaction {}",
-            row_id, holder
-        ))
+    /// The table's name as its schema has it now: a rename moves the store
+    /// under the new name and changes the schema, not `table_name`
+    pub(crate) fn name_now(&self) -> String {
+        self.schema().table_name_lower.clone()
+    }
+
+    fn claim_refused(&self, row_id: i64, holder: i64) -> Error {
+        let table = self.name_now();
+        Error::write_conflict(
+            table.as_str(),
+            Some(row_id),
+            Some(holder),
+            format!(
+                "row {row_id} of table '{table}' has uncommitted changes from transaction {holder}"
+            ),
+        )
     }
 
     /// Check if an index exists
@@ -6496,6 +6676,8 @@ impl VersionStore {
                 entry.index = index;
             }
         }
+        // An index a transaction took before names the old column
+        self.unique_generation.fetch_add(1, Ordering::AcqRel);
         self.publish_epoch.fetch_add(1, Ordering::SeqCst);
         self.index_epoch.fetch_add(2, Ordering::SeqCst);
         self.publishing.fetch_sub(1, Ordering::SeqCst);
@@ -8216,6 +8398,7 @@ impl FreshRows {
     }
 
     /// Takes `version` of `row_id` in, unless the slots run past `u32`
+    #[inline(always)]
     fn insert(&mut self, row_id: i64, version: RowVersion) -> Option<RowVersion> {
         let Ok(at) = u32::try_from(self.rows.len()) else {
             return Some(version);
@@ -8463,6 +8646,34 @@ pub(crate) fn unique_error(index: &dyn Index, values: &[Value], holder: i64) -> 
         column: index.column_names().join(", "),
         value: values.to_vec().into(),
         row_id: holder,
+    }
+}
+
+/// Whether `row`'s values at `column_ids` are the key `values`
+pub(crate) fn row_holds(row: &Row, column_ids: &[i32], values: &[Value]) -> bool {
+    column_ids
+        .iter()
+        .zip(values)
+        .all(|(&col_id, value)| row.get(col_id as usize) == Some(value))
+}
+
+/// Whether `index` still holds the key `values` for `row_id`
+fn index_holds(index: &dyn Index, values: &[Value], row_id: i64) -> bool {
+    let hnsw = index
+        .as_any()
+        .downcast_ref::<crate::storage::index::HnswIndex>();
+    match (hnsw, values) {
+        (Some(hnsw), [value]) => {
+            let mut passed = crate::common::I64Set::default();
+            while let Some(found) = hnsw.find_exact_duplicate(value, i64::MIN, Some(&passed)) {
+                if found == row_id {
+                    return true;
+                }
+                passed.insert(found);
+            }
+            false
+        }
+        _ => (index.find(values)).is_ok_and(|entries| entries.iter().any(|e| e.row_id == row_id)),
     }
 }
 
@@ -8960,7 +9171,10 @@ impl TransactionVersionStore {
                 }
             }
             _ => {
-                for entry in index.find(values)? {
+                let entries = index.find(values)?;
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::unique_index_found();
+                for entry in entries {
                     if entry.row_id != except && holds(entry.row_id) {
                         return Ok(Some(entry.row_id));
                     }
@@ -9240,6 +9454,23 @@ impl TransactionVersionStore {
     }
 
     pub fn put(&mut self, row_id: i64, data: Row, is_delete: bool) -> Result<(), Error> {
+        self.put_row(row_id, data, is_delete, false)
+    }
+
+    /// Inserts `row_id` where the statement found no row: a live row another
+    /// transaction committed there since is a primary key violation, not a
+    /// version this insert replaces
+    pub fn put_new(&mut self, row_id: i64, data: Row) -> Result<(), Error> {
+        self.put_row(row_id, data, false, true)
+    }
+
+    fn put_row(
+        &mut self,
+        row_id: i64,
+        data: Row,
+        is_delete: bool,
+        new_key: bool,
+    ) -> Result<(), Error> {
         self.local_written(row_id);
         self.promote(row_id);
         // Convert to Shared (Arc) storage immediately for efficient Arc sharing:
@@ -9249,13 +9480,14 @@ impl TransactionVersionStore {
 
         // One write order for the call (RowVersion::new would read the clock)
         let timestamp = next_write_order();
-        self.note_layout(timestamp)?;
-
-        // Create the row version with pre-computed timestamp
-        let mut rv = RowVersion::new_with_timestamp(self.txn_id, data, timestamp);
-        if is_delete {
-            rv.deleted_at_txn_id = self.txn_id;
-        }
+        let txn_id = self.txn_id;
+        let version = move |data| {
+            let mut rv = RowVersion::new_with_timestamp(txn_id, data, timestamp);
+            if is_delete {
+                rv.deleted_at_txn_id = txn_id;
+            }
+            rv
+        };
 
         // Check if we already have a local version for this row
         let has_local = self
@@ -9264,6 +9496,8 @@ impl TransactionVersionStore {
             .is_some_and(|lv| lv.contains_key(row_id));
 
         if has_local {
+            self.note_layout(timestamp)?;
+            let rv = version(data);
             if !is_delete {
                 self.note_key_change(row_id, &rv.data);
             }
@@ -9278,11 +9512,18 @@ impl TransactionVersionStore {
                 .write_set
                 .as_ref()
                 .is_none_or(|ws| !ws.contains_key(row_id));
+            let read_version = needs_write_set_entry
+                .then(|| (self.parent_store).get_visible_version(row_id, self.txn_id.into()))
+                .flatten();
+            // A new key over a version is judged by its writer before the
+            // write binds anything: taken, held by an open writer, or free again
+            if new_key && read_version.is_some() {
+                self.parent_store.check_new_keys(&[row_id], self.txn_id)?;
+            }
+            self.note_layout(timestamp)?;
+            let mut rv = version(data);
 
             if needs_write_set_entry {
-                let read_version = self
-                    .parent_store
-                    .get_visible_version(row_id, self.txn_id.into());
                 let row_exists = read_version.is_some();
 
                 // A new row past the first ones needs neither entry; it
@@ -9438,22 +9679,26 @@ impl TransactionVersionStore {
         };
         for change in &plan.cold {
             if latest(change.row_id).is_some() {
-                return Err(Self::written_since(change.row_id));
+                return Err(self.written_since(change.row_id));
             }
         }
         for (row_id, _, read) in &plan.hot {
             let read = (read.txn_id == self.txn_id).then_some(read.create_time);
             if latest(*row_id) != read {
-                return Err(Self::written_since(*row_id));
+                return Err(self.written_since(*row_id));
             }
         }
         Ok(layout)
     }
 
-    fn written_since(row_id: i64) -> Error {
-        Error::internal(format!(
-            "write conflict: row {row_id} was written since the statement read it"
-        ))
+    fn written_since(&self, row_id: i64) -> Error {
+        let table = self.parent_store.name_now();
+        Error::write_conflict(
+            table.as_str(),
+            Some(row_id),
+            None,
+            format!("row {row_id} of table '{table}' was written since the statement read it"),
+        )
     }
 
     /// Writes a planned UPDATE `check_planned` passed, under the same hold
@@ -9673,6 +9918,44 @@ impl TransactionVersionStore {
         self.local_rows().len()
     }
 
+    /// The write conflict when a key this transaction meets is held by
+    /// `row_id` and that row is not settled: another transaction's open
+    /// write, or a key no committed row version holds. None for its own
+    /// rows, a committed row whose values hold `key`, and a row a volume holds
+    pub(crate) fn open_holder(
+        &self,
+        row_id: i64,
+        key: Option<(&dyn Index, &[Value])>,
+    ) -> Option<Error> {
+        if self.get_latest_local(row_id).is_some() {
+            return None;
+        }
+        // A commit publishes a row's index entries before the row; the key
+        // is judged before another can
+        let published = self.parent_store.hold_key_publication(row_id);
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::key_publication_held();
+        let holds = |row: &Row| {
+            key.is_none_or(|(index, values)| row_holds(row, index.column_ids(), values))
+        };
+        let gone = match self.parent_store.met_key(row_id, self.txn_id, holds) {
+            MetKey::Open(conflict) => return Some(conflict),
+            MetKey::Held | MetKey::Unjudged => return None,
+            MetKey::Gone => true,
+            // A rollback takes the entries back before the rows: one still
+            // there is a row a volume holds
+            MetKey::Absent => {
+                let (index, values) = key?;
+                !index_holds(index, values, row_id)
+            }
+        };
+        drop(published);
+        gone.then(|| {
+            let table = self.parent_store.name_now();
+            crate::storage::traits::table::row_changed_unseen(&table, row_id)
+        })
+    }
+
     /// Get the latest local version for a specific row, if any.
     #[inline]
     pub fn get_latest_local(&self, row_id: i64) -> Option<&RowVersion> {
@@ -9759,6 +10042,59 @@ impl TransactionVersionStore {
     /// transaction concurrently inserted the same row_id to prevent lost writes
     /// when explicit PK values are used.
     pub fn detect_conflicts_safe(&self) -> Result<(), Error> {
+        self.check_and_hold_keys(&self.parent_store).map(drop)
+    }
+
+    /// `detect_conflicts_safe` for the commit, which holds the stripes of
+    /// its new keys, locked in order before they are checked, until its rows
+    /// are published
+    fn check_and_hold_keys<'p>(&self, parent: &'p VersionStore) -> Result<KeyLocks<'p>, Error> {
+        let mut stripes = 0u64;
+        if let Some(fresh) = self.fresh.as_ref() {
+            let ids = (fresh.iter().map(|(row_id, _)| row_id)).chain(fresh.moved.iter().copied());
+            for row_id in ids {
+                stripes |= key_stripe(row_id);
+                if stripes == u64::MAX {
+                    break;
+                }
+            }
+        }
+        // The write set's new keys: how many, and the first
+        let (mut set_inserts, mut first_insert) = (0usize, 0i64);
+        if let Some(write_set) = self.write_set.as_ref() {
+            for (row_id, write_entry) in write_set.iter() {
+                let Some(read_version) = &write_entry.read_version else {
+                    stripes |= key_stripe(row_id);
+                    set_inserts += 1;
+                    first_insert = row_id;
+                    continue;
+                };
+                // UPDATE path: check that the row hasn't been modified concurrently
+                match self.parent_store.get_latest_version_id(row_id) {
+                    Some(latest_txn_id) if latest_txn_id != read_version.txn_id => {
+                        let table = self.parent_store.name_now();
+                        return Err(Error::write_conflict(
+                            table.as_str(),
+                            Some(row_id),
+                            Some(latest_txn_id),
+                            format!("row {row_id} of table '{table}' was modified by another transaction"),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        // Row is absent from the hot B-tree. This happens when seal
+                        // moved the row to cold storage between our read and commit.
+                        // This is NOT a real conflict — the row data is unchanged,
+                        // just relocated. Skip the conflict check for this row.
+                        // The commit will add the updated version to hot, and the
+                        // skip-set mechanism at scan time handles dedup with cold.
+                        // Its index entries come before any version of it in memory
+                        stripes |= key_stripe(row_id);
+                    }
+                }
+            }
+        }
+        let keys = parent.lock_key_stripes(stripes);
         // A fresh row, or one moved out of the fresh rows, is an insert where
         // none was seen, asked as one, a chunk under one hold of the
         // parent's versions
@@ -9770,61 +10106,28 @@ impl TransactionVersionStore {
             while ids.peek().is_some() {
                 chunk.clear();
                 chunk.extend(ids.by_ref().take(4096));
-                if let Some(row_id) = self.parent_store.has_any_visible_version(
-                    &chunk,
-                    self.txn_id.into(),
-                    Deadline::NONE,
-                )? {
-                    return Err(Error::internal(format!(
-                        "write conflict: row {} was concurrently inserted by another transaction",
-                        row_id
-                    )));
+                // A key another transaction took: the same answer a key
+                // it sealed gives at the commit's recheck
+                self.parent_store.check_new_keys(&chunk, self.txn_id)?;
+            }
+        }
+        // INSERT path: no other transaction took a row_id this one inserted
+        // where it saw none, explicit or auto-increment; a lone one is asked
+        // without walking the write set again
+        match (set_inserts, self.write_set.as_ref()) {
+            (0, _) | (_, None) => {}
+            (1, _) => self
+                .parent_store
+                .check_new_keys(&[first_insert], self.txn_id)?,
+            (_, Some(write_set)) => {
+                for (row_id, entry) in write_set.iter() {
+                    if entry.read_version.is_none() {
+                        self.parent_store.check_new_keys(&[row_id], self.txn_id)?;
+                    }
                 }
             }
         }
-        let Some(write_set) = self.write_set.as_ref() else {
-            return Ok(());
-        };
-
-        for (row_id, write_entry) in write_set.iter() {
-            if let Some(read_version) = &write_entry.read_version {
-                // UPDATE path: check that the row hasn't been modified concurrently
-                match self.parent_store.get_latest_version_id(row_id) {
-                    Some(latest_txn_id) if latest_txn_id != read_version.txn_id => {
-                        return Err(Error::internal(format!(
-                            "write conflict: row {} was modified by another transaction",
-                            row_id
-                        )));
-                    }
-                    Some(_) => {}
-                    None => {
-                        // Row is absent from the hot B-tree. This happens when seal
-                        // moved the row to cold storage between our read and commit.
-                        // This is NOT a real conflict — the row data is unchanged,
-                        // just relocated. Skip the conflict check for this row.
-                        // The commit will add the updated version to hot, and the
-                        // skip-set mechanism at scan time handles dedup with cold.
-                    }
-                }
-            } else {
-                // INSERT path: check that no other transaction concurrently inserted
-                // the same row_id. This guards against TOCTOU races with explicit PK values.
-                // For auto-increment IDs this is effectively a no-op (AtomicI64 guarantees
-                // uniqueness), but it is the safety net for user-supplied PKs.
-                if self
-                    .parent_store
-                    .has_any_visible_version(&[row_id], self.txn_id.into(), Deadline::NONE)?
-                    .is_some()
-                {
-                    return Err(Error::internal(format!(
-                        "write conflict: row {} was concurrently inserted by another transaction",
-                        row_id
-                    )));
-                }
-            }
-        }
-
-        Ok(())
+        Ok(keys)
     }
 
     /// Commit local changes to parent store
@@ -9847,7 +10150,7 @@ impl TransactionVersionStore {
         // OCC validation: detect concurrent write conflicts.
         // Rows removed by seal (missing from hot B-tree) are not conflicts —
         // they were moved to cold segments, not modified by another transaction.
-        self.detect_conflicts_safe()?;
+        let _keys = self.check_and_hold_keys(&self.parent_store)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::commit_index_capture_next();
 
@@ -11653,6 +11956,19 @@ mod tests {
     }
 
     #[test]
+    fn test_delete_in_a_store_without_a_checker_commits() {
+        let store = Arc::new(VersionStore::new("test_table", test_schema()));
+        let mut first = TransactionVersionStore::new(Arc::clone(&store), 1);
+        first
+            .put(1, Row::from(vec![Value::from(42)]), false)
+            .unwrap();
+        first.commit().unwrap();
+        let mut second = TransactionVersionStore::new(Arc::clone(&store), 2);
+        second.put(1, Row::new(), true).unwrap();
+        second.commit().unwrap();
+    }
+
+    #[test]
     fn test_transaction_version_store_rollback() {
         let checker = Arc::new(TestVisibilityChecker::new());
         let store = Arc::new(VersionStore::with_visibility_checker(
@@ -11711,6 +12027,18 @@ mod tests {
             "Chain depth {} exceeds limit+1",
             chain_depth
         );
+    }
+
+    #[test]
+    fn test_a_met_key_in_a_store_without_a_checker_stays_a_violation() {
+        let store = Arc::new(VersionStore::new("test_table", test_schema()));
+        let mut first = TransactionVersionStore::new(Arc::clone(&store), 1);
+        first
+            .put(1, Row::from(vec![Value::from(42)]), false)
+            .unwrap();
+        first.commit().unwrap();
+        let second = TransactionVersionStore::new(Arc::clone(&store), 2);
+        assert!(second.open_holder(1, None).is_none());
     }
 
     #[test]

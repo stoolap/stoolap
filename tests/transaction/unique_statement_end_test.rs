@@ -525,3 +525,25 @@ fn a_unique_index_a_transaction_creates_is_judged_by_its_own_rows() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn a_key_repeated_after_its_column_was_renamed_names_the_new_column() {
+    let db = Database::open("memory://unique_statement_end_renamed_column").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)",
+        "INSERT INTO t VALUES (1, 1), (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let session = db.clone();
+    session.execute("BEGIN", ()).unwrap();
+    session
+        .execute("UPDATE t SET v = 3 WHERE id = 1", ())
+        .unwrap();
+    db.execute("ALTER TABLE t RENAME COLUMN v TO k", ())
+        .unwrap();
+    match session.execute("UPDATE t SET k = 2 WHERE id = 1", ()) {
+        Err(stoolap::Error::UniqueConstraint { column, .. }) => assert_eq!(column, "k"),
+        other => panic!("{other:?}"),
+    }
+}

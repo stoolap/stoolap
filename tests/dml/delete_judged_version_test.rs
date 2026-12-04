@@ -162,9 +162,20 @@ fn a_parent_row_changed_since_the_scan_refuses_the_delete() {
     for sql in NOT_PUSHED {
         each_layout("parent", &child, |db| {
             let fired = commit_between(db, "UPDATE t SET v = 20 WHERE id = 1");
-            let error = delete(db, sql).unwrap_err().to_string();
+            let error = delete(db, sql).unwrap_err();
             assert!(fired.get(), "{sql}: the commit did not come between");
-            assert!(error.contains("write conflict"), "{sql}: {error}");
+            // The version the row reads now is the UPDATE's, whose writer is known
+            assert!(
+                matches!(
+                    error,
+                    stoolap::Error::WriteConflict {
+                        row_id: Some(1),
+                        holder: Some(_),
+                        ..
+                    }
+                ),
+                "{sql}: {error:?}"
+            );
             assert_eq!(rows(db).len(), 3, "{sql}");
             assert_eq!(
                 db.query_one::<i64, _>("SELECT COUNT(*) FROM c", ())

@@ -136,8 +136,11 @@ impl KeyHolds {
     }
 
     fn conflict(table: &str, column: &str, value: &Value, holder: i64) -> Error {
-        Error::internal(format!(
-            "write conflict: key {column} = {value} of table '{table}' is held by transaction {holder}"
-        ))
+        Error::write_conflict(
+            table,
+            None,
+            Some(holder),
+            format!("key {column} = {value} of table '{table}' is held by transaction {holder}"),
+        )
     }
 }

@@ -1021,7 +1021,8 @@ impl MVCCTable {
             .collect();
         for (row_id, key) in keys {
             if let Some(holder) = store.claim_key(index, &key, row_id)? {
-                return Err(unique_error(index, &key, holder));
+                return Err((store.open_holder(holder, Some((index, &key))))
+                    .unwrap_or_else(|| unique_error(index, &key, holder)));
             }
         }
         Ok(())
@@ -2139,7 +2140,8 @@ impl MVCCTable {
                 if let Some(holder) = store.claim_key(&**index, &values, row_id)? {
                     // The row is not written: its keys of the indexes before go
                     store.release_keys(row_id);
-                    return Err(unique_error(&**index, &values, holder));
+                    return Err((store.open_holder(holder, Some((&**index, &values))))
+                        .unwrap_or_else(|| unique_error(&**index, &values, holder)));
                 }
             }
             return Ok(());
@@ -2176,15 +2178,8 @@ impl MVCCTable {
         match latest {
             None => true,
             Some(version) if version.is_deleted() => false,
-            Some(version) => Self::row_holds(&version.data, column_ids, values),
+            Some(version) => super::version_store::row_holds(&version.data, column_ids, values),
         }
-    }
-
-    fn row_holds(row: &Row, column_ids: &[i32], values: &[Value]) -> bool {
-        column_ids
-            .iter()
-            .zip(values)
-            .all(|(&col_id, value)| row.get(col_id as usize) == Some(value))
     }
 
     /// Refuses `row` when a unique index holds one of its keys for a row
@@ -2216,6 +2211,10 @@ impl MVCCTable {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::unique_index_found();
             if let Some(row_id) = taken(&entries, column_ids, &values) {
+                let key = Some((&**index, values.as_slice()));
+                if let Some(conflict) = self.local_store()?.read().open_holder(row_id, key) {
+                    return Err(conflict);
+                }
                 let col_names: Vec<&str> = column_ids
                     .iter()
                     .map(|&col_id| {
@@ -2248,7 +2247,7 @@ impl MVCCTable {
     /// the keys its check entered back out
     fn put_inserted(&self, row_id: i64, row: Row) -> Result<()> {
         let mut store = self.writes()?;
-        let put = store.put(row_id, row, false);
+        let put = store.put_new(row_id, row);
         if put.is_err() {
             store.release_keys(row_id);
         }
@@ -3296,8 +3295,7 @@ impl MVCCTable {
             .iter()
             .filter_map(|(row_id, _, read)| (read.txn_id != self.txn_id).then_some(*row_id));
         self.version_store
-            .claim_rows_all_or_none(committed, self.txn_id)
-            .map_err(|e| Error::internal(e.to_string()))?;
+            .claim_rows_all_or_none(committed, self.txn_id)?;
         txn_versions.publish_planned(plan, layout);
         Ok(count)
     }
@@ -4085,9 +4083,7 @@ impl Table for MVCCTable {
         // The claim and its write set entry change together, so a failed
         // statement's release cannot fall between them
         let mut writes = self.writes()?;
-        self.version_store
-            .try_claim_row(row_id, self.txn_id)
-            .map_err(|e| Error::internal(e.to_string()))?;
+        self.version_store.try_claim_row(row_id, self.txn_id)?;
         // Track this claim in TransactionVersionStore's write_set so that
         // commit/rollback releases it. Without this, claims made directly
         // on VersionStore (for cold row UPDATE/DELETE) are never released
@@ -5380,6 +5376,17 @@ impl Table for MVCCTable {
 
     fn get_index(&self, name: &str) -> Option<std::sync::Arc<dyn Index>> {
         self.version_store.get_index(name)
+    }
+
+    fn unseen_row_conflict(&self, row_id: i64) -> Error {
+        (self.txn_versions.as_ref())
+            .and_then(|store| store.read().open_holder(row_id, None))
+            .unwrap_or_else(|| {
+                crate::storage::traits::table::row_changed_unseen(
+                    &self.version_store.name_now(),
+                    row_id,
+                )
+            })
     }
 
     fn for_each_unique_non_pk_index(

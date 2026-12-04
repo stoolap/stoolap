@@ -578,3 +578,21 @@ fn test_on_conflict_do_update_insert_select() {
     assert_eq!(results[0], (1, "alice_v2".to_string(), 99));
     assert_eq!(results[1], (2, "bob".to_string(), 50));
 }
+
+#[test]
+fn on_conflict_names_a_unique_column_whose_name_holds_a_comma() {
+    let db = Database::open("memory://composite_upsert_comma_name").unwrap();
+    db.execute(
+        "CREATE TABLE q (id INTEGER PRIMARY KEY, \"a, b\" INTEGER UNIQUE, v INTEGER)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO q VALUES (1, 5, 0)", ()).unwrap();
+    db.execute(
+        "INSERT INTO q VALUES (2, 5, 1) ON CONFLICT (\"a, b\") DO UPDATE SET v = 9",
+        (),
+    )
+    .unwrap();
+    let v: i64 = db.query_one("SELECT v FROM q WHERE id = 1", ()).unwrap();
+    assert_eq!(v, 9);
+}
