@@ -29,43 +29,55 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "memory",
         "values",
         "SELECT DISTINCT g FROM t",
-        "SELECT DISTINCT g FROM t WHERE id + 0 = id",
+        "SELECT DISTINCT g + 0 AS g FROM t",
     ),
     (
         "memory",
         "values",
         "SELECT DISTINCT g AS x FROM t ORDER BY x DESC LIMIT 2",
-        "SELECT DISTINCT g AS x FROM t WHERE id + 0 = id ORDER BY x DESC LIMIT 2",
+        "SELECT DISTINCT g + 0 AS x FROM t ORDER BY x DESC LIMIT 2",
     ),
     (
         "sealed",
         "values",
         "SELECT DISTINCT g FROM t",
-        "SELECT DISTINCT g FROM t WHERE id + 0 = id",
+        "SELECT DISTINCT g + 0 AS g FROM t",
     ),
     (
         "sealed",
         "values",
         "SELECT DISTINCT s FROM t ORDER BY s",
-        "SELECT DISTINCT s FROM t WHERE id + 0 = id ORDER BY s",
+        "SELECT DISTINCT LOWER(s) AS s FROM t",
     ),
     (
         "mixed",
         "values",
         "SELECT DISTINCT g FROM t",
-        "SELECT DISTINCT g FROM t WHERE id + 0 = id",
+        "SELECT DISTINCT g + 0 AS g FROM t",
     ),
     (
         "memory",
         "rows",
+        "SELECT DISTINCT a + 0 AS a FROM t WHERE a > 0",
+        "SELECT DISTINCT a + 0 AS a FROM t WHERE a > 0 AND id + 0 = id",
+    ),
+    (
+        "memory",
+        "grouped",
         "SELECT DISTINCT a FROM t WHERE a > 0",
-        "SELECT DISTINCT a FROM t WHERE a > 0 AND id + 0 = id",
+        "SELECT DISTINCT a + 0 AS a FROM t WHERE a > 0",
     ),
     (
         "sealed",
-        "rows",
+        "grouped",
         "SELECT DISTINCT g, s FROM t ORDER BY g, s",
-        "SELECT DISTINCT g, s FROM t WHERE id + 0 = id ORDER BY g, s",
+        "SELECT DISTINCT g + 0 AS g, LOWER(s) AS s FROM t",
+    ),
+    (
+        "mixed",
+        "grouped",
+        "SELECT DISTINCT t.s, t.g FROM t WHERE id > 1",
+        "SELECT DISTINCT LOWER(s) AS s, g + 0 AS g FROM t WHERE id > 1",
     ),
     (
         "memory",
@@ -219,5 +231,50 @@ fn a_transaction_with_its_own_writes_reads_its_rows_not_the_values() {
     tx.execute("DELETE FROM t WHERE g = 2", ()).unwrap();
     assert_eq!(values(&mut tx, read), vec![None, Some(1), Some(9)]);
     assert_eq!(distinct_paths_taken(), ["rows"], "after its writes");
+    tx.rollback().unwrap();
+}
+
+#[test]
+fn a_distinct_of_columns_groups_and_reads_a_transaction_s_own_writes() {
+    let db = open(
+        Database::open("memory://distinct_path_grouped_transaction").unwrap(),
+        false,
+    );
+    let plan: Vec<String> = db
+        .query("EXPLAIN SELECT DISTINCT g, s FROM t", ())
+        .unwrap()
+        .map(|row| row.unwrap().get::<String>(0).unwrap())
+        .collect();
+    assert_eq!(
+        plan,
+        [
+            "Aggregate g, s by g, s",
+            "  StorageGrouped t (g, s)",
+            "  else SeqScan t"
+        ]
+    );
+    let mut tx = db.begin().unwrap();
+    let rows = |tx: &mut stoolap::api::Transaction| -> Vec<String> {
+        reset_distinct_paths();
+        let mut rows: Vec<String> = tx
+            .query("SELECT DISTINCT g, s FROM t", ())
+            .unwrap()
+            .map(|row| {
+                let row = row.unwrap();
+                format!(
+                    "{}|{}",
+                    render(row.get_value(0).unwrap()),
+                    row.get_value(1).unwrap()
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    tx.execute("INSERT INTO t VALUES (6, 9, 'z', 3)", ())
+        .unwrap();
+    tx.execute("DELETE FROM t WHERE g = 2", ()).unwrap();
+    assert_eq!(rows(&mut tx), ["NULL|y", "i:1|x", "i:9|z"]);
+    assert_eq!(distinct_paths_taken(), ["grouped"]);
     tx.rollback().unwrap();
 }
