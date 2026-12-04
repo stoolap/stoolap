@@ -981,10 +981,9 @@ pub(crate) fn prepared_branch(
 }
 
 /// `stmt`, a SELECT DISTINCT of columns of `schema`, as the GROUP BY of
-/// them, which gives the same rows and every grouped read; None for any
-/// other statement, for one column read without a WHERE, which the
-/// column's distinct values answer, and for a LIMIT without an ORDER BY,
-/// whose rows stop the read once enough are new
+/// them, which gives the same rows and the grouped reads; None otherwise,
+/// and where DISTINCT reads better: one column without a WHERE (its
+/// distinct values), a LIMIT without ORDER BY (it stops early)
 fn distinct_as_grouping(stmt: &SelectStatement, schema: &Schema) -> Option<SelectStatement> {
     if !stmt.distinct
         || stmt.limit.is_some() && stmt.order_by.is_empty()
@@ -997,8 +996,11 @@ fn distinct_as_grouping(stmt: &SelectStatement, schema: &Schema) -> Option<Selec
         return None;
     }
     let shape = get_classification(stmt);
+    // A subquery leaves the rows to the run, which holds them all to group
     if shape.has_aggregation
         || shape.has_window_functions
+        || shape.where_has_subqueries
+        || shape.output_has_subqueries
         || distinct_values_column(stmt, &shape, schema).is_some()
     {
         return None;
@@ -1007,13 +1009,20 @@ fn distinct_as_grouping(stmt: &SelectStatement, schema: &Schema) -> Option<Selec
         .columns
         .iter()
         .map(|item| {
+            let alias = match item {
+                Expression::Aliased(aliased) => Some(&aliased.alias.value_lower),
+                _ => None,
+            };
             let item = unaliased(item);
             let name = match item {
                 Expression::Identifier(id) => &id.value_lower,
                 Expression::QualifiedIdentifier(qid) => &qid.name.value_lower,
                 _ => return None,
             };
-            schema.has_column(name).then(|| item.clone())
+            // A group key reads an alias before a column: one naming
+            // another column would group by the wrong one
+            let renames = alias.is_some_and(|a| a != name && schema.has_column(a));
+            (schema.has_column(name) && !renames).then(|| item.clone())
         })
         .collect::<Option<Vec<_>>>()?;
     Some(SelectStatement {
@@ -4488,6 +4497,9 @@ pub(crate) struct RowsRead<'p> {
     source_values: Option<&'p [Box<[SharedProgram]>]>,
     /// The output asks the statement's blocks, which the run answers
     blocks: bool,
+    /// A DISTINCT run as a grouping, whose rows stream into the groups as
+    /// a DISTINCT keeps only the rows it has not seen
+    distinct_grouped: bool,
 }
 
 impl RowsRead<'_> {
@@ -4741,6 +4753,7 @@ impl PreparedSelect {
             constant_where: self.constant_where,
             source_values: self.source_values.as_deref(),
             blocks: false,
+            distinct_grouped: self.distinct_grouped,
         }
     }
 
@@ -10518,6 +10531,7 @@ impl PreparedGrouped {
             constant_where: self.constant_where,
             source_values: self.source_values.as_deref(),
             blocks: true,
+            distinct_grouped: false,
         })
     }
 
@@ -14312,14 +14326,19 @@ impl Executor {
     ) -> Result<T> {
         // Rows the table shares cost nothing to hold and are read at once;
         // rows decoded from volumes stream, unless the feed splits them over
-        // the thread pool
-        let hold = !table.narrows_scans();
+        // the thread pool. A DISTINCT's groups take its rows one at a time,
+        // holding only the distinct ones, as DISTINCT does
+        let hold = !table.narrows_scans() && !prepared.distinct_grouped;
+        let hint = match prepared.distinct_grouped {
+            true => 0,
+            false => table.row_count_hint(),
+        };
         let read = |take, keep: &mut dyn FnMut(i64, u64, Row) -> bool| {
             let read = (prepared.where_, prepared.scan());
             runner.passing_rows(read, None, table, ctx, None, take, keep)
         };
         let run = (runner, prepared);
-        self.passed_input(stmt, ctx, run, (hold, table.row_count_hint()), read, feed)
+        self.passed_input(stmt, ctx, run, (hold, hint), read, feed)
     }
 
     /// `feed` over the rows `read` gives, as `take` asks and handing each it

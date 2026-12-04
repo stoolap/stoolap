@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Every path that answers a DISTINCT answers as the rows path does, and
-//! every path is exercised: a path added without a case here fails the
-//! coverage check
+//! Every path that answers a DISTINCT gives its recorded answer, recorded
+//! only when the rows path answers the same, and every path is exercised:
+//! a path added without a case here fails the coverage check
 
 #![cfg(feature = "test-failpoints")]
 
@@ -22,8 +22,12 @@ use stoolap::core::Value;
 use stoolap::test_failpoints::{distinct_paths, distinct_paths_taken, reset_distinct_paths};
 use stoolap::Database;
 
+use crate::oracle;
+
+const RECORDED: oracle::Answers = answers!("distinct_path_equivalence");
+
 /// (context, path the query takes there, query, the same query on the rows
-/// path)
+/// path, which confirms the answer recorded)
 const CASES: &[(&str, &str, &str, &str)] = &[
     (
         "memory",
@@ -80,6 +84,12 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "SELECT DISTINCT LOWER(s) AS s, g + 0 AS g FROM t WHERE id > 1",
     ),
     (
+        "sealed",
+        "rows",
+        "SELECT DISTINCT a AS g, g AS x FROM t WHERE id > 0",
+        "SELECT DISTINCT a + 0 AS g, g + 0 AS x FROM t WHERE id > 0",
+    ),
+    (
         "memory",
         "scan",
         "SELECT DISTINCT a + 0 FROM t WHERE a > (SELECT MIN(g) FROM t)",
@@ -111,6 +121,7 @@ fn render(value: &Value) -> String {
     match value {
         Value::Integer(n) => format!("i:{n}"),
         Value::Float(f) => format!("f:{f:?}"),
+        Value::Text(s) => format!("t:{s}"),
         other => format!("{other}"),
     }
 }
@@ -181,15 +192,23 @@ fn every_distinct_path_answers_as_the_rows_path() {
             _ => &memory,
         };
         let (got, taken) = run(db, sql);
-        let (want, reference_taken) = run(db, reference);
         if taken != [path] {
             wrong.push(format!("{ctx}: {sql}: took {taken:?}, expected [{path}]"));
         }
-        if reference_taken != ["rows"] {
-            wrong.push(format!("{ctx}: {reference}: took {reference_taken:?}"));
-        }
-        if got != want {
-            wrong.push(format!("{ctx}: {sql}: got {got:?}, rows path {want:?}"));
+        let lines = |answer: Answer| {
+            answer.map(|(columns, rows)| {
+                let names = format!("columns: {}", columns.join("|"));
+                std::iter::once(names).chain(rows).collect::<Vec<_>>()
+            })
+        };
+        let confirm = || {
+            let (want, reference_taken) = run(db, reference);
+            assert_eq!(reference_taken, ["rows"], "{ctx}: {reference}");
+            lines(want)
+        };
+        let key = format!("{ctx}: {sql}");
+        if let Some(error) = oracle::check_confirmed(&RECORDED, &key, &lines(got), confirm) {
+            wrong.push(error);
         }
         covered.extend(taken);
     }
