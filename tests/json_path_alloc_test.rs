@@ -51,10 +51,11 @@ unsafe impl GlobalAlloc for ThreadCounting {
 #[global_allocator]
 static COUNTING: ThreadCounting = ThreadCounting;
 
-fn allocations<T>(run: impl FnOnce() -> T) -> usize {
+/// The allocations `run` makes, and what it returns, dropped after the count
+fn allocations<T>(run: impl FnOnce() -> T) -> (usize, T) {
     let before = ALLOCATIONS.with(Cell::get);
-    drop(run());
-    ALLOCATIONS.with(Cell::get) - before
+    let out = run();
+    (ALLOCATIONS.with(Cell::get) - before, out)
 }
 
 #[test]
@@ -63,13 +64,19 @@ fn a_json_path_allocates_nothing_per_step() {
     let path = |p: &str| Value::text(p);
 
     // Both read a number; the longer path walks five steps instead of one
-    let short = allocations(|| JsonExtractFunction.evaluate(&[doc.clone(), path("$.x")]));
-    let long = allocations(|| JsonExtractFunction.evaluate(&[doc.clone(), path("$.a.b.c[1]")]));
+    let (short, one) = allocations(|| JsonExtractFunction.evaluate(&[doc.clone(), path("$.x")]));
+    let (long, three) =
+        allocations(|| JsonExtractFunction.evaluate(&[doc.clone(), path("$.a.b.c[1]")]));
+    assert_eq!(one.unwrap(), Value::Integer(1));
+    assert_eq!(three.unwrap(), Value::Integer(3));
     assert_eq!(long, short, "JSON_EXTRACT over five steps against one");
 
     // A path costs JSON_TYPE its own copy of the path text and nothing more
-    let bare = allocations(|| JsonTypeFunction.evaluate(std::slice::from_ref(&doc)));
-    let walked = allocations(|| JsonTypeFunction.evaluate(&[doc.clone(), path("$.a.b.c[1]")]));
+    let (bare, object) = allocations(|| JsonTypeFunction.evaluate(std::slice::from_ref(&doc)));
+    let (walked, number) =
+        allocations(|| JsonTypeFunction.evaluate(&[doc.clone(), path("$.a.b.c[1]")]));
+    assert_eq!(object.unwrap(), Value::text("object"));
+    assert_eq!(number.unwrap(), Value::text("number"));
     assert_eq!(walked, bare + 1, "JSON_TYPE with a path against without");
 }
 
@@ -80,11 +87,23 @@ fn json_each_makes_a_row_only_when_it_is_read() {
         Value::text(format!("[{}]", items.join(",")))
     };
     let first_row = |doc: &Value| {
-        allocations(|| {
-            let mut rows = JsonEachFunction.generate(std::slice::from_ref(doc), None)?;
+        let (count, row) = allocations(|| {
+            let mut rows = JsonEachFunction
+                .generate(std::slice::from_ref(doc), None)
+                .unwrap();
             let mut row = Row::new();
-            rows.next_into(&mut row)
-        })
+            assert!(rows.next_into(&mut row).unwrap(), "no first row");
+            row
+        });
+        assert_eq!(
+            [row.get(0), row.get(1), row.get(2)],
+            [
+                Some(&Value::Integer(0)),
+                Some(&Value::json("0")),
+                Some(&Value::text("number")),
+            ]
+        );
+        count
     };
     let (small, large) = (array(1_000), array(100_000));
     let short = first_row(&small);
