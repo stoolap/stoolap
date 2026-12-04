@@ -17,10 +17,16 @@
 
 use stoolap::Database;
 
+use crate::oracle;
+
+const RECORDED: oracle::Answers = answers!("not_equal_index_read");
+const RECORDED_WRITES: oracle::Answers = answers!("not_equal_index_writes");
+
 const READ: &str = "Index t_status (status <> as two ranges, if the value holds most rows)";
 
-/// `t` with an index on `status`, and `u` with the same rows and none, the
-/// answers' oracle: 'done' holds 90 rows, 'open' 8, NULL 2
+/// `t` with an index on `status`, and `u` with the same rows and none, whose
+/// scan confirms an answer before it is recorded: 'done' holds 90 rows,
+/// 'open' 8, NULL 2
 fn open(dsn: &str) -> Database {
     let db = Database::open(dsn).unwrap();
     for table in ["t", "u"] {
@@ -44,11 +50,16 @@ fn open(dsn: &str) -> Database {
     db
 }
 
-fn ids(db: &Database, sql: &str, value: &str) -> Vec<i64> {
-    db.query(sql, (value,))
-        .unwrap()
-        .map(|row| row.unwrap().get::<i64>(0).unwrap())
-        .collect()
+/// The column names, then the rows in the statement's order
+fn answer(db: &Database, sql: &str, value: &str) -> Result<Vec<String>, String> {
+    let rows = db.query(sql, (value,)).map_err(|e| e.to_string())?;
+    let mut found = vec![format!("{:?}", rows.columns())];
+    for row in rows {
+        let row = row.map_err(|e| e.to_string())?;
+        let values: Vec<_> = (0..row.len()).map(|i| row.get_value(i)).collect();
+        found.push(format!("{values:?}"));
+    }
+    Ok(found)
 }
 
 fn lines(db: &Database, sql: &str, value: &str) -> Vec<String> {
@@ -60,42 +71,43 @@ fn lines(db: &Database, sql: &str, value: &str) -> Vec<String> {
 }
 
 const STATEMENTS: [&str; 6] = [
-    "SELECT id FROM {t} WHERE status <> $1 ORDER BY id",
-    "SELECT id FROM {t} WHERE status <> $1 AND v = 3 ORDER BY id",
-    "SELECT id FROM {t} WHERE status <> $1 AND status > 'a' ORDER BY id",
-    "SELECT id FROM {t} WHERE status <> $1 OR id = 7 ORDER BY id",
-    "SELECT id FROM {t} WHERE $1 <> status ORDER BY id",
-    "SELECT id FROM {t} WHERE status <> 'done' AND status <> $1 ORDER BY id",
+    "SELECT id, status FROM {t} WHERE status <> $1 ORDER BY id",
+    "SELECT id, status FROM {t} WHERE status <> $1 AND v = 3 ORDER BY id",
+    "SELECT id, status FROM {t} WHERE status <> $1 AND status > 'a' ORDER BY id",
+    "SELECT id, status FROM {t} WHERE status <> $1 OR id = 7 ORDER BY id",
+    "SELECT id, status FROM {t} WHERE $1 <> status ORDER BY id",
+    "SELECT id, status FROM {t} WHERE status <> 'done' AND status <> $1 ORDER BY id",
 ];
 
-fn assert_answers_as_a_scan(db: &Database) {
+/// What is wrong with `db`'s answers to the statements in `context`
+fn check_answers(db: &Database, context: &str, wrong: &mut Vec<String>) {
     for statement in STATEMENTS {
         for value in ["done", "open", "absent", ""] {
-            let read = ids(db, &statement.replace("{t}", "t"), value);
-            let scanned = ids(db, &statement.replace("{t}", "u"), value);
-            assert_eq!(read, scanned, "{statement} with {value:?}");
+            let sql = statement.replace("{t}", "t");
+            let key = format!("{context}: {sql} with {value:?}");
+            let got = answer(db, &sql, value);
+            let twin = || answer(db, &statement.replace("{t}", "u"), value);
+            wrong.extend(oracle::check_confirmed(&RECORDED, &key, &got, twin));
         }
     }
 }
 
 #[test]
-fn a_not_equal_answers_as_a_scan_does() {
-    let db = open("memory://not_equal_answers");
-    assert_answers_as_a_scan(&db);
-    let null: Vec<i64> = db
-        .query("SELECT id FROM t WHERE status <> NULL", ())
-        .unwrap()
-        .map(|row| row.unwrap().get::<i64>(0).unwrap())
-        .collect();
-    assert!(null.is_empty());
-}
+fn a_not_equal_gives_its_recorded_answers() {
+    let mut wrong = Vec::new();
 
-#[test]
-fn a_not_equal_answers_as_a_scan_does_over_sealed_rows() {
+    let db = open("memory://not_equal_answers");
+    check_answers(&db, "memory", &mut wrong);
+    let sql = "SELECT id FROM t WHERE status <> NULL AND $1 = $1";
+    let got = answer(&db, sql, "");
+    wrong.extend(oracle::check_confirmed(&RECORDED, sql, &got, || {
+        answer(&db, &sql.replace(" t ", " u "), "")
+    }));
+
+    // Hot rows beside sealed ones, one of them a sealed row's new version
     let dir = tempfile::tempdir().unwrap();
     let db = open(&format!("file://{}", dir.path().display()));
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    // Hot rows beside the sealed ones, one of them a sealed row's new version
     for table in ["t", "u"] {
         db.execute(
             &format!("UPDATE {table} SET status = 'open' WHERE id = 1"),
@@ -108,11 +120,9 @@ fn a_not_equal_answers_as_a_scan_does_over_sealed_rows() {
         )
         .unwrap();
     }
-    assert_answers_as_a_scan(&db);
-}
+    check_answers(&db, "sealed", &mut wrong);
 
-#[test]
-fn a_transaction_reads_its_own_rows_beside_the_ranges() {
+    // A transaction's own rows beside the ranges
     let db = open("memory://not_equal_own_rows");
     db.execute("BEGIN", ()).unwrap();
     for table in ["t", "u"] {
@@ -129,13 +139,23 @@ fn a_transaction_reads_its_own_rows_beside_the_ranges() {
         db.execute(&format!("DELETE FROM {table} WHERE id = 20"), ())
             .unwrap();
     }
-    assert_answers_as_a_scan(&db);
+    check_answers(&db, "transaction", &mut wrong);
     db.execute("ROLLBACK", ()).unwrap();
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
-fn a_write_by_a_not_equal_changes_the_rows_a_scan_would() {
+fn a_write_by_a_not_equal_leaves_its_recorded_rows() {
     let db = open("memory://not_equal_writes");
+    let mut wrong = Vec::new();
+    let state = "SELECT id, status, v FROM {t} WHERE $1 = $1 ORDER BY id";
+    let mut check = |step: &str| {
+        let got = answer(&db, &state.replace("{t}", "t"), "");
+        let key = format!("after {step}");
+        let twin = || answer(&db, &state.replace("{t}", "u"), "");
+        wrong.extend(oracle::check_confirmed(&RECORDED_WRITES, &key, &got, twin));
+    };
     for value in ["done", "open"] {
         for table in ["t", "u"] {
             db.execute(
@@ -144,11 +164,7 @@ fn a_write_by_a_not_equal_changes_the_rows_a_scan_would() {
             )
             .unwrap();
         }
-        let sql = "SELECT id FROM {t} WHERE $1 = $1 ORDER BY v, id";
-        assert_eq!(
-            ids(&db, &sql.replace("{t}", "t"), value),
-            ids(&db, &sql.replace("{t}", "u"), value)
-        );
+        check(&format!("UPDATE WHERE status <> {value:?}"));
     }
     for table in ["t", "u"] {
         db.execute(
@@ -157,11 +173,8 @@ fn a_write_by_a_not_equal_changes_the_rows_a_scan_would() {
         )
         .unwrap();
     }
-    let sql = "SELECT id FROM {t} WHERE $1 = $1 ORDER BY id";
-    assert_eq!(
-        ids(&db, &sql.replace("{t}", "t"), ""),
-        ids(&db, &sql.replace("{t}", "u"), "")
-    );
+    check("DELETE WHERE status <> \"done\"");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
