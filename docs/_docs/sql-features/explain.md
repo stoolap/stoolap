@@ -207,6 +207,8 @@ Project id, name, category, value
       Index idx_value (value range)
 ```
 
+A `<>` on a column a B-tree index holds shows `<> as two ranges, if the value holds most rows`. Each run counts in the index the rows that hold the value and the rows on either side of it: when the value holds at least as many, the run reads the two ranges around it, otherwise it scans. So `status <> 'done'` reads the few rows that are not done, and `status <> 'open'`, with few rows open, scans. The `Paths:` line of EXPLAIN ANALYZE shows which one the run took. A Hash, Bitmap or BOOLEAN index is not read for a `<>`.
+
 An OR whose operands an index reads only some of is read by every row, unless a LIMIT stops the read: then the indexed operands are read first, and a scan finds the rest only if they do not fill it. The plan shows both:
 
 ```sql
@@ -805,6 +807,7 @@ Subqueries:
 | the count the index on k holds, else a scan | A `COUNT(*)` of one equality is counted from the index where it answers for the call |
 | the row its key names | The equality on the primary key reads that one row |
 | its pushed conditions, a scan | The rows the conditions the scan takes pass, or every row |
+| its pushed conditions, the first rows by ts where the table reads them in that order | A subquery whose WHERE the scan takes whole, ordered by the one column `ts` with a `LIMIT`, such as `(SELECT v FROM e WHERE e.k = q.k ORDER BY e.ts DESC LIMIT 1)`: each call reads only the rows its `LIMIT` and `OFFSET` keep, by the table's top-k read the same statement with the value written in takes (`TopK`); where the table cannot read them in that order (a FLOAT column, or rows the transaction changed), the rows the conditions pass |
 
 ### Comparing Estimated vs Actual
 
@@ -830,7 +833,7 @@ For a planned single-table SELECT:
 | PkGet | Reads the one row the primary key names |
 | UniqueGet | Reads the one row a unique index of one column names for its equality |
 | IndexScan | Reads the rows the indexes under it name, each judged by the condition after the table name |
-| Index | One index and what it reads: an equality (`=`), an `IN` list, a `LIKE prefix` or a `range`. A Hash or Bitmap index supports neither a `LIKE prefix` nor a `range` read. For a LIKE whose pattern is a parameter, `LIKE prefix, if the bound pattern has one`: a run whose pattern has no prefix does not take that read, and finds its rows by the plan's other reads or a scan |
+| Index | One index and what it reads: an equality (`=`), an `IN` list, a `LIKE prefix`, a `range` or a `<>` as the two ranges around its value, which a run reads only when the value holds most of the rows. A Hash or Bitmap index supports none of a `LIKE prefix`, a `range` and a `<>` read. For a LIKE whose pattern is a parameter, `LIKE prefix, if the bound pattern has one`: a run whose pattern has no prefix does not take that read, and finds its rows by the plan's other reads or a scan |
 | CompositeIndex | A multi-column index: equalities on its leading columns, a range on the next one |
 | PkKey, PkKeys | Rows a primary key equality or IN list names, inside an IndexScan |
 | Intersect, Union | The rows every index under it names, read from the index holding the fewest rows, or the rows any of them names |

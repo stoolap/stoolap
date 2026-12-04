@@ -7,7 +7,7 @@ order: 1
 
 # SQL Functions Reference
 
-Quick reference for all built-in SQL functions in Stoolap (128 in the default build, 129 with the `semantic` feature), organized by category. For detailed documentation with examples, see [Scalar Functions]({% link _docs/functions/scalar-functions.md %}), [Aggregate Functions]({% link _docs/functions/aggregate-functions.md %}), [Window Functions]({% link _docs/functions/window-functions.md %}), and [Table-Valued Functions]({% link _docs/functions/table-valued-functions.md %}).
+Quick reference for all built-in SQL functions in Stoolap (134 in the default build, 135 with the `semantic` feature), organized by category. For detailed documentation with examples, see [Scalar Functions]({% link _docs/functions/scalar-functions.md %}), [Aggregate Functions]({% link _docs/functions/aggregate-functions.md %}), [Window Functions]({% link _docs/functions/window-functions.md %}), and [Table-Valued Functions]({% link _docs/functions/table-valued-functions.md %}).
 
 ## Aggregate Functions (17)
 
@@ -33,9 +33,9 @@ Aggregate functions operate on a set of rows and return a single value. Used wit
 | `VAR_SAMP` | `VAR_SAMP(expr)` | Sample variance |
 | `VAR_POP` | `VAR_POP(expr)` | Population variance |
 
-## Scalar Functions (98)
+## Scalar Functions (103)
 
-### String Functions (27)
+### String Functions (28)
 
 | Function | Syntax | Description |
 |----------|--------|-------------|
@@ -52,6 +52,7 @@ Aggregate functions operate on a set of rows and return a single value. Used wit
 | `LTRIM` | `LTRIM(str [, chars])` | Remove leading whitespace or the given characters |
 | `RTRIM` | `RTRIM(str [, chars])` | Remove trailing whitespace or the given characters |
 | `REPLACE` | `REPLACE(str, from, to)` | Replace occurrences |
+| `REGEXP_REPLACE` | `REGEXP_REPLACE(str, pattern, replacement [, flags])` | Replace regular expression matches; flags `g` (every match), `i` (case-insensitive) |
 | `REVERSE` | `REVERSE(str)` | Reverse a string |
 | `LEFT` | `LEFT(str, n)` | First n characters |
 | `RIGHT` | `RIGHT(str, n)` | Last n characters |
@@ -117,7 +118,7 @@ Aggregate functions operate on a set of rows and return a single value. Used wit
 | `DATE_DIFF` | `DATE_DIFF(date1, date2)` | Alias for DATEDIFF |
 | `TO_CHAR` | `TO_CHAR(timestamp, format)` | Format timestamp as string |
 
-### JSON Functions (8)
+### JSON Functions (12)
 
 | Function | Syntax | Description |
 |----------|--------|-------------|
@@ -129,6 +130,10 @@ Aggregate functions operate on a set of rows and return a single value. Used wit
 | `JSON_TYPEOF` | `JSON_TYPEOF(json)` | Alias for JSON_TYPE |
 | `JSON_VALID` | `JSON_VALID(str)` | Check if string is valid JSON |
 | `JSON_KEYS` | `JSON_KEYS(json)` | Get keys of JSON object |
+| `JSON_SET` | `JSON_SET(json, path, val, ...)` | Replace or create values at paths |
+| `JSON_INSERT` | `JSON_INSERT(json, path, val, ...)` | Create values at missing paths |
+| `JSON_REPLACE` | `JSON_REPLACE(json, path, val, ...)` | Replace values at present paths |
+| `JSON_REMOVE` | `JSON_REMOVE(json, path, ...)` | Remove values at paths |
 
 JSON shorthand operators are also supported:
 
@@ -238,13 +243,14 @@ FROM orders
 WINDOW w AS (PARTITION BY customer_id ORDER BY order_date);
 ```
 
-## Table-Valued Functions (1)
+## Table-Valued Functions (2)
 
 Table-valued functions return a set of rows and are used in the `FROM` clause. See [Table-Valued Functions]({% link _docs/functions/table-valued-functions.md %}) for detailed documentation.
 
 | Function | Syntax | Description |
 |----------|--------|-------------|
 | `GENERATE_SERIES` | `GENERATE_SERIES(start, stop [, step])` | Generate a series of integer, float, or timestamp values |
+| `JSON_EACH` | `JSON_EACH(json [, path])` | One row (`key`, `value`, `type`) per element or member of a JSON array or object |
 
 Supported types:
 

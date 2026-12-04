@@ -678,6 +678,162 @@ impl ScalarFunction for ReplaceFunction {
 }
 
 // ============================================================================
+// REGEXP_REPLACE
+// ============================================================================
+
+/// The bytes of `parts` together, held at `usize::MAX` rather than wrapped,
+/// so a size past a 32-bit target's range still reads as past the limit
+fn sum_bytes(parts: impl IntoIterator<Item = usize>) -> usize {
+    parts.into_iter().fold(0, usize::saturating_add)
+}
+
+/// `s` with the matches of `re` replaced, every one or the first. Each piece
+/// is sized before it is written, so a result that would pass the limit is
+/// refused before it is allocated
+fn regexp_replace(re: &regex::Regex, s: &str, replacement: &str, every: bool) -> Result<String> {
+    use regex_automata::util::interpolate;
+
+    // Room for `bytes` more, reserved at once so a match's pieces grow the
+    // result once
+    let fits = |result: &mut String, bytes: usize| {
+        check_built_size("REGEXP_REPLACE", result.len().saturating_add(bytes))?;
+        result.reserve(bytes);
+        Ok::<(), Error>(())
+    };
+    let group_index = |name: &str| re.capture_names().position(|n| n == Some(name));
+    let mut result = String::with_capacity(s.len().min(MAX_BUILT_BYTES));
+    let mut last = 0;
+    if replacement.contains('$') {
+        // The replacement's own text and the groups it names are the same
+        // for every match, so they are read once to size each match's text
+        let mut groups = Vec::new();
+        let literal_bytes = {
+            let mut literals = String::with_capacity(replacement.len());
+            interpolate::string(
+                replacement,
+                |group, _| groups.push(group),
+                group_index,
+                &mut literals,
+            );
+            literals.len()
+        };
+        for caps in re.captures_iter(s) {
+            let Some(whole) = caps.get(0) else {
+                continue;
+            };
+            let prefix = &s[last..whole.start()];
+            let group_bytes = groups
+                .iter()
+                .map(|&group| caps.get(group).map_or(0, |m| m.len()));
+            let bytes = sum_bytes([prefix.len(), literal_bytes].into_iter().chain(group_bytes));
+            fits(&mut result, bytes)?;
+            result.push_str(prefix);
+            interpolate::string(
+                replacement,
+                |group, dst| dst.push_str(caps.get(group).map_or("", |m| m.as_str())),
+                group_index,
+                &mut result,
+            );
+            last = whole.end();
+            if !every {
+                break;
+            }
+        }
+    } else {
+        // A replacement naming no group needs only where each match is,
+        // which the regex finds faster than its groups
+        for found in re.find_iter(s) {
+            let prefix = &s[last..found.start()];
+            fits(&mut result, sum_bytes([prefix.len(), replacement.len()]))?;
+            result.push_str(prefix);
+            result.push_str(replacement);
+            last = found.end();
+            if !every {
+                break;
+            }
+        }
+    }
+    fits(&mut result, s.len() - last)?;
+    result.push_str(&s[last..]);
+    Ok(result)
+}
+
+/// REGEXP_REPLACE function - replaces the matches of a regular expression,
+/// every match unless a flags argument without `g` asks for the first
+#[derive(Default)]
+pub struct RegexpReplaceFunction;
+
+impl ScalarFunction for RegexpReplaceFunction {
+    fn name(&self) -> &str {
+        "REGEXP_REPLACE"
+    }
+
+    fn info(&self) -> FunctionInfo {
+        FunctionInfo::new(
+            "REGEXP_REPLACE",
+            FunctionType::Scalar,
+            "Replaces the matches of a regular expression; flags: i case-insensitive, g every match",
+            FunctionSignature::new(
+                FunctionDataType::String,
+                vec![
+                    FunctionDataType::Any,
+                    FunctionDataType::Any,
+                    FunctionDataType::Any,
+                    FunctionDataType::Any,
+                ],
+                3,
+                4,
+            ),
+        )
+    }
+
+    fn evaluate(&self, args: &[Value]) -> Result<Value> {
+        validate_arg_count!(args, "REGEXP_REPLACE", 3, 4);
+
+        if args.iter().any(Value::is_null) {
+            return Ok(Value::null_unknown());
+        }
+
+        let s = value_to_string(&args[0]);
+        let pattern = value_to_string(&args[1]);
+        let replacement = value_to_string(&args[2]);
+
+        let (mut every, mut case_insensitive) = (true, false);
+        if let Some(flags) = args.get(3) {
+            every = false;
+            for flag in value_to_string(flags).chars() {
+                match flag {
+                    'g' => every = true,
+                    'i' => case_insensitive = true,
+                    other => {
+                        return Err(Error::invalid_argument(format!(
+                            "REGEXP_REPLACE flag '{other}' is not one of 'i' and 'g'"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let source = match case_insensitive {
+            true => std::borrow::Cow::Owned(format!("(?i){pattern}")),
+            false => std::borrow::Cow::Borrowed(pattern.as_str()),
+        };
+        let result = crate::core::pattern::with_cached_regex(&source, |re| {
+            regexp_replace(re, &s, &replacement, every)
+        })
+        .map_err(|e| {
+            Error::invalid_argument(format!("Invalid regular expression '{pattern}': {e}"))
+        })??;
+
+        Ok(Value::Text(SmartString::from_string(result)))
+    }
+
+    fn clone_box(&self) -> Box<dyn ScalarFunction> {
+        Box::new(RegexpReplaceFunction)
+    }
+}
+
+// ============================================================================
 // REVERSE
 // ============================================================================
 
@@ -1533,6 +1689,18 @@ impl ScalarFunction for StrposFunction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sum_bytes_holds_at_the_maximum() {
+        assert_eq!(sum_bytes([1, 2, 3]), 6);
+        assert_eq!(sum_bytes([usize::MAX - 1, 1]), usize::MAX);
+        assert_eq!(sum_bytes([usize::MAX, 1, usize::MAX]), usize::MAX);
+        assert_eq!(
+            sum_bytes(std::iter::repeat_n(usize::MAX / 2, 3)),
+            usize::MAX
+        );
+        assert!(check_built_size("REGEXP_REPLACE", sum_bytes([usize::MAX, 1])).is_err());
+    }
 
     #[test]
     fn test_upper() {

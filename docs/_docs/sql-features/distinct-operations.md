@@ -284,4 +284,5 @@ Internally, Stoolap:
 2. Generates a unique key for each row based on its values
 3. Only passes through rows that haven't been seen before
 4. Optimizes COUNT(DISTINCT) operations with specialized processing
-5. For DISTINCT ON, uses a hash-based streaming filter that tracks seen key groups, requiring O(groups) memory. This approach correctly handles any ORDER BY pattern, including non-leading sort orders and computed key expressions
+5. Runs a `SELECT DISTINCT` of columns of one table, with no aggregate, window function or subquery, and no alias naming another column of the table, as the `GROUP BY` of those columns: both give the same rows, and the grouping reads the table's grouped paths, so `EXPLAIN SELECT DISTINCT a, b FROM t` shows `Aggregate a, b by a, b` over `StorageGrouped t (a, b)`. A DISTINCT of one column without a WHERE reads the column's distinct values instead, and a DISTINCT with a LIMIT but no ORDER BY reads rows only until it has enough distinct ones
+6. For DISTINCT ON, uses a hash-based streaming filter that tracks seen key groups, requiring O(groups) memory. This approach correctly handles any ORDER BY pattern, including non-leading sort orders and computed key expressions

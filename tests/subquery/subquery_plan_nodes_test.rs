@@ -73,6 +73,14 @@ fn explain_analyze_says_how_each_block_answers() {
             &["1: IN over w, once per run"],
         ),
         (
+            "SELECT id, (SELECT w.v FROM w WHERE w.k = t.k ORDER BY w.v DESC LIMIT 1) FROM t",
+            &["1: scalar over w, per call: its pushed conditions, the first rows by v where the table reads them in that order"],
+        ),
+        (
+            "SELECT id, (SELECT w.v FROM w WHERE w.k = t.k ORDER BY w.v + 0 DESC LIMIT 1) FROM t",
+            &["1: scalar over w, per call: its pushed conditions"],
+        ),
+        (
             "SELECT id FROM t WHERE EXISTS \
              (SELECT 1 FROM w WHERE w.k = t.k AND EXISTS (SELECT 1 FROM u WHERE u.k = t.k))",
             &[

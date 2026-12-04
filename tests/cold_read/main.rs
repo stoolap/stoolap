@@ -39,6 +39,7 @@ mod keyless_cold_update_test;
 mod limit_cold_read_consistency_test;
 mod opened_table_access_test;
 mod read_table_handle_test;
+mod refused_row_order_test;
 mod rename_column_index_test;
 mod retype_failure_test;
 mod retype_protocol_test;

@@ -42,7 +42,8 @@ use crate::storage::mvcc::version_store::{unique_beside_key, unique_error};
 use crate::storage::mvcc::RowVersion;
 use crate::storage::mvcc::{TransactionVersionStore, TxnTableStore, VersionStore};
 use crate::storage::traits::{
-    FoundVersions, Index, PlannedUpdate, QueryResult, ScanAccess, Scanner, Table, VersionMark,
+    FoundVersions, Index, InsertCheck, PlannedUpdate, QueryResult, ScanAccess, Scanner, Table,
+    VersionMark,
 };
 use crate::storage::volume::side_index::{resolve_all, Domain, Resolved};
 use crate::storage::MemoryResult;
@@ -1212,7 +1213,7 @@ impl MVCCTable {
                     }
                     continue;
                 };
-                if matches!(how, Read::Range | Read::LikePrefix { .. }) != ranged {
+                if matches!(how, Read::Range | Read::LikePrefix { .. } | Read::NotEqual) != ranged {
                     continue;
                 }
                 let cap = if ranged { fewest } else { usize::MAX };
@@ -1350,6 +1351,23 @@ impl MVCCTable {
                 }
                 (None, None) => None,
             },
+            // The two ranges are read only while the value holds at least
+            // as many rows: past that a scan reads fewer
+            Read::NotEqual => {
+                use std::ops::Bound;
+                let value = apart_value(column, scope).filter(|v| !v.is_null())?;
+                let held = index.count_capped(
+                    Bound::Included(value),
+                    Bound::Included(value),
+                    usize::MAX,
+                )?;
+                if apart_count(index, value, held)? > held {
+                    return None;
+                }
+                let below = self.query_index_with_operator(index, Operator::Lt, value, history)?;
+                let above = self.query_index_with_operator(index, Operator::Gt, value, history)?;
+                Some(union_ids(vec![below, above]))
+            }
         }
     }
 
@@ -1477,7 +1495,33 @@ fn count_column(
             (lower, upper) => index.count_capped(bound(lower), bound(upper), max),
         },
         Read::LikePrefix { .. } => None,
+        // Counted no further than the value's own rows, the most a read of
+        // the two ranges takes; a run that would not take them is not counted
+        Read::NotEqual => {
+            let value = apart_value(column, scope).filter(|v| !v.is_null())?;
+            let held = index.count_capped(Bound::Included(value), Bound::Included(value), max)?;
+            let apart = apart_count(index, value, held.min(max))?;
+            (apart <= held).then_some(apart)
+        }
     }
+}
+
+/// How many ids `index` holds on either side of `value`, NULL keys left
+/// out, counted no further than `max`
+fn apart_count(index: &dyn Index, value: &Value, max: usize) -> Option<usize> {
+    use std::ops::Bound;
+    let below = index.count_capped(Bound::Unbounded, Bound::Excluded(value), max)?;
+    let left = max.saturating_sub(below);
+    let above = index.count_capped(Bound::Excluded(value), Bound::Unbounded, left)?;
+    Some((below + above).min(max.saturating_add(1)))
+}
+
+/// The value `scope` compares `column` not equal to
+fn apart_value<'a>(column: &str, scope: &[&'a dyn Expression]) -> Option<&'a Value> {
+    scope.iter().find_map(|c| match c.get_comparison_info() {
+        Some((name, crate::core::Operator::Ne, value)) if eq_names(name, column) => Some(value),
+        _ => None,
+    })
 }
 
 /// The value `scope` compares `column` equal to
@@ -1974,10 +2018,7 @@ impl MVCCTable {
 
             // Check NULL constraint
             if !col.nullable && value.is_null() {
-                return Err(Error::internal(format!(
-                    "NULL value in non-nullable column '{}'",
-                    col.name
-                )));
+                return Err(Error::not_null_constraint(&col.name));
             }
 
             // A TIMESTAMP the engine cannot store is refused, not wrapped
@@ -2218,7 +2259,13 @@ impl MVCCTable {
     #[inline]
     fn prepare_insert(&mut self, row: &mut Row) -> Result<i64> {
         let row_id = self.admit_row(row)?;
+        self.check_new_row_keys(row, row_id)?;
+        Ok(row_id)
+    }
 
+    /// Checks the keys of a row `admit_row` admitted as `row_id`
+    #[inline]
+    fn check_new_row_keys(&self, row: &Row, row_id: i64) -> Result<()> {
         // Check if row already exists in local versions. A row this
         // transaction has deleted is gone for it, whatever the global
         // store still holds, so the key may be taken again
@@ -2244,9 +2291,7 @@ impl MVCCTable {
         }
 
         // Check unique index constraints (READ lock).
-        self.check_unique_constraints(row, row_id)?;
-
-        Ok(row_id)
+        self.check_unique_constraints(row, row_id)
     }
 
     /// The row as the table stores it, its id taken: the auto-increment id
@@ -2279,11 +2324,7 @@ impl MVCCTable {
                                 })?;
                         let _ = row.set(pk_idx, Value::Integer(next_id));
                     } else {
-                        // Non-INTEGER PRIMARY KEY without AUTO_INCREMENT cannot be NULL
-                        return Err(Error::internal(format!(
-                            "NULL value not allowed for PRIMARY KEY column '{}'.",
-                            pk_col.name
-                        )));
+                        return Err(Error::not_null_constraint(&pk_col.name));
                     }
                 } else if let Some(pk_val) = value.as_int64() {
                     // Track max row_id for ORDER BY contiguous iteration optimization.
@@ -3926,6 +3967,16 @@ impl Table for MVCCTable {
         self.admit_row(row)
     }
 
+    fn insert_checked(&mut self, mut row: Row, checked: &mut InsertCheck<'_>) -> Result<i64> {
+        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let row_id = self.admit_row(&mut row)?;
+        checked.check(&*self, &row)?;
+        self.check_new_row_keys(&row, row_id)?;
+        checked.keep(&row);
+        self.put_inserted(row_id, row)?;
+        Ok(row_id)
+    }
+
     fn publish_update(&mut self, plan: &mut PlannedUpdate) -> Result<i32> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         self.publish(plan)
@@ -5312,10 +5363,6 @@ impl Table for MVCCTable {
         self.version_store.get_index(name)
     }
 
-    fn index_generation(&self) -> u64 {
-        self.version_store.index_generation()
-    }
-
     fn unseen_row_conflict(&self, row_id: i64) -> Error {
         (self.txn_versions.as_ref())
             .and_then(|store| store.read().open_holder(row_id, None))
@@ -5348,6 +5395,10 @@ impl Table for MVCCTable {
         (self.version_store.indexes_read())
             .values()
             .any(|entry| unique_beside_key(&*entry.index, key))
+    }
+
+    fn unique_generation(&self) -> Option<u64> {
+        Some(self.version_store.unique_generation())
     }
 
     fn acquire_upsert_lock(&self) -> Option<Box<dyn std::any::Any>> {
@@ -5489,6 +5540,7 @@ impl Table for MVCCTable {
         nulls_first: bool,
         limit: usize,
         offset: usize,
+        _needed: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<RowVec>> {
         // If transaction has local changes (inserts/updates/deletes), fall back to
@@ -5798,6 +5850,7 @@ impl Table for MVCCTable {
     fn collect_rows_grouped_by_partition(
         &self,
         column_name: &str,
+        _needed: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<Vec<(Value, RowVec)>>> {
         // The index keys group the rows only while it holds what this
@@ -6625,5 +6678,38 @@ mod tests {
         // Boolean into Text column — not a supported coercion, should error
         let row = Row::from_values(vec![Value::Integer(1), Value::Boolean(true)]);
         assert!(table.insert(row).is_err());
+    }
+
+    #[test]
+    fn a_not_equal_counts_no_further_than_its_value_holds() {
+        use crate::core::Operator;
+        use crate::storage::expression::ComparisonExpr;
+        let index = BTreeIndex::new(
+            "t_a".to_string(),
+            "t".to_string(),
+            0,
+            "a".to_string(),
+            DataType::Integer,
+            false,
+        );
+        // 1..=1000 once each, and 7 held by 2000 more rows
+        for id in 1..=1000 {
+            index.add(&[Value::Integer(id)], id, 0).unwrap();
+        }
+        for id in 1001..=3000 {
+            index.add(&[Value::Integer(7)], id, 0).unwrap();
+        }
+        let count = |value: i64, max: usize| {
+            let apart = ComparisonExpr::new("a", Operator::Ne, Value::Integer(value));
+            let scope: [&dyn Expression; 1] = [&apart];
+            count_column(&index, Read::NotEqual, &scope, max)
+        };
+        // A value no row holds: no run reads the ranges, so none are counted
+        assert_eq!(count(0, usize::MAX), None);
+        // A value one row holds, 2999 around it: refused as well
+        assert_eq!(count(500, usize::MAX), None);
+        // 7 holds 2001 rows, 999 around it: counted, and capped
+        assert_eq!(count(7, usize::MAX), Some(999));
+        assert_eq!(count(7, 100), Some(101));
     }
 }

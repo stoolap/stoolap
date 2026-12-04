@@ -937,8 +937,8 @@ impl Executor {
         }
         // A violation names its index; the index is the one the name finds
         // only while the table's indexes stay as the statement found them
-        let indexes_at = (stmt.on_duplicate || stmt.do_nothing).then(|| table.index_generation());
-        let indexes_held = |table: &dyn Table| Some(table.index_generation()) == indexes_at;
+        let indexes_at = (stmt.on_duplicate || stmt.do_nothing).then(|| table.unique_generation());
+        let indexes_held = |table: &dyn Table| Some(table.unique_generation()) == indexes_at;
 
         // Prepared subqueries are read before the first write, through this
         // statement's transaction

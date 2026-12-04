@@ -6566,8 +6566,8 @@ impl VersionStore {
         self.unique_generation.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Moves whenever the index map changes, under its write lock
-    pub(crate) fn index_generation(&self) -> u64 {
+    /// Moved by each change of the indexes that may change the unique ones
+    pub(crate) fn unique_generation(&self) -> u64 {
         self.unique_generation.load(Ordering::Acquire)
     }
 

@@ -31,6 +31,43 @@ use crate::storage::mvcc::version_store::{AggregateCall, GroupBy, LayoutToken};
 use crate::storage::mvcc::VersionStore;
 use crate::storage::traits::{CappedEqual, Index, QueryResult, Scanner};
 
+/// A table as a trait object, which a default method hands on
+pub trait AsTable {
+    fn as_table(&self) -> &dyn Table;
+}
+
+impl<T: Table> AsTable for T {
+    fn as_table(&self) -> &dyn Table {
+        self
+    }
+}
+
+/// The volume key check a segmented table runs inside its hot table's
+/// insert, and what it keeps of the row; only the crate builds one
+pub struct InsertCheck<'a> {
+    check: &'a mut dyn FnMut(&dyn Table, &Row) -> Result<()>,
+    kept: &'a mut dyn FnMut(&Row),
+}
+
+impl<'a> InsertCheck<'a> {
+    pub(crate) fn new(
+        check: &'a mut dyn FnMut(&dyn Table, &Row) -> Result<()>,
+        kept: &'a mut dyn FnMut(&Row),
+    ) -> Self {
+        Self { check, kept }
+    }
+
+    /// Judges `row` as `table` admitted it, before the table checks its keys
+    pub fn check(&mut self, table: &dyn Table, row: &Row) -> Result<()> {
+        (self.check)(table, row)
+    }
+
+    /// Keeps `row` as stored, once its keys passed
+    pub fn keep(&mut self, row: &Row) {
+        (self.kept)(row)
+    }
+}
+
 /// How a scan finds its rows, as the statement's plan chose it
 #[derive(Clone, Copy)]
 pub enum ScanAccess<'a> {
@@ -294,7 +331,7 @@ impl FoundVersions {
     }
 }
 
-pub trait Table: Send + Sync {
+pub trait Table: Send + Sync + AsTable {
     /// Returns the name of the table
     fn name(&self) -> &str;
 
@@ -438,6 +475,16 @@ pub trait Table: Send + Sync {
     /// a load that checks its ids when it is published
     fn admit_loaded_row(&mut self, _row: &mut Row) -> Result<i64> {
         Err(Error::NotSupported("admit_loaded_row".to_string()))
+    }
+
+    /// Inserts `row` as `insert_discard` does, with `checked` judging it
+    /// before its keys are checked here and keeping the row as stored. A
+    /// store that admits rows runs the check after the admission
+    fn insert_checked(&mut self, row: Row, checked: &mut InsertCheck<'_>) -> Result<i64> {
+        checked.check(self.as_table(), &row)?;
+        let (row_id, row) = self.insert_with_id(row)?;
+        checked.keep(&row);
+        Ok(row_id)
     }
 
     /// Writes `plan`, every check done before the first write, so an error
@@ -1172,6 +1219,12 @@ pub trait Table: Send + Sync {
         false // Default: no
     }
 
+    /// A count moved by each change that may change the unique indexes;
+    /// None for a table that keeps none
+    fn unique_generation(&self) -> Option<u64> {
+        None
+    }
+
     /// Acquire per-table upsert mutex for ON CONFLICT serialization.
     fn acquire_upsert_lock(&self) -> Option<Box<dyn std::any::Any>> {
         None
@@ -1187,12 +1240,6 @@ pub trait Table: Send + Sync {
     fn get_index(&self, name: &str) -> Option<std::sync::Arc<dyn Index>> {
         let _ = name;
         None // Default implementation - override in concrete tables
-    }
-
-    /// A count that moves whenever an index of the table is added, removed
-    /// or replaced, before the index map shows the change
-    fn index_generation(&self) -> u64 {
-        0
     }
 
     /// Find the best multi-column index that matches a set of predicate columns.
@@ -1282,9 +1329,12 @@ pub trait Table: Send + Sync {
     /// * `nulls_first` - Whether the column's NULLs come before its values
     /// * `limit` - Maximum number of rows to return
     /// * `offset` - Number of rows to skip
+    /// * `needed` - The columns a row decoded from a volume reads, the others
+    ///   typed NULLs; every column when None
     ///
     /// # Returns
     /// Some(RowVec) if the column has an index, None otherwise
+    #[allow(clippy::too_many_arguments)]
     fn collect_rows_ordered_by_index(
         &self,
         column_name: &str,
@@ -1292,9 +1342,11 @@ pub trait Table: Send + Sync {
         nulls_first: bool,
         limit: usize,
         offset: usize,
+        needed: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<RowVec>> {
-        let _ = (column_name, ascending, nulls_first, limit, offset, deadline);
+        let _ = (column_name, ascending, nulls_first, limit, offset, needed);
+        let _ = deadline;
         Ok(None) // Default implementation - override in concrete tables
     }
 
@@ -1390,6 +1442,8 @@ pub trait Table: Send + Sync {
     ///
     /// # Arguments
     /// * `column_name` - The indexed column to partition by
+    /// * `needed` - The columns a row decoded from a volume reads, the others
+    ///   typed NULLs; every column when None
     ///
     /// # Returns
     /// Some(Vec<(Value, RowVec)>) where each tuple is (partition_value, rows_in_partition)
@@ -1397,9 +1451,10 @@ pub trait Table: Send + Sync {
     fn collect_rows_grouped_by_partition(
         &self,
         column_name: &str,
+        needed: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<Vec<(Value, RowVec)>>> {
-        let _ = (column_name, deadline);
+        let _ = (column_name, needed, deadline);
         Ok(None) // Default implementation - override in concrete tables
     }
 

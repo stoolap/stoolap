@@ -14,6 +14,10 @@
 
 //! Plans and caches: query and semantic caches, EXPLAIN, PRAGMA and the optimizer
 
+#[macro_use]
+#[path = "../oracle/mod.rs"]
+mod oracle;
+
 mod adaptive_execution_test;
 mod bug_now_stale_cache_test;
 mod cardinality_feedback_test;
@@ -25,6 +29,7 @@ mod expression_pushdown_test;
 mod filter_pushdown_test;
 mod like_index_kind_explain_test;
 mod like_param_explain_test;
+mod not_equal_index_read_test;
 mod parallel_execution_tests;
 mod parallel_regexp_test;
 mod plan_lock_reentry_test;

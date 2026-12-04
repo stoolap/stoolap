@@ -104,6 +104,20 @@ Replaces occurrences of a substring.
 SELECT REPLACE('hello world', 'world', 'there');  -- Returns 'hello there'
 ```
 
+### REGEXP_REPLACE
+Replaces the matches of a regular expression, written in the syntax the `REGEXP` operator takes. `$1` or `${name}` in the replacement inserts a capture group; `$$` is a literal `$`.
+
+Without a fourth argument every match is replaced. A fourth argument holds flags: `g` replaces every match (without it only the first), `i` matches case-insensitively. Any other flag is an error.
+
+```sql
+SELECT REGEXP_REPLACE('a1b22c333', '[0-9]+', '#');          -- Returns 'a#b#c#'
+SELECT REGEXP_REPLACE('a1b22c333', '[0-9]+', '#', '');      -- Returns 'a#b22c333'
+SELECT REGEXP_REPLACE('Hello hello', 'hello', 'bye', 'gi'); -- Returns 'bye bye'
+SELECT REGEXP_REPLACE('2024-03-15', '(\d+)-(\d+)-(\d+)', '${3}.${2}.$1'); -- Returns '15.03.2024'
+```
+
+A NULL in any argument gives NULL. A pattern that does not compile is an error naming it.
+
 ### REVERSE
 Reverses a string.
 
@@ -118,7 +132,7 @@ Repeats a string a specified number of times.
 SELECT REPEAT('ab', 3);                    -- Returns 'ababab'
 ```
 
-REPEAT, LPAD, RPAD and REPLACE build a result of at most 10 MB (10,485,760 bytes). A call that would build more is an error, raised before the result is built: `LPAD('a', 20000000)` and `REPEAT('ab', 6000000)` are errors.
+REPEAT, LPAD, RPAD, REPLACE and REGEXP_REPLACE build a result of at most 10 MB (10,485,760 bytes). A call that would build more is an error, raised before the result is built: `LPAD('a', 20000000)` and `REPEAT('ab', 6000000)` are errors.
 
 ### LOCATE
 Finds the position of a substring within a string.
@@ -571,7 +585,35 @@ Extracts a value from JSON using a path expression.
 SELECT JSON_EXTRACT('{"name": "Alice", "age": 30}', '$.name');    -- 'Alice'
 SELECT JSON_EXTRACT('{"user": {"email": "a@b.com"}}', '$.user.email');
 SELECT JSON_EXTRACT('{"items": [1, 2, 3]}', '$.items[0]');        -- 1
+SELECT JSON_EXTRACT('{"m": [[1, 2], [3, 4]]}', '$.m[1][0]');      -- 3
 ```
+
+A path starts at `$` (which may be left out) and names object members with `.name` and array elements with `[n]`. A path that does not parse gives NULL here; the functions that change a document refuse it with an error naming the path.
+
+### JSON_SET / JSON_INSERT / JSON_REPLACE / JSON_REMOVE
+Return the document changed at one or more paths. Paths are applied in order, each to the document the one before it left.
+
+```sql
+-- JSON_SET(json, path, value [, path, value ...]): replace or create
+SELECT JSON_SET('{"a": 1}', '$.a', 2);                -- '{"a":2}'
+SELECT JSON_SET('{"a": 1}', '$.b', 'x');              -- '{"a":1,"b":"x"}'
+SELECT JSON_SET('[1, 2]', '$[2]', 3);                 -- '[1,2,3]'
+
+-- JSON_INSERT: only where nothing is; JSON_REPLACE: only where something is
+SELECT JSON_INSERT('{"a": 1}', '$.a', 2, '$.b', 3);   -- '{"a":1,"b":3}'
+SELECT JSON_REPLACE('{"a": 1}', '$.a', 2, '$.b', 3);  -- '{"a":2}'
+
+-- JSON_REMOVE(json, path [, path ...])
+SELECT JSON_REMOVE('{"a": 1, "b": 2}', '$.a');        -- '{"b":2}'
+SELECT JSON_REMOVE('[1, 2, 3]', '$[1]');              -- '[1,3]'
+
+UPDATE users SET profile = JSON_SET(profile, '$.verified', true) WHERE id = 7;
+```
+
+- A missing object member is created; an array index one past the end appends. A path whose parent is missing, or is not an object (for `.name`) or an array (for `[n]`), leaves the document as it was. The path `$` is the whole document: `JSON_SET` and `JSON_REPLACE` replace it, `JSON_REMOVE` refuses it.
+- Values map by type: INTEGER and FLOAT to a number, TEXT to a string, BOOLEAN to `true`/`false`, NULL to `null`, TIMESTAMP to a string, and a JSON value (a JSON column, `JSON_ARRAY`, `JSON_OBJECT`, `CAST(... AS JSON)`) as JSON, not as a quoted string.
+- A NULL document or path gives NULL. A document that is not valid JSON, or a path that does not parse, is an error.
+- The result is written compactly, with an object's members in name order.
 
 ### JSON_TYPE / JSON_TYPEOF
 Returns the type of a JSON value.

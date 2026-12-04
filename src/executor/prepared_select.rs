@@ -980,6 +980,61 @@ pub(crate) fn prepared_branch(
     (branch, keyed)
 }
 
+/// `stmt`, a SELECT DISTINCT of columns of `schema`, as the GROUP BY of
+/// them, which gives the same rows and the grouped reads; None otherwise,
+/// and where DISTINCT reads better: one column without a WHERE (its
+/// distinct values), a LIMIT without ORDER BY (it stops early)
+fn distinct_as_grouping(stmt: &SelectStatement, schema: &Schema) -> Option<SelectStatement> {
+    if !stmt.distinct
+        || stmt.limit.is_some() && stmt.order_by.is_empty()
+        || !stmt.distinct_on.is_empty()
+        || !stmt.set_operations.is_empty()
+        || !stmt.group_by.columns.is_empty()
+        || !matches!(stmt.group_by.modifier, GroupByModifier::None)
+        || stmt.having.is_some()
+    {
+        return None;
+    }
+    let shape = get_classification(stmt);
+    // A subquery leaves the rows to the run, which holds them all to group
+    if shape.has_aggregation
+        || shape.has_window_functions
+        || shape.where_has_subqueries
+        || shape.output_has_subqueries
+        || distinct_values_column(stmt, &shape, schema).is_some()
+    {
+        return None;
+    }
+    let columns = stmt
+        .columns
+        .iter()
+        .map(|item| {
+            let alias = match item {
+                Expression::Aliased(aliased) => Some(&aliased.alias.value_lower),
+                _ => None,
+            };
+            let item = unaliased(item);
+            let name = match item {
+                Expression::Identifier(id) => &id.value_lower,
+                Expression::QualifiedIdentifier(qid) => &qid.name.value_lower,
+                _ => return None,
+            };
+            // A group key reads an alias before a column: one naming
+            // another column would group by the wrong one
+            let renames = alias.is_some_and(|a| a != name && schema.has_column(a));
+            (schema.has_column(name) && !renames).then(|| item.clone())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(SelectStatement {
+        distinct: false,
+        group_by: GroupByClause {
+            columns,
+            modifier: GroupByModifier::None,
+        },
+        ..stmt.clone()
+    })
+}
+
 /// The rows a run of a set operation needs from its first branch, None
 /// when it needs every row; the outer None for a statement of its own
 pub(crate) type BranchBound = Option<Option<usize>>;
@@ -4324,6 +4379,9 @@ pub struct PreparedSelect {
     /// The statement aggregates its rows into one: they are read whole and
     /// fed to its calls, unless the table answers them
     aggregated: bool,
+    /// The statement is a DISTINCT its run groups: the groups are its
+    /// distinct rows
+    distinct_grouped: bool,
     /// Those calls, parsed once, each later argument not written as its
     /// value read by each run
     calls: Option<PreparedCalls>,
@@ -4439,6 +4497,9 @@ pub(crate) struct RowsRead<'p> {
     source_values: Option<&'p [Box<[SharedProgram]>]>,
     /// The output asks the statement's blocks, which the run answers
     blocks: bool,
+    /// A DISTINCT run as a grouping, whose rows stream into the groups as
+    /// a DISTINCT keeps only the rows it has not seen
+    distinct_grouped: bool,
 }
 
 impl RowsRead<'_> {
@@ -4551,7 +4612,9 @@ impl PreparedSelect {
                         .filter(|c| !QueryClassification::expression_has_window_function(c))
                         .map(item_name)
                         .collect();
-                    let group = stmt.group_by.to_string();
+                    // A DISTINCT run as a grouping shows the keys it groups by
+                    let computed = self.computed.as_ref().unwrap_or(stmt);
+                    let group = computed.group_by.to_string();
                     match group.is_empty() {
                         true => items.join(", "),
                         false => format!("{} by {group}", items.join(", ")),
@@ -4690,6 +4753,7 @@ impl PreparedSelect {
             constant_where: self.constant_where,
             source_values: self.source_values.as_deref(),
             blocks: false,
+            distinct_grouped: self.distinct_grouped,
         }
     }
 
@@ -4923,6 +4987,10 @@ struct BlockOrder {
     distinct: Vec<SharedProgram>,
     limit: Option<SharedProgram>,
     offset: Option<SharedProgram>,
+    /// The table column that is the one key, as it stands: a call whose
+    /// pushed conditions are its whole WHERE reads its first rows in that
+    /// column's order from the table's top-k read, as the statement does
+    column: Option<usize>,
 }
 
 impl BlockOrder {
@@ -5107,7 +5175,13 @@ impl PreparedSubquery {
             }
             _ if self.point.is_some() => "the row its key names".to_string(),
             (_, []) => "a scan".to_string(),
-            _ => "its pushed conditions".to_string(),
+            _ => match self.order.as_deref().and_then(|order| order.column) {
+                Some(at) if self.pushed_whole => format!(
+                    "its pushed conditions, the first rows by {} where the table reads them in that order",
+                    column(at)
+                ),
+                _ => "its pushed conditions".to_string(),
+            },
         };
         let keyed = kept
             .keyed
@@ -7639,6 +7713,12 @@ impl Builder<'_> {
                         .collect::<Result<Vec<_>>>()?,
                     limit: count(&sq.limit)?,
                     offset: count(&sq.offset)?,
+                    column: match (order_keys.as_slice(), &distinct_keys[..]) {
+                        ([(key, ..)], []) if table.is_some() && source.is_none() => {
+                            key.as_ref().or(projection).and_then(bound_column)
+                        }
+                        _ => None,
+                    },
                 }))
             }
             false => None,
@@ -9117,6 +9197,8 @@ impl PreparedSelect {
         keyed_branch: bool,
     ) -> Result<Self> {
         let registry = global_registry();
+        let grouping = distinct_as_grouping(stmt, schema);
+        let stmt = grouping.as_ref().unwrap_or(stmt);
         let scope = match stored {
             true => ScopeTable::of_table(scope_name.clone(), schema, names_rowid(stmt))?,
             false => ScopeTable::of(scope_name.clone(), schema),
@@ -9390,8 +9472,13 @@ impl PreparedSelect {
                 // A block reads columns of the row that the WHERE's own
                 // names do not show
                 if blocks.subqueries.is_empty() {
-                    // An aggregate's calls read only the columns it names
-                    let reads = if aggregated { written } else { stmt };
+                    // An aggregate's or a window's calls read only the
+                    // columns the statement as written names
+                    let reads = if aggregated || windowed {
+                        written
+                    } else {
+                        stmt
+                    };
                     where_.needed = needed_columns(
                         reads,
                         reads.where_clause.as_deref(),
@@ -9538,6 +9625,7 @@ impl PreparedSelect {
             constant_where: Self::constant_where(stmt, global_registry()),
             windowed,
             aggregated,
+            distinct_grouped: grouping.is_some(),
             calls,
             feed: HeldFeed::new(),
             windows,
@@ -10464,6 +10552,7 @@ impl PreparedGrouped {
             constant_where: self.constant_where,
             source_values: self.source_values.as_deref(),
             blocks: true,
+            distinct_grouped: false,
         })
     }
 
@@ -14101,15 +14190,24 @@ impl Executor {
         let widen = prepared.where_.widen;
         let indexed = match prepared.read.and_then(Read::window) {
             Some(read) if !keeps_none && !widen => {
-                self.read_window_rows(read, (stmt, plan, prepared.windows), ctx, table, names)?
+                let read_columns = (names, prepared.where_.needed.as_deref());
+                self.read_window_rows(
+                    read,
+                    (stmt, plan, prepared.windows),
+                    ctx,
+                    table,
+                    read_columns,
+                )?
             }
             _ => None,
         };
         if let Some(rows) = indexed {
             return Ok(rows);
         }
-        // Without a WHERE the table hands over every row at once
-        if prepared.where_.conjuncts == 0 && !widen {
+        // Without a WHERE the table hands over every row at once, unless
+        // its scan leaves the columns the statement does not read out
+        let narrowed = prepared.where_.needed.is_some() && table.narrows_scans();
+        if prepared.where_.conjuncts == 0 && !widen && !narrowed {
             let rows = table.collect_access_rows(ScanAccess::Seq, None, ctx.deadline_of_call())?;
             return Ok(WindowRows::Rows(rows, None, None));
         }
@@ -14258,14 +14356,19 @@ impl Executor {
     ) -> Result<T> {
         // Rows the table shares cost nothing to hold and are read at once;
         // rows decoded from volumes stream, unless the feed splits them over
-        // the thread pool
-        let hold = !table.narrows_scans();
+        // the thread pool. A DISTINCT's groups take its rows one at a time,
+        // holding only the distinct ones, as DISTINCT does
+        let hold = !table.narrows_scans() && !prepared.distinct_grouped;
+        let hint = match prepared.distinct_grouped {
+            true => 0,
+            false => table.row_count_hint(),
+        };
         let read = |take, keep: &mut dyn FnMut(i64, u64, Row) -> bool| {
             let read = (prepared.where_, prepared.scan());
             runner.passing_rows(read, None, table, ctx, None, take, keep)
         };
         let run = (runner, prepared);
-        self.passed_input(stmt, ctx, run, (hold, table.row_count_hint()), read, feed)
+        self.passed_input(stmt, ctx, run, (hold, hint), read, feed)
     }
 
     /// `feed` over the rows `read` gives, as `take` asks and handing each it
@@ -14606,7 +14709,11 @@ impl Executor {
                 }
             };
             let layout = layout.map(CompactArc::new);
-            return Ok((result, output_columns, false, visible, layout, false));
+            let distinct = prepared.distinct_grouped;
+            if distinct {
+                super::result::DistinctPath::Grouped.taken();
+            }
+            return Ok((result, output_columns, false, visible, layout, distinct));
         }
         let output_columns = CompactArc::clone(&prepared.output_columns);
         // Every value of a VALUES list is evaluated, as the general path does
@@ -15806,6 +15913,47 @@ impl<'a> PreparedRunner<'a> {
         self.scan(index, expr)
     }
 
+    /// The first `keep` rows of block `index` in the order of its one key,
+    /// from the table's top-k read under the call's bound pushdown, which is
+    /// its whole WHERE; None when the key is no column, the call's candidates
+    /// were counted already, or the table cannot read them in that order
+    fn top_rows(&self, index: usize, order: &BlockOrder, keep: usize) -> Result<Option<RowVec>> {
+        let (Some(column), [(_, ascending, nulls)]) = (order.column, order.keys.as_slice()) else {
+            return Ok(None);
+        };
+        if keep == usize::MAX || self.blocks[index].counted.get() {
+            return Ok(None);
+        }
+        let sq = &self.prepared.subqueries[index];
+        let table = self.tables[index].as_ref().and_then(BlockInput::table);
+        let bound = self.blocks[index].bound.borrow();
+        let (Some(table), Some(expr), Some(read)) = (
+            table,
+            bound.as_ref().map(BoundPushdown::expr),
+            sq.schema.columns.get(column),
+        ) else {
+            return Ok(None);
+        };
+        let walk = table.top_k_walk(expr, &read.name);
+        let rows = table.scan_top_k(
+            walk.as_ref(),
+            Some(expr),
+            &read.name,
+            *ascending,
+            crate::core::value::nulls_first(*ascending, *nulls),
+            keep,
+            0,
+            None,
+            self.ctx.deadline_of_call(),
+        )?;
+        // A read whose last charge read no clock is checked once more
+        self.ctx.check_deadline()?;
+        if rows.is_some() {
+            super::result::OrderLimitPath::PreparedBlockTopK.taken();
+        }
+        Ok(rows)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         executor: &'a Executor,
@@ -16337,6 +16485,7 @@ impl<'a> PreparedRunner<'a> {
                     nulls_first,
                     limit,
                     offset,
+                    None,
                     ctx.deadline_of_call(),
                 )?
             }
@@ -17905,13 +18054,19 @@ impl PreparedRunner<'_> {
             keep = keep.min(offset.saturating_add(1));
         }
         let pushed = slots_failed.is_empty() && self.bind_pushdown(index, &params);
-        let mut scanner = if pushed {
-            let bound = self.blocks[index].bound.borrow();
-            self.point_or_scan(index, bound.as_ref().map(BoundPushdown::expr))?
-        } else {
-            self.scan(index, None)?
-        };
         let decided = pushed && sq.pushed_whole;
+        let top = match decided {
+            true => self.top_rows(index, order, keep)?,
+            false => None,
+        };
+        let mut scanner = match top {
+            Some(rows) => self.widened_block(index, Box::new(PointRows { rows, at: None })),
+            None if pushed => {
+                let bound = self.blocks[index].bound.borrow();
+                self.point_or_scan(index, bound.as_ref().map(BoundPushdown::expr))?
+            }
+            None => self.scan(index, None)?,
+        };
         let (mut kept, mut all) = (Vec::new(), Vec::new());
         // The worst row held on top, which a better one replaces
         let mut held = std::collections::BinaryHeap::new();

@@ -3477,6 +3477,20 @@ pub(crate) fn insert_cold_snapshot_taken() {
 }
 
 thread_local! {
+    static INSERT_ROW_CLASSIFIED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next INSERT found its row has nothing
+/// to look up in the volumes, before the fence settles that
+pub fn after_insert_row_classified(hook: impl FnOnce() + 'static) {
+    INSERT_ROW_CLASSIFIED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn insert_row_classified() {
+    run_hook(&INSERT_ROW_CLASSIFIED_HOOK);
+}
+
+thread_local! {
     static UNIQUE_READ_COLD_SNAPSHOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
@@ -4639,6 +4653,7 @@ pub fn reset_all() {
     COLD_ROUND_SETTLED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_ROUND_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     INSERT_COLD_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INSERT_ROW_CLASSIFIED_HOOK.with(|slot| *slot.borrow_mut() = None);
     UNIQUE_READ_COLD_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     SELECT_TABLE_OPENED_HOOK.with(|slot| *slot.borrow_mut() = None);
     READ_PATHS.with(|paths| paths.borrow_mut().clear());

@@ -14,6 +14,10 @@
 
 //! DISTINCT, DISTINCT ON and set operations
 
+#[macro_use]
+#[path = "../oracle/mod.rs"]
+mod oracle;
+
 mod distinct_limit_test;
 mod distinct_on_binding_test;
 mod distinct_on_key_rule_test;

@@ -4300,6 +4300,42 @@ impl RowReader {
         }
         Ok(Row::from_values(values))
     }
+
+    /// `row_with_id` reading only the schema columns `needed` marks, the
+    /// others typed NULLs; every column without a mask
+    pub fn row_needed(
+        &mut self,
+        idx: usize,
+        row_id: Option<i64>,
+        mapping: &ColumnMapping,
+        needed: Option<&[bool]>,
+    ) -> std::io::Result<Row> {
+        let Some(needed) = needed else {
+            return self.row_with_id(idx, row_id, mapping);
+        };
+        let width = match mapping.is_identity {
+            true => self.volume.columns.len(),
+            false => mapping.sources.len(),
+        };
+        let mut values = Vec::with_capacity(width);
+        for ci in 0..width {
+            let source = match mapping.is_identity {
+                true => Ok(ci),
+                false => match &mapping.sources[ci] {
+                    ColSource::Volume(col_idx) => Ok(*col_idx),
+                    ColSource::Default(value) => Err(value),
+                },
+            };
+            let read = needed.get(ci).copied().unwrap_or(false);
+            values.push(match (source, read) {
+                (Ok(col_idx), true) => self.cell(col_idx, idx, row_id)?,
+                (Ok(col_idx), false) => Value::Null(self.volume.columns.data_type(col_idx)),
+                (Err(value), true) => value.clone(),
+                (Err(value), false) => Value::Null(value.data_type()),
+            });
+        }
+        Ok(Row::from_values(values))
+    }
 }
 
 /// Source for a single schema column when reading from a frozen volume.

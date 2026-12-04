@@ -118,6 +118,10 @@ pub enum Read {
         per_run: bool,
     },
     Range,
+    /// `column <> value` as the two ranges around the value, read only
+    /// when the value holds at least as many rows as they do, a scan
+    /// taking the rows otherwise
+    NotEqual,
 }
 
 /// The indexes a WHERE's rows are found by
@@ -190,6 +194,7 @@ impl IndexPlan {
                     Read::LikePrefix { per_run: true } =>
                         "LIKE prefix, if the bound pattern has one",
                     Read::Range => "range",
+                    Read::NotEqual => "<> as two ranges, if the value holds most rows",
                 }
             )),
             Self::Prefix {
@@ -256,6 +261,7 @@ struct Asked<'a> {
     listed: bool,
     /// A LIKE prefix, `Some(true)` when each one is a parameter's
     prefixed: Option<bool>,
+    apart: bool,
 }
 
 /// The indexes that find the rows of `where_` on a table of `schema`, None
@@ -263,7 +269,8 @@ struct Asked<'a> {
 /// members' rows; a multi-column index reads equalities on its leading
 /// columns and a bounded range on the next; each other column, the PK's
 /// bounds among them, is read by its own index, an equality before a list,
-/// a LIKE prefix and a range. A truth value equality is left to the scan.
+/// a LIKE prefix, a range and a `<>`. A truth value equality is left to the
+/// scan.
 /// An OR is read when each operand is; a `limited` read, one that stops at
 /// a count of rows, reads a WHERE that is one OR by its indexed operands
 /// first and scans for the others
@@ -326,6 +333,7 @@ fn decide_scope<T: IndexTerm + ?Sized>(
                     upper: false,
                     listed: false,
                     prefixed: None,
+                    apart: false,
                 });
                 asked.len() - 1
             }
@@ -340,6 +348,7 @@ fn decide_scope<T: IndexTerm + ?Sized>(
             (Term::LikePrefix { per_run, .. }, _) => {
                 a.prefixed = Some(a.prefixed.unwrap_or(true) && per_run)
             }
+            (_, Some(Operator::Ne)) => a.apart = true,
             _ => {}
         }
     }
@@ -385,6 +394,8 @@ fn decide_scope<T: IndexTerm + ?Sized>(
             Read::LikePrefix { per_run }
         } else if (a.lower || a.upper) && ranges {
             Read::Range
+        } else if a.apart && ranges && !truth {
+            Read::NotEqual
         } else {
             continue;
         };
