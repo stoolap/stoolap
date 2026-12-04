@@ -131,11 +131,12 @@ fn a_top_k_read_through_an_index_walk_allocates_a_bounded_count_per_call() {
     );
 }
 
-/// A call whose hot rows no walk reads costs no index plan: a FLOAT key's,
-/// and one in a transaction that wrote to the table
+/// A read whose hot rows no walk reads costs no index plan, a correlated
+/// call's or a statement's: a FLOAT key's, and one in a transaction that
+/// wrote to the table
 #[cfg(not(feature = "test-filedb"))]
 #[test]
-fn a_call_the_top_k_read_cannot_take_plans_no_walk() {
+fn a_read_the_walk_cannot_take_plans_no_walk() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
     setup(&db, true);
@@ -154,15 +155,18 @@ fn a_call_the_top_k_read_cannot_take_plans_no_walk() {
              LIMIT 1) FROM q WHERE q.id <= {outer}"
         )
     };
+    let statement = |table: &str, order: &str| {
+        format!("SELECT id FROM {table} WHERE k = 7 ORDER BY {order} DESC LIMIT 1")
+    };
     let float = (per_run(&db, &sql("f", "x", 20)) - per_run(&db, &sql("f", "x", 10))) / 10;
+    let float_statement = per_run(&db, &statement("f", "x"));
 
     let mut tx = db.begin().unwrap();
     tx.execute("DELETE FROM e WHERE id = 1", ()).unwrap();
     // Run as written each time: its parse and plan cost the same at 10 and 20
-    let mut written = |outer: usize| {
-        let statement = sql("e", "ts", outer);
+    let mut written = |statement: &str| {
         let mut run = || {
-            for row in tx.query(&statement, ()).unwrap() {
+            for row in tx.query(statement, ()).unwrap() {
                 row.unwrap();
             }
         };
@@ -173,15 +177,21 @@ fn a_call_the_top_k_read_cannot_take_plans_no_walk() {
         }
         (ALLOCATIONS.with(Cell::get) - before) / RUNS
     };
-    let local = (written(20) - written(10)) / 10;
+    let local = (written(&sql("e", "ts", 20)) - written(&sql("e", "ts", 10))) / 10;
+    let local_statement = written(&statement("e", "ts"));
     tx.rollback().unwrap();
 
+    let counts = [float, local, float_statement, local_statement];
     // As counted: planning the walk anyway added four allocations to each
-    // FLOAT key's call and two to each call after a write
-    let (float_bound, local_bound) = (126, 159);
+    // FLOAT key's call and two to each call after a write, four to the
+    // FLOAT key's statement and one to the statement after a write
+    let bounds = [125, 159, 31, 47];
     assert!(
-        float <= float_bound && local <= local_bound,
-        "allocations per call, FLOAT key {float}, after a write {local}; bounds \
-         {float_bound}, {local_bound}"
+        counts
+            .iter()
+            .zip(bounds)
+            .all(|(count, bound)| *count <= bound),
+        "allocations per call, FLOAT key, after a write, then per statement: {counts:?}, \
+         bounds {bounds:?}"
     );
 }

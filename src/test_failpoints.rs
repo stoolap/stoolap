@@ -4152,6 +4152,23 @@ pub(crate) fn top_k_side_round() {
     TOP_K_SIDE_ROUNDS.with(|n| n.set(n.get() + 1));
 }
 
+thread_local! {
+    static TOP_K_VOLUMES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next top-k read has taken its volumes
+/// and checked no seal moved, before it reads them
+pub fn after_top_k_volumes_taken(hook: impl FnOnce() + 'static) {
+    TOP_K_VOLUMES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn top_k_volumes_taken() {
+    let hook = TOP_K_VOLUMES_TAKEN_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 /// Reads this thread took again because a seal published across them
 pub fn seal_retries() -> usize {
     SEAL_RETRIES.with(std::cell::Cell::get)

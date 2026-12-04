@@ -8297,6 +8297,9 @@ impl Table for SegmentedTable {
             self.segment_mgr
                 .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
 
+            // The tombstones before the volumes, since a compaction removes
+            // those it applied only after it published
+            let tombstones_arc = self.segment_mgr.tombstone_set_arc();
             let volumes = self.born_volumes(self.segment_mgr.get_volumes_newest_first_lazy(), &cut);
             // A NaN, which no zone map bounds, comes first descending
             let nan_first =
@@ -8328,12 +8331,13 @@ impl Table for SegmentedTable {
                 .map(|e| e.collect_comparisons())
                 .unwrap_or_default();
             let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
-            let tombstones_arc = self.segment_mgr.tombstone_set_arc();
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::merged_read_collected();
             if self.seal_moved(generation) {
                 return Ok(None);
             }
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::top_k_volumes_taken();
             let hot_skip_arc = Arc::new(hot_skip);
             let current_schema = self.hot.schema();
             let all_cols: Vec<usize> = (0..current_schema.columns.len()).collect();
@@ -8462,7 +8466,9 @@ impl Table for SegmentedTable {
                 }
                 let loaded;
                 let vol: &Arc<FrozenVolume> = if cs.volume.is_cold() {
-                    loaded = match self.segment_mgr.ensure_volume(*seg_id)? {
+                    // Through the file the list captured, so a compaction
+                    // since leaves the volume readable
+                    loaded = match self.load_captured(*seg_id, cs.file.as_ref())? {
                         Some(v) => v,
                         None => continue,
                     };

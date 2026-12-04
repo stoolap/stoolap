@@ -832,3 +832,44 @@ fn test_top_k_stands_down_until_a_two_table_commit_is_visible() {
         vec![2]
     );
 }
+
+/// A top-k read over volumes held as metadata only, compacted after the
+/// read took them: it loads each through the file it captured, so the
+/// newest row is still found and a deleted one still hidden
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn test_top_k_reads_the_volumes_it_took_across_a_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0&compact_threshold=1000",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE e (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL)",
+        "INSERT INTO e SELECT value, value FROM generate_series(0, 99)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO e SELECT value, value FROM generate_series(100, 199)",
+        "PRAGMA CHECKPOINT",
+        "DELETE FROM e WHERE id = 199",
+        "PRAGMA COMPACT_THRESHOLD = 2",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    assert_eq!(db.engine().cold_volumes_for_test("e"), (2, 2));
+    let compactor = db.clone();
+    let (done, finished) = mpsc::channel();
+    stoolap::test_failpoints::after_top_k_volumes_taken(move || {
+        std::thread::spawn(move || {
+            let _ = done.send(compactor.engine().compact_for_test().is_ok());
+        });
+        assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(true));
+    });
+    let newest = ids(&db, "SELECT id FROM e ORDER BY ts DESC LIMIT 2");
+    assert_eq!(
+        db.engine().volume_stats().len(),
+        1,
+        "the volumes were merged"
+    );
+    assert_eq!(newest, vec![198, 197]);
+}

@@ -130,10 +130,11 @@ fn pairs(tx: &mut Transaction, sql: &str) -> Vec<(i64, i64)> {
     .collect()
 }
 
-/// The top-k read takes sealed rows beside hot ones only where an index
-/// walks the hot rows in order and the transaction wrote none, else every
+/// The top-k read takes a call only where an index walks its rows in
+/// order, else the WHERE's own index picks them, and beside hot rows only
+/// where the walk reads them and the transaction wrote none, else every
 /// call would read every hot row; with no hot row left, the volumes answer
-/// whatever the index
+/// a walk the hot rows' index cannot take
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
@@ -176,14 +177,15 @@ fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
         }
     };
 
-    // Every row sealed: the volumes answer, the range's last even id each
+    // Every row sealed: the volumes answer the walks, the range's last even
+    // id each; the index on `k` picks its rows
     let mut tx = db.begin().unwrap();
     let sealed: Vec<(i64, i64)> = (1..=6).map(|q| (q, (q * 100 + 50) * 10)).collect();
     assert_eq!(pairs(&mut tx, by_range), sealed, "{by_range}");
     let all = [
         (TOP, true),
-        (by_k, true),
-        (by_float, true),
+        (by_k, false),
+        (by_float, false),
         (by_range, true),
     ];
     check(&mut tx, "sealed", &all);

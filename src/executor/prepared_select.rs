@@ -15917,8 +15917,8 @@ impl<'a> PreparedRunner<'a> {
     /// from the table's top-k read under the call's bound pushdown, which is
     /// its whole WHERE; None when the key is no column, the call's candidates
     /// were counted already, a primary key equality names its one row, the
-    /// transaction wrote to the table, hot rows are left that no index walks
-    /// in that order, or the table cannot read them in that order
+    /// transaction wrote to the table, no index walks the rows in that order,
+    /// or the table cannot read them in that order
     fn top_rows(&self, index: usize, order: &BlockOrder, keep: usize) -> Result<Option<RowVec>> {
         let (Some(column), [(_, ascending, nulls)]) = (order.column, order.keys.as_slice()) else {
             return Ok(None);
@@ -15940,14 +15940,18 @@ impl<'a> PreparedRunner<'a> {
         if table.has_local_changes() {
             return Ok(None);
         }
-        // No index walks a FLOAT key in order: the volumes answer alone,
-        // where no hot row is left for a walk to read
-        let walk = match read.data_type {
-            DataType::Float => None,
-            _ => table.top_k_walk(expr, &read.name),
+        // No index walks a FLOAT key in order
+        if read.data_type == DataType::Float {
+            return Ok(None);
+        }
+        // Without a walk, an index on the WHERE's equality picks the rows
+        // the conditions pass, where the volumes' top-k read would take every
+        // row group the key's bounds admit
+        let Some(walk) = table.top_k_walk(expr, &read.name) else {
+            return Ok(None);
         };
         let rows = table.scan_top_k(
-            walk.as_ref(),
+            Some(&walk),
             true,
             Some(expr),
             &read.name,
@@ -16522,8 +16526,12 @@ impl<'a> PreparedRunner<'a> {
             }
             return Ok(walked);
         }
+        // A transaction's own rows and a FLOAT key are in no index the read walks
+        let float = (table.schema().columns.iter())
+            .any(|c| c.data_type == DataType::Float && eq_names(&c.name, column));
         let walk = storage_expr
             .as_deref()
+            .filter(|_| !float && !table.has_local_changes())
             .and_then(|expr| table.top_k_walk(expr, column));
         let rows = table.scan_top_k(
             walk.as_ref(),
