@@ -1,0 +1,12 @@
+2	26a0557f70c5ae74	sealed and hot: SELECT COUNT(*) FROM t WHERE g = 'g3' AND v > 10
+2	72959d7fc399aacb	sealed and hot: SELECT COUNT(*), SUM(v), MIN(v), MAX(v) FROM t WHERE v > 0
+7	f005114c1fecb893	sealed and hot: SELECT g, COUNT(*), MIN(ts), MAX(ts) FROM t WHERE v > 0 AND ts >= 500 GROUP BY g ORDER BY g
+7	a17f9350c8818f06	sealed and hot: SELECT g, COUNT(*), SUM(v) FROM t WHERE v > 0 GROUP BY g ORDER BY g
+2	a432f877453c3c94	sealed: SELECT COUNT(*) FROM t WHERE g = 'g3' AND v > 10
+2	c35fcfdda548a55c	sealed: SELECT COUNT(*), SUM(v), MIN(v), MAX(v) FROM t WHERE v > 0
+6	17468154fe457cbf	sealed: SELECT g, COUNT(*), MIN(ts), MAX(ts) FROM t WHERE v > 0 AND ts >= 500 GROUP BY g ORDER BY g
+6	62d88b404bb7fc1e	sealed: SELECT g, COUNT(*), SUM(v) FROM t WHERE v > 0 GROUP BY g ORDER BY g
+2	d8e1523f7fc6ab2e	transaction: SELECT COUNT(*) FROM t WHERE g = 'g3' AND v > 10
+2	762ee4052d470120	transaction: SELECT COUNT(*), SUM(v), MIN(v), MAX(v) FROM t WHERE v > 0
+7	5063c780f478556f	transaction: SELECT g, COUNT(*), MIN(ts), MAX(ts) FROM t WHERE v > 0 AND ts >= 500 GROUP BY g ORDER BY g
+7	bc3973642114420f	transaction: SELECT g, COUNT(*), SUM(v) FROM t WHERE v > 0 GROUP BY g ORDER BY g
