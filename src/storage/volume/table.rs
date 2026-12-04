@@ -9530,8 +9530,10 @@ impl Table for SegmentedTable {
             let volumes = pruned_volumes;
             // As the general read: the hot rows read above and the pending
             // tombstones hide sealed copies, the committed tombstones the rest
-            self.segment_mgr
-                .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+            if !volumes.is_empty() {
+                self.segment_mgr
+                    .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+            }
             if self.seal_moved(generation) {
                 return Ok(None);
             }
