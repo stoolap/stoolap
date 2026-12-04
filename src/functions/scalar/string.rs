@@ -681,6 +681,12 @@ impl ScalarFunction for ReplaceFunction {
 // REGEXP_REPLACE
 // ============================================================================
 
+/// The bytes of `parts` together, held at `usize::MAX` rather than wrapped,
+/// so a size past a 32-bit target's range still reads as past the limit
+fn sum_bytes(parts: impl IntoIterator<Item = usize>) -> usize {
+    parts.into_iter().fold(0, usize::saturating_add)
+}
+
 /// `s` with the matches of `re` replaced, every one or the first. Each piece
 /// is sized before it is written, so a result that would pass the limit is
 /// refused before it is allocated
@@ -715,12 +721,12 @@ fn regexp_replace(re: &regex::Regex, s: &str, replacement: &str, every: bool) ->
             let Some(whole) = caps.get(0) else {
                 continue;
             };
-            let group_bytes: usize = groups
-                .iter()
-                .map(|&group| caps.get(group).map_or(0, |m| m.len()))
-                .sum();
             let prefix = &s[last..whole.start()];
-            fits(&mut result, prefix.len() + literal_bytes + group_bytes)?;
+            let group_bytes = groups
+                .iter()
+                .map(|&group| caps.get(group).map_or(0, |m| m.len()));
+            let bytes = sum_bytes([prefix.len(), literal_bytes].into_iter().chain(group_bytes));
+            fits(&mut result, bytes)?;
             result.push_str(prefix);
             interpolate::string(
                 replacement,
@@ -738,7 +744,7 @@ fn regexp_replace(re: &regex::Regex, s: &str, replacement: &str, every: bool) ->
         // which the regex finds faster than its groups
         for found in re.find_iter(s) {
             let prefix = &s[last..found.start()];
-            fits(&mut result, prefix.len() + replacement.len())?;
+            fits(&mut result, sum_bytes([prefix.len(), replacement.len()]))?;
             result.push_str(prefix);
             result.push_str(replacement);
             last = found.end();
@@ -1683,6 +1689,18 @@ impl ScalarFunction for StrposFunction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sum_bytes_holds_at_the_maximum() {
+        assert_eq!(sum_bytes([1, 2, 3]), 6);
+        assert_eq!(sum_bytes([usize::MAX - 1, 1]), usize::MAX);
+        assert_eq!(sum_bytes([usize::MAX, 1, usize::MAX]), usize::MAX);
+        assert_eq!(
+            sum_bytes(std::iter::repeat_n(usize::MAX / 2, 3)),
+            usize::MAX
+        );
+        assert!(check_built_size("REGEXP_REPLACE", sum_bytes([usize::MAX, 1])).is_err());
+    }
 
     #[test]
     fn test_upper() {
