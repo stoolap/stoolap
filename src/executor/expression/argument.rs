@@ -119,6 +119,27 @@ impl ArgumentRun {
             .execute(&argument.program, &run)
             .map_err(|error| Error::aggregate_argument(name, written, error))
     }
+
+    /// The value of `argument` over `cells`, one per column of
+    /// `argument.columns` in order; the program's own error, unnamed
+    pub fn evaluate_cells<'c>(
+        &mut self,
+        argument: &ArgumentProgram,
+        cells: impl IntoIterator<Item = &'c Value>,
+    ) -> Result<Value> {
+        let width = argument.columns.len();
+        if self.row.len() < width {
+            self.row = Row::from_values(vec![Value::null_unknown(); width]);
+        }
+        for (at, cell) in cells.into_iter().enumerate() {
+            if let Some(slot) = self.row.get_mut(at) {
+                *slot = cell.clone();
+            }
+        }
+        let mut run = ExecuteContext::new(&self.row);
+        run.params = &argument.params;
+        self.vm.execute(&argument.program, &run)
+    }
 }
 
 /// One argument's call, program and the cells of its columns a batch holds

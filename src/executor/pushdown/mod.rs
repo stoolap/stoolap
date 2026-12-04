@@ -43,6 +43,7 @@ mod rules;
 
 use crate::core::{Schema, Value};
 use crate::executor::context::ExecutionContext;
+use crate::executor::expression::SharedProgram;
 use crate::parser::ast::{self as ast};
 use crate::storage::expression::Expression as StorageExpr;
 
@@ -61,17 +62,47 @@ pub enum PushdownResult {
     CannotPush,
 }
 
+/// The programs of the computed conditions a prepared statement's filter
+/// holds, each with its conjunct, compiled by the first run that builds it
+pub(crate) type HeldComputed = parking_lot::Mutex<Vec<(ast::Expression, SharedProgram)>>;
+
+/// The program `held` holds for `conjunct`, else what `compile` makes, held
+pub(crate) fn held_program(
+    held: &HeldComputed,
+    conjunct: &ast::Expression,
+    compile: impl FnOnce() -> Option<SharedProgram>,
+) -> Option<SharedProgram> {
+    let mut held = held.lock();
+    if let Some((_, program)) = held.iter().find(|(written, _)| written == conjunct) {
+        return Some(program.clone());
+    }
+    let program = compile()?;
+    held.push((conjunct.clone(), program.clone()));
+    Some(program)
+}
+
 /// Context for pushdown operations
 pub struct PushdownContext<'a> {
     /// Schema for type coercion and column index lookup
     pub schema: &'a Schema,
     /// Execution context for parameter resolution
     pub exec_ctx: Option<&'a ExecutionContext>,
+    /// Whether a comparison of arithmetic over columns is the table's: for
+    /// its aggregates, which compute it from the column data, and not for
+    /// a scan, which judges it in memory on the thread pool
+    pub(crate) computed: bool,
+    /// The programs a prepared statement holds for its computed conditions
+    pub(crate) held: Option<&'a HeldComputed>,
 }
 
 impl<'a> PushdownContext<'a> {
     pub fn new(schema: &'a Schema, exec_ctx: Option<&'a ExecutionContext>) -> Self {
-        Self { schema, exec_ctx }
+        Self {
+            schema,
+            exec_ctx,
+            computed: false,
+            held: None,
+        }
     }
 
     /// The type of the column `name` names in any case, as `has_column` finds it
@@ -242,6 +273,7 @@ impl PushdownRegistry {
         // Comparison operators (most common, should be fast)
         registry.register(Box::new(ComparisonRule));
         registry.register(Box::new(ColumnPairRule));
+        registry.register(Box::new(ComputedComparisonRule));
         registry.register(Box::new(QuantifiedSetRule));
 
         // Function expressions (LENGTH(col) > 5, etc.)
@@ -348,6 +380,21 @@ pub fn try_pushdown(
     exec_ctx: Option<&ExecutionContext>,
 ) -> (Option<Box<dyn StorageExpr>>, bool) {
     registry().try_pushdown(expr, schema, exec_ctx)
+}
+
+/// [`try_pushdown`] for the table's aggregates, which also take comparisons
+/// of arithmetic over columns; a prepared statement's `held` keeps their
+/// programs across its runs
+pub(crate) fn try_pushdown_computed(
+    expr: &ast::Expression,
+    schema: &Schema,
+    exec_ctx: Option<&ExecutionContext>,
+    held: Option<&HeldComputed>,
+) -> (Option<Box<dyn StorageExpr>>, bool) {
+    let mut ctx = PushdownContext::new(schema, exec_ctx);
+    ctx.computed = true;
+    ctx.held = held;
+    registry().try_pushdown_with_ctx(expr, &ctx)
 }
 
 /// Whether `filter`, an AND's operand, goes to storage after the operands

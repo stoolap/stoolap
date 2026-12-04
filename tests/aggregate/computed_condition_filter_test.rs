@@ -1,0 +1,307 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! An aggregate under a WHERE comparing arithmetic over columns of the
+//! row, such as `c * a > 100`, is computed by the table: the volumes
+//! compute the condition from their columns, the hot rows are asked it
+//! after the conjuncts that cannot fail. Each answer is recorded only when
+//! the statement with the arithmetic left to the expression VM gave the same
+
+#![cfg(feature = "test-failpoints")]
+
+use stoolap::core::Value;
+use stoolap::test_failpoints::{aggregate_paths_taken, program_compiles, reset_aggregate_paths};
+use stoolap::Database;
+
+use crate::oracle;
+
+/// NULLs, a zero divisor at a = 10, and row 1, outside x = 2, whose
+/// `c * a` overflows
+const ROWS: &str = "INSERT INTO r VALUES \
+    (1, 'p', 1, 9223372036854775807, 2, 1.5, 10), \
+    (2, 'p', 2, 10, 20, 2.5, 20), \
+    (3, 'q', 2, 5, 30, 40.0, 30), \
+    (4, 'q', 2, NULL, 30, 3.0, 40), \
+    (5, 'q', 2, 1, 1, NULL, 50), \
+    (6, 'p', 2, 50, 3, 0.5, 60), \
+    (7, 'r', 2, -7, -20, -1.0, 70), \
+    (8, 'r', 3, 4, 40, 4.0, 80)";
+
+/// Aggregates the volumes compute under the condition
+const AGGREGATES: &[&str] = &[
+    "SELECT COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100",
+    "SELECT d, COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100 GROUP BY d",
+    "SELECT COUNT(*) FROM r WHERE x = 2 AND a + c >= f",
+    "SELECT d, MIN(v), MAX(v) FROM r WHERE x = 2 AND -a < c - 10 GROUP BY d",
+    "SELECT COUNT(*) FROM r WHERE x = 2 AND c / (a - 10) > 0",
+    "SELECT COUNT(*), SUM(a) FROM r WHERE x = 2 AND a % 3 = 1",
+    "SELECT COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100 AND v > a",
+    "SELECT d, COUNT(*) FROM r WHERE x = 2 AND f * 2.5 > a GROUP BY d",
+    // Asked after x = 2, so row 1, hot when mixed, does not overflow
+    "SELECT COUNT(*), SUM(v) FROM r WHERE c * a > 100 AND x = 2",
+];
+
+/// Aggregates whose answer is checked whichever path gives it
+const OTHERS: &[&str] = &[
+    // A NOT is not a conjunction the volumes take
+    "SELECT COUNT(*) FROM r WHERE NOT (c * a > 100) AND x = 2",
+    // Row 1 overflows: the statement fails as the VM's does
+    "SELECT COUNT(*) FROM r WHERE c * a > 100",
+    "SELECT d, COUNT(*) FROM r WHERE c * a > 100 GROUP BY d",
+];
+
+/// Shapes the table leaves to the VM: a qualified name, text, a call and
+/// a subquery
+const DECLINED: &[&str] = &[
+    "SELECT COUNT(*) FROM r WHERE x = 2 AND r.c * r.a > 100",
+    "SELECT COUNT(*) FROM r WHERE x = 2 AND LENGTH(d) * a > 3",
+    "SELECT COUNT(*) FROM r WHERE x = 2 AND ABS(c) * a > 100",
+    "SELECT COUNT(*) FROM r WHERE x = 2 AND c * a > (SELECT MIN(w) FROM s)",
+];
+
+/// The conditions, each as the VM answers it: its first column inside a
+/// call storage does not take
+const CONDITIONS: &[(&str, &str)] = &[
+    ("c * a > 100", "COALESCE(c, c) * a > 100"),
+    ("a + c >= f", "COALESCE(a, a) + c >= f"),
+    ("-a < c - 10", "-COALESCE(a, a) < c - 10"),
+    ("c / (a - 10) > 0", "COALESCE(c, c) / (a - 10) > 0"),
+    ("a % 3 = 1", "COALESCE(a, a) % 3 = 1"),
+    ("f * 2.5 > a", "COALESCE(f, f) * 2.5 > a"),
+];
+
+fn reference(sql: &str) -> String {
+    CONDITIONS
+        .iter()
+        .fold(sql.to_string(), |sql, (condition, vm)| {
+            sql.replace(condition, vm)
+        })
+}
+
+/// A table of `ROWS`: hot, sealed, or sealed and then written to: a row
+/// added, one whose condition changes, one deleted, and row 1 made hot
+fn open(db: Database, context: &str) -> Database {
+    for sql in [
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, d TEXT, x INTEGER, a INTEGER, \
+         c INTEGER, f FLOAT, v INTEGER)",
+        ROWS,
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, w INTEGER)",
+        "INSERT INTO s VALUES (2, 10), (3, 20), (6, 30), (7, 40)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    if context != "memory" {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    if context == "mixed" {
+        for sql in [
+            "INSERT INTO r VALUES (9, 'p', 2, 30, 30, 9.0, 90)",
+            "UPDATE r SET c = 1 WHERE id = 3",
+            "DELETE FROM r WHERE id = 6",
+            "UPDATE r SET v = 11 WHERE id = 1",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+    }
+    db
+}
+
+/// A value with its type, so INTEGER 3 and FLOAT 3.0 differ
+fn render(value: &Value) -> String {
+    match value {
+        Value::Integer(n) => format!("i:{n}"),
+        Value::Float(f) => format!("f:{f:?}"),
+        other => format!("{other}"),
+    }
+}
+
+/// The column names and the rows, sorted unless the statement orders
+/// them, or the error, and the aggregate paths that answered
+fn run(db: &Database, sql: &str) -> (Result<Vec<String>, String>, Vec<&'static str>) {
+    reset_aggregate_paths();
+    let answer = db
+        .query(sql, ())
+        .map_err(|e| e.to_string())
+        .and_then(|rows| {
+            let mut out = vec![format!("columns: {}", rows.columns().join("|"))];
+            let mut body = Vec::new();
+            for row in rows {
+                let row = row.map_err(|e| e.to_string())?;
+                body.push(
+                    (0..row.len())
+                        .map(|i| render(row.get_value(i).unwrap()))
+                        .collect::<Vec<_>>()
+                        .join("|"),
+                );
+            }
+            if !sql.contains("ORDER BY") {
+                body.sort();
+            }
+            out.extend(body);
+            Ok(out)
+        });
+    (answer, aggregate_paths_taken())
+}
+
+const RECORDED: oracle::Answers = answers!("computed_condition_filter");
+
+fn file(dir: &tempfile::TempDir, name: &str) -> Database {
+    Database::open(&format!(
+        "file://{}/{name}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap()
+}
+
+#[test]
+fn an_aggregate_under_arithmetic_over_columns_is_the_table_s_as_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let contexts = [
+        (
+            "memory",
+            open(
+                Database::open("memory://computed_condition_filter").unwrap(),
+                "memory",
+            ),
+        ),
+        ("sealed", open(file(&dir, "sealed"), "sealed")),
+        ("mixed", open(file(&dir, "mixed"), "mixed")),
+    ];
+    let mut wrong = Vec::new();
+    for (context, db) in &contexts {
+        for &sql in AGGREGATES.iter().chain(OTHERS) {
+            let (got, taken) = run(db, sql);
+            // The volumes compute an aggregate; the hot store's rows are the scan's
+            let stored = taken.iter().any(|path| path.starts_with("storage_"));
+            if AGGREGATES.contains(&sql) && (*context != "memory") != stored {
+                wrong.push(format!("{context}: {sql}: took {taken:?}"));
+            }
+            let vm = reference(sql);
+            let confirm = || {
+                let (want, vm_taken) = run(db, &vm);
+                assert!(
+                    !vm_taken.iter().any(|path| path.starts_with("storage_")),
+                    "{context}: {vm}: took {vm_taken:?}"
+                );
+                want
+            };
+            let key = format!("{context}: {sql}");
+            if let Some(error) = oracle::check_confirmed(&RECORDED, &key, &got, confirm) {
+                wrong.push(error);
+            }
+        }
+        for &sql in DECLINED {
+            let (got, taken) = run(db, sql);
+            if taken.iter().any(|path| path.starts_with("storage_")) {
+                wrong.push(format!("{context}: {sql}: took {taken:?}"));
+            }
+            let derived = sql.replace("FROM r WHERE", "FROM (SELECT * FROM r OFFSET 0) r WHERE");
+            let confirm = || run(db, &derived).0;
+            let key = format!("{context}: {sql}");
+            if let Some(error) = oracle::check_confirmed(&RECORDED, &key, &got, confirm) {
+                wrong.push(error);
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_prepared_condition_binds_each_run_s_parameter_to_the_program_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(file(&dir, "prepared"), "sealed");
+    let mut wrong = Vec::new();
+    for sql in [
+        "SELECT COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > $1",
+        "SELECT d, COUNT(*) FROM r WHERE x = 2 AND c * a > $1 GROUP BY d ORDER BY d",
+    ] {
+        let prepared = db.prepare(sql).unwrap();
+        let twin = db.prepare(&reference(sql)).unwrap();
+        let rows = |statement: &stoolap::Statement, bound: i64| -> (Vec<String>, Vec<_>) {
+            reset_aggregate_paths();
+            let rows = statement
+                .query((bound,))
+                .unwrap()
+                .map(|row| {
+                    let row = row.unwrap();
+                    (0..row.len())
+                        .map(|i| render(row.get_value(i).unwrap()))
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect();
+            (rows, aggregate_paths_taken())
+        };
+        for (run, bound) in [100, 0, 160, 100].into_iter().enumerate() {
+            let compiles = program_compiles();
+            let (got, taken) = rows(&prepared, bound);
+            let compiled = program_compiles() - compiles;
+            if run > 0 && compiled != 0 {
+                wrong.push(format!("{sql} ${bound}: compiled {compiled}"));
+            }
+            if !taken.iter().any(|path| path.starts_with("storage_")) {
+                wrong.push(format!("{sql} ${bound}: took {taken:?}"));
+            }
+            let (want, _) = rows(&twin, bound);
+            if got != want {
+                wrong.push(format!("{sql} ${bound}: {got:?}, VM {want:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const ALTERED: oracle::Answers = answers!("computed_condition_filter_altered");
+
+#[test]
+fn a_column_an_old_volume_lacks_is_its_default_and_a_renamed_one_its_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(file(&dir, "altered"), "sealed");
+    for sql in [
+        "ALTER TABLE r ADD COLUMN k INTEGER DEFAULT 7",
+        "ALTER TABLE r RENAME COLUMN c TO cc",
+        "INSERT INTO r VALUES (9, 'p', 2, 30, 30, 9.0, 90, 1)",
+        "CREATE TABLE q (id INTEGER PRIMARY KEY, \"true\" INTEGER)",
+        "INSERT INTO q VALUES (1, 8), (2, 3)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let mut wrong = Vec::new();
+    for sql in [
+        "SELECT COUNT(*), SUM(v) FROM r WHERE x = 2 AND k * a > 100",
+        "SELECT d, COUNT(*) FROM r WHERE x = 2 AND cc * a > k GROUP BY d",
+        // A column named true is a column, not the literal
+        "SELECT COUNT(*), SUM(id) FROM q WHERE \"true\" + 1 = 9",
+    ] {
+        let (got, taken) = run(&db, sql);
+        if !taken.iter().any(|path| path.starts_with("storage_")) {
+            wrong.push(format!("{sql}: took {taken:?}"));
+        }
+        let vm = sql
+            .replace("k * a", "COALESCE(k, k) * a")
+            .replace("cc * a", "COALESCE(cc, cc) * a")
+            .replace("\"true\" + 1", "COALESCE(\"true\", \"true\") + 1");
+        let confirm = || run(&db, &vm).0;
+        if let Some(error) = oracle::check_confirmed(&ALTERED, sql, &got, confirm) {
+            wrong.push(error);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

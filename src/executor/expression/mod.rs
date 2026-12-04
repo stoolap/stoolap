@@ -46,7 +46,7 @@ mod program;
 mod row_filter;
 mod vm;
 
-pub use argument::{ArgumentProgram, ExpressionBatch};
+pub use argument::{ArgumentProgram, ArgumentRun, ExpressionBatch};
 pub(crate) use compiler::literal_value;
 pub(crate) use compiler::parameter_slot;
 pub(crate) use compiler::Reference;

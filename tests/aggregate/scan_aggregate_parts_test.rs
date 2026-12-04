@@ -105,9 +105,11 @@ fn an_aggregate_over_a_sealed_scan_with_a_where_reads_it_in_parts() {
     for sealed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let db = open(&dir, sealed);
-        let sql = "SELECT COUNT(*), SUM(a), MIN(id), MAX(id) FROM t WHERE b > 0.25 AND a % 7 = 3";
+        // A call in the arithmetic leaves the WHERE to the scan
+        let sql = "SELECT COUNT(*), SUM(a), MIN(id), MAX(id) FROM t \
+                   WHERE b > 0.25 AND COALESCE(a, a) % 7 = 3";
         assert_eq!(parted(&db, sql, sealed), whole, "sealed {sealed}: {sql}");
-        let sql = "SELECT g, COUNT(*), SUM(id) FROM t WHERE b > 0.25 AND a % 7 = 3 \
+        let sql = "SELECT g, COUNT(*), SUM(id) FROM t WHERE b > 0.25 AND COALESCE(a, a) % 7 = 3 \
                    GROUP BY g ORDER BY g";
         assert_eq!(parted(&db, sql, sealed), grouped, "sealed {sealed}: {sql}");
     }
@@ -266,7 +268,7 @@ fn a_part_added_again_charges_its_rows_against_the_deadline() {
 fn a_split_scan_that_reads_few_rows_keeps_little_room() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir, true);
-    let sql = "SELECT COUNT(*), SUM(a) FROM t WHERE id <= 50 AND a % 7 = 3";
+    let sql = "SELECT COUNT(*), SUM(a) FROM t WHERE id <= 50 AND COALESCE(a, a) % 7 = 3";
     let ids: Vec<i64> = (1..=50).filter(|id| (id % 1000) % 7 == 3).collect();
     let want = vec![format!("{}|{}", ids.len(), ids.iter().sum::<i64>())];
     assert_eq!(rows(&db, sql), want, "{sql}");

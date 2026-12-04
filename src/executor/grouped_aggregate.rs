@@ -165,7 +165,7 @@ impl Executor {
             return Ok(None);
         }
         let filtered = stmt.where_clause.is_some();
-        if filtered && Self::pushed_where(stmt, schema, ctx).is_none() {
+        if filtered && Self::pushed_where(stmt, schema, ctx, None).is_none() {
             return Ok(None);
         }
         let Some(names) = self.group_columns(stmt)? else {
@@ -284,8 +284,8 @@ impl Executor {
     /// one column when `walks`;
     /// None for the hash grouping, which the scan does. Its `blocks` answer
     /// the subqueries of its HAVING and SELECT list, its `held` calls hold
-    /// its projection. Inlined into the table scan, it costs that scan's
-    /// loop more per row
+    /// its projection, `computed` its WHERE's computed conditions' programs.
+    /// Inlined into the table scan, it costs that scan's loop more per row
     #[inline(never)]
     pub(crate) fn grouped_aggregate(
         &self,
@@ -293,10 +293,11 @@ impl Executor {
         stmt: &SelectStatement,
         aggregations: &[SqlAggregateFunction],
         (source, groups, walks): (GroupedSource, &[(SmartString, GroupBy)], bool),
-        (ctx, blocks, held): (
+        (ctx, blocks, held, computed): (
             &ExecutionContext,
             Option<&dyn SubqueryExecutor>,
             Option<&PreparedCalls>,
+            &super::pushdown::HeldComputed,
         ),
         all_columns: &[String],
     ) -> Result<Option<Box<dyn QueryResult>>> {
@@ -315,7 +316,7 @@ impl Executor {
         };
         let stored = match (source, stmt.where_clause.is_some()) {
             (GroupedSource::Storage, filtered) => {
-                let pushed = Self::pushed_where(stmt, table.schema(), ctx);
+                let pushed = Self::pushed_where(stmt, table.schema(), ctx, Some(computed));
                 // A WHERE the table cannot run whole is the scan's
                 if filtered && pushed.is_none() {
                     return Ok(None);

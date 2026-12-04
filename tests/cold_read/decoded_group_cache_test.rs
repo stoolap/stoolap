@@ -104,7 +104,7 @@ fn warm_table(dir: &tempfile::TempDir, name: &str) -> Database {
 const LATEST: &str = "SELECT id FROM c WHERE k = 'k7' ORDER BY t DESC LIMIT 50";
 /// Its filter is one the storage cannot run whole, so the rows are read
 const SUMMARY: &str = "SELECT k, MAX(v), MIN(v) FROM c WHERE t >= '2024-03-03 00:00:00' \
-     AND v + 0 >= 0 GROUP BY k ORDER BY k";
+     AND COALESCE(v, v) + 0 >= 0 GROUP BY k ORDER BY k";
 
 #[test]
 fn test_cache_keeps_decoded_groups_and_answers_the_same_rows() {

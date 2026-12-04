@@ -23,8 +23,9 @@ use crate::functions::global_registry;
 use crate::functions::scalar::vector::read_as_vector;
 use crate::parser::ast::{self as ast, InfixOperator, PrefixOperator};
 use crate::storage::expression::{
-    AndExpr, BetweenExpr, ColumnPairExpr, ComparisonExpr, ConstBoolExpr, Expression as StorageExpr,
-    FunctionArg, FunctionExpr, InListExpr, LikeExpr, NotExpr, NullCheckExpr, OrExpr,
+    AndExpr, BetweenExpr, ColumnPairExpr, ComparisonExpr, ComputedConditionExpr, ConstBoolExpr,
+    Expression as StorageExpr, FunctionArg, FunctionExpr, InListExpr, LikeExpr, NotExpr,
+    NullCheckExpr, OrExpr,
 };
 use std::sync::Arc;
 
@@ -202,6 +203,103 @@ impl PushdownRule for ColumnPairRule {
 }
 
 // =============================================================================
+// Computed Comparison Rule: arithmetic over columns compared, c * a > 100
+// =============================================================================
+
+pub struct ComputedComparisonRule;
+
+impl PushdownRule for ComputedComparisonRule {
+    fn try_convert(&self, expr: &ast::Expression, ctx: &PushdownContext<'_>) -> PushdownResult {
+        use crate::executor::expression::{ArgumentProgram, CompileContext, ExprCompiler, Program};
+        let ast::Expression::Infix(infix) = expr else {
+            return PushdownResult::NotApplicable;
+        };
+        if !ctx.computed || infix_to_operator(infix.op_type).is_none() {
+            return PushdownResult::NotApplicable;
+        }
+        let (Some(left), Some(right)) =
+            (arithmetic(&infix.left, ctx), arithmetic(&infix.right, ctx))
+        else {
+            return PushdownResult::NotApplicable;
+        };
+        if !(left || right) {
+            return PushdownResult::NotApplicable;
+        }
+        let names = ctx.schema.column_names_arc();
+        let Some(columns) = crate::executor::planned_aggregate::named_columns(expr, &names) else {
+            return PushdownResult::NotApplicable;
+        };
+        // The program reads column `k` of a row holding the named columns alone
+        let compile = || {
+            let named: Vec<String> = columns.iter().map(|&at| names[at].clone()).collect();
+            let compile = CompileContext::new(&named, global_registry());
+            let program = ExprCompiler::new(&compile).compile(expr).ok()?;
+            Some(crate::common::CompactArc::new(program))
+        };
+        let program = match ctx.held {
+            Some(held) => super::held_program(held, expr, compile),
+            None => compile(),
+        };
+        let Some(program) = program else {
+            return PushdownResult::NotApplicable;
+        };
+        let params = ctx
+            .exec_ctx
+            .map(|c| c.params().to_vec())
+            .unwrap_or_default();
+        let program = Program::bound(program, &params);
+        let names = (columns.iter())
+            .map(|&at| SmartString::from(names[at].as_str()))
+            .collect();
+        let program = ArgumentProgram::new(program, columns, params, Default::default());
+        let mut condition = ComputedConditionExpr::new(Arc::new(program), names);
+        condition.prepare_for_schema(ctx.schema);
+        PushdownResult::Converted(Box::new(condition))
+    }
+}
+
+/// Whether `expr` is arithmetic over unqualified INTEGER and FLOAT columns
+/// of the table, numbers and a run's parameters that hold numbers:
+/// Some(true) when it holds an operator, Some(false) for one such operand
+/// alone, None otherwise
+fn arithmetic(expr: &ast::Expression, ctx: &PushdownContext<'_>) -> Option<bool> {
+    use crate::core::DataType;
+    let number = |name: &str| {
+        matches!(
+            ctx.column_type(name),
+            Some(DataType::Integer | DataType::Float)
+        )
+    };
+    match expr {
+        ast::Expression::Identifier(id) => number(&id.value).then_some(false),
+        ast::Expression::IntegerLiteral(_) | ast::Expression::FloatLiteral(_) => Some(false),
+        // A parameter is taken as the number it holds would be written
+        ast::Expression::Parameter(param) => {
+            let params = ctx.exec_ctx?.params();
+            let value = params.get(param.index.checked_sub(1)?)?;
+            matches!(value, Value::Integer(_) | Value::Float(_)).then_some(false)
+        }
+        ast::Expression::Prefix(prefix) if prefix.op_type == PrefixOperator::Negate => {
+            arithmetic(&prefix.right, ctx).map(|_| true)
+        }
+        ast::Expression::Infix(infix)
+            if matches!(
+                infix.op_type,
+                InfixOperator::Add
+                    | InfixOperator::Subtract
+                    | InfixOperator::Multiply
+                    | InfixOperator::Divide
+                    | InfixOperator::Modulo
+            ) =>
+        {
+            (arithmetic(&infix.left, ctx).is_some() && arithmetic(&infix.right, ctx).is_some())
+                .then_some(true)
+        }
+        _ => None,
+    }
+}
+
+// =============================================================================
 // Quantified Rule: col op ANY / ALL (members) as col op bound
 // =============================================================================
 
@@ -289,7 +387,10 @@ impl PushdownRule for LogicalAndRule {
                 // Both sides pushable - combine with AND
                 left.prepare_for_schema(ctx.schema);
                 right.prepare_for_schema(ctx.schema);
-                let and_expr = AndExpr::new(vec![left, right]);
+                let and_expr = match left.can_fail() || right.can_fail() {
+                    true => AndExpr::new(failing_last(vec![left, right])),
+                    false => AndExpr::new(vec![left, right]),
+                };
                 if needs_memory_filter {
                     // We pushed both sides but one or both had partial pushdown
                     PushdownResult::Partial(Box::new(and_expr))
@@ -308,6 +409,21 @@ impl PushdownRule for LogicalAndRule {
             }
         }
     }
+}
+
+/// The conjuncts of `operands`, the ANDs among them opened, those that can
+/// raise an error after those that cannot, each kept in its order: storage
+/// asks one that can fail only of a row every one that cannot has passed
+fn failing_last(operands: Vec<Box<dyn StorageExpr>>) -> Vec<Box<dyn StorageExpr>> {
+    let mut conjuncts = Vec::with_capacity(operands.len());
+    for operand in operands {
+        match operand.get_and_operands() {
+            Some(children) => conjuncts.extend(children.iter().map(|child| child.clone_box())),
+            None => conjuncts.push(operand),
+        }
+    }
+    conjuncts.sort_by_key(|conjunct| conjunct.can_fail());
+    conjuncts
 }
 
 // =============================================================================

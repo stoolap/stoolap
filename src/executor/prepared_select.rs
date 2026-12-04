@@ -3814,6 +3814,9 @@ pub(crate) struct PreparedWhere {
     /// alone, when every run builds the same: it reads no parameter and no
     /// value a run draws
     converted: Option<std::sync::OnceLock<ScanFilter>>,
+    /// The programs of the WHERE's computed conditions, for each run that
+    /// builds the filter the table's aggregates read with
+    held: pushdown::HeldComputed,
     /// A top-level EXISTS or NOT EXISTS conjunct with one key, whose keyed
     /// set's keys name the rows the WHERE may pass
     narrowing: Option<Narrowing>,
@@ -4323,6 +4326,7 @@ impl WhereParts {
                         && expression_volatility(p, global_registry()) == Volatility::Fixed
                 })
                 .map(|_| std::sync::OnceLock::new()),
+            held: Default::default(),
             whole: WhereProgram::of(programs.whole, WhereRest::Whole, blocks),
             scanned: programs
                 .scanned
@@ -4622,6 +4626,7 @@ impl PreparedSelect {
                 }),
                 names: &self.output_columns[..self.visible],
                 pushed,
+                filtered: stmt.where_clause.as_deref(),
                 ordered: Executor::ordered_read_column(stmt)
                     .map(|(column, ascending, _)| (column.into(), ascending))
                     .or_else(|| {
@@ -14139,7 +14144,7 @@ impl Executor {
         if QueryClassification::groups(stmt) || windows.0 {
             let columns = read_names(table.schema(), widen);
             if let Some(read) = prepared.read.and_then(Read::grouped).filter(|_| !widen) {
-                let run = (ctx, blocks, prepared.calls);
+                let run = (ctx, blocks, prepared.calls, &prepared.where_.held);
                 if let Some(result) =
                     self.grouped_aggregate(table, stmt, aggregations, read, run, &columns)?
                 {
@@ -14154,7 +14159,9 @@ impl Executor {
         let source = prepared.read.and_then(Read::aggregated).filter(|_| !widen);
         let source = source.unwrap_or(GlobalSource::Scan);
         let pushed = match source {
-            GlobalSource::StorageFiltered => Self::pushed_where(stmt, table.schema(), ctx),
+            GlobalSource::StorageFiltered => {
+                Self::pushed_where(stmt, table.schema(), ctx, Some(&prepared.where_.held))
+            }
             _ => None,
         };
         let scan = || {

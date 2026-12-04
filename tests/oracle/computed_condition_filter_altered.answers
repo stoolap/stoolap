@@ -1,0 +1,3 @@
+2	250cab60de1ad1ef	SELECT COUNT(*), SUM(id) FROM q WHERE "true" + 1 = 9
+2	7f99ecf970339537	SELECT COUNT(*), SUM(v) FROM r WHERE x = 2 AND k * a > 100
+4	56846a9e4df6be51	SELECT d, COUNT(*) FROM r WHERE x = 2 AND cc * a > k GROUP BY d

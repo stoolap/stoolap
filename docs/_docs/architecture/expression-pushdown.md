@@ -65,6 +65,7 @@ These expressions can be pushed all the way to the storage layer:
 
 - **Simple Comparisons** - Equality (=), inequality (!=, <>), greater/less than (>, <, >=, <=)
 - **Comparisons of Two Columns** - `b > a`, of two unqualified columns of the table, compared as the WHERE in memory compares them. The table's aggregates read them from the column data when both columns are numbers or timestamps
+- **Comparisons of Arithmetic over Columns** - `price * quantity > 100`, `a + b >= c`: `+`, `-`, `*`, `/`, `%` and negation over unqualified INTEGER and FLOAT columns of the table, numbers, and parameters that hold numbers. The table's aggregates compute them from the column data, with the same values and errors as the WHERE in memory; a scan judges them in memory. Within an AND the table asks a comparison that can raise an error only of the rows the ones that cannot have passed
 - **Range Conditions** - BETWEEN, IN
 - **Null Checks** - IS NULL, IS NOT NULL
 - **String Patterns** - LIKE (with limitations)

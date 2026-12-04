@@ -60,7 +60,7 @@ fn bare_column(agg: &SqlAggregateFunction) -> &str {
 /// in the order it first names them; None for a name the table lacks, one
 /// a table qualifies, or a call of a function an application registered,
 /// which may call back into the database while the table reads its rows
-fn named_columns(expr: &Expression, names: &[String]) -> Option<Vec<usize>> {
+pub(crate) fn named_columns(expr: &Expression, names: &[String]) -> Option<Vec<usize>> {
     fn walk(expr: &Expression, names: &[String], columns: &mut Vec<usize>) -> Option<()> {
         let name = match expr {
             Expression::Identifier(id) => Some(&id.value),
@@ -261,7 +261,7 @@ impl Executor {
             true => self.parse_aggregations(stmt, Some(ctx))?,
             false => self.parse_aggregation_shape(stmt)?,
         };
-        let pushed = Self::pushed_where(stmt, schema, ctx);
+        let pushed = Self::pushed_where(stmt, schema, ctx, None);
         let plain = non_aggregated.is_empty();
         let source = Self::global_source(stmt, &aggregations, plain, pushed.is_some(), indexed);
         Ok(Some(AggregatePlan {
@@ -271,13 +271,16 @@ impl Executor {
     }
 
     /// `stmt`'s WHERE as the table of `schema` runs it, when it runs the
-    /// whole of it; None without a WHERE
+    /// whole of it, its computed conditions' programs those `held` keeps
+    /// for a prepared statement; None without a WHERE
     pub(crate) fn pushed_where(
         stmt: &SelectStatement,
         schema: &Schema,
         ctx: &ExecutionContext,
+        held: Option<&super::pushdown::HeldComputed>,
     ) -> Option<Box<dyn StorageExpr>> {
-        match super::pushdown::try_pushdown(stmt.where_clause.as_deref()?, schema, Some(ctx)) {
+        let where_clause = stmt.where_clause.as_deref()?;
+        match super::pushdown::try_pushdown_computed(where_clause, schema, Some(ctx), held) {
             (Some(pushed), false) => Some(pushed),
             _ => None,
         }
