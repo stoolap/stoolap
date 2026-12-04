@@ -623,18 +623,19 @@ fn an_insert_over_a_key_whose_delete_is_not_committed_meets_the_deleter() {
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn do_nothing_over_a_key_whose_insert_is_not_committed_meets_the_inserter() {
-    // The key as the primary key, and as a UNIQUE column's value
+    // The key as the primary key of a table with no other unique index, and
+    // as a UNIQUE column's value
     let cases = [
-        ("VALUES (7, 7, 20)", "id"),
-        ("SELECT 7, 7, 20", "id"),
-        ("VALUES (8, 7, 20)", "u"),
-        ("SELECT 8, 7, 20", "u"),
+        ("VALUES (7, 7, 20)", "id", ""),
+        ("SELECT 7, 7, 20", "id", ""),
+        ("VALUES (8, 7, 20)", "u", " UNIQUE"),
+        ("SELECT 8, 7, 20", "u", " UNIQUE"),
     ];
-    for (at, (source, target)) in cases.into_iter().enumerate() {
+    for (at, (source, target, unique)) in cases.into_iter().enumerate() {
         let db =
             Database::open(&format!("memory://write_conflict_do_nothing_pending_{at}")).unwrap();
         db.execute(
-            "CREATE TABLE w (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
+            &format!("CREATE TABLE w (id INTEGER PRIMARY KEY, u INTEGER{unique}, v INTEGER)"),
             (),
         )
         .unwrap();
