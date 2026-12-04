@@ -400,10 +400,10 @@ DistinctOn category
 
 A window that names a `WINDOW` definition shows as the `Window` step any window does, `Window RANK() OVER w`. A grouped statement with a subquery prints the format of the path that runs it.
 
-An aggregate over a view, a CTE, a derived table, a VALUES list or a table function groups the rows its source gives, read once, with the source's plan under it:
+An aggregate over a view, a CTE, a derived table, a VALUES list or a table function groups the rows its source gives, read once, with the source's plan under it (a derived table that only names columns and filters is read as its table instead, as [Views, CTEs and Derived Tables](#views-ctes-and-derived-tables) shows):
 
 ```sql
-EXPLAIN SELECT category, COUNT(*) FROM (SELECT category FROM products WHERE value > 0) p GROUP BY category;
+EXPLAIN SELECT category, COUNT(*) FROM (SELECT DISTINCT category, name FROM products WHERE value > 0) p GROUP BY category;
 ```
 
 Output:
@@ -412,8 +412,9 @@ plan
 ----
 Aggregate category, COUNT(*) by category
   Derived p
-    Project category
-      IndexScan products (value > 0)
+    Aggregate category, name by category, name
+      StorageGrouped products (category, name) (value > 0)
+      else IndexScan products (value > 0)
         Index idx_value (value range)
 ```
 
@@ -422,7 +423,7 @@ Aggregate category, COUNT(*) by category
 A statement over a view, a CTE, a derived table, a VALUES list or a table function reads the rows its source gives and judges each by the whole WHERE, shown after the source's name. The plan of the statement the rows come from is indented under it, in the format of the path that runs it:
 
 ```sql
-EXPLAIN SELECT name FROM (SELECT id, name, value FROM products) p WHERE value > 15 ORDER BY name LIMIT 2;
+EXPLAIN SELECT name FROM (SELECT id, UPPER(name) AS name, value FROM products) p WHERE value > 15 ORDER BY name LIMIT 2;
 ```
 
 Output:
@@ -433,9 +434,26 @@ Limit 2
   TopN name ASC
     Project name
       Derived p (value > 15)
-        SELECT
-          Columns: id, name, value
-          -> Seq Scan on products
+        Project id, name, value
+          SeqScan products
+```
+
+A derived table directly in a SELECT's FROM whose query reads one table, selects only its columns, each under one name, and has at most a WHERE is read as that table: its WHERE and the statement's are both asked of the table's rows, so the statement takes the paths, indexes and aggregates it takes over the table. Both WHEREs may hold only comparisons, `IS` tests, `IN` lists and `BETWEEN`s of columns, literals and parameters, joined by `AND`, `OR` and `NOT`, which give no error on any row; the derived table's WHERE reads only its table's columns, never its own SELECT aliases. The statement's WHERE holds no parameter, and compares a column only with a literal of the column's type (an integer for a FLOAT column too), NULL or a column of the same type, since a derived table's columns have no type and a literal such as `'2026-01-01'` compares with a TIMESTAMP column otherwise. The statement must hold no subquery, window function or CTE, and no item of the statement may carry the name of another of the table's columns, as `SELECT v AS id, id AS v` does. Its answer, its column names and its errors are the ones the derived table gives:
+
+```sql
+EXPLAIN SELECT name FROM (SELECT id, name, value FROM products) p WHERE value > 15 ORDER BY name LIMIT 2;
+```
+
+Output:
+```
+plan
+----
+Limit 2
+  Project name
+    TopK products name ASC (value > 15)
+    else TopN name ASC
+      IndexScan products (value > 15)
+        Index idx_value (value range)
 ```
 
 A CTE read once, with no column list, runs as a derived table and shows as one. Any other CTE runs before the statement and shows as `Cte`, with its query's plan under it.

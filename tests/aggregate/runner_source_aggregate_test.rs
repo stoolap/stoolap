@@ -169,7 +169,10 @@ fn explain_shows_the_aggregate_over_its_source() {
             .collect()
     };
     assert_eq!(
-        lines("SELECT k, COUNT(*) FROM (SELECT k FROM t) d WHERE k > 0 GROUP BY k HAVING COUNT(*) > 1"),
+        lines(
+            "SELECT k, COUNT(*) FROM (SELECT k FROM t OFFSET 0) d WHERE k > 0 GROUP BY k \
+             HAVING COUNT(*) > 1"
+        ),
         [
             "Having (COUNT(*) > 1)",
             "  Aggregate k, COUNT(*) by k",

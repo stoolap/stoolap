@@ -1969,6 +1969,12 @@ impl Executor {
             return self.select_with_plan(&ordered.order.stmt, ctx, None, Some(&ordered.plan));
         }
 
+        // A FROM subquery that only names columns and filters is read as
+        // its table, under every path the table's statement takes
+        if let Some(merged) = self.merge_derived(stmt, ctx) {
+            return self.select_with_plan(&merged, ctx, None, compiled);
+        }
+
         // Check for CTEs (WITH clause). A statement with one keeps every
         // subquery for the aggregation entry, which runs with the CTEs bound
         // A statement of the prepared or grouped family keeps its plan: its

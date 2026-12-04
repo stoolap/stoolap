@@ -62,6 +62,7 @@ mod aggregation;
 mod copy;
 pub(crate) mod cte;
 mod ddl;
+mod derived_merge;
 mod dml;
 mod explain;
 pub(crate) mod expr_key;

@@ -33,6 +33,7 @@ mod correlated_subquery_test;
 mod correlated_top_k_test;
 mod correlated_tuple_in_test;
 mod derived_aggregate_once_test;
+mod derived_merge_test;
 mod derived_table_blocks_test;
 mod exists_few_outer_rows_test;
 mod exists_subquery_test;

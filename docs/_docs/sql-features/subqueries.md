@@ -389,6 +389,8 @@ JOIN (
 
 A derived table's rows are read as the outer query needs them, as a view's are. In an outer query that only filters and projects them, with no subquery, aggregate, window function, DISTINCT or set operation, a LIMIT without ORDER BY stops reading once it has its rows, so a row past it is never computed, and a value that would fail in that row raises no error. Other queries may read every row first.
 
+A derived table that reads one table, selects only its columns and at most filters them, such as `SELECT COUNT(*), SUM(c) FROM (SELECT v AS c FROM ev WHERE v >= 0) q`, is read as the table itself when neither WHERE can raise an error and the outer one compares columns only with values of their type, so the query takes the indexes and aggregate paths it takes over the table, with the same answer and column names; [EXPLAIN]({% link _docs/sql-features/explain.md %}#views-ctes-and-derived-tables) lists the conditions.
+
 ### Subqueries in UPDATE SET Clause
 
 Scalar subqueries can be used in the SET clause of UPDATE statements:
