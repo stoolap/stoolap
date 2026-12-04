@@ -334,10 +334,10 @@ fn a_failed_commit_releases_its_rows_while_table_handles_are_held() {
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
 
     let other = db.clone();
+    // The second table's key taken; one of the first, whose stripe the
+    // commit this hook runs in holds, would wait for that commit
     test_failpoints::after_indexes_published(move || {
-        for table in ["a", "b"] {
-            let _ = other.execute(&format!("INSERT INTO {table} VALUES (3, 999)"), ());
-        }
+        let _ = other.execute("INSERT INTO b VALUES (3, 999)", ());
     });
     let mut tx = db.engine().begin_transaction().unwrap();
     let mut a = tx.get_table("a").unwrap();
@@ -390,12 +390,11 @@ fn a_commit_that_fails_on_a_later_table_leaves_the_earlier_ones_as_they_were() {
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
 
     // When the first table has published its indexes, another transaction
-    // takes the key the second table is about to publish
+    // takes the key the second table is about to publish; one of the first,
+    // whose stripe the commit this hook runs in holds, would wait for it
     let other = db.clone();
     test_failpoints::after_indexes_published(move || {
-        for table in ["a", "b"] {
-            let _ = other.execute(&format!("INSERT INTO {table} VALUES (3, 999)"), ());
-        }
+        let _ = other.execute("INSERT INTO b VALUES (3, 999)", ());
     });
     let mut writer = db.begin().unwrap();
     writer

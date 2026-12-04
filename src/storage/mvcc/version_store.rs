@@ -6675,6 +6675,8 @@ impl VersionStore {
                 entry.index = index;
             }
         }
+        // An index a transaction took before names the old column
+        self.unique_generation.fetch_add(1, Ordering::AcqRel);
         self.publish_epoch.fetch_add(1, Ordering::SeqCst);
         self.index_epoch.fetch_add(2, Ordering::SeqCst);
         self.publishing.fetch_sub(1, Ordering::SeqCst);
@@ -10081,6 +10083,8 @@ impl TransactionVersionStore {
                         // just relocated. Skip the conflict check for this row.
                         // The commit will add the updated version to hot, and the
                         // skip-set mechanism at scan time handles dedup with cold.
+                        // Its index entries come before any version of it in memory
+                        stripes |= key_stripe(row_id);
                     }
                 }
             }

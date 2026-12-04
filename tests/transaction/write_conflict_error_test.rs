@@ -908,6 +908,49 @@ fn do_nothing_over_a_value_whose_update_published_only_its_index_is_retryable() 
     assert_eq!(rows(&db), [(1, 7)]);
 }
 
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn do_nothing_over_a_value_whose_sealed_row_update_published_only_its_index_is_retryable() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?sync_mode=full&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    );
+    let skip = "INSERT INTO t VALUES (2, 7) ON CONFLICT (v) DO NOTHING RETURNING id";
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)",
+        "INSERT INTO t VALUES (1, 10)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let (_, go, updating) = held_in_commit(&db, "UPDATE t SET v = 7 WHERE id = 1", |hook| {
+        stoolap::test_failpoints::after_indexes_published(hook)
+    });
+    // The update's marker fails once the statement has read the index
+    stoolap::test_failpoints::fail_wal_syncs_under(Some(dir.path()));
+    let other = db.clone();
+    let skipping = std::thread::spawn(move || {
+        stoolap::test_failpoints::after_unique_index_found(move || go.send(()).unwrap());
+        other
+            .query(skip, ())
+            .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
+            .map(|rows| rows.len())
+    });
+    let refused = skipping.join().unwrap();
+    let updated = updating.join().unwrap();
+    stoolap::test_failpoints::fail_wal_syncs_under(None);
+    assert!(updated.is_err(), "the update's commit failed: {updated:?}");
+    assert_retryable_conflict(refused);
+    drop(db);
+    let db = Database::open(&dsn).unwrap();
+    let inserted: Vec<i64> = (db.query(skip, ()).unwrap())
+        .map(|row| row.unwrap().get(0).unwrap())
+        .collect();
+    assert_eq!(inserted, [2]);
+}
+
 /// Runs `sql` while `replace`, on another session, replaces index `ix` of
 /// table `w` at the point `at` sets the hook of
 #[cfg(feature = "test-failpoints")]
