@@ -133,7 +133,8 @@ fn a_top_k_read_through_an_index_walk_allocates_a_bounded_count_per_call() {
 
 /// A read whose hot rows no walk reads costs no index plan, a correlated
 /// call's or a statement's: a FLOAT key's, and one in a transaction that
-/// wrote to the table
+/// wrote to the table; a walk the hot rows decline costs no more than the
+/// decline
 #[cfg(not(feature = "test-filedb"))]
 #[test]
 fn a_read_the_walk_cannot_take_plans_no_walk() {
@@ -160,6 +161,17 @@ fn a_read_the_walk_cannot_take_plans_no_walk() {
     };
     let float = (per_run(&db, &sql("f", "x", 20)) - per_run(&db, &sql("f", "x", 10))) / 10;
     let float_statement = per_run(&db, &statement("f", "x"));
+    // A primary key range beside hot rows, which the hot rows' index cannot walk
+    let range = |outer: usize| {
+        per_run(
+            &db,
+            &format!(
+                "SELECT q.id, (SELECT t.v FROM e t WHERE t.id >= q.id * 100 \
+                 AND t.id <= q.id * 100 + 50 ORDER BY t.id DESC LIMIT 1) FROM q WHERE q.id <= {outer}"
+            ),
+        )
+    };
+    let range = (range(20) - range(10)) / 10;
 
     let mut tx = db.begin().unwrap();
     tx.execute("DELETE FROM e WHERE id = 1", ()).unwrap();
@@ -181,17 +193,19 @@ fn a_read_the_walk_cannot_take_plans_no_walk() {
     let local_statement = written(&statement("e", "ts"));
     tx.rollback().unwrap();
 
-    let counts = [float, local, float_statement, local_statement];
+    let counts = [float, local, range, float_statement, local_statement];
     // As counted: planning the walk anyway added four allocations to each
     // FLOAT key's call and two to each call after a write, four to the
-    // FLOAT key's statement and one to the statement after a write
-    let bounds = [125, 159, 31, 47];
+    // FLOAT key's statement and one to the statement after a write;
+    // collecting the WHERE's comparisons before the decline, three to each
+    // primary key range's call
+    let bounds = [125, 159, 51, 31, 47];
     assert!(
         counts
             .iter()
             .zip(bounds)
             .all(|(count, bound)| *count <= bound),
-        "allocations per call, FLOAT key, after a write, then per statement: {counts:?}, \
-         bounds {bounds:?}"
+        "allocations per call, FLOAT key, after a write, a primary key range, then per \
+         statement: {counts:?}, bounds {bounds:?}"
     );
 }

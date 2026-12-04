@@ -8274,22 +8274,28 @@ impl Table for SegmentedTable {
                 deadline,
             )?;
             let sealed_copies_checked = hot_top.is_some();
-            let comparisons = where_expr
-                .map(|e| e.collect_comparisons())
-                .unwrap_or_default();
             let hot_rows = match hot_top {
                 Some(rows) => rows,
-                // Hot rows no walk reads would be read whole; none, the volumes
-                // answer, but for a NULL bound, which the WHERE's own read
-                // takes as before
+                // Hot rows no walk reads would be read whole
                 None if walked_only => match self.hot.fast_row_count()? {
-                    Some(0) if !comparisons.iter().any(|(_, _, v)| v.is_null()) => RowVec::new(),
+                    Some(0) => RowVec::new(),
                     _ => return Ok(Some(None)),
                 },
                 None => self
                     .hot
                     .collect_access_rows(ScanAccess::Seq, where_expr, deadline)?,
             };
+            let comparisons = where_expr
+                .map(|e| e.collect_comparisons())
+                .unwrap_or_default();
+            // With no hot row left the volumes answer, but for a NULL bound,
+            // which the WHERE's own read takes as before
+            if walked_only
+                && !sealed_copies_checked
+                && comparisons.iter().any(|(_, _, v)| v.is_null())
+            {
+                return Ok(Some(None));
+            }
             let mut hot_skip: KeySet<i64> =
                 KeySet::with_capacity_and_hasher(hot_rows.len(), Default::default());
             let mut keep = TopK::new(needed, col_idx, ascending, nulls_first);
