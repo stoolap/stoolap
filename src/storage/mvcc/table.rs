@@ -1493,7 +1493,14 @@ fn count_column(
             (lower, upper) => index.count_capped(bound(lower), bound(upper), max),
         },
         Read::LikePrefix { .. } => None,
-        Read::NotEqual => apart_count(index, apart_value(column, scope)?, max),
+        // Counted no further than the value's own rows, the most a read of
+        // the two ranges takes; a run that would not take them is not counted
+        Read::NotEqual => {
+            let value = apart_value(column, scope).filter(|v| !v.is_null())?;
+            let held = index.count_capped(Bound::Included(value), Bound::Included(value), max)?;
+            let apart = apart_count(index, value, held.min(max))?;
+            (apart <= held).then_some(apart)
+        }
     }
 }
 
@@ -6643,5 +6650,38 @@ mod tests {
         // Boolean into Text column — not a supported coercion, should error
         let row = Row::from_values(vec![Value::Integer(1), Value::Boolean(true)]);
         assert!(table.insert(row).is_err());
+    }
+
+    #[test]
+    fn a_not_equal_counts_no_further_than_its_value_holds() {
+        use crate::core::Operator;
+        use crate::storage::expression::ComparisonExpr;
+        let index = BTreeIndex::new(
+            "t_a".to_string(),
+            "t".to_string(),
+            0,
+            "a".to_string(),
+            DataType::Integer,
+            false,
+        );
+        // 1..=1000 once each, and 7 held by 2000 more rows
+        for id in 1..=1000 {
+            index.add(&[Value::Integer(id)], id, 0).unwrap();
+        }
+        for id in 1001..=3000 {
+            index.add(&[Value::Integer(7)], id, 0).unwrap();
+        }
+        let count = |value: i64, max: usize| {
+            let apart = ComparisonExpr::new("a", Operator::Ne, Value::Integer(value));
+            let scope: [&dyn Expression; 1] = [&apart];
+            count_column(&index, Read::NotEqual, &scope, max)
+        };
+        // A value no row holds: no run reads the ranges, so none are counted
+        assert_eq!(count(0, usize::MAX), None);
+        // A value one row holds, 2999 around it: refused as well
+        assert_eq!(count(500, usize::MAX), None);
+        // 7 holds 2001 rows, 999 around it: counted, and capped
+        assert_eq!(count(7, usize::MAX), Some(999));
+        assert_eq!(count(7, 100), Some(101));
     }
 }
