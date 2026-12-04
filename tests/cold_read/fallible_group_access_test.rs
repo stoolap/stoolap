@@ -1245,7 +1245,7 @@ fn fully_hidden_warm_columns_are_not_decoded() {
         .unwrap()
         .is_empty());
     assert!(table
-        .collect_rows_grouped_by_partition("b", stoolap::executor::Deadline::NONE)
+        .collect_rows_grouped_by_partition("b", None, stoolap::executor::Deadline::NONE)
         .unwrap()
         .unwrap()
         .is_empty());

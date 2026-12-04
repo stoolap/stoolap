@@ -1311,9 +1311,12 @@ pub trait Table: Send + Sync + AsTable {
     /// * `nulls_first` - Whether the column's NULLs come before its values
     /// * `limit` - Maximum number of rows to return
     /// * `offset` - Number of rows to skip
+    /// * `needed` - The columns a row decoded from a volume reads, the others
+    ///   typed NULLs; every column when None
     ///
     /// # Returns
     /// Some(RowVec) if the column has an index, None otherwise
+    #[allow(clippy::too_many_arguments)]
     fn collect_rows_ordered_by_index(
         &self,
         column_name: &str,
@@ -1321,9 +1324,11 @@ pub trait Table: Send + Sync + AsTable {
         nulls_first: bool,
         limit: usize,
         offset: usize,
+        needed: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<RowVec>> {
-        let _ = (column_name, ascending, nulls_first, limit, offset, deadline);
+        let _ = (column_name, ascending, nulls_first, limit, offset, needed);
+        let _ = deadline;
         Ok(None) // Default implementation - override in concrete tables
     }
 
@@ -1419,6 +1424,8 @@ pub trait Table: Send + Sync + AsTable {
     ///
     /// # Arguments
     /// * `column_name` - The indexed column to partition by
+    /// * `needed` - The columns a row decoded from a volume reads, the others
+    ///   typed NULLs; every column when None
     ///
     /// # Returns
     /// Some(Vec<(Value, RowVec)>) where each tuple is (partition_value, rows_in_partition)
@@ -1426,9 +1433,10 @@ pub trait Table: Send + Sync + AsTable {
     fn collect_rows_grouped_by_partition(
         &self,
         column_name: &str,
+        needed: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<Vec<(Value, RowVec)>>> {
-        let _ = (column_name, deadline);
+        let _ = (column_name, needed, deadline);
         Ok(None) // Default implementation - override in concrete tables
     }
 

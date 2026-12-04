@@ -5533,6 +5533,7 @@ impl Table for MVCCTable {
         nulls_first: bool,
         limit: usize,
         offset: usize,
+        _needed: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<RowVec>> {
         // If transaction has local changes (inserts/updates/deletes), fall back to
@@ -5842,6 +5843,7 @@ impl Table for MVCCTable {
     fn collect_rows_grouped_by_partition(
         &self,
         column_name: &str,
+        _needed: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<Vec<(Value, RowVec)>>> {
         // The index keys group the rows only while it holds what this

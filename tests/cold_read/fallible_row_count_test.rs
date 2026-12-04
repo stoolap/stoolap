@@ -305,7 +305,10 @@ fn grouped_partition_rows_propagate_cold_reload_failure() {
     assert_optional_reload_failure(
         |table| {
             let none = stoolap::executor::Deadline::NONE;
-            format!("{:?}", table.collect_rows_grouped_by_partition("v", none))
+            format!(
+                "{:?}",
+                table.collect_rows_grouped_by_partition("v", None, none)
+            )
         },
         vec![(Value::Integer(20), surviving_rows())],
     );
@@ -323,6 +326,7 @@ fn ordered_rows_propagate_cold_reload_failure() {
                     false,
                     2,
                     0,
+                    None,
                     stoolap::executor::Deadline::NONE
                 )
             )
