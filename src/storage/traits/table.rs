@@ -1380,11 +1380,13 @@ pub trait Table: Send + Sync + AsTable {
     /// `walk`. `needed` marks the columns the statement reads as
     /// `scan_needed` takes them; a column not marked may come back as a
     /// typed NULL. None when the table cannot answer in that order and the
-    /// caller must sort a full scan.
+    /// caller must sort a full scan; with `walked_only`, None too where hot
+    /// rows are left that `walk` cannot read and would be read whole.
     #[allow(clippy::too_many_arguments)]
     fn scan_top_k(
         &self,
         walk: Option<&IndexPlan>,
+        walked_only: bool,
         where_expr: Option<&dyn Expression>,
         column_name: &str,
         ascending: bool,
@@ -1396,6 +1398,7 @@ pub trait Table: Send + Sync + AsTable {
     ) -> Result<Option<RowVec>> {
         let _ = (
             walk,
+            walked_only,
             where_expr,
             column_name,
             ascending,

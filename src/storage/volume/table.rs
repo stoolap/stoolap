@@ -8207,6 +8207,7 @@ impl Table for SegmentedTable {
     fn scan_top_k(
         &self,
         walk: Option<&IndexPlan>,
+        walked_only: bool,
         where_expr: Option<&dyn Expression>,
         column_name: &str,
         ascending: bool,
@@ -8232,6 +8233,7 @@ impl Table for SegmentedTable {
             if !self.segment_mgr.is_destruction_in_progress() {
                 let answer = self.hot.scan_top_k(
                     walk,
+                    walked_only,
                     where_expr,
                     column_name,
                     ascending,
@@ -8275,6 +8277,7 @@ impl Table for SegmentedTable {
             let cut = self.read_cut();
             let hot_top = self.hot.scan_top_k(
                 walk,
+                walked_only,
                 where_expr,
                 column_name,
                 ascending,
@@ -8287,10 +8290,26 @@ impl Table for SegmentedTable {
             let sealed_copies_checked = hot_top.is_some();
             let hot_rows = match hot_top {
                 Some(rows) => rows,
+                // Hot rows no walk reads would be read whole
+                None if walked_only => match self.hot.fast_row_count()? {
+                    Some(0) => RowVec::new(),
+                    _ => return Ok(Some(None)),
+                },
                 None => self
                     .hot
                     .collect_access_rows(ScanAccess::Seq, where_expr, deadline)?,
             };
+            let comparisons = where_expr
+                .map(|e| e.collect_comparisons())
+                .unwrap_or_default();
+            // With no hot row left the volumes answer, but for a NULL bound,
+            // which the WHERE's own read takes as before
+            if walked_only
+                && !sealed_copies_checked
+                && comparisons.iter().any(|(_, _, v)| v.is_null())
+            {
+                return Ok(Some(None));
+            }
             let mut hot_skip: KeySet<i64> =
                 KeySet::with_capacity_and_hasher(hot_rows.len(), Default::default());
             let mut keep = TopK::new(needed, col_idx, ascending, nulls_first);
@@ -8303,7 +8322,16 @@ impl Table for SegmentedTable {
             self.segment_mgr
                 .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
 
-            let volumes = self.born_volumes(self.segment_mgr.get_volumes_newest_first_lazy(), &cut);
+            // The tombstones before the volumes, since a compaction removes
+            // those it applied only after it published
+            let tombstones_arc = self.segment_mgr.tombstone_set_arc();
+            let volumes = {
+                let volumes =
+                    self.born_volumes(self.segment_mgr.get_volumes_newest_first_lazy(), &cut);
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::top_k_volumes_taken();
+                volumes
+            };
             // A NaN, which no zone map bounds, comes first descending
             let nan_first =
                 |vol: &FrozenVolume, vcol: usize| !ascending && vol.meta.nan_count(vcol) != Some(0);
@@ -8330,11 +8358,7 @@ impl Table for SegmentedTable {
             }
             ordered.sort_by(|a, b| keep.bound_order(a.2, b.2));
 
-            let comparisons = where_expr
-                .map(|e| e.collect_comparisons())
-                .unwrap_or_default();
             let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
-            let tombstones_arc = self.segment_mgr.tombstone_set_arc();
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::merged_read_collected();
             if self.seal_moved(generation) {
@@ -8468,7 +8492,9 @@ impl Table for SegmentedTable {
                 }
                 let loaded;
                 let vol: &Arc<FrozenVolume> = if cs.volume.is_cold() {
-                    loaded = match self.segment_mgr.ensure_volume(*seg_id)? {
+                    // Through the file the list captured, so a compaction
+                    // since leaves the volume readable
+                    loaded = match self.load_captured(*seg_id, cs.file.as_ref())? {
                         Some(v) => v,
                         None => continue,
                     };
@@ -8561,6 +8587,8 @@ impl Table for SegmentedTable {
                     // best end and stop at the first key the heap cannot use
                     // Otherwise unusable rows pass unbuilt; DESC walks newest first
                     let walk_order = (sorted || !ascending).then_some(sorted && ascending);
+                    #[cfg(feature = "test-failpoints")]
+                    crate::test_failpoints::top_k_group_scanned();
                     let mut scanner =
                         open_scanner(vol, cs, &mapping, (start, end), None, walk_order)?;
                     take_rows(&mut scanner, &mut keep, (slot, vcol, sorted), &held_here)?;
