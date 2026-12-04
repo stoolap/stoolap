@@ -77,27 +77,44 @@ fn test_a_refused_pad_allocates_only_its_argument_copies() {
 }
 
 #[test]
-fn test_a_refused_regexp_replace_stops_at_the_limit() {
-    // One match of 1 MiB, written a hundred times by its group: 100 MiB
-    let subject = "a".repeat(1024 * 1024);
-    let args = [
-        Value::text(subject.as_str()),
-        Value::text("(a+)"),
-        Value::text("$1".repeat(100).as_str()),
+fn test_a_refused_regexp_replace_writes_nothing_past_the_limit() {
+    const MIB: usize = 1024 * 1024;
+    let six_mib = "b".repeat(6 * MIB);
+    let cases = [
+        // One 1 MiB match written a hundred times by its group: 100 MiB,
+        // refused before its first group is written
+        (
+            "a".repeat(MIB),
+            "(a+)",
+            "$1".repeat(100),
+            // The copies of the subject and the result's first capacity
+            3 * MIB,
+        ),
+        // A 6 MiB replacement of no group, twice: the second is refused
+        // before it is written
+        ("aa".to_string(), "a", six_mib.clone(), 2 * 6 * MIB + MIB),
+        // The same with a group: the replacement's text is also read once to
+        // size each match
+        ("aa".to_string(), "(a)", six_mib + "$1", 3 * 6 * MIB + MIB),
     ];
-    let before = BYTES.with(Cell::get);
-    let got = RegexpReplaceFunction.evaluate(&args);
-    let allocated = BYTES.with(Cell::get) - before;
-    assert!(
-        got.as_ref()
-            .is_err_and(|e| e.to_string().contains("exceeding maximum")),
-        "{:?}",
-        got.map(|v| v.to_string().len())
-    );
-    // The result's buffer doubles up to 16 MiB on its way to the 10 MiB
-    // limit; writing every group would reach 100 MiB
-    assert!(
-        allocated < 40 * 1024 * 1024,
-        "REGEXP_REPLACE allocated {allocated} bytes"
-    );
+    for (subject, pattern, replacement, bound) in cases {
+        let args = [
+            Value::text(subject.as_str()),
+            Value::text(pattern),
+            Value::text(replacement.as_str()),
+        ];
+        let before = BYTES.with(Cell::get);
+        let got = RegexpReplaceFunction.evaluate(&args);
+        let allocated = BYTES.with(Cell::get) - before;
+        assert!(
+            got.as_ref()
+                .is_err_and(|e| e.to_string().contains("exceeding maximum")),
+            "{pattern}: {:?}",
+            got.map(|v| v.to_string().len())
+        );
+        assert!(
+            allocated < bound,
+            "{pattern}: REGEXP_REPLACE allocated {allocated} bytes, more than {bound}"
+        );
+    }
 }

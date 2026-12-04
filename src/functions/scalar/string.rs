@@ -681,43 +681,54 @@ impl ScalarFunction for ReplaceFunction {
 // REGEXP_REPLACE
 // ============================================================================
 
-/// `s` with the matches of `re` replaced, every one or the first. The result
-/// is built match by match and a group is written only when it keeps the
-/// result within the limit, so a replacement that grows it past the limit is
-/// refused before more is allocated
+/// `s` with the matches of `re` replaced, every one or the first. Each piece
+/// is sized before it is written, so a result that would pass the limit is
+/// refused before it is allocated
 fn regexp_replace(re: &regex::Regex, s: &str, replacement: &str, every: bool) -> Result<String> {
-    let mut result = String::with_capacity(s.len());
+    use regex_automata::util::interpolate;
+
+    // Room for `bytes` more, reserved at once so a match's pieces grow the
+    // result once
+    let fits = |result: &mut String, bytes: usize| {
+        check_built_size("REGEXP_REPLACE", result.len().saturating_add(bytes))?;
+        result.reserve(bytes);
+        Ok::<(), Error>(())
+    };
+    let group_index = |name: &str| re.capture_names().position(|n| n == Some(name));
+    let mut result = String::with_capacity(s.len().min(MAX_BUILT_BYTES));
     let mut last = 0;
     if replacement.contains('$') {
+        // The replacement's own text and the groups it names are the same
+        // for every match, so they are read once to size each match's text
+        let mut groups = Vec::new();
+        let literal_bytes = {
+            let mut literals = String::with_capacity(replacement.len());
+            interpolate::string(
+                replacement,
+                |group, _| groups.push(group),
+                group_index,
+                &mut literals,
+            );
+            literals.len()
+        };
         for caps in re.captures_iter(s) {
             let Some(whole) = caps.get(0) else {
                 continue;
             };
-            result.push_str(&s[last..whole.start()]);
-            // The size the first group refused would have grown the result to
-            let mut refused = None;
-            regex_automata::util::interpolate::string(
+            let group_bytes: usize = groups
+                .iter()
+                .map(|&group| caps.get(group).map_or(0, |m| m.len()))
+                .sum();
+            let prefix = &s[last..whole.start()];
+            fits(&mut result, prefix.len() + literal_bytes + group_bytes)?;
+            result.push_str(prefix);
+            interpolate::string(
                 replacement,
-                |group, dst| {
-                    let Some(text) = caps.get(group).map(|m| m.as_str()) else {
-                        return;
-                    };
-                    let bytes = dst.len().saturating_add(text.len());
-                    if refused.is_none() && bytes > MAX_BUILT_BYTES {
-                        refused = Some(bytes);
-                    }
-                    if refused.is_none() {
-                        dst.push_str(text);
-                    }
-                },
-                |name| re.capture_names().position(|n| n == Some(name)),
+                |group, dst| dst.push_str(caps.get(group).map_or("", |m| m.as_str())),
+                group_index,
                 &mut result,
             );
-            if let Some(bytes) = refused {
-                check_built_size("REGEXP_REPLACE", bytes)?;
-            }
             last = whole.end();
-            check_built_size("REGEXP_REPLACE", result.len())?;
             if !every {
                 break;
             }
@@ -726,17 +737,18 @@ fn regexp_replace(re: &regex::Regex, s: &str, replacement: &str, every: bool) ->
         // A replacement naming no group needs only where each match is,
         // which the regex finds faster than its groups
         for found in re.find_iter(s) {
-            result.push_str(&s[last..found.start()]);
+            let prefix = &s[last..found.start()];
+            fits(&mut result, prefix.len() + replacement.len())?;
+            result.push_str(prefix);
             result.push_str(replacement);
             last = found.end();
-            check_built_size("REGEXP_REPLACE", result.len())?;
             if !every {
                 break;
             }
         }
     }
+    fits(&mut result, s.len() - last)?;
     result.push_str(&s[last..]);
-    check_built_size("REGEXP_REPLACE", result.len())?;
     Ok(result)
 }
 

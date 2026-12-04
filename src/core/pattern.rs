@@ -44,8 +44,9 @@ pub fn clear_regex_cache() {
 /// Runs `f` on the regex compiled from `source`, kept in this thread's cache
 /// so a pattern read again is not compiled again. `f` reads the cached regex
 /// itself: a clone starts with empty search caches, which a pattern needing
-/// its automaton builds again on every clone
-pub fn with_cached_regex<R>(
+/// its automaton builds again on every clone. The cache stays borrowed while
+/// `f` runs, so `f` must not reach the cache again
+pub(crate) fn with_cached_regex<R>(
     source: &str,
     f: impl FnOnce(&regex::Regex) -> R,
 ) -> Result<R, regex::Error> {
