@@ -16,7 +16,7 @@
 //!
 //! Functions that return a set of rows, used in FROM clauses.
 
-use super::scalar::{json_path_get, json_type_name, parse_json_path};
+use super::scalar::{json_type_name, parse_json_path, JsonPathStep};
 use super::{FunctionDataType, FunctionInfo, FunctionSignature, FunctionType, ScalarFunction};
 use crate::core::interval::{self, Interval, IntervalUnit};
 use crate::core::{parse_timestamp, DataType, Error, Result, Row, Value};
@@ -550,7 +550,7 @@ impl TableValuedFunction for JsonEachFunction {
                 ))
             }
         };
-        let doc: serde_json::Value = serde_json::from_str(text)
+        let mut doc: serde_json::Value = serde_json::from_str(text)
             .map_err(|_| Error::invalid_argument("JSON_EACH first argument is not valid JSON"))?;
         let steps = match args.get(1) {
             None => Vec::new(),
@@ -559,30 +559,53 @@ impl TableValuedFunction for JsonEachFunction {
             })?,
             Some(_) => return Err(Error::invalid_argument("JSON_EACH path must be a string")),
         };
-        let Some(target) = json_path_get(&doc, &steps) else {
+        let mut target = Some(&mut doc);
+        for step in steps {
+            target = target.and_then(|v| match step {
+                JsonPathStep::Key(key) => v.get_mut(key),
+                JsonPathStep::Index(index) => v.get_mut(index),
+            });
+        }
+        let Some(target) = target else {
             return none();
         };
 
-        let row = |key: Value, value: &serde_json::Value| {
-            Row::from_values(vec![
-                key,
-                Value::json(value.to_string()),
-                Value::text(json_type_name(value)),
-            ])
+        Ok(Box::new(match std::mem::take(target) {
+            serde_json::Value::Array(items) => EachRows::Items(items.into_iter().enumerate()),
+            serde_json::Value::Object(members) => EachRows::Members(members.into_iter()),
+            other => EachRows::One(Some(other)),
+        }))
+    }
+}
+
+/// The rows of JSON_EACH, each made as it is read
+enum EachRows {
+    Items(std::iter::Enumerate<std::vec::IntoIter<serde_json::Value>>),
+    Members(serde_json::map::IntoIter),
+    One(Option<serde_json::Value>),
+}
+
+impl TvfRows for EachRows {
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
+        let (key, value) = match self {
+            EachRows::Items(items) => match items.next() {
+                Some((at, value)) => (Value::Integer(at as i64), value),
+                None => return Ok(false),
+            },
+            EachRows::Members(members) => match members.next() {
+                Some((name, value)) => (Value::text(name), value),
+                None => return Ok(false),
+            },
+            EachRows::One(value) => match value.take() {
+                Some(value) => (Value::null_unknown(), value),
+                None => return Ok(false),
+            },
         };
-        let rows = match target {
-            serde_json::Value::Array(items) => items
-                .iter()
-                .enumerate()
-                .map(|(i, v)| row(Value::Integer(i as i64), v))
-                .collect(),
-            serde_json::Value::Object(members) => members
-                .iter()
-                .map(|(k, v)| row(Value::text(k.as_str()), v))
-                .collect(),
-            other => vec![row(Value::null_unknown(), other)],
-        };
-        Ok(Box::new(HeldRows::new(rows)))
+        row.clear();
+        row.push(key);
+        row.push(Value::json(value.to_string()));
+        row.push(Value::text(json_type_name(&value)));
+        Ok(true)
     }
 }
 

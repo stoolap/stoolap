@@ -421,39 +421,68 @@ impl ScalarFunction for JsonExtractFunction {
 }
 
 /// One step of a JSON path: an object member or an array element
-pub(crate) enum JsonPathStep {
-    Key(String),
+#[derive(Clone, Copy)]
+pub(crate) enum JsonPathStep<'a> {
+    Key(&'a str),
     Index(usize),
 }
 
-/// Parse a path like "$.name", "$.user.email", "$.items[0]" or "$[1][0]";
-/// the leading "$" is optional. None when the path does not parse.
-pub(crate) fn parse_json_path(path: &str) -> Option<Vec<JsonPathStep>> {
+/// The steps of a path like "$.name", "$.user.email", "$.items[0]" or
+/// "$[1][0]", read from the path as they are asked for; the leading "$" is
+/// optional. A `None` step is where the path stops parsing, and ends it
+struct JsonPath<'a> {
+    parts: Option<std::str::Split<'a, char>>,
+    /// The part's indexes not yet read
+    indexes: &'a str,
+}
+
+/// The steps of `path`
+fn json_path(path: &str) -> JsonPath<'_> {
     let path = path
         .strip_prefix("$.")
         .unwrap_or(path.strip_prefix("$").unwrap_or(path));
-
-    let mut steps = Vec::new();
-    if path.is_empty() {
-        return Some(steps);
+    JsonPath {
+        parts: (!path.is_empty()).then(|| path.split('.')),
+        indexes: "",
     }
+}
 
-    for part in path.split('.') {
-        let (key, mut rest) = part.split_at(part.find('[').unwrap_or(part.len()));
-        if !key.is_empty() {
-            steps.push(JsonPathStep::Key(key.to_string()));
-        } else if rest.is_empty() {
-            return None;
-        }
-        while !rest.is_empty() {
-            let close = rest.find(']')?;
-            let index = rest.strip_prefix('[')?[..close - 1].parse().ok()?;
-            steps.push(JsonPathStep::Index(index));
-            rest = &rest[close + 1..];
-        }
+impl<'a> JsonPath<'a> {
+    fn index(&mut self) -> Option<JsonPathStep<'a>> {
+        let close = self.indexes.find(']')?;
+        let index = self.indexes.strip_prefix('[')?[..close - 1].parse().ok()?;
+        self.indexes = &self.indexes[close + 1..];
+        Some(JsonPathStep::Index(index))
     }
+}
 
-    Some(steps)
+impl<'a> Iterator for JsonPath<'a> {
+    type Item = Option<JsonPathStep<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.indexes.is_empty() {
+            let part = self.parts.as_mut()?.next()?;
+            let (key, indexes) = part.split_at(part.find('[').unwrap_or(part.len()));
+            self.indexes = indexes;
+            if !key.is_empty() {
+                return Some(Some(JsonPathStep::Key(key)));
+            }
+            if indexes.is_empty() {
+                self.parts = None;
+                return Some(None);
+            }
+        }
+        let step = self.index();
+        if step.is_none() {
+            (self.parts, self.indexes) = (None, "");
+        }
+        Some(step)
+    }
+}
+
+/// The steps of `path`, None when it does not parse
+pub(crate) fn parse_json_path(path: &str) -> Option<Vec<JsonPathStep<'_>>> {
+    json_path(path).collect()
 }
 
 /// Extract a value from JSON using a path; None when the path does not
@@ -462,19 +491,11 @@ fn extract_json_path<'a>(
     value: &'a serde_json::Value,
     path: &str,
 ) -> Option<&'a serde_json::Value> {
-    json_path_get(value, &parse_json_path(path)?)
-}
-
-/// The value `steps` lead to from `value`, None when they name nothing
-pub(crate) fn json_path_get<'a>(
-    value: &'a serde_json::Value,
-    steps: &[JsonPathStep],
-) -> Option<&'a serde_json::Value> {
     let mut current = value;
-    for step in steps {
-        current = match step {
-            JsonPathStep::Key(key) => current.get(key.as_str())?,
-            JsonPathStep::Index(index) => current.get(*index)?,
+    for step in json_path(path) {
+        current = match step? {
+            JsonPathStep::Key(key) => current.get(key)?,
+            JsonPathStep::Index(index) => current.get(index)?,
         };
     }
     Some(current)
@@ -1033,21 +1054,21 @@ fn edit_json(name: &str, edit: JsonEdit, args: &[Value]) -> Result<Value> {
         let mut parent = Some(&mut doc);
         for step in parents {
             parent = parent.and_then(|v| match step {
-                JsonPathStep::Key(key) => v.get_mut(key.as_str()),
+                JsonPathStep::Key(key) => v.get_mut(*key),
                 JsonPathStep::Index(index) => v.get_mut(*index),
             });
         }
         match (parent, last) {
             (Some(serde_json::Value::Object(map)), JsonPathStep::Key(key)) => {
-                match (edit, map.get_mut(key.as_str())) {
+                match (edit, map.get_mut(*key)) {
                     (JsonEdit::Set | JsonEdit::Replace, Some(slot)) => {
                         *slot = value.unwrap_or_default()
                     }
                     (JsonEdit::Set | JsonEdit::Insert, None) => {
-                        map.insert(key.clone(), value.unwrap_or_default());
+                        map.insert(key.to_string(), value.unwrap_or_default());
                     }
                     (JsonEdit::Remove, Some(_)) => {
-                        map.remove(key.as_str());
+                        map.remove(*key);
                     }
                     _ => {}
                 }
