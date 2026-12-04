@@ -43,10 +43,12 @@ const MERGED: [&str; 8] = [
 
 /// Statements whose subquery runs on its own: what it gives or how the
 /// statement reads it could differ from the table's read
-const KEPT: [&str; 17] = [
+const KEPT: [&str; 19] = [
     // A subquery WHERE that reads its own alias, or can fail on a row the
     // statement's WHERE would spare
     "SELECT COUNT(*) FROM (SELECT v AS c FROM ev WHERE c > 0) q",
+    "SELECT COUNT(*) FROM (SELECT v AS c FROM ev WHERE c NOT IN ()) q",
+    "SELECT COUNT(*) FROM (SELECT v AS c FROM ev WHERE c IN ()) q",
     "SELECT c FROM (SELECT n AS c FROM flags WHERE n + 1 > 0) q WHERE c < 10",
     // A comparison that would convert its literal to the table column's type
     "SELECT id FROM (SELECT id, b FROM flags) q WHERE b IS NOT DISTINCT FROM 'garbage'",

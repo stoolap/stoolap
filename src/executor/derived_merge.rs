@@ -305,7 +305,9 @@ fn cannot_fail(condition: &Expression, fits: &dyn Fn(&Expression, &Expression) -
                 Expression::ExpressionList(l) => &l.expressions,
                 _ => return false,
             };
-            atom(&list.left) && members.iter().all(|member| test(&list.left, member))
+            // An empty list compares its left side with nothing, which
+            // `fits` then never judges
+            !members.is_empty() && members.iter().all(|member| test(&list.left, member))
         }
         Expression::Between(between) => {
             test(&between.expr, &between.lower) && test(&between.expr, &between.upper)
