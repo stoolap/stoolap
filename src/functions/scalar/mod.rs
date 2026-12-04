@@ -77,6 +77,7 @@ pub use string::{
     TrimFunction, UpperFunction,
 };
 pub(crate) use utility::extreme_position;
+pub(crate) use utility::{json_path_get, json_type_name, parse_json_path};
 pub use utility::{
     CoalesceFunction, GreatestFunction, IfNullFunction, IifFunction, JsonArrayFunction,
     JsonArrayLengthFunction, JsonExtractFunction, JsonInsertFunction, JsonKeysFunction,

@@ -7,7 +7,7 @@ order: 1
 
 # SQL Functions Reference
 
-Quick reference for all built-in SQL functions in Stoolap (129 in the default build, 130 with the `semantic` feature), organized by category. For detailed documentation with examples, see [Scalar Functions]({% link _docs/functions/scalar-functions.md %}), [Aggregate Functions]({% link _docs/functions/aggregate-functions.md %}), [Window Functions]({% link _docs/functions/window-functions.md %}), and [Table-Valued Functions]({% link _docs/functions/table-valued-functions.md %}).
+Quick reference for all built-in SQL functions in Stoolap (134 in the default build, 135 with the `semantic` feature), organized by category. For detailed documentation with examples, see [Scalar Functions]({% link _docs/functions/scalar-functions.md %}), [Aggregate Functions]({% link _docs/functions/aggregate-functions.md %}), [Window Functions]({% link _docs/functions/window-functions.md %}), and [Table-Valued Functions]({% link _docs/functions/table-valued-functions.md %}).
 
 ## Aggregate Functions (17)
 
@@ -243,13 +243,14 @@ FROM orders
 WINDOW w AS (PARTITION BY customer_id ORDER BY order_date);
 ```
 
-## Table-Valued Functions (1)
+## Table-Valued Functions (2)
 
 Table-valued functions return a set of rows and are used in the `FROM` clause. See [Table-Valued Functions]({% link _docs/functions/table-valued-functions.md %}) for detailed documentation.
 
 | Function | Syntax | Description |
 |----------|--------|-------------|
 | `GENERATE_SERIES` | `GENERATE_SERIES(start, stop [, step])` | Generate a series of integer, float, or timestamp values |
+| `JSON_EACH` | `JSON_EACH(json [, path])` | One row (`key`, `value`, `type`) per element or member of a JSON array or object |
 
 Supported types:
 

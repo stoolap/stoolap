@@ -214,7 +214,7 @@ SELECT JSON_REMOVE('[1, 2, 3]', '$[0]');             -- Returns: [2,3]
 UPDATE products SET attributes = JSON_SET(attributes, '$.stock', 0) WHERE id = 3;
 ```
 
-`JSON_SET` replaces or creates, `JSON_INSERT` only creates, `JSON_REPLACE` only replaces. See [JSON functions]({% link _docs/functions/scalar-functions.md %}#json_set--json_insert--json_replace--json_remove) for how paths and values are read.
+`JSON_SET` replaces or creates, `JSON_INSERT` only creates, `JSON_REPLACE` only replaces. To read an array or object as rows, use the table-valued function [JSON_EACH]({% link _docs/functions/table-valued-functions.md %}#json_each). See [JSON functions]({% link _docs/functions/scalar-functions.md %}#json_set--json_insert--json_replace--json_remove) for how paths and values are read.
 
 ### JSON_OBJECT
 

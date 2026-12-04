@@ -74,7 +74,9 @@ use super::scalar::{
     TanFunction, TimeTruncFunction, ToCharFunction, TrimFunction, TruncFunction, TruncateFunction,
     TypeOfFunction, UpperFunction, VersionFunction, YearFunction,
 };
-use super::tvf::{GenerateSeriesFunction, GenerateSeriesScalarFunction, TableValuedFunction};
+use super::tvf::{
+    GenerateSeriesFunction, GenerateSeriesScalarFunction, JsonEachFunction, TableValuedFunction,
+};
 use super::window::{
     CumeDistFunction, DenseRankFunction, FirstValueFunction, LagFunction, LastValueFunction,
     LeadFunction, NthValueFunction, NtileFunction, PercentRankFunction, RankFunction,
@@ -296,6 +298,7 @@ impl FunctionRegistry {
             "GENERATE_SERIES",
             Arc::new(|| Box::new(GenerateSeriesFunction)),
         );
+        registry.add_tvf("JSON_EACH", Arc::new(|| Box::new(JsonEachFunction)));
 
         registry.built_in_names = registry.list_all().into_iter().collect();
         registry

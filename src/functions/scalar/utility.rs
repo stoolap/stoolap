@@ -421,14 +421,14 @@ impl ScalarFunction for JsonExtractFunction {
 }
 
 /// One step of a JSON path: an object member or an array element
-enum JsonPathStep {
+pub(crate) enum JsonPathStep {
     Key(String),
     Index(usize),
 }
 
 /// Parse a path like "$.name", "$.user.email", "$.items[0]" or "$[1][0]";
 /// the leading "$" is optional. None when the path does not parse.
-fn parse_json_path(path: &str) -> Option<Vec<JsonPathStep>> {
+pub(crate) fn parse_json_path(path: &str) -> Option<Vec<JsonPathStep>> {
     let path = path
         .strip_prefix("$.")
         .unwrap_or(path.strip_prefix("$").unwrap_or(path));
@@ -462,14 +462,34 @@ fn extract_json_path<'a>(
     value: &'a serde_json::Value,
     path: &str,
 ) -> Option<&'a serde_json::Value> {
+    json_path_get(value, &parse_json_path(path)?)
+}
+
+/// The value `steps` lead to from `value`, None when they name nothing
+pub(crate) fn json_path_get<'a>(
+    value: &'a serde_json::Value,
+    steps: &[JsonPathStep],
+) -> Option<&'a serde_json::Value> {
     let mut current = value;
-    for step in parse_json_path(path)? {
+    for step in steps {
         current = match step {
             JsonPathStep::Key(key) => current.get(key.as_str())?,
-            JsonPathStep::Index(index) => current.get(index)?,
+            JsonPathStep::Index(index) => current.get(*index)?,
         };
     }
     Some(current)
+}
+
+/// The name JSON_TYPE gives a value's kind
+pub(crate) fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
 }
 
 /// Convert a serde_json::Value to a stoolap Value
@@ -777,16 +797,7 @@ impl ScalarFunction for JsonTypeFunction {
             json_value
         };
 
-        let type_name = match target_value {
-            serde_json::Value::Null => "null",
-            serde_json::Value::Bool(_) => "boolean",
-            serde_json::Value::Number(_) => "number",
-            serde_json::Value::String(_) => "string",
-            serde_json::Value::Array(_) => "array",
-            serde_json::Value::Object(_) => "object",
-        };
-
-        Ok(Value::text(type_name))
+        Ok(Value::text(json_type_name(&target_value)))
     }
 
     fn clone_box(&self) -> Box<dyn ScalarFunction> {

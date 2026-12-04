@@ -16,9 +16,10 @@
 //!
 //! Functions that return a set of rows, used in FROM clauses.
 
+use super::scalar::{json_path_get, json_type_name, parse_json_path};
 use super::{FunctionDataType, FunctionInfo, FunctionSignature, FunctionType, ScalarFunction};
 use crate::core::interval::{self, Interval, IntervalUnit};
-use crate::core::{parse_timestamp, Error, Result, Row, Value};
+use crate::core::{parse_timestamp, DataType, Error, Result, Row, Value};
 use chrono::{DateTime, Utc};
 
 /// Maximum number of rows a TVF can generate to prevent OOM
@@ -506,6 +507,82 @@ impl ScalarFunction for GenerateSeriesScalarFunction {
 
     fn clone_box(&self) -> Box<dyn ScalarFunction> {
         Box::new(GenerateSeriesScalarFunction)
+    }
+}
+
+/// JSON_EACH(json[, path])
+///
+/// One row per element of an array or member of an object, at the path when
+/// one is given: `key` (the element's index or the member's name), `value`
+/// (as JSON) and `type` (as JSON_TYPE names it). Any other value gives one
+/// row with a NULL key; a NULL document or path, or a path that names
+/// nothing, gives no rows.
+pub struct JsonEachFunction;
+
+impl TableValuedFunction for JsonEachFunction {
+    fn name(&self) -> &str {
+        "JSON_EACH"
+    }
+
+    fn column_names(&self) -> Vec<String> {
+        vec!["key".to_string(), "value".to_string(), "type".to_string()]
+    }
+
+    fn generate(&self, args: &[Value], _limit: Option<usize>) -> Result<Box<dyn TvfRows>> {
+        let none = || Ok(Box::new(HeldRows::new(Vec::new())) as Box<dyn TvfRows>);
+        if args.is_empty() || args.len() > 2 {
+            return Err(Error::invalid_argument(
+                "JSON_EACH requires 1 or 2 arguments: (json[, path])",
+            ));
+        }
+        if args.iter().any(Value::is_null) {
+            return none();
+        }
+
+        let text = match &args[0] {
+            Value::Extension(data) if data.first() == Some(&(DataType::Json as u8)) => {
+                std::str::from_utf8(&data[1..]).unwrap_or("")
+            }
+            Value::Text(s) => s.as_str(),
+            _ => {
+                return Err(Error::invalid_argument(
+                    "JSON_EACH first argument must be JSON or TEXT",
+                ))
+            }
+        };
+        let doc: serde_json::Value = serde_json::from_str(text)
+            .map_err(|_| Error::invalid_argument("JSON_EACH first argument is not valid JSON"))?;
+        let steps = match args.get(1) {
+            None => Vec::new(),
+            Some(Value::Text(path)) => parse_json_path(path).ok_or_else(|| {
+                Error::invalid_argument(format!("JSON_EACH invalid path '{}'", path))
+            })?,
+            Some(_) => return Err(Error::invalid_argument("JSON_EACH path must be a string")),
+        };
+        let Some(target) = json_path_get(&doc, &steps) else {
+            return none();
+        };
+
+        let row = |key: Value, value: &serde_json::Value| {
+            Row::from_values(vec![
+                key,
+                Value::json(value.to_string()),
+                Value::text(json_type_name(value)),
+            ])
+        };
+        let rows = match target {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| row(Value::Integer(i as i64), v))
+                .collect(),
+            serde_json::Value::Object(members) => members
+                .iter()
+                .map(|(k, v)| row(Value::text(k.as_str()), v))
+                .collect(),
+            other => vec![row(Value::null_unknown(), other)],
+        };
+        Ok(Box::new(HeldRows::new(rows)))
     }
 }
 
