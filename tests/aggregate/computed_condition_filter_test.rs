@@ -235,10 +235,10 @@ fn a_prepared_condition_binds_each_run_s_parameter_to_the_program_it_holds() {
     ] {
         let prepared = db.prepare(sql).unwrap();
         let twin = db.prepare(&reference(sql)).unwrap();
-        let rows = |statement: &stoolap::Statement, bound: i64| {
+        let rows = |statement: &stoolap::Statement, bound: &Value| {
             reset_aggregate_paths();
             let answer = statement
-                .query((bound,))
+                .query((bound.clone(),))
                 .map_err(|e| e.to_string())
                 .and_then(|rows| {
                     let mut out = vec![format!("columns: {}", rows.columns().join("|"))];
@@ -255,18 +255,31 @@ fn a_prepared_condition_binds_each_run_s_parameter_to_the_program_it_holds() {
                 });
             (answer, aggregate_paths_taken())
         };
-        for (run, bound) in [100, 0, 160, 100].into_iter().enumerate() {
+        // A text value leaves the condition to the VM; the runs after it
+        // still read the program the first one compiled
+        for (run, (bound, value)) in [
+            ("100", Value::Integer(100)),
+            ("0", Value::Integer(0)),
+            ("99.5", Value::Float(99.5)),
+            ("'150'", Value::text("150")),
+            ("160", Value::Integer(160)),
+            ("100", Value::Integer(100)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let compiles = program_compiles();
-            let (got, taken) = rows(&prepared, bound);
+            let (got, taken) = rows(&prepared, &value);
             let compiled = program_compiles() - compiles;
             if run > 0 && compiled != 0 {
                 wrong.push(format!("{sql} ${bound}: compiled {compiled}"));
             }
-            if !taken.iter().any(|path| path.starts_with("storage_")) {
+            let stored = taken.iter().any(|path| path.starts_with("storage_"));
+            if stored == matches!(value, Value::Text(_)) {
                 wrong.push(format!("{sql} ${bound}: took {taken:?}"));
             }
             let key = format!("{sql} ${bound}");
-            let confirm = || rows(&twin, bound).0;
+            let confirm = || rows(&twin, &value).0;
             if let Some(error) = oracle::check_confirmed(&PREPARED, &key, &got, confirm) {
                 wrong.push(error);
             }
