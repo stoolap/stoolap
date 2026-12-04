@@ -296,9 +296,21 @@ pub struct NestedPlan {
     classification: std::sync::OnceLock<Arc<QueryClassification>>,
     /// The order the statement's joins run in, decided on first need
     join_order: RwLock<super::join_order::HeldOrder>,
+    /// The statement read over its FROM subquery's table, or None when it
+    /// is not, decided under the schema epoch it holds
+    merged: RwLock<Option<HeldMerge>>,
 }
 
+/// A schema epoch, and the statement read over its FROM subquery's table
+/// under it, or None when it is not
+pub(crate) type HeldMerge = (u64, Option<Arc<SelectStatement>>);
+
 impl NestedPlan {
+    /// The statement read over its FROM subquery's table, as decided
+    pub(crate) fn merged(&self) -> &RwLock<Option<HeldMerge>> {
+        &self.merged
+    }
+
     /// The statement's classification, made when it first runs
     pub(crate) fn classification(&self) -> &std::sync::OnceLock<Arc<QueryClassification>> {
         &self.classification

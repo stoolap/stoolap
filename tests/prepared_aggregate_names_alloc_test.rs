@@ -95,7 +95,7 @@ const HELD_RUNS: [(&str, &str, usize); 2] = [
     (
         "derived",
         "SELECT COUNT(*), SUM(s.a) FROM (SELECT k, a FROM t WHERE k = $1) s",
-        34,
+        19,
     ),
 ];
 

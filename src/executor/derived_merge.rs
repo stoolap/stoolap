@@ -24,7 +24,10 @@ use crate::parser::ast::{
 use crate::parser::token::{Token, TokenType};
 use crate::storage::traits::Engine;
 
+use std::sync::Arc;
+
 use super::context::ExecutionContext;
+use super::query_cache::NestedPlan;
 use super::utils::item_name;
 use super::Executor;
 
@@ -37,6 +40,35 @@ struct Given<'a> {
 }
 
 impl Executor {
+    /// `merge_derived` of `stmt`, held in `compiled` for the runs after the
+    /// first under the same schema
+    pub(crate) fn held_merge(
+        &self,
+        stmt: &SelectStatement,
+        ctx: &ExecutionContext,
+        compiled: Option<&NestedPlan>,
+    ) -> Option<Arc<SelectStatement>> {
+        if !matches!(
+            stmt.table_expr.as_deref(),
+            Some(Expression::SubquerySource(_))
+        ) || ctx.cte_data().is_some()
+        {
+            return None;
+        }
+        let Some(compiled) = compiled else {
+            return self.merge_derived(stmt, ctx).map(Arc::new);
+        };
+        let epoch = self.engine.schema_epoch();
+        if let Some((held, merged)) = &*compiled.merged().read()
+            && *held == epoch
+        {
+            return merged.clone();
+        }
+        let merged = self.merge_derived(stmt, ctx).map(Arc::new);
+        *compiled.merged().write() = Some((epoch, merged.clone()));
+        merged
+    }
+
     /// `stmt` over its FROM subquery's table, the subquery's columns read in
     /// its place and its WHERE before the statement's; None when the merge
     /// could change an answer, a name or an error, which the subquery's own
