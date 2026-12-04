@@ -8842,6 +8842,10 @@ impl Table for SegmentedTable {
         self.hot.get_index(name)
     }
 
+    fn index_generation(&self) -> u64 {
+        self.hot.index_generation()
+    }
+
     fn unseen_row_conflict(&self, row_id: i64) -> crate::core::Error {
         self.hot.unseen_row_conflict(row_id)
     }

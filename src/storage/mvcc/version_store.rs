@@ -831,6 +831,35 @@ pub enum WriterState {
     Ended,
 }
 
+/// The newest write in a version chain that is not rolled back, as a key
+/// check judges it
+enum NewestWrite<'v> {
+    /// The checking transaction's own
+    Own,
+    /// Another transaction's, not ended
+    Open(i64),
+    /// A committed live row
+    Live(&'v RowVersion),
+    /// A committed delete, or rolled back writes only
+    Ended,
+    /// No chain, or no visibility checker
+    Absent,
+}
+
+/// How a key a unique check met at a row stands
+pub(crate) enum MetKey {
+    /// Another transaction's write to the row is open
+    Open(Error),
+    /// A committed live row holds it, or the transaction's own
+    Held,
+    /// The row no longer holds it
+    Gone,
+    /// The row has no version in memory
+    Absent,
+    /// The store has no visibility checker
+    Unjudged,
+}
+
 /// Visibility checker trait - will be implemented by TransactionRegistry
 ///
 /// This allows VersionStore to check visibility without circular dependencies
@@ -3854,47 +3883,91 @@ impl VersionStore {
     /// with it. A rolled back writer's version is passed over for the one
     /// before it. A store without a visibility checker judges none
     pub fn check_new_keys(&self, row_ids: &[i64], txn_id: i64) -> Result<(), Error> {
-        let Some(checker) = self.visibility_checker.as_ref() else {
-            return Ok(());
-        };
-        if self.closed.load(Ordering::Acquire) {
+        if self.visibility_checker.is_none() || self.closed.load(Ordering::Acquire) {
             return Ok(());
         }
         let versions = self.versions.read();
         for &row_id in row_ids {
-            let mut entry = versions.get(row_id);
-            while let Some(version) = entry.map(|e| &e.version) {
-                let (writer, live) = match version.deleted_at_txn_id {
-                    0 => (version.txn_id, true),
-                    deleter => (deleter, false),
-                };
-                if writer == txn_id {
-                    break;
+            match self.newest_write(versions.get(row_id), txn_id) {
+                NewestWrite::Open(writer) => {
+                    drop(versions);
+                    return Err(self.open_write(row_id, writer));
                 }
-                match checker.writer_state(writer) {
-                    WriterState::RolledBack => {
-                        entry = entry.and_then(|e| e.prev.as_deref());
-                        continue;
-                    }
-                    WriterState::Open => {
-                        drop(versions);
-                        let table = self.name_now();
-                        return Err(Error::write_conflict(
-                            table.as_str(),
-                            Some(row_id),
-                            Some(writer),
-                            format!("row {row_id} of table '{table}' has uncommitted changes from transaction {writer}"),
-                        ));
-                    }
-                    WriterState::Ended => {}
-                }
-                if live {
-                    return Err(Error::PrimaryKeyConstraint { row_id });
-                }
-                break;
+                NewestWrite::Live(_) => return Err(Error::PrimaryKeyConstraint { row_id }),
+                _ => {}
             }
         }
         Ok(())
+    }
+
+    /// How the key a unique check met at `row_id` stands for `txn_id`;
+    /// `holds` tells whether a committed live row's values hold it
+    pub(crate) fn met_key(
+        &self,
+        row_id: i64,
+        txn_id: i64,
+        holds: impl FnOnce(&Row) -> bool,
+    ) -> MetKey {
+        if self.visibility_checker.is_none() || self.closed.load(Ordering::Acquire) {
+            return MetKey::Unjudged;
+        }
+        let versions = self.versions.read();
+        match self.newest_write(versions.get(row_id), txn_id) {
+            NewestWrite::Open(writer) => {
+                drop(versions);
+                MetKey::Open(self.open_write(row_id, writer))
+            }
+            NewestWrite::Live(version) if holds(&version.data) => MetKey::Held,
+            NewestWrite::Live(_) | NewestWrite::Ended => MetKey::Gone,
+            NewestWrite::Own => MetKey::Held,
+            NewestWrite::Absent => MetKey::Absent,
+        }
+    }
+
+    /// The newest write in `entry`'s chain that is not rolled back, as a key
+    /// check judges it for `txn_id`; the store has a visibility checker
+    #[inline]
+    fn newest_write<'v>(
+        &self,
+        mut entry: Option<&'v VersionChainEntry>,
+        txn_id: i64,
+    ) -> NewestWrite<'v> {
+        let Some(checker) = self.visibility_checker.as_ref() else {
+            return NewestWrite::Absent;
+        };
+        if entry.is_none() {
+            return NewestWrite::Absent;
+        }
+        while let Some(version) = entry.map(|e| &e.version) {
+            let (writer, live) = match version.deleted_at_txn_id {
+                0 => (version.txn_id, true),
+                deleter => (deleter, false),
+            };
+            if writer == txn_id {
+                return NewestWrite::Own;
+            }
+            match checker.writer_state(writer) {
+                WriterState::RolledBack => entry = entry.and_then(|e| e.prev.as_deref()),
+                WriterState::Open => return NewestWrite::Open(writer),
+                WriterState::Ended if live => return NewestWrite::Live(version),
+                WriterState::Ended => return NewestWrite::Ended,
+            }
+        }
+        NewestWrite::Ended
+    }
+
+    /// The write conflict with `writer`, whose write to `row_id` is open
+    #[cold]
+    fn open_write(&self, row_id: i64, writer: i64) -> Error {
+        let table = self.name_now();
+        Error::write_conflict(
+            table.as_str(),
+            Some(row_id),
+            Some(writer),
+            format!(
+                "row {row_id} of table '{table}' has uncommitted changes from transaction {writer}"
+            ),
+        )
     }
 
     /// Check if any of the given row_ids have a visible version
@@ -6493,6 +6566,11 @@ impl VersionStore {
         self.unique_generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Moves whenever the index map changes, under its write lock
+    pub(crate) fn index_generation(&self) -> u64 {
+        self.unique_generation.load(Ordering::Acquire)
+    }
+
     /// Whether a unique index other than the primary key's may be in the
     /// map: a transaction tracks the keys its writes give when one is
     pub(crate) fn may_hold_unique_beside_key(&self) -> bool {
@@ -8568,6 +8646,14 @@ pub(crate) fn unique_error(index: &dyn Index, values: &[Value], holder: i64) -> 
     }
 }
 
+/// Whether `row`'s values at `column_ids` are the key `values`
+pub(crate) fn row_holds(row: &Row, column_ids: &[i32], values: &[Value]) -> bool {
+    column_ids
+        .iter()
+        .zip(values)
+        .all(|(&col_id, value)| row.get(col_id as usize) == Some(value))
+}
+
 /// Whether `index` still holds the key `values` for `row_id`
 fn index_holds(index: &dyn Index, values: &[Value], row_id: i64) -> bool {
     let hnsw = index
@@ -9831,8 +9917,8 @@ impl TransactionVersionStore {
 
     /// The write conflict when a key this transaction meets is held by
     /// `row_id` and that row is not settled: another transaction's open
-    /// write, or a key the row no longer holds since it was met. None for
-    /// its own rows, a committed row holding `key`, and a row a volume holds
+    /// write, or a key no committed row version holds. None for its own
+    /// rows, a committed row whose values hold `key`, and a row a volume holds
     pub(crate) fn open_holder(
         &self,
         row_id: i64,
@@ -9843,22 +9929,24 @@ impl TransactionVersionStore {
         }
         // A commit publishes a row's index entries before the row
         self.parent_store.wait_key_publication(row_id);
-        let gone = || {
+        let holds = |row: &Row| {
+            key.is_none_or(|(index, values)| row_holds(row, index.column_ids(), values))
+        };
+        let gone = match self.parent_store.met_key(row_id, self.txn_id, holds) {
+            MetKey::Open(conflict) => return Some(conflict),
+            MetKey::Held | MetKey::Unjudged => return None,
+            MetKey::Gone => true,
+            // A rollback takes the entries back before the rows: one still
+            // there is a row a volume holds
+            MetKey::Absent => {
+                let (index, values) = key?;
+                !index_holds(index, values, row_id)
+            }
+        };
+        gone.then(|| {
             let table = self.parent_store.name_now();
             crate::storage::traits::table::row_changed_unseen(&table, row_id)
-        };
-        match self.parent_store.check_new_keys(&[row_id], self.txn_id) {
-            Err(conflict @ Error::WriteConflict { .. }) => return Some(conflict),
-            // Its newest committed version is a delete, or every write to it
-            // was rolled back
-            Ok(()) if self.parent_store.get_latest_version_id(row_id).is_some() => {
-                return Some(gone())
-            }
-            _ => {}
-        }
-        // A rollback takes the entries back before the rows
-        let (index, values) = key?;
-        (!index_holds(index, values, row_id)).then(gone)
+        })
     }
 
     /// Get the latest local version for a specific row, if any.
@@ -11930,6 +12018,18 @@ mod tests {
             "Chain depth {} exceeds limit+1",
             chain_depth
         );
+    }
+
+    #[test]
+    fn test_a_met_key_in_a_store_without_a_checker_stays_a_violation() {
+        let store = Arc::new(VersionStore::new("test_table", test_schema()));
+        let mut first = TransactionVersionStore::new(Arc::clone(&store), 1);
+        first
+            .put(1, Row::from(vec![Value::from(42)]), false)
+            .unwrap();
+        first.commit().unwrap();
+        let second = TransactionVersionStore::new(Arc::clone(&store), 2);
+        assert!(second.open_holder(1, None).is_none());
     }
 
     #[test]

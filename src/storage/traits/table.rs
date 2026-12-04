@@ -1189,6 +1189,12 @@ pub trait Table: Send + Sync {
         None // Default implementation - override in concrete tables
     }
 
+    /// A count that moves whenever an index of the table is added, removed
+    /// or replaced, before the index map shows the change
+    fn index_generation(&self) -> u64 {
+        0
+    }
+
     /// Find the best multi-column index that matches a set of predicate columns.
     /// Returns the index if it covers a prefix of the given columns.
     /// For example, an index on (a, b, c) can be used for queries on (a), (a, b), or (a, b, c).

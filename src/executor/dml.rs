@@ -106,6 +106,9 @@ pub(crate) fn answer_parameter(slot: usize) -> Expression {
     })
 }
 
+/// Whether a table's indexes are still as the statement found them
+type IndexesHeld<'a> = &'a dyn Fn(&dyn Table) -> bool;
+
 /// Check whether a constraint violation matches the ON CONFLICT target columns.
 /// Returns true if the conflict should be handled (DO UPDATE / DO NOTHING).
 /// Returns false if the violation is on a different constraint, meaning the
@@ -119,7 +122,7 @@ pub(crate) fn answer_parameter(slot: usize) -> Expression {
 fn conflict_matches_target(
     conflict_target: &[Identifier],
     table: &dyn Table,
-    indexes_held: &dyn Fn() -> bool,
+    indexes_held: IndexesHeld<'_>,
     error: &Error,
 ) -> Result<bool> {
     // Empty target = match all conflicts (MySQL semantics)
@@ -163,16 +166,16 @@ fn conflict_matches_target(
 #[inline(never)]
 fn held_index(
     table: &dyn Table,
-    indexes_held: &dyn Fn() -> bool,
+    indexes_held: IndexesHeld<'_>,
     index: &str,
     column: &str,
 ) -> Result<Option<Arc<dyn crate::storage::traits::Index>>> {
     let found = table.get_index(index);
     #[cfg(feature = "test-failpoints")]
     crate::test_failpoints::violated_index_taken();
-    // Read after the index: DDL statements run one at a time, each moving
-    // the epoch before the next starts, so a name retaken has moved it
-    if !indexes_held() {
+    // Read after the index: the generation moves before the map shows a
+    // change, so an index that took the name has moved it
+    if !indexes_held(table) {
         return Err(Error::SchemaChanged {
             table: table.schema().table_name.to_string(),
         });
@@ -933,9 +936,9 @@ impl Executor {
             self.engine.track_keys(table.txn_id());
         }
         // A violation names its index; the index is the one the name finds
-        // only while no schema change came since the statement began (any
-        // table's: a stray one makes a met conflict a retryable error)
-        let indexes_held = || self.engine.schema_epoch() == plan_epoch;
+        // only while the table's indexes stay as the statement found them
+        let indexes_at = (stmt.on_duplicate || stmt.do_nothing).then(|| table.index_generation());
+        let indexes_held = |table: &dyn Table| Some(table.index_generation()) == indexes_at;
 
         // Prepared subqueries are read before the first write, through this
         // statement's transaction
@@ -3779,7 +3782,7 @@ impl Executor {
         schema: &crate::core::Schema,
         row_id: i64,
         affected: Option<&mut I64Set>,
-        conflict_key: Option<(&str, &str, &dyn Fn() -> bool)>,
+        conflict_key: Option<(&str, &str, IndexesHeld<'_>)>,
         insert_values: &[Value],
         stmt: &InsertStatement,
         insert_plan: &mut InsertPlan<'_>,

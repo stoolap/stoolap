@@ -2137,15 +2137,8 @@ impl MVCCTable {
         match latest {
             None => true,
             Some(version) if version.is_deleted() => false,
-            Some(version) => Self::row_holds(&version.data, column_ids, values),
+            Some(version) => super::version_store::row_holds(&version.data, column_ids, values),
         }
-    }
-
-    fn row_holds(row: &Row, column_ids: &[i32], values: &[Value]) -> bool {
-        column_ids
-            .iter()
-            .zip(values)
-            .all(|(&col_id, value)| row.get(col_id as usize) == Some(value))
     }
 
     /// Refuses `row` when a unique index holds one of its keys for a row
@@ -5317,6 +5310,10 @@ impl Table for MVCCTable {
 
     fn get_index(&self, name: &str) -> Option<std::sync::Arc<dyn Index>> {
         self.version_store.get_index(name)
+    }
+
+    fn index_generation(&self) -> u64 {
+        self.version_store.index_generation()
     }
 
     fn unseen_row_conflict(&self, row_id: i64) -> Error {

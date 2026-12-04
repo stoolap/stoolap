@@ -882,21 +882,62 @@ fn do_nothing_over_a_value_whose_update_rolled_back_is_retryable() {
     assert_eq!(rows(&db), [(1, 10)]);
 }
 
-/// Runs `sql` while another session replaces index `ix` of table `w` by
-/// `replacement` at the point `at` sets the hook of
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn do_nothing_over_a_value_whose_update_published_only_its_index_is_retryable() {
+    let db = Database::open("memory://write_conflict_do_nothing_update_index_only").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)",
+        "INSERT INTO t VALUES (1, 10)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let (_, go, updating) = held_in_commit(&db, "UPDATE t SET v = 7 WHERE id = 1", |hook| {
+        stoolap::test_failpoints::after_indexes_published(hook)
+    });
+    let refused = db
+        .query(
+            "INSERT INTO t VALUES (2, 7) ON CONFLICT (v) DO NOTHING RETURNING id",
+            (),
+        )
+        .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
+        .map(|rows| rows.len());
+    go.send(()).unwrap();
+    assert_eq!(updating.join().unwrap().unwrap(), 0);
+    assert_retryable_conflict(refused);
+    assert_eq!(rows(&db), [(1, 7)]);
+}
+
+/// Runs `sql` while `replace`, on another session, replaces index `ix` of
+/// table `w` at the point `at` sets the hook of
 #[cfg(feature = "test-failpoints")]
 fn across_an_index_replaced(
     db: &Database,
     at: fn(Box<dyn FnOnce()>),
-    replacement: &'static str,
+    replace: fn(&Database),
     sql: &str,
 ) -> stoolap::Result<i64> {
     let other = db.clone();
-    at(Box::new(move || {
-        other.execute("DROP INDEX ix ON w", ()).unwrap();
-        other.execute(replacement, ()).unwrap();
-    }));
+    at(Box::new(move || replace(&other)));
     db.execute(sql, ())
+}
+
+/// `ix` of `w` replaced by a unique index on `a, b`, by SQL
+#[cfg(feature = "test-failpoints")]
+fn replaced_by_sql(db: &Database) {
+    db.execute("DROP INDEX ix ON w", ()).unwrap();
+    db.execute("CREATE UNIQUE INDEX ix ON w (a, b)", ())
+        .unwrap();
+}
+
+/// `ix` of `w` replaced by a unique index on `a, b`, through the table
+#[cfg(feature = "test-failpoints")]
+fn replaced_through_the_table(db: &Database) {
+    let executor = stoolap::Executor::new(std::sync::Arc::clone(db.engine()));
+    let tx = executor.begin_transaction().unwrap();
+    let table = tx.get_table("w").unwrap();
+    table.drop_index("ix").unwrap();
+    table.create_index("ix", &["a", "b"], true).unwrap();
 }
 
 #[cfg(feature = "test-failpoints")]
@@ -913,7 +954,10 @@ fn an_upsert_across_an_index_replaced_under_the_same_name_is_a_schema_change() {
     let refused = across_an_index_replaced(
         &db,
         stoolap::test_failpoints::after_unique_index_found,
-        "CREATE INDEX ix ON w (v)",
+        |db| {
+            db.execute("DROP INDEX ix ON w", ()).unwrap();
+            db.execute("CREATE INDEX ix ON w (v)", ()).unwrap();
+        },
         "INSERT INTO w VALUES (2, 7, 9) ON CONFLICT (v) DO UPDATE SET v = 99",
     );
     match refused {
@@ -924,24 +968,32 @@ fn an_upsert_across_an_index_replaced_under_the_same_name_is_a_schema_change() {
     assert_eq!(v, 9);
 }
 
-/// A failpoint by the name a failure reports, and the setter of its hook
+/// A failpoint and a replacement by the name a failure reports, the
+/// setter of the failpoint's hook and the replacement
 #[cfg(feature = "test-failpoints")]
-type HookPoint = (&'static str, fn(Box<dyn FnOnce()>));
+type Replacement = (&'static str, fn(Box<dyn FnOnce()>), fn(&Database));
 
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn do_nothing_across_an_index_replaced_by_one_spelled_alike_is_a_schema_change() {
-    let points: [HookPoint; 2] = [
+    let cases: [Replacement; 3] = [
         (
-            "unique check",
+            "SQL after the unique check",
             stoolap::test_failpoints::after_unique_index_found,
+            replaced_by_sql,
         ),
         (
-            "index taken",
+            "SQL after the index is taken",
             stoolap::test_failpoints::after_violated_index_taken,
+            replaced_by_sql,
+        ),
+        (
+            "the table after the unique check",
+            stoolap::test_failpoints::after_unique_index_found,
+            replaced_through_the_table,
         ),
     ];
-    for (n, (point, at)) in points.into_iter().enumerate() {
+    for (n, (case, at, replace)) in cases.into_iter().enumerate() {
         let dsn = format!("memory://write_conflict_do_nothing_index_spelled_alike_{n}");
         let db = Database::open(&dsn).unwrap();
         for sql in [
@@ -952,12 +1004,11 @@ fn do_nothing_across_an_index_replaced_by_one_spelled_alike_is_a_schema_change()
             db.execute(sql, ()).unwrap();
         }
         let sql = "INSERT INTO w VALUES (2, 7, 30, 40) ON CONFLICT (a, b) DO NOTHING";
-        let refused = across_an_index_replaced(&db, at, "CREATE UNIQUE INDEX ix ON w (a, b)", sql);
-        match refused {
-            Err(error @ Error::SchemaChanged { .. }) => assert!(error.is_retryable(), "{point}"),
-            other => panic!("{point}: {other:?}"),
+        match across_an_index_replaced(&db, at, replace, sql) {
+            Err(error @ Error::SchemaChanged { .. }) => assert!(error.is_retryable(), "{case}"),
+            other => panic!("{case}: {other:?}"),
         }
-        assert_eq!(db.execute(sql, ()).unwrap(), 1, "{point}");
+        assert_eq!(db.execute(sql, ()).unwrap(), 1, "{case}");
     }
 }
 
@@ -972,12 +1023,10 @@ fn an_upsert_whose_commit_meets_a_key_across_a_schema_change_is_a_schema_change(
     .unwrap();
     let other = db.clone();
     // The statement found the key free; another commit takes it, and an
-    // unrelated table is created
+    // index is added to the table
     stoolap::test_failpoints::after_unique_index_found(move || {
         other.execute("INSERT INTO w VALUES (5, 7, 0)", ()).unwrap();
-        other
-            .execute("CREATE TABLE z (id INTEGER PRIMARY KEY)", ())
-            .unwrap();
+        other.execute("CREATE INDEX wv ON w (v)", ()).unwrap();
     });
     let refused = db
         .query(
