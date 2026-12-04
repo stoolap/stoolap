@@ -2812,10 +2812,9 @@ impl SegmentedTable {
         // The fence, then the snapshot it lets go after, held until the write
         let mut held = None;
         let mut check = |hot: &dyn Table, row: &Row| {
-            let key_unread = generated || key_at.is_none();
+            let key_unread = (generated || key_at.is_none()) && mgr.has_segments();
             let unique_at = key_unread.then(|| hot.unique_generation()).flatten();
-            let unkeyed =
-                unique_at.is_some() && mgr.has_segments() && Self::no_unique_key(hot, row)?;
+            let unkeyed = unique_at.is_some() && Self::no_unique_key(hot, row)?;
             #[cfg(feature = "test-failpoints")]
             if unkeyed {
                 crate::test_failpoints::insert_row_classified();
