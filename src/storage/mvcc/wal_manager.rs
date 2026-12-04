@@ -1066,7 +1066,7 @@ impl WALManager {
     /// 3. If both .bak and new .log exist, the truncation completed - delete .bak
     ///
     /// This ensures no data is lost if a crash occurs during truncation.
-    fn recover_interrupted_truncation(wal_dir: &Path) -> Result<()> {
+    fn recover_interrupted_truncation(wal_dir: &Path, remove_prepared: bool) -> Result<()> {
         if !wal_dir.exists() {
             return Ok(());
         }
@@ -1088,7 +1088,7 @@ impl WALManager {
             if name.ends_with(".log.bak") {
                 backup_files.push((name, path));
             } else if (name.starts_with("wal-temp-") && name.ends_with(".log"))
-                || name.ends_with(".prep")
+                || (remove_prepared && name.ends_with(".prep"))
             {
                 temp_files.push(path);
             } else if name.starts_with("wal-") && name.ends_with(".log") {
@@ -1184,7 +1184,9 @@ impl WALManager {
 
         // CRITICAL: Recover from any interrupted truncation before proceeding
         // This ensures data integrity if a crash happened during WAL truncation
-        Self::recover_interrupted_truncation(&path)?;
+        // A prepared file may be a running rotation's until the database's
+        // lock is taken, so the unread open leaves it to `cut_torn_tail`
+        Self::recover_interrupted_truncation(&path, read_current)?;
 
         let mut wal_file: Option<File> = None;
         let mut initial_lsn: u64 = 0;
@@ -2147,8 +2149,10 @@ impl WALManager {
     /// whole: a write a crash cut, which records appended after it would be
     /// read from inside. Run once the engine holds the database lock, before
     /// the WAL is replayed or written. A file that cannot be read through
-    /// is an error, and nothing is cut then
+    /// is an error, and nothing is cut then. A prepared file is what a
+    /// crash left, and goes
     pub fn cut_torn_tail(&self) -> Result<()> {
+        Self::recover_interrupted_truncation(&self.path, true)?;
         let name = self.current_wal_file.lock().clone();
         let mut guard = self.wal_file.lock();
         let Some(file) = guard.as_mut() else {

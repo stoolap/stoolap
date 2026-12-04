@@ -1418,6 +1418,80 @@ fn a_prepared_file_is_no_boundary_for_the_cleanup_of_a_live_file() {
     assert_eq!(replayed_inserts(dir.path(), cut), vec![2]);
 }
 
+fn prepared_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir.join("wal"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.ends_with(".prep"))
+        .collect()
+}
+
+#[test]
+fn an_open_refused_by_the_lock_leaves_a_running_rotation_its_prepared_file() {
+    use stoolap::storage::config::Config;
+    use stoolap::storage::mvcc::MVCCEngine;
+
+    let _guard = failpoint_guard();
+    let dir = tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
+    let db = Database::open(&dsn).expect("open");
+    db.execute("CREATE TABLE fp_lock (id INTEGER PRIMARY KEY, v TEXT)", ())
+        .unwrap();
+    db.execute("INSERT INTO fp_lock VALUES (1, 'a')", ())
+        .unwrap();
+
+    // While the truncation holds its prepared file, a second engine opens
+    // the same directory: the lock refuses it, and the file must stay
+    let wal_dir = dir.path().to_path_buf();
+    let refused = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = std::sync::Arc::clone(&refused);
+    test_failpoints::before_wal_swap(move || {
+        let before = prepared_files(&wal_dir);
+        assert_eq!(before.len(), 1, "the truncation prepared one file");
+        let config = Config::with_path(wal_dir.to_str().unwrap());
+        let other = MVCCEngine::new(config);
+        let opened = other.open_engine();
+        assert!(
+            matches!(opened, Err(stoolap::Error::DatabaseLocked)),
+            "the second open: {:?}",
+            opened.map_err(|e| e.to_string())
+        );
+        drop(other);
+        assert_eq!(prepared_files(&wal_dir), before);
+        seen.store(true, Ordering::Release);
+    });
+    db.execute("PRAGMA CHECKPOINT", ()).expect("checkpoint");
+    assert!(refused.load(Ordering::Acquire));
+    assert!(prepared_files(dir.path()).is_empty());
+
+    let _ = db.close();
+    let db = Database::open(&dsn).expect("reopen");
+    let count: i64 = db.query_one("SELECT COUNT(*) FROM fp_lock", ()).unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn a_prepared_file_a_crash_left_goes_at_the_next_open() {
+    let dir = tempdir().unwrap();
+    let dsn = format!("file://{}", dir.path().display());
+    let db = Database::open(&dsn).expect("open");
+    db.execute("CREATE TABLE fp_left (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO fp_left VALUES (1)", ()).unwrap();
+    let _ = db.close();
+
+    let left = dir
+        .path()
+        .join("wal")
+        .join("wal_00000009-20260101-000000.prep");
+    std::fs::write(&left, b"").unwrap();
+    let db = Database::open(&dsn).expect("reopen");
+    assert!(!left.exists(), "the leftover prepared file is removed");
+    let count: i64 = db.query_one("SELECT COUNT(*) FROM fp_left", ()).unwrap();
+    assert_eq!(count, 1);
+}
+
 #[test]
 fn a_full_commit_into_the_new_file_waits_for_the_retired_file_to_be_durable() {
     use stoolap::storage::mvcc::wal_manager::WALManager;
