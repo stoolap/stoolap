@@ -31,6 +31,7 @@ mod greatest_least_rule_test;
 mod hash_functions_test;
 mod interval_arithmetic_test;
 mod interval_test;
+mod json_edit_test;
 mod json_sql_test;
 mod like_pattern_test;
 mod new_functions_test;

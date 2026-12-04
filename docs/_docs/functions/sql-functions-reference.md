@@ -33,7 +33,7 @@ Aggregate functions operate on a set of rows and return a single value. Used wit
 | `VAR_SAMP` | `VAR_SAMP(expr)` | Sample variance |
 | `VAR_POP` | `VAR_POP(expr)` | Population variance |
 
-## Scalar Functions (99)
+## Scalar Functions (103)
 
 ### String Functions (28)
 
@@ -118,7 +118,7 @@ Aggregate functions operate on a set of rows and return a single value. Used wit
 | `DATE_DIFF` | `DATE_DIFF(date1, date2)` | Alias for DATEDIFF |
 | `TO_CHAR` | `TO_CHAR(timestamp, format)` | Format timestamp as string |
 
-### JSON Functions (8)
+### JSON Functions (12)
 
 | Function | Syntax | Description |
 |----------|--------|-------------|
@@ -130,6 +130,10 @@ Aggregate functions operate on a set of rows and return a single value. Used wit
 | `JSON_TYPEOF` | `JSON_TYPEOF(json)` | Alias for JSON_TYPE |
 | `JSON_VALID` | `JSON_VALID(str)` | Check if string is valid JSON |
 | `JSON_KEYS` | `JSON_KEYS(json)` | Get keys of JSON object |
+| `JSON_SET` | `JSON_SET(json, path, val, ...)` | Replace or create values at paths |
+| `JSON_INSERT` | `JSON_INSERT(json, path, val, ...)` | Create values at missing paths |
+| `JSON_REPLACE` | `JSON_REPLACE(json, path, val, ...)` | Replace values at present paths |
+| `JSON_REMOVE` | `JSON_REMOVE(json, path, ...)` | Remove values at paths |
 
 JSON shorthand operators are also supported:
 
