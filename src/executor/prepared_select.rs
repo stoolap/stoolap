@@ -15916,8 +15916,9 @@ impl<'a> PreparedRunner<'a> {
     /// The first `keep` rows of block `index` in the order of its one key,
     /// from the table's top-k read under the call's bound pushdown, which is
     /// its whole WHERE; None when the key is no column, the call's candidates
-    /// were counted already, a primary key equality names its one row, or
-    /// the table cannot read them in that order
+    /// were counted already, a primary key equality names its one row, no
+    /// index walks the hot rows in that order, the transaction wrote to the
+    /// table, or the table cannot read them in that order
     fn top_rows(&self, index: usize, order: &BlockOrder, keep: usize) -> Result<Option<RowVec>> {
         let (Some(column), [(_, ascending, nulls)]) = (order.column, order.keys.as_slice()) else {
             return Ok(None);
@@ -15935,9 +15936,16 @@ impl<'a> PreparedRunner<'a> {
         ) else {
             return Ok(None);
         };
-        let walk = table.top_k_walk(expr, &read.name);
+        // Hot rows no index walks in order, or a transaction's own rows,
+        // would be read whole on every call
+        if table.has_local_changes() {
+            return Ok(None);
+        }
+        let Some(walk) = table.top_k_walk(expr, &read.name) else {
+            return Ok(None);
+        };
         let rows = table.scan_top_k(
-            walk.as_ref(),
+            Some(&walk),
             Some(expr),
             &read.name,
             *ascending,

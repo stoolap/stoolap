@@ -109,3 +109,43 @@ fn correlated_top_k_gives_its_recorded_answers_in_memory_and_over_sealed_rows() 
     .unwrap();
     check(&db, "sealed");
 }
+
+/// Whether the top-k read answered `sql`'s calls
+#[cfg(feature = "test-failpoints")]
+fn took_top_k(tx: &mut Transaction, sql: &str) -> bool {
+    use stoolap::test_failpoints::{order_limit_paths_taken, reset_order_limit_paths};
+    reset_order_limit_paths();
+    rows(tx, sql);
+    order_limit_paths_taken().contains(&"prepared_block_top_k")
+}
+
+/// Hot rows beside sealed ones are read by the top-k read only where an
+/// index walks them in order and the transaction wrote none: else every
+/// call would read every hot row, and the block reads by its index
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
+    setup(&db);
+    for sql in [
+        "CREATE TABLE ek (id INTEGER PRIMARY KEY, k TEXT NOT NULL, ts INTEGER NOT NULL)",
+        "CREATE INDEX ek_k ON ek (k)",
+        "INSERT INTO ek SELECT value, 'k' || CAST(value % 10 AS TEXT), value \
+         FROM generate_series(0, 999)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO ek SELECT value, 'k' || CAST(value % 10 AS TEXT), value \
+         FROM generate_series(1000, 1999)",
+        "INSERT INTO ev VALUES (4000, 'k7', TIMESTAMP '2029-01-01 00:00:00', 1.5)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let by_k = "SELECT q.k, (SELECT e.id FROM ek e WHERE e.k = q.k ORDER BY e.ts DESC LIMIT 1) \
+                FROM keys q ORDER BY q.id";
+    let mut tx = db.begin().unwrap();
+    assert!(took_top_k(&mut tx, TOP), "{TOP}");
+    assert!(!took_top_k(&mut tx, by_k), "{by_k}");
+    tx.execute("DELETE FROM ev WHERE id = 3", ()).unwrap();
+    assert!(!took_top_k(&mut tx, TOP), "{TOP} after a write");
+    tx.rollback().unwrap();
+}
