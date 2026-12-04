@@ -682,7 +682,8 @@ impl ScalarFunction for ReplaceFunction {
 // ============================================================================
 
 /// `s` with the matches of `re` replaced, every one or the first. The result
-/// is built match by match, so a replacement that grows it past the limit is
+/// is built match by match and a group is written only when it keeps the
+/// result within the limit, so a replacement that grows it past the limit is
 /// refused before more is allocated
 fn regexp_replace(re: &regex::Regex, s: &str, replacement: &str, every: bool) -> Result<String> {
     let mut result = String::with_capacity(s.len());
@@ -693,7 +694,28 @@ fn regexp_replace(re: &regex::Regex, s: &str, replacement: &str, every: bool) ->
                 continue;
             };
             result.push_str(&s[last..whole.start()]);
-            caps.expand(replacement, &mut result);
+            // The size the first group refused would have grown the result to
+            let mut refused = None;
+            regex_automata::util::interpolate::string(
+                replacement,
+                |group, dst| {
+                    let Some(text) = caps.get(group).map(|m| m.as_str()) else {
+                        return;
+                    };
+                    let bytes = dst.len().saturating_add(text.len());
+                    if refused.is_none() && bytes > MAX_BUILT_BYTES {
+                        refused = Some(bytes);
+                    }
+                    if refused.is_none() {
+                        dst.push_str(text);
+                    }
+                },
+                |name| re.capture_names().position(|n| n == Some(name)),
+                &mut result,
+            );
+            if let Some(bytes) = refused {
+                check_built_size("REGEXP_REPLACE", bytes)?;
+            }
             last = whole.end();
             check_built_size("REGEXP_REPLACE", result.len())?;
             if !every {
