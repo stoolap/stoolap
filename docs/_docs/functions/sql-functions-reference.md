@@ -33,7 +33,7 @@ Aggregate functions operate on a set of rows and return a single value. Used wit
 | `VAR_SAMP` | `VAR_SAMP(expr)` | Sample variance |
 | `VAR_POP` | `VAR_POP(expr)` | Population variance |
 
-## Scalar Functions (98)
+## Scalar Functions (99)
 
 ### String Functions (28)
 
