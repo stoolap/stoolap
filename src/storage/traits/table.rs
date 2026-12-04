@@ -42,6 +42,30 @@ impl<T: Table> AsTable for T {
     }
 }
 
+/// The volume key check a segmented table runs inside its hot table's
+/// insert, and what it keeps of the row; only the crate builds one
+pub struct InsertCheck<'a> {
+    check: &'a mut dyn FnMut(&dyn Table, &Row) -> Result<()>,
+    kept: &'a mut dyn FnMut(&Row),
+}
+
+impl<'a> InsertCheck<'a> {
+    pub(crate) fn new(
+        check: &'a mut dyn FnMut(&dyn Table, &Row) -> Result<()>,
+        kept: &'a mut dyn FnMut(&Row),
+    ) -> Self {
+        Self { check, kept }
+    }
+
+    pub(crate) fn check(&mut self, table: &dyn Table, row: &Row) -> Result<()> {
+        (self.check)(table, row)
+    }
+
+    pub(crate) fn keep(&mut self, row: &Row) {
+        (self.kept)(row)
+    }
+}
+
 /// How a scan finds its rows, as the statement's plan chose it
 #[derive(Clone, Copy)]
 pub enum ScanAccess<'a> {
@@ -440,18 +464,13 @@ pub trait Table: Send + Sync + AsTable {
         Err(Error::NotSupported("admit_loaded_row".to_string()))
     }
 
-    /// Inserts `row` as `insert_discard` does, with `check` judging it before
-    /// its keys are checked here and `kept` given the row as stored. A store
-    /// that admits rows runs `check` after the admission
-    fn insert_checked(
-        &mut self,
-        row: Row,
-        check: &mut dyn FnMut(&dyn Table, &Row) -> Result<()>,
-        kept: &mut dyn FnMut(&Row),
-    ) -> Result<i64> {
-        check(self.as_table(), &row)?;
+    /// Inserts `row` as `insert_discard` does, with `checked` judging it
+    /// before its keys are checked here and keeping the row as stored. A
+    /// store that admits rows runs the check after the admission
+    fn insert_checked(&mut self, row: Row, checked: &mut InsertCheck<'_>) -> Result<i64> {
+        checked.check(self.as_table(), &row)?;
         let (row_id, row) = self.insert_with_id(row)?;
-        kept(&row);
+        checked.keep(&row);
         Ok(row_id)
     }
 

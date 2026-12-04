@@ -52,8 +52,8 @@ use crate::storage::mvcc::version_store::{
 };
 use crate::storage::traits::table::ScanAccess;
 use crate::storage::traits::{
-    CapturedGroups, ColdChange, FoundVersions, Index, PlannedUpdate, QueryResult, Scanner, Table,
-    VersionMark,
+    CapturedGroups, ColdChange, FoundVersions, Index, InsertCheck, PlannedUpdate, QueryResult,
+    Scanner, Table, VersionMark,
 };
 
 use super::column::ZoneMap;
@@ -2811,32 +2811,31 @@ impl SegmentedTable {
         let admitted_at = mgr.seal_generation();
         // The fence, then the snapshot it lets go after, held until the write
         let mut held = None;
-        let row_id = hot.insert_checked(
-            row,
-            &mut |hot, row| {
-                let unkeyed = (generated || key_at.is_none()) && Self::no_unique_key(hot, row)?;
-                let (read, seal_guard, _) = Self::fence_after_cold_check(
-                    mgr,
-                    schema_generation,
-                    unkeyed.then_some(admitted_at),
-                    |snapshot, loads, generation| {
-                        let unsealed_since = generated && generation == admitted_at;
-                        Self::check_segment_constraints_with_snapshot(
-                            hot,
-                            mgr,
-                            cut,
-                            snapshot,
-                            loads,
-                            row,
-                            unsealed_since,
-                        )
-                    },
-                )?;
-                held = Some((seal_guard, read));
-                Ok(())
-            },
-            kept,
-        )?;
+        let mut check = |hot: &dyn Table, row: &Row| {
+            let unkeyed = (generated || key_at.is_none())
+                && mgr.has_segments()
+                && Self::no_unique_key(hot, row)?;
+            let (read, seal_guard, _) = Self::fence_after_cold_check(
+                mgr,
+                schema_generation,
+                unkeyed.then_some(admitted_at),
+                |snapshot, loads, generation| {
+                    let unsealed_since = generated && generation == admitted_at;
+                    Self::check_segment_constraints_with_snapshot(
+                        hot,
+                        mgr,
+                        cut,
+                        snapshot,
+                        loads,
+                        row,
+                        unsealed_since,
+                    )
+                },
+            )?;
+            held = Some((seal_guard, read));
+            Ok(())
+        };
+        let row_id = hot.insert_checked(row, &mut InsertCheck::new(&mut check, kept))?;
         // Checked at this generation, trivially when no volume exists yet
         mgr.record_txn_seal_generation(hot.txn_id());
         Ok(row_id)

@@ -42,7 +42,8 @@ use crate::storage::mvcc::version_store::{unique_beside_key, unique_error};
 use crate::storage::mvcc::RowVersion;
 use crate::storage::mvcc::{TransactionVersionStore, TxnTableStore, VersionStore};
 use crate::storage::traits::{
-    FoundVersions, Index, PlannedUpdate, QueryResult, ScanAccess, Scanner, Table, VersionMark,
+    FoundVersions, Index, InsertCheck, PlannedUpdate, QueryResult, ScanAccess, Scanner, Table,
+    VersionMark,
 };
 use crate::storage::volume::side_index::{resolve_all, Domain, Resolved};
 use crate::storage::MemoryResult;
@@ -3925,17 +3926,12 @@ impl Table for MVCCTable {
         self.admit_row(row)
     }
 
-    fn insert_checked(
-        &mut self,
-        mut row: Row,
-        check: &mut dyn FnMut(&dyn Table, &Row) -> Result<()>,
-        kept: &mut dyn FnMut(&Row),
-    ) -> Result<i64> {
+    fn insert_checked(&mut self, mut row: Row, checked: &mut InsertCheck<'_>) -> Result<i64> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let row_id = self.admit_row(&mut row)?;
-        check(&*self, &row)?;
+        checked.check(&*self, &row)?;
         self.check_new_row_keys(&row, row_id)?;
-        kept(&row);
+        checked.keep(&row);
         self.put_inserted(row_id, row)?;
         Ok(row_id)
     }
