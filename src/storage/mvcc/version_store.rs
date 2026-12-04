@@ -3842,10 +3842,10 @@ impl VersionStore {
         held
     }
 
-    /// Whether a commit holds the key lock stripe of `row_id`, as one does
-    /// from its key check until its new rows are published
-    pub(crate) fn key_stripe_held(&self, row_id: i64) -> bool {
-        self.key_stripes[key_stripe(row_id).trailing_zeros() as usize].is_locked()
+    /// Waits until no commit holds the key lock stripe of `row_id`: one that
+    /// published an index entry for it before its row has published both
+    pub(crate) fn wait_key_publication(&self, row_id: i64) {
+        drop(self.key_stripes[key_stripe(row_id).trailing_zeros() as usize].lock());
     }
 
     /// Whether `txn_id` may publish new rows at `row_ids`: a key whose newest
@@ -8568,6 +8568,26 @@ pub(crate) fn unique_error(index: &dyn Index, values: &[Value], holder: i64) -> 
     }
 }
 
+/// Whether `index` still holds the key `values` for `row_id`
+fn index_holds(index: &dyn Index, values: &[Value], row_id: i64) -> bool {
+    let hnsw = index
+        .as_any()
+        .downcast_ref::<crate::storage::index::HnswIndex>();
+    match (hnsw, values) {
+        (Some(hnsw), [value]) => {
+            let mut passed = crate::common::I64Set::default();
+            while let Some(found) = hnsw.find_exact_duplicate(value, i64::MIN, Some(&passed)) {
+                if found == row_id {
+                    return true;
+                }
+                passed.insert(found);
+            }
+            false
+        }
+        _ => (index.find(values)).is_ok_and(|entries| entries.iter().any(|e| e.row_id == row_id)),
+    }
+}
+
 /// The hash a unique key is kept under among a transaction's own holders
 pub(crate) fn key_hash<'v>(values: impl IntoIterator<Item = &'v Value>) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -9811,16 +9831,23 @@ impl TransactionVersionStore {
 
     /// The write conflict when a key this transaction meets is held by
     /// `row_id` and that row is not settled: another transaction's open
-    /// write, or an index entry a commit holding the row's key stripe has
-    /// published before the row. None for its own rows, a committed row, and
-    /// a row with no version in memory, which a volume holds
-    pub(crate) fn open_holder(&self, row_id: i64) -> Option<Error> {
+    /// write, or an entry of `key`'s index whose row is gone since. None
+    /// for its own rows, a committed row, and a row a volume holds
+    pub(crate) fn open_holder(
+        &self,
+        row_id: i64,
+        key: Option<(&dyn Index, &[Value])>,
+    ) -> Option<Error> {
         if self.get_latest_local(row_id).is_some() {
             return None;
         }
+        // A commit publishes a row's index entries before the row
+        self.parent_store.wait_key_publication(row_id);
         if self.parent_store.get_latest_version_id(row_id).is_none() {
-            let publishing = self.parent_store.key_stripe_held(row_id);
-            return publishing.then(|| {
+            // A rollback takes the entries back before the row: one still
+            // there is a row a volume holds
+            let (index, values) = key?;
+            return (!index_holds(index, values, row_id)).then(|| {
                 let table = self.parent_store.name_now();
                 crate::storage::traits::table::row_changed_unseen(&table, row_id)
             });

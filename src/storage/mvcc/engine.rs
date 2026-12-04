@@ -398,7 +398,8 @@ fn check_statement_keys(
     }
     for (at, row_id, values) in &keys {
         if let Some(holder) = store.claim_key(&*indexes[*at], values, *row_id)? {
-            return Err((store.open_holder(holder)).unwrap_or_else(|| {
+            let key = Some((&*indexes[*at], values.as_slice()));
+            return Err((store.open_holder(holder, key)).unwrap_or_else(|| {
                 super::version_store::unique_error(&*indexes[*at], values, holder)
             }));
         }

@@ -109,7 +109,9 @@ pub(crate) fn answer_parameter(slot: usize) -> Expression {
 /// Check whether a constraint violation matches the ON CONFLICT target columns.
 /// Returns true if the conflict should be handled (DO UPDATE / DO NOTHING).
 /// Returns false if the violation is on a different constraint, meaning the
-/// error should be re-raised.
+/// error should be re-raised. A change to the table's definition since the
+/// statement began may have replaced the index a violation names by its
+/// name: that is the error.
 ///
 /// When `conflict_target` is empty (MySQL ON DUPLICATE KEY UPDATE style),
 /// all conflicts match. When specified (PostgreSQL ON CONFLICT (cols) style),
@@ -117,11 +119,12 @@ pub(crate) fn answer_parameter(slot: usize) -> Expression {
 fn conflict_matches_target(
     conflict_target: &[Identifier],
     table: &dyn Table,
+    indexes_held: &dyn Fn() -> bool,
     error: &Error,
-) -> bool {
+) -> Result<bool> {
     // Empty target = match all conflicts (MySQL semantics)
     if conflict_target.is_empty() {
-        return true;
+        return Ok(true);
     }
     let schema = table.schema();
     let target = || conflict_target.iter().map(|id| id.value_lower.as_str());
@@ -134,54 +137,51 @@ fn conflict_matches_target(
                     .filter(|c| c.primary_key)
                     .map(|c| c.name_lower.as_str())
             };
-            target().all(|t| key().any(|k| k == t)) && key().all(|k| target().any(|t| t == k))
+            Ok(target().all(|t| key().any(|k| k == t)) && key().all(|k| target().any(|t| t == k)))
         }
         Error::UniqueConstraint { index, column, .. } => {
-            // The index that raised it, still as it was; one replaced since
-            // under the same name names no target
-            let Some(found) = violated_index(table, index, column) else {
-                return false;
+            let Some(found) = held_index(table, indexes_held, index, column)? else {
+                return Ok(false);
             };
             let violated: SmallVec<[&str; 4]> = (found.column_ids().iter())
                 .filter_map(|&at| schema.columns.get(at as usize))
                 .map(|c| c.name.as_str())
                 .collect();
-            violated.iter().all(|v| target().any(|t| eq_names(v, t)))
-                && target().all(|t| violated.iter().any(|v| eq_names(v, t)))
+            Ok(violated.iter().all(|v| target().any(|t| eq_names(v, t)))
+                && target().all(|t| violated.iter().any(|v| eq_names(v, t))))
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
-/// The unique index named `index` in a violation, while the table still
-/// holds it as the one that raised it: unique, on the columns `column`
-/// spells, by the index's names or the table's
-fn violated_index(
+/// The unique index named `index` in a violation, while it is still the one
+/// that raised it: unique, on the columns `column` spells, by the index's
+/// names or the table's. None for another index under that name; the error
+/// once the table's definition changed since the statement began, which can
+/// replace it by one spelled the same
+#[cold]
+#[inline(never)]
+fn held_index(
     table: &dyn Table,
+    indexes_held: &dyn Fn() -> bool,
     index: &str,
     column: &str,
-) -> Option<Arc<dyn crate::storage::traits::Index>> {
-    let found = table.get_index(index).filter(|found| found.is_unique())?;
+) -> Result<Option<Arc<dyn crate::storage::traits::Index>>> {
+    if !indexes_held() {
+        return Err(Error::SchemaChanged {
+            table: table.schema().table_name.to_string(),
+        });
+    }
+    let Some(found) = table.get_index(index).filter(|found| found.is_unique()) else {
+        return Ok(None);
+    };
     let schema = table.schema();
     let by_schema: SmallVec<[&str; 4]> = (found.column_ids().iter())
         .filter_map(|&at| schema.columns.get(at as usize))
         .map(|c| c.name.as_str())
         .collect();
     let spelled = found.column_names().join(", ") == column || by_schema.join(", ") == column;
-    spelled.then_some(found)
-}
-
-/// `violated_index`, or the table's definition changed under the statement
-#[cold]
-#[inline(never)]
-fn conflict_index(
-    table: &dyn Table,
-    index: &str,
-    column: &str,
-) -> Result<Arc<dyn crate::storage::traits::Index>> {
-    violated_index(table, index, column).ok_or_else(|| Error::SchemaChanged {
-        table: table.schema().table_name.to_string(),
-    })
+    Ok(spelled.then_some(found))
 }
 
 /// Validate type coercion didn't silently fail.
@@ -927,6 +927,10 @@ impl Executor {
         if stmt.on_duplicate || stmt.do_nothing {
             self.engine.track_keys(table.txn_id());
         }
+        // A violation names its index; the index is the one the name finds
+        // only while no schema change came since the statement began (any
+        // table's: a stray one makes a met conflict a retryable error)
+        let indexes_held = || self.engine.schema_epoch() == plan_epoch;
 
         // Prepared subqueries are read before the first write, through this
         // statement's transaction
@@ -1260,7 +1264,12 @@ impl Executor {
                         }
                         Err(e @ Error::PrimaryKeyConstraint { .. })
                         | Err(e @ Error::UniqueConstraint { .. }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, &*table, &e) {
+                            if !conflict_matches_target(
+                                &stmt.conflict_target,
+                                &*table,
+                                &indexes_held,
+                                &e,
+                            )? {
                                 return Err(e);
                             }
                             // DO NOTHING: conflict skipped, no RETURNING row
@@ -1287,7 +1296,12 @@ impl Executor {
                             rows_affected += 1;
                         }
                         Err(ref e @ Error::PrimaryKeyConstraint { row_id }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, &*table, e) {
+                            if !conflict_matches_target(
+                                &stmt.conflict_target,
+                                &*table,
+                                &indexes_held,
+                                e,
+                            )? {
                                 return Err(Error::PrimaryKeyConstraint { row_id });
                             }
                             match self.apply_on_duplicate_update(
@@ -1316,7 +1330,12 @@ impl Executor {
                             }
                         }
                         Err(mut e @ Error::UniqueConstraint { .. }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, &*table, &e) {
+                            if !conflict_matches_target(
+                                &stmt.conflict_target,
+                                &*table,
+                                &indexes_held,
+                                &e,
+                            )? {
                                 return Err(e);
                             }
                             let Error::UniqueConstraint {
@@ -1346,7 +1365,7 @@ impl Executor {
                                         schema_ref,
                                         row_id,
                                         affected.as_mut(),
-                                        Some((&**index, &**column)),
+                                        Some((&**index, &**column, &indexes_held)),
                                         row_values,
                                         stmt,
                                         &mut insert_plan,
@@ -1426,7 +1445,13 @@ impl Executor {
                         if stmt.on_duplicate
                             && ctx.query_depth == 0
                             && e.is_pk_or_unique_violation()
-                            && conflict_matches_target(&stmt.conflict_target, &*table, &e) =>
+                            && conflict_matches_target(
+                                &stmt.conflict_target,
+                                &*table,
+                                &indexes_held,
+                                &e,
+                            )
+                            .is_ok_and(|matched| matched) =>
                     {
                         // A concurrent INSERT committed a key the target names
                         // first, and the commit took back every row: the
@@ -1547,7 +1572,12 @@ impl Executor {
                         }
                         Err(e @ Error::PrimaryKeyConstraint { .. })
                         | Err(e @ Error::UniqueConstraint { .. }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, &*table, &e) {
+                            if !conflict_matches_target(
+                                &stmt.conflict_target,
+                                &*table,
+                                &indexes_held,
+                                &e,
+                            )? {
                                 return Err(e);
                             }
                             // DO NOTHING: conflict skipped, no RETURNING row
@@ -1572,7 +1602,12 @@ impl Executor {
                             rows_affected += 1;
                         }
                         Err(ref e @ Error::PrimaryKeyConstraint { row_id }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, &*table, e) {
+                            if !conflict_matches_target(
+                                &stmt.conflict_target,
+                                &*table,
+                                &indexes_held,
+                                e,
+                            )? {
                                 return Err(Error::PrimaryKeyConstraint { row_id });
                             }
                             match self.apply_on_duplicate_update(
@@ -1601,7 +1636,12 @@ impl Executor {
                             }
                         }
                         Err(mut e @ Error::UniqueConstraint { .. }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, &*table, &e) {
+                            if !conflict_matches_target(
+                                &stmt.conflict_target,
+                                &*table,
+                                &indexes_held,
+                                &e,
+                            )? {
                                 return Err(e);
                             }
                             let Error::UniqueConstraint {
@@ -1632,7 +1672,7 @@ impl Executor {
                                         &schema,
                                         row_id,
                                         affected.as_mut(),
-                                        Some((&**index, &**column)),
+                                        Some((&**index, &**column, &indexes_held)),
                                         &row_values,
                                         stmt,
                                         &mut insert_plan,
@@ -1789,7 +1829,13 @@ impl Executor {
                     if stmt.on_duplicate
                         && ctx.query_depth == 0
                         && e.is_pk_or_unique_violation()
-                        && conflict_matches_target(&stmt.conflict_target, &*table, &e) =>
+                        && conflict_matches_target(
+                            &stmt.conflict_target,
+                            &*table,
+                            &indexes_held,
+                            &e,
+                        )
+                        .is_ok_and(|matched| matched) =>
                 {
                     // As above: the statement runs once more over the key
                     drop(returning_result);
@@ -3730,7 +3776,7 @@ impl Executor {
         schema: &crate::core::Schema,
         row_id: i64,
         affected: Option<&mut I64Set>,
-        conflict_key: Option<(&str, &str)>,
+        conflict_key: Option<(&str, &str, &dyn Fn() -> bool)>,
         insert_values: &[Value],
         stmt: &InsertStatement,
         insert_plan: &mut InsertPlan<'_>,
@@ -3761,7 +3807,7 @@ impl Executor {
                 ComparisonExpr::new(pk_name, crate::core::Operator::Eq, Value::Integer(row_id));
             expr.prepare_for_schema(schema);
             Some(Box::new(expr))
-        } else if let Some((_, conflict_cols)) = conflict_key {
+        } else if let Some((_, conflict_cols, _)) = conflict_key {
             // No PK — target by the unique constraint columns that caused the conflict
             use crate::storage::expression::AndExpr;
             let col_names: Vec<&str> = conflict_cols.split(", ").collect();
@@ -3842,7 +3888,13 @@ impl Executor {
         // row it met that no longer holds the key the conflict was met on
         let (mut met, mut gave_up) = (false, None);
         let key_index = match conflict_key {
-            Some((index, column)) => Some(conflict_index(&**table, index, column)?),
+            Some((index, column, held)) => {
+                Some(held_index(&**table, held, index, column)?.ok_or_else(|| {
+                    Error::SchemaChanged {
+                        table: schema.table_name.to_string(),
+                    }
+                })?)
+            }
             None => None,
         };
         // Create a setter function that applies the ON DUPLICATE KEY UPDATE

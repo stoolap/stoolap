@@ -718,31 +718,130 @@ fn an_upsert_does_not_update_a_row_that_gave_up_the_key_it_met() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn do_nothing_over_a_key_whose_insert_published_only_its_index_is_a_conflict() {
+fn do_nothing_over_a_key_whose_insert_published_only_its_index_waits_for_its_row() {
+    let wait = std::time::Duration::from_secs(10);
     let db = setup("memory://write_conflict_do_nothing_index_only");
-    let (_, go, inserting) = held_in_commit(&db, "INSERT INTO t VALUES (7, 10)", |hook| {
-        stoolap::test_failpoints::after_indexes_published(hook)
+    // The insert stops after its index entry, then again before its marker
+    let inserter_session = db.clone();
+    let (indexed_tx, indexed) = std::sync::mpsc::channel();
+    let (published_tx, published) = std::sync::mpsc::channel();
+    let (go_on, go_on_rx) = std::sync::mpsc::channel::<()>();
+    let (finish, finish_rx) = std::sync::mpsc::channel::<()>();
+    let inserting = std::thread::spawn(move || {
+        inserter_session.execute("BEGIN", ()).unwrap();
+        inserter_session
+            .execute("INSERT INTO t VALUES (7, 10)", ())
+            .unwrap();
+        let id = txn_id(&inserter_session);
+        stoolap::test_failpoints::after_indexes_published(move || {
+            let _ = indexed_tx.send(id);
+            let _ = go_on_rx.recv_timeout(wait);
+        });
+        stoolap::test_failpoints::before_commit_marker(move || {
+            let _ = published_tx.send(());
+            let _ = finish_rx.recv_timeout(wait);
+        });
+        inserter_session.execute("COMMIT", ())
     });
-    let refused = db
-        .query(
-            "INSERT INTO t VALUES (7, 20) ON CONFLICT (id) DO NOTHING RETURNING id",
-            (),
-        )
-        .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>());
-    go.send(()).unwrap();
+    let inserter = indexed.recv_timeout(wait).unwrap();
+    let other = db.clone();
+    let skipping = std::thread::spawn(move || {
+        other
+            .query(
+                "INSERT INTO t VALUES (7, 20) ON CONFLICT (id) DO NOTHING RETURNING id",
+                (),
+            )
+            .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
+            .map(|rows| rows.len())
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    go_on.send(()).unwrap();
+    published.recv_timeout(wait).unwrap();
+    let refused = skipping.join().unwrap();
+    finish.send(()).unwrap();
     assert_eq!(inserting.join().unwrap().unwrap(), 0);
     match refused {
-        Err(Error::WriteConflict { table, row_id, .. }) => {
-            assert_eq!((table.as_str(), row_id), ("t", Some(7)));
+        Err(Error::WriteConflict {
+            table,
+            row_id,
+            holder,
+            ..
+        }) => {
+            assert_eq!(
+                (table.as_str(), row_id, holder),
+                ("t", Some(7), Some(inserter))
+            );
         }
-        other => panic!("{:?}", other.map(|rows| rows.len())),
+        other => panic!("{other:?}"),
     }
     assert_eq!(rows(&db), [(1, 0), (7, 10)]);
 }
 
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn an_upsert_names_no_target_by_an_index_replaced_under_the_same_name() {
+fn do_nothing_over_a_key_whose_insert_rolled_back_after_the_index_read_is_retryable() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?sync_mode=full&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+        .unwrap();
+    let (_, go, inserting) = held_at_commit_marker(&db, "INSERT INTO t VALUES (7, 10)");
+    let committed = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&committed);
+    let own = dir.path().to_path_buf();
+    // The statement has read the index; the insert's marker then fails and
+    // its rollback takes the entry and the row back
+    stoolap::test_failpoints::after_unique_index_found(move || {
+        stoolap::test_failpoints::fail_wal_syncs_under(Some(&own));
+        go.send(()).unwrap();
+        *slot.borrow_mut() = Some(inserting.join().unwrap());
+    });
+    let refused = db
+        .query(
+            "INSERT INTO t VALUES (7, 20) ON CONFLICT (id) DO NOTHING RETURNING id",
+            (),
+        )
+        .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
+        .map(|rows| rows.len());
+    stoolap::test_failpoints::fail_wal_syncs_under(None);
+    let committed = committed.borrow_mut().take().unwrap();
+    assert!(
+        committed.is_err(),
+        "the insert's commit failed: {committed:?}"
+    );
+    match refused {
+        Err(error @ Error::WriteConflict { .. }) => assert!(error.is_retryable()),
+        other => panic!("{other:?}"),
+    }
+    // Neither wrote the key; the database refuses writes after its WAL failed
+    let count: i64 = db.query_one("SELECT COUNT(*) FROM t", ()).unwrap();
+    assert_eq!(count, 0);
+}
+
+/// Runs `sql` while another session replaces index `ix` of table `w` by
+/// `replacement` between the statement's unique check and its conflict
+#[cfg(feature = "test-failpoints")]
+fn across_an_index_replaced(
+    db: &Database,
+    replacement: &'static str,
+    sql: &str,
+) -> stoolap::Result<i64> {
+    let other = db.clone();
+    stoolap::test_failpoints::after_unique_index_found(move || {
+        other.execute("DROP INDEX ix ON w", ()).unwrap();
+        other.execute(replacement, ()).unwrap();
+    });
+    db.execute(sql, ())
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_upsert_across_an_index_replaced_under_the_same_name_is_a_schema_change() {
     let db = Database::open("memory://write_conflict_upsert_index_replaced").unwrap();
     for sql in [
         "CREATE TABLE w (id INTEGER PRIMARY KEY, u INTEGER, v INTEGER)",
@@ -751,50 +850,37 @@ fn an_upsert_names_no_target_by_an_index_replaced_under_the_same_name() {
     ] {
         db.execute(sql, ()).unwrap();
     }
-    let other = db.clone();
-    stoolap::test_failpoints::after_unique_index_found(move || {
-        other.execute("DROP INDEX ix ON w", ()).unwrap();
-        other.execute("CREATE INDEX ix ON w (v)", ()).unwrap();
-    });
-    let refused = db.execute(
+    let refused = across_an_index_replaced(
+        &db,
+        "CREATE INDEX ix ON w (v)",
         "INSERT INTO w VALUES (2, 7, 9) ON CONFLICT (v) DO UPDATE SET v = 99",
-        (),
     );
-    assert!(
-        matches!(refused, Err(Error::UniqueConstraint { .. })),
-        "{refused:?}"
-    );
+    match refused {
+        Err(error @ Error::SchemaChanged { .. }) => assert!(error.is_retryable()),
+        other => panic!("{other:?}"),
+    }
     let v: i64 = db.query_one("SELECT v FROM w WHERE id = 1", ()).unwrap();
     assert_eq!(v, 9);
 }
 
 #[cfg(feature = "test-failpoints")]
 #[test]
-fn an_upsert_over_a_row_that_gave_up_its_key_names_the_table_as_renamed() {
-    let db = Database::open("memory://write_conflict_upsert_key_moved_renamed").unwrap();
-    db.execute(
-        "CREATE TABLE w (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
-        (),
-    )
-    .unwrap();
-    db.execute("INSERT INTO w VALUES (1, 7, 0)", ()).unwrap();
-    let other = db.clone();
-    stoolap::test_failpoints::after_unique_index_found(move || {
-        other
-            .execute("UPDATE w SET u = 8 WHERE id = 1", ())
-            .unwrap();
-        other.execute("ALTER TABLE w RENAME TO jobs", ()).unwrap();
-    });
-    let refused = db.execute(
-        "INSERT INTO w VALUES (2, 7, 99) ON CONFLICT (u) DO UPDATE SET v = 99",
-        (),
-    );
+fn do_nothing_across_an_index_replaced_by_one_spelled_alike_is_a_schema_change() {
+    let db = Database::open("memory://write_conflict_do_nothing_index_spelled_alike").unwrap();
+    for sql in [
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, \"a, b\" INTEGER, a INTEGER, b INTEGER)",
+        "CREATE UNIQUE INDEX ix ON w (\"a, b\")",
+        "INSERT INTO w VALUES (1, 7, 10, 20)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "INSERT INTO w VALUES (2, 7, 30, 40) ON CONFLICT (a, b) DO NOTHING";
+    let refused = across_an_index_replaced(&db, "CREATE UNIQUE INDEX ix ON w (a, b)", sql);
     match refused {
-        Err(Error::WriteConflict { table, row_id, .. }) => {
-            assert_eq!((table.as_str(), row_id), ("jobs", Some(1)));
-        }
+        Err(error @ Error::SchemaChanged { .. }) => assert!(error.is_retryable()),
         other => panic!("{other:?}"),
     }
+    assert_eq!(db.execute(sql, ()).unwrap(), 1);
 }
 
 #[cfg(feature = "test-failpoints")]
