@@ -567,6 +567,10 @@ fn an_unknown_computed_condition_leaves_the_conditions_after_it_to_run() {
             "SELECT COUNT(*) FROM t WHERE x >= 1 AND a * 2 > 0 AND x * 2 < 0 AND b * 2 > 0",
             // A comparison of a column with a value ends it at UNKNOWN
             "SELECT COUNT(*) FROM t WHERE x >= 1 AND a > 0 AND b * 2 > 0",
+            // So does a comparison of two columns, before or after an
+            // UNKNOWN computed condition
+            "SELECT COUNT(*) FROM t WHERE x >= 1 AND a > id AND b * 2 > 0",
+            "SELECT COUNT(*) FROM t WHERE x >= 1 AND a * 2 > 0 AND a > id AND b * 2 > 0",
         ] {
             let (got, _) = run(&db, sql);
             let confirm = || run(&db, &format!("{sql} AND RANDOM() >= 0")).0;

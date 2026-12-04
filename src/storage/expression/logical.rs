@@ -109,6 +109,8 @@ impl Expression for AndExpr {
                     Some(false) => return Ok(false),
                     None => unknown = true,
                 },
+                // Another child ends it at UNKNOWN too, as the statement's
+                // scan drops a row its pushed comparison does not pass
                 None if !child_answer(expr.as_ref(), row)? => return Ok(false),
                 None => {}
             }

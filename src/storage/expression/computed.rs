@@ -69,7 +69,7 @@ impl ComputedConditionExpr {
     }
 
     /// The answer for `row`: None when it is UNKNOWN
-    pub fn truth(&self, row: &Row) -> Result<Option<bool>> {
+    pub(crate) fn truth(&self, row: &Row) -> Result<Option<bool>> {
         let Some(indices) = &self.indices else {
             return Err(Error::internal(
                 "computed condition read before its columns",
