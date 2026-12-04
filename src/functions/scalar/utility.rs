@@ -427,62 +427,45 @@ pub(crate) enum JsonPathStep<'a> {
     Index(usize),
 }
 
-/// The steps of a path like "$.name", "$.user.email", "$.items[0]" or
-/// "$[1][0]", read from the path as they are asked for; the leading "$" is
-/// optional. A `None` step is where the path stops parsing, and ends it
-struct JsonPath<'a> {
-    parts: Option<std::str::Split<'a, char>>,
-    /// The part's indexes not yet read
-    indexes: &'a str,
-}
-
-/// The steps of `path`
-fn json_path(path: &str) -> JsonPath<'_> {
+/// Read a path like "$.name", "$.user.email", "$.items[0]" or "$[1][0]",
+/// the leading "$" optional, handing each step to `step` in order; None
+/// when the path does not parse or `step` gives None, which stops the read
+#[inline]
+fn walk_json_path<'a>(
+    path: &'a str,
+    mut step: impl FnMut(JsonPathStep<'a>) -> Option<()>,
+) -> Option<()> {
     let path = path
         .strip_prefix("$.")
         .unwrap_or(path.strip_prefix("$").unwrap_or(path));
-    JsonPath {
-        parts: (!path.is_empty()).then(|| path.split('.')),
-        indexes: "",
+    if path.is_empty() {
+        return Some(());
     }
-}
-
-impl<'a> JsonPath<'a> {
-    fn index(&mut self) -> Option<JsonPathStep<'a>> {
-        let close = self.indexes.find(']')?;
-        let index = self.indexes.strip_prefix('[')?[..close - 1].parse().ok()?;
-        self.indexes = &self.indexes[close + 1..];
-        Some(JsonPathStep::Index(index))
-    }
-}
-
-impl<'a> Iterator for JsonPath<'a> {
-    type Item = Option<JsonPathStep<'a>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.indexes.is_empty() {
-            let part = self.parts.as_mut()?.next()?;
-            let (key, indexes) = part.split_at(part.find('[').unwrap_or(part.len()));
-            self.indexes = indexes;
-            if !key.is_empty() {
-                return Some(Some(JsonPathStep::Key(key)));
-            }
-            if indexes.is_empty() {
-                self.parts = None;
-                return Some(None);
-            }
+    for part in path.split('.') {
+        let (key, mut indexes) = part.split_at(part.find('[').unwrap_or(part.len()));
+        if !key.is_empty() {
+            step(JsonPathStep::Key(key))?;
+        } else if indexes.is_empty() {
+            return None;
         }
-        let step = self.index();
-        if step.is_none() {
-            (self.parts, self.indexes) = (None, "");
+        while !indexes.is_empty() {
+            let close = indexes.find(']')?;
+            let index = indexes.strip_prefix('[')?[..close - 1].parse().ok()?;
+            step(JsonPathStep::Index(index))?;
+            indexes = &indexes[close + 1..];
         }
-        Some(step)
     }
+    Some(())
 }
 
 /// The steps of `path`, None when it does not parse
 pub(crate) fn parse_json_path(path: &str) -> Option<Vec<JsonPathStep<'_>>> {
-    json_path(path).collect()
+    let mut steps = Vec::new();
+    walk_json_path(path, |step| {
+        steps.push(step);
+        Some(())
+    })?;
+    Some(steps)
 }
 
 /// Extract a value from JSON using a path; None when the path does not
@@ -492,12 +475,13 @@ fn extract_json_path<'a>(
     path: &str,
 ) -> Option<&'a serde_json::Value> {
     let mut current = value;
-    for step in json_path(path) {
-        current = match step? {
+    walk_json_path(path, |step| {
+        current = match step {
             JsonPathStep::Key(key) => current.get(key)?,
             JsonPathStep::Index(index) => current.get(index)?,
         };
-    }
+        Some(())
+    })?;
     Some(current)
 }
 
