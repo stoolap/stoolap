@@ -21,6 +21,11 @@
 use stoolap::test_failpoints::take_group_column_decodes;
 use stoolap::Database;
 
+use crate::oracle;
+
+/// Each statement's answer, recorded when its narrowed form gave the same
+const RECORDED: oracle::Answers = answers!("window_needed_columns");
+
 /// The column of `e` no window statement below names
 const PAYLOAD: usize = 4;
 
@@ -53,23 +58,38 @@ fn sealed_table(dir: &std::path::Path) -> Database {
     Database::open(&dsn).unwrap()
 }
 
-fn rows(db: &Database, sql: &str) -> Vec<Vec<String>> {
-    let mut out: Vec<Vec<String>> = db
-        .query(sql, ())
-        .unwrap()
-        .map(|r| {
-            let r = r.unwrap();
-            (0..r.len())
-                .map(|i| format!("{:?}", r.get_value(i)))
-                .collect()
-        })
-        .collect();
+/// The column names, then each row's typed values, the rows sorted
+fn answer(db: &Database, sql: &str) -> Result<Vec<String>, String> {
+    let rows = db.query(sql, ()).map_err(|e| e.to_string())?;
+    let columns = rows.columns().join(", ");
+    let mut out = Vec::new();
+    for row in rows {
+        let row = row.map_err(|e| e.to_string())?;
+        let values: Vec<String> = (0..row.len())
+            .map(|i| format!("{:?}", row.get_value(i)))
+            .collect();
+        out.push(values.join(", "));
+    }
     out.sort();
-    out
+    out.insert(0, columns);
+    Ok(out)
+}
+
+/// `sql`'s answer checked against the one recorded under `case`, which
+/// `narrowed` confirms when it is recorded
+fn check(db: &Database, case: &str, (sql, narrowed): (&str, &str)) -> Vec<String> {
+    let given = answer(db, sql);
+    let key = format!("{case}: {sql}");
+    if let Some(wrong) = oracle::check_confirmed(&RECORDED, &key, &given, || answer(db, narrowed)) {
+        panic!("{wrong}");
+    }
+    let given = given.unwrap();
+    assert!(given.len() > 1, "{sql}: no row");
+    given
 }
 
 /// Each window statement, and the same window over a derived table that
-/// selects only the columns it names
+/// selects only the columns it names, which confirms its recorded answer
 const SHAPES: [(&str, &str); 8] = [
     (
         "SELECT id, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts) AS r FROM e",
@@ -119,19 +139,17 @@ fn test_window_decodes_no_column_of_a_sealed_table_it_does_not_name() {
     db.execute("PRAGMA GROUP_CACHE_MB = 0", ()).unwrap();
     for (sql, narrowed) in SHAPES {
         take_group_column_decodes();
-        let answer = rows(&db, sql);
+        check(&db, "sealed", (sql, narrowed));
         let decodes = take_group_column_decodes();
         assert!(!decodes.is_empty(), "{sql}: decoded no block");
         assert!(
             decodes.iter().all(|&(column, _)| column != PAYLOAD),
             "{sql}: decoded e.payload: {decodes:?}"
         );
-        assert!(!answer.is_empty(), "{sql}: no row");
-        assert_eq!(answer, rows(&db, narrowed), "{sql}");
     }
     take_group_column_decodes();
     let sql = "SELECT LAG(payload) OVER (ORDER BY id) FROM e";
-    assert_eq!(rows(&db, sql).len(), 2_000);
+    assert_eq!(answer(&db, sql).unwrap().len(), 2_001);
     assert!(
         take_group_column_decodes()
             .iter()
@@ -160,9 +178,7 @@ fn test_window_over_sealed_and_hot_rows_answers_as_over_its_columns() {
     db.execute("UPDATE e SET ts = 5000, note = 'n3' WHERE id = 3", ())
         .unwrap();
     db.execute("DELETE FROM e WHERE id = 10", ()).unwrap();
-    for (sql, narrowed) in SHAPES {
-        let answer = rows(&db, sql);
-        assert!(!answer.is_empty(), "{sql}: no row");
-        assert_eq!(answer, rows(&db, narrowed), "{sql}");
+    for shape in SHAPES {
+        check(&db, "sealed and hot", shape);
     }
 }
