@@ -134,6 +134,26 @@ impl Executor {
                 }
             }
         }
+        // A key reads a select alias before a column of its name, so no
+        // item may give a column's name to anything but that column
+        let named_column = |expr: &Expression| match expr {
+            Expression::Identifier(id) => Some(id.value_lower.clone()),
+            Expression::QualifiedIdentifier(q) if own(&q.qualifier) => {
+                Some(q.name.value_lower.clone())
+            }
+            _ => None,
+        };
+        for item in &columns {
+            let (name, read) = match item {
+                Expression::Aliased(aliased) => {
+                    (aliased.alias.value_lower.clone(), &*aliased.expression)
+                }
+                other => (item_name(other).to_lowercase().into(), other),
+            };
+            if schema.has_column(&name) && named_column(read).as_ref() != Some(&name) {
+                return None;
+            }
+        }
         let outer_where = match stmt.where_clause.as_deref() {
             Some(condition) if !cannot_fail(condition) => return None,
             Some(condition) => Some(read.map(condition)?),

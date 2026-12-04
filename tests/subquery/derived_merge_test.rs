@@ -43,7 +43,13 @@ const MERGED: [&str; 8] = [
 
 /// Statements whose subquery runs on its own: what it gives or how the
 /// statement reads it could differ from the table's read
-const KEPT: [&str; 8] = [
+const KEPT: [&str; 12] = [
+    // An item named as another column of the table, which a key reads
+    // before the column
+    "SELECT v, id FROM (SELECT v AS id, id AS v FROM ev) q WHERE id > 1 ORDER BY id, v",
+    "SELECT id, v FROM (SELECT v AS id, id AS v, k AS j FROM ev) q ORDER BY v DESC, id",
+    "SELECT DISTINCT ON (id) id, v FROM (SELECT v AS id, id AS v FROM ev) q ORDER BY id, v",
+    "SELECT k, COUNT(*) AS v FROM (SELECT k, v FROM ev) q GROUP BY k ORDER BY v, k",
     "SELECT SUM(c) FROM (SELECT v AS c FROM ev ORDER BY id LIMIT 10) q",
     "SELECT COUNT(*) FROM (SELECT v AS c FROM ev WHERE v <> 0) q WHERE 60 / c > 1",
     "SELECT SUM(c) FROM (SELECT v + 1 AS c FROM ev) q",

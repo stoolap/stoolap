@@ -438,7 +438,7 @@ Limit 2
           SeqScan products
 ```
 
-A derived table directly in a SELECT's FROM whose query reads one table, selects only its columns, each under one name, and has at most a WHERE without a subquery, is read as that table: its WHERE and the statement's are both asked of the table's rows, so the statement takes the paths, indexes and aggregates it takes over the table. The statement must hold no subquery, window function or CTE, and its WHERE only comparisons, `IS` tests, `IN` lists and `BETWEEN`s of columns, literals and parameters, joined by `AND`, `OR` and `NOT`, which give no error on any row. Its answer, its column names and its errors are the ones the derived table gives:
+A derived table directly in a SELECT's FROM whose query reads one table, selects only its columns, each under one name, and has at most a WHERE without a subquery, is read as that table: its WHERE and the statement's are both asked of the table's rows, so the statement takes the paths, indexes and aggregates it takes over the table. The statement must hold no subquery, window function or CTE, no item of the statement may carry the name of another of the table's columns, as `SELECT v AS id, id AS v` does, and its WHERE only comparisons, `IS` tests, `IN` lists and `BETWEEN`s of columns, literals and parameters, joined by `AND`, `OR` and `NOT`, which give no error on any row. Its answer, its column names and its errors are the ones the derived table gives:
 
 ```sql
 EXPLAIN SELECT name FROM (SELECT id, name, value FROM products) p WHERE value > 15 ORDER BY name LIMIT 2;
