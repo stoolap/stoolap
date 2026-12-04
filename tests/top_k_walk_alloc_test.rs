@@ -141,6 +141,18 @@ fn a_read_the_walk_cannot_take_plans_no_walk() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
     setup(&db, true);
+    // A primary key range beside `e`'s hot rows, which the hot rows' index
+    // cannot walk; before the checkpoint below seals them
+    let range = |outer: usize| {
+        per_run(
+            &db,
+            &format!(
+                "SELECT q.id, (SELECT t.v FROM e t WHERE t.id >= q.id * 100 \
+                 AND t.id <= q.id * 100 + 50 ORDER BY t.id DESC LIMIT 1) FROM q WHERE q.id <= {outer}"
+            ),
+        )
+    };
+    let range = (range(20) - range(10)) / 10;
     for sql in [
         "CREATE TABLE f (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, x FLOAT NOT NULL)",
         "CREATE INDEX f_kx ON f (k, x)",
@@ -161,17 +173,6 @@ fn a_read_the_walk_cannot_take_plans_no_walk() {
     };
     let float = (per_run(&db, &sql("f", "x", 20)) - per_run(&db, &sql("f", "x", 10))) / 10;
     let float_statement = per_run(&db, &statement("f", "x"));
-    // A primary key range beside hot rows, which the hot rows' index cannot walk
-    let range = |outer: usize| {
-        per_run(
-            &db,
-            &format!(
-                "SELECT q.id, (SELECT t.v FROM e t WHERE t.id >= q.id * 100 \
-                 AND t.id <= q.id * 100 + 50 ORDER BY t.id DESC LIMIT 1) FROM q WHERE q.id <= {outer}"
-            ),
-        )
-    };
-    let range = (range(20) - range(10)) / 10;
 
     let mut tx = db.begin().unwrap();
     tx.execute("DELETE FROM e WHERE id = 1", ()).unwrap();
@@ -199,7 +200,7 @@ fn a_read_the_walk_cannot_take_plans_no_walk() {
     // FLOAT key's statement and one to the statement after a write;
     // collecting the WHERE's comparisons before the decline, three to each
     // primary key range's call
-    let bounds = [125, 159, 51, 31, 47];
+    let bounds = [125, 159, 83, 31, 47];
     assert!(
         counts
             .iter()
