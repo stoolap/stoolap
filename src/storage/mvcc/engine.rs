@@ -10928,11 +10928,11 @@ impl MVCCEngine {
         Ok(rows)
     }
 
-    /// The rows of a table without sealed rows holding `value` at `column`
-    /// by the column's own index, or, `INSTEAD`, a key of the `instead`
-    /// keys, each taken by its position when asked, whose index holds fewer
-    /// ids, the fewest, in the latest committed state of one quiet publish
-    /// epoch, in row id order; None when the table has sealed rows, more than
+    /// The rows holding `value` at `column` by the column's own index, or,
+    /// `INSTEAD`, a key of the `instead` keys, each taken by its position
+    /// when asked, whose index holds fewer ids, the fewest, in the latest
+    /// committed state of one quiet publish epoch, in row id order; None
+    /// when the table has sealed rows and `INSTEAD`, more than
     /// `cap` rows may hold every key, an index cannot answer or the table
     /// publishes or seals meanwhile
     pub(crate) fn fetch_latest_equal_in<const INSTEAD: bool>(
@@ -10970,7 +10970,10 @@ impl MVCCEngine {
             Some(mgr) => {
                 let generation = mgr.settled_seal_generation();
                 if mgr.has_segments() {
-                    return Ok(None);
+                    if INSTEAD {
+                        return Ok(None);
+                    }
+                    return self.fetch_sealed_equal(table_name, store, (column, value), cap, token);
                 }
                 Some(generation)
             }
@@ -11013,6 +11016,71 @@ impl MVCCEngine {
         if rows.len() < ids.len()
             || store.publish_epoch_if_quiet() != Some(epoch)
             || mgr.map(|mgr| mgr.seal_generation()) != generation
+        {
+            return Ok(None);
+        }
+        store.check_token(token)?;
+        Ok(Some(rows))
+    }
+
+    /// [`Self::fetch_latest_equal_in`]'s read of a table with sealed rows:
+    /// the ids the volumes' side files and the hot index hold for `value`,
+    /// each row read as it is now. A volume keeps an updated row's old copy
+    /// until compaction, so a row may no longer hold `value`: the caller
+    /// asks each row the whole WHERE. None when the probe declines or more
+    /// than `cap` ids hold the key, or the table publishes, or is renamed,
+    /// meanwhile
+    #[cold]
+    #[inline(never)]
+    fn fetch_sealed_equal(
+        &self,
+        table_name: &str,
+        store: &Arc<VersionStore>,
+        (column, value): (usize, &Value),
+        cap: usize,
+        token: crate::storage::mvcc::version_store::LayoutToken,
+    ) -> Result<Option<crate::core::RowVec>> {
+        use crate::storage::traits::{CappedEqual, ProbeScratch};
+        let Some(epoch) = store.publish_epoch_if_quiet() else {
+            return Ok(None);
+        };
+        let schema = store.schema();
+        let Some(name) = schema.columns.get(column).map(|c| c.name.as_str()) else {
+            return Ok(None);
+        };
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::before_index_get_sealed_table();
+        // A latest committed handle: the probe declines under a snapshot
+        let table = self.operations().get_table_for_transaction(
+            INVALID_TRANSACTION_ID + 1,
+            table_name,
+            None,
+            None,
+            TableUse::Read,
+        )?;
+        let mut ids = Vec::new();
+        let found = table.equality_candidates_in(
+            &[name],
+            std::slice::from_ref(value),
+            cap,
+            &mut ids,
+            &mut ProbeScratch::default(),
+        )?;
+        if found != Some(CappedEqual::Copied) {
+            return Ok(None);
+        }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::index_get_ids_taken();
+        let all = crate::storage::expression::ConstBoolExpr::true_expr();
+        let mut rows = crate::core::RowVec::with_capacity(ids.len());
+        let none = crate::common::deadline::Deadline::NONE;
+        table.fetch_rows_by_ids_into(&ids, &all, &mut rows, none)?;
+        // The handle was found by name: the table under it must still be
+        // the store the plan holds
+        if store.publish_epoch_if_quiet() != Some(epoch)
+            || !self
+                .get_version_store(table_name)
+                .is_ok_and(|named| Arc::ptr_eq(&named, store))
         {
             return Ok(None);
         }
