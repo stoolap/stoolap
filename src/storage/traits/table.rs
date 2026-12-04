@@ -112,6 +112,17 @@ pub(crate) fn active_ids_excluding<T: Table + ?Sized>(
         .collect())
 }
 
+/// The write conflict at `row_id` of `table`, a row a statement met by its
+/// key that is gone or changed when the statement reads it
+pub(crate) fn row_changed_unseen(table: &str, row_id: i64) -> Error {
+    Error::write_conflict(
+        table,
+        Some(row_id),
+        None,
+        format!("row {row_id} of table '{table}' was changed by another transaction while the statement read it"),
+    )
+}
+
 /// `Table::count_equal_candidates` by reading each row and checking its key
 pub(crate) fn count_equal_by_reading<T: Table + ?Sized>(
     table: &T,
@@ -1137,6 +1148,13 @@ pub trait Table: Send + Sync {
         _row_values: &[Value],
     ) -> Result<Option<i64>> {
         Ok(None)
+    }
+
+    /// The write conflict at `row_id`, a key an index holds for a row this
+    /// statement cannot see: another transaction's open write, as its holder
+    /// when the table knows it, or a row gone since
+    fn unseen_row_conflict(&self, row_id: i64) -> Error {
+        row_changed_unseen(&self.schema().table_name_lower, row_id)
     }
 
     /// Iterate unique non-PK indexes by reference, avoiding per-call String allocations.

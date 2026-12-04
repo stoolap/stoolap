@@ -114,7 +114,12 @@ pub(crate) fn answer_parameter(slot: usize) -> Expression {
 /// When `conflict_target` is empty (MySQL ON DUPLICATE KEY UPDATE style),
 /// all conflicts match. When specified (PostgreSQL ON CONFLICT (cols) style),
 /// only violations on matching columns are handled.
-fn conflict_matches_target(conflict_target: &[Identifier], schema: &Schema, error: &Error) -> bool {
+fn conflict_matches_target(
+    conflict_target: &[Identifier],
+    table: &dyn Table,
+    error: &Error,
+) -> bool {
+    let schema = table.schema();
     // Empty target = match all conflicts (MySQL semantics)
     if conflict_target.is_empty() {
         return true;
@@ -137,13 +142,22 @@ fn conflict_matches_target(conflict_target: &[Identifier], schema: &Schema, erro
                 .collect();
             target_set == pk_cols
         }
-        Error::UniqueConstraint { column, .. } => {
-            // `column` is comma-separated (e.g. "a" or "a, b"), each as the index spells it
-            let violated = || column.split(", ").map(str::trim);
-            violated().all(|v| target_set.iter().any(|t| eq_names(v, t)))
+        Error::UniqueConstraint { index, column, .. } => {
+            // The index's own columns; its name spelled in the error is
+            // read only for an index this table does not hold
+            let violated: SmallVec<[&str; 4]> = match table.get_index(index) {
+                Some(found) => (found.column_ids().iter())
+                    .filter_map(|&at| schema.columns.get(at as usize))
+                    .map(|c| c.name.as_str())
+                    .collect(),
+                None => column.split(", ").map(str::trim).collect(),
+            };
+            violated
+                .iter()
+                .all(|v| target_set.iter().any(|t| eq_names(v, t)))
                 && target_set
                     .iter()
-                    .all(|t| violated().any(|v| eq_names(v, t)))
+                    .all(|t| violated.iter().any(|v| eq_names(v, t)))
         }
         _ => false,
     }
@@ -1210,7 +1224,6 @@ impl Executor {
                 }
 
                 if stmt.do_nothing {
-                    let schema_ref = select_schema.as_ref().unwrap();
                     // ON CONFLICT DO NOTHING — silently skip duplicates
                     let insert_result: Result<Option<Row>> = if has_returning {
                         inserted(&mut *table, row, widened).map(Some)
@@ -1226,7 +1239,7 @@ impl Executor {
                         }
                         Err(e @ Error::PrimaryKeyConstraint { .. })
                         | Err(e @ Error::UniqueConstraint { .. }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, schema_ref, &e) {
+                            if !conflict_matches_target(&stmt.conflict_target, &*table, &e) {
                                 return Err(e);
                             }
                             // DO NOTHING: conflict skipped, no RETURNING row
@@ -1253,7 +1266,7 @@ impl Executor {
                             rows_affected += 1;
                         }
                         Err(ref e @ Error::PrimaryKeyConstraint { row_id }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, schema_ref, e) {
+                            if !conflict_matches_target(&stmt.conflict_target, &*table, e) {
                                 return Err(Error::PrimaryKeyConstraint { row_id });
                             }
                             match self.apply_on_duplicate_update(
@@ -1282,7 +1295,7 @@ impl Executor {
                             }
                         }
                         Err(mut e @ Error::UniqueConstraint { .. }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, schema_ref, &e) {
+                            if !conflict_matches_target(&stmt.conflict_target, &*table, &e) {
                                 return Err(e);
                             }
                             let Error::UniqueConstraint {
@@ -1312,7 +1325,7 @@ impl Executor {
                                         schema_ref,
                                         row_id,
                                         affected.as_mut(),
-                                        Some(column),
+                                        Some((&**index, &**column)),
                                         row_values,
                                         stmt,
                                         &mut insert_plan,
@@ -1392,11 +1405,7 @@ impl Executor {
                         if stmt.on_duplicate
                             && ctx.query_depth == 0
                             && e.is_pk_or_unique_violation()
-                            && conflict_matches_target(
-                                &stmt.conflict_target,
-                                table.schema(),
-                                &e,
-                            ) =>
+                            && conflict_matches_target(&stmt.conflict_target, &*table, &e) =>
                     {
                         // A concurrent INSERT committed a key the target names
                         // first, and the commit took back every row: the
@@ -1517,7 +1526,7 @@ impl Executor {
                         }
                         Err(e @ Error::PrimaryKeyConstraint { .. })
                         | Err(e @ Error::UniqueConstraint { .. }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, &schema, &e) {
+                            if !conflict_matches_target(&stmt.conflict_target, &*table, &e) {
                                 return Err(e);
                             }
                             // DO NOTHING: conflict skipped, no RETURNING row
@@ -1542,7 +1551,7 @@ impl Executor {
                             rows_affected += 1;
                         }
                         Err(ref e @ Error::PrimaryKeyConstraint { row_id }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, &schema, e) {
+                            if !conflict_matches_target(&stmt.conflict_target, &*table, e) {
                                 return Err(Error::PrimaryKeyConstraint { row_id });
                             }
                             match self.apply_on_duplicate_update(
@@ -1571,7 +1580,7 @@ impl Executor {
                             }
                         }
                         Err(mut e @ Error::UniqueConstraint { .. }) => {
-                            if !conflict_matches_target(&stmt.conflict_target, &schema, &e) {
+                            if !conflict_matches_target(&stmt.conflict_target, &*table, &e) {
                                 return Err(e);
                             }
                             let Error::UniqueConstraint {
@@ -1602,7 +1611,7 @@ impl Executor {
                                         &schema,
                                         row_id,
                                         affected.as_mut(),
-                                        Some(column),
+                                        Some((&**index, &**column)),
                                         &row_values,
                                         stmt,
                                         &mut insert_plan,
@@ -1759,7 +1768,7 @@ impl Executor {
                     if stmt.on_duplicate
                         && ctx.query_depth == 0
                         && e.is_pk_or_unique_violation()
-                        && conflict_matches_target(&stmt.conflict_target, table.schema(), &e) =>
+                        && conflict_matches_target(&stmt.conflict_target, &*table, &e) =>
                 {
                     // As above: the statement runs once more over the key
                     drop(returning_result);
@@ -3700,7 +3709,7 @@ impl Executor {
         schema: &crate::core::Schema,
         row_id: i64,
         affected: Option<&mut I64Set>,
-        conflict_column: Option<&str>,
+        conflict_key: Option<(&str, &str)>,
         insert_values: &[Value],
         stmt: &InsertStatement,
         insert_plan: &mut InsertPlan<'_>,
@@ -3731,7 +3740,7 @@ impl Executor {
                 ComparisonExpr::new(pk_name, crate::core::Operator::Eq, Value::Integer(row_id));
             expr.prepare_for_schema(schema);
             Some(Box::new(expr))
-        } else if let Some(conflict_cols) = conflict_column {
+        } else if let Some((_, conflict_cols)) = conflict_key {
             // No PK — target by the unique constraint columns that caused the conflict
             use crate::storage::expression::AndExpr;
             let col_names: Vec<&str> = conflict_cols.split(", ").collect();
@@ -3810,9 +3819,20 @@ impl Executor {
 
         // Whether the update met the row, whatever its WHERE said
         let mut met = false;
+        // The unique index the conflict was met on: the row updated still holds its key
+        let key_index = conflict_key.and_then(|(index, _)| table.get_index(index));
         // Create a setter function that applies the ON DUPLICATE KEY UPDATE
         let mut setter = |id: i64, row: Row| -> Result<(Row, bool)> {
             met = true;
+            if let Some(index) = &key_index
+                && !(index.column_ids().iter())
+                    .all(|&at| row.get(at as usize) == insert_values.get(at as usize))
+            {
+                return Err(crate::storage::traits::table::row_changed_unseen(
+                    &schema.table_name_lower,
+                    id,
+                ));
+            }
             let mut row = match effective.widens {
                 true => super::prepared_select::widened(row, id),
                 false => row,
@@ -3934,17 +3954,7 @@ impl Executor {
         // The key belongs to a row the statement cannot see: another
         // transaction's, still open, or gone since; either way not updated here
         if row_id != i64::MIN && !met {
-            let name = &schema.table_name_lower;
-            let store = self.engine.get_version_store(name)?;
-            return Err(match store.check_new_keys(&[row_id], table.txn_id()) {
-                Err(conflict @ Error::WriteConflict { .. }) => conflict,
-                _ => Error::write_conflict(
-                    name,
-                    Some(row_id),
-                    None,
-                    format!("row {row_id} of table '{name}' was changed by another transaction while the statement read it"),
-                ),
-            });
+            return Err(table.unseen_row_conflict(row_id));
         }
         if let (Some(rows), true) = (affected, updated > 0) {
             rows.insert(row_id);

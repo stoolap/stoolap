@@ -8842,6 +8842,10 @@ impl Table for SegmentedTable {
         self.hot.get_index(name)
     }
 
+    fn unseen_row_conflict(&self, row_id: i64) -> crate::core::Error {
+        self.hot.unseen_row_conflict(row_id)
+    }
+
     fn for_each_unique_non_pk_index(
         &self,
         f: &mut dyn FnMut(&dyn Index) -> Result<()>,

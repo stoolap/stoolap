@@ -6352,7 +6352,7 @@ impl VersionStore {
 
     /// The table's name as its schema has it now: a rename moves the store
     /// under the new name and changes the schema, not `table_name`
-    fn name_now(&self) -> String {
+    pub(crate) fn name_now(&self) -> String {
         self.schema().table_name_lower.clone()
     }
 
@@ -9056,7 +9056,10 @@ impl TransactionVersionStore {
                 }
             }
             _ => {
-                for entry in index.find(values)? {
+                let entries = index.find(values)?;
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::unique_index_found();
+                for entry in entries {
                     if entry.row_id != except && holds(entry.row_id) {
                         return Ok(Some(entry.row_id));
                     }
