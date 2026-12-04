@@ -278,3 +278,28 @@ fn a_distinct_of_columns_groups_and_reads_a_transaction_s_own_writes() {
     assert_eq!(distinct_paths_taken(), ["grouped"]);
     tx.rollback().unwrap();
 }
+
+#[test]
+fn a_distinct_with_a_limit_and_no_order_by_stops_its_read_instead_of_grouping() {
+    let db = open(
+        Database::open("memory://distinct_path_limit_no_order").unwrap(),
+        false,
+    );
+    for sql in [
+        "SELECT DISTINCT g, s FROM t LIMIT 2",
+        "SELECT DISTINCT g, s FROM t WHERE id > 1 LIMIT 2 OFFSET 1",
+    ] {
+        let plan: Vec<String> = db
+            .query(&format!("EXPLAIN {sql}"), ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<String>(0).unwrap())
+            .collect();
+        assert!(
+            plan.iter().any(|line| line.trim() == "Distinct"),
+            "{sql}: {plan:?}"
+        );
+        let (answer, taken) = run(&db, sql);
+        assert_eq!(answer.unwrap().1.len(), 2, "{sql}");
+        assert!(!taken.contains(&"grouped"), "{sql}: took {taken:?}");
+    }
+}

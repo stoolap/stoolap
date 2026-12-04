@@ -982,10 +982,12 @@ pub(crate) fn prepared_branch(
 
 /// `stmt`, a SELECT DISTINCT of columns of `schema`, as the GROUP BY of
 /// them, which gives the same rows and every grouped read; None for any
-/// other statement and for one column read without a WHERE, which the
-/// column's distinct values answer
+/// other statement, for one column read without a WHERE, which the
+/// column's distinct values answer, and for a LIMIT without an ORDER BY,
+/// whose rows stop the read once enough are new
 fn distinct_as_grouping(stmt: &SelectStatement, schema: &Schema) -> Option<SelectStatement> {
     if !stmt.distinct
+        || stmt.limit.is_some() && stmt.order_by.is_empty()
         || !stmt.distinct_on.is_empty()
         || !stmt.set_operations.is_empty()
         || !stmt.group_by.columns.is_empty()
