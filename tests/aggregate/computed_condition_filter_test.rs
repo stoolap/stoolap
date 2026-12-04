@@ -410,3 +410,103 @@ fn explain_shows_the_whole_where_on_the_table_s_read() {
         assert!(plan.iter().any(|l| l.trim() == line), "{sql}: {plan:#?}");
     }
 }
+
+const ERRORS: oracle::Answers = answers!("computed_condition_filter_errors");
+
+/// Rows whose `c * a > 0` overflows, with the operands its error names,
+/// and a row whose SUM(v * 2) overflows
+const WHERE_MAX_2: &str = "0, 2, 9223372036854775807, 0";
+const WHERE_3_MAX: &str = "0, 9223372036854775807, 3, 0";
+const SUM_MAX: &str = "0, 1, 1, 9223372036854775807";
+
+/// 30,000 rows from `first` with a = c = v = 1, but for the row in their
+/// middle, which takes `a` and `c`
+fn batch_of(first: i64, a: &str, c: &str) -> String {
+    let middle = first + 15_000;
+    format!(
+        "SELECT value, 0, CASE value WHEN {middle} THEN {a} ELSE 1 END, \
+         CASE value WHEN {middle} THEN {c} ELSE 1 END, 1 \
+         FROM generate_series({first}, {})",
+        first + 29_999
+    )
+}
+
+/// The statement fails with the error its own read meets first: the oldest
+/// volume's rows, the newer volumes', then the hot rows, whichever of the
+/// WHERE and the calls raises it, serial and parallel alike
+#[test]
+fn a_failing_row_fails_the_statement_with_the_error_its_read_meets_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let max = "9223372036854775807";
+    // Each context's INSERT sources, a checkpoint after each but the last
+    let contexts: [(&str, Vec<String>); 5] = [
+        (
+            "sealed where, hot sum",
+            vec![
+                format!("VALUES (1, {WHERE_MAX_2})"),
+                format!("VALUES (2, {SUM_MAX})"),
+            ],
+        ),
+        (
+            "sealed sum, hot where",
+            vec![
+                format!("VALUES (1, {SUM_MAX})"),
+                format!("VALUES (2, {WHERE_MAX_2})"),
+            ],
+        ),
+        (
+            "sealed where, hot where of a lower id",
+            vec![
+                format!("VALUES (2, {WHERE_MAX_2})"),
+                format!("VALUES (1, {WHERE_3_MAX})"),
+            ],
+        ),
+        (
+            "two volumes",
+            vec![
+                format!("VALUES (1, {WHERE_MAX_2})"),
+                format!("VALUES (2, {WHERE_3_MAX})"),
+                String::new(),
+            ],
+        ),
+        (
+            "four volumes",
+            vec![
+                batch_of(1, "2", max),
+                batch_of(30_001, "1", "1"),
+                batch_of(60_001, "1", "1"),
+                batch_of(90_001, max, "3"),
+                String::new(),
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (n, (context, batches)) in contexts.iter().enumerate() {
+        let db = file(&dir, &format!("errors{n}"));
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, a INTEGER, c INTEGER, v INTEGER)",
+            (),
+        )
+        .unwrap();
+        for (i, batch) in batches.iter().enumerate() {
+            if !batch.is_empty() {
+                db.execute(&format!("INSERT INTO t {batch}"), ()).unwrap();
+            }
+            if i + 1 < batches.len() {
+                db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+            }
+        }
+        for sql in [
+            "SELECT SUM(v * 2) FROM t WHERE c * a > 0",
+            "SELECT k, SUM(v * 2) FROM t WHERE c * a > 0 GROUP BY k",
+        ] {
+            let (got, _) = run(&db, sql);
+            let confirm = || run(&db, &sql.replace("c * a", "COALESCE(c, c) * a")).0;
+            let key = format!("{context}: {sql}");
+            if let Some(error) = oracle::check_confirmed(&ERRORS, &key, &got, confirm) {
+                wrong.push(error);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

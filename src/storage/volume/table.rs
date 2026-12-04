@@ -9380,7 +9380,13 @@ impl Table for SegmentedTable {
             // access rule picks for it, as the statement's scan would
             let plan = filter.and_then(|filter| self.hot.index_plan(filter));
             let access = plan.as_ref().map_or(ScanAccess::Seq, ScanAccess::Index);
-            let hot_rows = self.hot.collect_access_rows(access, filter, deadline)?;
+            // The statement's read raises the first error of the volumes,
+            // oldest first, then of the hot rows: a computed condition's
+            // error leaves the statement to that read
+            let hot_rows = match self.hot.collect_access_rows(access, filter, deadline) {
+                Err(_) if !computed.is_empty() => return Ok(Some(None)),
+                hot_rows => hot_rows?,
+            };
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::hot_and_cold_reads_split();
             let mut hot_skip: KeySet<i64> =
@@ -9431,9 +9437,10 @@ impl Table for SegmentedTable {
             if !fed {
                 return Ok(Some(None));
             }
-            // A hot row's expression failed: the volumes are not read
+            // A hot row's expression failed: the volumes are not read, and
+            // with a computed condition one of theirs may fail first
             if groups.has_failed() {
-                return Ok(Some(Some(groups)));
+                return Ok(Some(computed.is_empty().then_some(groups)));
             }
 
             // --- Cold volumes (THE FAST PATH) ------------------------------------
@@ -10378,6 +10385,10 @@ impl Table for SegmentedTable {
                 }
             }
 
+            // The volumes' first error need not be the oldest volume's
+            if failed.load(std::sync::atomic::Ordering::Relaxed) && !computed.is_empty() {
+                return Ok(Some(None));
+            }
             self.check_cold()?;
             // A run whose last charge read no clock is checked once more
             deadline.check()?;

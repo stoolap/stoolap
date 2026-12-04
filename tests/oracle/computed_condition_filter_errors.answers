@@ -1,0 +1,10 @@
+1	e274c3850940a90e	four volumes: SELECT SUM(v * 2) FROM t WHERE c * a > 0
+1	e274c3850940a90e	four volumes: SELECT k, SUM(v * 2) FROM t WHERE c * a > 0 GROUP BY k
+1	ef0389e04cd41ce7	sealed sum, hot where: SELECT SUM(v * 2) FROM t WHERE c * a > 0
+1	ef0389e04cd41ce7	sealed sum, hot where: SELECT k, SUM(v * 2) FROM t WHERE c * a > 0 GROUP BY k
+1	e274c3850940a90e	sealed where, hot sum: SELECT SUM(v * 2) FROM t WHERE c * a > 0
+1	e274c3850940a90e	sealed where, hot sum: SELECT k, SUM(v * 2) FROM t WHERE c * a > 0 GROUP BY k
+1	e274c3850940a90e	sealed where, hot where of a lower id: SELECT SUM(v * 2) FROM t WHERE c * a > 0
+1	e274c3850940a90e	sealed where, hot where of a lower id: SELECT k, SUM(v * 2) FROM t WHERE c * a > 0 GROUP BY k
+1	e274c3850940a90e	two volumes: SELECT SUM(v * 2) FROM t WHERE c * a > 0
+1	e274c3850940a90e	two volumes: SELECT k, SUM(v * 2) FROM t WHERE c * a > 0 GROUP BY k
