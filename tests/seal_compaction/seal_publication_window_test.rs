@@ -273,6 +273,7 @@ fn top_k_inside_a_seal_keeps_a_cold_row_updated_before_it() {
         let rows = table
             .scan_top_k(
                 None,
+                false,
                 None,
                 "v",
                 true,

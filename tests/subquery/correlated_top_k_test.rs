@@ -152,15 +152,29 @@ fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
     // The index walks a FLOAT column, whose NaN its key order does not place
     let by_float = "SELECT q.k, (SELECT e.id FROM ef e WHERE e.k = q.k ORDER BY e.v DESC LIMIT 1) \
                     FROM keys q ORDER BY q.id";
+    // A primary key range, whose index has no ordered walk
+    let by_range = "SELECT q.k, (SELECT e.id FROM ek e WHERE e.id >= q.id * 300 \
+                    AND e.id <= q.id * 300 + 400 ORDER BY e.id DESC LIMIT 1) FROM keys q ORDER BY q.id";
     // A NULL key the index cannot walk
     let by_null = "SELECT q.k, (SELECT e.v FROM ev e WHERE e.k = q.k ORDER BY e.ts DESC LIMIT 1) \
                    FROM keys q WHERE q.k IS NULL";
     let mut tx = db.begin().unwrap();
-    assert!(took_top_k(&mut tx, TOP), "{TOP}");
-    assert!(!took_top_k(&mut tx, by_k), "{by_k}");
-    assert!(!took_top_k(&mut tx, by_float), "{by_float}");
-    assert!(!took_top_k(&mut tx, by_null), "{by_null}");
+    let mut wrong = Vec::new();
+    for (sql, expected) in [
+        (TOP, true),
+        (by_k, false),
+        (by_float, false),
+        (by_null, false),
+        (by_range, false),
+    ] {
+        if took_top_k(&mut tx, sql) != expected {
+            wrong.push(format!("{sql}: top-k read {}", !expected));
+        }
+    }
     tx.execute("DELETE FROM ev WHERE id = 3", ()).unwrap();
-    assert!(!took_top_k(&mut tx, TOP), "{TOP} after a write");
+    if took_top_k(&mut tx, TOP) {
+        wrong.push(format!("{TOP} after a write: top-k read"));
+    }
     tx.rollback().unwrap();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

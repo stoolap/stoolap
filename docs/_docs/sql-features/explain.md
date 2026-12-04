@@ -825,7 +825,7 @@ Subqueries:
 | the count the index on k holds, else a scan | A `COUNT(*)` of one equality is counted from the index where it answers for the call |
 | the row its key names | The equality on the primary key reads that one row |
 | its pushed conditions, a scan | The rows the conditions the scan takes pass, or every row |
-| its pushed conditions, the first rows by ts where the table reads them in that order | A subquery whose WHERE the scan takes whole, ordered by the one column `ts` with a `LIMIT`, such as `(SELECT v FROM e WHERE e.k = q.k ORDER BY e.ts DESC LIMIT 1)`: each call reads only the rows its `LIMIT` and `OFFSET` keep, by the table's top-k read the same statement with the value written in takes (`TopK`); where the table cannot read them in that order (no index on the WHERE's equality columns followed by `ts`, a FLOAT column, or rows the transaction wrote to the table), the rows the conditions pass |
+| its pushed conditions, the first rows by ts where the table reads them in that order | A subquery whose WHERE the scan takes whole, ordered by the one column `ts` with a `LIMIT`, such as `(SELECT v FROM e WHERE e.k = q.k ORDER BY e.ts DESC LIMIT 1)`: each call reads only the rows its `LIMIT` and `OFFSET` keep, by the table's top-k read the same statement with the value written in takes (`TopK`); where the table cannot walk its unsealed rows in that order by an index (none on the WHERE's equality columns followed by `ts`, a primary key range, a FLOAT column, a NULL key, or rows the transaction wrote to the table), the rows the conditions pass |
 
 ### Comparing Estimated vs Actual
 

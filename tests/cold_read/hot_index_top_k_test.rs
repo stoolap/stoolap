@@ -560,6 +560,7 @@ fn test_first_seal_during_the_hot_top_k_keeps_the_series() {
     let answer = table
         .scan_top_k(
             walk.as_ref(),
+            false,
             Some(&expr),
             "t",
             false,

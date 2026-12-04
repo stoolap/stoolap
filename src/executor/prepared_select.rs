@@ -15943,6 +15943,7 @@ impl<'a> PreparedRunner<'a> {
         };
         let rows = table.scan_top_k(
             Some(&walk),
+            true,
             Some(expr),
             &read.name,
             *ascending,
@@ -16521,6 +16522,7 @@ impl<'a> PreparedRunner<'a> {
             .and_then(|expr| table.top_k_walk(expr, column));
         let rows = table.scan_top_k(
             walk.as_ref(),
+            false,
             storage_expr.as_deref(),
             column,
             ascending,

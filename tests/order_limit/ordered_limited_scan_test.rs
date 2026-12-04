@@ -600,6 +600,7 @@ fn test_top_k_reports_a_block_it_cannot_decode_instead_of_an_empty_answer() {
     let walk = table.top_k_walk(&filter, "t");
     let result = table.scan_top_k(
         walk.as_ref(),
+        false,
         Some(&filter),
         "t",
         false,

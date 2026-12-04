@@ -1,0 +1,132 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A top-k read through an index walk, a correlated call's or a
+//! statement's, costs a bounded number of allocations per call, counted
+//! on the query's thread over prepared runs
+
+// The jemalloc feature, on by default, sets the library's own global allocator
+#![cfg(not(feature = "jemalloc"))]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use stoolap::Database;
+
+struct ThreadCounting;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for ThreadCounting {
+    // SAFETY: forwards to the system allocator; the counter is a const
+    // thread-local Cell, which never allocates
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.with(|a| a.set(a.get() + 1));
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCATIONS.with(|a| a.set(a.get() + 1));
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: ThreadCounting = ThreadCounting;
+
+const RUNS: usize = 20;
+
+/// The allocations of one run of `sql`, prepared, after a first run
+fn per_run(db: &Database, sql: &str) -> usize {
+    let statement = db.prepare(sql).unwrap();
+    let run = || {
+        for row in statement.query(()).unwrap() {
+            row.unwrap();
+        }
+    };
+    run();
+    let before = ALLOCATIONS.with(Cell::get);
+    for _ in 0..RUNS {
+        run();
+    }
+    (ALLOCATIONS.with(Cell::get) - before) / RUNS
+}
+
+fn setup(db: &Database, sealed: bool) {
+    for sql in [
+        "CREATE TABLE e (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, ts INTEGER NOT NULL, \
+         v INTEGER NOT NULL, UNIQUE (k, ts))",
+        "INSERT INTO e SELECT value, value % 50, value, value % 97 FROM generate_series(0, 4999)",
+        "CREATE TABLE q (id INTEGER PRIMARY KEY, k INTEGER NOT NULL)",
+        "INSERT INTO q SELECT value, value FROM generate_series(1, 20)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    if sealed {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        db.execute(
+            "INSERT INTO e SELECT value, value % 50, value, value % 97 \
+             FROM generate_series(5000, 5999)",
+            (),
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(not(feature = "test-filedb"))]
+#[test]
+fn a_top_k_read_through_an_index_walk_allocates_a_bounded_count_per_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut costs = Vec::new();
+    for (layout, dsn, sealed) in [
+        ("memory", "memory://top_k_walk_alloc".to_string(), false),
+        (
+            "sealed and hot",
+            format!("file://{}", dir.path().display()),
+            true,
+        ),
+    ] {
+        let db = Database::open(&dsn).unwrap();
+        setup(&db, sealed);
+        let calls = |outer: usize| {
+            per_run(
+                &db,
+                &format!(
+                    "SELECT q.id, (SELECT e.v FROM e WHERE e.k = q.k ORDER BY e.ts DESC LIMIT 1) \
+                     FROM q WHERE q.id <= {outer}"
+                ),
+            )
+        };
+        // The calls of ten more outer rows, each its own key
+        let per_call = (calls(20) - calls(10)) / 10;
+        let statement = per_run(&db, "SELECT v FROM e WHERE k = 7 ORDER BY ts DESC LIMIT 1");
+        costs.push((layout, per_call, statement));
+    }
+    // As counted: checking the walk by resolving its keys once more before
+    // the read added two allocations to each call and statement
+    let bounds = [("memory", 9, 17), ("sealed and hot", 27, 35)];
+    assert!(
+        costs
+            .iter()
+            .zip(bounds)
+            .all(|((_, call, statement), (_, call_bound, statement_bound))| {
+                *call <= call_bound && *statement <= statement_bound
+            }),
+        "(layout, allocations per call, per statement): {costs:?}, bounds {bounds:?}"
+    );
+}

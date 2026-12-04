@@ -8193,6 +8193,7 @@ impl Table for SegmentedTable {
     fn scan_top_k(
         &self,
         walk: Option<&IndexPlan>,
+        walked_only: bool,
         where_expr: Option<&dyn Expression>,
         column_name: &str,
         ascending: bool,
@@ -8218,6 +8219,7 @@ impl Table for SegmentedTable {
             if !self.segment_mgr.is_destruction_in_progress() {
                 let answer = self.hot.scan_top_k(
                     walk,
+                    walked_only,
                     where_expr,
                     column_name,
                     ascending,
@@ -8261,6 +8263,7 @@ impl Table for SegmentedTable {
             let cut = self.read_cut();
             let hot_top = self.hot.scan_top_k(
                 walk,
+                walked_only,
                 where_expr,
                 column_name,
                 ascending,
@@ -8273,6 +8276,7 @@ impl Table for SegmentedTable {
             let sealed_copies_checked = hot_top.is_some();
             let hot_rows = match hot_top {
                 Some(rows) => rows,
+                None if walked_only => return Ok(Some(None)),
                 None => self
                     .hot
                     .collect_access_rows(ScanAccess::Seq, where_expr, deadline)?,
