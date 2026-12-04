@@ -142,7 +142,8 @@ fn storage_aggregates_hide_sealed_copies_as_the_general_read() {
     check(&db, "transaction", &mut wrong);
     db.execute("ROLLBACK", ()).unwrap();
 
-    // Another session's writes it has not committed show nothing yet
+    // Another session's writes it has not committed show nothing yet: the
+    // answers are those recorded for "sealed and hot"
     let other = db.clone();
     other.execute("BEGIN", ()).unwrap();
     for sql in [
