@@ -198,3 +198,39 @@ fn test_a_values_subquery_keyed_by_a_parameter_keeps_no_answer() {
         "{keyed} allocations with a VALUES subquery read by a parameter's key, {plain} without"
     );
 }
+
+#[test]
+fn test_a_fifth_null_unique_key_costs_a_file_table_without_volumes_only_its_hot_index() {
+    let per_row = |unique: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&format!(
+            "file://{}?checkpoint_on_close=off",
+            dir.path().display()
+        ))
+        .unwrap();
+        let columns: Vec<String> = (0..unique)
+            .map(|c| format!("u{c} INTEGER UNIQUE"))
+            .collect();
+        db.execute(
+            &format!(
+                "CREATE TABLE n (id INTEGER PRIMARY KEY AUTO_INCREMENT, {})",
+                columns.join(", ")
+            ),
+            (),
+        )
+        .unwrap();
+        let insert = db.prepare("INSERT INTO n (u0) VALUES (NULL)").unwrap();
+        insert.execute(()).unwrap();
+        let before = allocations();
+        for _ in 0..ROWS {
+            insert.execute(()).unwrap();
+        }
+        (allocations() - before) as f64 / ROWS as f64
+    };
+    let (four, five) = (per_row(4), per_row(5));
+    assert!(
+        five < four + 1.5,
+        "{five} allocations per row with five NULL unique keys, {four} with four; \
+         the fifth hot index takes one"
+    );
+}

@@ -42,7 +42,8 @@ use crate::storage::mvcc::version_store::{unique_beside_key, unique_error};
 use crate::storage::mvcc::RowVersion;
 use crate::storage::mvcc::{TransactionVersionStore, TxnTableStore, VersionStore};
 use crate::storage::traits::{
-    FoundVersions, Index, PlannedUpdate, QueryResult, ScanAccess, Scanner, Table, VersionMark,
+    FoundVersions, Index, InsertCheck, PlannedUpdate, QueryResult, ScanAccess, Scanner, Table,
+    VersionMark,
 };
 use crate::storage::volume::side_index::{resolve_all, Domain, Resolved};
 use crate::storage::MemoryResult;
@@ -2259,7 +2260,13 @@ impl MVCCTable {
     #[inline]
     fn prepare_insert(&mut self, row: &mut Row) -> Result<i64> {
         let row_id = self.admit_row(row)?;
+        self.check_new_row_keys(row, row_id)?;
+        Ok(row_id)
+    }
 
+    /// Checks the keys of a row `admit_row` admitted as `row_id`
+    #[inline]
+    fn check_new_row_keys(&self, row: &Row, row_id: i64) -> Result<()> {
         // Check if row already exists in local versions. A row this
         // transaction has deleted is gone for it, whatever the global
         // store still holds, so the key may be taken again
@@ -2285,9 +2292,7 @@ impl MVCCTable {
         }
 
         // Check unique index constraints (READ lock).
-        self.check_unique_constraints(row, row_id)?;
-
-        Ok(row_id)
+        self.check_unique_constraints(row, row_id)
     }
 
     /// The row as the table stores it, its id taken: the auto-increment id
@@ -3964,6 +3969,16 @@ impl Table for MVCCTable {
         self.admit_row(row)
     }
 
+    fn insert_checked(&mut self, mut row: Row, checked: &mut InsertCheck<'_>) -> Result<i64> {
+        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let row_id = self.admit_row(&mut row)?;
+        checked.check(&*self, &row)?;
+        self.check_new_row_keys(&row, row_id)?;
+        checked.keep(&row);
+        self.put_inserted(row_id, row)?;
+        Ok(row_id)
+    }
+
     fn publish_update(&mut self, plan: &mut PlannedUpdate) -> Result<i32> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         self.publish(plan)
@@ -5373,6 +5388,10 @@ impl Table for MVCCTable {
         (self.version_store.indexes_read())
             .values()
             .any(|entry| unique_beside_key(&*entry.index, key))
+    }
+
+    fn unique_generation(&self) -> Option<u64> {
+        Some(self.version_store.unique_generation())
     }
 
     fn acquire_upsert_lock(&self) -> Option<Box<dyn std::any::Any>> {

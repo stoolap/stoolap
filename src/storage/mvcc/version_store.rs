@@ -6387,6 +6387,11 @@ impl VersionStore {
         self.unique_generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Moved by each change of the indexes that may change the unique ones
+    pub(crate) fn unique_generation(&self) -> u64 {
+        self.unique_generation.load(Ordering::Acquire)
+    }
+
     /// Whether a unique index other than the primary key's may be in the
     /// map: a transaction tracks the keys its writes give when one is
     pub(crate) fn may_hold_unique_beside_key(&self) -> bool {

@@ -16,7 +16,7 @@
 //! kept and enforced or refused when it is declared, and an evaluation
 //! error is the statement's error on every write path
 
-use stoolap::Database;
+use stoolap::{Database, Value};
 
 fn count(db: &Database, sql: &str) -> i64 {
     db.query_one(sql, ()).unwrap()
@@ -323,6 +323,179 @@ fn table_rows(rows: stoolap::Result<stoolap::Rows>) -> Vec<String> {
                 .join("|")
         })
         .collect()
+}
+
+#[test]
+fn a_refused_row_fails_alike_whichever_layer_holds_the_key_it_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, u TEXT UNIQUE, v TEXT NOT NULL)",
+        (),
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO p VALUES (1, 'a1', 'x'), (2, 'a2', 'x'), (3, 'a3', 'x'), (4, 'a4', 'x'), (5, 'a5', 'x')",
+        (),
+    )
+    .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute(
+        "INSERT INTO p VALUES (11, 'b1', 'x'), (12, 'b2', 'x'), (13, 'b3', 'x'), (14, 'b4', 'x'), (15, 'b5', 'x')",
+        (),
+    )
+    .unwrap();
+    let before = table_rows(db.query("SELECT * FROM p ORDER BY id", ()));
+    let mut wrong = Vec::new();
+    for (sealed, hot) in [(1, 11), (2, 12), (3, 13), (4, 14), (5, 15)] {
+        for key in [sealed, hot] {
+            let sql = match key % 10 {
+                1 => format!("INSERT INTO p VALUES ({key}, 'n', NULL) ON CONFLICT (id) DO UPDATE SET v = 'y'"),
+                2 => format!("INSERT INTO p VALUES ({key}, 'n', NULL) ON DUPLICATE KEY UPDATE v = 'y'"),
+                3 => format!("INSERT INTO p VALUES ({key}, 'n', NULL) ON CONFLICT (id) DO NOTHING"),
+                4 => format!(
+                    "INSERT INTO p VALUES (30, '{}{}', NULL) ON CONFLICT (u) DO UPDATE SET v = 'y'",
+                    if key < 10 { 'a' } else { 'b' },
+                    key % 10
+                ),
+                _ => format!("INSERT INTO p VALUES ({key}, 'n', NULL)"),
+            };
+            match db.execute(&sql, ()) {
+                Err(stoolap::Error::NotNullConstraint { column }) if column == "v" => {}
+                other => wrong.push(format!("{sql}: {other:?}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(
+        table_rows(db.query("SELECT * FROM p ORDER BY id", ())),
+        before
+    );
+    db.execute(
+        "CREATE TABLE a (id INTEGER PRIMARY KEY AUTO_INCREMENT, v TEXT NOT NULL)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO a (v) VALUES ('x')", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute(
+        "INSERT INTO a VALUES (NULL, 'y') ON CONFLICT (id) DO UPDATE SET v = 'z'",
+        (),
+    )
+    .unwrap();
+    assert_eq!(
+        table_rows(db.query("SELECT * FROM a ORDER BY id", ())),
+        ["1|x", "2|y"]
+    );
+}
+
+#[test]
+fn a_reserved_key_fails_alike_whichever_layer_holds_the_value_it_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE q (id INTEGER PRIMARY KEY, u TEXT UNIQUE, v TEXT)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO q VALUES (1, 'sealed', 'x')", ())
+        .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("INSERT INTO q VALUES (2, 'hot', 'x')", ())
+        .unwrap();
+    let mut answers = Vec::new();
+    for taken in ["sealed", "hot"] {
+        for arm in ["DO UPDATE SET v = 'changed'", "DO NOTHING"] {
+            let sql = format!("INSERT INTO q VALUES ($1, '{taken}', 'y') ON CONFLICT (u) {arm}");
+            let answer = match db.execute(&sql, vec![Value::Integer(i64::MIN)]) {
+                Ok(changed) => format!("changed {changed}"),
+                Err(error) => format!("error {error}"),
+            };
+            answers.push((arm, answer));
+        }
+    }
+    assert!(
+        answers
+            .iter()
+            .all(|(_, answer)| answer.contains("reserved")),
+        "{answers:?}"
+    );
+    assert_eq!(answers[0], answers[2], "{answers:?}");
+    assert_eq!(answers[1], answers[3], "{answers:?}");
+    assert_eq!(
+        table_rows(db.query("SELECT * FROM q ORDER BY id", ())),
+        ["1|sealed|x", "2|hot|x"]
+    );
+}
+
+#[test]
+fn the_last_auto_increment_id_is_taken_alike_whichever_layer_holds_the_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    let mut answers = Vec::new();
+    for (table, sealed) in [("ts", true), ("th", false)] {
+        db.execute(
+            &format!(
+                "CREATE TABLE {table} (id INTEGER PRIMARY KEY AUTO_INCREMENT, u TEXT UNIQUE, v INTEGER)"
+            ),
+            (),
+        )
+        .unwrap();
+        db.execute(
+            &format!("INSERT INTO {table} VALUES (1, 'a', 0), (2, 'b', 0)"),
+            (),
+        )
+        .unwrap();
+        if sealed {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        db.execute(
+            &format!("ALTER TABLE {table} AUTO_INCREMENT = 9223372036854775807"),
+            (),
+        )
+        .unwrap();
+        let upsert = db.execute(
+            &format!(
+                "INSERT INTO {table} (u, v) VALUES ('a', 1), ('b', 1) ON CONFLICT (u) DO UPDATE SET v = 1"
+            ),
+            (),
+        );
+        let answer = match upsert {
+            Ok(changed) => format!("changed {changed}"),
+            Err(error) => format!("error {error}"),
+        };
+        let rows = table_rows(db.query(&format!("SELECT * FROM {table} ORDER BY id"), ()));
+        answers.push((answer, rows));
+    }
+    let left = (
+        "error invalid argument: AUTO_INCREMENT counter exhausted for column 'id'".to_string(),
+        vec!["1|a|0".to_string(), "2|b|0".to_string()],
+    );
+    assert_eq!(answers, [left.clone(), left], "sealed, then hot");
+}
+
+#[test]
+fn a_refused_row_takes_an_id_alike_in_memory_and_in_a_file_without_volumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ids = Vec::new();
+    for dsn in [
+        "memory://write_path_refused_row_id".to_string(),
+        format!("file://{}", dir.path().display()),
+    ] {
+        let db = Database::open(&dsn).unwrap();
+        db.execute(
+            "CREATE TABLE r (id INTEGER PRIMARY KEY AUTO_INCREMENT, v TEXT NOT NULL)",
+            (),
+        )
+        .unwrap();
+        assert!(db.execute("INSERT INTO r VALUES (NULL, NULL)", ()).is_err());
+        db.execute("INSERT INTO r (v) VALUES ('x')", ()).unwrap();
+        ids.push(table_rows(db.query("SELECT id FROM r", ())));
+    }
+    assert_eq!(ids, [["2"], ["2"]], "memory, then file");
 }
 
 #[test]

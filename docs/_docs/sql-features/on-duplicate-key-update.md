@@ -46,6 +46,8 @@ Both styles are triggered when:
 - A primary key conflict occurs
 - A unique index conflict occurs (single or composite)
 
+The proposed row is checked before its conflict is looked for. A row the table refuses, such as one with NULL in a NOT NULL column, fails the statement even when its key already exists, so `DO UPDATE` and `DO NOTHING` never run for it. A plain INSERT of such a row fails with the row's own error, not with the key conflict. This holds whether the existing row is still in memory or already in a frozen volume.
+
 ## EXCLUDED Pseudo-Table
 
 Use `EXCLUDED.column_name` to reference the values from the attempted INSERT row. This works with both syntax styles.
