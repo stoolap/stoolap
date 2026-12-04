@@ -393,9 +393,9 @@ fn explain_names_each_read_a_run_may_take() {
             vec![
                 "Limit 1",
                 "  TopN v ASC",
-                "    Distinct",
-                "      Project v",
-                "        SeqScan t (v > 1)",
+                "    Aggregate v by v",
+                "      StorageGrouped t (v) (v > 1)",
+                "      else SeqScan t (v > 1)",
             ],
         ),
         (

@@ -113,6 +113,25 @@ fn a_distinct_limit_without_order_by_stops_at_its_rows() {
 
 #[cfg(not(feature = "test-filedb"))]
 #[test]
+fn a_distinct_grouped_over_hot_rows_holds_only_its_groups() {
+    let db = Database::open("memory://distinct_stream_alloc_grouped_hot").unwrap();
+    db.execute("CREATE TABLE h (g INTEGER, k INTEGER)", ())
+        .unwrap();
+    db.execute(
+        "INSERT INTO h SELECT value % 4, value % 3 FROM generate_series(1, 100000)",
+        (),
+    )
+    .unwrap();
+    let (count, allocations, bytes) = allocated(&db, "SELECT DISTINCT g, k FROM h WHERE g >= 0");
+    assert_eq!(count, 12);
+    assert!(
+        bytes < 1_000_000,
+        "{bytes} bytes, {allocations} allocations for 12 rows kept of 100000"
+    );
+}
+
+#[cfg(not(feature = "test-filedb"))]
+#[test]
 fn a_distinct_of_whole_rows_holds_only_the_rows_it_keeps() {
     let db = Database::open("memory://distinct_stream_alloc_whole_rows").unwrap();
     db.execute("CREATE TABLE w (g INTEGER)", ()).unwrap();

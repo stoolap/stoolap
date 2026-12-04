@@ -980,6 +980,61 @@ pub(crate) fn prepared_branch(
     (branch, keyed)
 }
 
+/// `stmt`, a SELECT DISTINCT of columns of `schema`, as the GROUP BY of
+/// them, which gives the same rows and the grouped reads; None otherwise,
+/// and where DISTINCT reads better: one column without a WHERE (its
+/// distinct values), a LIMIT without ORDER BY (it stops early)
+fn distinct_as_grouping(stmt: &SelectStatement, schema: &Schema) -> Option<SelectStatement> {
+    if !stmt.distinct
+        || stmt.limit.is_some() && stmt.order_by.is_empty()
+        || !stmt.distinct_on.is_empty()
+        || !stmt.set_operations.is_empty()
+        || !stmt.group_by.columns.is_empty()
+        || !matches!(stmt.group_by.modifier, GroupByModifier::None)
+        || stmt.having.is_some()
+    {
+        return None;
+    }
+    let shape = get_classification(stmt);
+    // A subquery leaves the rows to the run, which holds them all to group
+    if shape.has_aggregation
+        || shape.has_window_functions
+        || shape.where_has_subqueries
+        || shape.output_has_subqueries
+        || distinct_values_column(stmt, &shape, schema).is_some()
+    {
+        return None;
+    }
+    let columns = stmt
+        .columns
+        .iter()
+        .map(|item| {
+            let alias = match item {
+                Expression::Aliased(aliased) => Some(&aliased.alias.value_lower),
+                _ => None,
+            };
+            let item = unaliased(item);
+            let name = match item {
+                Expression::Identifier(id) => &id.value_lower,
+                Expression::QualifiedIdentifier(qid) => &qid.name.value_lower,
+                _ => return None,
+            };
+            // A group key reads an alias before a column: one naming
+            // another column would group by the wrong one
+            let renames = alias.is_some_and(|a| a != name && schema.has_column(a));
+            (schema.has_column(name) && !renames).then(|| item.clone())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(SelectStatement {
+        distinct: false,
+        group_by: GroupByClause {
+            columns,
+            modifier: GroupByModifier::None,
+        },
+        ..stmt.clone()
+    })
+}
+
 /// The rows a run of a set operation needs from its first branch, None
 /// when it needs every row; the outer None for a statement of its own
 pub(crate) type BranchBound = Option<Option<usize>>;
@@ -4324,6 +4379,9 @@ pub struct PreparedSelect {
     /// The statement aggregates its rows into one: they are read whole and
     /// fed to its calls, unless the table answers them
     aggregated: bool,
+    /// The statement is a DISTINCT its run groups: the groups are its
+    /// distinct rows
+    distinct_grouped: bool,
     /// Those calls, parsed once, each later argument not written as its
     /// value read by each run
     calls: Option<PreparedCalls>,
@@ -4439,6 +4497,9 @@ pub(crate) struct RowsRead<'p> {
     source_values: Option<&'p [Box<[SharedProgram]>]>,
     /// The output asks the statement's blocks, which the run answers
     blocks: bool,
+    /// A DISTINCT run as a grouping, whose rows stream into the groups as
+    /// a DISTINCT keeps only the rows it has not seen
+    distinct_grouped: bool,
 }
 
 impl RowsRead<'_> {
@@ -4551,7 +4612,9 @@ impl PreparedSelect {
                         .filter(|c| !QueryClassification::expression_has_window_function(c))
                         .map(item_name)
                         .collect();
-                    let group = stmt.group_by.to_string();
+                    // A DISTINCT run as a grouping shows the keys it groups by
+                    let computed = self.computed.as_ref().unwrap_or(stmt);
+                    let group = computed.group_by.to_string();
                     match group.is_empty() {
                         true => items.join(", "),
                         false => format!("{} by {group}", items.join(", ")),
@@ -4690,6 +4753,7 @@ impl PreparedSelect {
             constant_where: self.constant_where,
             source_values: self.source_values.as_deref(),
             blocks: false,
+            distinct_grouped: self.distinct_grouped,
         }
     }
 
@@ -9117,6 +9181,8 @@ impl PreparedSelect {
         keyed_branch: bool,
     ) -> Result<Self> {
         let registry = global_registry();
+        let grouping = distinct_as_grouping(stmt, schema);
+        let stmt = grouping.as_ref().unwrap_or(stmt);
         let scope = match stored {
             true => ScopeTable::of_table(scope_name.clone(), schema, names_rowid(stmt))?,
             false => ScopeTable::of(scope_name.clone(), schema),
@@ -9538,6 +9604,7 @@ impl PreparedSelect {
             constant_where: Self::constant_where(stmt, global_registry()),
             windowed,
             aggregated,
+            distinct_grouped: grouping.is_some(),
             calls,
             feed: HeldFeed::new(),
             windows,
@@ -10464,6 +10531,7 @@ impl PreparedGrouped {
             constant_where: self.constant_where,
             source_values: self.source_values.as_deref(),
             blocks: true,
+            distinct_grouped: false,
         })
     }
 
@@ -14258,14 +14326,19 @@ impl Executor {
     ) -> Result<T> {
         // Rows the table shares cost nothing to hold and are read at once;
         // rows decoded from volumes stream, unless the feed splits them over
-        // the thread pool
-        let hold = !table.narrows_scans();
+        // the thread pool. A DISTINCT's groups take its rows one at a time,
+        // holding only the distinct ones, as DISTINCT does
+        let hold = !table.narrows_scans() && !prepared.distinct_grouped;
+        let hint = match prepared.distinct_grouped {
+            true => 0,
+            false => table.row_count_hint(),
+        };
         let read = |take, keep: &mut dyn FnMut(i64, u64, Row) -> bool| {
             let read = (prepared.where_, prepared.scan());
             runner.passing_rows(read, None, table, ctx, None, take, keep)
         };
         let run = (runner, prepared);
-        self.passed_input(stmt, ctx, run, (hold, table.row_count_hint()), read, feed)
+        self.passed_input(stmt, ctx, run, (hold, hint), read, feed)
     }
 
     /// `feed` over the rows `read` gives, as `take` asks and handing each it
@@ -14606,7 +14679,11 @@ impl Executor {
                 }
             };
             let layout = layout.map(CompactArc::new);
-            return Ok((result, output_columns, false, visible, layout, false));
+            let distinct = prepared.distinct_grouped;
+            if distinct {
+                super::result::DistinctPath::Grouped.taken();
+            }
+            return Ok((result, output_columns, false, visible, layout, distinct));
         }
         let output_columns = CompactArc::clone(&prepared.output_columns);
         // Every value of a VALUES list is evaluated, as the general path does

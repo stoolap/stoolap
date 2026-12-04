@@ -1088,6 +1088,9 @@ pub(crate) enum DistinctPath {
     /// The runner keeping each new row as its scan reads it, for an output
     /// that asks a block
     Scan,
+    /// The groups of the GROUP BY of the selected columns, which takes the
+    /// grouped reads
+    Grouped,
 }
 
 impl DistinctPath {
@@ -1103,14 +1106,19 @@ impl DistinctPath {
             DistinctPath::Rows => "rows",
             DistinctPath::Values => "values",
             DistinctPath::Scan => "scan",
+            DistinctPath::Grouped => "grouped",
         }
     }
 }
 
 #[cfg(any(test, feature = "test-failpoints"))]
 impl DistinctPath {
-    pub(crate) const ALL: [DistinctPath; 3] =
-        [DistinctPath::Rows, DistinctPath::Values, DistinctPath::Scan];
+    pub(crate) const ALL: [DistinctPath; 4] = [
+        DistinctPath::Rows,
+        DistinctPath::Values,
+        DistinctPath::Scan,
+        DistinctPath::Grouped,
+    ];
 }
 
 /// The rows a DISTINCT has passed, by the values of their first columns: the
