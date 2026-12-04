@@ -115,6 +115,8 @@ fn open(dsn: &str, sealed: bool) -> Database {
         "CREATE TABLE m (id INTEGER PRIMARY KEY, g INTEGER, b TEXT)",
         "CREATE INDEX mg ON m (g)",
         "CREATE TABLE h (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)",
+        // Its top-k read could walk this, so the key read is chosen first
+        "CREATE INDEX h_ia ON h (id, a)",
         "INSERT INTO h VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')",
         "INSERT INTO k VALUES (10, 1, 'x', 100), (20, 2, 'y', 200), (30, 3, 'z', 300)",
         "INSERT INTO n VALUES (1, 'x'), (2, 'y'), (3, 'z')",

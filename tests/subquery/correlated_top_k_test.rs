@@ -137,14 +137,29 @@ fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
         "INSERT INTO ek SELECT value, 'k' || CAST(value % 10 AS TEXT), value \
          FROM generate_series(1000, 1999)",
         "INSERT INTO ev VALUES (4000, 'k7', TIMESTAMP '2029-01-01 00:00:00', 1.5)",
+        "CREATE TABLE ef (id INTEGER PRIMARY KEY, k TEXT NOT NULL, v FLOAT NOT NULL)",
+        "CREATE INDEX ef_kv ON ef (k, v)",
+        "INSERT INTO ef SELECT value, 'k' || CAST(value % 10 AS TEXT), value * 0.5 \
+         FROM generate_series(0, 999)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO ef SELECT value, 'k' || CAST(value % 10 AS TEXT), value * 0.5 \
+         FROM generate_series(1000, 1999)",
     ] {
         db.execute(sql, ()).unwrap();
     }
     let by_k = "SELECT q.k, (SELECT e.id FROM ek e WHERE e.k = q.k ORDER BY e.ts DESC LIMIT 1) \
                 FROM keys q ORDER BY q.id";
+    // The index walks a FLOAT column, whose NaN its key order does not place
+    let by_float = "SELECT q.k, (SELECT e.id FROM ef e WHERE e.k = q.k ORDER BY e.v DESC LIMIT 1) \
+                    FROM keys q ORDER BY q.id";
+    // A NULL key the index cannot walk
+    let by_null = "SELECT q.k, (SELECT e.v FROM ev e WHERE e.k = q.k ORDER BY e.ts DESC LIMIT 1) \
+                   FROM keys q WHERE q.k IS NULL";
     let mut tx = db.begin().unwrap();
     assert!(took_top_k(&mut tx, TOP), "{TOP}");
     assert!(!took_top_k(&mut tx, by_k), "{by_k}");
+    assert!(!took_top_k(&mut tx, by_float), "{by_float}");
+    assert!(!took_top_k(&mut tx, by_null), "{by_null}");
     tx.execute("DELETE FROM ev WHERE id = 3", ()).unwrap();
     assert!(!took_top_k(&mut tx, TOP), "{TOP} after a write");
     tx.rollback().unwrap();
