@@ -222,6 +222,8 @@ fn an_aggregate_under_arithmetic_over_columns_is_the_table_s_as_recorded() {
     );
 }
 
+const PREPARED: oracle::Answers = answers!("computed_condition_filter_prepared");
+
 #[test]
 fn a_prepared_condition_binds_each_run_s_parameter_to_the_program_it_holds() {
     let dir = tempfile::tempdir().unwrap();
@@ -233,20 +235,25 @@ fn a_prepared_condition_binds_each_run_s_parameter_to_the_program_it_holds() {
     ] {
         let prepared = db.prepare(sql).unwrap();
         let twin = db.prepare(&reference(sql)).unwrap();
-        let rows = |statement: &stoolap::Statement, bound: i64| -> (Vec<String>, Vec<_>) {
+        let rows = |statement: &stoolap::Statement, bound: i64| {
             reset_aggregate_paths();
-            let rows = statement
+            let answer = statement
                 .query((bound,))
-                .unwrap()
-                .map(|row| {
-                    let row = row.unwrap();
-                    (0..row.len())
-                        .map(|i| render(row.get_value(i).unwrap()))
-                        .collect::<Vec<_>>()
-                        .join("|")
-                })
-                .collect();
-            (rows, aggregate_paths_taken())
+                .map_err(|e| e.to_string())
+                .and_then(|rows| {
+                    let mut out = vec![format!("columns: {}", rows.columns().join("|"))];
+                    for row in rows {
+                        let row = row.map_err(|e| e.to_string())?;
+                        out.push(
+                            (0..row.len())
+                                .map(|i| render(row.get_value(i).unwrap()))
+                                .collect::<Vec<_>>()
+                                .join("|"),
+                        );
+                    }
+                    Ok(out)
+                });
+            (answer, aggregate_paths_taken())
         };
         for (run, bound) in [100, 0, 160, 100].into_iter().enumerate() {
             let compiles = program_compiles();
@@ -258,9 +265,10 @@ fn a_prepared_condition_binds_each_run_s_parameter_to_the_program_it_holds() {
             if !taken.iter().any(|path| path.starts_with("storage_")) {
                 wrong.push(format!("{sql} ${bound}: took {taken:?}"));
             }
-            let (want, _) = rows(&twin, bound);
-            if got != want {
-                wrong.push(format!("{sql} ${bound}: {got:?}, VM {want:?}"));
+            let key = format!("{sql} ${bound}");
+            let confirm = || rows(&twin, bound).0;
+            if let Some(error) = oracle::check_confirmed(&PREPARED, &key, &got, confirm) {
+                wrong.push(error);
             }
         }
     }
@@ -304,4 +312,88 @@ fn a_column_an_old_volume_lacks_is_its_default_and_a_renamed_one_its_values() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_selective_key_beside_a_computed_condition_walks_its_side_file() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{count_deadline_charges, deadline_charges, keep_deadlines};
+    let _guard = stoolap::test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = file(&dir, "walk");
+    for sql in [
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, k INTEGER, a INTEGER, b INTEGER)",
+        "CREATE INDEX w_k ON w (k)",
+        // k spread over every row group, so no zone map narrows a key
+        "INSERT INTO w SELECT g.value, (g.value * 7919) % 600000, g.value % 10, g.value % 7 \
+         FROM generate_series(1, 600000) g",
+        // The one row of k = 700000, whose a * b overflows
+        "INSERT INTO w VALUES (600001, 700000, 9223372036854775807, 2)",
+        "PRAGMA CHECKPOINT",
+        "PRAGMA query_timeout = 3600000",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let walked = |sql: &str| {
+        count_deadline_charges(DeadlineSite::StorageAggregate);
+        let (got, taken) = run(&db, sql);
+        let charges = deadline_charges();
+        keep_deadlines();
+        (got, taken, charges)
+    };
+    // Row 123450 holds k = 200550, a = 0 and b = 5; a scan charges each of ten row groups
+    let (got, taken, charges) =
+        walked("SELECT COUNT(*), SUM(id) FROM w WHERE k = 200550 AND a * b < 10");
+    assert_eq!(
+        got,
+        Ok(vec![
+            "columns: COUNT(*)|SUM(id)".to_string(),
+            "i:1|i:123450".to_string()
+        ])
+    );
+    assert_eq!(taken, ["storage_filtered"]);
+    assert_eq!(charges, 1, "the side file names one row");
+    // Row 123456 holds k = 248064, a = 6 and b = 4: named, then dropped by a * b < 10
+    let (got, _, charges) =
+        walked("SELECT COUNT(*), SUM(id) FROM w WHERE k = 248064 AND a * b < 10");
+    assert_eq!(
+        got,
+        Ok(vec![
+            "columns: COUNT(*)|SUM(id)".to_string(),
+            "i:0|NULL".to_string()
+        ])
+    );
+    assert_eq!(charges, 1, "the side file names one row");
+    // The row the side file names overflows: the statement fails with it
+    let (got, _, charges) =
+        walked("SELECT COUNT(*), SUM(id) FROM w WHERE k = 700000 AND a * b > 0");
+    let error = got.expect_err("a * b overflows");
+    assert!(error.contains("overflow"), "{error}");
+    assert_eq!(charges, 1, "the side file names one row");
+}
+
+/// The table's read line shows the whole WHERE it computes
+#[test]
+fn explain_shows_the_whole_where_on_the_table_s_read() {
+    let db = open(
+        Database::open("memory://computed_explain").unwrap(),
+        "sealed",
+    );
+    for (sql, line) in [
+        (
+            "EXPLAIN SELECT COUNT(*) FROM r WHERE x = 2 AND c * a > 100",
+            "StorageFiltered r ((x = 2) AND ((c * a) > 100))",
+        ),
+        (
+            "EXPLAIN SELECT d, COUNT(*) FROM r WHERE x = 2 AND c * a > 100 GROUP BY d",
+            "StorageGrouped r (d) ((x = 2) AND ((c * a) > 100))",
+        ),
+    ] {
+        let plan: Vec<String> = db
+            .query(sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<String>(0).unwrap())
+            .collect();
+        assert!(plan.iter().any(|l| l.trim() == line), "{sql}: {plan:#?}");
+    }
 }

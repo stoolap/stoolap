@@ -9638,8 +9638,7 @@ impl Table for SegmentedTable {
             #[cfg(not(feature = "parallel"))]
             let parallel = false;
             // Each volume's side-file decision other than a scan, made before
-            // any volume is read; a decision may read the side file's pages.
-            // A computed condition is answered by the scan's rows only
+            // any volume is read; a decision may read the side file's pages
             let decide = |(id, cs): &(u64, super::manifest::ColdSegment)| {
                 deadline.check()?;
                 Ok(match self.side_decision(cs, &walk_asks)? {
@@ -9647,10 +9646,7 @@ impl Table for SegmentedTable {
                     decision => Some((*id, decision)),
                 })
             };
-            let decided: KeyMap<u64, SideDecision> = match (
-                preds.is_empty() || !computed.is_empty(),
-                parallel,
-            ) {
+            let decided: KeyMap<u64, SideDecision> = match (preds.is_empty(), parallel) {
                 (true, _) => KeyMap::default(),
                 #[cfg(feature = "parallel")]
                 (false, true) => {
@@ -10060,7 +10056,7 @@ impl Table for SegmentedTable {
                     fn walk_candidates<'v>(
                         table: &SegmentedTable,
                         cs: &'v super::manifest::ColdSegment,
-                        (preds, pairs): (&[PhysPred], &[PhysPair]),
+                        (preds, pairs, computed): (&[PhysPred], &[PhysPair], &[PhysComputed<'_>]),
                         walk: &mut super::secondary::SideWalk,
                         (tombstones, hot_skip, cut, deadline): (
                             &KeyMap<i64, u64>,
@@ -10109,6 +10105,9 @@ impl Table for SegmentedTable {
                         }
                         let mut held: Vec<Held> = vec![None; preds.len()];
                         let mut pair_held: Vec<(Held, Held)> = vec![(None, None); pairs.len()];
+                        let mut computed_held: Vec<Vec<Held>> =
+                            computed.iter().map(|each| vec![None; each.cells.len()]).collect();
+                        let mut values = Vec::new();
                         let mut calls: Option<(usize, Vec<Call<'v>>)> = None;
                         while let Some(i) = walk.next_position().map_err(side_error)? {
                             deadline.charge(DeadlineSite::StorageAggregate, 1)?;
@@ -10142,6 +10141,29 @@ impl Table for SegmentedTable {
                                 let right = right.get_value(local);
                                 all_pass = crate::core::predicate::sql_compare_op(&left, pair.op, &right)
                                     == Some(true);
+                            }
+                            // A computed condition, its cells read from their row groups
+                            for (each, held) in computed.iter().zip(computed_held.iter_mut()) {
+                                if !all_pass {
+                                    break;
+                                }
+                                values.clear();
+                                for (cell, held) in each.cells.iter().zip(held.iter_mut()) {
+                                    values.push(match cell {
+                                        Cell::Column(phys) => {
+                                            let (column, local) = at(vol, held, *phys, i, shift)?;
+                                            column.get_value(local)
+                                        }
+                                        Cell::Fixed(value) => value.clone(),
+                                    });
+                                }
+                                match each.condition.answer_cells(values.iter()) {
+                                    Ok(answer) => all_pass = answer == Some(true),
+                                    Err(error) => {
+                                        part.fail(error);
+                                        return Ok(true);
+                                    }
+                                }
                             }
                             if !all_pass {
                                 continue;
@@ -10200,12 +10222,15 @@ impl Table for SegmentedTable {
                         let walked = walk_candidates(
                             self,
                             cs,
-                            (&phys_preds, &phys_pairs),
+                            (&phys_preds, &phys_pairs, &phys_computed),
                             &mut walk,
                             view,
                             calls,
                             &mut part,
                         )?;
+                        if part.has_failed() {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         return Ok(walked.then_some(part));
                     }
 

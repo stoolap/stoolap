@@ -461,7 +461,7 @@ fn read_lines(read: &Read, text: &PlanText<'_>, lines: &mut Vec<String>) {
                 .join(", ");
             match source {
                 GroupedSource::Storage => {
-                    let line = match text.pushed {
+                    let line = match text.filtered {
                         Some(pushed) => format!("StorageGrouped {table} ({group}) {pushed}"),
                         None => format!("StorageGrouped {table} ({group})"),
                     };
