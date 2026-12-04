@@ -8311,6 +8311,7 @@ impl FreshRows {
     }
 
     /// Takes `version` of `row_id` in, unless the slots run past `u32`
+    #[inline(always)]
     fn insert(&mut self, row_id: i64, version: RowVersion) -> Option<RowVersion> {
         let Ok(at) = u32::try_from(self.rows.len()) else {
             return Some(version);
@@ -9361,13 +9362,14 @@ impl TransactionVersionStore {
 
         // One write order for the call (RowVersion::new would read the clock)
         let timestamp = next_write_order();
-        self.note_layout(timestamp)?;
-
-        // Create the row version with pre-computed timestamp
-        let mut rv = RowVersion::new_with_timestamp(self.txn_id, data, timestamp);
-        if is_delete {
-            rv.deleted_at_txn_id = self.txn_id;
-        }
+        let txn_id = self.txn_id;
+        let version = move |data| {
+            let mut rv = RowVersion::new_with_timestamp(txn_id, data, timestamp);
+            if is_delete {
+                rv.deleted_at_txn_id = txn_id;
+            }
+            rv
+        };
 
         // Check if we already have a local version for this row
         let has_local = self
@@ -9376,6 +9378,8 @@ impl TransactionVersionStore {
             .is_some_and(|lv| lv.contains_key(row_id));
 
         if has_local {
+            self.note_layout(timestamp)?;
+            let rv = version(data);
             if !is_delete {
                 self.note_key_change(row_id, &rv.data);
             }
@@ -9390,15 +9394,19 @@ impl TransactionVersionStore {
                 .write_set
                 .as_ref()
                 .is_none_or(|ws| !ws.contains_key(row_id));
+            let read_version = needs_write_set_entry
+                .then(|| (self.parent_store).get_visible_version(row_id, self.txn_id.into()))
+                .flatten();
+            // A new key over a version is judged by its writer before the
+            // write binds anything: taken, held by an open writer, or free again
+            if new_key && read_version.is_some() {
+                self.parent_store.check_new_keys(&[row_id], self.txn_id)?;
+            }
+            self.note_layout(timestamp)?;
+            let mut rv = version(data);
 
             if needs_write_set_entry {
-                let read_version = self
-                    .parent_store
-                    .get_visible_version(row_id, self.txn_id.into());
                 let row_exists = read_version.is_some();
-                if new_key && read_version.as_ref().is_some_and(|v| !v.is_deleted()) {
-                    return Err(Error::PrimaryKeyConstraint { row_id });
-                }
 
                 // A new row past the first ones needs neither entry; it
                 // changes no key a version held

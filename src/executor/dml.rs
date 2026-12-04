@@ -3808,8 +3808,11 @@ impl Executor {
         let mut joined = conflict.map(|conflict| conflict.joined.borrow_mut());
         let conflict = conflict.map(|conflict| conflict.runner);
 
+        // Whether the update met the row, whatever its WHERE said
+        let mut met = false;
         // Create a setter function that applies the ON DUPLICATE KEY UPDATE
         let mut setter = |id: i64, row: Row| -> Result<(Row, bool)> {
+            met = true;
             let mut row = match effective.widens {
                 true => super::prepared_select::widened(row, id),
                 false => row,
@@ -3928,6 +3931,21 @@ impl Executor {
                 ctx.deadline_of_call(),
             )?
         };
+        // The key belongs to a row the statement cannot see: another
+        // transaction's, still open, or gone since; either way not updated here
+        if row_id != i64::MIN && !met {
+            let name = &schema.table_name_lower;
+            let store = self.engine.get_version_store(name)?;
+            return Err(match store.check_new_keys(&[row_id], table.txn_id()) {
+                Err(conflict @ Error::WriteConflict { .. }) => conflict,
+                _ => Error::write_conflict(
+                    name,
+                    Some(row_id),
+                    None,
+                    format!("row {row_id} of table '{name}' was changed by another transaction while the statement read it"),
+                ),
+            });
+        }
         if let (Some(rows), true) = (affected, updated > 0) {
             rows.insert(row_id);
             let key = schema.pk_column_index();

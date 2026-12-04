@@ -489,3 +489,112 @@ fn an_insert_over_a_key_committed_after_its_index_check_is_a_primary_key_violati
     );
     assert_eq!(rows(&db), [(1, 0), (7, 10)]);
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_insert_over_a_key_whose_delete_is_not_committed_is_refused_and_outlives_its_rollback() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?sync_mode=full&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 0), (7, 10)", ())
+        .unwrap();
+    let second = Rc::new(db.clone());
+    let inserting = Rc::clone(&second);
+    let inserted = Rc::new(RefCell::new(None));
+    let slot = Rc::clone(&inserted);
+    let own = dir.path().to_path_buf();
+    // The insert runs while the delete is published and not committed; the
+    // delete's commit marker then fails and it rolls back
+    stoolap::test_failpoints::before_commit_marker(move || {
+        inserting.execute("BEGIN", ()).unwrap();
+        *slot.borrow_mut() = Some(inserting.execute("INSERT INTO t VALUES (7, 20)", ()));
+        stoolap::test_failpoints::fail_wal_syncs_under(Some(&own));
+    });
+    db.execute("BEGIN", ()).unwrap();
+    db.execute("DELETE FROM t WHERE id = 7", ()).unwrap();
+    let deleter = txn_id(&db);
+    let deleted = db.execute("COMMIT", ());
+    stoolap::test_failpoints::fail_wal_syncs_under(None);
+    assert!(deleted.is_err(), "the delete's commit failed: {deleted:?}");
+    let refused = inserted.borrow_mut().take().unwrap().unwrap_err();
+    // The row is still there for the insert; its delete has not committed
+    let refused_right = match &refused {
+        Error::PrimaryKeyConstraint { row_id } => *row_id == 7,
+        Error::WriteConflict { row_id, holder, .. } => {
+            *row_id == Some(7) && *holder == Some(deleter)
+        }
+        _ => false,
+    };
+    assert!(refused_right, "{refused:?}");
+    let _ = second.execute("COMMIT", ());
+    assert_eq!(rows(&db), [(1, 0), (7, 10)]);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_upsert_over_a_key_whose_insert_is_not_committed_is_a_typed_conflict() {
+    let db = setup("memory://write_conflict_upsert_insert_undecided");
+    let (inserter, go, inserting) = held_at_commit_marker(&db, "INSERT INTO t VALUES (7, 10)");
+    let upsert = "INSERT INTO t VALUES (7, 20) ON CONFLICT (id) DO UPDATE SET v = 99 RETURNING v";
+    let refused = db.query(upsert, ()).and_then(|rows| {
+        rows.map(|row| row.and_then(|row| row.get::<i64>(0)))
+            .collect::<stoolap::Result<Vec<i64>>>()
+    });
+    go.send(()).unwrap();
+    assert_eq!(inserting.join().unwrap().unwrap(), 0);
+    assert_conflict(
+        refused.unwrap_err(),
+        Some(7),
+        Some(inserter),
+        "an insert not committed",
+    );
+    let returned: Vec<i64> = db
+        .query(upsert, ())
+        .unwrap()
+        .map(|row| row.unwrap().get(0).unwrap())
+        .collect();
+    assert_eq!(returned, [99]);
+    assert_eq!(rows(&db), [(1, 0), (7, 99)]);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_do_nothing_insert_refused_by_a_key_committed_meanwhile_binds_no_layout() {
+    let db = Database::open("memory://write_conflict_do_nothing_layout").unwrap();
+    db.execute(
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, v INTEGER, w INTEGER)",
+        (),
+    )
+    .unwrap();
+    let first = db.clone();
+    first.execute("BEGIN", ()).unwrap();
+    let other = db.clone();
+    stoolap::test_failpoints::after_unique_index_found(move || {
+        other
+            .execute("INSERT INTO d VALUES (7, 10, 0)", ())
+            .unwrap();
+    });
+    let skipped = first
+        .execute("INSERT INTO d VALUES (7, 20, 0) ON CONFLICT DO NOTHING", ())
+        .unwrap();
+    assert_eq!(skipped, 0);
+    db.execute("ALTER TABLE d DROP COLUMN w", ()).unwrap();
+    first.execute("INSERT INTO d VALUES (8, 1)", ()).unwrap();
+    first.execute("COMMIT", ()).unwrap();
+    let rows: Vec<(i64, i64)> = db
+        .query("SELECT id, v FROM d ORDER BY id", ())
+        .unwrap()
+        .map(|row| {
+            let row = row.unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        })
+        .collect();
+    assert_eq!(rows, [(7, 10), (8, 1)]);
+}
