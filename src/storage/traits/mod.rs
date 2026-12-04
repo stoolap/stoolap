@@ -37,7 +37,7 @@ pub use index_trait::{CappedEqual, Index, RemovalBuffers};
 pub use result::{MemoryResult, QueryResult};
 pub use scanner::Scanner;
 pub use table::{
-    AdmittedRow, CapturedGroups, ColdChange, FoundVersions, PlannedUpdate, ProbeScratch,
-    ScanAccess, ScanPlan, Table, VersionMark,
+    AsTable, CapturedGroups, ColdChange, FoundVersions, PlannedUpdate, ProbeScratch, ScanAccess,
+    ScanPlan, Table, VersionMark,
 };
 pub use transaction::{NewIndex, TemporalType, Transaction};

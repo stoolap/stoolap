@@ -42,8 +42,7 @@ use crate::storage::mvcc::version_store::{unique_beside_key, unique_error};
 use crate::storage::mvcc::RowVersion;
 use crate::storage::mvcc::{TransactionVersionStore, TxnTableStore, VersionStore};
 use crate::storage::traits::{
-    AdmittedRow, FoundVersions, Index, PlannedUpdate, QueryResult, ScanAccess, Scanner, Table,
-    VersionMark,
+    FoundVersions, Index, PlannedUpdate, QueryResult, ScanAccess, Scanner, Table, VersionMark,
 };
 use crate::storage::volume::side_index::{resolve_all, Domain, Resolved};
 use crate::storage::MemoryResult;
@@ -3926,22 +3925,19 @@ impl Table for MVCCTable {
         self.admit_row(row)
     }
 
-    fn admit_insert(&mut self, mut row: Row) -> Result<AdmittedRow> {
+    fn insert_checked(
+        &mut self,
+        mut row: Row,
+        check: &mut dyn FnMut(&dyn Table, &Row) -> Result<()>,
+        kept: &mut dyn FnMut(&Row),
+    ) -> Result<i64> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let row_id = self.admit_row(&mut row)?;
-        Ok(AdmittedRow::new(row_id, row, self.layout_token()))
-    }
-
-    fn write_admitted(&mut self, admitted: AdmittedRow) -> Result<()> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
-        let (row_id, row, layout) = admitted.into_parts();
-        if layout != self.layout_token() {
-            return Err(Error::SchemaChanged {
-                table: self.cached_schema.table_name.clone(),
-            });
-        }
+        check(&*self, &row)?;
         self.check_new_row_keys(&row, row_id)?;
-        self.put_inserted(row_id, row)
+        kept(&row);
+        self.put_inserted(row_id, row)?;
+        Ok(row_id)
     }
 
     fn publish_update(&mut self, plan: &mut PlannedUpdate) -> Result<i32> {

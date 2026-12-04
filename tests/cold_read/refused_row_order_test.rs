@@ -237,27 +237,17 @@ fn a_generated_key_sealed_after_its_admission_is_a_conflict() {
     );
 }
 
-#[cfg(not(feature = "test-filedb"))]
+#[cfg(feature = "test-failpoints")]
 #[test]
-fn an_admitted_row_is_not_written_past_a_change_of_its_layout() {
-    let db = Database::open("memory://refused_row_order_layout").unwrap();
-    db.execute(
-        "CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
-        (),
-    )
-    .unwrap();
-    let txn = db.engine().begin_transaction().unwrap();
-    let mut table = txn.get_table("p").unwrap();
-    let row = Row::from_values(vec![
-        Value::Integer(1),
-        Value::Integer(10),
-        Value::Integer(20),
-    ]);
-    let admitted = table.admit_insert(row).unwrap();
-    table.drop_column("a").unwrap();
-    let written = table.write_admitted(admitted);
-    assert!(
-        matches!(written, Err(Error::SchemaChanged { .. })),
-        "{written:?}"
-    );
+fn a_generated_key_with_a_null_unique_key_reads_no_volume() {
+    let _guard = stoolap::test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = keyed(dir.path());
+    db.execute("INSERT INTO c VALUES (1, 'a')", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let read = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&read);
+    stoolap::test_failpoints::after_insert_cold_snapshot(move || seen.set(true));
+    db.execute("INSERT INTO c (u) VALUES (NULL)", ()).unwrap();
+    assert!(!read.get(), "the insert took a cold snapshot");
 }

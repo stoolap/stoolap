@@ -2492,7 +2492,10 @@ impl SegmentedTable {
     /// Get the schema default for a column, or typed NULL if no default.
     #[inline]
     fn column_default(&self, col_idx: usize) -> Value {
-        let schema = self.hot.schema();
+        Self::schema_column_default(self.hot.schema(), col_idx)
+    }
+
+    fn schema_column_default(schema: &Schema, col_idx: usize) -> Value {
         if col_idx < schema.columns.len() {
             crate::storage::mvcc::table::absent_cell(&schema.columns[col_idx])
         } else {
@@ -2710,11 +2713,23 @@ impl SegmentedTable {
         values: &[&Value],
     ) -> Result<Option<i64>> {
         let snapshot = self.segment_mgr.cold_snapshot();
-        self.find_segment_row_id_by_values_with_snapshot(&snapshot, None, col_indices, values)
+        Self::find_segment_row_id_by_values_with_snapshot(
+            &*self.hot,
+            &self.segment_mgr,
+            self.cut,
+            &snapshot,
+            None,
+            col_indices,
+            values,
+        )
     }
 
+    /// The visible cold row holding `values`, read with `hot` and the
+    /// transaction's pending tombstones at `cut`
     fn find_segment_row_id_by_values_with_snapshot(
-        &self,
+        hot: &dyn Table,
+        segment_mgr: &SegmentManager,
+        cut: i64,
         snapshot: &super::manifest::ColdSnapshot,
         loads: Option<&super::manifest::ColdLoads>,
         col_indices: &[usize],
@@ -2726,9 +2741,9 @@ impl SegmentedTable {
 
         let defaults: smallvec::SmallVec<[Value; 4]> = col_indices
             .iter()
-            .map(|&ci| self.column_default(ci))
+            .map(|&ci| Self::schema_column_default(hot.schema(), ci))
             .collect();
-        let rid = match self.segment_mgr.find_row_id_by_values_with_snapshot(
+        let rid = match segment_mgr.find_row_id_by_values_with_snapshot(
             snapshot,
             loads,
             col_indices,
@@ -2739,9 +2754,12 @@ impl SegmentedTable {
             None => return Ok(None),
         };
 
-        let pending = self.pending();
-        let deleted = || self.segment_mgr.is_pending_tombstone(pending, rid);
-        Ok((self.hot.cold_row_holds(rid, col_indices, values, &deleted)).then_some(rid))
+        let pending = Pending {
+            txn_id: hot.txn_id(),
+            cut,
+        };
+        let deleted = || segment_mgr.is_pending_tombstone(pending, rid);
+        Ok((hot.cold_row_holds(rid, col_indices, values, &deleted)).then_some(rid))
     }
 
     /// Check PK and UNIQUE constraints against segment data before INSERT.
@@ -2776,36 +2794,67 @@ impl SegmentedTable {
 
     /// Inserts `row` in the hot store's order: admitted with its id taken,
     /// its keys then checked in the volumes and the hot rows, then written.
-    /// `kept` takes what the caller keeps of the row as stored
-    fn insert_in_order<T>(&mut self, row: Row, kept: impl FnOnce(&Row) -> T) -> Result<(i64, T)> {
+    /// `kept` is given the row as stored
+    fn insert_in_order(&mut self, row: Row, kept: &mut dyn FnMut(&Row)) -> Result<i64> {
         self.check_insert_schema()?;
-        let generated = (self.hot.schema().pk_column_index())
-            .is_some_and(|at| row.get(at).is_some_and(Value::is_null));
+        let key_at = self.hot.schema().pk_column_index();
+        let generated = key_at.is_some_and(|at| row.get(at).is_some_and(Value::is_null));
+        let Self {
+            hot,
+            segment_mgr,
+            schema_generation,
+            cut,
+            ..
+        } = self;
+        let (mgr, schema_generation, cut) = (&**segment_mgr, *schema_generation, *cut);
         // A volume published after this may hold the id the admission takes
-        let admitted_at = self.segment_mgr.seal_generation();
-        let admitted = self.hot.admit_insert(row)?;
-        let unkeyed = (generated || self.hot.schema().pk_column_index().is_none())
-            && !self.hot.has_unique_non_pk_indexes();
-        let (_read, _seal_guard, _) = Self::fence_after_cold_check(
-            &self.segment_mgr,
-            self.schema_generation,
-            unkeyed.then_some(admitted_at),
-            |snapshot, loads, generation| {
-                let unsealed_since = generated && generation == admitted_at;
-                self.check_segment_constraints_with_snapshot(
-                    snapshot,
-                    loads,
-                    admitted.row(),
-                    unsealed_since,
-                )
+        let admitted_at = mgr.seal_generation();
+        // The fence, then the snapshot it lets go after, held until the write
+        let mut held = None;
+        let row_id = hot.insert_checked(
+            row,
+            &mut |hot, row| {
+                let unkeyed = (generated || key_at.is_none()) && Self::no_unique_key(hot, row)?;
+                let (read, seal_guard, _) = Self::fence_after_cold_check(
+                    mgr,
+                    schema_generation,
+                    unkeyed.then_some(admitted_at),
+                    |snapshot, loads, generation| {
+                        let unsealed_since = generated && generation == admitted_at;
+                        Self::check_segment_constraints_with_snapshot(
+                            hot,
+                            mgr,
+                            cut,
+                            snapshot,
+                            loads,
+                            row,
+                            unsealed_since,
+                        )
+                    },
+                )?;
+                held = Some((seal_guard, read));
+                Ok(())
             },
+            kept,
         )?;
-        let row_id = admitted.row_id();
-        let stored = kept(admitted.row());
-        self.hot.write_admitted(admitted)?;
         // Checked at this generation, trivially when no volume exists yet
-        self.segment_mgr.record_txn_seal_generation(self.txn_id());
-        Ok((row_id, stored))
+        mgr.record_txn_seal_generation(hot.txn_id());
+        Ok(row_id)
+    }
+
+    /// Whether every unique index besides the key has a NULL of `row`, so no
+    /// volume holds a row it conflicts with
+    fn no_unique_key(hot: &dyn Table, row: &Row) -> Result<bool> {
+        if !row.iter().any(Value::is_null) {
+            return Ok(!hot.has_unique_non_pk_indexes());
+        }
+        let mut none = true;
+        hot.for_each_unique_non_pk_index(&mut |index| {
+            none &= (index.column_ids().iter())
+                .any(|&id| row.get(id as usize).is_none_or(Value::is_null));
+            Ok(())
+        })?;
+        Ok(none)
     }
 
     /// Runs `check` outside the fence on a cold snapshot at a settled
@@ -3373,39 +3422,43 @@ impl SegmentedTable {
         Ok(count)
     }
 
-    /// Checks an admitted row's keys against the volumes; `skip_pk` when its
-    /// primary key was generated and no volume was published since
+    /// Checks an admitted row's keys against the volumes, read with `hot` and
+    /// the pending tombstones at `cut`; `skip_pk` when its primary key was
+    /// generated and no volume was published since
+    #[allow(clippy::too_many_arguments)]
     fn check_segment_constraints_with_snapshot(
-        &self,
+        hot: &dyn Table,
+        segment_mgr: &SegmentManager,
+        cut: i64,
         snapshot: &super::manifest::ColdSnapshot,
         loads: &super::manifest::ColdLoads,
         row: &Row,
         skip_pk: bool,
     ) -> Result<()> {
-        let schema = self.hot.schema();
+        let schema = hot.schema();
 
         // 1. PK constraint: binary search on sorted INT column
         if !skip_pk
             && let Some(pk_idx) = schema.pk_column_index()
             && let Some(pk_value) = row.get(pk_idx)
             && !pk_value.is_null()
-            && let Some(row_id) = self
-                .segment_mgr
-                .check_value_exists_with_snapshot(snapshot, loads, pk_idx, pk_value)?
+            && let Some(row_id) =
+                segment_mgr.check_value_exists_with_snapshot(snapshot, loads, pk_idx, pk_value)?
         {
             // check_value_exists_in_segments filters committed tombstones.
             // A row this txn deleted is no key conflict; the
             // row's unique keys are still checked below
-            if !self
-                .segment_mgr
-                .is_pending_tombstone(self.pending(), row_id)
-            {
+            let pending = Pending {
+                txn_id: hot.txn_id(),
+                cut,
+            };
+            if !segment_mgr.is_pending_tombstone(pending, row_id) {
                 return Err(crate::core::Error::PrimaryKeyConstraint { row_id });
             }
         }
 
         // 2. UNIQUE constraints: scan cold segments with pruning
-        if !self.hot.has_unique_non_pk_indexes() {
+        if !hot.has_unique_non_pk_indexes() {
             return Ok(());
         }
         let check_unique = |idx_name: &str, col_names: &[String], col_indices: &[usize]| {
@@ -3426,7 +3479,10 @@ impl SegmentedTable {
             }
             let values: smallvec::SmallVec<[&Value; 4]> = coerced.iter().collect();
 
-            if let Some(conflict_row_id) = self.find_segment_row_id_by_values_with_snapshot(
+            if let Some(conflict_row_id) = Self::find_segment_row_id_by_values_with_snapshot(
+                hot,
+                segment_mgr,
+                cut,
                 snapshot,
                 Some(loads),
                 col_indices,
@@ -3442,7 +3498,7 @@ impl SegmentedTable {
             }
             Ok(())
         };
-        self.hot.for_each_unique_non_pk_index(&mut |index| {
+        hot.for_each_unique_non_pk_index(&mut |index| {
             check_unique(index.name(), index.column_names(), &unique_positions(index))
         })
     }
@@ -6006,13 +6062,15 @@ impl Table for SegmentedTable {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
-        self.insert_in_order(row, Row::clone)
+        let mut stored = Row::new();
+        let row_id = self.insert_in_order(row, &mut |row| stored = row.clone())?;
+        Ok((row_id, stored))
     }
 
     fn insert_discard(&mut self, row: Row) -> Result<i64> {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
-        Ok(self.insert_in_order(row, |_| ())?.0)
+        self.insert_in_order(row, &mut |_| ())
     }
 
     fn admit_loaded_row(&mut self, row: &mut Row) -> Result<i64> {
@@ -6029,7 +6087,7 @@ impl Table for SegmentedTable {
         #[cfg(feature = "test-failpoints")]
         let mut written = 0;
         for row in rows {
-            self.insert_in_order(row, |_| ())?;
+            self.insert_in_order(row, &mut |_| ())?;
             #[cfg(feature = "test-failpoints")]
             {
                 written += 1;
@@ -10968,7 +11026,6 @@ mod tests {
     use super::super::writer::VolumeBuilder;
     use super::*;
     use crate::core::SchemaBuilder;
-    use crate::storage::traits::AdmittedRow;
     use std::path::PathBuf;
 
     use super::super::manifest::SegmentMeta;
@@ -11190,15 +11247,6 @@ mod tests {
             let id = self.rows.len() as i64 + 1000;
             self.rows.push((id, row.clone()));
             Ok((id, row))
-        }
-        fn admit_insert(&mut self, row: Row) -> Result<AdmittedRow> {
-            let id = self.rows.len() as i64 + 1000;
-            Ok(AdmittedRow::new(id, row, LayoutToken::unissued()))
-        }
-        fn write_admitted(&mut self, admitted: AdmittedRow) -> Result<()> {
-            let (row_id, row, _) = admitted.into_parts();
-            self.rows.push((row_id, row));
-            Ok(())
         }
         fn insert_batch(&mut self, rows: Vec<Row>) -> Result<()> {
             for row in rows {
@@ -11549,6 +11597,31 @@ mod tests {
             ]))
             .unwrap();
         assert_eq!(table.row_count(Deadline::NONE).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_hot_table_without_its_own_checked_insert_judges_sealed_keys() {
+        let schema = test_schema();
+        let hot = MockHotTable::new(schema.clone(), vec![]);
+        let sealed = vec![(
+            2,
+            Row::from_values(vec![Value::Integer(2), Value::Float(20.0)]),
+        )];
+        let mgr = make_segment_mgr(&schema, &sealed);
+        let mut table = SegmentedTable::new(Box::new(hot), mgr);
+
+        let repeated = table.insert(Row::from_values(vec![Value::Integer(2), Value::Float(1.0)]));
+        assert!(
+            matches!(
+                repeated,
+                Err(crate::core::Error::PrimaryKeyConstraint { row_id: 2 })
+            ),
+            "{repeated:?}"
+        );
+        table
+            .insert(Row::from_values(vec![Value::Integer(3), Value::Float(1.0)]))
+            .unwrap();
+        assert_eq!(table.row_count(Deadline::NONE).unwrap(), 2);
     }
 
     #[test]

@@ -31,35 +31,14 @@ use crate::storage::mvcc::version_store::{AggregateCall, GroupBy, LayoutToken};
 use crate::storage::mvcc::VersionStore;
 use crate::storage::traits::{CappedEqual, Index, QueryResult, Scanner};
 
-/// A row an insert admitted with its id taken, which only a handle at the
-/// same row layout writes
-pub struct AdmittedRow {
-    row_id: i64,
-    row: Row,
-    layout: LayoutToken,
+/// A table as a trait object, which a default method hands on
+pub trait AsTable {
+    fn as_table(&self) -> &dyn Table;
 }
 
-impl AdmittedRow {
-    pub(crate) fn new(row_id: i64, row: Row, layout: LayoutToken) -> Self {
-        Self {
-            row_id,
-            row,
-            layout,
-        }
-    }
-
-    /// The id the admission took
-    pub fn row_id(&self) -> i64 {
-        self.row_id
-    }
-
-    /// The row as the table stores it
-    pub fn row(&self) -> &Row {
-        &self.row
-    }
-
-    pub(crate) fn into_parts(self) -> (i64, Row, LayoutToken) {
-        (self.row_id, self.row, self.layout)
+impl<T: Table> AsTable for T {
+    fn as_table(&self) -> &dyn Table {
+        self
     }
 }
 
@@ -315,7 +294,7 @@ impl FoundVersions {
     }
 }
 
-pub trait Table: Send + Sync {
+pub trait Table: Send + Sync + AsTable {
     /// Returns the name of the table
     fn name(&self) -> &str;
 
@@ -461,16 +440,19 @@ pub trait Table: Send + Sync {
         Err(Error::NotSupported("admit_loaded_row".to_string()))
     }
 
-    /// Admits `row` as an insert does, its id taken and the row validated,
-    /// with no key checked yet
-    fn admit_insert(&mut self, _row: Row) -> Result<AdmittedRow> {
-        Err(Error::NotSupported("admit_insert".to_string()))
-    }
-
-    /// Checks the keys of a row `admit_insert` admitted, as an insert checks
-    /// them, and writes it; a row admitted at another layout is refused
-    fn write_admitted(&mut self, _admitted: AdmittedRow) -> Result<()> {
-        Err(Error::NotSupported("write_admitted".to_string()))
+    /// Inserts `row` as `insert_discard` does, with `check` judging it before
+    /// its keys are checked here and `kept` given the row as stored. A store
+    /// that admits rows runs `check` after the admission
+    fn insert_checked(
+        &mut self,
+        row: Row,
+        check: &mut dyn FnMut(&dyn Table, &Row) -> Result<()>,
+        kept: &mut dyn FnMut(&Row),
+    ) -> Result<i64> {
+        check(self.as_table(), &row)?;
+        let (row_id, row) = self.insert_with_id(row)?;
+        kept(&row);
+        Ok(row_id)
     }
 
     /// Writes `plan`, every check done before the first write, so an error

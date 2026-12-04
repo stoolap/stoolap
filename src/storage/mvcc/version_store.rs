@@ -2028,17 +2028,6 @@ pub struct LayoutToken {
     layout: u64,
 }
 
-#[cfg(test)]
-impl LayoutToken {
-    /// A token no store issues, for a test table that keeps no store
-    pub(crate) fn unissued() -> Self {
-        Self {
-            store: 0,
-            layout: 0,
-        }
-    }
-}
-
 /// Issues each version store a number no other store in the process takes
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
