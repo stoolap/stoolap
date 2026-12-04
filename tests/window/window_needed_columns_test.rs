@@ -132,9 +132,10 @@ const SHAPES: [(&str, &str); 8] = [
 ];
 
 #[test]
-fn test_window_decodes_no_column_of_a_sealed_table_it_does_not_name() {
+fn test_window_reads_only_the_columns_it_names() {
     let dir = tempfile::tempdir().unwrap();
     let db = sealed_table(dir.path());
+    let budget: i64 = db.query_one("PRAGMA GROUP_CACHE_MB", ()).unwrap();
     // With no budget every block a read asks for decodes again
     db.execute("PRAGMA GROUP_CACHE_MB = 0", ()).unwrap();
     for (sql, narrowed) in SHAPES {
@@ -156,12 +157,8 @@ fn test_window_decodes_no_column_of_a_sealed_table_it_does_not_name() {
             .any(|&(column, _)| column == PAYLOAD),
         "{sql}: the window that names e.payload decoded no block of it"
     );
-}
-
-#[test]
-fn test_window_over_sealed_and_hot_rows_answers_as_over_its_columns() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = sealed_table(dir.path());
+    db.execute(&format!("PRAGMA GROUP_CACHE_MB = {budget}"), ())
+        .unwrap();
     // Rows not yet sealed, one changing a sealed row and one deleting another
     for i in 2_000..2_100 {
         db.execute(

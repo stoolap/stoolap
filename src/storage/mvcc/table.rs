@@ -5533,7 +5533,6 @@ impl Table for MVCCTable {
         nulls_first: bool,
         limit: usize,
         offset: usize,
-        // Hot rows are shared whole, so a mask saves nothing here
         _needed: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<RowVec>> {
@@ -5844,7 +5843,6 @@ impl Table for MVCCTable {
     fn collect_rows_grouped_by_partition(
         &self,
         column_name: &str,
-        // Hot rows are shared whole, so a mask saves nothing here
         _needed: Option<&[bool]>,
         deadline: Deadline,
     ) -> Result<Option<Vec<(Value, RowVec)>>> {
