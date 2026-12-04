@@ -1558,6 +1558,8 @@ impl SegmentedTable {
     /// Adds to `hot_skip` the hot ids and pending tombstones that hide
     /// sealed copies, read after the volumes they hide rows of
     fn hide_hot_copies(&self, hot_skip: &mut KeySet<i64>) {
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::note_read("seg.hide_hot_copies");
         self.hot.collect_hot_row_ids_into(hot_skip);
         self.segment_mgr
             .insert_pending_tombstones_into(self.pending(), hot_skip);
@@ -9526,10 +9528,10 @@ impl Table for SegmentedTable {
                 }
             }
             let volumes = pruned_volumes;
-            // The hot ids hide sealed copies only in a volume left to read
-            if !volumes.is_empty() {
-                self.hide_hot_copies(&mut hot_skip);
-            }
+            // As the general read: the hot rows read above and the pending
+            // tombstones hide sealed copies, the committed tombstones the rest
+            self.segment_mgr
+                .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
             if self.seal_moved(generation) {
                 return Ok(None);
             }
