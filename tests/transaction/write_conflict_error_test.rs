@@ -952,19 +952,22 @@ fn do_nothing_over_a_value_whose_sealed_row_update_published_only_its_index_is_r
 }
 
 /// A transaction moving row 1 of `a` onto `v = 7` whose commit fails on
-/// `b`, whose key `key` another commit takes first; its commit stops after
+/// `b`, whose key `key` another commit takes first. Its commit tells
+/// whether another holds a key stripe it is about to take, and stops after
 /// the indexes of `a` are published until the sender goes
 #[cfg(feature = "test-failpoints")]
 fn failing_writer(
     db: &Database,
     key: i64,
 ) -> (
+    std::sync::mpsc::Receiver<bool>,
     std::sync::mpsc::Receiver<()>,
     std::sync::mpsc::Sender<()>,
     std::thread::JoinHandle<stoolap::Result<()>>,
 ) {
     let wait = std::time::Duration::from_secs(10);
     let (session, rival) = (db.clone(), db.clone());
+    let (locking_tx, locking) = std::sync::mpsc::channel();
     let (indexed_tx, indexed) = std::sync::mpsc::channel();
     let (go, go_rx) = std::sync::mpsc::channel::<()>();
     let writing = std::thread::spawn(move || {
@@ -972,13 +975,16 @@ fn failing_writer(
         session.execute("UPDATE a SET v = 7 WHERE id = 1", ())?;
         session.execute(&format!("INSERT INTO b VALUES ({key}, {key})"), ())?;
         rival.execute(&format!("INSERT INTO b VALUES ({}, {key})", key + 1), ())?;
+        stoolap::test_failpoints::before_key_stripes_locked(move |held| {
+            let _ = locking_tx.send(held);
+        });
         stoolap::test_failpoints::after_indexes_published(move || {
             let _ = indexed_tx.send(());
             let _ = go_rx.recv_timeout(wait);
         });
         session.execute("COMMIT", ()).map(drop)
     });
-    (indexed, go, writing)
+    (locking, indexed, go, writing)
 }
 
 #[cfg(feature = "test-failpoints")]
@@ -1000,7 +1006,7 @@ fn do_nothing_over_a_value_two_rolled_back_updates_of_a_sealed_row_published_is_
     ] {
         db.execute(sql, ()).unwrap();
     }
-    let (indexed, go, first) = failing_writer(&db, 100);
+    let (_, indexed, go, first) = failing_writer(&db, 100);
     indexed.recv_timeout(wait).unwrap();
     let (second_tx, second) = std::sync::mpsc::channel();
     let (other, writers) = (db.clone(), db.clone());
@@ -1010,10 +1016,13 @@ fn do_nothing_over_a_value_two_rolled_back_updates_of_a_sealed_row_published_is_
             go.send(()).unwrap();
             assert!(first.join().unwrap().is_err(), "the first writer failed");
         });
-        // Holding the key, the statement lets a second writer try to publish
+        // Holding the key, the statement lets a second writer try to publish:
+        // it waits for the stripe, or publishes its entry
         stoolap::test_failpoints::after_key_publication_held(move || {
-            let (indexed, go, writing) = failing_writer(&writers, 200);
-            let _ = indexed.recv_timeout(std::time::Duration::from_millis(500));
+            let (locking, indexed, go, writing) = failing_writer(&writers, 200);
+            if !locking.recv_timeout(wait).unwrap() {
+                indexed.recv_timeout(wait).unwrap();
+            }
             second_tx.send((go, writing)).unwrap();
         });
         other
