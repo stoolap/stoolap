@@ -8274,19 +8274,16 @@ impl Table for SegmentedTable {
                 deadline,
             )?;
             let sealed_copies_checked = hot_top.is_some();
+            let comparisons = where_expr
+                .map(|e| e.collect_comparisons())
+                .unwrap_or_default();
             let hot_rows = match hot_top {
                 Some(rows) => rows,
                 // Hot rows no walk reads would be read whole; none, the volumes
                 // answer, but for a NULL bound, which the WHERE's own read
-                // finds passes no row without the volumes' row groups
+                // takes as before
                 None if walked_only => match self.hot.fast_row_count()? {
-                    Some(0)
-                        if !where_expr.is_some_and(|w| {
-                            w.collect_comparisons().iter().any(|(_, _, v)| v.is_null())
-                        }) =>
-                    {
-                        RowVec::new()
-                    }
+                    Some(0) if !comparisons.iter().any(|(_, _, v)| v.is_null()) => RowVec::new(),
                     _ => return Ok(Some(None)),
                 },
                 None => self
@@ -8308,9 +8305,13 @@ impl Table for SegmentedTable {
             // The tombstones before the volumes, since a compaction removes
             // those it applied only after it published
             let tombstones_arc = self.segment_mgr.tombstone_set_arc();
-            let volumes = self.born_volumes(self.segment_mgr.get_volumes_newest_first_lazy(), &cut);
-            #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::top_k_volumes_taken();
+            let volumes = {
+                let volumes =
+                    self.born_volumes(self.segment_mgr.get_volumes_newest_first_lazy(), &cut);
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::top_k_volumes_taken();
+                volumes
+            };
             // A NaN, which no zone map bounds, comes first descending
             let nan_first =
                 |vol: &FrozenVolume, vcol: usize| !ascending && vol.meta.nan_count(vcol) != Some(0);
@@ -8337,9 +8338,6 @@ impl Table for SegmentedTable {
             }
             ordered.sort_by(|a, b| keep.bound_order(a.2, b.2));
 
-            let comparisons = where_expr
-                .map(|e| e.collect_comparisons())
-                .unwrap_or_default();
             let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::merged_read_collected();

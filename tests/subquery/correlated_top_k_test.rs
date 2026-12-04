@@ -192,8 +192,8 @@ fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
         (by_range, true),
     ];
     check(&mut tx, "sealed", &all);
-    // A NULL bound the walk cannot take: the WHERE's read finds no row,
-    // and no row group is scanned for one
+    // A NULL bound the walk cannot take: the WHERE's read answers, and the
+    // top-k read scans no row group for it
     let null_bound = "SELECT q.k, (SELECT e.v FROM ev e WHERE e.k = q.k AND e.ts >= q.since \
                       ORDER BY e.ts DESC LIMIT 1) FROM qn q ORDER BY q.id";
     let groups = stoolap::test_failpoints::top_k_groups();
@@ -201,7 +201,7 @@ fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
     assert_eq!(
         stoolap::test_failpoints::top_k_groups() - groups,
         0,
-        "row groups scanned for {null_bound}"
+        "row groups the top-k read scanned for {null_bound}"
     );
     assert_eq!(
         rows(&mut tx, null_bound)[1..],
