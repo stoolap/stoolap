@@ -1473,6 +1473,7 @@ fn an_open_refused_by_the_lock_leaves_a_running_rotation_its_prepared_file() {
 
 #[test]
 fn a_prepared_file_a_crash_left_goes_at_the_next_open() {
+    let _guard = failpoint_guard();
     let dir = tempdir().unwrap();
     let dsn = format!("file://{}", dir.path().display());
     let db = Database::open(&dsn).expect("open");
