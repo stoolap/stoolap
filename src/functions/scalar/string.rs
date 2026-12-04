@@ -681,6 +681,43 @@ impl ScalarFunction for ReplaceFunction {
 // REGEXP_REPLACE
 // ============================================================================
 
+/// `s` with the matches of `re` replaced, every one or the first. The result
+/// is built match by match, so a replacement that grows it past the limit is
+/// refused before more is allocated
+fn regexp_replace(re: &regex::Regex, s: &str, replacement: &str, every: bool) -> Result<String> {
+    let mut result = String::with_capacity(s.len());
+    let mut last = 0;
+    if replacement.contains('$') {
+        for caps in re.captures_iter(s) {
+            let Some(whole) = caps.get(0) else {
+                continue;
+            };
+            result.push_str(&s[last..whole.start()]);
+            caps.expand(replacement, &mut result);
+            last = whole.end();
+            check_built_size("REGEXP_REPLACE", result.len())?;
+            if !every {
+                break;
+            }
+        }
+    } else {
+        // A replacement naming no group needs only where each match is,
+        // which the regex finds faster than its groups
+        for found in re.find_iter(s) {
+            result.push_str(&s[last..found.start()]);
+            result.push_str(replacement);
+            last = found.end();
+            check_built_size("REGEXP_REPLACE", result.len())?;
+            if !every {
+                break;
+            }
+        }
+    }
+    result.push_str(&s[last..]);
+    check_built_size("REGEXP_REPLACE", result.len())?;
+    Ok(result)
+}
+
 /// REGEXP_REPLACE function - replaces the matches of a regular expression,
 /// every match unless a flags argument without `g` asks for the first
 #[derive(Default)]
@@ -741,28 +778,12 @@ impl ScalarFunction for RegexpReplaceFunction {
             true => std::borrow::Cow::Owned(format!("(?i){pattern}")),
             false => std::borrow::Cow::Borrowed(pattern.as_str()),
         };
-        let re = crate::core::pattern::cached_regex(&source).map_err(|e| {
+        let result = crate::core::pattern::with_cached_regex(&source, |re| {
+            regexp_replace(re, &s, &replacement, every)
+        })
+        .map_err(|e| {
             Error::invalid_argument(format!("Invalid regular expression '{pattern}': {e}"))
-        })?;
-
-        // The result is built match by match, so a replacement that grows it
-        // past the limit is refused before more is allocated
-        let mut result = String::with_capacity(s.len());
-        let mut last = 0;
-        for caps in re.captures_iter(&s) {
-            let Some(whole) = caps.get(0) else {
-                continue;
-            };
-            result.push_str(&s[last..whole.start()]);
-            caps.expand(&replacement, &mut result);
-            last = whole.end();
-            check_built_size("REGEXP_REPLACE", result.len())?;
-            if !every {
-                break;
-            }
-        }
-        result.push_str(&s[last..]);
-        check_built_size("REGEXP_REPLACE", result.len())?;
+        })??;
 
         Ok(Value::Text(SmartString::from_string(result)))
     }

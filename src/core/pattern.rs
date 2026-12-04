@@ -41,15 +41,24 @@ pub fn clear_regex_cache() {
     REGEX_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
-/// The regex compiled from `source`, kept in this thread's cache so a
-/// pattern read again is not compiled again
-pub fn cached_regex(source: &str) -> Result<regex::Regex, regex::Error> {
-    if let Some(re) = REGEX_CACHE.with(|cache| cache.borrow_mut().get(source).cloned()) {
-        return Ok(re);
-    }
-    let re = regex::Regex::new(source)?;
-    REGEX_CACHE.with(|cache| cache.borrow_mut().put(source.to_string(), re.clone()));
-    Ok(re)
+/// Runs `f` on the regex compiled from `source`, kept in this thread's cache
+/// so a pattern read again is not compiled again. `f` reads the cached regex
+/// itself: a clone starts with empty search caches, which a pattern needing
+/// its automaton builds again on every clone
+pub fn with_cached_regex<R>(
+    source: &str,
+    f: impl FnOnce(&regex::Regex) -> R,
+) -> Result<R, regex::Error> {
+    REGEX_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(re) = cache.get(source) {
+            return Ok(f(re));
+        }
+        let re = regex::Regex::new(source)?;
+        let out = f(&re);
+        cache.put(source.to_string(), re);
+        Ok(out)
+    })
 }
 
 /// A compiled LIKE, ILIKE or GLOB pattern
@@ -181,15 +190,8 @@ impl Pattern {
         // shapes without a regex do
         let flags = if case_insensitive { "(?is)" } else { "(?s)" };
         let source = format!("{flags}^{body}$");
-        let cached = REGEX_CACHE.with(|cache| cache.borrow_mut().get(&source).cloned());
-        if let Some(re) = cached {
-            return Shape::Regex(re);
-        }
-        match regex::Regex::new(&source) {
-            Ok(re) => {
-                REGEX_CACHE.with(|cache| cache.borrow_mut().put(source, re.clone()));
-                Shape::Regex(re)
-            }
+        match with_cached_regex(&source, regex::Regex::clone) {
+            Ok(re) => Shape::Regex(re),
             Err(_) => Shape::Exact(pat.to_string()),
         }
     }
