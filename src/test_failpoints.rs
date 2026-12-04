@@ -3338,6 +3338,7 @@ thread_local! {
     static ROW_ID_ORDER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_COLD_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_SIDE_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOP_K_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SEAL_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOT_TOP_K_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEPT_MEMBER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -4152,12 +4153,21 @@ pub(crate) fn top_k_side_round() {
     TOP_K_SIDE_ROUNDS.with(|n| n.set(n.get() + 1));
 }
 
+/// Row groups this thread's top-k reads scanned, so far
+pub fn top_k_groups() -> usize {
+    TOP_K_GROUPS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn top_k_group_scanned() {
+    TOP_K_GROUPS.with(|n| n.set(n.get() + 1));
+}
+
 thread_local! {
     static TOP_K_VOLUMES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
-/// Run once on this thread when its next top-k read has taken its volumes
-/// and checked no seal moved, before it reads them
+/// Run once on this thread when its next top-k read has taken its volume
+/// list, before it reads the volumes
 pub fn after_top_k_volumes_taken(hook: impl FnOnce() + 'static) {
     TOP_K_VOLUMES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }

@@ -8276,9 +8276,17 @@ impl Table for SegmentedTable {
             let sealed_copies_checked = hot_top.is_some();
             let hot_rows = match hot_top {
                 Some(rows) => rows,
-                // Hot rows no walk reads would be read whole; none, the volumes answer
+                // Hot rows no walk reads would be read whole; none, the volumes
+                // answer, but for a NULL bound, which the WHERE's own read
+                // finds passes no row without the volumes' row groups
                 None if walked_only => match self.hot.fast_row_count()? {
-                    Some(0) => RowVec::new(),
+                    Some(0)
+                        if !where_expr.is_some_and(|w| {
+                            w.collect_comparisons().iter().any(|(_, _, v)| v.is_null())
+                        }) =>
+                    {
+                        RowVec::new()
+                    }
                     _ => return Ok(Some(None)),
                 },
                 None => self
@@ -8301,6 +8309,8 @@ impl Table for SegmentedTable {
             // those it applied only after it published
             let tombstones_arc = self.segment_mgr.tombstone_set_arc();
             let volumes = self.born_volumes(self.segment_mgr.get_volumes_newest_first_lazy(), &cut);
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::top_k_volumes_taken();
             // A NaN, which no zone map bounds, comes first descending
             let nan_first =
                 |vol: &FrozenVolume, vcol: usize| !ascending && vol.meta.nan_count(vcol) != Some(0);
@@ -8336,8 +8346,6 @@ impl Table for SegmentedTable {
             if self.seal_moved(generation) {
                 return Ok(None);
             }
-            #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::top_k_volumes_taken();
             let hot_skip_arc = Arc::new(hot_skip);
             let current_schema = self.hot.schema();
             let all_cols: Vec<usize> = (0..current_schema.columns.len()).collect();
@@ -8561,6 +8569,8 @@ impl Table for SegmentedTable {
                     // best end and stop at the first key the heap cannot use
                     // Otherwise unusable rows pass unbuilt; DESC walks newest first
                     let walk_order = (sorted || !ascending).then_some(sorted && ascending);
+                    #[cfg(feature = "test-failpoints")]
+                    crate::test_failpoints::top_k_group_scanned();
                     let mut scanner =
                         open_scanner(vol, cs, &mapping, (start, end), None, walk_order)?;
                     take_rows(&mut scanner, &mut keep, (slot, vcol, sorted), &held_here)?;

@@ -153,6 +153,9 @@ fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
         // Even ids only, so a hot row can fall inside a range
         "CREATE TABLE ez (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
         "INSERT INTO ez SELECT value * 2, value * 20 FROM generate_series(0, 499)",
+        // Outer rows whose lower bound on `ts` is NULL
+        "CREATE TABLE qn (id INTEGER PRIMARY KEY, k TEXT NOT NULL, since TIMESTAMP)",
+        "INSERT INTO qn VALUES (1, 'k0', NULL), (2, 'k3', NULL)",
         "PRAGMA CHECKPOINT",
     ] {
         db.execute(sql, ()).unwrap();
@@ -189,6 +192,25 @@ fn correlated_top_k_reads_hot_rows_only_by_an_index_walk() {
         (by_range, true),
     ];
     check(&mut tx, "sealed", &all);
+    // A NULL bound the walk cannot take: the WHERE's read finds no row,
+    // and no row group is scanned for one
+    let null_bound = "SELECT q.k, (SELECT e.v FROM ev e WHERE e.k = q.k AND e.ts >= q.since \
+                      ORDER BY e.ts DESC LIMIT 1) FROM qn q ORDER BY q.id";
+    let groups = stoolap::test_failpoints::top_k_groups();
+    check(&mut tx, "sealed, a NULL bound", &[(null_bound, false)]);
+    assert_eq!(
+        stoolap::test_failpoints::top_k_groups() - groups,
+        0,
+        "row groups scanned for {null_bound}"
+    );
+    assert_eq!(
+        rows(&mut tx, null_bound)[1..],
+        [
+            "[Some(Text(\"k0\")), Some(Null(Null))]",
+            "[Some(Text(\"k3\")), Some(Null(Null))]"
+        ],
+        "{null_bound}"
+    );
     tx.rollback().unwrap();
 
     // Hot rows beside them, one inside the first range

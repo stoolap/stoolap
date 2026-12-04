@@ -834,8 +834,9 @@ fn test_top_k_stands_down_until_a_two_table_commit_is_visible() {
 }
 
 /// A top-k read over volumes held as metadata only, compacted after the
-/// read took them: it loads each through the file it captured, so the
-/// newest row is still found and a deleted one still hidden
+/// read took their list: it loads each through the file it captured, so
+/// the newest row is still found, and its tombstones, taken before the
+/// list, keep a deleted one hidden
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn test_top_k_reads_the_volumes_it_took_across_a_compaction() {
