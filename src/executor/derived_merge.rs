@@ -16,6 +16,7 @@
 //! merged into the statement that reads it, which then reads the table
 
 use crate::common::SmartString;
+use crate::core::DataType;
 use crate::parser::ast::{
     AliasedExpression, Expression, GroupByModifier, Identifier, InfixExpression, InfixOperator,
     PrefixOperator, SelectStatement,
@@ -154,9 +155,36 @@ impl Executor {
                 return None;
             }
         }
+        let column_type =
+            |expr: &Expression| named_column(expr).and_then(|name| schema.get_column_type(&name));
+        let columns_of_table = |atoms: &[&Expression]| {
+            (atoms.iter()).all(|a| !is_column(a) || column_type(a).is_some())
+        };
+        // The subquery's WHERE reads its table's columns, never its own
+        // aliases, and raises no error the statement's WHERE, judged
+        // beside it, could spare a row of
+        if (inner.where_clause.as_deref())
+            .is_some_and(|condition| !cannot_fail(condition, &columns_of_table))
+        {
+            return None;
+        }
+        // The statement's WHERE compares the table's columns as it compared
+        // the subquery's, which have no type: with literals of their type,
+        // and with columns of the same type
+        let typed = |atoms: &[&Expression]| {
+            let types: Vec<DataType> = atoms.iter().filter_map(|a| column_type(a)).collect();
+            types.windows(2).all(|pair| pair[0] == pair[1])
+                && atoms.iter().all(|a| match a {
+                    Expression::Parameter(_) => false,
+                    column if is_column(column) => column_type(column).is_some(),
+                    literal => types.iter().all(|t| literal_fits(*t, literal)),
+                })
+        };
         let outer_where = match stmt.where_clause.as_deref() {
-            Some(condition) if !cannot_fail(condition) => return None,
-            Some(condition) => Some(read.map(condition)?),
+            Some(condition) => match read.map(condition)? {
+                mapped if cannot_fail(&mapped, &typed) => Some(mapped),
+                _ => return None,
+            },
             None => None,
         };
         let where_clause = match (inner.where_clause.as_deref(), outer_where) {
@@ -217,7 +245,6 @@ fn merges_inner(inner: &SelectStatement) -> bool {
         && inner.limit.is_none()
         && inner.offset.is_none()
         && inner.set_operations.is_empty()
-        && inner.where_clause.as_deref().is_none_or(reads_no_statement)
 }
 
 /// The name a subquery's unaliased column item gives its column
@@ -226,24 +253,6 @@ fn column_named(item: &Expression) -> Option<&SmartString> {
         Expression::Identifier(id) => Some(&id.value_lower),
         Expression::QualifiedIdentifier(q) => Some(&q.name.value_lower),
         _ => None,
-    }
-}
-
-/// Whether `expr` holds no subquery and no window
-fn reads_no_statement(expr: &Expression) -> bool {
-    match expr {
-        Expression::Exists(_)
-        | Expression::ScalarSubquery(_)
-        | Expression::AllAny(_)
-        | Expression::QuantifiedSet(_)
-        | Expression::Window(_)
-        | Expression::SubquerySource(_) => false,
-        other => other
-            .try_for_each_child(&mut |child| match reads_no_statement(child) {
-                true => Ok(()),
-                false => Err(()),
-            })
-            .is_ok(),
     }
 }
 
@@ -270,12 +279,14 @@ fn named(expr: Expression, name: String) -> Expression {
 
 /// Whether `condition` gives a truth value for every row without an error:
 /// comparisons, IS tests, IN lists and BETWEENs of columns, literals and
-/// parameters, joined by AND, OR and NOT
-fn cannot_fail(condition: &Expression) -> bool {
+/// parameters, joined by AND, OR and NOT, the atoms of each one test
+/// passing `fits`
+fn cannot_fail(condition: &Expression, fits: &dyn Fn(&[&Expression]) -> bool) -> bool {
+    let test = |atoms: &[&Expression]| atoms.iter().all(|a| atom(a)) && fits(atoms);
     match condition {
         Expression::Infix(infix) => match infix.op_type {
             InfixOperator::And | InfixOperator::Or => {
-                cannot_fail(&infix.left) && cannot_fail(&infix.right)
+                cannot_fail(&infix.left, fits) && cannot_fail(&infix.right, fits)
             }
             InfixOperator::Equal
             | InfixOperator::NotEqual
@@ -286,25 +297,52 @@ fn cannot_fail(condition: &Expression) -> bool {
             | InfixOperator::Is
             | InfixOperator::IsNot
             | InfixOperator::IsDistinctFrom
-            | InfixOperator::IsNotDistinctFrom => atom(&infix.left) && atom(&infix.right),
+            | InfixOperator::IsNotDistinctFrom => test(&[&infix.left, &infix.right]),
             _ => false,
         },
         Expression::Prefix(prefix) => {
-            matches!(prefix.op_type, PrefixOperator::Not) && cannot_fail(&prefix.right)
+            matches!(prefix.op_type, PrefixOperator::Not) && cannot_fail(&prefix.right, fits)
         }
         Expression::In(list) => {
-            atom(&list.left)
-                && match list.right.as_ref() {
-                    Expression::List(l) => l.elements.iter().all(atom),
-                    Expression::ExpressionList(l) => l.expressions.iter().all(atom),
-                    _ => false,
-                }
+            let members = match list.right.as_ref() {
+                Expression::List(l) => &l.elements,
+                Expression::ExpressionList(l) => &l.expressions,
+                _ => return false,
+            };
+            test(
+                &std::iter::once(&*list.left)
+                    .chain(members)
+                    .collect::<Vec<_>>(),
+            )
         }
-        Expression::Between(between) => {
-            atom(&between.expr) && atom(&between.lower) && atom(&between.upper)
-        }
+        Expression::Between(between) => test(&[&between.expr, &between.lower, &between.upper]),
         _ => false,
     }
+}
+
+/// Whether a literal compares with a column of type `column` as it stands:
+/// a value the comparison would first convert, such as text that names a
+/// timestamp, may compare otherwise once the column is the table's
+fn literal_fits(column: DataType, literal: &Expression) -> bool {
+    matches!(
+        (column, literal),
+        (_, Expression::NullLiteral(_))
+            | (DataType::Integer, Expression::IntegerLiteral(_))
+            | (
+                DataType::Float,
+                Expression::FloatLiteral(_) | Expression::IntegerLiteral(_)
+            )
+            | (DataType::Text, Expression::StringLiteral(_))
+            | (DataType::Boolean, Expression::BooleanLiteral(_))
+    )
+}
+
+/// Whether `expr` names a column
+fn is_column(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::Identifier(_) | Expression::QualifiedIdentifier(_)
+    )
 }
 
 /// A column, a literal or a parameter

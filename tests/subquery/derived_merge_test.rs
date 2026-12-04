@@ -43,7 +43,15 @@ const MERGED: [&str; 8] = [
 
 /// Statements whose subquery runs on its own: what it gives or how the
 /// statement reads it could differ from the table's read
-const KEPT: [&str; 12] = [
+const KEPT: [&str; 17] = [
+    // A subquery WHERE that reads its own alias, or can fail on a row the
+    // statement's WHERE would spare
+    "SELECT COUNT(*) FROM (SELECT v AS c FROM ev WHERE c > 0) q",
+    "SELECT c FROM (SELECT n AS c FROM flags WHERE n + 1 > 0) q WHERE c < 10",
+    // A comparison that would convert its literal to the table column's type
+    "SELECT id FROM (SELECT id, b FROM flags) q WHERE b IS NOT DISTINCT FROM 'garbage'",
+    "SELECT id FROM (SELECT id, b FROM flags) q WHERE b IS DISTINCT FROM 'garbage' ORDER BY id",
+    "SELECT id FROM (SELECT id, ts FROM flags) q WHERE ts IS NOT DISTINCT FROM 'garbage'",
     // An item named as another column of the table, which a key reads
     // before the column
     "SELECT v, id FROM (SELECT v AS id, id AS v FROM ev) q WHERE id > 1 ORDER BY id, v",
@@ -61,8 +69,9 @@ const KEPT: [&str; 12] = [
 ];
 
 /// The prepared statement and its arguments
-const PREPARED: &str = "SELECT k, COUNT(*) FROM (SELECT v AS c, k FROM ev WHERE v > $1) q \
-     WHERE k <> $2 GROUP BY k ORDER BY k";
+const PREPARED: &str =
+    "SELECT k, COUNT(*) FROM (SELECT v AS c, k FROM ev WHERE v > $1 AND k <> $2) q \
+     WHERE c < 15 GROUP BY k ORDER BY k";
 
 fn setup(db: &Database) {
     for sql in [
@@ -71,6 +80,9 @@ fn setup(db: &Database) {
         "INSERT INTO ev SELECT value, 'k' || CAST(value % 5 AS TEXT), \
          CASE WHEN value % 17 = 0 THEN NULL ELSE value % 23 - 3 END FROM generate_series(0, 199)",
         "CREATE VIEW pos AS SELECT id, v FROM ev WHERE v > 0",
+        "CREATE TABLE flags (id INTEGER PRIMARY KEY, b BOOLEAN, ts TIMESTAMP, n INTEGER)",
+        "INSERT INTO flags VALUES (1, NULL, NULL, 1), (2, TRUE, '2026-01-01 00:00:00', 9223372036854775807), \
+         (3, FALSE, '2025-01-01 00:00:00', 2)",
     ] {
         db.execute(sql, ()).unwrap();
     }
@@ -172,6 +184,11 @@ fn check(db: &Database, ctx: &str) {
     assert_ne!(inside, before);
     tx.rollback().unwrap();
 
+    let plan = collect(db.query(&format!("EXPLAIN {PREPARED}"), (0, "k1"))).unwrap();
+    assert!(
+        !plan.iter().any(|line| line.contains("Derived")),
+        "{plan:?}"
+    );
     let statement = db.prepare(PREPARED).unwrap();
     for params in [[0, 1], [10, 3], [-5, 9]] {
         let mut tx = db.begin().unwrap();
