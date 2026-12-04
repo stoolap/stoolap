@@ -348,6 +348,7 @@ impl Executor {
             aggregate: None,
             names: &[],
             pushed: None,
+            filtered: None,
             ordered: None,
             empty_unless: None,
             body: Vec::new(),

@@ -319,6 +319,8 @@ pub struct PlanText<'a> {
     pub names: &'a [String],
     /// The conjuncts the read takes
     pub pushed: Option<&'a Expression>,
+    /// The WHERE, which the table's aggregates compute whole
+    pub filtered: Option<&'a Expression>,
     /// The ORDER BY column, or columns, and direction of an ordered read
     pub ordered: Option<(std::borrow::Cow<'a, str>, bool)>,
     /// The WHERE's constant terms, whose run reads no row unless they hold
@@ -426,7 +428,7 @@ fn read_lines(read: &Read, text: &PlanText<'_>, lines: &mut Vec<String>) {
             _,
         ) => {
             let table = text.table;
-            match (source, column, text.pushed) {
+            match (source, column, text.filtered) {
                 (GlobalSource::IndexBound, Some(column), _) => {
                     alternative(lines, format!("IndexBound {table} ({column})"));
                     alternative(lines, format!("Stats {table}"));
@@ -459,7 +461,7 @@ fn read_lines(read: &Read, text: &PlanText<'_>, lines: &mut Vec<String>) {
                 .join(", ");
             match source {
                 GroupedSource::Storage => {
-                    let line = match text.pushed {
+                    let line = match text.filtered {
                         Some(pushed) => format!("StorageGrouped {table} ({group}) {pushed}"),
                         None => format!("StorageGrouped {table} ({group})"),
                     };

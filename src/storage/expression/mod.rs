@@ -32,6 +32,7 @@ pub mod cast;
 pub mod column_pair;
 pub mod comparison;
 pub mod compiled;
+pub mod computed;
 pub mod function;
 pub mod in_list;
 pub mod like;
@@ -51,6 +52,7 @@ pub use cast::{CastExpr, CompoundExpr};
 pub use column_pair::ColumnPairExpr;
 pub use comparison::ComparisonExpr;
 pub use compiled::CompiledFilter;
+pub use computed::ComputedConditionExpr;
 pub use function::{FunctionArg, FunctionExpr};
 pub use in_list::InListExpr;
 pub use like::LikeExpr;
@@ -195,6 +197,11 @@ pub trait Expression: Send + Sync + Debug {
         None
     }
 
+    /// The expression when it compares arithmetic over columns
+    fn computed_condition(&self) -> Option<&ComputedConditionExpr> {
+        None
+    }
+
     /// Clone the expression into a boxed trait object
     fn clone_box(&self) -> Box<dyn Expression>;
 
@@ -246,18 +253,25 @@ pub fn passes(expr: &dyn Expression, fallible: bool, row: &Row) -> Result<bool> 
     }
 }
 
-/// A column compared with a value, and two columns compared
+/// A column compared with a value, two columns compared, and a comparison
+/// of arithmetic over columns
 pub type ConjunctiveParts<'e> = (
     Vec<(&'e str, Operator, &'e Value)>,
     Vec<(&'e str, Operator, &'e str)>,
+    Vec<&'e ComputedConditionExpr>,
 );
 
-/// The comparisons with a value and the comparisons of two columns that
-/// `expr` is a conjunction of; None when it holds any other predicate
+/// The comparisons with a value, the comparisons of two columns and the
+/// computed conditions that `expr` is a conjunction of; None when it holds
+/// any other predicate
 pub fn conjunctive_parts(expr: &dyn Expression) -> Option<ConjunctiveParts<'_>> {
     fn walk<'e>(expr: &'e dyn Expression, parts: &mut ConjunctiveParts<'e>) -> bool {
         if let Some(pair) = expr.column_pair() {
             parts.1.push(pair);
+            return true;
+        }
+        if let Some(computed) = expr.computed_condition() {
+            parts.2.push(computed);
             return true;
         }
         if let Some(operands) = expr.get_and_operands() {
@@ -269,7 +283,7 @@ pub fn conjunctive_parts(expr: &dyn Expression) -> Option<ConjunctiveParts<'_>> 
         parts.0.extend(expr.collect_comparisons());
         true
     }
-    let mut parts = (Vec::new(), Vec::new());
+    let mut parts = (Vec::new(), Vec::new(), Vec::new());
     walk(expr, &mut parts).then_some(parts)
 }
 

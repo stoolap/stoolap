@@ -39,7 +39,7 @@ use crate::core::{
 };
 use crate::executor::expression::{ArgumentProgram, ExpressionBatch};
 use crate::functions::aggregate::{CompiledAggregate, GroupedAggregates};
-use crate::storage::expression::{passes, Expression};
+use crate::storage::expression::{passes, ComputedConditionExpr, Expression};
 use crate::storage::index::id_list::GroupIds;
 use crate::storage::mvcc::commit_log::ReadPoint;
 use crate::storage::mvcc::index_plan::{self, IndexPlan};
@@ -9218,18 +9218,32 @@ impl Table for SegmentedTable {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::note_read("seg.compute_grouped_aggregates");
         // Only a conjunction of comparisons, with a value or of two columns,
-        // runs on the raw arrays
-        let (comparisons, column_pairs) = match filter {
+        // and of computed conditions runs on the raw arrays
+        let (comparisons, column_pairs, conditions) = match filter {
             Some(filter) => match crate::storage::expression::conjunctive_parts(filter) {
-                Some((comparisons, pairs)) if !(comparisons.is_empty() && pairs.is_empty()) => {
-                    (comparisons, pairs)
+                Some((comparisons, pairs, conditions))
+                    if !(comparisons.is_empty() && pairs.is_empty() && conditions.is_empty()) =>
+                {
+                    (comparisons, pairs, conditions)
                 }
                 _ => return Ok(None),
             },
-            None => (Vec::new(), Vec::new()),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
 
         let schema = self.hot.schema().clone();
+        // Each computed condition with the table places of the columns it reads
+        let mut computed: Vec<(&ComputedConditionExpr, Vec<usize>)> =
+            Vec::with_capacity(conditions.len());
+        for condition in conditions {
+            let places = (condition.names().iter())
+                .map(|name| crate::storage::expression::find_column_index(&schema, name))
+                .collect::<Option<Vec<usize>>>();
+            match places {
+                Some(places) => computed.push((condition, places)),
+                None => return Ok(None),
+            }
+        }
         // Two columns compared are each a number or a timestamp
         let mut pairs: Vec<(usize, crate::core::Operator, usize)> =
             Vec::with_capacity(column_pairs.len());
@@ -9368,7 +9382,13 @@ impl Table for SegmentedTable {
             // access rule picks for it, as the statement's scan would
             let plan = filter.and_then(|filter| self.hot.index_plan(filter));
             let access = plan.as_ref().map_or(ScanAccess::Seq, ScanAccess::Index);
-            let hot_rows = self.hot.collect_access_rows(access, filter, deadline)?;
+            // The statement's read raises the first error of the volumes,
+            // oldest first, then of the hot rows: a computed condition's
+            // error leaves the statement to that read
+            let hot_rows = match self.hot.collect_access_rows(access, filter, deadline) {
+                Err(_) if !computed.is_empty() => return Ok(Some(None)),
+                hot_rows => hot_rows?,
+            };
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::hot_and_cold_reads_split();
             let mut hot_skip: KeySet<i64> =
@@ -9419,9 +9439,10 @@ impl Table for SegmentedTable {
             if !fed {
                 return Ok(Some(None));
             }
-            // A hot row's expression failed: the volumes are not read
+            // A hot row's expression failed: the volumes are not read, and
+            // with a computed condition one of theirs may fail first
             if groups.has_failed() {
-                return Ok(Some(Some(groups)));
+                return Ok(Some(computed.is_empty().then_some(groups)));
             }
 
             // --- Cold volumes (THE FAST PATH) ------------------------------------
@@ -9440,6 +9461,46 @@ impl Table for SegmentedTable {
                 left: usize,
                 op: crate::core::Operator,
                 right: usize,
+            }
+            // A computed condition with each of its cells: a volume column, or
+            // the value a column the volume does not hold reads as
+            enum Cell {
+                Column(usize),
+                Fixed(Value),
+            }
+            struct PhysComputed<'e> {
+                condition: &'e ComputedConditionExpr,
+                cells: Vec<Cell>,
+            }
+            // Whether row `i` passes every computed condition, its cells read
+            // into `values`; a condition's error is kept in `part` and the
+            // row does not pass
+            #[inline(never)]
+            fn computed_pass(
+                vol: &FrozenVolume,
+                computed: &[PhysComputed<'_>],
+                i: usize,
+                values: &mut Vec<Value>,
+                part: &mut GroupedAggregates,
+            ) -> std::io::Result<bool> {
+                for each in computed {
+                    values.clear();
+                    for cell in &each.cells {
+                        values.push(match cell {
+                            Cell::Column(phys) => vol.columns.get(*phys)?.get_value(i),
+                            Cell::Fixed(value) => value.clone(),
+                        });
+                    }
+                    match each.condition.answer_cells(values.iter()) {
+                        Ok(Some(true)) => {}
+                        Ok(_) => return Ok(false),
+                        Err(error) => {
+                            part.fail(error);
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
             }
             // Whether row `i` passes every comparison of two columns, as
             // `sql_compare_op` answers their values
@@ -9738,6 +9799,22 @@ impl Table for SegmentedTable {
                             }
                         }
                     }
+                    let mut phys_computed: Vec<PhysComputed<'_>> = Vec::with_capacity(computed.len());
+                    for (condition, places) in &computed {
+                        let mut cells = Vec::with_capacity(places.len());
+                        for &place in places {
+                            use super::writer::ColSource::{Default, Volume};
+                            cells.push(match mapping.sources.get(place) {
+                                Some(Volume(phys)) => Cell::Column(*phys),
+                                Some(Default(value)) => Cell::Fixed(value.clone()),
+                                None => {
+                                    bail.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    return Ok(None);
+                                }
+                            });
+                        }
+                        phys_computed.push(PhysComputed { condition, cells });
+                    }
 
                     // Row-group skip decisions
                     let row_group_skips: Vec<bool> = if !vol.meta.row_groups.is_empty() {
@@ -9779,10 +9856,20 @@ impl Table for SegmentedTable {
                     // takes inputs of its own, so the column calls' loop keeps
                     // the plain ones
                     #[allow(clippy::type_complexity)]
+                    // What a volume's rows are tested by: its predicates, the
+                    // row groups they skip and the rows shown
+                    type VolumeRows<'r, 'e> = (
+                        &'r [PhysPred],
+                        &'r [PhysPair],
+                        &'r [PhysComputed<'e>],
+                        &'r [bool],
+                        &'r ShownRows,
+                        Deadline,
+                    );
                     fn scan_as<'v, K: GroupOf>(
                         expressions: bool,
                         calls: (&'v FrozenVolume, &super::writer::ColumnMapping, &[AggregateCall]),
-                        rows: (&[PhysPred], &[PhysPair], &[bool], &ShownRows, Deadline),
+                        rows: VolumeRows<'_, '_>,
                         key: K,
                         part: &mut GroupedAggregates,
                     ) -> Result<bool> {
@@ -9800,13 +9887,7 @@ impl Table for SegmentedTable {
                             &super::writer::ColumnMapping,
                             &[AggregateCall],
                         ),
-                        (preds, pairs, skips, shown, deadline): (
-                            &[PhysPred],
-                            &[PhysPair],
-                            &[bool],
-                            &ShownRows,
-                            Deadline,
-                        ),
+                        (preds, pairs, computed, skips, shown, deadline): VolumeRows<'_, '_>,
                         key: K,
                         part: &mut GroupedAggregates,
                     ) -> Result<bool> {
@@ -9852,11 +9933,11 @@ impl Table for SegmentedTable {
                                 true => feed(
                                     candidates.iter().map(|&at| g_start + at),
                                     calls,
-                                    rows,
+                                    (rows, computed),
                                     state,
                                     part,
                                 )?,
-                                false => feed(g_start..g_end, calls, rows, state, part)?,
+                                false => feed(g_start..g_end, calls, (rows, computed), state, part)?,
                             };
                             let Some(mut fed) = fed else {
                                 return Ok(false);
@@ -9864,6 +9945,9 @@ impl Table for SegmentedTable {
                             // A row's expression failed: the statement fails with it
                             if let Some(error) = fed.1.as_mut().and_then(In::take_error) {
                                 part.fail(error);
+                                return Ok(true);
+                            }
+                            if part.has_failed() {
                                 return Ok(true);
                             }
                             state = fed;
@@ -9882,7 +9966,10 @@ impl Table for SegmentedTable {
                             &super::writer::ColumnMapping,
                             &[AggregateCall],
                         ),
-                        (preds, pairs, prefiltered, shown): (&[PhysPred], &[PhysPair], bool, &ShownRows),
+                        ((preds, pairs, prefiltered, shown), computed): (
+                            (&[PhysPred], &[PhysPair], bool, &ShownRows),
+                            &[PhysComputed<'_>],
+                        ),
                         (mut key, inputs): (K, Option<In>),
                         part: &mut GroupedAggregates,
                     ) -> Result<Option<(K, Option<In>)>> {
@@ -9907,6 +9994,8 @@ impl Table for SegmentedTable {
                             Ok(pairs.is_empty() || pairs_pass(vol, pairs, i)?)
                         }
                         let rows = (preds, pairs, prefiltered, shown);
+                        // The cells of the computed conditions at one row
+                        let mut values = Vec::new();
                         let mut positions = positions;
                         let mut inputs = match inputs {
                             Some(inputs) => inputs,
@@ -9915,6 +10004,12 @@ impl Table for SegmentedTable {
                                     return Ok(Some((key, None)));
                                 };
                                 if !passes(vol, rows, i)? {
+                                    continue;
+                                }
+                                if !computed_pass(vol, computed, i, &mut values, part)? {
+                                    if part.has_failed() {
+                                        return Ok(Some((key, None)));
+                                    }
                                     continue;
                                 }
                                 let Some(mut inputs) = In::resolve(vol, mapping, aggregates)? else {
@@ -9928,7 +10023,7 @@ impl Table for SegmentedTable {
                         };
                         // A new key past the group cap drops its row; a
                         // failed row ends the rows before another group is made
-                        if preds.is_empty() && pairs.is_empty() {
+                        if preds.is_empty() && pairs.is_empty() && computed.is_empty() {
                             for i in positions.filter(|&i| shown.has(i)) {
                                 if inputs.stopped() {
                                     break;
@@ -9937,12 +10032,24 @@ impl Table for SegmentedTable {
                                     inputs.feed_in(part, group, i);
                                 }
                             }
-                        } else {
+                        } else if computed.is_empty() {
                             for i in positions {
                                 if inputs.stopped() {
                                     break;
                                 }
                                 if passes(vol, rows, i)?
+                                    && let Some(group) = key.group(part, i)
+                                {
+                                    inputs.feed_in(part, group, i);
+                                }
+                            }
+                        } else {
+                            for i in positions {
+                                if inputs.stopped() || part.has_failed() {
+                                    break;
+                                }
+                                if passes(vol, rows, i)?
+                                    && computed_pass(vol, computed, i, &mut values, part)?
                                     && let Some(group) = key.group(part, i)
                                 {
                                     inputs.feed_in(part, group, i);
@@ -9960,7 +10067,7 @@ impl Table for SegmentedTable {
                     fn walk_candidates<'v>(
                         table: &SegmentedTable,
                         cs: &'v super::manifest::ColdSegment,
-                        (preds, pairs): (&[PhysPred], &[PhysPair]),
+                        (preds, pairs, computed): (&[PhysPred], &[PhysPair], &[PhysComputed<'_>]),
                         walk: &mut super::secondary::SideWalk,
                         (tombstones, hot_skip, cut, deadline): (
                             &KeyMap<i64, u64>,
@@ -10009,6 +10116,9 @@ impl Table for SegmentedTable {
                         }
                         let mut held: Vec<Held> = vec![None; preds.len()];
                         let mut pair_held: Vec<(Held, Held)> = vec![(None, None); pairs.len()];
+                        let mut computed_held: Vec<Vec<Held>> =
+                            computed.iter().map(|each| vec![None; each.cells.len()]).collect();
+                        let mut values = Vec::new();
                         let mut calls: Option<(usize, Vec<Call<'v>>)> = None;
                         while let Some(i) = walk.next_position().map_err(side_error)? {
                             deadline.charge(DeadlineSite::StorageAggregate, 1)?;
@@ -10042,6 +10152,29 @@ impl Table for SegmentedTable {
                                 let right = right.get_value(local);
                                 all_pass = crate::core::predicate::sql_compare_op(&left, pair.op, &right)
                                     == Some(true);
+                            }
+                            // A computed condition, its cells read from their row groups
+                            for (each, held) in computed.iter().zip(computed_held.iter_mut()) {
+                                if !all_pass {
+                                    break;
+                                }
+                                values.clear();
+                                for (cell, held) in each.cells.iter().zip(held.iter_mut()) {
+                                    values.push(match cell {
+                                        Cell::Column(phys) => {
+                                            let (column, local) = at(vol, held, *phys, i, shift)?;
+                                            column.get_value(local)
+                                        }
+                                        Cell::Fixed(value) => value.clone(),
+                                    });
+                                }
+                                match each.condition.answer_cells(values.iter()) {
+                                    Ok(answer) => all_pass = answer == Some(true),
+                                    Err(error) => {
+                                        part.fail(error);
+                                        return Ok(true);
+                                    }
+                                }
                             }
                             if !all_pass {
                                 continue;
@@ -10100,12 +10233,15 @@ impl Table for SegmentedTable {
                         let walked = walk_candidates(
                             self,
                             cs,
-                            (&phys_preds, &phys_pairs),
+                            (&phys_preds, &phys_pairs, &phys_computed),
                             &mut walk,
                             view,
                             calls,
                             &mut part,
                         )?;
+                        if part.has_failed() {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         return Ok(walked.then_some(part));
                     }
 
@@ -10129,6 +10265,7 @@ impl Table for SegmentedTable {
                     let rows = (
                         &phys_preds[..],
                         &phys_pairs[..],
+                        &phys_computed[..],
                         &row_group_skips[..],
                         &shown,
                         deadline,
@@ -10252,6 +10389,10 @@ impl Table for SegmentedTable {
                 }
             }
 
+            // The volumes' first error need not be the oldest volume's
+            if failed.load(std::sync::atomic::Ordering::Relaxed) && !computed.is_empty() {
+                return Ok(Some(None));
+            }
             self.check_cold()?;
             // A run whose last charge read no clock is checked once more
             deadline.check()?;

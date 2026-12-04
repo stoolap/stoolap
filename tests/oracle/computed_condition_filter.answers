@@ -1,0 +1,48 @@
+2	478745d4ead07b14	memory: SELECT COUNT(*) FROM r WHERE NOT (c * a > 100) AND x = 2
+1	12ef3688ca6e0abe	memory: SELECT COUNT(*) FROM r WHERE c * a > 100
+2	47807dd4eacabb8e	memory: SELECT COUNT(*) FROM r WHERE x = 2 AND ABS(c) * a > 100
+2	47807dd4eacabb8e	memory: SELECT COUNT(*) FROM r WHERE x = 2 AND LENGTH(d) * a > 3
+2	4783dfd4eacd97eb	memory: SELECT COUNT(*) FROM r WHERE x = 2 AND a + c >= f
+2	479847d4eadef1ad	memory: SELECT COUNT(*) FROM r WHERE x = 2 AND c * a > (SELECT MIN(w) FROM s)
+2	478745d4ead07b14	memory: SELECT COUNT(*) FROM r WHERE x = 2 AND c / (a - 10) > 0
+2	479847d4eadef1ad	memory: SELECT COUNT(*) FROM r WHERE x = 2 AND r.c * r.a > 100
+2	cc5a270372d7d655	memory: SELECT COUNT(*), SUM(a) FROM r WHERE x = 2 AND a % 3 = 1
+2	3de36004e57c1f63	memory: SELECT COUNT(*), SUM(v) FROM r WHERE c * a > 100 AND x = 2
+2	3de36004e57c1f63	memory: SELECT COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100
+2	3de36004e57c1f63	memory: SELECT COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100 AND v > a
+1	12ef3688ca6e0abe	memory: SELECT d, COUNT(*) FROM r WHERE c * a > 100 GROUP BY d
+3	f57e17ad8023bfc3	memory: SELECT d, COUNT(*) FROM r WHERE x = 2 AND f * 2.5 > a GROUP BY d
+4	7428076eeaf6a1b7	memory: SELECT d, COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100 GROUP BY d
+3	0c5973f05dead7c3	memory: SELECT d, MIN(v), MAX(v) FROM r WHERE x = 2 AND -a < c - 10 GROUP BY d
+2	4783dfd4eacd97eb	mixed: SELECT COUNT(*) FROM r WHERE NOT (c * a > 100) AND x = 2
+1	12ef3688ca6e0abe	mixed: SELECT COUNT(*) FROM r WHERE c * a > 100
+2	4783dfd4eacd97eb	mixed: SELECT COUNT(*) FROM r WHERE x = 2 AND ABS(c) * a > 100
+2	47807dd4eacabb8e	mixed: SELECT COUNT(*) FROM r WHERE x = 2 AND LENGTH(d) * a > 3
+2	4783dfd4eacd97eb	mixed: SELECT COUNT(*) FROM r WHERE x = 2 AND a + c >= f
+2	47807dd4eacabb8e	mixed: SELECT COUNT(*) FROM r WHERE x = 2 AND c * a > (SELECT MIN(w) FROM s)
+2	4783dfd4eacd97eb	mixed: SELECT COUNT(*) FROM r WHERE x = 2 AND c / (a - 10) > 0
+2	47807dd4eacabb8e	mixed: SELECT COUNT(*) FROM r WHERE x = 2 AND r.c * r.a > 100
+2	cc5a270372d7d655	mixed: SELECT COUNT(*), SUM(a) FROM r WHERE x = 2 AND a % 3 = 1
+2	e15e78b261fb1dcc	mixed: SELECT COUNT(*), SUM(v) FROM r WHERE c * a > 100 AND x = 2
+2	e15e78b261fb1dcc	mixed: SELECT COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100
+2	e15e78b261fb1dcc	mixed: SELECT COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100 AND v > a
+1	12ef3688ca6e0abe	mixed: SELECT d, COUNT(*) FROM r WHERE c * a > 100 GROUP BY d
+3	f57e17ad8023bfc3	mixed: SELECT d, COUNT(*) FROM r WHERE x = 2 AND f * 2.5 > a GROUP BY d
+3	f2e576947f524748	mixed: SELECT d, COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100 GROUP BY d
+2	8fb98e2146934d9d	mixed: SELECT d, MIN(v), MAX(v) FROM r WHERE x = 2 AND -a < c - 10 GROUP BY d
+2	478745d4ead07b14	sealed: SELECT COUNT(*) FROM r WHERE NOT (c * a > 100) AND x = 2
+1	12ef3688ca6e0abe	sealed: SELECT COUNT(*) FROM r WHERE c * a > 100
+2	47807dd4eacabb8e	sealed: SELECT COUNT(*) FROM r WHERE x = 2 AND ABS(c) * a > 100
+2	47807dd4eacabb8e	sealed: SELECT COUNT(*) FROM r WHERE x = 2 AND LENGTH(d) * a > 3
+2	4783dfd4eacd97eb	sealed: SELECT COUNT(*) FROM r WHERE x = 2 AND a + c >= f
+2	479847d4eadef1ad	sealed: SELECT COUNT(*) FROM r WHERE x = 2 AND c * a > (SELECT MIN(w) FROM s)
+2	478745d4ead07b14	sealed: SELECT COUNT(*) FROM r WHERE x = 2 AND c / (a - 10) > 0
+2	479847d4eadef1ad	sealed: SELECT COUNT(*) FROM r WHERE x = 2 AND r.c * r.a > 100
+2	cc5a270372d7d655	sealed: SELECT COUNT(*), SUM(a) FROM r WHERE x = 2 AND a % 3 = 1
+2	3de36004e57c1f63	sealed: SELECT COUNT(*), SUM(v) FROM r WHERE c * a > 100 AND x = 2
+2	3de36004e57c1f63	sealed: SELECT COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100
+2	3de36004e57c1f63	sealed: SELECT COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100 AND v > a
+1	12ef3688ca6e0abe	sealed: SELECT d, COUNT(*) FROM r WHERE c * a > 100 GROUP BY d
+3	f57e17ad8023bfc3	sealed: SELECT d, COUNT(*) FROM r WHERE x = 2 AND f * 2.5 > a GROUP BY d
+4	7428076eeaf6a1b7	sealed: SELECT d, COUNT(*), SUM(v) FROM r WHERE x = 2 AND c * a > 100 GROUP BY d
+3	0c5973f05dead7c3	sealed: SELECT d, MIN(v), MAX(v) FROM r WHERE x = 2 AND -a < c - 10 GROUP BY d
