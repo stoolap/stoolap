@@ -1211,7 +1211,7 @@ impl MVCCTable {
                     }
                     continue;
                 };
-                if matches!(how, Read::Range | Read::LikePrefix { .. }) != ranged {
+                if matches!(how, Read::Range | Read::LikePrefix { .. } | Read::NotEqual) != ranged {
                     continue;
                 }
                 let cap = if ranged { fewest } else { usize::MAX };
@@ -1349,6 +1349,23 @@ impl MVCCTable {
                 }
                 (None, None) => None,
             },
+            // The two ranges are read only while the value holds at least
+            // as many rows: past that a scan reads fewer
+            Read::NotEqual => {
+                use std::ops::Bound;
+                let value = apart_value(column, scope).filter(|v| !v.is_null())?;
+                let held = index.count_capped(
+                    Bound::Included(value),
+                    Bound::Included(value),
+                    usize::MAX,
+                )?;
+                if apart_count(index, value, held)? > held {
+                    return None;
+                }
+                let below = self.query_index_with_operator(index, Operator::Lt, value, history)?;
+                let above = self.query_index_with_operator(index, Operator::Gt, value, history)?;
+                Some(union_ids(vec![below, above]))
+            }
         }
     }
 
@@ -1476,7 +1493,26 @@ fn count_column(
             (lower, upper) => index.count_capped(bound(lower), bound(upper), max),
         },
         Read::LikePrefix { .. } => None,
+        Read::NotEqual => apart_count(index, apart_value(column, scope)?, max),
     }
+}
+
+/// How many ids `index` holds on either side of `value`, NULL keys left
+/// out, counted no further than `max`
+fn apart_count(index: &dyn Index, value: &Value, max: usize) -> Option<usize> {
+    use std::ops::Bound;
+    let below = index.count_capped(Bound::Unbounded, Bound::Excluded(value), max)?;
+    let left = max.saturating_sub(below);
+    let above = index.count_capped(Bound::Excluded(value), Bound::Unbounded, left)?;
+    Some((below + above).min(max.saturating_add(1)))
+}
+
+/// The value `scope` compares `column` not equal to
+fn apart_value<'a>(column: &str, scope: &[&'a dyn Expression]) -> Option<&'a Value> {
+    scope.iter().find_map(|c| match c.get_comparison_info() {
+        Some((name, crate::core::Operator::Ne, value)) if eq_names(name, column) => Some(value),
+        _ => None,
+    })
 }
 
 /// The value `scope` compares `column` equal to
