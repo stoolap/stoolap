@@ -420,49 +420,81 @@ impl ScalarFunction for JsonExtractFunction {
     }
 }
 
-/// Extract a value from JSON using a path like "$.name" or "$.user.email" or "$.items[0]"
+/// One step of a JSON path: an object member or an array element
+#[derive(Clone, Copy)]
+pub(crate) enum JsonPathStep<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+/// Read a path like "$.name", "$.user.email", "$.items[0]" or "$[1][0]",
+/// the leading "$" optional, handing each step to `step` in order; None
+/// when the path does not parse or `step` gives None, which stops the read
+#[inline]
+fn walk_json_path<'a>(
+    path: &'a str,
+    mut step: impl FnMut(JsonPathStep<'a>) -> Option<()>,
+) -> Option<()> {
+    let path = path
+        .strip_prefix("$.")
+        .unwrap_or(path.strip_prefix("$").unwrap_or(path));
+    if path.is_empty() {
+        return Some(());
+    }
+    for part in path.split('.') {
+        let (key, mut indexes) = part.split_at(part.find('[').unwrap_or(part.len()));
+        if !key.is_empty() {
+            step(JsonPathStep::Key(key))?;
+        } else if indexes.is_empty() {
+            return None;
+        }
+        while !indexes.is_empty() {
+            let close = indexes.find(']')?;
+            let index = indexes.strip_prefix('[')?[..close - 1].parse().ok()?;
+            step(JsonPathStep::Index(index))?;
+            indexes = &indexes[close + 1..];
+        }
+    }
+    Some(())
+}
+
+/// The steps of `path`, None when it does not parse
+pub(crate) fn parse_json_path(path: &str) -> Option<Vec<JsonPathStep<'_>>> {
+    let mut steps = Vec::new();
+    walk_json_path(path, |step| {
+        steps.push(step);
+        Some(())
+    })?;
+    Some(steps)
+}
+
+/// Extract a value from JSON using a path; None when the path does not
+/// parse or names nothing in the value
 fn extract_json_path<'a>(
     value: &'a serde_json::Value,
     path: &str,
 ) -> Option<&'a serde_json::Value> {
-    // Remove leading "$." or "$" if present
-    let path = path
-        .strip_prefix("$.")
-        .unwrap_or(path.strip_prefix("$").unwrap_or(path));
-
-    if path.is_empty() {
-        return Some(value);
-    }
-
     let mut current = value;
-
-    for part in path.split('.') {
-        // Check for array index notation like "items[0]"
-        if let Some(bracket_pos) = part.find('[') {
-            // Find closing bracket - return None if malformed
-            let close_bracket_pos = part.find(']')?;
-            if close_bracket_pos <= bracket_pos + 1 {
-                // Empty index like "items[]" - malformed
-                return None;
-            }
-
-            let key = &part[..bracket_pos];
-            let index_str = &part[bracket_pos + 1..close_bracket_pos];
-
-            // Get the object field first
-            if !key.is_empty() {
-                current = current.get(key)?;
-            }
-
-            // Then get the array element
-            let index: usize = index_str.parse().ok()?;
-            current = current.get(index)?;
-        } else {
-            current = current.get(part)?;
-        }
-    }
-
+    walk_json_path(path, |step| {
+        current = match step {
+            JsonPathStep::Key(key) => current.get(key)?,
+            JsonPathStep::Index(index) => current.get(index)?,
+        };
+        Some(())
+    })?;
     Some(current)
+}
+
+/// The name JSON_TYPE gives a value's kind
+pub(crate) fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
 }
 
 /// Convert a serde_json::Value to a stoolap Value
@@ -770,16 +802,7 @@ impl ScalarFunction for JsonTypeFunction {
             json_value
         };
 
-        let type_name = match target_value {
-            serde_json::Value::Null => "null",
-            serde_json::Value::Bool(_) => "boolean",
-            serde_json::Value::Number(_) => "number",
-            serde_json::Value::String(_) => "string",
-            serde_json::Value::Array(_) => "array",
-            serde_json::Value::Object(_) => "object",
-        };
-
-        Ok(Value::text(type_name))
+        Ok(Value::text(json_type_name(&target_value)))
     }
 
     fn clone_box(&self) -> Box<dyn ScalarFunction> {
@@ -936,6 +959,185 @@ impl ScalarFunction for JsonKeysFunction {
         Box::new(JsonKeysFunction)
     }
 }
+
+// ============================================================================
+// JSON_SET / JSON_INSERT / JSON_REPLACE / JSON_REMOVE
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq)]
+enum JsonEdit {
+    /// Replace a present value or create a missing one
+    Set,
+    /// Create a missing value only
+    Insert,
+    /// Replace a present value only
+    Replace,
+    /// Remove a present value
+    Remove,
+}
+
+/// Apply `edit` to the paths of `args[1..]` in the document `args[0]`, in
+/// order; each path but JSON_REMOVE's is followed by its value. A path whose
+/// parent is missing or of another kind changes nothing.
+fn edit_json(name: &str, edit: JsonEdit, args: &[Value]) -> Result<Value> {
+    let step = if edit == JsonEdit::Remove { 1 } else { 2 };
+    if args.len() < 1 + step || !(args.len() - 1).is_multiple_of(step) {
+        return Err(Error::invalid_argument(if step == 1 {
+            format!("{} requires a document and at least one path", name)
+        } else {
+            format!(
+                "{} requires a document and one or more path, value pairs",
+                name
+            )
+        }));
+    }
+    if args[0].is_null() || args[1..].iter().step_by(step).any(Value::is_null) {
+        return Ok(Value::null_unknown());
+    }
+
+    let text = match &args[0] {
+        Value::Extension(data) if data.first() == Some(&(DataType::Json as u8)) => {
+            std::str::from_utf8(&data[1..]).unwrap_or("")
+        }
+        Value::Text(s) => s.as_str(),
+        _ => {
+            return Err(Error::invalid_argument(format!(
+                "{} first argument must be JSON or TEXT",
+                name
+            )))
+        }
+    };
+    let mut doc: serde_json::Value = serde_json::from_str(text).map_err(|_| {
+        Error::invalid_argument(format!("{} first argument is not valid JSON", name))
+    })?;
+
+    for pair in args[1..].chunks(step) {
+        let Value::Text(path) = &pair[0] else {
+            return Err(Error::invalid_argument(format!(
+                "{} path must be a string",
+                name
+            )));
+        };
+        let steps = parse_json_path(path)
+            .ok_or_else(|| Error::invalid_argument(format!("{} invalid path '{}'", name, path)))?;
+        let value = pair.get(1).map(value_to_json);
+
+        let Some((last, parents)) = steps.split_last() else {
+            match edit {
+                JsonEdit::Set | JsonEdit::Replace => doc = value.unwrap_or_default(),
+                JsonEdit::Insert => {}
+                JsonEdit::Remove => {
+                    return Err(Error::invalid_argument(format!(
+                        "{} cannot remove the whole document",
+                        name
+                    )))
+                }
+            }
+            continue;
+        };
+        let mut parent = Some(&mut doc);
+        for step in parents {
+            parent = parent.and_then(|v| match step {
+                JsonPathStep::Key(key) => v.get_mut(*key),
+                JsonPathStep::Index(index) => v.get_mut(*index),
+            });
+        }
+        match (parent, last) {
+            (Some(serde_json::Value::Object(map)), JsonPathStep::Key(key)) => {
+                match (edit, map.get_mut(*key)) {
+                    (JsonEdit::Set | JsonEdit::Replace, Some(slot)) => {
+                        *slot = value.unwrap_or_default()
+                    }
+                    (JsonEdit::Set | JsonEdit::Insert, None) => {
+                        map.insert(key.to_string(), value.unwrap_or_default());
+                    }
+                    (JsonEdit::Remove, Some(_)) => {
+                        map.remove(*key);
+                    }
+                    _ => {}
+                }
+            }
+            (Some(serde_json::Value::Array(items)), JsonPathStep::Index(index)) => {
+                let index = *index;
+                match edit {
+                    JsonEdit::Set | JsonEdit::Replace if index < items.len() => {
+                        items[index] = value.unwrap_or_default()
+                    }
+                    JsonEdit::Set | JsonEdit::Insert if index == items.len() => {
+                        items.push(value.unwrap_or_default())
+                    }
+                    JsonEdit::Remove if index < items.len() => {
+                        items.remove(index);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(Value::json(doc.to_string()))
+}
+
+macro_rules! json_edit_function {
+    ($ty:ident, $name:literal, $edit:expr, $min:literal, $description:literal) => {
+        #[doc = $description]
+        #[derive(Default)]
+        pub struct $ty;
+
+        impl ScalarFunction for $ty {
+            fn name(&self) -> &str {
+                $name
+            }
+
+            fn info(&self) -> FunctionInfo {
+                FunctionInfo::new(
+                    $name,
+                    FunctionType::Scalar,
+                    $description,
+                    FunctionSignature::new(FunctionDataType::Json, vec![], $min, 255),
+                )
+            }
+
+            fn evaluate(&self, args: &[Value]) -> Result<Value> {
+                edit_json($name, $edit, args)
+            }
+
+            fn clone_box(&self) -> Box<dyn ScalarFunction> {
+                Box::new($ty)
+            }
+        }
+    };
+}
+
+json_edit_function!(
+    JsonSetFunction,
+    "JSON_SET",
+    JsonEdit::Set,
+    3,
+    "Sets values at JSON paths, replacing or creating them"
+);
+json_edit_function!(
+    JsonInsertFunction,
+    "JSON_INSERT",
+    JsonEdit::Insert,
+    3,
+    "Inserts values at JSON paths that are missing"
+);
+json_edit_function!(
+    JsonReplaceFunction,
+    "JSON_REPLACE",
+    JsonEdit::Replace,
+    3,
+    "Replaces values at JSON paths that are present"
+);
+json_edit_function!(
+    JsonRemoveFunction,
+    "JSON_REMOVE",
+    JsonEdit::Remove,
+    2,
+    "Removes the values at JSON paths"
+);
 
 // ============================================================================
 // SLEEP

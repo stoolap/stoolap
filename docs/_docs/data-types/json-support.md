@@ -201,6 +201,21 @@ SELECT JSON_KEYS('{"a": 1, "b": 2, "c": 3}');
 -- Returns: ["a", "b", "c"]
 ```
 
+### JSON_SET / JSON_INSERT / JSON_REPLACE / JSON_REMOVE
+
+Change a document at one or more paths without rewriting it in the client:
+
+```sql
+SELECT JSON_SET('{"a": 1}', '$.a', 2, '$.b', 'x');   -- Returns: {"a":2,"b":"x"}
+SELECT JSON_INSERT('{"a": 1}', '$.a', 2);            -- Returns: {"a":1}
+SELECT JSON_REPLACE('{"a": 1}', '$.b', 2);           -- Returns: {"a":1}
+SELECT JSON_REMOVE('[1, 2, 3]', '$[0]');             -- Returns: [2,3]
+
+UPDATE products SET attributes = JSON_SET(attributes, '$.stock', 0) WHERE id = 3;
+```
+
+`JSON_SET` replaces or creates, `JSON_INSERT` only creates, `JSON_REPLACE` only replaces. To read an array or object as rows, use the table-valued function [JSON_EACH]({% link _docs/functions/table-valued-functions.md %}#json_each). See [JSON functions]({% link _docs/functions/scalar-functions.md %}#json_set--json_insert--json_replace--json_remove) for how paths and values are read.
+
 ### JSON_OBJECT
 
 Creates a JSON object from key-value pairs:

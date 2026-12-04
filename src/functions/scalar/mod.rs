@@ -77,11 +77,13 @@ pub use string::{
     TrimFunction, UpperFunction,
 };
 pub(crate) use utility::extreme_position;
+pub(crate) use utility::{json_type_name, parse_json_path, JsonPathStep};
 pub use utility::{
     CoalesceFunction, GreatestFunction, IfNullFunction, IifFunction, JsonArrayFunction,
-    JsonArrayLengthFunction, JsonExtractFunction, JsonKeysFunction, JsonObjectFunction,
-    JsonTypeFunction, JsonTypeOfFunction, JsonValidFunction, LeastFunction, NowFunction,
-    NullIfFunction, SleepFunction, TypeOfFunction,
+    JsonArrayLengthFunction, JsonExtractFunction, JsonInsertFunction, JsonKeysFunction,
+    JsonObjectFunction, JsonRemoveFunction, JsonReplaceFunction, JsonSetFunction, JsonTypeFunction,
+    JsonTypeOfFunction, JsonValidFunction, LeastFunction, NowFunction, NullIfFunction,
+    SleepFunction, TypeOfFunction,
 };
 
 use crate::core::Value;

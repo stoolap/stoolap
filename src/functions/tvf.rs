@@ -16,9 +16,10 @@
 //!
 //! Functions that return a set of rows, used in FROM clauses.
 
+use super::scalar::{json_type_name, parse_json_path, JsonPathStep};
 use super::{FunctionDataType, FunctionInfo, FunctionSignature, FunctionType, ScalarFunction};
 use crate::core::interval::{self, Interval, IntervalUnit};
-use crate::core::{parse_timestamp, Error, Result, Row, Value};
+use crate::core::{parse_timestamp, DataType, Error, Result, Row, Value};
 use chrono::{DateTime, Utc};
 
 /// Maximum number of rows a TVF can generate to prevent OOM
@@ -506,6 +507,105 @@ impl ScalarFunction for GenerateSeriesScalarFunction {
 
     fn clone_box(&self) -> Box<dyn ScalarFunction> {
         Box::new(GenerateSeriesScalarFunction)
+    }
+}
+
+/// JSON_EACH(json[, path])
+///
+/// One row per element of an array or member of an object, at the path when
+/// one is given: `key` (the element's index or the member's name), `value`
+/// (as JSON) and `type` (as JSON_TYPE names it). Any other value gives one
+/// row with a NULL key; a NULL document or path, or a path that names
+/// nothing, gives no rows.
+pub struct JsonEachFunction;
+
+impl TableValuedFunction for JsonEachFunction {
+    fn name(&self) -> &str {
+        "JSON_EACH"
+    }
+
+    fn column_names(&self) -> Vec<String> {
+        vec!["key".to_string(), "value".to_string(), "type".to_string()]
+    }
+
+    fn generate(&self, args: &[Value], _limit: Option<usize>) -> Result<Box<dyn TvfRows>> {
+        let none = || Ok(Box::new(HeldRows::new(Vec::new())) as Box<dyn TvfRows>);
+        if args.is_empty() || args.len() > 2 {
+            return Err(Error::invalid_argument(
+                "JSON_EACH requires 1 or 2 arguments: (json[, path])",
+            ));
+        }
+        if args.iter().any(Value::is_null) {
+            return none();
+        }
+
+        let text = match &args[0] {
+            Value::Extension(data) if data.first() == Some(&(DataType::Json as u8)) => {
+                std::str::from_utf8(&data[1..]).unwrap_or("")
+            }
+            Value::Text(s) => s.as_str(),
+            _ => {
+                return Err(Error::invalid_argument(
+                    "JSON_EACH first argument must be JSON or TEXT",
+                ))
+            }
+        };
+        let mut doc: serde_json::Value = serde_json::from_str(text)
+            .map_err(|_| Error::invalid_argument("JSON_EACH first argument is not valid JSON"))?;
+        let steps = match args.get(1) {
+            None => Vec::new(),
+            Some(Value::Text(path)) => parse_json_path(path).ok_or_else(|| {
+                Error::invalid_argument(format!("JSON_EACH invalid path '{}'", path))
+            })?,
+            Some(_) => return Err(Error::invalid_argument("JSON_EACH path must be a string")),
+        };
+        let mut target = Some(&mut doc);
+        for step in steps {
+            target = target.and_then(|v| match step {
+                JsonPathStep::Key(key) => v.get_mut(key),
+                JsonPathStep::Index(index) => v.get_mut(index),
+            });
+        }
+        let Some(target) = target else {
+            return none();
+        };
+
+        Ok(Box::new(match std::mem::take(target) {
+            serde_json::Value::Array(items) => EachRows::Items(items.into_iter().enumerate()),
+            serde_json::Value::Object(members) => EachRows::Members(members.into_iter()),
+            other => EachRows::One(Some(other)),
+        }))
+    }
+}
+
+/// The rows of JSON_EACH, each made as it is read
+enum EachRows {
+    Items(std::iter::Enumerate<std::vec::IntoIter<serde_json::Value>>),
+    Members(serde_json::map::IntoIter),
+    One(Option<serde_json::Value>),
+}
+
+impl TvfRows for EachRows {
+    fn next_into(&mut self, row: &mut Row) -> Result<bool> {
+        let (key, value) = match self {
+            EachRows::Items(items) => match items.next() {
+                Some((at, value)) => (Value::Integer(at as i64), value),
+                None => return Ok(false),
+            },
+            EachRows::Members(members) => match members.next() {
+                Some((name, value)) => (Value::text(name), value),
+                None => return Ok(false),
+            },
+            EachRows::One(value) => match value.take() {
+                Some(value) => (Value::null_unknown(), value),
+                None => return Ok(false),
+            },
+        };
+        row.clear();
+        row.push(key);
+        row.push(Value::json(value.to_string()));
+        row.push(Value::text(json_type_name(&value)));
+        Ok(true)
     }
 }
 

@@ -61,20 +61,22 @@ use super::scalar::{
     DateAddFunction, DateDiffAliasFunction, DateDiffFunction, DateSubFunction, DateTruncFunction,
     DayFunction, EndsWithFunction, ExpFunction, ExtractFunction, FloorFunction, GreatestFunction,
     HourFunction, IfNullFunction, IifFunction, InstrFunction, JsonArrayFunction,
-    JsonArrayLengthFunction, JsonExtractFunction, JsonKeysFunction, JsonObjectFunction,
-    JsonTypeFunction, JsonTypeOfFunction, JsonValidFunction, LeastFunction, LeftFunction,
-    LengthFunction, LnFunction, LocateFunction, Log10Function, Log2Function, LogFunction,
-    LowerFunction, LpadFunction, LtrimFunction, Md5Function, MinuteFunction, ModFunction,
-    MonthFunction, NowFunction, NullIfFunction, PiFunction, PositionFunction, PowFunction,
-    PowerFunction, RandomFunction, RegexpReplaceFunction, RepeatFunction, ReplaceFunction,
-    ReverseFunction, RightFunction, RoundFunction, RpadFunction, RtrimFunction, SecondFunction,
-    Sha1Function, Sha256Function, Sha384Function, Sha512Function, SignFunction, SinFunction,
-    SleepFunction, SplitPartFunction, SqrtFunction, StartsWithFunction, StrposFunction,
-    SubstrFunction, SubstringFunction, TanFunction, TimeTruncFunction, ToCharFunction,
-    TrimFunction, TruncFunction, TruncateFunction, TypeOfFunction, UpperFunction, VersionFunction,
-    YearFunction,
+    JsonArrayLengthFunction, JsonExtractFunction, JsonInsertFunction, JsonKeysFunction,
+    JsonObjectFunction, JsonRemoveFunction, JsonReplaceFunction, JsonSetFunction, JsonTypeFunction,
+    JsonTypeOfFunction, JsonValidFunction, LeastFunction, LeftFunction, LengthFunction, LnFunction,
+    LocateFunction, Log10Function, Log2Function, LogFunction, LowerFunction, LpadFunction,
+    LtrimFunction, Md5Function, MinuteFunction, ModFunction, MonthFunction, NowFunction,
+    NullIfFunction, PiFunction, PositionFunction, PowFunction, PowerFunction, RandomFunction,
+    RegexpReplaceFunction, RepeatFunction, ReplaceFunction, ReverseFunction, RightFunction,
+    RoundFunction, RpadFunction, RtrimFunction, SecondFunction, Sha1Function, Sha256Function,
+    Sha384Function, Sha512Function, SignFunction, SinFunction, SleepFunction, SplitPartFunction,
+    SqrtFunction, StartsWithFunction, StrposFunction, SubstrFunction, SubstringFunction,
+    TanFunction, TimeTruncFunction, ToCharFunction, TrimFunction, TruncFunction, TruncateFunction,
+    TypeOfFunction, UpperFunction, VersionFunction, YearFunction,
 };
-use super::tvf::{GenerateSeriesFunction, GenerateSeriesScalarFunction, TableValuedFunction};
+use super::tvf::{
+    GenerateSeriesFunction, GenerateSeriesScalarFunction, JsonEachFunction, TableValuedFunction,
+};
 use super::window::{
     CumeDistFunction, DenseRankFunction, FirstValueFunction, LagFunction, LastValueFunction,
     LeadFunction, NthValueFunction, NtileFunction, PercentRankFunction, RankFunction,
@@ -248,6 +250,10 @@ impl FunctionRegistry {
         registry.add_scalar::<JsonTypeOfFunction>();
         registry.add_scalar::<JsonValidFunction>();
         registry.add_scalar::<JsonKeysFunction>();
+        registry.add_scalar::<JsonSetFunction>();
+        registry.add_scalar::<JsonInsertFunction>();
+        registry.add_scalar::<JsonReplaceFunction>();
+        registry.add_scalar::<JsonRemoveFunction>();
         registry.add_scalar::<TypeOfFunction>();
         registry.add_scalar::<SleepFunction>();
 
@@ -292,6 +298,7 @@ impl FunctionRegistry {
             "GENERATE_SERIES",
             Arc::new(|| Box::new(GenerateSeriesFunction)),
         );
+        registry.add_tvf("JSON_EACH", Arc::new(|| Box::new(JsonEachFunction)));
 
         registry.built_in_names = registry.list_all().into_iter().collect();
         registry
