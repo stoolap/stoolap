@@ -41,6 +41,17 @@ pub fn clear_regex_cache() {
     REGEX_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
+/// The regex compiled from `source`, kept in this thread's cache so a
+/// pattern read again is not compiled again
+pub fn cached_regex(source: &str) -> Result<regex::Regex, regex::Error> {
+    if let Some(re) = REGEX_CACHE.with(|cache| cache.borrow_mut().get(source).cloned()) {
+        return Ok(re);
+    }
+    let re = regex::Regex::new(source)?;
+    REGEX_CACHE.with(|cache| cache.borrow_mut().put(source.to_string(), re.clone()));
+    Ok(re)
+}
+
 /// A compiled LIKE, ILIKE or GLOB pattern
 #[derive(Debug, Clone)]
 pub struct Pattern {

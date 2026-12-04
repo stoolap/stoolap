@@ -678,6 +678,101 @@ impl ScalarFunction for ReplaceFunction {
 }
 
 // ============================================================================
+// REGEXP_REPLACE
+// ============================================================================
+
+/// REGEXP_REPLACE function - replaces the matches of a regular expression,
+/// every match unless a flags argument without `g` asks for the first
+#[derive(Default)]
+pub struct RegexpReplaceFunction;
+
+impl ScalarFunction for RegexpReplaceFunction {
+    fn name(&self) -> &str {
+        "REGEXP_REPLACE"
+    }
+
+    fn info(&self) -> FunctionInfo {
+        FunctionInfo::new(
+            "REGEXP_REPLACE",
+            FunctionType::Scalar,
+            "Replaces the matches of a regular expression; flags: i case-insensitive, g every match",
+            FunctionSignature::new(
+                FunctionDataType::String,
+                vec![
+                    FunctionDataType::Any,
+                    FunctionDataType::Any,
+                    FunctionDataType::Any,
+                    FunctionDataType::Any,
+                ],
+                3,
+                4,
+            ),
+        )
+    }
+
+    fn evaluate(&self, args: &[Value]) -> Result<Value> {
+        validate_arg_count!(args, "REGEXP_REPLACE", 3, 4);
+
+        if args.iter().any(Value::is_null) {
+            return Ok(Value::null_unknown());
+        }
+
+        let s = value_to_string(&args[0]);
+        let pattern = value_to_string(&args[1]);
+        let replacement = value_to_string(&args[2]);
+
+        let (mut every, mut case_insensitive) = (true, false);
+        if let Some(flags) = args.get(3) {
+            every = false;
+            for flag in value_to_string(flags).chars() {
+                match flag {
+                    'g' => every = true,
+                    'i' => case_insensitive = true,
+                    other => {
+                        return Err(Error::invalid_argument(format!(
+                            "REGEXP_REPLACE flag '{other}' is not one of 'i' and 'g'"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let source = match case_insensitive {
+            true => std::borrow::Cow::Owned(format!("(?i){pattern}")),
+            false => std::borrow::Cow::Borrowed(pattern.as_str()),
+        };
+        let re = crate::core::pattern::cached_regex(&source).map_err(|e| {
+            Error::invalid_argument(format!("Invalid regular expression '{pattern}': {e}"))
+        })?;
+
+        // The result is built match by match, so a replacement that grows it
+        // past the limit is refused before more is allocated
+        let mut result = String::with_capacity(s.len());
+        let mut last = 0;
+        for caps in re.captures_iter(&s) {
+            let Some(whole) = caps.get(0) else {
+                continue;
+            };
+            result.push_str(&s[last..whole.start()]);
+            caps.expand(&replacement, &mut result);
+            last = whole.end();
+            check_built_size("REGEXP_REPLACE", result.len())?;
+            if !every {
+                break;
+            }
+        }
+        result.push_str(&s[last..]);
+        check_built_size("REGEXP_REPLACE", result.len())?;
+
+        Ok(Value::Text(SmartString::from_string(result)))
+    }
+
+    fn clone_box(&self) -> Box<dyn ScalarFunction> {
+        Box::new(RegexpReplaceFunction)
+    }
+}
+
+// ============================================================================
 // REVERSE
 // ============================================================================
 

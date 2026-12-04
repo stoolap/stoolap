@@ -66,12 +66,13 @@ use super::scalar::{
     LengthFunction, LnFunction, LocateFunction, Log10Function, Log2Function, LogFunction,
     LowerFunction, LpadFunction, LtrimFunction, Md5Function, MinuteFunction, ModFunction,
     MonthFunction, NowFunction, NullIfFunction, PiFunction, PositionFunction, PowFunction,
-    PowerFunction, RandomFunction, RepeatFunction, ReplaceFunction, ReverseFunction, RightFunction,
-    RoundFunction, RpadFunction, RtrimFunction, SecondFunction, Sha1Function, Sha256Function,
-    Sha384Function, Sha512Function, SignFunction, SinFunction, SleepFunction, SplitPartFunction,
-    SqrtFunction, StartsWithFunction, StrposFunction, SubstrFunction, SubstringFunction,
-    TanFunction, TimeTruncFunction, ToCharFunction, TrimFunction, TruncFunction, TruncateFunction,
-    TypeOfFunction, UpperFunction, VersionFunction, YearFunction,
+    PowerFunction, RandomFunction, RegexpReplaceFunction, RepeatFunction, ReplaceFunction,
+    ReverseFunction, RightFunction, RoundFunction, RpadFunction, RtrimFunction, SecondFunction,
+    Sha1Function, Sha256Function, Sha384Function, Sha512Function, SignFunction, SinFunction,
+    SleepFunction, SplitPartFunction, SqrtFunction, StartsWithFunction, StrposFunction,
+    SubstrFunction, SubstringFunction, TanFunction, TimeTruncFunction, ToCharFunction,
+    TrimFunction, TruncFunction, TruncateFunction, TypeOfFunction, UpperFunction, VersionFunction,
+    YearFunction,
 };
 use super::tvf::{GenerateSeriesFunction, GenerateSeriesScalarFunction, TableValuedFunction};
 use super::window::{
@@ -169,6 +170,7 @@ impl FunctionRegistry {
         registry.add_scalar::<LtrimFunction>();
         registry.add_scalar::<RtrimFunction>();
         registry.add_scalar::<ReplaceFunction>();
+        registry.add_scalar::<RegexpReplaceFunction>();
         registry.add_scalar::<ReverseFunction>();
         registry.add_scalar::<LeftFunction>();
         registry.add_scalar::<RightFunction>();

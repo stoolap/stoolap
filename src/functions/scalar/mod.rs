@@ -71,10 +71,10 @@ pub use math::{
 pub use string::{
     CharFunction, CharLengthFunction, ConcatFunction, ConcatWsFunction, ContainsFunction,
     EndsWithFunction, InstrFunction, LeftFunction, LengthFunction, LocateFunction, LowerFunction,
-    LpadFunction, LtrimFunction, PositionFunction, RepeatFunction, ReplaceFunction,
-    ReverseFunction, RightFunction, RpadFunction, RtrimFunction, SplitPartFunction,
-    StartsWithFunction, StrposFunction, SubstrFunction, SubstringFunction, TrimFunction,
-    UpperFunction,
+    LpadFunction, LtrimFunction, PositionFunction, RegexpReplaceFunction, RepeatFunction,
+    ReplaceFunction, ReverseFunction, RightFunction, RpadFunction, RtrimFunction,
+    SplitPartFunction, StartsWithFunction, StrposFunction, SubstrFunction, SubstringFunction,
+    TrimFunction, UpperFunction,
 };
 pub(crate) use utility::extreme_position;
 pub use utility::{

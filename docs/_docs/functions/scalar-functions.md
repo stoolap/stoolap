@@ -104,6 +104,20 @@ Replaces occurrences of a substring.
 SELECT REPLACE('hello world', 'world', 'there');  -- Returns 'hello there'
 ```
 
+### REGEXP_REPLACE
+Replaces the matches of a regular expression, written in the syntax the `REGEXP` operator takes. `$1` or `${name}` in the replacement inserts a capture group; `$$` is a literal `$`.
+
+Without a fourth argument every match is replaced. A fourth argument holds flags: `g` replaces every match (without it only the first), `i` matches case-insensitively. Any other flag is an error.
+
+```sql
+SELECT REGEXP_REPLACE('a1b22c333', '[0-9]+', '#');          -- Returns 'a#b#c#'
+SELECT REGEXP_REPLACE('a1b22c333', '[0-9]+', '#', '');      -- Returns 'a#b22c333'
+SELECT REGEXP_REPLACE('Hello hello', 'hello', 'bye', 'gi'); -- Returns 'bye bye'
+SELECT REGEXP_REPLACE('2024-03-15', '(\d+)-(\d+)-(\d+)', '${3}.${2}.$1'); -- Returns '15.03.2024'
+```
+
+A NULL in any argument gives NULL. A pattern that does not compile is an error naming it.
+
 ### REVERSE
 Reverses a string.
 
@@ -118,7 +132,7 @@ Repeats a string a specified number of times.
 SELECT REPEAT('ab', 3);                    -- Returns 'ababab'
 ```
 
-REPEAT, LPAD, RPAD and REPLACE build a result of at most 10 MB (10,485,760 bytes). A call that would build more is an error, raised before the result is built: `LPAD('a', 20000000)` and `REPEAT('ab', 6000000)` are errors.
+REPEAT, LPAD, RPAD, REPLACE and REGEXP_REPLACE build a result of at most 10 MB (10,485,760 bytes). A call that would build more is an error, raised before the result is built: `LPAD('a', 20000000)` and `REPEAT('ab', 6000000)` are errors.
 
 ### LOCATE
 Finds the position of a substring within a string.

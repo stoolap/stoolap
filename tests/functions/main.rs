@@ -36,6 +36,7 @@ mod like_pattern_test;
 mod new_functions_test;
 mod new_scalar_functions_test;
 mod pattern_match_rule_test;
+mod regexp_replace_test;
 mod registered_function_rerun_test;
 mod registered_function_test;
 mod scalar_function_test;
