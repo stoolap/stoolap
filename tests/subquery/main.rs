@@ -14,6 +14,10 @@
 
 //! Subqueries: correlated, EXISTS, IN, scalar, derived tables and their blocks
 
+#[macro_use]
+#[path = "../oracle/mod.rs"]
+mod oracle;
+
 mod block_cache_identity_test;
 mod block_join_sources_test;
 mod block_later_arguments_test;
