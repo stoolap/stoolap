@@ -2035,6 +2035,7 @@ pub(crate) fn wal_directory_syncing() {
 thread_local! {
     static UNIQUE_FOUND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_CAPTURE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static VIOLATED_INDEX_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next unique check has looked a value
@@ -2045,6 +2046,19 @@ pub fn after_unique_index_found(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn unique_index_found() {
     let hook = UNIQUE_FOUND_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next ON CONFLICT has taken the index a
+/// violation names and has not yet read the schema epoch
+pub fn after_violated_index_taken(hook: impl FnOnce() + 'static) {
+    VIOLATED_INDEX_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn violated_index_taken() {
+    let hook = VIOLATED_INDEX_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }

@@ -746,6 +746,8 @@ fn do_nothing_over_a_key_whose_insert_published_only_its_index_waits_for_its_row
     let inserter = indexed.recv_timeout(wait).unwrap();
     let other = db.clone();
     let skipping = std::thread::spawn(move || {
+        // Past its index read, the statement lets the insert publish its rows
+        stoolap::test_failpoints::after_unique_index_found(move || go_on.send(()).unwrap());
         other
             .query(
                 "INSERT INTO t VALUES (7, 20) ON CONFLICT (id) DO NOTHING RETURNING id",
@@ -754,8 +756,6 @@ fn do_nothing_over_a_key_whose_insert_published_only_its_index_waits_for_its_row
             .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
             .map(|rows| rows.len())
     });
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    go_on.send(()).unwrap();
     published.recv_timeout(wait).unwrap();
     let refused = skipping.join().unwrap();
     finish.send(()).unwrap();
@@ -777,9 +777,16 @@ fn do_nothing_over_a_key_whose_insert_published_only_its_index_waits_for_its_row
     assert_eq!(rows(&db), [(1, 0), (7, 10)]);
 }
 
+/// Runs `sql` on a file database whose table `t` `setup` made, while
+/// `held`'s commit fails its marker and rolls back after the statement has
+/// looked its first unique key up; `pinned` keeps a snapshot open over it
 #[cfg(feature = "test-failpoints")]
-#[test]
-fn do_nothing_over_a_key_whose_insert_rolled_back_after_the_index_read_is_retryable() {
+fn across_a_failed_commit(
+    setup: &[&str],
+    pinned: bool,
+    held: &'static str,
+    sql: &str,
+) -> (stoolap::Result<usize>, Database, tempfile::TempDir) {
     use std::cell::RefCell;
     use std::rc::Rc;
     let dir = tempfile::tempdir().unwrap();
@@ -788,54 +795,107 @@ fn do_nothing_over_a_key_whose_insert_rolled_back_after_the_index_read_is_retrya
         dir.path().display()
     ))
     .unwrap();
-    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
-        .unwrap();
-    let (_, go, inserting) = held_at_commit_marker(&db, "INSERT INTO t VALUES (7, 10)");
+    for sql in setup {
+        db.execute(sql, ()).unwrap();
+    }
+    let snapshot = db.clone();
+    if pinned {
+        snapshot
+            .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+            .unwrap();
+        let _: i64 = snapshot.query_one("SELECT COUNT(*) FROM t", ()).unwrap();
+    }
+    let (_, go, committing) = held_at_commit_marker(&db, held);
     let committed = Rc::new(RefCell::new(None));
     let slot = Rc::clone(&committed);
     let own = dir.path().to_path_buf();
-    // The statement has read the index; the insert's marker then fails and
-    // its rollback takes the entry and the row back
     stoolap::test_failpoints::after_unique_index_found(move || {
         stoolap::test_failpoints::fail_wal_syncs_under(Some(&own));
         go.send(()).unwrap();
-        *slot.borrow_mut() = Some(inserting.join().unwrap());
+        *slot.borrow_mut() = Some(committing.join().unwrap());
     });
     let refused = db
-        .query(
-            "INSERT INTO t VALUES (7, 20) ON CONFLICT (id) DO NOTHING RETURNING id",
-            (),
-        )
+        .query(sql, ())
         .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
         .map(|rows| rows.len());
     stoolap::test_failpoints::fail_wal_syncs_under(None);
     let committed = committed.borrow_mut().take().unwrap();
-    assert!(
-        committed.is_err(),
-        "the insert's commit failed: {committed:?}"
-    );
+    assert!(committed.is_err(), "the held commit failed: {committed:?}");
+    drop(snapshot);
+    (refused, db, dir)
+}
+
+#[cfg(feature = "test-failpoints")]
+fn assert_retryable_conflict(refused: stoolap::Result<usize>) {
     match refused {
         Err(error @ Error::WriteConflict { .. }) => assert!(error.is_retryable()),
         other => panic!("{other:?}"),
     }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn do_nothing_over_a_key_whose_insert_rolled_back_after_the_index_read_is_retryable() {
+    let (refused, db, _dir) = across_a_failed_commit(
+        &["CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)"],
+        false,
+        "INSERT INTO t VALUES (7, 10)",
+        "INSERT INTO t VALUES (7, 20) ON CONFLICT (id) DO NOTHING RETURNING id",
+    );
+    assert_retryable_conflict(refused);
     // Neither wrote the key; the database refuses writes after its WAL failed
     let count: i64 = db.query_one("SELECT COUNT(*) FROM t", ()).unwrap();
     assert_eq!(count, 0);
 }
 
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn do_nothing_over_a_key_whose_rolled_back_insert_restored_its_delete_is_retryable() {
+    let (refused, db, _dir) = across_a_failed_commit(
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+            "INSERT INTO t VALUES (7, 1)",
+            "DELETE FROM t WHERE id = 7",
+        ],
+        true,
+        "INSERT INTO t VALUES (7, 10)",
+        "INSERT INTO t VALUES (7, 20) ON CONFLICT (id) DO NOTHING RETURNING id",
+    );
+    assert_retryable_conflict(refused);
+    let count: i64 = db.query_one("SELECT COUNT(*) FROM t", ()).unwrap();
+    assert_eq!(count, 0);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn do_nothing_over_a_value_whose_update_rolled_back_is_retryable() {
+    let (refused, db, _dir) = across_a_failed_commit(
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)",
+            "INSERT INTO t VALUES (1, 10)",
+        ],
+        false,
+        "UPDATE t SET v = 7 WHERE id = 1",
+        "INSERT INTO t VALUES (2, 7) ON CONFLICT (v) DO NOTHING RETURNING id",
+    );
+    assert_retryable_conflict(refused);
+    assert_eq!(rows(&db), [(1, 10)]);
+}
+
 /// Runs `sql` while another session replaces index `ix` of table `w` by
-/// `replacement` between the statement's unique check and its conflict
+/// `replacement` at the point `at` sets the hook of
 #[cfg(feature = "test-failpoints")]
 fn across_an_index_replaced(
     db: &Database,
+    at: fn(Box<dyn FnOnce()>),
     replacement: &'static str,
     sql: &str,
 ) -> stoolap::Result<i64> {
     let other = db.clone();
-    stoolap::test_failpoints::after_unique_index_found(move || {
+    at(Box::new(move || {
         other.execute("DROP INDEX ix ON w", ()).unwrap();
         other.execute(replacement, ()).unwrap();
-    });
+    }));
     db.execute(sql, ())
 }
 
@@ -852,6 +912,7 @@ fn an_upsert_across_an_index_replaced_under_the_same_name_is_a_schema_change() {
     }
     let refused = across_an_index_replaced(
         &db,
+        stoolap::test_failpoints::after_unique_index_found,
         "CREATE INDEX ix ON w (v)",
         "INSERT INTO w VALUES (2, 7, 9) ON CONFLICT (v) DO UPDATE SET v = 99",
     );
@@ -863,24 +924,74 @@ fn an_upsert_across_an_index_replaced_under_the_same_name_is_a_schema_change() {
     assert_eq!(v, 9);
 }
 
+/// A failpoint by the name a failure reports, and the setter of its hook
+#[cfg(feature = "test-failpoints")]
+type HookPoint = (&'static str, fn(Box<dyn FnOnce()>));
+
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn do_nothing_across_an_index_replaced_by_one_spelled_alike_is_a_schema_change() {
-    let db = Database::open("memory://write_conflict_do_nothing_index_spelled_alike").unwrap();
-    for sql in [
-        "CREATE TABLE w (id INTEGER PRIMARY KEY, \"a, b\" INTEGER, a INTEGER, b INTEGER)",
-        "CREATE UNIQUE INDEX ix ON w (\"a, b\")",
-        "INSERT INTO w VALUES (1, 7, 10, 20)",
-    ] {
-        db.execute(sql, ()).unwrap();
+    let points: [HookPoint; 2] = [
+        (
+            "unique check",
+            stoolap::test_failpoints::after_unique_index_found,
+        ),
+        (
+            "index taken",
+            stoolap::test_failpoints::after_violated_index_taken,
+        ),
+    ];
+    for (n, (point, at)) in points.into_iter().enumerate() {
+        let dsn = format!("memory://write_conflict_do_nothing_index_spelled_alike_{n}");
+        let db = Database::open(&dsn).unwrap();
+        for sql in [
+            "CREATE TABLE w (id INTEGER PRIMARY KEY, \"a, b\" INTEGER, a INTEGER, b INTEGER)",
+            "CREATE UNIQUE INDEX ix ON w (\"a, b\")",
+            "INSERT INTO w VALUES (1, 7, 10, 20)",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        let sql = "INSERT INTO w VALUES (2, 7, 30, 40) ON CONFLICT (a, b) DO NOTHING";
+        let refused = across_an_index_replaced(&db, at, "CREATE UNIQUE INDEX ix ON w (a, b)", sql);
+        match refused {
+            Err(error @ Error::SchemaChanged { .. }) => assert!(error.is_retryable(), "{point}"),
+            other => panic!("{point}: {other:?}"),
+        }
+        assert_eq!(db.execute(sql, ()).unwrap(), 1, "{point}");
     }
-    let sql = "INSERT INTO w VALUES (2, 7, 30, 40) ON CONFLICT (a, b) DO NOTHING";
-    let refused = across_an_index_replaced(&db, "CREATE UNIQUE INDEX ix ON w (a, b)", sql);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_upsert_whose_commit_meets_a_key_across_a_schema_change_is_a_schema_change() {
+    let db = Database::open("memory://write_conflict_upsert_commit_schema_change").unwrap();
+    db.execute(
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
+        (),
+    )
+    .unwrap();
+    let other = db.clone();
+    // The statement found the key free; another commit takes it, and an
+    // unrelated table is created
+    stoolap::test_failpoints::after_unique_index_found(move || {
+        other.execute("INSERT INTO w VALUES (5, 7, 0)", ()).unwrap();
+        other
+            .execute("CREATE TABLE z (id INTEGER PRIMARY KEY)", ())
+            .unwrap();
+    });
+    let refused = db
+        .query(
+            "INSERT INTO w VALUES (2, 7, 0) ON CONFLICT (u) DO UPDATE SET v = 1 RETURNING id",
+            (),
+        )
+        .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
+        .map(|rows| rows.len());
     match refused {
         Err(error @ Error::SchemaChanged { .. }) => assert!(error.is_retryable()),
         other => panic!("{other:?}"),
     }
-    assert_eq!(db.execute(sql, ()).unwrap(), 1);
+    let v: i64 = db.query_one("SELECT v FROM w WHERE id = 5", ()).unwrap();
+    assert_eq!(v, 0);
 }
 
 #[cfg(feature = "test-failpoints")]

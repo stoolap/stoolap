@@ -9831,8 +9831,8 @@ impl TransactionVersionStore {
 
     /// The write conflict when a key this transaction meets is held by
     /// `row_id` and that row is not settled: another transaction's open
-    /// write, or an entry of `key`'s index whose row is gone since. None
-    /// for its own rows, a committed row, and a row a volume holds
+    /// write, or a key the row no longer holds since it was met. None for
+    /// its own rows, a committed row holding `key`, and a row a volume holds
     pub(crate) fn open_holder(
         &self,
         row_id: i64,
@@ -9843,19 +9843,22 @@ impl TransactionVersionStore {
         }
         // A commit publishes a row's index entries before the row
         self.parent_store.wait_key_publication(row_id);
-        if self.parent_store.get_latest_version_id(row_id).is_none() {
-            // A rollback takes the entries back before the row: one still
-            // there is a row a volume holds
-            let (index, values) = key?;
-            return (!index_holds(index, values, row_id)).then(|| {
-                let table = self.parent_store.name_now();
-                crate::storage::traits::table::row_changed_unseen(&table, row_id)
-            });
-        }
+        let gone = || {
+            let table = self.parent_store.name_now();
+            crate::storage::traits::table::row_changed_unseen(&table, row_id)
+        };
         match self.parent_store.check_new_keys(&[row_id], self.txn_id) {
-            Err(conflict @ Error::WriteConflict { .. }) => Some(conflict),
-            _ => None,
+            Err(conflict @ Error::WriteConflict { .. }) => return Some(conflict),
+            // Its newest committed version is a delete, or every write to it
+            // was rolled back
+            Ok(()) if self.parent_store.get_latest_version_id(row_id).is_some() => {
+                return Some(gone())
+            }
+            _ => {}
         }
+        // A rollback takes the entries back before the rows
+        let (index, values) = key?;
+        (!index_holds(index, values, row_id)).then(gone)
     }
 
     /// Get the latest local version for a specific row, if any.

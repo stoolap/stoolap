@@ -157,8 +157,8 @@ fn conflict_matches_target(
 /// The unique index named `index` in a violation, while it is still the one
 /// that raised it: unique, on the columns `column` spells, by the index's
 /// names or the table's. None for another index under that name; the error
-/// once the table's definition changed since the statement began, which can
-/// replace it by one spelled the same
+/// once the schema changed since the statement began, which can replace it
+/// by one spelled the same
 #[cold]
 #[inline(never)]
 fn held_index(
@@ -167,12 +167,17 @@ fn held_index(
     index: &str,
     column: &str,
 ) -> Result<Option<Arc<dyn crate::storage::traits::Index>>> {
+    let found = table.get_index(index);
+    #[cfg(feature = "test-failpoints")]
+    crate::test_failpoints::violated_index_taken();
+    // Read after the index: DDL statements run one at a time, each moving
+    // the epoch before the next starts, so a name retaken has moved it
     if !indexes_held() {
         return Err(Error::SchemaChanged {
             table: table.schema().table_name.to_string(),
         });
     }
-    let Some(found) = table.get_index(index).filter(|found| found.is_unique()) else {
+    let Some(found) = found.filter(|found| found.is_unique()) else {
         return Ok(None);
     };
     let schema = table.schema();
@@ -1444,15 +1449,16 @@ impl Executor {
                     Err(e)
                         if stmt.on_duplicate
                             && ctx.query_depth == 0
-                            && e.is_pk_or_unique_violation()
-                            && conflict_matches_target(
-                                &stmt.conflict_target,
-                                &*table,
-                                &indexes_held,
-                                &e,
-                            )
-                            .is_ok_and(|matched| matched) =>
+                            && e.is_pk_or_unique_violation() =>
                     {
+                        if !conflict_matches_target(
+                            &stmt.conflict_target,
+                            &*table,
+                            &indexes_held,
+                            &e,
+                        )? {
+                            return Err(e);
+                        }
                         // A concurrent INSERT committed a key the target names
                         // first, and the commit took back every row: the
                         // statement runs once more, over that key
@@ -1828,15 +1834,12 @@ impl Executor {
                 Err(e)
                     if stmt.on_duplicate
                         && ctx.query_depth == 0
-                        && e.is_pk_or_unique_violation()
-                        && conflict_matches_target(
-                            &stmt.conflict_target,
-                            &*table,
-                            &indexes_held,
-                            &e,
-                        )
-                        .is_ok_and(|matched| matched) =>
+                        && e.is_pk_or_unique_violation() =>
                 {
+                    if !conflict_matches_target(&stmt.conflict_target, &*table, &indexes_held, &e)?
+                    {
+                        return Err(e);
+                    }
                     // As above: the statement runs once more over the key
                     drop(returning_result);
                     drop(_upsert_guard);
