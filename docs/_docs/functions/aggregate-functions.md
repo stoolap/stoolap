@@ -285,7 +285,7 @@ Two rows share a group exactly when their keys are equal the way DISTINCT and UN
 
 A group's key is the value of the first row that reached it. ROLLUP, CUBE and GROUPING SETS group each of their sets by the same rule.
 
-Under a `LIMIT`, a grouping may stop once it has the groups the `LIMIT` and `OFFSET` keep. With no `ORDER BY` or `HAVING` it makes no group past those, and a grouping that reads the groups in the order of a column's index stops once it has them. A group it never makes is never computed, so a value that would fail in its rows, such as a `SUM` passing the INTEGER range, raises no error. A grouping that computes every group before it returns one, as the table does when it computes the groups itself, raises an error in any of them. Which grouping a statement takes depends on its table, its indexes and its rows, so the same statement may answer at one time and fail at another; without an `ORDER BY`, which groups it returns is unspecified.
+Under a `LIMIT`, a grouping may stop once it has the groups the `LIMIT` and `OFFSET` keep. With no `ORDER BY`, `HAVING`, `DISTINCT` or window function it makes no group past those, and a grouping that reads the groups in the order of a column's index stops once it has them. A group it never makes is never computed, so a value that would fail in its rows, such as a `SUM` passing the INTEGER range, raises no error. A grouping that computes every group before it returns one, as the table does when it computes the groups itself, raises an error in any of them. Which grouping a statement takes depends on its table, its indexes and its rows, so the same statement may answer at one time and fail at another; without an `ORDER BY`, which groups it returns is unspecified.
 
 ## Using HAVING
 
