@@ -119,48 +119,69 @@ fn conflict_matches_target(
     table: &dyn Table,
     error: &Error,
 ) -> bool {
-    let schema = table.schema();
     // Empty target = match all conflicts (MySQL semantics)
     if conflict_target.is_empty() {
         return true;
     }
-
-    // Build normalized set of target column names
-    let target_set: crate::common::KeySet<&str> = conflict_target
-        .iter()
-        .map(|id| id.value_lower.as_str())
-        .collect();
+    let schema = table.schema();
+    let target = || conflict_target.iter().map(|id| id.value_lower.as_str());
 
     match error {
         Error::PrimaryKeyConstraint { .. } => {
-            // Collect PK column names from schema
-            let pk_cols: crate::common::KeySet<&str> = schema
-                .columns
-                .iter()
-                .filter(|c| c.primary_key)
-                .map(|c| c.name_lower.as_str())
-                .collect();
-            target_set == pk_cols
+            // The target names the primary key's columns, each of them
+            let key = || {
+                (schema.columns.iter())
+                    .filter(|c| c.primary_key)
+                    .map(|c| c.name_lower.as_str())
+            };
+            target().all(|t| key().any(|k| k == t)) && key().all(|k| target().any(|t| t == k))
         }
         Error::UniqueConstraint { index, column, .. } => {
-            // The index's own columns; its name spelled in the error is
-            // read only for an index this table does not hold
-            let violated: SmallVec<[&str; 4]> = match table.get_index(index) {
-                Some(found) => (found.column_ids().iter())
-                    .filter_map(|&at| schema.columns.get(at as usize))
-                    .map(|c| c.name.as_str())
-                    .collect(),
-                None => column.split(", ").map(str::trim).collect(),
+            // The index that raised it, still as it was; one replaced since
+            // under the same name names no target
+            let Some(found) = violated_index(table, index, column) else {
+                return false;
             };
-            violated
-                .iter()
-                .all(|v| target_set.iter().any(|t| eq_names(v, t)))
-                && target_set
-                    .iter()
-                    .all(|t| violated.iter().any(|v| eq_names(v, t)))
+            let violated: SmallVec<[&str; 4]> = (found.column_ids().iter())
+                .filter_map(|&at| schema.columns.get(at as usize))
+                .map(|c| c.name.as_str())
+                .collect();
+            violated.iter().all(|v| target().any(|t| eq_names(v, t)))
+                && target().all(|t| violated.iter().any(|v| eq_names(v, t)))
         }
         _ => false,
     }
+}
+
+/// The unique index named `index` in a violation, while the table still
+/// holds it as the one that raised it: unique, on the columns `column`
+/// spells, by the index's names or the table's
+fn violated_index(
+    table: &dyn Table,
+    index: &str,
+    column: &str,
+) -> Option<Arc<dyn crate::storage::traits::Index>> {
+    let found = table.get_index(index).filter(|found| found.is_unique())?;
+    let schema = table.schema();
+    let by_schema: SmallVec<[&str; 4]> = (found.column_ids().iter())
+        .filter_map(|&at| schema.columns.get(at as usize))
+        .map(|c| c.name.as_str())
+        .collect();
+    let spelled = found.column_names().join(", ") == column || by_schema.join(", ") == column;
+    spelled.then_some(found)
+}
+
+/// `violated_index`, or the table's definition changed under the statement
+#[cold]
+#[inline(never)]
+fn conflict_index(
+    table: &dyn Table,
+    index: &str,
+    column: &str,
+) -> Result<Arc<dyn crate::storage::traits::Index>> {
+    violated_index(table, index, column).ok_or_else(|| Error::SchemaChanged {
+        table: table.schema().table_name.to_string(),
+    })
 }
 
 /// Validate type coercion didn't silently fail.
@@ -3817,10 +3838,13 @@ impl Executor {
         let mut joined = conflict.map(|conflict| conflict.joined.borrow_mut());
         let conflict = conflict.map(|conflict| conflict.runner);
 
-        // Whether the update met the row, whatever its WHERE said
-        let mut met = false;
-        // The unique index the conflict was met on: the row updated still holds its key
-        let key_index = conflict_key.and_then(|(index, _)| table.get_index(index));
+        // Whether the update met the row, whatever its WHERE said, and the
+        // row it met that no longer holds the key the conflict was met on
+        let (mut met, mut gave_up) = (false, None);
+        let key_index = match conflict_key {
+            Some((index, column)) => Some(conflict_index(&**table, index, column)?),
+            None => None,
+        };
         // Create a setter function that applies the ON DUPLICATE KEY UPDATE
         let mut setter = |id: i64, row: Row| -> Result<(Row, bool)> {
             met = true;
@@ -3828,10 +3852,8 @@ impl Executor {
                 && !(index.column_ids().iter())
                     .all(|&at| row.get(at as usize) == insert_values.get(at as usize))
             {
-                return Err(crate::storage::traits::table::row_changed_unseen(
-                    &schema.table_name_lower,
-                    id,
-                ));
+                gave_up = Some(id);
+                return Ok((row, false));
             }
             let mut row = match effective.widens {
                 true => super::prepared_select::widened(row, id),
@@ -3951,6 +3973,10 @@ impl Executor {
                 ctx.deadline_of_call(),
             )?
         };
+        // The row met gave up the key: another transaction changed it since
+        if let Some(id) = gave_up {
+            return Err(table.unseen_row_conflict(id));
+        }
         // The key belongs to a row the statement cannot see: another
         // transaction's, still open, or gone since; either way not updated here
         if row_id != i64::MIN && !met {

@@ -3842,6 +3842,12 @@ impl VersionStore {
         held
     }
 
+    /// Whether a commit holds the key lock stripe of `row_id`, as one does
+    /// from its key check until its new rows are published
+    pub(crate) fn key_stripe_held(&self, row_id: i64) -> bool {
+        self.key_stripes[key_stripe(row_id).trailing_zeros() as usize].is_locked()
+    }
+
     /// Whether `txn_id` may publish new rows at `row_ids`: a key whose newest
     /// version is another transaction's committed live row is taken, and one
     /// whose writer, inserting or deleting, has not ended is a write conflict
@@ -9801,6 +9807,28 @@ impl TransactionVersionStore {
     /// Returns the number of local changes (distinct row IDs)
     pub fn local_count(&self) -> usize {
         self.local_rows().len()
+    }
+
+    /// The write conflict when a key this transaction meets is held by
+    /// `row_id` and that row is not settled: another transaction's open
+    /// write, or an index entry a commit holding the row's key stripe has
+    /// published before the row. None for its own rows, a committed row, and
+    /// a row with no version in memory, which a volume holds
+    pub(crate) fn open_holder(&self, row_id: i64) -> Option<Error> {
+        if self.get_latest_local(row_id).is_some() {
+            return None;
+        }
+        if self.parent_store.get_latest_version_id(row_id).is_none() {
+            let publishing = self.parent_store.key_stripe_held(row_id);
+            return publishing.then(|| {
+                let table = self.parent_store.name_now();
+                crate::storage::traits::table::row_changed_unseen(&table, row_id)
+            });
+        }
+        match self.parent_store.check_new_keys(&[row_id], self.txn_id) {
+            Err(conflict @ Error::WriteConflict { .. }) => Some(conflict),
+            _ => None,
+        }
     }
 
     /// Get the latest local version for a specific row, if any.

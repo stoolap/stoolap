@@ -420,6 +420,22 @@ fn held_at_commit_marker(
     std::sync::mpsc::Sender<()>,
     std::thread::JoinHandle<stoolap::Result<i64>>,
 ) {
+    held_in_commit(db, sql, |hook| {
+        stoolap::test_failpoints::before_commit_marker(hook)
+    })
+}
+
+/// `held_at_commit_marker`, the COMMIT held where `hold` sets its hook
+#[cfg(feature = "test-failpoints")]
+fn held_in_commit(
+    db: &Database,
+    sql: &'static str,
+    hold: fn(Box<dyn FnOnce()>),
+) -> (
+    i64,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<stoolap::Result<i64>>,
+) {
     let wait = std::time::Duration::from_secs(10);
     let other = db.clone();
     let (paused_tx, paused) = std::sync::mpsc::channel();
@@ -428,10 +444,10 @@ fn held_at_commit_marker(
         other.execute("BEGIN", ()).unwrap();
         other.execute(sql, ()).unwrap();
         let id = txn_id(&other);
-        stoolap::test_failpoints::before_commit_marker(move || {
+        hold(Box::new(move || {
             let _ = paused_tx.send(id);
             let _ = go_rx.recv_timeout(wait);
-        });
+        }));
         other.execute("COMMIT", ())
     });
     (paused.recv_timeout(wait).unwrap(), go, handle)
@@ -698,4 +714,112 @@ fn an_upsert_does_not_update_a_row_that_gave_up_the_key_it_met() {
         })
         .collect();
     assert_eq!(rows, [(1, 8, 0)]);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn do_nothing_over_a_key_whose_insert_published_only_its_index_is_a_conflict() {
+    let db = setup("memory://write_conflict_do_nothing_index_only");
+    let (_, go, inserting) = held_in_commit(&db, "INSERT INTO t VALUES (7, 10)", |hook| {
+        stoolap::test_failpoints::after_indexes_published(hook)
+    });
+    let refused = db
+        .query(
+            "INSERT INTO t VALUES (7, 20) ON CONFLICT (id) DO NOTHING RETURNING id",
+            (),
+        )
+        .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>());
+    go.send(()).unwrap();
+    assert_eq!(inserting.join().unwrap().unwrap(), 0);
+    match refused {
+        Err(Error::WriteConflict { table, row_id, .. }) => {
+            assert_eq!((table.as_str(), row_id), ("t", Some(7)));
+        }
+        other => panic!("{:?}", other.map(|rows| rows.len())),
+    }
+    assert_eq!(rows(&db), [(1, 0), (7, 10)]);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_upsert_names_no_target_by_an_index_replaced_under_the_same_name() {
+    let db = Database::open("memory://write_conflict_upsert_index_replaced").unwrap();
+    for sql in [
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, u INTEGER, v INTEGER)",
+        "CREATE UNIQUE INDEX ix ON w (u)",
+        "INSERT INTO w VALUES (1, 7, 9)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let other = db.clone();
+    stoolap::test_failpoints::after_unique_index_found(move || {
+        other.execute("DROP INDEX ix ON w", ()).unwrap();
+        other.execute("CREATE INDEX ix ON w (v)", ()).unwrap();
+    });
+    let refused = db.execute(
+        "INSERT INTO w VALUES (2, 7, 9) ON CONFLICT (v) DO UPDATE SET v = 99",
+        (),
+    );
+    assert!(
+        matches!(refused, Err(Error::UniqueConstraint { .. })),
+        "{refused:?}"
+    );
+    let v: i64 = db.query_one("SELECT v FROM w WHERE id = 1", ()).unwrap();
+    assert_eq!(v, 9);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_upsert_over_a_row_that_gave_up_its_key_names_the_table_as_renamed() {
+    let db = Database::open("memory://write_conflict_upsert_key_moved_renamed").unwrap();
+    db.execute(
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO w VALUES (1, 7, 0)", ()).unwrap();
+    let other = db.clone();
+    stoolap::test_failpoints::after_unique_index_found(move || {
+        other
+            .execute("UPDATE w SET u = 8 WHERE id = 1", ())
+            .unwrap();
+        other.execute("ALTER TABLE w RENAME TO jobs", ()).unwrap();
+    });
+    let refused = db.execute(
+        "INSERT INTO w VALUES (2, 7, 99) ON CONFLICT (u) DO UPDATE SET v = 99",
+        (),
+    );
+    match refused {
+        Err(Error::WriteConflict { table, row_id, .. }) => {
+            assert_eq!((table.as_str(), row_id), ("jobs", Some(1)));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_upsert_moving_a_row_onto_a_key_another_commit_is_publishing_is_a_conflict() {
+    let db = Database::open("memory://write_conflict_upsert_onto_pending_key").unwrap();
+    db.execute(
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO w VALUES (1, 1, 0)", ()).unwrap();
+    let (inserter, go, inserting) = held_at_commit_marker(&db, "INSERT INTO w VALUES (5, 7, 0)");
+    db.execute("BEGIN", ()).unwrap();
+    let refused = db.execute(
+        "INSERT INTO w VALUES (1, 1, 0) ON CONFLICT (id) DO UPDATE SET u = 7",
+        (),
+    );
+    go.send(()).unwrap();
+    assert_eq!(inserting.join().unwrap().unwrap(), 0);
+    match refused {
+        Err(Error::WriteConflict { table, holder, .. }) => {
+            assert_eq!((table.as_str(), holder), ("w", Some(inserter)));
+        }
+        other => panic!("{other:?}"),
+    }
+    db.execute("ROLLBACK", ()).unwrap();
 }

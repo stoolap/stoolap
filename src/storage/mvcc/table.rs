@@ -1020,7 +1020,7 @@ impl MVCCTable {
             .collect();
         for (row_id, key) in keys {
             if let Some(holder) = store.claim_key(index, &key, row_id)? {
-                return Err((self.open_key_holder(holder))
+                return Err((store.open_holder(holder))
                     .unwrap_or_else(|| unique_error(index, &key, holder)));
             }
         }
@@ -2099,7 +2099,7 @@ impl MVCCTable {
                 if let Some(holder) = store.claim_key(&**index, &values, row_id)? {
                     // The row is not written: its keys of the indexes before go
                     store.release_keys(row_id);
-                    return Err((self.open_key_holder(holder))
+                    return Err((store.open_holder(holder))
                         .unwrap_or_else(|| unique_error(&**index, &values, holder)));
                 }
             }
@@ -2128,16 +2128,6 @@ impl MVCCTable {
         // The indexes taken bind the positions of this handle's row
         self.version_store.check_layout(Some(self.layout))?;
         Ok(unique)
-    }
-
-    /// The write conflict with the transaction whose open write `row_id`
-    /// is, when a key this write meets is held by it: its commit may still
-    /// fail, so the key is not known to be taken
-    fn open_key_holder(&self, row_id: i64) -> Option<Error> {
-        match self.version_store.check_new_keys(&[row_id], self.txn_id) {
-            Err(conflict @ Error::WriteConflict { .. }) => Some(conflict),
-            _ => None,
-        }
     }
 
     /// The index holds the committed rows. A row this transaction has
@@ -2187,7 +2177,7 @@ impl MVCCTable {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::unique_index_found();
             if let Some(row_id) = taken(&entries, column_ids, &values) {
-                if let Some(conflict) = self.open_key_holder(row_id) {
+                if let Some(conflict) = self.local_store()?.read().open_holder(row_id) {
                     return Err(conflict);
                 }
                 let col_names: Vec<&str> = column_ids
@@ -5329,12 +5319,14 @@ impl Table for MVCCTable {
     }
 
     fn unseen_row_conflict(&self, row_id: i64) -> Error {
-        (self.open_key_holder(row_id)).unwrap_or_else(|| {
-            crate::storage::traits::table::row_changed_unseen(
-                &self.version_store.name_now(),
-                row_id,
-            )
-        })
+        (self.txn_versions.as_ref())
+            .and_then(|store| store.read().open_holder(row_id))
+            .unwrap_or_else(|| {
+                crate::storage::traits::table::row_changed_unseen(
+                    &self.version_store.name_now(),
+                    row_id,
+                )
+            })
     }
 
     fn for_each_unique_non_pk_index(
