@@ -121,6 +121,47 @@ fn a_derived_table_or_view_costs_what_its_table_does_plus_a_bounded_count() {
 }
 
 #[test]
+fn a_derived_table_read_as_its_table_costs_what_the_table_does_plus_a_bounded_count() {
+    let mut costs = Vec::new();
+    for rows in [100, 400] {
+        let db = Database::open(&format!("memory://derived_merge_alloc_{rows}")).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)", ())
+            .unwrap();
+        db.execute(
+            &format!("INSERT INTO t SELECT value, value % 7 FROM generate_series(1, {rows})"),
+            (),
+        )
+        .unwrap();
+        // Each pair, and the allocations the merge, run again on each
+        // execution, may add: the merged statement it builds; none per
+        // comparison it checks
+        for (table, merged, merge) in [
+            (
+                "SELECT id FROM t WHERE a > 3",
+                "SELECT id FROM (SELECT id, a FROM t) AS s WHERE a > 3",
+                24,
+            ),
+            (
+                "SELECT id FROM t WHERE a IN (1, 2) OR a BETWEEN 5 AND 6",
+                "SELECT id FROM (SELECT id, a AS c FROM t) AS s WHERE c IN (1, 2) OR c BETWEEN 5 AND 6",
+                42,
+            ),
+            (
+                "SELECT COUNT(*), SUM(a) FROM t WHERE a >= 2",
+                "SELECT COUNT(*), SUM(c) FROM (SELECT a AS c FROM t WHERE a >= 2) AS s",
+                41,
+            ),
+        ] {
+            costs.push((rows, merged, per_run(&db, table), per_run(&db, merged), merge));
+        }
+    }
+    assert!(
+        (costs.iter()).all(|&(_, _, table, merged, merge)| merged <= table + merge),
+        "(rows, statement, allocations over the table, merged, merge bound): {costs:?}"
+    );
+}
+
+#[test]
 fn a_single_use_cte_costs_what_its_derived_table_does() {
     let mut costs = Vec::new();
     for rows in [100, 400] {

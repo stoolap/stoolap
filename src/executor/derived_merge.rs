@@ -137,29 +137,24 @@ impl Executor {
         }
         // A key reads a select alias before a column of its name, so no
         // item may give a column's name to anything but that column
-        let named_column = |expr: &Expression| match expr {
-            Expression::Identifier(id) => Some(id.value_lower.clone()),
-            Expression::QualifiedIdentifier(q) if own(&q.qualifier) => {
-                Some(q.name.value_lower.clone())
-            }
-            _ => None,
-        };
         for item in &columns {
-            let (name, read) = match item {
+            let clash = match item {
                 Expression::Aliased(aliased) => {
-                    (aliased.alias.value_lower.clone(), &*aliased.expression)
+                    let name = aliased.alias.value_lower.as_str();
+                    schema.has_column(name) && named_column(&aliased.expression, &own) != Some(name)
                 }
-                other => (item_name(other).to_lowercase().into(), other),
+                column if named_column(column, &own).is_some() => false,
+                other => schema.has_column(&item_name(other).to_lowercase()),
             };
-            if schema.has_column(&name) && named_column(read).as_ref() != Some(&name) {
+            if clash {
                 return None;
             }
         }
-        let column_type =
-            |expr: &Expression| named_column(expr).and_then(|name| schema.get_column_type(&name));
-        let columns_of_table = |atoms: &[&Expression]| {
-            (atoms.iter()).all(|a| !is_column(a) || column_type(a).is_some())
+        let column_type = |expr: &Expression| {
+            named_column(expr, &own).and_then(|name| schema.get_column_type(name))
         };
+        let of_table = |atom: &Expression| !is_column(atom) || column_type(atom).is_some();
+        let columns_of_table = |a: &Expression, b: &Expression| of_table(a) && of_table(b);
         // The subquery's WHERE reads its table's columns, never its own
         // aliases, and raises no error the statement's WHERE, judged
         // beside it, could spare a row of
@@ -171,14 +166,14 @@ impl Executor {
         // The statement's WHERE compares the table's columns as it compared
         // the subquery's, which have no type: with literals of their type,
         // and with columns of the same type
-        let typed = |atoms: &[&Expression]| {
-            let types: Vec<DataType> = atoms.iter().filter_map(|a| column_type(a)).collect();
-            types.windows(2).all(|pair| pair[0] == pair[1])
-                && atoms.iter().all(|a| match a {
-                    Expression::Parameter(_) => false,
-                    column if is_column(column) => column_type(column).is_some(),
-                    literal => types.iter().all(|t| literal_fits(*t, literal)),
-                })
+        let typed = |a: &Expression, b: &Expression| match (a, b) {
+            (Expression::Parameter(_), _) | (_, Expression::Parameter(_)) => false,
+            _ => match (is_column(a), is_column(b)) {
+                (true, true) => column_type(a).is_some_and(|t| column_type(b) == Some(t)),
+                (true, false) => column_type(a).is_some_and(|t| literal_fits(t, b)),
+                (false, true) => column_type(b).is_some_and(|t| literal_fits(t, a)),
+                (false, false) => true,
+            },
         };
         let outer_where = match stmt.where_clause.as_deref() {
             Some(condition) => match read.map(condition)? {
@@ -279,10 +274,11 @@ fn named(expr: Expression, name: String) -> Expression {
 
 /// Whether `condition` gives a truth value for every row without an error:
 /// comparisons, IS tests, IN lists and BETWEENs of columns, literals and
-/// parameters, joined by AND, OR and NOT, the atoms of each one test
-/// passing `fits`
-fn cannot_fail(condition: &Expression, fits: &dyn Fn(&[&Expression]) -> bool) -> bool {
-    let test = |atoms: &[&Expression]| atoms.iter().all(|a| atom(a)) && fits(atoms);
+/// parameters, joined by AND, OR and NOT, each pair of atoms one test
+/// compares passing `fits`: an IN list compares its left side with each
+/// member, a BETWEEN its value with each bound
+fn cannot_fail(condition: &Expression, fits: &dyn Fn(&Expression, &Expression) -> bool) -> bool {
+    let test = |a: &Expression, b: &Expression| atom(a) && atom(b) && fits(a, b);
     match condition {
         Expression::Infix(infix) => match infix.op_type {
             InfixOperator::And | InfixOperator::Or => {
@@ -297,7 +293,7 @@ fn cannot_fail(condition: &Expression, fits: &dyn Fn(&[&Expression]) -> bool) ->
             | InfixOperator::Is
             | InfixOperator::IsNot
             | InfixOperator::IsDistinctFrom
-            | InfixOperator::IsNotDistinctFrom => test(&[&infix.left, &infix.right]),
+            | InfixOperator::IsNotDistinctFrom => test(&infix.left, &infix.right),
             _ => false,
         },
         Expression::Prefix(prefix) => {
@@ -309,13 +305,11 @@ fn cannot_fail(condition: &Expression, fits: &dyn Fn(&[&Expression]) -> bool) ->
                 Expression::ExpressionList(l) => &l.expressions,
                 _ => return false,
             };
-            test(
-                &std::iter::once(&*list.left)
-                    .chain(members)
-                    .collect::<Vec<_>>(),
-            )
+            atom(&list.left) && members.iter().all(|member| test(&list.left, member))
         }
-        Expression::Between(between) => test(&[&between.expr, &between.lower, &between.upper]),
+        Expression::Between(between) => {
+            test(&between.expr, &between.lower) && test(&between.expr, &between.upper)
+        }
         _ => false,
     }
 }
@@ -335,6 +329,18 @@ fn literal_fits(column: DataType, literal: &Expression) -> bool {
             | (DataType::Text, Expression::StringLiteral(_))
             | (DataType::Boolean, Expression::BooleanLiteral(_))
     )
+}
+
+/// The table column `expr` names, unqualified or under the table's name
+/// as `own` judges it
+fn named_column<'e>(expr: &'e Expression, own: &impl Fn(&Identifier) -> bool) -> Option<&'e str> {
+    match expr {
+        Expression::Identifier(id) => Some(id.value_lower.as_str()),
+        Expression::QualifiedIdentifier(q) if own(&q.qualifier) => {
+            Some(q.name.value_lower.as_str())
+        }
+        _ => None,
+    }
 }
 
 /// Whether `expr` names a column
