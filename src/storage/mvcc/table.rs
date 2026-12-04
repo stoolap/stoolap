@@ -1211,7 +1211,7 @@ impl MVCCTable {
                     }
                     continue;
                 };
-                if matches!(how, Read::Range | Read::LikePrefix { .. }) != ranged {
+                if matches!(how, Read::Range | Read::LikePrefix { .. } | Read::NotEqual) != ranged {
                     continue;
                 }
                 let cap = if ranged { fewest } else { usize::MAX };
@@ -1349,6 +1349,23 @@ impl MVCCTable {
                 }
                 (None, None) => None,
             },
+            // The two ranges are read only while the value holds at least
+            // as many rows: past that a scan reads fewer
+            Read::NotEqual => {
+                use std::ops::Bound;
+                let value = apart_value(column, scope).filter(|v| !v.is_null())?;
+                let held = index.count_capped(
+                    Bound::Included(value),
+                    Bound::Included(value),
+                    usize::MAX,
+                )?;
+                if apart_count(index, value, held)? > held {
+                    return None;
+                }
+                let below = self.query_index_with_operator(index, Operator::Lt, value, history)?;
+                let above = self.query_index_with_operator(index, Operator::Gt, value, history)?;
+                Some(union_ids(vec![below, above]))
+            }
         }
     }
 
@@ -1476,7 +1493,33 @@ fn count_column(
             (lower, upper) => index.count_capped(bound(lower), bound(upper), max),
         },
         Read::LikePrefix { .. } => None,
+        // Counted no further than the value's own rows, the most a read of
+        // the two ranges takes; a run that would not take them is not counted
+        Read::NotEqual => {
+            let value = apart_value(column, scope).filter(|v| !v.is_null())?;
+            let held = index.count_capped(Bound::Included(value), Bound::Included(value), max)?;
+            let apart = apart_count(index, value, held.min(max))?;
+            (apart <= held).then_some(apart)
+        }
     }
+}
+
+/// How many ids `index` holds on either side of `value`, NULL keys left
+/// out, counted no further than `max`
+fn apart_count(index: &dyn Index, value: &Value, max: usize) -> Option<usize> {
+    use std::ops::Bound;
+    let below = index.count_capped(Bound::Unbounded, Bound::Excluded(value), max)?;
+    let left = max.saturating_sub(below);
+    let above = index.count_capped(Bound::Excluded(value), Bound::Unbounded, left)?;
+    Some((below + above).min(max.saturating_add(1)))
+}
+
+/// The value `scope` compares `column` not equal to
+fn apart_value<'a>(column: &str, scope: &[&'a dyn Expression]) -> Option<&'a Value> {
+    scope.iter().find_map(|c| match c.get_comparison_info() {
+        Some((name, crate::core::Operator::Ne, value)) if eq_names(name, column) => Some(value),
+        _ => None,
+    })
 }
 
 /// The value `scope` compares `column` equal to
@@ -6607,5 +6650,38 @@ mod tests {
         // Boolean into Text column — not a supported coercion, should error
         let row = Row::from_values(vec![Value::Integer(1), Value::Boolean(true)]);
         assert!(table.insert(row).is_err());
+    }
+
+    #[test]
+    fn a_not_equal_counts_no_further_than_its_value_holds() {
+        use crate::core::Operator;
+        use crate::storage::expression::ComparisonExpr;
+        let index = BTreeIndex::new(
+            "t_a".to_string(),
+            "t".to_string(),
+            0,
+            "a".to_string(),
+            DataType::Integer,
+            false,
+        );
+        // 1..=1000 once each, and 7 held by 2000 more rows
+        for id in 1..=1000 {
+            index.add(&[Value::Integer(id)], id, 0).unwrap();
+        }
+        for id in 1001..=3000 {
+            index.add(&[Value::Integer(7)], id, 0).unwrap();
+        }
+        let count = |value: i64, max: usize| {
+            let apart = ComparisonExpr::new("a", Operator::Ne, Value::Integer(value));
+            let scope: [&dyn Expression; 1] = [&apart];
+            count_column(&index, Read::NotEqual, &scope, max)
+        };
+        // A value no row holds: no run reads the ranges, so none are counted
+        assert_eq!(count(0, usize::MAX), None);
+        // A value one row holds, 2999 around it: refused as well
+        assert_eq!(count(500, usize::MAX), None);
+        // 7 holds 2001 rows, 999 around it: counted, and capped
+        assert_eq!(count(7, usize::MAX), Some(999));
+        assert_eq!(count(7, 100), Some(101));
     }
 }

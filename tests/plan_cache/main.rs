@@ -25,6 +25,7 @@ mod expression_pushdown_test;
 mod filter_pushdown_test;
 mod like_index_kind_explain_test;
 mod like_param_explain_test;
+mod not_equal_index_read_test;
 mod parallel_execution_tests;
 mod parallel_regexp_test;
 mod plan_lock_reentry_test;
