@@ -400,6 +400,14 @@ impl Expression for BetweenExpr {
         }
     }
 
+    /// A NULL value is UNKNOWN either way, so a NOT over it keeps the row
+    /// out; a NULL bound is never pushed down
+    fn is_unknown_due_to_null(&self, row: &Row) -> bool {
+        self.col_index
+            .and_then(|idx| row.get(idx))
+            .is_some_and(Value::is_null)
+    }
+
     fn with_aliases(&self, aliases: &KeyMap<String, String>) -> Box<dyn Expression> {
         let resolved = resolve_alias(&self.column, aliases);
         let mut expr = self.clone();

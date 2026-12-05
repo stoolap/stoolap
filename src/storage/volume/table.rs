@@ -8297,9 +8297,10 @@ impl Table for SegmentedTable {
             || where_expr.is_some_and(|w| index_plan::excludes_null(w, schema, column_name));
         let bounded = self.bounds_order(Some(col_idx));
 
-        let mut by_index = false;
+        // The index read the walk left for, when it did
+        let mut by_index: Option<IndexPlan> = None;
         let answer = self.newest_across_seals(|generation| {
-            by_index = false;
+            by_index = None;
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::merged_read_began();
             // The hot store answers from an index when it can; then only its
@@ -8347,7 +8348,7 @@ impl Table for SegmentedTable {
             // column and the WHERE cannot fail, the statement's own read of
             // that index answers once the walk costs more than it. Both are
             // judged over the sealed rows alone, the hot ones read either way
-            let switchable = !walked_only
+            let mut switchable = !walked_only
                 && where_expr.is_some_and(|w| !w.can_fail())
                 && comparisons.iter().any(|&(column, op, value)| {
                     op == crate::core::Operator::Eq
@@ -8646,10 +8647,21 @@ impl Table for SegmentedTable {
                         take_rows(&mut scanner, &mut keep, (slot, vcol, sorted), &held_here)?;
                     if switchable && found < wanted {
                         found += passed;
-                        walked += end - start;
+                        // A walk its stop key ended passed the rows before it
+                        walked += match (scanner.stopped_at(), walk_order) {
+                            (Some(at), Some(false)) => end.saturating_sub(at),
+                            (Some(at), _) => at.saturating_sub(start),
+                            (None, _) => end - start,
+                        };
                         if walk_costs_more(found, wanted, walked, sealed_rows) {
-                            by_index = true;
-                            return Ok(Some(None));
+                            // Only an index read of an equality is the read
+                            // the cost judged; without one the walk goes on
+                            let plan = where_expr.and_then(|w| self.index_plan(w));
+                            if plan.as_ref().is_some_and(IndexPlan::reads_equality) {
+                                by_index = plan;
+                                return Ok(Some(None));
+                            }
+                            switchable = false;
                         }
                     }
                 }
@@ -8674,11 +8686,8 @@ impl Table for SegmentedTable {
             })?;
             Ok(Some(Some(rows)))
         })?;
-        let (true, Some(where_expr)) = (by_index, where_expr) else {
+        let (Some(plan), Some(where_expr)) = (by_index, where_expr) else {
             return Ok(answer);
-        };
-        let Some(plan) = self.index_plan(where_expr) else {
-            return Ok(None);
         };
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::top_k_index_read();
@@ -8699,8 +8708,12 @@ impl Table for SegmentedTable {
         )?;
         let mut keep = TopK::new(needed, col_idx, ascending, nulls_first);
         while scanner.next() {
-            let (row_id, row) = scanner.take_row_with_id();
-            keep.offer(row_id, row);
+            // Taken only when kept, so a passed row leaves its buffer
+            let row_id = scanner.current_row_id();
+            if (scanner.row().get(col_idx)).is_some_and(|key| keep.admits(key, row_id)) {
+                let (row_id, row) = scanner.take_row_with_id();
+                keep.offer(row_id, row);
+            }
         }
         if let Some(err) = scanner.err() {
             return Err(err.clone());

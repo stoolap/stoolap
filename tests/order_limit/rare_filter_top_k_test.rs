@@ -28,6 +28,8 @@ use crate::oracle;
 
 const RECORDED: oracle::Answers = answers!("rare_filter_top_k");
 
+const STOPPED: oracle::Answers = answers!("rare_filter_top_k_stopped");
+
 /// (statement, its twin over the general path, whether the sealed read
 /// leaves its walk for the index read). A twin's computed key takes the
 /// general path; its `id` names the tie order the top-k read keeps (the
@@ -49,6 +51,14 @@ const CASES: &[(&str, &str, bool)] = &[
     (
         "SELECT id, v FROM t WHERE u = 500 ORDER BY v LIMIT 600 OFFSET 495",
         "SELECT id, v FROM t WHERE u = 500 ORDER BY v + 0, id LIMIT 600 OFFSET 495",
+        true,
+    ),
+    // A NOT over a BETWEEN of a NULL is UNKNOWN, which keeps the row out
+    // of the rows the index read checks as of the walk's
+    (
+        "SELECT id, v FROM t WHERE u = 500 AND NOT (w BETWEEN 0 AND 10) ORDER BY v LIMIT 3",
+        "SELECT id, v FROM t WHERE u = 500 AND NOT (w BETWEEN 0 AND 10) \
+         ORDER BY v + 0, id LIMIT 3",
         true,
     ),
     // At the start of a descending order the walk meets them first
@@ -86,14 +96,21 @@ const TIES: &[(&str, &str, bool)] = &[
         true,
     ),
     (
-        "SELECT id, v FROM t WHERE u = 500 ORDER BY w DESC LIMIT 3",
-        "SELECT id, v FROM t WHERE u = 500 ORDER BY w + 0 DESC, id DESC LIMIT 3",
+        "SELECT id, v FROM t WHERE u = 500 ORDER BY w DESC NULLS LAST LIMIT 3",
+        "SELECT id, v FROM t WHERE u = 500 ORDER BY w + 0 DESC NULLS LAST, id DESC LIMIT 3",
         true,
     ),
     // The NULL keys first: their row groups are read first, which fills it
     (
         "SELECT id, v FROM t WHERE u = 500 ORDER BY v NULLS FIRST LIMIT 3",
         "SELECT id, v FROM t WHERE u = 500 ORDER BY v + 0 NULLS FIRST, id LIMIT 3",
+        false,
+    ),
+    // An equality no index reads for the plan (a BOOLEAN one) keeps the
+    // walk past its budget, and the walk's tie order
+    (
+        "SELECT id, v FROM t WHERE f = TRUE ORDER BY w LIMIT 2",
+        "SELECT id, v FROM t WHERE f = TRUE ORDER BY w + 0, id LIMIT 2",
         false,
     ),
     (
@@ -110,17 +127,19 @@ const PREPARED: (&str, &str) = (
 );
 
 /// t: 100,000 rows, v = id but NULL on two rows of u = 500, u = 500 for
-/// the last 500 rows and id % 97 before them, w = id % 37; each of v, u
-/// and w indexed
+/// the last 500 rows and id % 97 before them, w = id % 37 but NULL on one
+/// row of u = 500, f true where u = 500; each of v, u, w and f indexed
 fn setup(db: &Database) {
     for sql in [
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER, w INTEGER)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER, w INTEGER, f BOOLEAN)",
         "CREATE INDEX iv ON t(v)",
         "CREATE INDEX iu ON t(u)",
         "CREATE INDEX iw ON t(w)",
+        "CREATE INDEX i_f ON t(f)",
         "INSERT INTO t SELECT value, \
          CASE WHEN value IN (99600, 99700) THEN NULL ELSE value END, \
-         CASE WHEN value > 99500 THEN 500 ELSE value % 97 END, value % 37 \
+         CASE WHEN value > 99500 THEN 500 ELSE value % 97 END, \
+         CASE WHEN value = 99503 THEN NULL ELSE value % 37 END, value > 99500 \
          FROM generate_series(1, 100000)",
     ] {
         db.execute(sql, ()).unwrap();
@@ -192,11 +211,13 @@ fn a_rare_filter_far_along_the_order_reads_its_rows_by_its_index() {
         assert_eq!(took, by_index, "{sql}");
     }
 
-    // Hot rows beside the sealed ones: a new row and a moved one before
-    // every sealed one, a sealed one deleted
+    // Hot rows beside the sealed ones: new rows before every sealed one,
+    // one with a NULL w and one tying the best w, a moved one among them,
+    // a sealed one deleted
     for sql in [
-        "INSERT INTO t VALUES (100001, 0, 500, 1)",
-        "UPDATE t SET v = -1 WHERE id = 99800",
+        "INSERT INTO t VALUES (100001, 0, 500, 36, TRUE)",
+        "INSERT INTO t VALUES (100003, -2, 500, NULL, TRUE)",
+        "UPDATE t SET v = 99560 WHERE id = 99800",
         "DELETE FROM t WHERE id = 99501",
     ] {
         sealed.execute(sql, ()).unwrap();
@@ -211,7 +232,7 @@ fn a_rare_filter_far_along_the_order_reads_its_rows_by_its_index() {
     // A transaction's own rows: one written among the sealed ones, the first
     // sealed one deleted, both seen only by it
     let mut tx = sealed.begin().unwrap();
-    tx.execute("INSERT INTO t VALUES (100002, 99550, 500, 1)", ())
+    tx.execute("INSERT INTO t VALUES (100002, 99550, 500, 1, TRUE)", ())
         .unwrap();
     tx.execute("DELETE FROM t WHERE id = 99502", ()).unwrap();
     let mut run = |sql: &str| answer(tx.query(sql, ()));
@@ -229,4 +250,38 @@ fn a_rare_filter_far_along_the_order_reads_its_rows_by_its_index() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+#[test]
+fn a_walk_its_stop_key_ends_counts_only_the_rows_it_passed() {
+    // s: 200,000 sealed rows in v's order, u = 1 on every even row; a hot
+    // row holds the best v, so the first sealed row group's walk stops at
+    // its second row, past the hot row's key
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value % 2 = 0 THEN 1 ELSE 2 + value % 97 END \
+         FROM generate_series(1, 200000)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s VALUES (200001, 1, 1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let run = |sql: &str| answer(db.query(sql, ()));
+    let sql = "SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 1";
+    let twin = "SELECT id, v FROM s WHERE u = 1 ORDER BY v + 0, id LIMIT 1";
+    let before = top_k_index_reads();
+    let given = run(sql);
+    let took = top_k_index_reads() > before;
+    let error = oracle::check_confirmed(&STOPPED, sql, &given, || run(twin));
+    assert!(error.is_none(), "{error:?}");
+    assert!(!took, "{sql}: the ending walk left for the index read");
 }

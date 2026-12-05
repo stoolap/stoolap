@@ -220,6 +220,8 @@ pub struct VolumeScanner {
     /// Stop when the raw key of the row under the cursor is past this bound:
     /// (physical column, key, ascending). Only meaningful on a sorted column.
     stop_key: Option<(usize, i64, bool)>,
+    /// The row whose key passed `stop_key`, once one did
+    stopped_at: Option<usize>,
     /// Pass over, without building it, a row whose raw key is past this
     /// bound; the same form as `stop_key`, for a column in any order
     skip_key: Option<(usize, i64, bool)>,
@@ -256,6 +258,12 @@ impl VolumeScanner {
         if let Some(key) = self.raw_key(col_idx, bound, ascending) {
             self.stop_key = Some(key);
         }
+    }
+
+    /// The row whose key passed the stop key, where the walk ended; None
+    /// while none has
+    pub fn stopped_at(&self) -> Option<usize> {
+        self.stopped_at
     }
 
     /// Pass over each row whose key is past `bound`, as `set_stop_key`
@@ -464,6 +472,7 @@ impl VolumeScanner {
                 idx
             };
             if self.stop_key.is_some() && self.past_stop_key(idx)? {
+                self.stopped_at = Some(idx);
                 self.end_idx = self.current_idx;
                 self.has_current = false;
                 return Ok(false);
@@ -548,6 +557,7 @@ impl VolumeScanner {
             reverse: false,
             ordered_walk: false,
             stop_key: None,
+            stopped_at: None,
             skip_key: None,
             skip_other: None,
             group_candidates: Vec::new(),
@@ -617,6 +627,7 @@ impl VolumeScanner {
             reverse: false,
             ordered_walk: false,
             stop_key: None,
+            stopped_at: None,
             skip_key: None,
             skip_other: None,
             group_candidates: Vec::new(),
@@ -718,6 +729,7 @@ impl VolumeScanner {
             reverse: false,
             ordered_walk: false,
             stop_key: None,
+            stopped_at: None,
             skip_key: None,
             skip_other: None,
             group_candidates: Vec::new(),
@@ -1726,6 +1738,7 @@ impl VolumeScanner {
             }
 
             if self.stop_key.is_some() && self.past_stop_key(self.current_idx)? {
+                self.stopped_at = Some(self.current_idx);
                 self.current_idx = self.end_idx;
                 self.has_current = false;
                 return Ok(false);
