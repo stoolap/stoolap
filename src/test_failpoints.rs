@@ -3639,6 +3639,7 @@ thread_local! {
     static COMMIT_FENCE_HOOK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
     static INDEX_SEALED_KEYS_HOOK: HookSlot = RefCell::new(None);
     static INDEX_FILLED_HOOK: HookSlot = RefCell::new(None);
+    static INDEX_SEALED_FILL_HOOK: HookSlot = RefCell::new(None);
     static INDEX_BUILD_WAITING_HOOK: HookSlot = RefCell::new(None);
     static COMMIT_WAITING_FOR_INDEX_HOOK: HookSlot = RefCell::new(None);
     static SEAL_GENERATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -3692,6 +3693,16 @@ pub fn on_index_filled(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn index_filled() {
     run_hook(&INDEX_FILLED_HOOK);
+}
+
+/// Run once on this thread when an HNSW index it builds is about to take
+/// the sealed rows, the hot rows in it and commits held off
+pub fn on_index_sealed_fill(hook: impl FnOnce() + 'static) {
+    INDEX_SEALED_FILL_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn index_sealed_fill() {
+    run_hook(&INDEX_SEALED_FILL_HOOK);
 }
 
 /// Run once on this thread when an index it builds finds another build
@@ -4867,6 +4878,7 @@ pub fn reset_all() {
     COMMIT_FENCE_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_SEALED_KEYS_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_FILLED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_SEALED_FILL_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_BUILD_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_WAITING_FOR_INDEX_HOOK.with(|slot| *slot.borrow_mut() = None);
     SEAL_GENERATION_HOOK.with(|slot| *slot.borrow_mut() = None);

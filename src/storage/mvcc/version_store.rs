@@ -8817,6 +8817,9 @@ pub struct TransactionVersionStore {
     tracking: Option<Box<KeyTracking>>,
     /// Whether the parent store counts this transaction among its inserters
     inserting: AtomicBool,
+    /// Rows were published outside the transaction's commit, and stay in
+    /// the shared store uncommitted until it ends
+    published_early: bool,
     /// The rows by the keys indexed reads asked for, once they hold enough
     local_indexes: Mutex<Option<Box<LocalIndexes>>>,
 }
@@ -9141,8 +9144,15 @@ impl TransactionVersionStore {
             writing: None,
             tracking: None,
             inserting: AtomicBool::new(false),
+            published_early: false,
             local_indexes: Mutex::new(None),
         }
+    }
+
+    /// Whether rows were published outside the transaction's commit: an
+    /// index filled from the committed rows would leave them out
+    pub(crate) fn published_early(&self) -> bool {
+        self.published_early
     }
 
     /// The rows the transaction holds
@@ -10428,6 +10438,7 @@ impl TransactionVersionStore {
     fn publish_outside_commit(&mut self) -> Result<(), Error> {
         let place = (self.parent_store.visibility_checker.as_ref())
             .and_then(|checker| checker.reserve_publication(self.txn_id));
+        self.published_early = true;
         let published = self.publish();
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::raw_publication_made();

@@ -43,24 +43,65 @@ impl<T: Table> AsTable for T {
 }
 
 /// What an index build hands the rows it filled the index with, as (row
-/// id, key), before the index is added; an error refuses the index. Only
-/// the crate builds one or asks it
+/// id, key), and the filled index, before the index is added; an error
+/// refuses the index. Only the crate builds one. A table that overrides a
+/// judged build calls [`Self::fill`] and [`Self::judge`] with commits
+/// held off its rows, then adds the index
 pub struct IndexJudge<'a> {
     check: &'a mut JudgeRows<'a>,
     /// The table has sealed rows the filled rows are judged against
     sealed: bool,
+    /// Adds the sealed rows to the filled index, before it is added
+    fill: Option<&'a mut FillIndex<'a>>,
 }
 
 type JudgeRows<'a> = dyn FnMut(&[(i64, Vec<Value>)]) -> Result<()> + 'a;
+type FillIndex<'a> = dyn FnMut(&dyn Index) -> Result<()> + 'a;
 
 impl<'a> IndexJudge<'a> {
     pub(crate) fn new(check: &'a mut JudgeRows<'a>, sealed: bool) -> Self {
-        Self { check, sealed }
+        Self {
+            check,
+            sealed,
+            fill: None,
+        }
+    }
+
+    /// The judge with `fill` adding the sealed rows to the index
+    pub(crate) fn filling(self, fill: &'a mut FillIndex<'a>) -> Self {
+        Self {
+            fill: Some(fill),
+            ..self
+        }
     }
 
     /// Judges the rows the index was filled with
-    pub(crate) fn judge(&mut self, rows: &[(i64, Vec<Value>)]) -> Result<()> {
+    pub fn judge(&mut self, rows: &[(i64, Vec<Value>)]) -> Result<()> {
         (self.check)(rows)
+    }
+
+    /// Adds the sealed rows to `index`, filled from the hot rows and not
+    /// yet added
+    pub fn fill(&mut self, index: &dyn Index) -> Result<()> {
+        match &mut self.fill {
+            Some(fill) => fill(index),
+            None => Ok(()),
+        }
+    }
+
+    /// For a table that cannot fill an index it has not added yet: the
+    /// sealed rows go into `name` once it is made, and an error drops it
+    fn fill_made(&mut self, table: &(impl Table + ?Sized), name: &str) -> Result<()> {
+        let Some(index) = table.get_index(name) else {
+            return Ok(());
+        };
+        let filled = self
+            .fill(&*index)
+            .and_then(|()| table.check_local_rows_unique(name));
+        if filled.is_err() {
+            let _ = table.drop_index(name);
+        }
+        filled
     }
 
     /// For a table that cannot hand over its rows: refused when there are
@@ -1049,9 +1090,10 @@ pub trait Table: Send + Sync + AsTable {
     ) -> Result<()> {
         judge.without_rows()?;
         match (index_type, beside) {
-            (None, None) => self.create_index(name, columns, is_unique),
-            _ => self.create_index_beside(name, columns, is_unique, index_type, beside),
+            (None, None) => self.create_index(name, columns, is_unique)?,
+            _ => self.create_index_beside(name, columns, is_unique, index_type, beside)?,
         }
+        judge.fill_made(self, name)
     }
 
     /// Creates an HNSW index with custom parameters
@@ -1087,6 +1129,33 @@ pub trait Table: Send + Sync + AsTable {
         Err(crate::core::Error::internal(
             "HNSW index not supported by this storage engine".to_string(),
         ))
+    }
+
+    /// Creates an HNSW index as [`Self::create_hnsw_index`] does, judged
+    /// as [`Self::create_index_judged`] judges
+    #[allow(clippy::too_many_arguments)]
+    fn create_hnsw_index_judged(
+        &self,
+        name: &str,
+        column: &str,
+        is_unique: bool,
+        m: usize,
+        ef_construction: usize,
+        ef_search: usize,
+        metric: crate::storage::index::HnswDistanceMetric,
+        judge: &mut IndexJudge<'_>,
+    ) -> Result<()> {
+        judge.without_rows()?;
+        self.create_hnsw_index(
+            name,
+            column,
+            is_unique,
+            m,
+            ef_construction,
+            ef_search,
+            metric,
+        )?;
+        judge.fill_made(self, name)
     }
 
     /// Refuses the unique index `name` when this transaction's own new rows

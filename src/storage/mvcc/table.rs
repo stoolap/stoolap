@@ -591,8 +591,16 @@ impl MVCCTable {
 
     /// Holds new commits off the table while an index is filled and added,
     /// once the commits publishing now are done; a write conflict when they
-    /// are not, or another build holds the table, within 2 s
+    /// are not, or another build holds the table, within 2 s. Refused when
+    /// this transaction published rows here before its commit: the fill
+    /// would leave them out, and the index would miss them once it commits
     fn hold_commits_for_index(&self) -> Result<IndexBuildHold<'_>> {
+        if (self.txn_versions.as_ref()).is_some_and(|store| store.read().published_early()) {
+            return Err(Error::NotSupported(
+                "an index on a table this transaction published rows to before its commit"
+                    .to_string(),
+            ));
+        }
         use crate::common::time_compat::Instant;
         let deadline = Instant::now() + std::time::Duration::from_secs(2);
         self.version_store
@@ -5130,6 +5138,7 @@ impl Table for MVCCTable {
                 .collect();
             index.add_batch_slice(&entry_refs)?;
         }
+        judge.fill(&*index)?;
         self.check_local_unique(&*index, &col_indices)?;
         judge.judge(&entries)?;
         #[cfg(feature = "test-failpoints")]
@@ -5150,6 +5159,29 @@ impl Table for MVCCTable {
         ef_construction: usize,
         ef_search: usize,
         metric: crate::storage::index::HnswDistanceMetric,
+    ) -> Result<()> {
+        self.create_hnsw_index_judged(
+            name,
+            column,
+            is_unique,
+            m,
+            ef_construction,
+            ef_search,
+            metric,
+            &mut IndexJudge::new(&mut |_| Ok(()), false),
+        )
+    }
+
+    fn create_hnsw_index_judged(
+        &self,
+        name: &str,
+        column: &str,
+        is_unique: bool,
+        m: usize,
+        ef_construction: usize,
+        ef_search: usize,
+        metric: crate::storage::index::HnswDistanceMetric,
+        judge: &mut IndexJudge<'_>,
     ) -> Result<()> {
         super::engine::check_index_name(name, IndexType::Hnsw)?;
         let _hold = self.hold_commits_for_index()?;
@@ -5222,6 +5254,7 @@ impl Table for MVCCTable {
                 .collect();
             index.add_batch_slice(&entry_refs)?;
         }
+        judge.fill(&*index)?;
         self.check_local_unique(&*index, &[col_idx])?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::index_filled();

@@ -239,33 +239,81 @@ fn nearest(db: &Database) -> i64 {
     db.query_one(sql, ()).unwrap()
 }
 
-/// `h` with four vectors away from the origin; a test adds row 9 nearest it
-fn vectors(db: &Database) {
+/// `h` with four vectors away from the origin, in memory or sealed in a
+/// file database; [`MOVE_NEAREST`] makes row 4 the nearest
+fn vectors(kind: Kind, dir: &std::path::Path, name: &str) -> Database {
+    let dsn = match kind {
+        Kind::Memory => format!("memory://index_build_commits_{name}"),
+        _ => format!(
+            "file://{}?checkpoint_interval=3600&checkpoint_on_close=off",
+            dir.display()
+        ),
+    };
+    let db = Database::open(&dsn).unwrap();
     db.execute("CREATE TABLE h (id INTEGER PRIMARY KEY, v VECTOR(2))", ())
         .unwrap();
     for id in 1..=4 {
         let sql = format!("INSERT INTO h VALUES ({id}, '[{id}, {id}]')");
         db.execute(&sql, ()).unwrap();
     }
+    if let Kind::Sealed = kind {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    db
 }
+
+const MOVE_NEAREST: &str = "UPDATE h SET v = '[0.5, 0.5]' WHERE id = 4";
 
 #[test]
 fn an_hnsw_index_with_options_made_in_a_snapshot_transaction_holds_rows_committed_since() {
-    let db = Database::open("memory://index_build_commits_hnsw_snapshot").unwrap();
-    vectors(&db);
-    let txn = db
-        .engine()
-        .begin_transaction_with_level(IsolationLevel::SnapshotIsolation)
-        .unwrap();
-    let handle = txn.get_table("h").unwrap();
-    db.execute("INSERT INTO h VALUES (9, '[0.5, 0.5]')", ())
-        .unwrap();
-    let metric = stoolap::storage::index::HnswDistanceMetric::L2;
+    for kind in [Kind::Memory, Kind::Sealed] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = vectors(kind, dir.path(), "hnsw_snapshot");
+        let txn = db
+            .engine()
+            .begin_transaction_with_level(IsolationLevel::SnapshotIsolation)
+            .unwrap();
+        let handle = txn.get_table("h").unwrap();
+        db.execute(MOVE_NEAREST, ()).unwrap();
+        let metric = stoolap::storage::index::HnswDistanceMetric::L2;
+        handle
+            .create_hnsw_index("hx", "v", false, 16, 64, 64, metric)
+            .unwrap();
+        drop((handle, txn));
+        assert_eq!(nearest(&db), 4, "{kind:?}");
+    }
+}
+
+/// A transaction that published its rows to the table before its commit,
+/// as a raw table handle does, cannot build an index there: filled from
+/// the committed rows, the index would miss them once it commits
+#[test]
+fn a_transaction_that_published_rows_early_builds_no_index_on_their_table() {
+    use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+    use stoolap::storage::mvcc::MVCCTable;
+    use stoolap::storage::traits::Table;
+    let db = table(Kind::Memory, std::path::Path::new(""), "published_early");
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("q").unwrap();
+    let local = TransactionVersionStore::new(std::sync::Arc::clone(&store), txn.id());
+    let mut handle = MVCCTable::new(txn.id(), store, local);
     handle
-        .create_hnsw_index("hx", "v", false, 16, 64, 64, metric)
+        .insert(stoolap::core::Row::from(vec![
+            Value::Integer(2),
+            Value::Integer(7),
+        ]))
         .unwrap();
-    drop((handle, txn));
-    assert_eq!(nearest(&db), 9);
+    (handle.txn_versions().unwrap().write_store().commit()).unwrap();
+    let created = handle.create_index("uq", &["u"], true);
+    assert!(
+        matches!(created, Err(Error::NotSupported(_))),
+        "{created:?}"
+    );
+    drop(handle);
+    txn.commit().unwrap();
+    assert_eq!(count(&db, 7), 2);
+    let again = db.execute("CREATE UNIQUE INDEX uq ON q(u)", ());
+    assert!(is_unique_error(&again), "{again:?}");
 }
 
 #[cfg(feature = "test-failpoints")]
@@ -275,7 +323,7 @@ mod windows {
     use std::time::Duration;
     use stoolap::test_failpoints::{
         after_side_files_compared, on_commit_waiting_for_index, on_ddl_guard_waiting,
-        on_index_build_waiting, on_index_filled, on_index_sealed_keys_read, FailpointGuard,
+        on_index_filled, on_index_sealed_fill, on_index_sealed_keys_read, FailpointGuard,
     };
 
     enum Commit {
@@ -345,8 +393,9 @@ mod windows {
         on_ddl_guard_waiting(hook);
     }
 
+    #[cfg(not(feature = "test-filedb"))]
     fn build_waits(hook: Box<dyn FnOnce()>) {
-        on_index_build_waiting(hook);
+        stoolap::test_failpoints::on_index_build_waiting(hook);
     }
 
     fn filled(hook: Box<dyn FnOnce()>) {
@@ -355,6 +404,10 @@ mod windows {
 
     fn sealed_keys_read(hook: Box<dyn FnOnce()>) {
         on_index_sealed_keys_read(hook);
+    }
+
+    fn sealed_fill(hook: Box<dyn FnOnce()>) {
+        on_index_sealed_fill(hook);
     }
 
     #[test]
@@ -499,6 +552,9 @@ mod windows {
         }
     }
 
+    // A file table's builds meet first at the DDL guard, which the seal
+    // and setter tests cover; this one needs both builds at the build flag
+    #[cfg(not(feature = "test-filedb"))]
     #[test]
     fn a_second_index_of_the_same_name_made_while_the_first_is_filled_is_refused() {
         let _guard = FailpointGuard::new();
@@ -525,19 +581,25 @@ mod windows {
 
     #[test]
     fn a_commit_reaching_a_table_while_an_hnsw_index_with_options_is_filled_is_found_by_it() {
-        let _guard = FailpointGuard::new();
-        let db = Database::open("memory://index_build_commits_hnsw_window").unwrap();
-        vectors(&db);
-        let build = || {
-            let sql = "CREATE INDEX hx ON h(v) USING HNSW WITH (m = 16)";
-            db.execute(sql, ()).map(drop)
-        };
-        let (built, waited, committed) =
-            commit_in_window(&db, filled, "INSERT INTO h VALUES (9, '[0.5, 0.5]')", build);
-        built.unwrap();
-        committed.unwrap();
-        assert!(waited);
-        assert_eq!(nearest(&db), 9);
+        // On sealed rows, also while the sealed vectors are added
+        for (kind, arm) in [
+            (Kind::Memory, filled as fn(Box<dyn FnOnce()>)),
+            (Kind::Sealed, filled),
+            (Kind::Sealed, sealed_fill),
+        ] {
+            let _guard = FailpointGuard::new();
+            let dir = tempfile::tempdir().unwrap();
+            let db = vectors(kind, dir.path(), "hnsw_window");
+            let build = || {
+                let sql = "CREATE INDEX hx ON h(v) USING HNSW WITH (m = 16)";
+                db.execute(sql, ()).map(drop)
+            };
+            let (built, waited, committed) = commit_in_window(&db, arm, MOVE_NEAREST, build);
+            built.unwrap();
+            committed.unwrap();
+            assert!(waited, "{kind:?}");
+            assert_eq!(nearest(&db), 4, "{kind:?}");
+        }
     }
 
     thread_local! {
