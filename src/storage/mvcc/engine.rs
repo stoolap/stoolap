@@ -1296,8 +1296,9 @@ type FkReverseCache = (u64, StringMap<Arc<Vec<(String, ForeignKeyConstraint)>>>)
 struct DdlShared {
     /// Held across a DDL statement's schema change and its WAL record, so
     /// the log replays in the order the changes were applied; the thread
-    /// holding it takes it again for an undo, never for a DDL statement
-    serial: parking_lot::ReentrantMutex<()>,
+    /// holding it takes it again for an undo, never for a DDL statement.
+    /// A table handle holds it across an index build
+    serial: Arc<parking_lot::ReentrantMutex<()>>,
     /// Schema epoch counter - increments on any CREATE/ALTER/DROP TABLE
     /// Used for fast cache invalidation without HashMap lookup
     schema_epoch: AtomicU64,
@@ -1777,7 +1778,7 @@ impl MVCCEngine {
             replayed_leap_seconds: AtomicBool::new(false),
             file_lock: Mutex::new(None),
             ddl: Arc::new(DdlShared {
-                serial: parking_lot::ReentrantMutex::new(()),
+                serial: Arc::new(parking_lot::ReentrantMutex::new(())),
                 schema_epoch: AtomicU64::new(0),
                 name_epochs: parking_lot::RwLock::new(KeyMap::default()),
                 name_floor: AtomicU64::new(0),
@@ -11719,8 +11720,12 @@ impl EngineOperations {
                 drop(guard);
                 return Err(mgr.schema_changed());
             }
-            // With no record, only a table with no volumes needs no recheck
-            if mgr.seal_generation() == generation && (recorded.is_some() || !mgr.has_segments()) {
+            // With no record, only a table with no volumes needs no recheck;
+            // a unique index made since the writes were checked needs one
+            if mgr.seal_generation() == generation
+                && (recorded.is_some() || !mgr.has_segments())
+                && !txn_store.indexes_moved(version_store)
+            {
                 return Ok((None, guard));
             }
         }
@@ -11987,8 +11992,10 @@ impl TransactionEngineOperations for EngineOperations {
                     (Some(Arc::clone(cached)), None)
                 } else {
                     let layout = version_store.layout();
+                    let unique_at = version_store.unique_generation();
                     let store = TransactionVersionStore::new(Arc::clone(&version_store), txn_id);
-                    let new_store = Arc::new(TxnTableStore::admitted_at(store, layout));
+                    let new_store =
+                        Arc::new(TxnTableStore::admitted_with(store, layout, unique_at));
                     // Built in place first: a store borrowed before it moves is copied
                     if self.tracks_keys(txn_id) {
                         new_store.write_store().track_keys();
@@ -12047,6 +12054,7 @@ impl TransactionEngineOperations for EngineOperations {
             }
         };
         mgr.check_available()?;
+        mgr.note_ddl_guard(&self.ddl.serial);
         let schema_generation = mgr.schema_generation();
         let table = open(version_store).with_view(view.clone());
         admit(&table)?;
@@ -12742,6 +12750,8 @@ impl TransactionEngineOperations for EngineOperations {
                 hold.add(version_store, Arc::clone(txn_store), commit_seq);
             }
         }
+        drop(cache);
+        hold.wait_for_index_builds();
         hold
     }
 

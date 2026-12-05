@@ -3344,6 +3344,30 @@ pub fn after_raw_publication_made(hook: impl FnOnce() + 'static) {
     RAW_PUBLICATION_MADE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
+thread_local! {
+    static FORGOTTEN_TRANSACTIONS_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PUBLICATION_PLACES_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Transactions this thread ended as writing nothing of their own that
+/// were kept as aborted, as they had published, so far
+pub fn forgotten_transactions_kept() -> usize {
+    FORGOTTEN_TRANSACTIONS_KEPT.with(|n| n.get())
+}
+
+pub(crate) fn forgotten_transaction_kept() {
+    FORGOTTEN_TRANSACTIONS_KEPT.with(|n| n.set(n.get() + 1));
+}
+
+/// Places this thread took for publications outside a commit, so far
+pub fn publication_places_taken() -> usize {
+    PUBLICATION_PLACES_TAKEN.with(|n| n.get())
+}
+
+pub(crate) fn publication_place_taken() {
+    PUBLICATION_PLACES_TAKEN.with(|n| n.set(n.get() + 1));
+}
+
 pub(crate) fn raw_publication_made() {
     let hook = RAW_PUBLICATION_MADE_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
@@ -3639,6 +3663,11 @@ thread_local! {
     static BLOCK_STORE_DROPS: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
     static COMMIT_FENCE_HOOK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    static INDEX_SEALED_KEYS_HOOK: HookSlot = RefCell::new(None);
+    static INDEX_FILLED_HOOK: HookSlot = RefCell::new(None);
+    static INDEX_SEALED_FILL_HOOK: HookSlot = RefCell::new(None);
+    static INDEX_BUILD_WAITING_HOOK: HookSlot = RefCell::new(None);
+    static COMMIT_WAITING_FOR_INDEX_HOOK: HookSlot = RefCell::new(None);
     static SEAL_GENERATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_ROUND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RECHECK_STORE_LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3670,6 +3699,56 @@ pub(crate) fn commit_fence_next() {
             }
         });
     }
+}
+
+/// Run once on this thread when a unique index it builds on a table with
+/// volumes has read the sealed rows' keys, before commits are held off
+pub fn on_index_sealed_keys_read(hook: impl FnOnce() + 'static) {
+    INDEX_SEALED_KEYS_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn index_sealed_keys_read() {
+    run_hook(&INDEX_SEALED_KEYS_HOOK);
+}
+
+/// Run once on this thread when an index it builds is filled from the
+/// hot rows, commits held off, before it is judged and added
+pub fn on_index_filled(hook: impl FnOnce() + 'static) {
+    INDEX_FILLED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn index_filled() {
+    run_hook(&INDEX_FILLED_HOOK);
+}
+
+/// Run once on this thread when an HNSW index it builds is about to take
+/// the sealed rows, the hot rows in it and commits held off
+pub fn on_index_sealed_fill(hook: impl FnOnce() + 'static) {
+    INDEX_SEALED_FILL_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn index_sealed_fill() {
+    run_hook(&INDEX_SEALED_FILL_HOOK);
+}
+
+/// Run once on this thread when an index it builds finds another build
+/// holding the table, before it waits for it
+pub fn on_index_build_waiting(hook: impl FnOnce() + 'static) {
+    INDEX_BUILD_WAITING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn index_build_waiting() {
+    run_hook(&INDEX_BUILD_WAITING_HOOK);
+}
+
+/// Run once on this thread when its commit waits for an index build on a
+/// table it writes, out of the table's publishing count
+pub fn on_commit_waiting_for_index(hook: impl FnOnce() + 'static) {
+    COMMIT_WAITING_FOR_INDEX_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn commit_waiting_for_index() {
+    run_hook(&COMMIT_WAITING_FOR_INDEX_HOOK);
 }
 
 /// Run once on this thread when its commit dropped a cold recheck round
@@ -4875,6 +4954,11 @@ pub fn reset_all() {
     COLD_RECHECK_HOOK.with(|slot| *slot.borrow_mut() = None);
     TABLE_WAL_RECORDED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_FENCE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_SEALED_KEYS_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_FILLED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_SEALED_FILL_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_BUILD_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMMIT_WAITING_FOR_INDEX_HOOK.with(|slot| *slot.borrow_mut() = None);
     SEAL_GENERATION_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_ROUND_HOOK.with(|slot| *slot.borrow_mut() = None);
     STATEMENT_ADMITTED_HOOK.with(|slot| *slot.borrow_mut() = None);
