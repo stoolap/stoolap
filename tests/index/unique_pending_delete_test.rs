@@ -135,6 +135,87 @@ fn a_key_a_deleting_commit_gives_up_is_held_until_its_change_is_visible() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A sealed row's key stays the row's until the change that deletes or
+/// moves the row is visible: the row is live before the commit's marker,
+/// and its tombstone, published after it, frees the key once it is visible
+#[test]
+fn a_key_a_sealed_row_gives_up_is_held_until_its_change_is_visible() {
+    let _guard = FailpointGuard::new();
+    let mut wrong = Vec::new();
+    for (stop, at) in [("marker", at_marker as Stop), ("visible", at_visible)] {
+        for statement in GIVING_UP {
+            let dir = tempfile::tempdir().unwrap();
+            let db = table(&format!("file://{}", dir.path().display()));
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+            // Another transaction takes the key by an insert and by an
+            // update, and reads it, while the commit waits
+            let seen: Rc<RefCell<Vec<String>>> = Default::default();
+            let (slot, other) = (Rc::clone(&seen), db.clone());
+            at(Box::new(move || {
+                let seen = std::thread::spawn(move || {
+                    let mut seen = Vec::new();
+                    // A row of its own, which the commit does not hold
+                    other.execute("INSERT INTO q VALUES (5, 50)", ()).unwrap();
+                    // On its own and in a transaction, whose statements'
+                    // keys are judged as each ends
+                    for (taking, in_transaction) in [
+                        ("INSERT INTO q VALUES (2, 7)", false),
+                        ("UPDATE q SET u = 7 WHERE id = 5", false),
+                        ("INSERT INTO q VALUES (2, 7)", true),
+                        ("UPDATE q SET u = 7 WHERE id = 5", true),
+                    ] {
+                        let got = match in_transaction {
+                            false => other.execute(taking, ()),
+                            true => {
+                                let mut tx = other.begin().unwrap();
+                                let got = tx.execute(taking, ());
+                                tx.rollback().unwrap();
+                                got
+                            }
+                        };
+                        let held = match stop {
+                            "marker" => {
+                                matches!(got, Err(Error::UniqueConstraint { row_id: 1, .. }))
+                            }
+                            _ => matches!(
+                                got,
+                                Err(Error::WriteConflict {
+                                    row_id: Some(1),
+                                    holder: Some(_),
+                                    ..
+                                })
+                            ),
+                        };
+                        if !held {
+                            seen.push(format!("{taking}: {got:?}"));
+                        }
+                    }
+                    if holders(&other) != (vec![1], vec![1]) {
+                        seen.push(format!("read: {:?}", holders(&other)));
+                    }
+                    seen
+                })
+                .join()
+                .unwrap();
+                slot.borrow_mut().extend(seen);
+            }));
+            db.execute(statement, ()).unwrap();
+            for why in seen.borrow().iter() {
+                wrong.push(format!("{stop}, {statement}: {why}"));
+            }
+            let after = db.execute("INSERT INTO q VALUES (2, 7)", ());
+            if after.is_err() || holders(&db) != (vec![2], vec![2]) {
+                wrong.push(format!(
+                    "{stop}, {statement}: {after:?}, {:?}",
+                    holders(&db)
+                ));
+            }
+            db.close().unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_commit_failing_on_its_marker_keeps_the_key_its_row_held() {
     let _guard = FailpointGuard::new();

@@ -1003,6 +1003,12 @@ pub trait VisibilityChecker: Send + Sync {
         WriterState::Ended
     }
 
+    /// The transaction whose commit took `commit_seq` and is not yet
+    /// visible, if one is
+    fn committing_at(&self, _commit_seq: i64) -> Option<i64> {
+        None
+    }
+
     /// A place among the publications `txn_id` makes outside its commit,
     /// taken as one begins while the transaction is open; None otherwise
     fn reserve_publication(&self, _txn_id: i64) -> Option<usize> {
@@ -4301,6 +4307,12 @@ impl VersionStore {
             stripes &= stripes - 1;
         }
         held
+    }
+
+    /// The transaction whose commit took `commit_seq` and is not yet
+    /// visible, if one is: a volume row its tombstone names holds its keys
+    pub(crate) fn committing_at(&self, commit_seq: u64) -> Option<i64> {
+        (self.visibility_checker.as_ref())?.committing_at(commit_seq as i64)
     }
 
     /// The key lock stripe of `row_id`, once no commit holds it: one that

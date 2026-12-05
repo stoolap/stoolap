@@ -2938,10 +2938,24 @@ impl SegmentedTable {
             col_indices,
             values,
             &defaults,
+            &|seq| hot.committing_at(seq).is_some(),
         )? {
             Some(rid) => rid,
             None => return Ok(None),
         };
+        // A row a commit not yet visible deleted holds the key until it is:
+        // its writer is the key's holder
+        if let Some(&seq) = snapshot.ts.get(&rid) {
+            return match hot.committing_at(seq) {
+                Some(writer) => Err(crate::storage::traits::table::cold_holder_conflict(
+                    hot.name(),
+                    rid,
+                    writer,
+                )),
+                // Visible since: the key is free
+                None => Ok(None),
+            };
+        }
 
         let pending = Pending {
             txn_id: hot.txn_id(),
