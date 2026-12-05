@@ -751,7 +751,8 @@ use super::context::{ExecutionContext, SemanticMiss, StatementSnapshot};
 use super::expr_key::ExprKey;
 use super::expression::SubqueryExecutor;
 use super::expression::{
-    CompileContext, ExecuteContext, ExprCompiler, ExprVM, JoinFilter, RowFilter, SharedProgram,
+    CompileContext, CompileError, ExecuteContext, ExprCompiler, ExprVM, JoinFilter, RowFilter,
+    SharedProgram,
 };
 use super::hash_table::{computed_read, JoinHashTable};
 use super::index_optimizer::IN_CANDIDATE_CAP;
@@ -8179,45 +8180,57 @@ impl Executor {
         columns: &[String],
         read: impl FnOnce(&[SharedProgram]) -> R,
     ) -> Result<R> {
-        let compile = || -> Result<BuiltPrograms> {
+        // No programs when the names alone refuse the keys, which the same
+        // plan and columns decide again on every run
+        let compile = || -> Result<Option<BuiltPrograms>> {
             let registry = global_registry();
             let scoped = held.filter(|held| held.sides_merge());
             let compile_ctx = match scoped {
                 Some(_) => CompileContext::bound(registry),
                 None => CompileContext::new(columns, registry),
             };
-            if let Some(held) = scoped {
-                for item in &stmt.columns {
-                    held.bind_joined(item, &|_| false)?;
-                }
+            let unbound = |held: &JoinBlocks| {
+                (stmt.columns.iter()).any(|item| held.bind_joined(item, &|_| false).is_err())
+            };
+            if scoped.is_some_and(unbound) {
+                return Ok(None);
             }
             let alias = |id: &Identifier| select_alias(stmt, id);
-            stmt.order_by
-                .iter()
-                .map(|ob| {
-                    let bound = scoped.map(|held| held.bind_joined(&ob.expression, &alias));
-                    let key = bound.transpose()?;
-                    ExprCompiler::new(&compile_ctx)
-                        .compile(key.as_ref().unwrap_or(&ob.expression))
-                        .map(CompactArc::new)
-                        .map_err(|e| Error::internal(format!("Compile error: {}", e)))
-                })
-                .collect()
+            let mut programs = BuiltPrograms::new();
+            for ob in &stmt.order_by {
+                let Ok(key) =
+                    (scoped.map(|held| held.bind_joined(&ob.expression, &alias))).transpose()
+                else {
+                    return Ok(None);
+                };
+                match ExprCompiler::new(&compile_ctx)
+                    .compile(key.as_ref().unwrap_or(&ob.expression))
+                {
+                    Ok(program) => programs.push(CompactArc::new(program)),
+                    Err(CompileError::ColumnNotFound(_) | CompileError::Ambiguous(_)) => {
+                        return Ok(None)
+                    }
+                    // A function registered later may compile on the next run
+                    Err(e) => return Err(Error::internal(format!("Compile error: {}", e))),
+                }
+            }
+            Ok(Some(programs))
         };
+        let refused = || Error::internal("ORDER BY keys the join does not compile");
         match prepared {
-            // Keys that do not compile, by their names alone, are held as no
-            // programs, so a run again leaves the rows to the sort unasked
+            // Keys the names refuse are held as no programs, so a run again
+            // leaves the rows to the sort unasked
             Some(prepared) => prepared
                 .programs(
                     |held| matches!(held, JoinProgramKey::OrderKeys { columns: held } if held == columns),
                     || JoinProgramKey::OrderKeys {
                         columns: columns.to_vec(),
                     },
-                    || Ok(compile().unwrap_or_default()),
+                    || compile().map(Option::unwrap_or_default),
                     |programs| (!programs.is_empty()).then(|| read(programs)),
                 )?
-                .ok_or_else(|| Error::internal("ORDER BY keys the join does not compile")),
-            None => compile().map(|programs| read(&programs)),
+                .ok_or_else(refused),
+            None => compile()?.map(|programs| read(&programs)).ok_or_else(refused),
         }
     }
 

@@ -354,6 +354,57 @@ fn a_key_drawing_per_call_is_drawn_again_after_its_error() {
     }
 }
 
+/// Its argument, registered only after a statement ran without it
+#[derive(Default)]
+struct LateKey;
+
+impl ScalarFunction for LateKey {
+    fn name(&self) -> &str {
+        "JOIN_TOP_LATE_KEY"
+    }
+
+    fn info(&self) -> FunctionInfo {
+        FunctionInfo {
+            name: "JOIN_TOP_LATE_KEY".into(),
+            ..SleepFunction.info()
+        }
+    }
+
+    fn evaluate(&self, args: &[Value]) -> stoolap::core::Result<Value> {
+        Ok(args[0].clone())
+    }
+
+    fn clone_box(&self) -> Box<dyn ScalarFunction> {
+        Box::new(Self)
+    }
+}
+
+/// A key over a joined side's merged columns naming a function not yet
+/// registered is compiled again on the same statement's next run, which
+/// finds the function and keeps only the top row, not the one its SELECT
+/// item fails on
+#[test]
+fn a_key_naming_a_function_registered_later_is_compiled_again() {
+    let db = side_merges("memory://join_top_rows_late_key");
+    let stmt = db
+        .prepare(
+            "SELECT CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER) AS v \
+             FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+             ORDER BY JOIN_TOP_LATE_KEY(b.k) DESC LIMIT 1",
+        )
+        .unwrap();
+    let run = || -> stoolap::core::Result<Vec<Value>> {
+        stmt.query(())?.map(|row| row?.get::<Value>(0)).collect()
+    };
+    let missing = run().expect_err("the function is not registered yet");
+    assert!(
+        missing.to_string().contains("JOIN_TOP_LATE_KEY"),
+        "{missing}"
+    );
+    global_registry().register_scalar::<LateKey>().unwrap();
+    assert_eq!(run().unwrap(), vec![Value::Integer(0)]);
+}
+
 /// Tables `a`, `b`, `c` and `d` where `a RIGHT JOIN b USING (k)` has a row
 /// with no `a` row (b.k = 1), and a RIGHT JOIN of `d` after it one with no
 /// `b` row (d.k = 3); `c` joins every row
