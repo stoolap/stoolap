@@ -8752,7 +8752,7 @@ impl Table for SegmentedTable {
                         // A walk its stop key ended passed the rows before
                         // it; a group the zone maps rule out, none
                         walked += match (scanner.stopped_at(), walk_order) {
-                            (Some(at), Some(false)) => end.saturating_sub(at),
+                            (Some(at), Some(false)) => end.saturating_sub(at + 1),
                             (Some(at), _) => at.saturating_sub(start),
                             (None, _) if scanner.skips_group_of(start) => 0,
                             (None, _) => end - start,
@@ -8839,6 +8839,14 @@ impl Table for SegmentedTable {
                                 by_index = true;
                                 break 'walk;
                             };
+                            // A volume ahead whose zone maps leave the walk
+                            // no group holds no row the WHERE passes the
+                            // heap could keep: neither priced nor read
+                            let rows_ahead = pos.checked_sub(at + 1).and_then(|n| ahead.get(n));
+                            if rows_ahead == Some(&0) {
+                                priced.push((0, (None, None)));
+                                continue;
+                            }
                             let asks = match &mut asks {
                                 Some(asks) => &*asks,
                                 slot @ None => &*slot.insert(self.reach_asks(&comparisons)?),
@@ -8867,6 +8875,8 @@ impl Table for SegmentedTable {
                                 *rows = narrowed;
                             }
                             priced.push((cost, (range, reach)));
+                            #[cfg(feature = "test-failpoints")]
+                            crate::test_failpoints::top_k_volume_priced();
                         }
                     }
                 }

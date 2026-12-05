@@ -537,6 +537,92 @@ fn a_walk_judges_what_it_has_left_only_as_its_rows_double() {
 }
 
 #[test]
+fn a_descending_walk_its_stop_key_ends_counts_the_rows_before_the_stop() {
+    // One row group of 65,536 rows, v = 2 * id, walked from its end, its
+    // one match on the first row, v = 2; a hot row of v = 3 fills the heap,
+    // so the walk stops at the first row, having passed the 65,535 after
+    // it: short of the budget, it judges nothing
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+        "INSERT INTO s SELECT value, 2 * value, \
+         CASE WHEN value = 1 THEN 7 ELSE 1000 + value % 997 END \
+         FROM generate_series(1, 65536)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s VALUES (70000, 3, 7)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT id, v FROM s WHERE u = 7 ORDER BY v DESC LIMIT 1";
+    let before = top_k_walk_judgments();
+    let given = answer(db.query(sql, ()));
+    let judged = top_k_walk_judgments() - before;
+    let error = oracle::check_confirmed(&STOPPED, &format!("{sql} [desc stop]"), &given, || {
+        answer(db.query(
+            "SELECT id, v FROM s WHERE u = 7 ORDER BY v + 0 DESC, id DESC LIMIT 1",
+            (),
+        ))
+    });
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(judged, 0, "{sql} judgments");
+}
+
+#[test]
+fn a_volume_ahead_whose_zone_maps_leave_no_group_is_neither_priced_nor_read() {
+    // One match in the first volume and one on the last row of the third.
+    // The second's zone holds u = 500 and w >= 1, but neither of its groups
+    // does: the first holds u = 500 with w = 0, the second u below 500. Its
+    // side file holds u = 500 for half its rows, which a read would scan;
+    // the walk opens none of its groups, so the third's one candidate is
+    // read by the index
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER, w INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value = 30000 THEN 500 ELSE 1000 + value % 997 END, 1 \
+         FROM generate_series(1, 65536)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value <= 131072 THEN 500 ELSE value % 499 END, \
+         CASE WHEN value <= 131072 THEN 0 ELSE 1 + value % 2 END \
+         FROM generate_series(65537, 196608)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value = 262144 THEN 500 ELSE 1000 + value % 997 END, 1 \
+         FROM generate_series(196609, 262144)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT id, v FROM s WHERE u = 500 AND w >= 1 ORDER BY v LIMIT 2";
+    let before = top_k_index_reads();
+    let given = answer(db.query(sql, ()));
+    let took = top_k_index_reads() > before;
+    let error = oracle::check_confirmed(&STOPPED, &format!("{sql} [no group]"), &given, || {
+        answer(db.query(
+            "SELECT id, v FROM s WHERE u = 500 AND w >= 1 ORDER BY v + 0, id LIMIT 2",
+            (),
+        ))
+    });
+    assert!(error.is_none(), "{error:?}");
+    assert!(took, "{sql} kept its walk");
+}
+
+#[test]
 fn a_walks_judgment_reads_no_block_of_a_volume_ahead() {
     // The first volume holds one match; the second's zone holds u = 500,
     // which its bloom rules out, and its sorted v crosses 200,000. Reopened
@@ -694,12 +780,14 @@ fn pricing_stops_once_the_volumes_priced_cost_more_than_the_walk_left() {
 }
 
 #[test]
-fn a_deadline_passing_while_the_walk_is_judged_reads_no_volume_for_it() {
-    use std::time::Duration;
-    use stoolap::test_failpoints::after_top_k_walk_judged;
+fn a_deadline_passing_while_a_volume_is_priced_ends_the_read_before_the_next() {
+    use stoolap::test_failpoints::{
+        after_top_k_volume_priced, keep_deadlines, pass_deadlines, FailpointGuard,
+    };
+    let _guard = FailpointGuard::new();
     // Four volumes, each with 13 matches spread along it, fewer than the
-    // LIMIT: past the first volume the walk prices the others, whose side
-    // files name their candidates
+    // LIMIT: past the first volume the walk prices them one by one, each
+    // side file naming its candidates
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=0",
@@ -728,15 +816,19 @@ fn a_deadline_passing_while_the_walk_is_judged_reads_no_volume_for_it() {
     }
     let sql = "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 100";
     let named = side_decisions().0;
-    // The clock alone passes the deadline as the walk judges what is left
-    after_top_k_walk_judged(|| std::thread::sleep(Duration::from_millis(1500)));
+    // The deadline passes once the first volume is priced
+    after_top_k_volume_priced(pass_deadlines);
     let found = db
-        .query_with_timeout(sql, (), 1000)
+        .query_with_timeout(sql, (), 3_600_000)
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
-    assert!(found.is_err(), "the read ran past its deadline");
+    keep_deadlines();
+    assert!(
+        matches!(found, Err(stoolap::Error::QueryCancelled)),
+        "{found:?}"
+    );
     assert_eq!(
         side_decisions().0 - named,
-        0,
-        "a side file was read after the deadline passed"
+        13,
+        "a side file was read after the deadline passed: the first volume's alone"
     );
 }
