@@ -958,7 +958,20 @@ pub(crate) fn index_get_name_checked() {
 }
 
 thread_local! {
-    static THREAD_INDEX_READS: std::cell::Cell<[u64; 10]> = const { std::cell::Cell::new([0; 10]) };
+    static BLOOM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The bloom filters this thread read from their volume files so far
+pub fn bloom_filter_reads() -> usize {
+    BLOOM_READS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn bloom_filter_read() {
+    BLOOM_READS.with(|n| n.set(n.get() + 1));
+}
+
+thread_local! {
+    static THREAD_INDEX_READS:std::cell::Cell<[u64; 10]> = const { std::cell::Cell::new([0; 10]) };
 }
 
 /// What this thread added to `PRAGMA INDEX_READ_STATS` so far, by its

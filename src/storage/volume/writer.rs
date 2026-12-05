@@ -171,6 +171,8 @@ impl VolumeFile {
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::volume_file_read();
         let volume = Arc::new(super::io::read_volume_from_handle(self)?);
+        // Counted where the file is read, so the reads sharing one load count it once
+        super::secondary::READS.count_held_reload();
         *loaded = Arc::downgrade(&volume);
         Ok(volume)
     }
@@ -2399,6 +2401,8 @@ impl VolumeBlooms {
         if let BloomSlot::InFile { reads, .. } = slot {
             reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::bloom_filter_read();
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(place.words * 8)
