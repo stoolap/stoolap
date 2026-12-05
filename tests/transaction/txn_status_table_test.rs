@@ -270,3 +270,37 @@ fn a_key_a_rolled_back_transaction_inserted_and_deleted_is_free_for_the_next_ins
         assert_eq!(rows(&db), ids.len());
     }
 }
+
+/// A committed row deleted beside new ones keeps its keys through the undo
+#[test]
+fn a_committed_row_a_rolled_back_transaction_deleted_keeps_its_keys() {
+    let db = table("memory://txn_status_rolled_back_mixed_keys");
+    db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (2, 8)", ()).unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let local = TransactionVersionStore::new(Arc::clone(&store), txn.id());
+    let mut handle = MVCCTable::new(txn.id(), store, local);
+    for id in [1, 3] {
+        handle
+            .insert(Row::from(vec![Value::Integer(id), Value::Integer(id + 6)]))
+            .unwrap();
+    }
+    handle.delete_by_row_ids(&[1, 2, 3]).unwrap();
+    handle
+        .txn_versions()
+        .unwrap()
+        .write_store()
+        .commit()
+        .unwrap();
+    drop(handle);
+    txn.rollback().unwrap();
+    assert!(db.execute("INSERT INTO t VALUES (4, 8)", ()).is_err());
+    let k: i64 = db.query_one("SELECT k FROM t WHERE k = 8", ()).unwrap();
+    assert_eq!(k, 8);
+    for id in [1, 3] {
+        db.execute("INSERT INTO t VALUES ($1, $2)", (id, id + 6))
+            .unwrap();
+    }
+    assert_eq!(rows(&db), 3);
+}

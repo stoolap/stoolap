@@ -10390,9 +10390,10 @@ impl TransactionVersionStore {
             (0..num_indexes).map(|_| Vec::new()).collect();
         let mut remove_batches: Vec<Vec<(i64, Vec<crate::core::Value>)>> =
             (0..num_indexes).map(|_| Vec::new()).collect();
-        // The removals of keys the index never held, by index position: an
-        // undo puts back only what the commit took out
-        let mut unheld: Vec<(usize, i64)> = Vec::new();
+        // The removals of keys the index never held, by index position and
+        // place in that index's removals: an undo puts back only what the
+        // commit took out
+        let mut unheld: Vec<(usize, usize)> = Vec::new();
         let mut membership = false;
 
         // Collect index updates for each row
@@ -10482,7 +10483,7 @@ impl TransactionVersionStore {
                     // A hot index held no key of a row with no version before
                     // this transaction: one it wrote, or a volume's
                     if old_row.is_none() && !kept_sealed {
-                        unheld.push((idx, row_id));
+                        unheld.push((idx, remove_batches[idx].len()));
                     }
                     let values_to_remove: Vec<crate::core::Value> = column_ids
                         .iter()
@@ -10548,12 +10549,15 @@ impl TransactionVersionStore {
         // removals: those but the unheld
         let held_removed: Option<SmallVec<[Option<RemoveList>; 4]>> =
             (!unheld.is_empty()).then(|| {
-                let unheld: ahash::AHashSet<(usize, i64)> = unheld.into_iter().collect();
                 (remove_batches.iter().enumerate())
                     .map(|(idx, list)| {
-                        let kept: Vec<_> = (list.as_deref()?.iter())
-                            .filter(|(row_id, _)| !unheld.contains(&(idx, *row_id)))
-                            .cloned()
+                        let mut skipped = (unheld.iter())
+                            .filter(|(at, _)| *at == idx)
+                            .map(|&(_, place)| place)
+                            .peekable();
+                        let kept: Vec<_> = (list.as_deref()?.iter().enumerate())
+                            .filter(|(place, _)| skipped.next_if_eq(place).is_none())
+                            .map(|(_, removal)| removal.clone())
                             .collect();
                         (!kept.is_empty()).then(|| Arc::new(kept))
                     })
