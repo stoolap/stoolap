@@ -626,7 +626,10 @@ mod windows {
         let built: Slot<Result<(), Error>> = Default::default();
         let result = std::rc::Rc::clone(&built);
         let builder = db.clone();
+        let txn_id = txn.id();
         stoolap::test_failpoints::before_parked_undo(move || {
+            // Ending the transaction again leaves the rollback's mark
+            builder.engine().registry().abort_transaction(txn_id);
             let created = builder.execute("CREATE UNIQUE INDEX uq ON q(u)", ());
             result.set(Some(created.map(drop)));
         });

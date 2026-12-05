@@ -390,6 +390,11 @@ impl TxnTable {
             return None;
         }
         let list = self.parked.get_mut(txn_id)?;
+        // A rollback's mark on the stores it undoes stays until that undo
+        // is done, whatever ends the transaction again meanwhile
+        if list.places.is_empty() {
+            return None;
+        }
         if list.open > 0 {
             list.ended = Some(rolled_back);
             return None;
