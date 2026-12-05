@@ -118,6 +118,8 @@ The background checkpoint thread periodically seals hot buffer rows into cold se
 3. **Register segment**: The new cold segment is registered in the segment manager
 4. **Persist manifest**: The manifest (volume list, tombstones, checkpoint LSN) is written to disk
 
+Steps 2 and 3 wait for the statements writing to the table. A table still written after 2 seconds is not sealed in that cycle: its rows stay hot, kept by the WAL, until a later checkpoint. A COPY that writes its rows into volumes does the same. When the table is still written after 2 seconds, it loads its rows through the table instead. A table under constant long writes may therefore stay hot for several cycles.
+
 On clean shutdown, a force checkpoint seals ALL remaining hot rows regardless of threshold. A session that wrote nothing since the last checkpoint, or since an open whose log held only the catalog, skips it: once the commits in flight have finished, no hot row, no WAL record, no moved AUTO_INCREMENT counter and no manifest is pending, so the close leaves every file as it is.
 
 When snapshot isolation transactions are active, seal uses a cutoff filter: only rows of commits that every open snapshot sees are sealed. Rows of other commits stay in the hot buffer where MVCC visibility handles them correctly. This allows seal and compaction to proceed during long-running snapshot transactions instead of being blocked entirely.

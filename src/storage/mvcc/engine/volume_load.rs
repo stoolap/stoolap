@@ -119,6 +119,8 @@ impl VolumeLoad {
         for (volume, _, _) in &self.written {
             for at in 0..volume.meta.row_count {
                 insert(volume.get_row(at)?)?;
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::volume_load_row_drained();
             }
         }
         Ok(())
@@ -273,7 +275,8 @@ impl MVCCEngine {
 
     /// Publishes `load` by the commit of its transaction, unless `deadline`
     /// refuses it first; hands it back, nothing published, when the table
-    /// changed since the load began or a row came into its id range
+    /// changed since the load began, a row came into its id range, or a
+    /// reader kept the table's seal fence
     pub(crate) fn publish_volume_load(
         &self,
         mut load: VolumeLoad,
@@ -343,6 +346,8 @@ impl MVCCEngine {
         // The DDL guard is held to the marker: a checkpoint writes its
         // manifests under it, so none lists the volumes before the marker
         let ddl = self.ddl_guard();
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::volume_load_ddl_held();
         let commit_fence = self.seal_fence.read();
         let commit_seq = self.registry.start_commit(load.txn_id);
         let publish = store.begin_publish(commit_seq);
@@ -363,7 +368,10 @@ impl MVCCEngine {
         let mut prepared = mgr.prepare_registration(&volumes);
         let mut rounds = 0;
         loop {
-            let fence = mgr.acquire_seal_write();
+            // A reader keeping the fence may wait for the DDL guard
+            let Some(fence) = mgr.try_seal_write(super::SEAL_FENCE_WAIT) else {
+                return Ok(false);
+            };
             // A TRUNCATE since may have removed the files
             if mgr.destructions_begun() != load.destructions
                 || store.has_chain_in(lo, hi)

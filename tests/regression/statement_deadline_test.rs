@@ -1433,3 +1433,20 @@ fn an_analyze_past_its_deadline_after_its_last_charge_stores_nothing() {
         "a table stopped after its last charge stores no statistics"
     );
 }
+
+/// The deadline modes of one thread end as that thread keeps the deadlines
+#[test]
+fn keeping_the_deadlines_ends_the_calling_thread_s_own_modes() {
+    let _guard = FailpointGuard::new();
+    let db = Database::open("memory://keeping_the_deadlines_ends_the_thread_s_modes").unwrap();
+    let modes: [fn(); 2] = [stoolap::test_failpoints::pass_deadline_checks_here, || {
+        stoolap::test_failpoints::pass_deadline_after_here(DeadlineSite::Copy, 0)
+    }];
+    for mode in modes {
+        mode();
+        let passed = db.execute_with_timeout("SELECT 1", (), 3_600_000);
+        assert!(matches!(passed, Err(Error::QueryCancelled)), "{passed:?}");
+        keep_deadlines();
+        db.execute_with_timeout("SELECT 1", (), 3_600_000).unwrap();
+    }
+}

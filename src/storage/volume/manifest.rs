@@ -4502,6 +4502,25 @@ impl SegmentManager {
         self.seal_fence.write()
     }
 
+    /// The exclusive guard, waited for up to `wait`; None when a reader
+    /// still holds the fence. A caller holding the DDL guard waits no
+    /// longer: the reader may be a setter waiting for that guard, or a
+    /// statement on the caller's own thread
+    pub(crate) fn try_seal_write(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<parking_lot::RwLockWriteGuard<'_, ()>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let held = self.seal_fence.try_write_for(wait);
+        // Single-threaded: a reader now is on this thread
+        #[cfg(target_arch = "wasm32")]
+        let held = {
+            let _ = wait;
+            self.seal_fence.try_write()
+        };
+        held
+    }
+
     /// Current generation of the segment set. Incremented when a segment is
     /// registered and when the set is cleared, so a reader that took it before
     /// sees every change that can take a row away.

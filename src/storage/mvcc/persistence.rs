@@ -514,6 +514,16 @@ impl PersistenceManager {
         wal.checkpoint_cut()
     }
 
+    /// Writes out and syncs every record appended so far, in every sync
+    /// mode: a checkpoint that leaves rows hot keeps them by the log alone
+    pub fn sync_wal(&self) -> Result<()> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
+        wal.sync_for_checkpoint()
+    }
+
     /// Starts the file a checkpoint's catalog copies go into; see
     /// `WALManager::start_file_for_checkpoint`.
     pub fn start_file_for_checkpoint(&self) -> Result<()> {
