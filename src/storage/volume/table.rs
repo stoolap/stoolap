@@ -6954,12 +6954,11 @@ impl Table for SegmentedTable {
             let default_val = self.column_default(col_idx);
             let add_default = |sum: &mut SumAccumulator, rows: u64| match &default_val {
                 Value::Integer(v) => {
-                    let parts = (*v as i128 * rows as i128, 0.0, 0.0);
-                    sum.add_parts(parts, false, false, rows)
+                    sum.add_parts(*v as i128 * rows as i128, 0.0, false, false, rows)
                 }
                 Value::Float(v) => {
                     let parts = (0, v * rows as f64, v.abs() * rows as f64);
-                    sum.add_parts(parts, true, !v.is_finite(), rows)
+                    sum.add_bounded_parts(parts, true, !v.is_finite(), rows)
                 }
                 _ => {}
             };
@@ -7005,14 +7004,14 @@ impl Table for SegmentedTable {
                             let infinite =
                                 |v: &Value| matches!(v, Value::Float(f) if f.is_infinite());
                             let non_finite = infinite(&stats.min) || infinite(&stats.max);
-                            cold.add_parts(
+                            cold.add_bounded_parts(
                                 (int_part, float_part, stats.magnitude_bound()),
                                 as_float,
                                 non_finite,
                                 stats.numeric_count,
                             );
                             if nans > 0 {
-                                cold.add_parts((0, f64::NAN, f64::NAN), true, true, nans);
+                                cold.add_parts(0, f64::NAN, true, true, nans);
                             }
                         }
                     } else {
@@ -7063,7 +7062,7 @@ impl Table for SegmentedTable {
                 if let (true, Some(pi)) = (as_float, phys) {
                     let bound = (vol.meta.stats.columns.get(pi))
                         .map_or(f64::INFINITY, |stats| stats.magnitude_bound());
-                    total.add_parts((0, 0.0, bound), false, false, 0);
+                    total.add_bounded_parts((0, 0.0, bound), false, false, 0);
                 }
                 for rows in row_groups(start..vol.meta.row_count) {
                     deadline.charge(DeadlineSite::StorageAggregate, rows.len())?;
