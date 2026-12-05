@@ -22,7 +22,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use stoolap::core::Value;
 use stoolap::functions::scalar::SleepFunction;
-use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
+use stoolap::functions::{
+    global_registry, AggregateFunction, FunctionDataType, FunctionInfo, FunctionSignature,
+    FunctionType, ScalarFunction,
+};
 use stoolap::Database;
 
 use crate::oracle;
@@ -342,5 +345,288 @@ fn a_key_drawing_per_call_is_drawn_again_after_its_error() {
         DRAWS.store(0, Ordering::Relaxed);
         let answer = Ok(vec!["id".to_string(), "[Some(Integer(1))]".to_string()]);
         assert_eq!(run(&db, &sql, None), answer, "{sql}");
+    }
+    // The same over a joined side's merged columns
+    let db = side_merges("memory://join_top_rows_per_call_merged");
+    let sql = "SELECT b.k FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+               ORDER BY CAST(JOIN_TOP_FIRST_BAD() AS INTEGER), b.k";
+    let all = ["k", "[Some(Integer(1))]", "[Some(Integer(2))]"].map(String::from);
+    for (sql, rows) in [(sql.to_string(), 3), (format!("{sql} LIMIT 1"), 2)] {
+        DRAWS.store(0, Ordering::Relaxed);
+        assert_eq!(run(&db, &sql, None), Ok(all[..rows].to_vec()), "{sql}");
+    }
+}
+
+/// Its argument, registered only after a statement ran without it
+#[derive(Default)]
+struct LateKey;
+
+impl ScalarFunction for LateKey {
+    fn name(&self) -> &str {
+        "JOIN_TOP_LATE_KEY"
+    }
+
+    fn info(&self) -> FunctionInfo {
+        FunctionInfo {
+            name: "JOIN_TOP_LATE_KEY".into(),
+            ..SleepFunction.info()
+        }
+    }
+
+    fn evaluate(&self, args: &[Value]) -> stoolap::core::Result<Value> {
+        Ok(args[0].clone())
+    }
+
+    fn clone_box(&self) -> Box<dyn ScalarFunction> {
+        Box::new(Self)
+    }
+}
+
+/// A key over a joined side's merged columns naming a function not yet
+/// registered is compiled again on the same statement's next run, which
+/// finds the function and keeps only the top row, not the one its SELECT
+/// item fails on
+#[test]
+fn a_key_naming_a_function_registered_later_is_compiled_again() {
+    let db = side_merges("memory://join_top_rows_late_key");
+    let stmt = db
+        .prepare(
+            "SELECT CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER) AS v \
+             FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+             ORDER BY JOIN_TOP_LATE_KEY(b.k) DESC LIMIT 1",
+        )
+        .unwrap();
+    let run = || -> stoolap::core::Result<Vec<Value>> {
+        stmt.query(())?.map(|row| row?.get::<Value>(0)).collect()
+    };
+    let missing = run().expect_err("the function is not registered yet");
+    assert!(
+        missing.to_string().contains("JOIN_TOP_LATE_KEY"),
+        "{missing}"
+    );
+    global_registry().register_scalar::<LateKey>().unwrap();
+    assert_eq!(run().unwrap(), vec![Value::Integer(0)]);
+
+    // The same when the name first holds only an aggregate, which the key
+    // cannot read where the rows are not grouped
+    global_registry()
+        .register_aggregate::<LatePairAggregate>()
+        .unwrap();
+    let stmt = db
+        .prepare(
+            "SELECT CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER) AS v \
+             FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+             ORDER BY JOIN_TOP_LATE_PAIR(b.k) DESC LIMIT 1",
+        )
+        .unwrap();
+    let run = || -> stoolap::core::Result<Vec<Value>> {
+        stmt.query(())?.map(|row| row?.get::<Value>(0)).collect()
+    };
+    let _ = run();
+    global_registry().register_scalar::<LatePair>().unwrap();
+    assert_eq!(run().unwrap(), vec![Value::Integer(0)]);
+}
+
+/// Its argument, registered under the name of an aggregate already there
+#[derive(Default)]
+struct LatePair;
+
+impl ScalarFunction for LatePair {
+    fn name(&self) -> &str {
+        "JOIN_TOP_LATE_PAIR"
+    }
+
+    fn info(&self) -> FunctionInfo {
+        FunctionInfo {
+            name: "JOIN_TOP_LATE_PAIR".into(),
+            ..SleepFunction.info()
+        }
+    }
+
+    fn evaluate(&self, args: &[Value]) -> stoolap::core::Result<Value> {
+        Ok(args[0].clone())
+    }
+
+    fn clone_box(&self) -> Box<dyn ScalarFunction> {
+        Box::new(Self)
+    }
+}
+
+/// An aggregate answering NULL, under the name `LatePair` takes later
+#[derive(Default)]
+struct LatePairAggregate;
+
+impl AggregateFunction for LatePairAggregate {
+    fn name(&self) -> &str {
+        "JOIN_TOP_LATE_PAIR"
+    }
+
+    fn info(&self) -> FunctionInfo {
+        FunctionInfo::new(
+            "JOIN_TOP_LATE_PAIR",
+            FunctionType::Aggregate,
+            "answers NULL",
+            FunctionSignature::new(FunctionDataType::Any, vec![FunctionDataType::Any], 1, 1),
+        )
+    }
+
+    fn accumulate(&mut self, _value: &Value) {}
+
+    fn result(&self) -> stoolap::core::Result<Value> {
+        Ok(Value::Null(stoolap::core::DataType::Integer))
+    }
+
+    fn reset(&mut self) {}
+
+    fn clone_box(&self) -> Box<dyn AggregateFunction> {
+        Box::new(Self)
+    }
+}
+
+/// Tables `a`, `b`, `c` and `d` where `a RIGHT JOIN b USING (k)` has a row
+/// with no `a` row (b.k = 1), and a RIGHT JOIN of `d` after it one with no
+/// `b` row (d.k = 3); `c` joins every row
+fn side_merges(dsn: &str) -> Database {
+    let db = Database::open(dsn).unwrap();
+    for sql in [
+        "CREATE TABLE a (k INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE TABLE b (k INTEGER PRIMARY KEY, y INTEGER)",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, z INTEGER)",
+        "CREATE TABLE d (k INTEGER PRIMARY KEY, link_id INTEGER)",
+        "INSERT INTO a VALUES (2, 0)",
+        "INSERT INTO b VALUES (1, 1), (2, 1)",
+        "INSERT INTO c VALUES (1, 7)",
+        "INSERT INTO d VALUES (2, 1), (3, 1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db
+}
+
+/// A key naming bare the merged column of a joined side's RIGHT or FULL
+/// JOIN USING reads the merged value, not the left side's NULL, and one
+/// naming a table's column reads that table's: the rows are in that order,
+/// a key failing only on the left side's NULL fails neither the whole sort
+/// nor the top rows, and a SELECT item failing only on a row the top rows
+/// leave out does not fail them
+#[test]
+fn a_key_names_a_joined_sides_merged_column() {
+    let db = side_merges("memory://join_top_rows_side_merge");
+    let row = |k: i64| format!("[Some(Integer({k}))]");
+    let mut cases = Vec::new();
+    for join in ["RIGHT", "FULL"] {
+        let from = format!("FROM a {join} JOIN b USING (k) JOIN c ON c.id = b.y");
+        let ordered = format!("SELECT b.k {from} ORDER BY k + 0 DESC NULLS FIRST");
+        let failing = format!(
+            "SELECT b.k {from} ORDER BY CAST(COALESCE(CAST(k AS TEXT), 'bad') AS INTEGER) DESC"
+        );
+        cases.extend([
+            (ordered.clone(), vec![row(2), row(1)]),
+            (ordered + " LIMIT 1", vec![row(2)]),
+            (failing.clone(), vec![row(2), row(1)]),
+            (failing + " LIMIT 1", vec![row(2)]),
+        ]);
+    }
+    // b.k is NULL where d.k = 3; the bare k after both joins is d.k
+    let chained = "SELECT d.k FROM a RIGHT JOIN b USING (k) RIGHT JOIN d USING (k) \
+                   JOIN c ON c.id = d.link_id ORDER BY";
+    for (key, rows) in [
+        ("b.k NULLS FIRST", vec![row(3), row(2)]),
+        ("k + 0 DESC", vec![row(3), row(2)]),
+    ] {
+        let sql = format!("{chained} {key}");
+        cases.extend([
+            (sql.clone(), rows.clone()),
+            (sql + " LIMIT 1", rows[..1].to_vec()),
+        ]);
+    }
+    for (sql, rows) in cases {
+        let answer = Ok([vec!["k".to_string()], rows].concat());
+        assert_eq!(run(&db, &sql, None), answer, "{sql}");
+    }
+    // The row b.k = 1 reads a.x NULL, which the item fails on
+    let sql = "SELECT CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER) AS v \
+               FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+               ORDER BY a.x NULLS LAST LIMIT 1";
+    let answer = Ok(vec!["v".to_string(), "[Some(Integer(0))]".to_string()]);
+    assert_eq!(run(&db, sql, None), answer, "{sql}");
+    // A LEFT JOIN's merged k is b.k beside the derived table's own k,
+    // named or not: row b.k = 1 has no match there
+    for source in ["(SELECT 2 AS k)", "(SELECT 2 AS k) AS q"] {
+        let sql = format!(
+            "SELECT b.k FROM b LEFT JOIN {source} USING (k) JOIN c ON c.id = b.y \
+             ORDER BY k + 0 DESC NULLS FIRST"
+        );
+        for (sql, rows) in [
+            (sql.clone(), vec![row(2), row(1)]),
+            (sql + " LIMIT 1", vec![row(2)]),
+        ] {
+            let answer = Ok([vec!["k".to_string()], rows].concat());
+            assert_eq!(run(&db, &sql, None), answer, "{sql}");
+        }
+    }
+    // b.k reads b's column beside a later source's own k, named or not
+    for source in ["(SELECT 0 AS k)", "(SELECT 0 AS k) AS q"] {
+        let sql = format!(
+            "SELECT a.x FROM a RIGHT JOIN b USING (k) CROSS JOIN {source} \
+             JOIN c ON c.id = b.y ORDER BY b.k DESC, a.x NULLS FIRST LIMIT 1"
+        );
+        let answer = Ok(vec!["x".to_string(), "[Some(Integer(0))]".to_string()]);
+        assert_eq!(run(&db, &sql, None), answer, "{sql}");
+    }
+    // c has no k, nor n beside a later source's n: the missing name comes
+    // before a key's error
+    for sql in [
+        "SELECT c.k FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+         ORDER BY CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER)",
+        "SELECT c.n FROM a RIGHT JOIN b USING (k) CROSS JOIN (SELECT 0 AS n) \
+         JOIN c ON c.id = b.y ORDER BY CAST(CASE WHEN k = 1 THEN 'bad' ELSE '0' END AS INTEGER)",
+    ] {
+        let missing = sql.split_whitespace().nth(1).unwrap_or_default();
+        same_under_limit(&db, sql, Err(format!("column '{missing}' not found")));
+    }
+    // An alias a key reads only where the compiler folds it away keeps the
+    // top rows, so the item failing on the row they leave out does not run
+    for key in ["winner IN ()", "FALSE"] {
+        let sql = format!(
+            "SELECT b.k AS winner, CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER) AS v \
+             FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+             ORDER BY {key}, b.k DESC LIMIT 1"
+        );
+        let answer = Ok(["winner, v", "[Some(Integer(2)), Some(Integer(0))]"].map(String::from));
+        assert_eq!(run(&db, &sql, None), answer.map(Vec::from), "{sql}");
+    }
+}
+
+/// Keys over a side's merge that do not compile, as one reading a SELECT
+/// alias, are found so once: the prepared statement run again compiles
+/// nothing, whatever its LIMIT
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn keys_over_a_sides_merge_that_do_not_compile_are_not_compiled_again() {
+    use stoolap::test_failpoints::{one_shot_compiles, program_compiles};
+
+    let db = side_merges("memory://join_top_rows_side_merge_alias");
+    let from = "SELECT b.k AS winner FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y";
+    let rows = ["winner", "[Some(Integer(2))]", "[Some(Integer(1))]"].map(String::from);
+    // A key reading a SELECT alias, and one holding a scalar subquery
+    for keys in [
+        "b.k DESC, winner + 1",
+        "winner IN (), b.k + (SELECT 0) DESC",
+    ] {
+        let sql = format!("{from} ORDER BY {keys} LIMIT $1");
+        for (limit, again) in [(1, false), (2, true), (1, true)] {
+            let before = (program_compiles(), one_shot_compiles());
+            let answer = run(&db, &sql, Some(limit));
+            let compiled = (program_compiles() - before.0) - (one_shot_compiles() - before.1);
+            assert_eq!(
+                answer,
+                Ok(rows[..=limit as usize].to_vec()),
+                "{sql} {limit}"
+            );
+            if again {
+                assert_eq!(compiled, 0, "{sql} LIMIT {limit} run again");
+            }
+        }
     }
 }

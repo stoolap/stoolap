@@ -11346,6 +11346,25 @@ impl JoinBlocks {
         at
     }
 
+    /// Whether a joined side merges a pair of its own, by USING or NATURAL
+    pub(crate) fn sides_merge(&self) -> bool {
+        self.side_merges().next().is_some()
+    }
+
+    /// `expr` with each name bound to its column of the joined row by the
+    /// joined scope, a merged pair's bare name to the column its merge reads.
+    /// A bare name the scope does not answer that `alias` takes stays, for
+    /// the compiler to fold or refuse; any other such name is an error
+    pub(crate) fn bind_joined(
+        &self,
+        expr: &Expression,
+        alias: &dyn Fn(&Identifier) -> bool,
+    ) -> Result<Expression> {
+        let scopes = [&self.scope];
+        let chain = Chain { scopes: &scopes };
+        bind_own(&chain, expr, &|id| alias(id) && chain.bare(id).is_err())
+    }
+
     /// Every pair the joined row merges, the join's own and its sides',
     /// each its left and right column in the joined row and the one its
     /// merged column reads
