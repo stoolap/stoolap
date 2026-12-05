@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! A qualified column or `q.*` names a FROM entry of the query it is written
-//! in or of an enclosing one; a qualifier that names none fails the statement
+//! in or of an enclosing one; a qualifier that names none fails the statement,
+//! and so does a FROM that names one entry twice
 
 use stoolap::Database;
 
@@ -94,7 +95,33 @@ const NOT_VISIBLE: &[&str] = &[
     "INSERT INTO u VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET x = excluded.x RETURNING excluded.x",
 ];
 
+const NAMED_TWICE: &[&str] = &[
+    "SELECT u.x FROM u JOIN u ON u.id = u.id",
+    "SELECT COUNT(*) FROM u, u",
+    "SELECT u.x FROM u RIGHT JOIN s USING (id) RIGHT JOIN u USING (id)",
+    "SELECT u.x FROM u NATURAL JOIN u",
+    "SELECT u.x FROM u JOIN s ON s.id = u.id JOIN u ON u.id = s.id",
+    "SELECT u.x FROM U JOIN u ON 1 = 1",
+    "SELECT a.x FROM u AS a JOIN s AS a ON 1 = 1",
+    "SELECT s.b FROM s JOIN u AS s ON 1 = 1",
+    "SELECT v.x FROM v JOIN v ON v.id = v.id",
+    "WITH c AS (SELECT id, x FROM u) SELECT c.x FROM c JOIN c ON c.id = c.id",
+    "SELECT d.x FROM (SELECT x FROM u) AS d, (SELECT b FROM s) AS d",
+    "SELECT * FROM generate_series(1, 2) JOIN generate_series(1, 3) ON 1 = 1",
+    "SELECT id FROM s WHERE EXISTS (SELECT 1 FROM u JOIN u ON 1 = 1)",
+    "EXPLAIN SELECT * FROM u, u",
+    "INSERT INTO u SELECT u.id + 10, u.x FROM u, u",
+    "UPDATE u SET x = (SELECT COUNT(*) FROM s, s) WHERE id = 1",
+    "DELETE FROM u WHERE id IN (SELECT s.id FROM s, s)",
+    "CREATE VIEW w AS SELECT u.x FROM u, u",
+];
+
 const ACCEPTED: &[&str] = &[
+    "SELECT a.x, b.x FROM u AS a JOIN u AS b ON a.id = b.id",
+    "SELECT u.x, u2.x FROM u JOIN u AS u2 ON u2.id = u.id",
+    "SELECT u.x FROM u JOIN (SELECT id FROM u) AS d ON d.id = u.id",
+    "SELECT u.x FROM u WHERE EXISTS (SELECT 1 FROM u WHERE u.id = 1)",
+    "SELECT u.x FROM u RIGHT JOIN s USING (id) RIGHT JOIN u AS w USING (id)",
     "SELECT u.x FROM u WHERE u.id = 1",
     "SELECT a.x FROM u AS a WHERE a.id = 1",
     "SELECT u.* FROM u",
@@ -132,6 +159,7 @@ fn a_qualifier_that_names_no_from_entry_fails_the_statement() {
     for (shapes, message) in [
         (UNKNOWN, "unknown table or alias"),
         (NOT_VISIBLE, "is not visible here"),
+        (NAMED_TWICE, "is named more than once in FROM"),
     ] {
         for sql in shapes {
             let db = setup("qualifier_scope_refused");
@@ -183,6 +211,10 @@ fn a_qualifier_reads_the_entry_it_names() {
     assert_eq!(
         read("SELECT x FROM u WHERE u.id IN (SELECT u.id FROM s)"),
         7
+    );
+    assert_eq!(
+        read("SELECT SUM(b.x) FROM u JOIN u AS b ON b.id = u.id + 1"),
+        17
     );
     db.execute("DELETE FROM u AS a WHERE a.id = 3", ()).unwrap();
     assert_eq!(state(&db), "2/15");
