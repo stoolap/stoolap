@@ -123,6 +123,34 @@ impl Drop for SideState {
     }
 }
 
+/// Whether row group `rg` of `volume` holds no row `comparisons` can match
+/// by its zone maps, a comparison's column found in the volume by `column`:
+/// the rule a filtered scan skips its groups by
+pub(crate) fn zone_rules_out(
+    volume: &FrozenVolume,
+    rg: &super::column::RowGroupMeta,
+    comparisons: &[(&str, crate::core::Operator, &Value)],
+    column: impl Fn(&str) -> Option<usize>,
+) -> bool {
+    comparisons.iter().any(|&(col_name, op, value)| {
+        let Some(col_idx) = column(col_name).filter(|&idx| idx < rg.zone_maps.len()) else {
+            return false;
+        };
+        let zm = &rg.zone_maps[col_idx];
+        let nans = volume.meta.nan_count(col_idx) != Some(0);
+        match op {
+            crate::core::Operator::Eq => !zm.may_contain_eq(value, nans),
+            crate::core::Operator::Gt | crate::core::Operator::Gte => {
+                !zm.may_contain_gte(value, nans)
+            }
+            crate::core::Operator::Lt | crate::core::Operator::Lte => {
+                !zm.may_contain_lte(value, nans)
+            }
+            _ => false,
+        }
+    })
+}
+
 pub struct VolumeScanner {
     /// Shared reference to the frozen volume
     volume: Arc<FrozenVolume>,
@@ -774,28 +802,9 @@ impl VolumeScanner {
                 .row_groups
                 .iter()
                 .map(|rg| {
-                    for &(col_name, op, value) in &comparisons {
-                        let col_idx = match self.filter_column(col_name) {
-                            Some(idx) if idx < rg.zone_maps.len() => idx,
-                            _ => continue,
-                        };
-                        let zm = &rg.zone_maps[col_idx];
-                        let nans = self.volume.meta.nan_count(col_idx) != Some(0);
-                        let dominated = match op {
-                            crate::core::Operator::Eq => !zm.may_contain_eq(value, nans),
-                            crate::core::Operator::Gt | crate::core::Operator::Gte => {
-                                !zm.may_contain_gte(value, nans)
-                            }
-                            crate::core::Operator::Lt | crate::core::Operator::Lte => {
-                                !zm.may_contain_lte(value, nans)
-                            }
-                            _ => false,
-                        };
-                        if dominated {
-                            return true; // skip this group
-                        }
-                    }
-                    false
+                    zone_rules_out(&self.volume, rg, &comparisons, |name| {
+                        self.filter_column(name)
+                    })
                 })
                 .collect();
             // Only store if at least one group can be skipped

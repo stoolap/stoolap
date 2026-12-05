@@ -59,7 +59,7 @@ use crate::storage::traits::{
 use super::column::ZoneMap;
 use super::manifest::{Pending, SegmentManager};
 use super::row_ids::{GroupRowIds, RowIds};
-use super::scanner::{RowVecScanner, VolumeScanner};
+use super::scanner::{zone_rules_out, RowVecScanner, VolumeScanner};
 use super::side_index::{resolve, ByteRange, Capability, Domain, KeyKind, Resolved, SideIndexDef};
 use super::writer::FrozenVolume;
 
@@ -581,6 +581,10 @@ fn walk_costs_more(
     walk > read as f64
 }
 
+/// The volumes ahead of a top-k walk's, each by its bound with the rows and
+/// bound of each row group the walk would open in it, in bound order
+type GroupsAhead<'v> = Vec<(Option<&'v Value>, Vec<(usize, Option<&'v Value>)>)>;
+
 /// The best `k` rows seen so far by one column, ties broken by row id
 /// (the newest row first on DESC, the oldest first on ASC).
 struct TopK {
@@ -730,6 +734,48 @@ impl TopK {
             (Some(a), Some(b)) => self.order(a, b),
             (a, b) => b.is_none().cmp(&a.is_none()),
         }
+    }
+
+    /// The row groups of `vol` a walk by schema column `vcol` opens, as
+    /// (start, end, bound), in bound order and clipped to `start..end`: a
+    /// group the zone maps of `vcol` rule out is left out, and a volume
+    /// without group metadata is one group. Bounded when `group_bounds`,
+    /// NULLs kept out when `null_free`
+    fn walk_groups<'v>(
+        &self,
+        vol: &'v FrozenVolume,
+        vcol: usize,
+        (group_bounds, null_free): (bool, bool),
+        (start, end): (usize, usize),
+    ) -> Vec<(usize, usize, Option<&'v Value>)> {
+        let mut groups: Vec<(usize, usize, Option<&Value>)> = vol
+            .meta
+            .row_groups
+            .iter()
+            .filter_map(|rg| {
+                let bound = match rg.zone_maps.get(vcol) {
+                    Some(zm) if group_bounds => match self.zone_bound(zm, null_free) {
+                        ZoneBound::Empty => return None,
+                        ZoneBound::Unbounded => None,
+                        ZoneBound::Key(key) => Some(key),
+                    },
+                    _ => None,
+                };
+                Some((rg.start_idx as usize, rg.end_idx as usize, bound))
+            })
+            .collect();
+        if vol.meta.row_groups.is_empty() {
+            groups.push((0, vol.meta.row_count, None));
+        }
+        for group in &mut groups {
+            group.0 = group.0.max(start);
+            group.1 = group.1.min(end);
+        }
+        groups.retain(|g| g.0 < g.1);
+        // Bound order, not physical order: a volume written out of time order
+        // has its best group anywhere. A group without a bound goes first.
+        groups.sort_by(|a, b| self.bound_order(a.2, b.2));
+        groups
     }
 
     /// True once k rows are held and no row bounded by `bound` can beat the worst
@@ -8418,14 +8464,9 @@ impl Table for SegmentedTable {
                 }
             }
             ordered.sort_by(|a, b| keep.bound_order(a.2, b.2));
-            // The sealed rows the walk has not reached yet, less those of
-            // the volumes ahead it will pass unread, which `passed_ahead`
-            // names once the walk reaches its budget
-            let mut unreached: usize = ordered
-                .iter()
-                .map(|&(i, ..)| volumes[i].1.volume.meta.row_count)
-                .sum();
-            let mut passed_ahead: Option<Vec<bool>> = None;
+            // Each volume ahead of the walk's, its bound and its groups' rows
+            // and bounds, once the walk reaches its budget
+            let mut ahead: Option<GroupsAhead<'_>> = None;
 
             let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
             #[cfg(any(test, feature = "test-failpoints"))]
@@ -8564,9 +8605,6 @@ impl Table for SegmentedTable {
                     break;
                 }
                 let (seg_id, cs) = &volumes[i];
-                if !passed_ahead.as_ref().is_some_and(|passed| passed[i]) {
-                    unreached -= cs.volume.meta.row_count;
-                }
                 let (should_skip, mut narrow_start, mut narrow_end) =
                     Self::prune_volume(&cs.volume, &cs.mapping, &comparisons, &bloom_hashes)?;
                 if should_skip {
@@ -8634,39 +8672,15 @@ impl Table for SegmentedTable {
                         keep.held_from(slot, &mut held_here);
                     }
                 }
-                // Row groups in bound order, clipped to the narrowed range; a
-                // volume without group metadata is one group
                 let group_bounds = bounded && !nan_first(vol, vcol);
-                let mut groups: Vec<(usize, usize, Option<&Value>)> = vol
-                    .meta
-                    .row_groups
-                    .iter()
-                    .filter_map(|rg| {
-                        let bound = match rg.zone_maps.get(vcol) {
-                            Some(zm) if group_bounds => match keep.zone_bound(zm, null_free) {
-                                ZoneBound::Empty => return None,
-                                ZoneBound::Unbounded => None,
-                                ZoneBound::Key(key) => Some(key),
-                            },
-                            _ => None,
-                        };
-                        Some((rg.start_idx as usize, rg.end_idx as usize, bound))
-                    })
-                    .collect();
-                if vol.meta.row_groups.is_empty() {
-                    groups.push((0, vol.meta.row_count, None));
-                }
-                for group in &mut groups {
-                    group.0 = group.0.max(narrow_start);
-                    group.1 = group.1.min(narrow_end);
-                }
-                groups.retain(|g| g.0 < g.1);
-                // Bound order, not physical order: a volume written out of time order
-                // has its best group anywhere. A group without a bound goes first.
-                groups.sort_by(|a, b| keep.bound_order(a.2, b.2));
-                let mut unreached_here: usize = groups.iter().map(|g| g.1 - g.0).sum();
+                let groups = keep.walk_groups(
+                    vol,
+                    vcol,
+                    (group_bounds, null_free),
+                    (narrow_start, narrow_end),
+                );
 
-                for (start, end, group_bound) in groups {
+                for (g, &(start, end, group_bound)) in groups.iter().enumerate() {
                     if let Some(bound) = group_bound
                         && keep.cannot_improve(bound)
                     {
@@ -8680,7 +8694,6 @@ impl Table for SegmentedTable {
                     crate::test_failpoints::top_k_group_scanned();
                     let mut scanner =
                         open_scanner(vol, cs, &mapping, (start, end), (None, None), walk_order)?;
-                    unreached_here -= end - start;
                     let passed =
                         take_rows(&mut scanner, &mut keep, (slot, vcol, sorted), &held_here)?;
                     if switchable && found < wanted {
@@ -8693,29 +8706,60 @@ impl Table for SegmentedTable {
                             (None, _) if scanner.skips_group_of(start) => 0,
                             (None, _) => end - start,
                         };
-                        if walked < TOP_K_WALK_BUDGET {
+                        if found >= wanted || walked < TOP_K_WALK_BUDGET {
                             continue;
                         }
-                        // The volumes ahead whose zone maps or blooms rule
-                        // the WHERE out, which the walk passes unread
-                        if passed_ahead.is_none() {
-                            let passed = passed_ahead.insert(vec![false; volumes.len()]);
-                            for &(ahead, ..) in &ordered[at + 1..] {
+                        // The groups of the volumes ahead the walk would
+                        // open, by the metadata it holds; taken once, the
+                        // heap's cut applied on each decision
+                        if ahead.is_none() {
+                            let mut groups_ahead = Vec::new();
+                            for &(ahead, vcol, bound) in &ordered[at + 1..] {
                                 let cs = &volumes[ahead].1;
-                                if Self::prune_volume(
-                                    &cs.volume,
-                                    &cs.mapping,
-                                    &comparisons,
-                                    &bloom_hashes,
-                                )?
-                                .0
-                                {
-                                    passed[ahead] = true;
-                                    unreached -= cs.volume.meta.row_count;
+                                let vol = &cs.volume;
+                                // Without the blooms, which a cold volume
+                                // reads from its file
+                                let (skip, start, end) =
+                                    Self::prune_volume(vol, &cs.mapping, &comparisons, &[])?;
+                                if skip {
+                                    continue;
                                 }
+                                let group_bounds = bounded && !nan_first(vol, vcol);
+                                let shift = vol.meta.group_shift();
+                                let rows: Vec<(usize, Option<&Value>)> = keep
+                                    .walk_groups(vol, vcol, (group_bounds, null_free), (start, end))
+                                    .into_iter()
+                                    .filter(|&(start, ..)| {
+                                        vol.meta.row_groups.get(start >> shift).is_none_or(|rg| {
+                                            !zone_rules_out(vol, rg, &comparisons, |name| {
+                                                cs.mapping.volume_column(vol, name)
+                                            })
+                                        })
+                                    })
+                                    .map(|(start, end, bound)| (end - start, bound))
+                                    .collect();
+                                groups_ahead.push((bound, rows));
                             }
+                            ahead = Some(groups_ahead);
                         }
-                        let left = unreached + unreached_here;
+                        let can_improve =
+                            |bound: Option<&Value>| bound.is_none_or(|b| !keep.cannot_improve(b));
+                        let here: usize = groups[g + 1..]
+                            .iter()
+                            .take_while(|group| can_improve(group.2))
+                            .filter(|group| !scanner.skips_group_of(group.0))
+                            .map(|group| group.1 - group.0)
+                            .sum();
+                        let later: usize = ahead
+                            .iter()
+                            .flatten()
+                            .take_while(|(bound, _)| can_improve(*bound))
+                            .flat_map(|(_, rows)| {
+                                rows.iter().take_while(|(_, bound)| can_improve(*bound))
+                            })
+                            .map(|&(rows, _)| rows)
+                            .sum();
+                        let left = here + later;
                         // A walk with less left than any read costs reads
                         // nothing more of the volumes
                         if !walk_costs_more((found, wanted), (walked, left), 0) {

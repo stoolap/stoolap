@@ -21,7 +21,7 @@
 
 #![cfg(feature = "test-failpoints")]
 
-use stoolap::test_failpoints::{side_decisions, top_k_index_reads};
+use stoolap::test_failpoints::{bloom_filter_reads, side_decisions, top_k_index_reads};
 use stoolap::{Database, Rows};
 
 use crate::oracle;
@@ -336,6 +336,34 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
             false,
         ),
         (
+            "the first volume walked whole and the second's sorted v narrowing it \
+             to one row: one row is left to walk",
+            &[
+                "CREATE INDEX su ON s(u)",
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value = 40000 THEN 1 ELSE 2 + value % 997 END \
+                 FROM generate_series(1, 65536)",
+                "PRAGMA CHECKPOINT",
+                "INSERT INTO s SELECT value, value, 1 FROM generate_series(65537, 196608)",
+                "PRAGMA CHECKPOINT",
+            ],
+            "SELECT id, v FROM s WHERE u = 1 AND v <= 65537 ORDER BY v LIMIT 10",
+            true,
+        ),
+        (
+            "the zone maps rule out every row group after the first, walked whole: \
+             no row is left to walk",
+            &[
+                "CREATE INDEX su ON s(u)",
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value = 40000 THEN 7 ELSE 1000 + value % 997 END \
+                 FROM generate_series(1, 262144)",
+                "PRAGMA CHECKPOINT",
+            ],
+            "SELECT id, v FROM s WHERE u = 7 ORDER BY v LIMIT 10",
+            false,
+        ),
+        (
             "an INTEGER hash index, which no side file holds: the volumes' read \
              scans them whole",
             &[
@@ -408,4 +436,38 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
         assert!(!took, "{meets}: {sql} left for the index read");
         assert_eq!(decided, priced, "{meets}: {sql} side file decisions");
     }
+
+    // The walk finds its answer on the last row of its first volume, reopened
+    // so its blooms are in its file; the second volume's zone holds the key,
+    // and its bloom, which only a read of that volume asks, stays unread
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value = 65536 THEN 500 ELSE value % 499 END \
+         FROM generate_series(1, 65536)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value, value % 1000 FROM generate_series(65537, 131072)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    let sql = "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 1";
+    let before = bloom_filter_reads();
+    let given = answer(db.query(sql, ()));
+    let read = bloom_filter_reads() - before;
+    let error = oracle::check_confirmed(&STOPPED, &format!("{sql} [blooms]"), &given, || {
+        answer(db.query(
+            "SELECT id, v FROM s WHERE u = 500 ORDER BY v + 0, id LIMIT 1",
+            (),
+        ))
+    });
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(read, 1, "blooms read: the first volume's alone");
 }
