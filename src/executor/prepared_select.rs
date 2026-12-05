@@ -11346,10 +11346,9 @@ impl JoinBlocks {
         at
     }
 
-    /// Whether a joined side's merged column reads other than its left
-    /// column, as a RIGHT or FULL join's
-    pub(crate) fn sides_merge_apart(&self) -> bool {
-        (self.side_merges()).any(|(left, ..)| self.side_merged_at(left) != left)
+    /// Whether a joined side merges a pair of its own, by USING or NATURAL
+    pub(crate) fn sides_merge(&self) -> bool {
+        self.side_merges().next().is_some()
     }
 
     /// `expr` with each name bound to its column of the joined row by the

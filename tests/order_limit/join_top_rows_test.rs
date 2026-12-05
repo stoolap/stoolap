@@ -421,6 +421,21 @@ fn a_key_names_a_joined_sides_merged_column() {
                ORDER BY a.x NULLS LAST LIMIT 1";
     let answer = Ok(vec!["v".to_string(), "[Some(Integer(0))]".to_string()]);
     assert_eq!(run(&db, sql, None), answer, "{sql}");
+    // A LEFT JOIN's merged k is b.k beside the derived table's own k,
+    // named or not: row b.k = 1 has no match there
+    for source in ["(SELECT 2 AS k)", "(SELECT 2 AS k) AS q"] {
+        let sql = format!(
+            "SELECT b.k FROM b LEFT JOIN {source} USING (k) JOIN c ON c.id = b.y \
+             ORDER BY k + 0 DESC NULLS FIRST"
+        );
+        for (sql, rows) in [
+            (sql.clone(), vec![row(2), row(1)]),
+            (sql + " LIMIT 1", vec![row(2)]),
+        ] {
+            let answer = Ok([vec!["k".to_string()], rows].concat());
+            assert_eq!(run(&db, &sql, None), answer, "{sql}");
+        }
+    }
     // b.k reads b's column beside a later source's own k, named or not
     for source in ["(SELECT 0 AS k)", "(SELECT 0 AS k) AS q"] {
         let sql = format!(

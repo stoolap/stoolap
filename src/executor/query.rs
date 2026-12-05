@@ -8167,10 +8167,11 @@ impl Executor {
 
     /// What `read` makes of the programs of `stmt`'s ORDER BY keys over the
     /// joined rows' `columns`, held by the `prepared` join when there is one;
-    /// Err when a key does not compile. A joined side's merged column that
-    /// reads other than its left column, as a RIGHT or FULL join's, is not
-    /// among `columns` by its bare name, so the keys are bound by `held`'s
-    /// joined scope instead, as the standard path's names are
+    /// Err when a key does not compile. A joined side's merged column is not
+    /// among `columns` by its bare name, so over a side's merge the keys are
+    /// bound by `held`'s joined scope instead, as the standard path's names
+    /// are, and a SELECT item naming what that scope does not answer is Err
+    /// too; the programs held, the names are not checked again
     fn join_order_programs<R>(
         prepared: Option<&PreparedJoin>,
         held: Option<&JoinBlocks>,
@@ -8180,11 +8181,16 @@ impl Executor {
     ) -> Result<R> {
         let compile = || -> Result<BuiltPrograms> {
             let registry = global_registry();
-            let scoped = held.filter(|held| held.sides_merge_apart());
+            let scoped = held.filter(|held| held.sides_merge());
             let compile_ctx = match scoped {
                 Some(_) => CompileContext::bound(registry),
                 None => CompileContext::new(columns, registry),
             };
+            if let Some(held) = scoped {
+                for item in &stmt.columns {
+                    held.bind_joined(item, &|_| false)?;
+                }
+            }
             let alias = |id: &Identifier| select_alias(stmt, id);
             stmt.order_by
                 .iter()
@@ -8249,17 +8255,10 @@ impl Executor {
         if keys().any(|key| expression_volatility(key, registry) == Volatility::PerCall) {
             return None;
         }
-        // Over a side's merge the keys read apart from the columns' names,
-        // the items' names are bound by the joined scope the keys are
-        if let Some(held) = held.filter(|held| held.sides_merge_apart()) {
-            let alias = |id: &Identifier| select_alias(stmt, id);
-            let mut items = stmt
-                .columns
-                .iter()
-                .map(|item| held.bind_joined(item, &|_| false));
-            let mut keys = keys().map(|key| held.bind_joined(key, &alias));
-            return (items.all(|item| item.is_ok()) && keys.all(|key| key.is_ok()))
-                .then_some(bounds);
+        // Over a side's merge the keys' programs are bound by the joined
+        // scope, which checks the items' and keys' names once, with them
+        if held.is_some_and(JoinBlocks::sides_merge) {
+            return Some(bounds);
         }
         let names = CompileContext::new(columns, registry);
         let mut every = stmt.columns.iter().chain(keys());
