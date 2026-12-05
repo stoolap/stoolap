@@ -3344,31 +3344,28 @@ pub fn after_raw_publication_made(hook: impl FnOnce() + 'static) {
     RAW_PUBLICATION_MADE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
-/// Process-wide: transactions that ended writing nothing of their own and
-/// were kept as aborted, as they had published
-static FORGOTTEN_TRANSACTIONS_KEPT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    static FORGOTTEN_TRANSACTIONS_KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PUBLICATION_PLACES_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-/// Transactions ended as writing nothing and kept as aborted, so far
+/// Transactions this thread ended as writing nothing of their own that
+/// were kept as aborted, as they had published, so far
 pub fn forgotten_transactions_kept() -> usize {
-    FORGOTTEN_TRANSACTIONS_KEPT.load(std::sync::atomic::Ordering::SeqCst)
+    FORGOTTEN_TRANSACTIONS_KEPT.with(|n| n.get())
 }
 
 pub(crate) fn forgotten_transaction_kept() {
-    FORGOTTEN_TRANSACTIONS_KEPT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    FORGOTTEN_TRANSACTIONS_KEPT.with(|n| n.set(n.get() + 1));
 }
 
-/// Process-wide: places taken for publications outside a commit
-static PUBLICATION_PLACES_TAKEN: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Places taken for publications outside a commit, so far
+/// Places this thread took for publications outside a commit, so far
 pub fn publication_places_taken() -> usize {
-    PUBLICATION_PLACES_TAKEN.load(std::sync::atomic::Ordering::SeqCst)
+    PUBLICATION_PLACES_TAKEN.with(|n| n.get())
 }
 
 pub(crate) fn publication_place_taken() {
-    PUBLICATION_PLACES_TAKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    PUBLICATION_PLACES_TAKEN.with(|n| n.set(n.get() + 1));
 }
 
 pub(crate) fn raw_publication_made() {

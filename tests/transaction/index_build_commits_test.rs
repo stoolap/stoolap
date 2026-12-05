@@ -486,9 +486,17 @@ mod windows {
             let mut raw = raw_handle(&db, txn.id());
             raw.insert(row(2, 9)).unwrap();
             let store = std::sync::Arc::clone(raw.txn_versions().unwrap());
-            // Refused as it begins, it takes no place to keep until the end
-            let places = stoolap::test_failpoints::publication_places_taken();
-            let publish = move || store.write_store().commit();
+            // Refused as it begins, it takes no place to keep until the end:
+            // counted on the thread that publishes
+            let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+            let places = std::sync::Arc::clone(&taken);
+            let publish = move || {
+                let before = stoolap::test_failpoints::publication_places_taken();
+                let published = store.write_store().commit();
+                let after = stoolap::test_failpoints::publication_places_taken();
+                places.store(after - before, std::sync::atomic::Ordering::SeqCst);
+                published
+            };
             let build = || match same_store {
                 true => raw.create_index("ix", &["u"], true),
                 false => (txn.get_table("q").unwrap()).create_index("ix", &["u"], false),
@@ -500,8 +508,8 @@ mod windows {
                 matches!(published, Err(Error::WriteConflict { .. })),
                 "{same_store}: {published:?}"
             );
-            let taken = stoolap::test_failpoints::publication_places_taken();
-            assert_eq!(taken, places, "{same_store}");
+            let taken = taken.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(taken, 0, "{same_store}");
             (raw.txn_versions().unwrap().write_store().commit()).unwrap();
             drop(raw);
             txn.commit().unwrap();
