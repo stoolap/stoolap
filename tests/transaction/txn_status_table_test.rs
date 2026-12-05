@@ -305,6 +305,33 @@ fn a_late_publication_cannot_take_the_slot_of_the_transaction_that_reused_it() {
     assert!(reused.rollback().is_ok());
 }
 
+/// A rollback between a publication taking its place and the check that
+/// lets it in ends the place too: nothing stays parked, so the store goes
+/// with its last owner
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_publication_refused_after_taking_its_place_leaves_nothing_parked() {
+    let db = table("memory://txn_status_refused_place");
+    let txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let weak = Arc::downgrade(&store);
+    let local = TransactionVersionStore::new(Arc::clone(&store), txn.id());
+    let mut handle = MVCCTable::new(txn.id(), store, local);
+    handle
+        .insert(Row::from(vec![Value::Integer(1), Value::Integer(7)]))
+        .unwrap();
+    let mut ending = Some(txn);
+    stoolap::test_failpoints::after_status_run_checked(move || {
+        ending.take().unwrap().rollback().unwrap();
+    });
+    let published = handle.txn_versions().unwrap().write_store().commit();
+    assert!(published.is_err(), "the ended transaction was let in");
+    drop(handle);
+    assert_eq!(rows(&db), 0);
+    drop(db);
+    assert!(weak.upgrade().is_none(), "the store outlived its owners");
+}
+
 #[test]
 fn a_key_a_rolled_back_transaction_inserted_and_deleted_is_free_for_the_next_insert() {
     // One row commits through the single-row path, two through the batch one
@@ -379,4 +406,125 @@ fn committed_rows_a_rolled_back_transaction_deleted_keep_their_keys() {
             .unwrap();
     }
     assert_eq!(rows(&db), all.len());
+}
+
+/// Two publications of one transaction over the same key, the second
+/// deleting the first's row and giving its key to another: the rollback
+/// takes them back newest first, whichever handle goes first
+#[test]
+fn publications_of_one_transaction_are_taken_back_newest_first() {
+    for first_dropped_first in [true, false] {
+        let db = table(&format!(
+            "memory://txn_status_two_publications_{first_dropped_first}"
+        ));
+        db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let store = db.engine().get_version_store("t").unwrap();
+        let open = |store: &Arc<_>| {
+            let local = TransactionVersionStore::new(Arc::clone(store), txn.id());
+            MVCCTable::new(txn.id(), Arc::clone(store), local)
+        };
+        let mut first = open(&store);
+        first
+            .insert(Row::from(vec![Value::Integer(1), Value::Integer(8)]))
+            .unwrap();
+        first
+            .txn_versions()
+            .unwrap()
+            .write_store()
+            .commit()
+            .unwrap();
+        let mut second = open(&store);
+        assert_eq!(second.delete_by_row_ids(&[1]).unwrap(), 1);
+        second
+            .insert(Row::from(vec![Value::Integer(2), Value::Integer(8)]))
+            .unwrap();
+        second
+            .txn_versions()
+            .unwrap()
+            .write_store()
+            .commit()
+            .unwrap();
+        if first_dropped_first {
+            drop(first);
+            drop(second);
+        } else {
+            drop(second);
+            drop(first);
+        }
+        txn.rollback().unwrap();
+        db.execute("INSERT INTO t VALUES (1, 9)", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (2, 10)", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (3, 8)", ()).unwrap();
+        assert_eq!(rows(&db), 3, "first dropped first: {first_dropped_first}");
+    }
+}
+
+/// A publication's place among its transaction's publications is taken as
+/// it begins: another publication of the transaction made, or the
+/// rollback run, between its rows becoming visible and its records
+/// parking still takes it back in the order the publications were made
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_publication_parks_in_the_place_it_began_in() {
+    for rollback_between in [false, true] {
+        let db = table(&format!(
+            "memory://txn_status_publication_place_{rollback_between}"
+        ));
+        db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
+        let txn = db.engine().begin_transaction().unwrap();
+        let txn_id = txn.id();
+        let store = db.engine().get_version_store("t").unwrap();
+        let open = move |store: &Arc<_>| {
+            let local = TransactionVersionStore::new(Arc::clone(store), txn_id);
+            MVCCTable::new(txn_id, Arc::clone(store), local)
+        };
+        let publish = |handle: &mut MVCCTable| {
+            handle
+                .txn_versions()
+                .unwrap()
+                .write_store()
+                .commit()
+                .unwrap()
+        };
+        // Published before the rollback: the newest, so taken back first
+        let mut second = open(&store);
+        let mut first = open(&store);
+        first
+            .insert(Row::from(vec![Value::Integer(1), Value::Integer(8)]))
+            .unwrap();
+        let mut txn = Some(txn);
+        if rollback_between {
+            // The row 1 the publication between deletes was published first
+            publish(&mut first);
+            assert_eq!(second.delete_by_row_ids(&[1]).unwrap(), 1);
+            second
+                .insert(Row::from(vec![Value::Integer(2), Value::Integer(8)]))
+                .unwrap();
+            let mut ending = txn.take();
+            stoolap::test_failpoints::after_raw_publication_made(move || {
+                ending.take().unwrap().rollback().unwrap();
+            });
+            publish(&mut second);
+        } else {
+            let hook_store = Arc::clone(&store);
+            stoolap::test_failpoints::after_raw_publication_made(move || {
+                let mut between = open(&hook_store);
+                assert_eq!(between.delete_by_row_ids(&[1]).unwrap(), 1);
+                between
+                    .insert(Row::from(vec![Value::Integer(2), Value::Integer(8)]))
+                    .unwrap();
+                publish(&mut between);
+            });
+            publish(&mut first);
+        }
+        drop((first, second));
+        if let Some(mut txn) = txn {
+            txn.rollback().unwrap();
+        }
+        db.execute("INSERT INTO t VALUES (1, 9)", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (2, 10)", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (3, 8)", ()).unwrap();
+        assert_eq!(rows(&db), 3, "rollback between: {rollback_between}");
+    }
 }

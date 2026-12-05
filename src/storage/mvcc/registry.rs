@@ -330,9 +330,21 @@ struct TxnTable {
     /// The commit sequences of committed ids the status table holds no slot
     /// for, kept until no live view or base can ask about them
     slotless: I64Map<i64>,
-    /// Publications of stores dropped while their transaction was open,
-    /// settled by its end
-    parked: Vec<(i64, Box<ParkedPublication>)>,
+    /// Publications made outside a transaction's commit while it was open,
+    /// in the order they began, settled by its end
+    parked: I64Map<ParkedList>,
+}
+
+/// The publications one transaction made outside its commit
+#[derive(Default)]
+struct ParkedList {
+    /// A place per publication, taken as it begins, filled as it parks
+    places: Vec<Option<ParkedPublication>>,
+    /// Places taken and not yet filled
+    open: usize,
+    /// The transaction ended, rolled back or not, with a place still open:
+    /// the publication that fills the last one settles the list
+    ended: Option<bool>,
 }
 
 impl TxnTable {
@@ -343,8 +355,23 @@ impl TxnTable {
             views: SmallVec::new(),
             next_view_id: 0,
             slotless: I64Map::new(),
-            parked: Vec::new(),
+            parked: I64Map::new(),
         }
+    }
+
+    /// The publications `txn_id` parked, taken as it ends; with one still
+    /// being made, left for it to settle
+    #[inline]
+    fn take_parked(&mut self, txn_id: i64, rolled_back: bool) -> Option<ParkedList> {
+        if self.parked.is_empty() {
+            return None;
+        }
+        let list = self.parked.get_mut(txn_id)?;
+        if list.open > 0 {
+            list.ended = Some(rolled_back);
+            return None;
+        }
+        self.parked.remove(txn_id)
     }
 
     /// Ends `seq`'s place among the commits not yet complete
@@ -1051,11 +1078,11 @@ impl TransactionRegistry {
                 self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             self.advance_base(&txns);
-            !txns.parked.is_empty()
+            txns.take_parked(txn_id, false)
         };
         self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
-        if parked {
-            self.settle_parked(txn_id, false);
+        if let Some(parked) = parked {
+            Self::settle_parked(parked, false);
         }
     }
 
@@ -1087,11 +1114,11 @@ impl TransactionRegistry {
             }
             self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
             self.advance_base(&txns);
-            !txns.parked.is_empty()
+            txns.take_parked(txn_id, false)
         };
         self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
-        if parked {
-            self.settle_parked(txn_id, false);
+        if let Some(parked) = parked {
+            Self::settle_parked(parked, false);
         }
 
         commit_seq
@@ -1112,7 +1139,7 @@ impl TransactionRegistry {
             if let Some(view) = snapshot {
                 self.remove_view(&mut txns, view);
             }
-            let parked = !txns.parked.is_empty();
+            let parked = txns.take_parked(txn_id, true);
             let should_decrement = if let Some(state) = txns.get_mut(txn_id) {
                 let was_active = state.is_active_or_committing();
                 let committing =
@@ -1136,24 +1163,17 @@ impl TransactionRegistry {
         if should_decrement {
             self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
         }
-        if parked {
-            self.settle_parked(txn_id, true);
+        if let Some(parked) = parked {
+            Self::settle_parked(parked, true);
         }
     }
 
-    /// Settles the publications parked for `txn_id`, which ended: a
-    /// rollback takes them back, a commit lets them go. None is parked for
-    /// it after its end, which `park_publication` refuses
+    /// Settles the publications a transaction that ended had parked, taken
+    /// in the lock section of its end: a rollback takes them back, the
+    /// newest first, a commit lets them go
     #[cold]
-    fn settle_parked(&self, txn_id: i64, rolled_back: bool) {
-        let taken: Vec<_> = {
-            let mut txns = self.transactions.lock();
-            let parked = std::mem::take(&mut txns.parked);
-            let (taken, kept) = parked.into_iter().partition(|(id, _)| *id == txn_id);
-            txns.parked = kept;
-            taken
-        };
-        for (_, publication) in taken {
+    fn settle_parked(parked: ParkedList, rolled_back: bool) {
+        for publication in parked.places.into_iter().rev().flatten() {
             if rolled_back {
                 publication.undo();
             } else {
@@ -1172,7 +1192,7 @@ impl TransactionRegistry {
             return;
         }
         let snapshot = self.release_snapshot(txn_id);
-        let was_active = {
+        let (was_active, parked) = {
             let mut txns = self.transactions.lock();
             if let Some(view) = snapshot {
                 self.remove_view(&mut txns, view);
@@ -1181,10 +1201,14 @@ impl TransactionRegistry {
                 .remove(txn_id)
                 .is_some_and(|state| state.is_active_or_committing());
             self.advance_base(&txns);
-            was_active
+            // A publication that took its place and was not let in yet
+            (was_active, txns.take_parked(txn_id, true))
         };
         if was_active {
             self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(parked) = parked {
+            Self::settle_parked(parked, true);
         }
     }
 
@@ -2017,21 +2041,59 @@ impl VisibilityChecker for TransactionRegistry {
         }
     }
 
+    /// Taken under the lock the transaction's end takes its parked
+    /// publications in: an end that comes first refuses the publication,
+    /// one that comes after finds its place
+    fn reserve_publication(&self, txn_id: i64) -> Option<usize> {
+        let mut txns = self.transactions.lock();
+        if !txns
+            .get(txn_id)
+            .is_some_and(|state| state.is_active_or_committing())
+        {
+            return None;
+        }
+        let list = txns.parked.entry(txn_id).or_default();
+        list.places.push(None);
+        list.open += 1;
+        Some(list.places.len() - 1)
+    }
+
     /// Parked under the lock the transaction's end takes its parked
-    /// publications in, so an end never misses one parked before it
+    /// publications in, so an end never misses one parked before it; the
+    /// last place filled after the end settles the list
     fn park_publication(
         &self,
         txn_id: i64,
+        place: Option<usize>,
         parked: Box<ParkedPublication>,
     ) -> Result<(), Box<ParkedPublication>> {
         let mut txns = self.transactions.lock();
-        match txns.get(txn_id) {
-            Some(state) if state.is_active_or_committing() => {
-                txns.parked.push((txn_id, parked));
-                Ok(())
+        let Some(place) = place else {
+            if !(txns.get(txn_id)).is_some_and(|state| state.is_active_or_committing()) {
+                return Err(parked);
             }
-            _ => Err(parked),
+            let list = txns.parked.entry(txn_id).or_default();
+            list.places.push(Some(*parked));
+            return Ok(());
+        };
+        let Some(list) = txns.parked.get_mut(txn_id) else {
+            return Err(parked);
+        };
+        let Some(slot) = list.places.get_mut(place) else {
+            return Err(parked);
+        };
+        *slot = Some(*parked);
+        list.open -= 1;
+        let rolled_back = match list.ended {
+            Some(rolled_back) if list.open == 0 => rolled_back,
+            _ => return Ok(()),
+        };
+        let list = txns.parked.remove(txn_id);
+        drop(txns);
+        if let Some(list) = list {
+            TransactionRegistry::settle_parked(list, rolled_back);
         }
+        Ok(())
     }
 
     /// When the log does not reach `time`, the point that sees what no
