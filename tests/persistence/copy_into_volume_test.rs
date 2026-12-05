@@ -1060,8 +1060,7 @@ mod in_setter {
     #[test]
     fn a_copy_past_its_deadline_at_the_fence_loads_nothing_through_the_table() {
         let _guard = stoolap::test_failpoints::FailpointGuard::new();
-        let finished = copy_in_setter(stoolap::test_failpoints::pass_deadline_checks);
-        stoolap::test_failpoints::keep_deadlines();
+        let finished = copy_in_setter(stoolap::test_failpoints::pass_deadline_checks_here);
         let cancelled = Some((true, Some("QueryCancelled".to_string()), 0));
         assert_eq!(finished, Ok((Some(1), cancelled, 1)));
     }
@@ -1072,15 +1071,18 @@ mod in_setter {
     fn a_copy_whose_deadline_passes_as_it_loads_through_the_table_stops() {
         let _guard = stoolap::test_failpoints::FailpointGuard::new();
         let finished = copy_in_setter(|| {
-            stoolap::test_failpoints::pass_deadline_after(stoolap::executor::DeadlineSite::Copy, 5)
+            stoolap::test_failpoints::pass_deadline_after_here(
+                stoolap::executor::DeadlineSite::Copy,
+                5,
+            )
         });
-        stoolap::test_failpoints::keep_deadlines();
         let cancelled = Some((true, Some("QueryCancelled".to_string()), 5));
         assert_eq!(finished, Ok((Some(1), cancelled, 1)));
     }
 
     /// Runs a COPY of `ROWS` rows with an hour's deadline from an `UPDATE`
-    /// setter on `t`, runs `at_ddl_guard` and creates a table once the COPY
+    /// setter on `t`, runs `at_ddl_guard` on the COPY's thread, whose
+    /// deadline modes stay with it, and creates a table once the COPY
     /// holds the DDL guard: the rows updated, whether the table was made,
     /// the COPY's error if any and the rows it loaded through the table,
     /// and the rows `t` holds after

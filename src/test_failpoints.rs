@@ -5074,7 +5074,15 @@ static DEADLINE_CHARGES: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 const PASSED_AT: usize = 2;
 const PASSED_AFTER: usize = 64;
 const COUNTED_AT: usize = 128;
-const CHECKS_PASSED: usize = 256;
+
+thread_local! {
+    /// The calling thread's own deadline mode, read before the shared one:
+    /// None, the shared one; Some(None), passed at a check that reads the
+    /// clock alone; Some(Some((site, left))), passed at `site` after
+    /// `left` more charges there, and at every check after them
+    static DEADLINE_HERE: std::cell::Cell<Option<Option<(crate::executor::DeadlineSite, usize)>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// Every statement with a deadline finds it passed at its next check or
 /// charge, on any thread, until [`keep_deadlines`]
@@ -5082,11 +5090,16 @@ pub fn pass_deadlines() {
     DEADLINES_PASSED.store(1, std::sync::atomic::Ordering::Release);
 }
 
-/// Every statement with a deadline finds it passed at a check that reads
-/// the clock alone; charges keep their beat and pass, until
-/// [`keep_deadlines`]
-pub fn pass_deadline_checks() {
-    DEADLINES_PASSED.store(CHECKS_PASSED, std::sync::atomic::Ordering::Release);
+/// A statement with a deadline on this thread alone finds it passed at a
+/// check that reads the clock; charges keep their beat and pass
+pub fn pass_deadline_checks_here() {
+    DEADLINE_HERE.with(|here| here.set(Some(None)));
+}
+
+/// On this thread alone, the first `charges` charges at `site` pass; after
+/// them the deadline is passed at `site` and at every check
+pub fn pass_deadline_after_here(site: crate::executor::DeadlineSite, charges: usize) {
+    DEADLINE_HERE.with(|here| here.set(Some(Some((site, charges)))));
 }
 
 /// Every statement with a deadline finds it passed at its next charge at
@@ -5130,21 +5143,33 @@ pub fn keep_deadlines() {
 
 /// Whether a test passes some deadlines, so a charge reads them at once
 pub(crate) fn deadline_forced() -> bool {
-    !matches!(
-        DEADLINES_PASSED.load(std::sync::atomic::Ordering::Acquire),
-        0 | CHECKS_PASSED
-    )
+    match DEADLINE_HERE.with(std::cell::Cell::get) {
+        Some(here) => here.is_some(),
+        None => DEADLINES_PASSED.load(std::sync::atomic::Ordering::Acquire) != 0,
+    }
 }
 
 /// Whether a test has passed the deadline read at `site`, or at a
 /// statement's step for None
 pub(crate) fn deadline_passed_at(site: Option<crate::executor::DeadlineSite>) -> bool {
     use std::sync::atomic::Ordering;
+    if let Some(here) = DEADLINE_HERE.with(std::cell::Cell::get) {
+        return match (here, site) {
+            (None, site) => site.is_none(),
+            (Some((_, left)), None) => left == 0,
+            (Some((at, left)), Some(site)) if at == site => {
+                if left > 0 {
+                    DEADLINE_HERE.with(|here| here.set(Some(Some((at, left - 1)))));
+                }
+                left == 0
+            }
+            (Some(_), Some(_)) => false,
+        };
+    }
     let at = |base: usize| site.map(|site| site as usize + base);
     match DEADLINES_PASSED.load(Ordering::Acquire) {
         0 => false,
         1 => true,
-        CHECKS_PASSED => site.is_none(),
         mode if mode >= COUNTED_AT => {
             if at(COUNTED_AT) == Some(mode) {
                 DEADLINE_CHARGES.fetch_add(1, Ordering::AcqRel);
