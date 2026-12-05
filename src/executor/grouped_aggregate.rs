@@ -18,7 +18,8 @@
 use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::names::eq_names;
 use crate::common::SmartString;
-use crate::core::{DataType, Result, Row, RowVec, Schema, Value};
+use crate::core::{DataType, Error, Result, Row, RowVec, Schema, Value};
+use crate::functions::global_registry;
 use crate::parser::ast::{Expression, GroupByModifier, SelectStatement};
 use crate::storage::expression::Expression as StorageExpr;
 use crate::storage::index::id_list::GroupIds;
@@ -40,6 +41,7 @@ use super::planned_aggregate::{AggregatePlan, AggregateRead};
 use super::prepared_select::PreparedCalls;
 use super::query_classification::QueryClassification;
 use super::row_count::rows_needed;
+use super::volatility::statement_draws_per_call;
 use super::Executor;
 
 /// Where a statement that groups one table by its columns reads its
@@ -379,9 +381,41 @@ impl Executor {
     /// None for the hash grouping, which the scan does. Its `blocks` answer
     /// the subqueries of its HAVING and SELECT list, its `held` calls hold
     /// its projection, `computed` its WHERE's computed conditions' programs.
+    /// The table gives its groups in another order than the scan meets
+    /// them, so an error of one of them is the scan's to raise: it meets
+    /// the groups in the order the statement's rows give them. A statement
+    /// drawing per call would draw again in the scan, so its error stands,
+    /// as does one with subqueries, whose blocks `stmt` holds as marks
+    /// that may draw
+    pub(crate) fn grouped_aggregate(
+        &self,
+        table: &dyn Table,
+        stmt: &SelectStatement,
+        aggregations: &[SqlAggregateFunction],
+        read: (GroupedSource, &[(SmartString, GroupBy)], bool),
+        run: (
+            &ExecutionContext,
+            Option<&dyn SubqueryExecutor>,
+            Option<&PreparedCalls>,
+            &super::pushdown::HeldComputed,
+        ),
+        all_columns: &[String],
+    ) -> Result<Option<Box<dyn QueryResult>>> {
+        match self.table_groups(table, stmt, aggregations, read, run, all_columns) {
+            Err(Error::QueryCancelled) => Err(Error::QueryCancelled),
+            Err(e) if run.1.is_some() || statement_draws_per_call(stmt, global_registry()) => {
+                Err(e)
+            }
+            Err(_) => Ok(None),
+            answer => answer,
+        }
+    }
+
+    /// The groups of `grouped_aggregate`, an error raised by the first
+    /// group the table gives that fails.
     /// Inlined into the table scan, it costs that scan's loop more per row
     #[inline(never)]
-    pub(crate) fn grouped_aggregate(
+    fn table_groups(
         &self,
         table: &dyn Table,
         stmt: &SelectStatement,
