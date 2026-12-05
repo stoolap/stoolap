@@ -715,15 +715,16 @@ impl Transaction for MvccTransaction {
                 let commit_seq = self.registry.get_committing_sequence(self.id) as u64;
                 ops.publish_pending_tombstones(self.id, commit_seq);
             }
-            // So do the unique keys its rows gave up, held for them until now
-            if let Some(hold) = &publish {
-                hold.settle_kept_keys();
-            }
 
             // Phase 4: Complete commit - make changes visible in registry
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::commit_becoming_visible();
             self.registry.complete_commit(self.id);
+            // The unique keys its rows gave up, held for them until their
+            // change is visible: no view sees the key free and the row too
+            if let Some(hold) = &publish {
+                hold.settle_kept_keys();
+            }
             if let (Some(ops), Some(hold)) = (&self.engine_operations, &publish) {
                 // Nothing of the commit will be taken back now
                 hold.release_publication();

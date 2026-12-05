@@ -100,7 +100,7 @@ Inside an explicit transaction the failed statement is undone and the transactio
 
 `COMMIT` judges the keys once more against the rows other transactions committed meanwhile: the first of two transactions to commit a key keeps it, and the other's `COMMIT` fails and rolls it back.
 
-A key whose row another transaction deletes, or moves to another key, stays that row's until that transaction's commit is decided. A statement that takes the key while the commit is still running fails: with a write conflict, which may be retried, once the commit has published the row's change, and with the constraint error before. Once the commit is done the key is free; if the commit fails, the row keeps it.
+A key whose row another transaction deletes, or moves to another key, stays that row's until that transaction's change is visible. A statement that takes the key while the commit is still running fails. For a row in memory, the error is a write conflict, which may be retried, once the commit has published the row's change, and the constraint error before. For a row already moved to a cold volume, it is the constraint error. Once the change is visible the key is free; if the commit fails, the row keeps it. A unique vector (HNSW) index frees the key as the commit publishes the row's change.
 
 ### NULL Handling
 

@@ -2031,7 +2031,16 @@ fn undo_index_entries(undo: &[IndexUndo]) {
                 values,
                 is_add: true,
             } => {
-                let _ = index.remove(values, *row_id, *row_id);
+                // The key the row kept goes back in with the new one out,
+                // in one change: a multi-column index's prefix keeps the row
+                match kept_key(undo, index, *row_id) {
+                    Some(kept) => {
+                        let _ = index.replace_batch_slice(&[(*row_id, values)], &[(*row_id, kept)]);
+                    }
+                    None => {
+                        let _ = index.remove(values, *row_id, *row_id);
+                    }
+                }
             }
             IndexUndo::Row {
                 index,
@@ -2048,26 +2057,57 @@ fn undo_index_entries(undo: &[IndexUndo]) {
                 removed,
                 unheld,
             } => {
-                if !added.is_empty() {
-                    let batch: Vec<(i64, &[Value])> = added
-                        .iter()
-                        .map(|(row_id, values)| (*row_id, values.as_slice()))
-                        .collect();
-                    let _ = index.remove_batch_slice(&batch);
-                }
-                if let Some(removed) = removed.as_ref() {
-                    let batch = held_removals(removed, unheld, |_| true);
-                    if !batch.is_empty() {
-                        let _ = index.add_batch_slice(&batch);
-                    }
+                let added: Vec<(i64, &[Value])> = added
+                    .iter()
+                    .map(|(row_id, values)| (*row_id, values.as_slice()))
+                    .collect();
+                // What the commit took out and the keys it kept go back in
+                // as its keys come out, in one change: a key passed from
+                // one row to another passes back with no gap
+                let back = removed
+                    .as_ref()
+                    .map(|removed| held_removals(removed, unheld, |kept| !kept))
+                    .unwrap_or_default();
+                if !added.is_empty() || !back.is_empty() {
+                    let _ = index.replace_batch_slice(&added, &back);
                 }
             }
         }
     }
 }
 
+/// The key a single-row commit kept in `index` for `row_id`
+fn kept_key<'a>(undo: &'a [IndexUndo], index: &Arc<dyn Index>, row_id: i64) -> Option<&'a [Value]> {
+    undo.iter().find_map(|entry| match entry {
+        IndexUndo::Kept {
+            index: kept_in,
+            row_id: kept_for,
+            values,
+        } if *kept_for == row_id && Arc::ptr_eq(kept_in, index) => Some(values.as_slice()),
+        _ => None,
+    })
+}
+
+/// The key a single-row commit added to `index` for `row_id`
+fn added_key<'a>(
+    undo: &'a [IndexUndo],
+    index: &Arc<dyn Index>,
+    row_id: i64,
+) -> Option<&'a [Value]> {
+    undo.iter().find_map(|entry| match entry {
+        IndexUndo::Row {
+            index: added_to,
+            row_id: added_for,
+            values,
+            is_add: true,
+        } if *added_for == row_id && Arc::ptr_eq(added_to, index) => Some(values.as_slice()),
+        _ => None,
+    })
+}
+
 /// Takes out of their indexes the unique keys a commit left there until
-/// it was decided
+/// it was decided. A multi-column index takes each row's new key in again
+/// in the same change, so a prefix the old and new keys share keeps it
 fn settle_kept_entries(undo: &[IndexUndo]) {
     for entry in undo {
         match entry {
@@ -2076,20 +2116,41 @@ fn settle_kept_entries(undo: &[IndexUndo]) {
                 row_id,
                 values,
             } => {
-                let _ = index.remove(values, *row_id, *row_id);
+                let current = (index.column_ids().len() > 1)
+                    .then(|| added_key(undo, index, *row_id))
+                    .flatten();
+                match current {
+                    Some(current) => {
+                        let _ =
+                            index.replace_batch_slice(&[(*row_id, values)], &[(*row_id, current)]);
+                    }
+                    None => {
+                        let _ = index.remove(values, *row_id, *row_id);
+                    }
+                }
             }
             IndexUndo::Batch {
                 index,
+                added,
                 removed: Some(removed),
                 unheld,
-                ..
             } if unheld.iter().any(|&(_, kept)| kept) => {
-                let batch: Vec<(i64, &[Value])> = (unheld.iter())
+                let gone: Vec<(i64, &[Value])> = (unheld.iter())
                     .filter(|&&(_, kept)| kept)
                     .flat_map(|(run, _)| run.clone())
                     .map(|at| (removed[at].0, removed[at].1.as_slice()))
                     .collect();
-                let _ = index.remove_batch_slice(&batch);
+                if index.column_ids().len() > 1 && !added.is_empty() {
+                    let rows: crate::common::I64Set =
+                        gone.iter().map(|&(row_id, _)| row_id).collect();
+                    let current: Vec<(i64, &[Value])> = (added.iter())
+                        .filter(|(row_id, _)| rows.contains(*row_id))
+                        .map(|(row_id, values)| (*row_id, values.as_slice()))
+                        .collect();
+                    let _ = index.replace_batch_slice(&gone, &current);
+                } else {
+                    let _ = index.remove_batch_slice(&gone);
+                }
             }
             _ => {}
         }
@@ -11110,57 +11171,41 @@ impl TransactionVersionStore {
         // Track modifications for rollback if a later index fails (race condition protection)
         // Between Phase 1 validation and Phase 2 modification, another transaction could commit,
         // causing a unique constraint violation that wasn't detected in Phase 1.
-        let mut completed_removals: Vec<usize> = Vec::new();
-        let mut completed_additions: Vec<usize> = Vec::new();
+        let added_at = |idx: usize| -> Vec<(i64, &[crate::core::Value])> {
+            (add_batches[idx].iter())
+                .map(|(row_id, values)| (*row_id, values.as_slice()))
+                .collect()
+        };
+        let mut completed: Vec<usize> = Vec::new();
 
         for (idx, (index, _)) in indexes.iter().enumerate() {
-            // Remove old entries first (for UPDATE correctness)
-            if !removed_at(idx).is_empty() {
-                // The kept keys stay
-                let untaken = unheld.get(idx).map_or(&[][..], Vec::as_slice);
-                let batch = held_removals(removed_at(idx), untaken, |kept| kept);
-                // Note: remove_batch_slice can fail (e.g., I/O error), but typically succeeds
-                if !batch.is_empty() && index.remove_batch_slice(&batch).is_ok() {
-                    completed_removals.push(idx);
-                }
+            // The old entries out and the new in, in one change, so a key
+            // passed from one row to another is never free between; the
+            // kept keys stay
+            let untaken = unheld.get(idx).map_or(&[][..], Vec::as_slice);
+            let removing = held_removals(removed_at(idx), untaken, |kept| kept);
+            if removing.is_empty() && add_batches[idx].is_empty() {
+                continue;
             }
-
-            // Add new entries
-            if !add_batches[idx].is_empty() {
-                let batch: Vec<(i64, &[crate::core::Value])> = add_batches[idx]
-                    .iter()
-                    .map(|(row_id, values)| (*row_id, values.as_slice()))
-                    .collect();
-
-                if let Err(e) = index.add_batch_slice(&batch) {
-                    // ROLLBACK: A later index failed - undo all previous modifications
-                    // This prevents index corruption where indexes point to uncommitted rows
-
-                    // 1. Remove additions we made to earlier indexes
-                    for &rollback_idx in &completed_additions {
-                        let rollback_batch: Vec<(i64, &[crate::core::Value])> = add_batches
-                            [rollback_idx]
-                            .iter()
-                            .map(|(row_id, values)| (*row_id, values.as_slice()))
-                            .collect();
-                        let _ = indexes[rollback_idx].0.remove_batch_slice(&rollback_batch);
-                    }
-
-                    // 2. Re-add removals we made to earlier indexes
-                    for &rollback_idx in &completed_removals {
-                        let rollback_batch = held_removals(
-                            removed_at(rollback_idx),
-                            unheld.get(rollback_idx).map_or(&[], Vec::as_slice),
-                            |_| true,
-                        );
-                        // Rollback additions - ignore errors as we're in error recovery
-                        let _ = indexes[rollback_idx].0.add_batch_slice(&rollback_batch);
-                    }
-
-                    return Err(e);
+            if let Err(e) = index.replace_batch_slice(&removing, &added_at(idx)) {
+                // ROLLBACK: A later index failed - undo all previous modifications
+                // This prevents index corruption where indexes point to uncommitted rows.
+                // Each earlier index gets back what the commit took out
+                // and the keys it kept as its additions go, in one change
+                for &rollback_idx in &completed {
+                    let back = held_removals(
+                        removed_at(rollback_idx),
+                        unheld.get(rollback_idx).map_or(&[], Vec::as_slice),
+                        |kept| !kept,
+                    );
+                    // Ignore errors as we're in error recovery
+                    let _ = indexes[rollback_idx]
+                        .0
+                        .replace_batch_slice(&added_at(rollback_idx), &back);
                 }
-                completed_additions.push(idx);
+                return Err(e);
             }
+            completed.push(idx);
         }
 
         let mut undo = self.index_undo.lock();

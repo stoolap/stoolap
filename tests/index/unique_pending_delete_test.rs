@@ -21,7 +21,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use stoolap::test_failpoints::{before_commit_marker, fail_wal_syncs_under, FailpointGuard};
+use stoolap::test_failpoints::{
+    before_commit_marker, before_commit_visible, fail_wal_syncs_under, FailpointGuard,
+};
 use stoolap::{Database, Error};
 
 /// Statements whose commit gives up row 1's key `u = 7`: one row's, by the
@@ -60,24 +62,36 @@ fn holders(db: &Database) -> (Vec<i64>, Vec<i64>) {
     )
 }
 
+/// Where a commit on this thread stops for a hook: before its marker, and
+/// after it, before its change is visible
+type Stop = fn(Box<dyn FnOnce()>);
+
+fn at_marker(hook: Box<dyn FnOnce()>) {
+    before_commit_marker(hook);
+}
+
+fn at_visible(hook: Box<dyn FnOnce()>) {
+    before_commit_visible(hook);
+}
+
 /// What another transaction's INSERT of `(2, 7)` gave, run on its own
-/// thread while the commit on this one waits for its marker; `then` runs
-/// after it, before the marker
+/// thread while the commit on this one waits at `at`; `then` runs after it
 fn insert_beside(
     db: &Database,
+    at: Stop,
     then: impl FnOnce() + 'static,
 ) -> Rc<RefCell<Option<Result<(), Error>>>> {
     let tried = Rc::new(RefCell::new(None));
     let slot = Rc::clone(&tried);
     let other = db.clone();
-    before_commit_marker(move || {
+    at(Box::new(move || {
         let inserted =
             std::thread::spawn(move || other.execute("INSERT INTO q VALUES (2, 7)", ()).map(drop))
                 .join()
                 .unwrap();
         *slot.borrow_mut() = Some(inserted);
         then();
-    });
+    }));
     tried
 }
 
@@ -93,23 +107,30 @@ fn refused(tried: &Rc<RefCell<Option<Result<(), Error>>>>) -> Result<(), String>
     }
 }
 
+/// Held until the row's change is visible: a key free before would let
+/// another commit take it and a view see two rows holding it
 #[test]
-fn a_key_a_deleting_commit_gives_up_is_held_until_its_marker() {
+fn a_key_a_deleting_commit_gives_up_is_held_until_its_change_is_visible() {
     let _guard = FailpointGuard::new();
     let mut wrong = Vec::new();
-    for statement in GIVING_UP {
-        let db = table("memory://unique_pending_delete");
-        let tried = insert_beside(&db, || {});
-        db.execute(statement, ()).unwrap();
-        if let Err(why) = refused(&tried) {
-            wrong.push(format!("{statement}: {why}"));
+    for (stop, at) in [("marker", at_marker as Stop), ("visible", at_visible)] {
+        for statement in GIVING_UP {
+            let db = table("memory://unique_pending_delete");
+            let tried = insert_beside(&db, at, || {});
+            db.execute(statement, ()).unwrap();
+            if let Err(why) = refused(&tried) {
+                wrong.push(format!("{stop}, {statement}: {why}"));
+            }
+            // Decided, the key is free
+            let after = db.execute("INSERT INTO q VALUES (2, 7)", ());
+            if after.is_err() || holders(&db) != (vec![2], vec![2]) {
+                wrong.push(format!(
+                    "{stop}, {statement}: {after:?}, {:?}",
+                    holders(&db)
+                ));
+            }
+            db.close().unwrap();
         }
-        // Decided, the key is free
-        let after = db.execute("INSERT INTO q VALUES (2, 7)", ());
-        if after.is_err() || holders(&db) != (vec![2], vec![2]) {
-            wrong.push(format!("{statement}: {after:?}, {:?}", holders(&db)));
-        }
-        db.close().unwrap();
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
@@ -127,7 +148,7 @@ fn a_commit_failing_on_its_marker_keeps_the_key_its_row_held() {
         let db = table(&dsn);
         // Only this database's WAL fails its sync, once the insert ran
         let own = dir.path().to_path_buf();
-        let tried = insert_beside(&db, move || fail_wal_syncs_under(Some(&own)));
+        let tried = insert_beside(&db, at_marker, move || fail_wal_syncs_under(Some(&own)));
         let failed = db.execute(statement, ());
         fail_wal_syncs_under(None);
         assert!(failed.is_err(), "{statement}: the commit failed");
@@ -219,4 +240,104 @@ fn a_key_a_commit_moves_to_another_row_moves() {
         );
     }
     db.execute("INSERT INTO q VALUES (6, 1)", ()).unwrap();
+}
+
+/// Adds `r(id, u)` with `u` unique and a committed `(2, 5)`: a transaction
+/// that inserts `(1, 5)` into it fails its commit there
+fn failing_table(db: &Database) {
+    for sql in [
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, u INTEGER NOT NULL)",
+        "CREATE UNIQUE INDEX r_u ON r (u)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+}
+
+/// A commit that moves a key to another row and then fails gives it back
+/// to its row
+#[test]
+fn a_key_a_failing_commit_moved_to_another_row_comes_back() {
+    let _guard = FailpointGuard::new();
+    let db = table("memory://unique_pending_move_back");
+    failing_table(&db);
+    let mut tx = db.begin().unwrap();
+    tx.execute("DELETE FROM q WHERE id = 1", ()).unwrap();
+    tx.execute("INSERT INTO q VALUES (4, 7)", ()).unwrap();
+    tx.execute("INSERT INTO r VALUES (1, 5)", ()).unwrap();
+    db.execute("INSERT INTO r VALUES (2, 5)", ()).unwrap();
+    assert!(tx.commit().is_err());
+    assert_eq!(holders(&db), (vec![1], vec![1]));
+    let again = db.execute("INSERT INTO q VALUES (2, 7)", ());
+    assert!(
+        matches!(again, Err(Error::UniqueConstraint { .. })),
+        "{again:?}"
+    );
+}
+
+/// `c(id, a, b)` with `(a, b)` unique, holding `(1, 7, 10)`, `(2, 7, 11)`
+/// and `(3, 8, 1)`, its index's prefix `a` built by a read
+fn composite(dsn: &str) -> Database {
+    let db = Database::open(dsn).unwrap();
+    for sql in [
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL)",
+        "CREATE UNIQUE INDEX c_ab ON c (a, b)",
+        "INSERT INTO c VALUES (1, 7, 10), (2, 7, 11), (3, 8, 1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    assert_eq!(sevens(&db), (vec![1, 2], vec![1, 2]));
+    db
+}
+
+/// The ids with `a = 7`, read by the prefix of `c_ab` and by a scan
+fn sevens(db: &Database) -> (Vec<i64>, Vec<i64>) {
+    let ids = |sql: &str| -> Vec<i64> {
+        db.query(sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect()
+    };
+    let plan: Vec<String> = db
+        .query("EXPLAIN SELECT id FROM c WHERE a = 7", ())
+        .unwrap()
+        .map(|row| row.unwrap().get::<String>(0).unwrap())
+        .collect();
+    assert!(plan.iter().any(|line| line.contains("c_ab")), "{plan:#?}");
+    (
+        ids("SELECT id FROM c WHERE a = 7 ORDER BY id"),
+        ids("SELECT id FROM c WHERE a + 0 = 7 ORDER BY id"),
+    )
+}
+
+/// A row whose composite key moves to another key with the same prefix
+/// stays in the prefix, whether the commit goes through or fails
+#[test]
+fn a_row_whose_composite_key_moves_within_its_prefix_stays_in_the_prefix() {
+    let _guard = FailpointGuard::new();
+    let mut wrong = Vec::new();
+    // One row's commit, and two rows'
+    for statement in [
+        "UPDATE c SET b = 20 WHERE id = 1",
+        "UPDATE c SET b = b + 100 WHERE a = 7",
+    ] {
+        let db = composite("memory://unique_pending_composite");
+        db.execute(statement, ()).unwrap();
+        if sevens(&db) != (vec![1, 2], vec![1, 2]) {
+            wrong.push(format!("committed, {statement}: {:?}", sevens(&db)));
+        }
+        db.close().unwrap();
+
+        let db = composite("memory://unique_pending_composite");
+        failing_table(&db);
+        let mut tx = db.begin().unwrap();
+        tx.execute(statement, ()).unwrap();
+        tx.execute("INSERT INTO r VALUES (1, 5)", ()).unwrap();
+        db.execute("INSERT INTO r VALUES (2, 5)", ()).unwrap();
+        assert!(tx.commit().is_err());
+        if sevens(&db) != (vec![1, 2], vec![1, 2]) {
+            wrong.push(format!("failed, {statement}: {:?}", sevens(&db)));
+        }
+        db.close().unwrap();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

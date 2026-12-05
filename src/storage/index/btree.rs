@@ -91,20 +91,109 @@ impl BTreeIndex {
         }
         self.check_closed()?;
 
+        let removed = Self::removals_by_key(entries);
+        Self::remove_locked(&mut self.sorted_values.write(), &removed);
+        Ok(())
+    }
+
+    /// The entries' keys and rows, sorted by key and id
+    fn removals_by_key<'a>(entries: &'a [(i64, &[Value])]) -> Vec<(&'a Value, i64)> {
         let mut removed: Vec<(&Value, i64)> = entries
             .iter()
             .filter_map(|&(row_id, values)| values.first().map(|value| (value, row_id)))
             .collect();
         removed.sort_unstable_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)));
-        let mut ids: Vec<i64> = Vec::with_capacity(removed.len());
+        removed
+    }
 
-        let mut sorted_values = self.sorted_values.write();
+    fn remove_locked(sorted_values: &mut ValueTree, removed: &[(&Value, i64)]) {
+        let mut ids: Vec<i64> = Vec::with_capacity(removed.len());
         for run in removed.chunk_by(|a, b| a.0 == b.0) {
             ids.clear();
             ids.extend(run.iter().map(|(_, row_id)| *row_id));
             sorted_values.remove_sorted(run[0].0, &ids);
         }
+    }
+
+    /// Refuses the entries if a unique key among them is held by a row
+    /// other than its own that `given_up` does not take out, or is put in
+    /// twice; called under the write lock
+    fn check_added(
+        &self,
+        sorted_values: &ValueTree,
+        entries: &[(i64, &[Value])],
+        given_up: &mut super::GivenUp<'_>,
+    ) -> Result<()> {
+        // For unique indexes: pre-check all entries before modifying
+        if self.unique {
+            for &(row_id, values) in entries {
+                if values.is_empty() {
+                    continue;
+                }
+                let value = &values[0];
+                if value.is_null() {
+                    continue;
+                }
+
+                // Check uniqueness against existing index
+                if let Some(rows) = sorted_values.get(value) {
+                    for existing_row_id in rows.iter() {
+                        if existing_row_id != row_id && !given_up.gives_up(existing_row_id, values)
+                        {
+                            return Err(Error::unique_constraint(
+                                &self.name,
+                                &self.column_name,
+                                vec![value.clone()],
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Check for intra-batch duplicates
+            // Use AHashMap per CLAUDE.md guidelines for Value keys (HashDoS resistance)
+            let mut seen: ahash::AHashMap<&Value, i64> =
+                ahash::AHashMap::with_capacity(entries.len());
+            for &(row_id, values) in entries {
+                if values.is_empty() {
+                    continue;
+                }
+                let value = &values[0];
+                if value.is_null() {
+                    continue;
+                }
+                if let Some(&existing_row_id) = seen.get(value)
+                    && existing_row_id != row_id
+                {
+                    return Err(Error::unique_constraint(
+                        &self.name,
+                        &self.column_name,
+                        vec![value.clone()],
+                    ));
+                }
+                seen.insert(value, row_id);
+            }
+        }
+
         Ok(())
+    }
+
+    /// Puts in the entries [`Self::check_added`] accepted
+    fn insert_locked(sorted_values: &mut ValueTree, entries: &[(i64, &[Value])]) {
+        // An empty index is built from the entries
+        if sorted_values.len() == 0 {
+            let pairs = entries
+                .iter()
+                .filter_map(|&(row_id, values)| Some((values.first()?, row_id)));
+            *sorted_values = ValueTree::from_entries(pairs.collect());
+            return;
+        }
+        // An insert that does not check uniqueness refuses nothing
+        for &(row_id, values) in entries {
+            if let Some(value) = values.first() {
+                let _ = sorted_values.insert(value, row_id, false);
+            }
+        }
     }
 
     /// Creates a new B-tree index
@@ -289,71 +378,8 @@ impl Index for BTreeIndex {
 
         // Acquire the write lock ONCE for entire batch
         let mut sorted_values = self.sorted_values.write();
-
-        // For unique indexes: pre-check all entries before modifying
-        if self.unique {
-            for &(row_id, values) in entries {
-                if values.is_empty() {
-                    continue;
-                }
-                let value = &values[0];
-                if value.is_null() {
-                    continue;
-                }
-
-                // Check uniqueness against existing index
-                if let Some(rows) = sorted_values.get(value) {
-                    for existing_row_id in rows.iter() {
-                        if existing_row_id != row_id {
-                            return Err(Error::unique_constraint(
-                                &self.name,
-                                &self.column_name,
-                                vec![value.clone()],
-                            ));
-                        }
-                    }
-                }
-            }
-
-            // Check for intra-batch duplicates
-            // Use AHashMap per CLAUDE.md guidelines for Value keys (HashDoS resistance)
-            let mut seen: ahash::AHashMap<&Value, i64> =
-                ahash::AHashMap::with_capacity(entries.len());
-            for &(row_id, values) in entries {
-                if values.is_empty() {
-                    continue;
-                }
-                let value = &values[0];
-                if value.is_null() {
-                    continue;
-                }
-                if let Some(&existing_row_id) = seen.get(value)
-                    && existing_row_id != row_id
-                {
-                    return Err(Error::unique_constraint(
-                        &self.name,
-                        &self.column_name,
-                        vec![value.clone()],
-                    ));
-                }
-                seen.insert(value, row_id);
-            }
-        }
-
-        // All checks passed. An empty index is built from the entries
-        if sorted_values.len() == 0 {
-            let pairs = entries
-                .iter()
-                .filter_map(|&(row_id, values)| Some((values.first()?, row_id)));
-            *sorted_values = ValueTree::from_entries(pairs.collect());
-            return Ok(());
-        }
-        // An insert that does not check uniqueness refuses nothing
-        for &(row_id, values) in entries {
-            if let Some(value) = values.first() {
-                let _ = sorted_values.insert(value, row_id, false);
-            }
-        }
+        self.check_added(&sorted_values, entries, &mut super::GivenUp::new(&[]))?;
+        Self::insert_locked(&mut sorted_values, entries);
         Ok(())
     }
 
@@ -362,6 +388,20 @@ impl Index for BTreeIndex {
     /// Performance: O(1) lock acquisitions instead of O(N)
     fn remove_batch_slice(&self, entries: &[(i64, &[Value])]) -> Result<()> {
         self.remove_entries(entries)
+    }
+
+    fn replace_batch_slice(
+        &self,
+        removed: &[(i64, &[Value])],
+        added: &[(i64, &[Value])],
+    ) -> Result<()> {
+        self.check_closed()?;
+        let removals = Self::removals_by_key(removed);
+        let mut sorted_values = self.sorted_values.write();
+        self.check_added(&sorted_values, added, &mut super::GivenUp::new(removed))?;
+        Self::remove_locked(&mut sorted_values, &removals);
+        Self::insert_locked(&mut sorted_values, added);
+        Ok(())
     }
 
     fn column_ids(&self) -> &[i32] {

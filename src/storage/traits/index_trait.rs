@@ -111,6 +111,27 @@ pub trait Index: Send + Sync {
         Ok(())
     }
 
+    /// Takes the entries `removed` out and puts `added` in, or changes
+    /// nothing and gives the error. A unique index refuses a key of
+    /// `added` held by a row other than its own, except where `removed`
+    /// takes that row's key out.
+    ///
+    /// A unique index makes both one change, so no other call sees a key
+    /// passed from one row to another as free. This default takes the
+    /// entries out first and puts them back if the add fails
+    fn replace_batch_slice(
+        &self,
+        removed: &[(i64, &[Value])],
+        added: &[(i64, &[Value])],
+    ) -> Result<()> {
+        self.remove_batch_slice(removed)?;
+        if let Err(e) = self.add_batch_slice(added) {
+            let _ = self.add_batch_slice(removed);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Returns the column IDs for this index
     fn column_ids(&self) -> &[i32];
 
