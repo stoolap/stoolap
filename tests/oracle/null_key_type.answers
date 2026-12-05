@@ -1,0 +1,8 @@
+1	200f41b5d25b4f7d	file: SELECT DISTINCT n FROM t
+1	aa71947d71a0fc9d	file: SELECT n, COUNT(*) FROM t GROUP BY n
+2	08d1bdaca615d7f7	file: SELECT n, k, COUNT(*) FROM t GROUP BY n, k
+1	52708af3dcb28ce6	file: SELECT s, COUNT(*) FROM t GROUP BY s
+1	200f41b5d25b4f7d	memory: SELECT DISTINCT n FROM t
+1	aa71947d71a0fc9d	memory: SELECT n, COUNT(*) FROM t GROUP BY n
+2	08d1bdaca615d7f7	memory: SELECT n, k, COUNT(*) FROM t GROUP BY n, k
+1	52708af3dcb28ce6	memory: SELECT s, COUNT(*) FROM t GROUP BY s
