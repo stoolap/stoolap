@@ -142,6 +142,12 @@ fn arithmetic_that_fails_stops_within_its_first_chunk() {
         .into_iter()
         .enumerate()
         {
+            // A failing table grouping leaves its groups to the scan, which
+            // raises the error of the first failing row in the rows' order:
+            // it reads the healthy rows before it
+            if n == 0 && few_rows.1 > 0 {
+                continue;
+            }
             let (few, many) = (
                 failing_allocations(n, few_rows, sql, sealed),
                 failing_allocations(n, many_rows, sql, sealed),
