@@ -751,7 +751,8 @@ use super::context::{ExecutionContext, SemanticMiss, StatementSnapshot};
 use super::expr_key::ExprKey;
 use super::expression::SubqueryExecutor;
 use super::expression::{
-    CompileContext, ExecuteContext, ExprCompiler, ExprVM, JoinFilter, RowFilter, SharedProgram,
+    CompileContext, CompileError, ExecuteContext, ExprCompiler, ExprVM, JoinFilter, RowFilter,
+    SharedProgram,
 };
 use super::hash_table::{computed_read, JoinHashTable};
 use super::index_optimizer::IN_CANDIDATE_CAP;
@@ -1505,6 +1506,12 @@ fn check_view_reads_now(statement: &Statement) -> Result<()> {
         ),
         _ => Ok(()),
     }
+}
+
+/// Whether `id` is the alias of a SELECT item of `stmt`
+fn select_alias(stmt: &SelectStatement, id: &Identifier) -> bool {
+    (stmt.columns.iter())
+        .any(|item| matches!(item, Expression::Aliased(a) if a.alias.value_lower == id.value_lower))
 }
 
 /// A SELECT item without its aliases
@@ -5371,7 +5378,7 @@ impl Executor {
                             stmt,
                             classification,
                             ctx,
-                            &all_columns,
+                            (&all_columns, blocks.as_deref()),
                             conditioned,
                         );
                         let top = bounds.and_then(|bounds| {
@@ -5390,8 +5397,11 @@ impl Executor {
                                 Ok(rows)
                             };
                             // A key that does not compile leaves the rows to the sort
-                            Self::join_order_programs(prepared, stmt, &all_columns, |p| keep(p))
-                                .ok()
+                            let held = blocks.as_deref();
+                            Self::join_order_programs(prepared, held, stmt, &all_columns, |p| {
+                                keep(p)
+                            })
+                            .ok()
                         });
                         match top {
                             Some(rows) => {
@@ -5492,8 +5502,13 @@ impl Executor {
                             Some(indices)
                         };
                         ctx.charge(DeadlineSite::Sort, final_rows.len())?;
-                        let ordered =
-                            Self::join_order_programs(prepared, stmt, &all_columns, order_of);
+                        let ordered = Self::join_order_programs(
+                            prepared,
+                            blocks.as_deref(),
+                            stmt,
+                            &all_columns,
+                            order_of,
+                        );
                         // A sort runs to its end; a deadline it outlasted fails it after
                         ctx.check_deadline()?;
                         if let Ok(Some(indices)) = ordered {
@@ -8153,35 +8168,74 @@ impl Executor {
 
     /// What `read` makes of the programs of `stmt`'s ORDER BY keys over the
     /// joined rows' `columns`, held by the `prepared` join when there is one;
-    /// Err when a key does not compile
+    /// Err when a key does not compile. A joined side's merged column is not
+    /// among `columns` by its bare name, so over a side's merge the keys are
+    /// bound by `held`'s joined scope instead, as the standard path's names
+    /// are, and a SELECT item naming what that scope does not answer is Err
+    /// too; the programs held, the names are not checked again
     fn join_order_programs<R>(
         prepared: Option<&PreparedJoin>,
+        held: Option<&JoinBlocks>,
         stmt: &SelectStatement,
         columns: &[String],
         read: impl FnOnce(&[SharedProgram]) -> R,
     ) -> Result<R> {
-        let compile = || -> Result<BuiltPrograms> {
-            let compile_ctx = CompileContext::new(columns, global_registry());
-            stmt.order_by
-                .iter()
-                .map(|ob| {
-                    ExprCompiler::new(&compile_ctx)
-                        .compile(&ob.expression)
-                        .map(CompactArc::new)
-                        .map_err(|e| Error::internal(format!("Compile error: {}", e)))
-                })
-                .collect()
+        // No programs when a key's names or a subquery refuse it, which the
+        // same plan and columns decide again on every run; a refusal a
+        // function registered later may lift is not held
+        let compile = || -> Result<Option<BuiltPrograms>> {
+            let registry = global_registry();
+            let scoped = held.filter(|held| held.sides_merge());
+            let compile_ctx = match scoped {
+                Some(_) => CompileContext::bound(registry),
+                None => CompileContext::new(columns, registry),
+            };
+            let unbound = |held: &JoinBlocks| {
+                (stmt.columns.iter()).any(|item| held.bind_joined(item, &|_| false).is_err())
+            };
+            if scoped.is_some_and(unbound) {
+                return Ok(None);
+            }
+            let alias = |id: &Identifier| select_alias(stmt, id);
+            let mut programs = BuiltPrograms::new();
+            for ob in &stmt.order_by {
+                // A subquery runs only in a prepared plan, never here
+                if Self::has_subqueries(&ob.expression) {
+                    return Ok(None);
+                }
+                let Ok(key) =
+                    (scoped.map(|held| held.bind_joined(&ob.expression, &alias))).transpose()
+                else {
+                    return Ok(None);
+                };
+                match ExprCompiler::new(&compile_ctx)
+                    .compile(key.as_ref().unwrap_or(&ob.expression))
+                {
+                    Ok(program) => programs.push(CompactArc::new(program)),
+                    Err(CompileError::ColumnNotFound(_) | CompileError::Ambiguous(_)) => {
+                        return Ok(None)
+                    }
+                    // A function registered later may compile on the next run
+                    Err(e) => return Err(Error::internal(format!("Compile error: {}", e))),
+                }
+            }
+            Ok(Some(programs))
         };
+        let refused = || Error::internal("ORDER BY keys the join does not compile");
         match prepared {
-            Some(prepared) => prepared.programs(
-                |held| matches!(held, JoinProgramKey::OrderKeys { columns: held } if held == columns),
-                || JoinProgramKey::OrderKeys {
-                    columns: columns.to_vec(),
-                },
-                compile,
-                read,
-            ),
-            None => compile().map(|programs| read(&programs)),
+            // Keys the names refuse are held as no programs, so a run again
+            // leaves the rows to the sort unasked
+            Some(prepared) => prepared
+                .programs(
+                    |held| matches!(held, JoinProgramKey::OrderKeys { columns: held } if held == columns),
+                    || JoinProgramKey::OrderKeys {
+                        columns: columns.to_vec(),
+                    },
+                    || compile().map(Option::unwrap_or_default),
+                    |programs| (!programs.is_empty()).then(|| read(programs)),
+                )?
+                .ok_or_else(refused),
+            None => compile()?.map(|programs| read(&programs)).ok_or_else(refused),
         }
     }
 
@@ -8200,7 +8254,7 @@ impl Executor {
         stmt: &SelectStatement,
         classification: &QueryClassification,
         ctx: &ExecutionContext,
-        columns: &[String],
+        (columns, held): (&[String], Option<&JoinBlocks>),
         conditioned: bool,
     ) -> Option<(usize, usize)> {
         if !Self::join_sorts_rows(stmt, classification) {
@@ -8222,6 +8276,11 @@ impl Executor {
         let registry = global_registry();
         if keys().any(|key| expression_volatility(key, registry) == Volatility::PerCall) {
             return None;
+        }
+        // Over a side's merge the keys' programs are bound by the joined
+        // scope, which checks the items' and keys' names once, with them
+        if held.is_some_and(JoinBlocks::sides_merge) {
+            return Some(bounds);
         }
         let names = CompileContext::new(columns, registry);
         let mut every = stmt.columns.iter().chain(keys());

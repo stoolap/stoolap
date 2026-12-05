@@ -3334,7 +3334,25 @@ pub(crate) fn indexes_published() {
 }
 
 thread_local! {
-    static TXN_STORE_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static RAW_PUBLICATION_MADE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next publication outside a
+/// transaction's commit has made its rows visible and has not yet parked
+/// its records
+pub fn after_raw_publication_made(hook: impl FnOnce() + 'static) {
+    RAW_PUBLICATION_MADE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn raw_publication_made() {
+    let hook = RAW_PUBLICATION_MADE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    static TXN_STORE_PUBLISHED_HOOK:RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next table open has published a new
