@@ -595,15 +595,10 @@ impl MVCCTable {
     /// this transaction published rows here before its commit: the fill
     /// would leave them out, and the index would miss them once it commits
     fn hold_commits_for_index(&self) -> Result<IndexBuildHold<'_>> {
-        if (self.txn_versions.as_ref()).is_some_and(|store| store.read().published_early()) {
-            return Err(Error::NotSupported(
-                "an index on a table this transaction published rows to before its commit"
-                    .to_string(),
-            ));
-        }
         use crate::common::time_compat::Instant;
         let deadline = Instant::now() + std::time::Duration::from_secs(2);
-        self.version_store
+        let hold = self
+            .version_store
             .hold_commits_for_index(deadline)
             .ok_or_else(|| {
                 Error::write_conflict(
@@ -612,7 +607,14 @@ impl MVCCTable {
                     None,
                     "the table kept committing while an index waited for it",
                 )
-            })
+            })?;
+        if self.version_store.published_early_by(self.txn_id) {
+            return Err(Error::NotSupported(
+                "an index on a table this transaction published rows to before its commit"
+                    .to_string(),
+            ));
+        }
+        Ok(hold)
     }
 
     /// Admits this handle to the transaction's rows it shares with earlier

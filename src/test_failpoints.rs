@@ -3344,6 +3344,16 @@ pub fn after_raw_publication_made(hook: impl FnOnce() + 'static) {
     RAW_PUBLICATION_MADE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
+/// Run once on this thread when a publication outside a commit finds an
+/// index build holding its table, before it waits for it
+pub fn on_raw_publication_waiting(hook: impl FnOnce() + 'static) {
+    RAW_PUBLICATION_WAITING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn raw_publication_waiting() {
+    run_hook(&RAW_PUBLICATION_WAITING_HOOK);
+}
+
 pub(crate) fn raw_publication_made() {
     let hook = RAW_PUBLICATION_MADE_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
@@ -3640,6 +3650,7 @@ thread_local! {
     static INDEX_SEALED_KEYS_HOOK: HookSlot = RefCell::new(None);
     static INDEX_FILLED_HOOK: HookSlot = RefCell::new(None);
     static INDEX_SEALED_FILL_HOOK: HookSlot = RefCell::new(None);
+    static RAW_PUBLICATION_WAITING_HOOK: HookSlot = RefCell::new(None);
     static INDEX_BUILD_WAITING_HOOK: HookSlot = RefCell::new(None);
     static COMMIT_WAITING_FOR_INDEX_HOOK: HookSlot = RefCell::new(None);
     static SEAL_GENERATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -4879,6 +4890,7 @@ pub fn reset_all() {
     INDEX_SEALED_KEYS_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_FILLED_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_SEALED_FILL_HOOK.with(|slot| *slot.borrow_mut() = None);
+    RAW_PUBLICATION_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_BUILD_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_WAITING_FOR_INDEX_HOOK.with(|slot| *slot.borrow_mut() = None);
     SEAL_GENERATION_HOOK.with(|slot| *slot.borrow_mut() = None);

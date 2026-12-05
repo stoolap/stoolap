@@ -17,7 +17,7 @@
 //! table and on sealed ones, made by SQL or through a table handle
 
 use stoolap::core::{Error, IsolationLevel, Value};
-use stoolap::storage::traits::Engine;
+use stoolap::storage::traits::{Engine, Table};
 use stoolap::Database;
 
 #[derive(Clone, Copy, Debug)]
@@ -289,31 +289,56 @@ fn an_hnsw_index_with_options_made_in_a_snapshot_transaction_holds_rows_committe
 /// the committed rows, the index would miss them once it commits
 #[test]
 fn a_transaction_that_published_rows_early_builds_no_index_on_their_table() {
+    // Through the raw handle that published, and through the transaction's
+    // own handle of the table
+    for through_raw in [true, false] {
+        let name = format!("published_early_{through_raw}");
+        let db = table(Kind::Memory, std::path::Path::new(""), &name);
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut raw = raw_handle(&db, txn.id());
+        raw.insert(row(2, 7)).unwrap();
+        (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+        let created = match through_raw {
+            true => raw.create_index("uq", &["u"], true),
+            false => txn.get_table("q").unwrap().create_index("uq", &["u"], true),
+        };
+        assert!(
+            matches!(created, Err(Error::NotSupported(_))),
+            "{through_raw}: {created:?}"
+        );
+        drop(raw);
+        txn.commit().unwrap();
+        assert_eq!(count(&db, 7), 2, "{through_raw}");
+        let again = db.execute("CREATE UNIQUE INDEX uq ON q(u)", ());
+        assert!(is_unique_error(&again), "{through_raw}: {again:?}");
+    }
+}
+
+/// A raw commit refused before it published anything leaves nothing an
+/// index would miss: the transaction still builds one
+#[test]
+fn a_transaction_whose_early_publication_was_refused_still_builds_an_index() {
+    let db = table(Kind::Memory, std::path::Path::new(""), "refused_early");
+    let txn = db.engine().begin_transaction().unwrap();
+    let mut raw = raw_handle(&db, txn.id());
+    raw.insert(row(2, 7)).unwrap();
+    db.execute("CREATE UNIQUE INDEX uq ON q(u)", ()).unwrap();
+    let published = raw.txn_versions().unwrap().write_store().commit();
+    assert!(is_unique_error(&published), "{published:?}");
+    raw.create_index("ix", &["u", "id"], false).unwrap();
+}
+
+/// A raw table handle of transaction `txn_id` on `q`, which publishes its
+/// rows to the table before the transaction commits
+fn raw_handle(db: &Database, txn_id: i64) -> stoolap::storage::mvcc::MVCCTable {
     use stoolap::storage::mvcc::version_store::TransactionVersionStore;
-    use stoolap::storage::mvcc::MVCCTable;
-    use stoolap::storage::traits::Table;
-    let db = table(Kind::Memory, std::path::Path::new(""), "published_early");
-    let mut txn = db.engine().begin_transaction().unwrap();
     let store = db.engine().get_version_store("q").unwrap();
-    let local = TransactionVersionStore::new(std::sync::Arc::clone(&store), txn.id());
-    let mut handle = MVCCTable::new(txn.id(), store, local);
-    handle
-        .insert(stoolap::core::Row::from(vec![
-            Value::Integer(2),
-            Value::Integer(7),
-        ]))
-        .unwrap();
-    (handle.txn_versions().unwrap().write_store().commit()).unwrap();
-    let created = handle.create_index("uq", &["u"], true);
-    assert!(
-        matches!(created, Err(Error::NotSupported(_))),
-        "{created:?}"
-    );
-    drop(handle);
-    txn.commit().unwrap();
-    assert_eq!(count(&db, 7), 2);
-    let again = db.execute("CREATE UNIQUE INDEX uq ON q(u)", ());
-    assert!(is_unique_error(&again), "{again:?}");
+    let local = TransactionVersionStore::new(std::sync::Arc::clone(&store), txn_id);
+    stoolap::storage::mvcc::MVCCTable::new(txn_id, store, local)
+}
+
+fn row(id: i64, u: i64) -> stoolap::core::Row {
+    stoolap::core::Row::from(vec![Value::Integer(id), Value::Integer(u)])
 }
 
 #[cfg(feature = "test-failpoints")]
@@ -323,7 +348,8 @@ mod windows {
     use std::time::Duration;
     use stoolap::test_failpoints::{
         after_side_files_compared, on_commit_waiting_for_index, on_ddl_guard_waiting,
-        on_index_filled, on_index_sealed_fill, on_index_sealed_keys_read, FailpointGuard,
+        on_index_filled, on_index_sealed_fill, on_index_sealed_keys_read,
+        on_raw_publication_waiting, FailpointGuard,
     };
 
     enum Commit {
@@ -410,6 +436,10 @@ mod windows {
         on_index_sealed_fill(hook);
     }
 
+    fn raw_waits(hook: Box<dyn FnOnce()>) {
+        on_raw_publication_waiting(hook);
+    }
+
     #[test]
     fn a_commit_reaching_a_table_while_a_unique_index_is_filled_waits_and_is_judged_by_it() {
         for kind in KINDS {
@@ -445,6 +475,31 @@ mod windows {
             assert!(waited, "{kind:?}");
             assert_eq!(indexed(&db, 9), vec![2], "{kind:?}");
         }
+    }
+
+    /// A raw publication of the building transaction that begins once the
+    /// build looked for one waits for the index, and the index finds it
+    #[test]
+    fn a_raw_publication_reaching_a_table_while_its_transaction_fills_an_index_waits() {
+        let _guard = FailpointGuard::new();
+        let db = table(Kind::Memory, std::path::Path::new(""), "raw_window");
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let (writer, txn_id) = (db.clone(), txn.id());
+        let publish = move || {
+            let mut raw = raw_handle(&writer, txn_id);
+            raw.insert(row(2, 9))?;
+            raw.txn_versions().unwrap().write_store().commit()
+        };
+        let table = txn.get_table("q").unwrap();
+        let (built, waited, published) = in_window(filled, raw_waits, publish, || {
+            table.create_index("ix", &["u"], false)
+        });
+        built.unwrap();
+        published.unwrap();
+        assert!(waited);
+        drop(table);
+        txn.commit().unwrap();
+        assert_eq!(indexed(&db, 9), vec![2]);
     }
 
     #[test]

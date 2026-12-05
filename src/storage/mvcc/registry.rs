@@ -34,7 +34,7 @@ use super::commit_log::{
 };
 use crate::common::I64Map;
 use crate::core::{Error, IsolationLevel};
-use crate::storage::mvcc::version_store::{CommitOf, ParkedPublication};
+use crate::storage::mvcc::version_store::{CommitOf, ParkedPublication, VersionStore};
 use crate::storage::VisibilityChecker;
 
 /// Invalid transaction ID returned when registry is not accepting new transactions.
@@ -2094,6 +2094,15 @@ impl VisibilityChecker for TransactionRegistry {
             TransactionRegistry::settle_parked(list, rolled_back);
         }
         Ok(())
+    }
+
+    /// Asked under the lock places are taken and filled in, so a place
+    /// taken before the ask is found, filled or not
+    fn published_early(&self, txn_id: i64, store: &VersionStore) -> bool {
+        let txns = self.transactions.lock();
+        txns.parked.get(txn_id).is_some_and(|list| {
+            (list.places.iter()).any(|place| place.as_ref().is_none_or(|p| p.changed(store)))
+        })
     }
 
     /// When the log does not reach `time`, the point that sees what no

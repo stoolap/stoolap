@@ -1021,6 +1021,12 @@ pub trait VisibilityChecker: Send + Sync {
         Err(parked)
     }
 
+    /// Whether `txn_id` parked a publication that changed `store`, or
+    /// holds a place not yet filled
+    fn published_early(&self, _txn_id: i64, _store: &VersionStore) -> bool {
+        false
+    }
+
     /// The point a retention pass takes for `time` (nanoseconds): a version
     /// it sees is older than the retention. None: no history is kept for
     /// AS OF, so every version is older
@@ -2025,6 +2031,12 @@ impl ParkedPublication {
         for entry in self.applied.iter().rev() {
             self.store.unpublish_version(entry, self.txn_id);
         }
+    }
+
+    /// Whether this publication left versions or index updates in `store`
+    pub(crate) fn changed(&self, store: &VersionStore) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.store), store)
+            && !(self.applied.is_empty() && self.index_undo.is_empty() && self.removals.is_none())
     }
 
     /// The published removals end: after an undo the keys are back, after
@@ -5108,6 +5120,29 @@ impl VersionStore {
         }
         let hold = IndexBuildHold(self);
         self.wait_until_quiet(deadline).then_some(hold)
+    }
+
+    /// Waits while an index build holds the table: a publication outside
+    /// a commit counts in no commit the build waits for, so it waits here
+    /// once its place is taken; see [`Self::published_early_by`]
+    fn wait_for_index_build(&self) {
+        if self.index_build.load(Ordering::SeqCst) {
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::raw_publication_waiting();
+            // Single-threaded: no build runs beside a publication
+            #[cfg(not(target_arch = "wasm32"))]
+            while self.index_build.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
+    }
+
+    /// Whether `txn_id` published rows here outside its commit, or is
+    /// publishing them: asked by a build that holds the table, as an index
+    /// filled from the committed rows would miss them once it commits
+    pub(crate) fn published_early_by(&self, txn_id: i64) -> bool {
+        (self.visibility_checker.as_ref())
+            .is_some_and(|checker| checker.published_early(txn_id, self))
     }
 
     /// Admits a GC pass until the guard goes; None once a column change
@@ -8817,9 +8852,6 @@ pub struct TransactionVersionStore {
     tracking: Option<Box<KeyTracking>>,
     /// Whether the parent store counts this transaction among its inserters
     inserting: AtomicBool,
-    /// Rows were published outside the transaction's commit, and stay in
-    /// the shared store uncommitted until it ends
-    published_early: bool,
     /// The rows by the keys indexed reads asked for, once they hold enough
     local_indexes: Mutex<Option<Box<LocalIndexes>>>,
 }
@@ -9144,15 +9176,8 @@ impl TransactionVersionStore {
             writing: None,
             tracking: None,
             inserting: AtomicBool::new(false),
-            published_early: false,
             local_indexes: Mutex::new(None),
         }
-    }
-
-    /// Whether rows were published outside the transaction's commit: an
-    /// index filled from the committed rows would leave them out
-    pub(crate) fn published_early(&self) -> bool {
-        self.published_early
     }
 
     /// The rows the transaction holds
@@ -10433,12 +10458,15 @@ impl TransactionVersionStore {
     }
 
     /// [`Self::commit`] of a store without a sequence: the records park in
-    /// the place taken before the rows became visible
+    /// the place taken before the rows became visible. The place is taken
+    /// before an index build is looked for, and a build looks for places
+    /// once it holds the table, so one of them sees the other: a build of
+    /// the transaction's own is refused, or this publication waits for it
     #[cold]
     fn publish_outside_commit(&mut self) -> Result<(), Error> {
         let place = (self.parent_store.visibility_checker.as_ref())
             .and_then(|checker| checker.reserve_publication(self.txn_id));
-        self.published_early = true;
+        self.parent_store.wait_for_index_build();
         let published = self.publish();
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::raw_publication_made();

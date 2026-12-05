@@ -232,7 +232,7 @@ Under the hood, Stoolap's schema management is implemented with the following co
 - Table metadata is stored in a structured format that tracks column definitions, constraints, and indexes
 - Schema changes are performed atomically, ensuring consistency
 - The parser and executor collaborate to implement DDL operations
-- Reads never wait for `CREATE INDEX`. Commits that write the table wait while the new index is filled from the table's rows in memory (every row of an in-memory database, the rows not yet written to disk otherwise), so the index holds every committed row and judges every later commit. A `UNIQUE` index reads the rows already on disk before that, with commits running
+- Reads never wait for `CREATE INDEX`. Commits that write the table wait while the new index is filled from the table's rows in memory (every row of an in-memory database, the rows not yet written to disk otherwise), so the index holds every committed row and judges every later commit. A `UNIQUE` index reads the keys of the rows already on disk before that, with commits running. An HNSW index also takes the vectors of the rows on disk while commits wait, so on a table with rows on disk, commits wait while its whole graph is built
 
 ## Best Practices
 
