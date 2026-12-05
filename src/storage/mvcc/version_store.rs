@@ -1932,25 +1932,8 @@ impl PublishHold {
         }
     }
 
-    /// The commit's marker is written: the unique keys its rows gave up,
-    /// kept in their indexes while it could fail, go now
-    #[inline]
-    pub fn settle_kept_keys(&self) {
-        let keeping = |guard: &PublishGuard| guard.store.keeping_keys.load(Ordering::Acquire) != 0;
-        if self.guards.iter().any(keeping) {
-            self.settle_kept_keys_held();
-        }
-    }
-
-    #[cold]
-    fn settle_kept_keys_held(&self) {
-        for store in &self.stores {
-            store.read().settle_kept_keys();
-        }
-    }
-
-    /// The commit is visible: nothing of it will be taken back, so what
-    /// each store kept for the undo goes
+    /// The commit is visible: nothing of it will be taken back, so the
+    /// unique keys its rows gave up and what each store kept for the undo go
     pub fn release_publication(&self) {
         for store in &self.stores {
             store.read().release_applied();
@@ -2141,11 +2124,15 @@ fn settle_kept_entries(undo: &[IndexUndo]) {
                 removed: Some(removed),
                 unheld,
             } if unheld.iter().any(|&(_, kept)| kept) => {
-                let gone: Vec<(i64, &[Value])> = (unheld.iter())
-                    .filter(|&&(_, kept)| kept)
-                    .flat_map(|(run, _)| run.clone())
-                    .map(|at| (removed[at].0, removed[at].1.as_slice()))
-                    .collect();
+                let kept_runs = || unheld.iter().filter(|&&(_, kept)| kept);
+                let mut gone: Vec<(i64, &[Value])> =
+                    Vec::with_capacity(kept_runs().map(|(run, _)| run.len()).sum());
+                for (run, _) in kept_runs() {
+                    gone.extend(
+                        (removed[run.clone()].iter())
+                            .map(|(row_id, values)| (*row_id, values.as_slice())),
+                    );
+                }
                 if index.column_ids().len() > 1 && !added.is_empty() {
                     let rows: crate::common::I64Set =
                         gone.iter().map(|&(row_id, _)| row_id).collect();
@@ -2450,9 +2437,6 @@ pub struct VersionStore {
     upsert_mutex: Arc<parking_lot::Mutex<()>>,
     /// Commits between their index updates and their versions being visible
     publishing: AtomicUsize,
-    /// Commits holding in a unique index keys their rows gave up, until
-    /// their marker or their undo: a commit with none passes them unlocked
-    keeping_keys: AtomicUsize,
     /// Raised while an index is filled and added: a commit that would begin
     /// publishing waits for it to fall; see `hold_commits_for_index`
     index_build: AtomicBool,
@@ -2678,7 +2662,6 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             publishing: AtomicUsize::new(0),
-            keeping_keys: AtomicUsize::new(0),
             index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
             newest_commit_seq: AtomicI64::new(0),
@@ -2730,7 +2713,6 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             publishing: AtomicUsize::new(0),
-            keeping_keys: AtomicUsize::new(0),
             index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
             newest_commit_seq: AtomicI64::new(0),
@@ -9802,14 +9784,15 @@ impl TransactionVersionStore {
     /// the store describes the rows that stayed visible
     /// Lets go of what the commit kept for its undo, once it is visible
     pub fn release_applied(&self) {
+        self.settle_kept_keys();
         drop(std::mem::take(&mut *self.applied.lock()));
         self.end_removals();
         self.index_undo.lock().clear();
     }
 
     /// Takes out the unique keys the commit left in their indexes, once
-    /// its marker is written and nothing of it will be taken back
-    pub fn settle_kept_keys(&self) {
+    /// its change is visible and nothing of it will be taken back
+    fn settle_kept_keys(&self) {
         if self.end_kept_keys() {
             settle_kept_entries(&self.index_undo.lock());
         }
@@ -9818,24 +9801,12 @@ impl TransactionVersionStore {
     /// Notes that the commit keeps given-up keys in `index_undo`
     fn keep_keys(&self) {
         // Only the committing thread writes the note
-        if !self.keeps_keys.load(Ordering::Relaxed) {
-            self.keeps_keys.store(true, Ordering::Relaxed);
-            self.parent_store
-                .keeping_keys
-                .fetch_add(1, Ordering::Release);
-        }
+        self.keeps_keys.store(true, Ordering::Relaxed);
     }
 
     /// Ends the note of [`Self::keep_keys`]; whether there was one
     fn end_kept_keys(&self) -> bool {
-        let kept = self.keeps_keys.load(Ordering::Relaxed);
-        if kept {
-            self.keeps_keys.store(false, Ordering::Relaxed);
-            self.parent_store
-                .keeping_keys
-                .fetch_sub(1, Ordering::Release);
-        }
-        kept
+        self.keeps_keys.swap(false, Ordering::Relaxed)
     }
 
     /// The sequence the commit of this transaction publishes under, given
@@ -11065,6 +11036,15 @@ impl TransactionVersionStore {
                             .collect()
                     });
                 let never_held = unheld.get(idx).map_or(&[][..], Vec::as_slice);
+                if taken.is_none() && never_held.is_empty() {
+                    // Every key the rows give up is kept
+                    if unheld.is_empty() {
+                        unheld.resize_with(num_indexes, Vec::new);
+                    }
+                    unheld[idx] = vec![(0..removed.len(), true)];
+                    keeps_any = true;
+                    continue;
+                }
                 let mut never_held_at = never_held.iter().peekable();
                 // The runs never held and, marked, those kept, in order
                 let mut runs = UntakenRuns::new();
