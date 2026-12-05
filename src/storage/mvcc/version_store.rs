@@ -43,7 +43,7 @@ use crate::common::{
 use crate::common::{KeyMap, KeySet};
 use crate::core::types::DataType;
 use crate::core::{Error, Row, RowVec, Schema, SumAccumulator, Value, NULL_VALUE};
-use crate::executor::expression::{ArgumentProgram, ExpressionBatch};
+use crate::executor::expression::{ArgumentProgram, ArgumentRun, ExpressionBatch};
 use crate::functions::aggregate::{
     CallTemplate, ColumnsKey, CompiledAggregate, GroupKey, GroupedAggregates,
 };
@@ -521,11 +521,38 @@ impl AggregateOp {
 }
 
 /// One key of a grouped aggregation: the column at `column`, truncated to
-/// `bucket` when it has one
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `bucket` when it has one, or the value `program` computes from it
+#[derive(Clone, Debug)]
 pub struct GroupBy {
     pub column: usize,
     pub bucket: Option<TimeBucket>,
+    pub program: Option<std::sync::Arc<ArgumentProgram>>,
+    /// The type of the first NULL `program` gave in this read
+    pub nulls: NullType,
+}
+
+/// The type of the first NULL a computed key gave in one read, which every
+/// later NULL of the key must have: NULLs of two types are one group, which
+/// shows the one the statement reads first. A copy has seen none
+#[derive(Debug, Default)]
+pub struct NullType(std::sync::atomic::AtomicU8);
+
+impl Clone for NullType {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl NullType {
+    /// Whether a NULL of `of` is the first this read saw, or of its type
+    fn takes(&self, of: DataType) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let of = of.as_u8() + 1;
+        match self.0.compare_exchange(0, of, Relaxed, Relaxed) {
+            Ok(_) => true,
+            Err(seen) => seen == of,
+        }
+    }
 }
 
 impl GroupBy {
@@ -534,7 +561,45 @@ impl GroupBy {
         Self {
             column,
             bucket: None,
+            program: None,
+            nulls: NullType::default(),
         }
+    }
+
+    /// Whether the key is its column's value as it stands
+    pub fn is_plain(&self) -> bool {
+        self.bucket.is_none() && self.program.is_none()
+    }
+
+    /// The key a row whose column holds `value` falls in, a bucket's or a
+    /// program's; None when the bucket rejects the value or `computed`
+    /// does not take the program's
+    pub fn key_of(&self, value: &Value, run: &mut ArgumentRun) -> Option<Value> {
+        match (&self.bucket, &self.program) {
+            (Some(bucket), _) => Self::bucketed(*bucket, value),
+            (None, Some(program)) => self.computed(program, value, run),
+            (None, None) => Some(value.clone()),
+        }
+    }
+
+    /// The value `program`, the key's, computes from `value`; None when it
+    /// fails, or gives a value that may equal another it differs from, as
+    /// 0.0 and -0.0, 2 and 2.0, or NULLs of two types do: which one a group
+    /// shows is the first the statement reads, an order only its own read
+    /// keeps
+    pub fn computed(
+        &self,
+        program: &ArgumentProgram,
+        value: &Value,
+        run: &mut ArgumentRun,
+    ) -> Option<Value> {
+        let value = run.evaluate_cells(program, std::iter::once(value)).ok()?;
+        let taken = match &value {
+            Value::Integer(_) | Value::Text(_) | Value::Timestamp(_) | Value::Boolean(_) => true,
+            Value::Null(of) => self.nulls.takes(*of),
+            _ => false,
+        };
+        taken.then_some(value)
     }
 
     /// The key a row whose column holds `value` falls in: a bucket reads a
@@ -549,8 +614,8 @@ impl GroupBy {
     }
 }
 
-/// The key `keys` give a row read in place: a bucketed key reads its value
-/// from `bucketed`, a plain one from the row
+/// The key `keys` give a row read in place: a bucketed or computed key reads
+/// its value from `bucketed`, a plain one from the row
 struct RowKey<'a> {
     row: &'a [Value],
     keys: &'a [GroupBy],
@@ -564,9 +629,9 @@ impl GroupKey for RowKey<'_> {
     }
     #[inline(always)]
     fn at(&self, i: usize) -> &Value {
-        match self.keys[i].bucket {
-            Some(_) => &self.bucketed[i],
-            None => self.row.get(self.keys[i].column).unwrap_or(&ABSENT),
+        match self.keys[i].is_plain() {
+            false => &self.bucketed[i],
+            true => self.row.get(self.keys[i].column).unwrap_or(&ABSENT),
         }
     }
 }
@@ -582,11 +647,12 @@ pub fn grouped_aggregates(keys: &[GroupBy], aggregates: &[AggregateCall]) -> Gro
 /// What a column past a row's end reads
 static ABSENT: Value = NULL_VALUE;
 
-/// The columns of `keys` when none is bucketed, which `aggregate_row` reads
-/// in place; None when one is, for `aggregate_bucketed_row`
+/// The columns of `keys` when each is plain, which `aggregate_row` reads
+/// in place; None when one is bucketed or computed, for
+/// `aggregate_bucketed_row`
 pub fn plain_columns(keys: &[GroupBy]) -> Option<smallvec::SmallVec<[usize; 4]>> {
     keys.iter()
-        .map(|key| key.bucket.is_none().then_some(key.column))
+        .map(|key| key.is_plain().then_some(key.column))
         .collect()
 }
 
@@ -720,28 +786,29 @@ pub fn aggregate_row<C: RowCalls + ?Sized>(
     }
 }
 
-/// `aggregate_row` for keys of which some are bucketed, their values held
-/// in `bucketed`, which the rows of one aggregation share; false for a row
-/// whose bucket rejects its value
+/// `aggregate_row` for keys of which some are bucketed or computed, their
+/// values held in `bucketed`, which the rows of one aggregation share with
+/// the run of the programs; false for a row whose bucket rejects its value
+/// or whose program fails
 #[inline(always)]
 pub fn aggregate_bucketed_row<C: RowCalls + ?Sized>(
     groups: &mut GroupedAggregates,
     keys: &[GroupBy],
     aggregates: &mut C,
     row: &[Value],
-    bucketed: &mut Vec<Value>,
+    (bucketed, run): (&mut Vec<Value>, &mut ArgumentRun),
 ) -> bool {
     bucketed.clear();
     for key in keys {
-        bucketed.push(match key.bucket {
-            Some(bucket) => {
+        bucketed.push(match key.is_plain() {
+            false => {
                 let value = row.get(key.column).unwrap_or(&ABSENT);
-                match GroupBy::bucketed(bucket, value) {
+                match key.key_of(value, run) {
                     Some(value) => value,
                     None => return false,
                 }
             }
-            None => Value::null_unknown(),
+            true => Value::null_unknown(),
         });
     }
     let key = RowKey {
@@ -8187,10 +8254,12 @@ impl VersionStore {
             }
             None => {
                 let mut bucketed = Vec::with_capacity(keys.len());
+                let mut run = ArgumentRun::default();
                 let visit = |row: &[Value]| {
-                    *rejected |=
-                        !aggregate_bucketed_row(&mut groups, keys, aggregates, row, &mut bucketed);
-                    !aggregates.failed(&groups)
+                    let key = (&mut bucketed, &mut run);
+                    *rejected |= !aggregate_bucketed_row(&mut groups, keys, aggregates, row, key);
+                    // A rejected key declines the run: the rows after it are not read
+                    !*rejected && !aggregates.failed(&groups)
                 };
                 self.visit_live_heads(checker, reader, visit, deadline)
             }

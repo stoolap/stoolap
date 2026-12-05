@@ -243,11 +243,8 @@ impl PushdownRule for ComputedComparisonRule {
         let Some(program) = program else {
             return PushdownResult::NotApplicable;
         };
-        let params = ctx
-            .exec_ctx
-            .map(|c| c.params().to_vec())
-            .unwrap_or_default();
-        let program = Program::bound(program, &params);
+        let params = ctx.exec_ctx.map(|c| c.params_arc());
+        let program = Program::bound(program, params.map_or(&[][..], |p| p));
         let names = (columns.iter())
             .map(|&at| SmartString::from(names[at].as_str()))
             .collect();

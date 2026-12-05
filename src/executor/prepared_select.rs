@@ -14141,9 +14141,16 @@ impl Executor {
         let windows = (prepared.windowed, prepared.windows);
         let blocks = prepared.blocks.then_some(runner as &dyn SubqueryExecutor);
         let widen = prepared.where_.widen;
+        // A WHERE value that failed in this run is the rows' to raise, as
+        // the scan does, which no table read pushes down
+        let table_reads = !widen && runner.slot_failures().is_empty();
         if QueryClassification::groups(stmt) || windows.0 {
             let columns = read_names(table.schema(), widen);
-            if let Some(read) = prepared.read.and_then(Read::grouped).filter(|_| !widen) {
+            if let Some(read) = prepared
+                .read
+                .and_then(Read::grouped)
+                .filter(|_| table_reads)
+            {
                 let run = (ctx, blocks, prepared.calls, &prepared.where_.held);
                 if let Some(result) =
                     self.grouped_aggregate(table, stmt, aggregations, read, run, &columns)?
@@ -14156,7 +14163,10 @@ impl Executor {
                 self.grouped_answer(windows, stmt, calls, ctx, input, &columns)
             });
         }
-        let source = prepared.read.and_then(Read::aggregated).filter(|_| !widen);
+        let source = prepared
+            .read
+            .and_then(Read::aggregated)
+            .filter(|_| table_reads);
         let source = source.unwrap_or(GlobalSource::Scan);
         let pushed = match source {
             GlobalSource::StorageFiltered => {

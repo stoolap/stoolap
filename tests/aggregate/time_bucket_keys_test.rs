@@ -198,9 +198,18 @@ fn render(value: &Value) -> String {
 /// The column names and the rows in the order given, or the error, and
 /// the paths that answered
 fn run(db: &Database, sql: &str) -> (Result<Vec<String>, String>, Vec<&'static str>) {
+    run_with(db, sql, ())
+}
+
+/// `run` with `params`
+fn run_with(
+    db: &Database,
+    sql: &str,
+    params: impl stoolap::Params,
+) -> (Result<Vec<String>, String>, Vec<&'static str>) {
     reset_aggregate_paths();
     let answer = db
-        .query(sql, ())
+        .query(sql, params)
         .map_err(|e| e.to_string())
         .and_then(|rows| {
             let mut out = vec![format!("columns: {}", rows.columns().join("|"))];
@@ -288,21 +297,20 @@ fn a_bucket_the_table_cannot_read_is_grouped_by_hash() {
     let declined = [
         // A unit the call rejects errs as the call does
         "SELECT DATE_TRUNC('fortnight', ts), COUNT(*) FROM r GROUP BY 1",
-        // A text column, an expression and a qualified column
+        // A text column holding no date errs as the call does, and a
+        // qualified column
         "SELECT DATE_TRUNC('day', d), COUNT(*) FROM r GROUP BY 1",
-        "SELECT TIME_TRUNC('1h', ts), COUNT(*) FROM r GROUP BY TIME_TRUNC('1h', COALESCE(ts, ts))",
         "SELECT DATE_TRUNC('day', r.ts), COUNT(*) FROM r GROUP BY DATE_TRUNC('day', r.ts)",
         // A HAVING naming the column outside its bucket
         "SELECT DATE_TRUNC('day', ts), COUNT(*) FROM r GROUP BY DATE_TRUNC('day', ts) \
          HAVING MAX(ts) > ts",
-        // Another function of the column
-        "SELECT EXTRACT(YEAR FROM ts), COUNT(*) FROM r GROUP BY EXTRACT(YEAR FROM ts)",
     ];
     for sql in declined {
         let (_, taken) = run(&db, sql);
         assert!(!taken.contains(&"storage_grouped"), "{sql}: took {taken:?}");
     }
-    // A unit given as a parameter
+    // A unit given as a parameter is a computed key, which each run binds,
+    // as its literal twin's unit groups in the table
     reset_aggregate_paths();
     let rows = db
         .query(
@@ -312,5 +320,135 @@ fn a_bucket_the_table_cannot_read_is_grouped_by_hash() {
         .unwrap()
         .count();
     assert_eq!(rows, 4);
-    assert!(!aggregate_paths_taken().contains(&"storage_grouped"));
+    assert_eq!(aggregate_paths_taken(), ["storage_grouped"]);
+}
+
+#[test]
+fn a_bucket_of_a_text_column_groups_as_its_parameter_twin() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, d TEXT)",
+        "INSERT INTO s VALUES (1, '2024-01-01 10:00:00'), (2, '2024-01-01 11:00:00'), \
+         (3, '2024-01-02 09:00:00')",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let want = [
+        "columns: DATE_TRUNC('day', d)|COUNT(*)",
+        "2024-01-01T00:00:00+00:00|i:2",
+        "2024-01-02T00:00:00+00:00|i:1",
+    ];
+    let sql = "SELECT DATE_TRUNC('day', d), COUNT(*) FROM s GROUP BY DATE_TRUNC('day', d)";
+    let (got, taken) = run(&db, sql);
+    assert_eq!(got, Ok(want.map(String::from).to_vec()));
+    assert_eq!(taken, ["storage_grouped"]);
+    let sql = "SELECT DATE_TRUNC($1, d), COUNT(*) FROM s GROUP BY DATE_TRUNC($1, d)";
+    let (got, taken) = run_with(&db, sql, ("day",));
+    let want = [
+        "columns: DATE_TRUNC($1, d)|COUNT(*)",
+        "2024-01-01T00:00:00+00:00|i:2",
+        "2024-01-02T00:00:00+00:00|i:1",
+    ];
+    assert_eq!(got, Ok(want.map(String::from).to_vec()));
+    assert_eq!(taken, ["storage_grouped"]);
+}
+
+#[test]
+fn a_bucket_of_a_volume_of_far_times_groups_as_its_parameter_twin() {
+    // A volume whose times pass 2254 holds them as microseconds
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE f (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+        "INSERT INTO f VALUES (1, '2500-01-02 12:00:00'), (2, '2500-01-02 13:00:00'), \
+         (3, '2024-05-01 10:00:00'), (4, NULL)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO f VALUES (5, '2500-01-02 01:00:00')",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let rows = [
+        "2024-05-01T00:00:00+00:00|i:1",
+        "2500-01-02T00:00:00+00:00|i:3",
+        "NULL|i:1",
+    ];
+    let sql = "SELECT DATE_TRUNC('day', ts) AS b, COUNT(*) FROM f GROUP BY 1";
+    let (got, taken) = run(&db, sql);
+    let want = std::iter::once("columns: b|COUNT(*)").chain(rows);
+    assert_eq!(got, Ok(want.map(String::from).collect()));
+    assert_eq!(taken, ["storage_grouped"]);
+    let sql = "SELECT DATE_TRUNC($1, ts) AS b, COUNT(*) FROM f GROUP BY 1";
+    let (got, taken) = run_with(&db, sql, ("day",));
+    let want = std::iter::once("columns: b|COUNT(*)").chain(rows);
+    assert_eq!(got, Ok(want.map(String::from).collect()));
+    assert_eq!(taken, ["storage_grouped"]);
+}
+
+#[test]
+fn a_bucket_of_a_volume_of_far_times_keeps_the_statements_order() {
+    // Each case's rows, sealed then written, a statement and its answer
+    let cases: &[(&[&str], &str, &[&str])] = &[
+        // A group past the LIMIT whose sum overflows
+        (
+            &[
+                "(1, '2500-01-01 10:00:00', 1)",
+                "(2, '2500-01-02 10:00:00', 9223372036854775807), (3, '2500-01-02 11:00:00', 1)",
+            ],
+            "SELECT DATE_TRUNC('day', ts) AS b, SUM(v) AS s FROM t GROUP BY 1 LIMIT 1",
+            &["columns: b|s", "2500-01-01T00:00:00+00:00|i:1"],
+        ),
+        // Equal values of two types: the sealed row's is read first
+        (
+            &[
+                "(1, '2500-01-02 10:00:00', -1)",
+                "(2, '2500-01-02 11:00:00', 1)",
+            ],
+            "SELECT DATE_TRUNC('day', ts) AS b, MIN(CASE WHEN v > 0 THEN 2 ELSE 2.0 END) AS m \
+             FROM t GROUP BY 1",
+            &["columns: b|m", "2500-01-02T00:00:00+00:00|f:2.0"],
+        ),
+    ];
+    for (rows, sql, want) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+        let db = Database::open(&dsn).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP, v INTEGER)",
+            (),
+        )
+        .unwrap();
+        db.execute(&format!("INSERT INTO t VALUES {}", rows[0]), ())
+            .unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        db.execute(&format!("INSERT INTO t VALUES {}", rows[1]), ())
+            .unwrap();
+        let (got, _) = run(&db, sql);
+        let want = want.iter().map(|row| row.to_string()).collect();
+        assert_eq!(got, Ok(want), "{sql}");
+    }
+
+    // The older volume's bucket error comes before the newer one's overflow
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP, v INTEGER)",
+        "INSERT INTO t VALUES (1, '0000-01-01 00:00:00', 0)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO t VALUES (2, '2500-01-02 10:00:00', 9223372036854775807)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT DATE_TRUNC('week', ts), COUNT(v * 2) FROM t GROUP BY 1";
+    let (got, _) = run(&db, sql);
+    let want = "type error: 0000-01-01 00:00:00 UTC truncated to its bucket is out of range";
+    assert!(
+        got.as_ref().is_err_and(|error| error.starts_with(want)),
+        "{got:?}"
+    );
 }
