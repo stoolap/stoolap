@@ -156,3 +156,30 @@ fn a_unique_hnsw_index_created_in_a_transaction_refuses_a_row_that_repeats_a_com
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+#[test]
+fn a_unique_index_requested_as_hnsw_on_two_columns_refuses_a_repeated_key() {
+    // Two columns build a multi-column index whatever type is asked for,
+    // so its key is judged against the rows, sealed or hot, as one is
+    let mut wrong = Vec::new();
+    for sealed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
+        db.execute("CREATE TABLE q (id INTEGER PRIMARY KEY, u INTEGER)", ())
+            .unwrap();
+        db.execute("INSERT INTO q VALUES (1, 7), (3, 7), (4, 7)", ())
+            .unwrap();
+        if sealed {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        let mut tx = db.engine().begin_transaction().unwrap();
+        let t = tx.get_table("q").unwrap();
+        let created = t.create_index_with_type("iy", &["u", "u"], true, Some(IndexType::Hnsw));
+        if !matches!(created, Err(stoolap::Error::UniqueConstraint { .. })) {
+            wrong.push(format!("sealed {sealed}: {created:?}"));
+        }
+        drop(t);
+        tx.rollback().unwrap();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
