@@ -4490,6 +4490,7 @@ impl SegmentedTable {
             if scratch.pruned.get(at).copied().unwrap_or(true) {
                 continue;
             }
+            scratch.deadline.charge(DeadlineSite::StorageRead, 1)?;
             // The reader is built on the space the caller keeps, so the pages
             // are admitted beside what that space does not hold yet
             let left = max - (out.len() - start);
@@ -4551,6 +4552,9 @@ impl SegmentedTable {
                 served += window.len() as u64;
             }
             READS.count(&READS.rows, served);
+            if let Some(named) = scratch.side_ids.as_mut() {
+                named.extend_from_slice(&out[out.len() - served as usize..]);
+            }
             reader.release_into(&mut scratch.reader);
         }
         Ok(Some(CappedEqual::Copied))
@@ -5775,23 +5779,19 @@ impl SegmentedTable {
     /// The sealed rows of `row_ids` that `filter` keeps, each read with the
     /// columns `needed` marks, added to `buffer`; the ids no volume holds go
     /// to `hot_ids`, `cached` keeps the reader of the last volume read. The
-    /// hot check of each id charges `deadline`. A held read counts once each
-    /// volume the lookup found metadata-only, in `reloaded`
+    /// hot check of each id charges `deadline`
     #[inline(always)]
-    #[allow(clippy::type_complexity)]
     fn sealed_rows_into(
         &self,
         row_ids: &[i64],
         (filter, fallible, deadline, needed): (&dyn Expression, bool, Deadline, Option<&[bool]>),
         lookup: &SegmentLookup,
         buffer: &mut RowVec,
-        (hot_ids, cached, reloaded): (
+        (hot_ids, cached): (
             &mut Vec<i64>,
             &mut Option<(super::writer::RowReader, super::writer::ColumnMapping)>,
-            &mut smallvec::SmallVec<[u64; 4]>,
         ),
     ) -> Result<()> {
-        use super::secondary::READS;
         for &row_id in row_ids {
             match self.find_segment_row_by(row_id, deadline, lookup)? {
                 Some(found) => {
@@ -5804,13 +5804,6 @@ impl SegmentedTable {
                             super::writer::RowReader::new(Arc::clone(&found.volume)),
                             found.mapping()?.clone(),
                         ));
-                        let was_cold = || {
-                            (lookup.1.segs.get(&found.seg_id)).is_some_and(|cs| cs.volume.is_cold())
-                        };
-                        if READS.held() && !reloaded.contains(&found.seg_id) && was_cold() {
-                            reloaded.push(found.seg_id);
-                            READS.count_held_read(None, true);
-                        }
                     }
                     let (reader, mapping) = cached
                         .as_mut()
@@ -5843,22 +5836,18 @@ impl SegmentedTable {
     ) -> Result<()> {
         let mut hot_ids = Vec::new();
         let mut cached = None;
-        let mut reloaded = smallvec::SmallVec::new();
         let sealed = (read.0, read.1, deadline, read.2);
         let lookup = self.segment_lookup();
-        let start = buffer.len();
         if TIMED {
             for ids in row_ids.chunks(CHARGE_BEAT) {
                 deadline.charge(DeadlineSite::StorageRead, ids.len())?;
-                let held = (&mut hot_ids, &mut cached, &mut reloaded);
+                let held = (&mut hot_ids, &mut cached);
                 self.sealed_rows_into(ids, sealed, &lookup, buffer, held)?;
             }
         } else {
-            let held = (&mut hot_ids, &mut cached, &mut reloaded);
+            let held = (&mut hot_ids, &mut cached);
             self.sealed_rows_into(row_ids, sealed, &lookup, buffer, held)?;
         }
-        let sealed_rows = (buffer.len() - start) as u64;
-        super::secondary::READS.count_held_read(Some(sealed_rows), false);
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::row_ids_classified();
 

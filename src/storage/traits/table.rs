@@ -131,6 +131,10 @@ pub struct ProbeScratch {
     pub(crate) key: crate::storage::volume::secondary::KeyBuffer,
     /// Whether a key's probe prunes each volume, kept between keys
     pub(crate) pruned: Vec<bool>,
+    /// What each volume a probe reads the side file of is charged against
+    pub(crate) deadline: crate::common::deadline::Deadline,
+    /// When asked for, the ids the volumes' side files name, added to
+    pub(crate) side_ids: Option<Vec<i64>>,
 }
 
 /// `Table::visible_row_ids_excluding` from every active row id, sorted

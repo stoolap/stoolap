@@ -566,6 +566,7 @@ thread_local! {
     static CHECKPOINT_MANAGERS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static INDEX_GET_IDS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static INDEX_GET_MANAGER_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INDEX_GET_NAME_CHECKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static INDEX_GET_MANAGER_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static KEY_READS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WAL_LISTING_FAILS_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -944,6 +945,49 @@ pub fn after_index_get_manager_taken(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn index_get_manager_taken() {
     run_hook(&INDEX_GET_MANAGER_TAKEN_HOOK);
+}
+
+/// Run once on this thread when its next index key read found its table's
+/// store under its name and no rename across taking its manager
+pub fn after_index_get_name_checked(hook: impl FnOnce() + 'static) {
+    INDEX_GET_NAME_CHECKED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn index_get_name_checked() {
+    run_hook(&INDEX_GET_NAME_CHECKED_HOOK);
+}
+
+thread_local! {
+    static THREAD_INDEX_READS: std::cell::Cell<[u64; 10]> = const { std::cell::Cell::new([0; 10]) };
+}
+
+/// What this thread added to `PRAGMA INDEX_READ_STATS` so far, by its
+/// column names
+pub fn thread_index_reads() -> std::collections::BTreeMap<&'static str, u64> {
+    const NAMES: [&str; 10] = [
+        "probes",
+        "misses",
+        "candidates",
+        "rows",
+        "windows",
+        "refused",
+        "ineligible",
+        "cost_scans",
+        "page_scans",
+        "reloads",
+    ];
+    let counts = THREAD_INDEX_READS.with(std::cell::Cell::get);
+    NAMES.into_iter().zip(counts).collect()
+}
+
+pub(crate) fn index_reads_counted(counts: [u64; 10]) {
+    THREAD_INDEX_READS.with(|total| {
+        let mut sum = total.get();
+        for (at, by) in counts.into_iter().enumerate() {
+            sum[at] += by;
+        }
+        total.set(sum);
+    });
 }
 
 /// Plan the statements this thread plans from now on without a key read,
@@ -4702,6 +4746,7 @@ pub fn reset_all() {
     INDEX_GET_IDS_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_GET_MANAGER_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_GET_MANAGER_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_GET_NAME_CHECKED_HOOK.with(|slot| *slot.borrow_mut() = None);
     KEY_READS_OFF.with(|off| off.set(false));
     WAL_LISTING_FAILS_FOR.with(|slot| *slot.borrow_mut() = None);
     CATALOG_COPIES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);

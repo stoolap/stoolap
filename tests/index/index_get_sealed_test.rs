@@ -533,19 +533,39 @@ mod windows {
 
     #[test]
     fn a_table_renamed_away_and_back_while_its_manager_is_taken_is_not_read_by_another_s_volumes() {
+        // A table of the same columns whose volume prunes the key 7: read
+        // by its manager, s would hold no sealed row of it
+        renamed_away_and_back(&[
+            "INSERT INTO u SELECT value, 1000 + value % 200, 'u', 0.0 \
+             FROM generate_series(5001, 7000)",
+            "PRAGMA CHECKPOINT",
+        ]);
+    }
+
+    #[test]
+    fn a_table_renamed_away_and_back_while_its_manager_is_taken_is_not_read_by_another_s_hot_rows()
+    {
+        // A table of the same columns with no volume, holding the key 7 too:
+        // read by its manager, s would be read as a table without volumes
+        renamed_away_and_back(&["INSERT INTO u SELECT value, value % 200, 'u', 0.0 \
+             FROM generate_series(5001, 7000)"]);
+    }
+
+    /// s answers the key 7 whole while it and a table u made by `fill` swap
+    /// names before the read takes the manager, and swap back before it
+    /// finds the store
+    fn renamed_away_and_back(fill: &[&str]) {
         use stoolap::test_failpoints::before_index_get_manager_taken;
         let _guard = FailpointGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
-        // A table of the same columns whose volume prunes the key 7: read
-        // by its manager, s would hold no sealed row of it
         for sql in [
             "CREATE TABLE u (id INTEGER PRIMARY KEY, g INTEGER, t TEXT, f FLOAT)",
             "CREATE INDEX u_g ON u(g)",
-            "INSERT INTO u SELECT value, 1000 + value % 200, 'u', 0.0 \
-             FROM generate_series(5001, 7000)",
-            "PRAGMA CHECKPOINT",
-        ] {
+        ]
+        .iter()
+        .chain(fill)
+        {
             db.execute(sql, ()).unwrap();
         }
         assert_eq!(keyed(&db, BY_G, 7), (filled(7), true));
@@ -566,13 +586,39 @@ mod windows {
         assert_eq!(ids(&db, BY_G, 7), filled(7));
     }
 
-    /// The read counters of `PRAGMA INDEX_READ_STATS`, by column name
-    fn reads(db: &Database) -> std::collections::BTreeMap<String, i64> {
-        let rows = db.query("PRAGMA INDEX_READ_STATS", ()).unwrap();
-        let columns: Vec<String> = rows.columns().to_vec();
-        let row = rows.into_iter().next().unwrap().unwrap();
-        (columns.iter().enumerate())
-            .map(|(i, c)| (c.clone(), row.get::<i64>(i).unwrap()))
+    #[test]
+    fn a_row_written_under_another_name_after_the_name_is_checked_is_not_read_by_it() {
+        use stoolap::test_failpoints::after_index_get_name_checked;
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = sealed(&dir);
+        assert_eq!(keyed(&db, BY_G, 7), (filled(7), true));
+        let writer = db.clone();
+        after_index_get_name_checked(move || {
+            writer.execute("ALTER TABLE s RENAME TO s_old", ()).unwrap();
+            writer
+                .execute("INSERT INTO s_old VALUES (2500, 7, 't7', 3.5)", ())
+                .unwrap();
+        });
+        // Read as s before the rename, or not found after it
+        let found: Result<Vec<i64>, _> = db.query(BY_G, (7,)).and_then(|rows| {
+            rows.map(|row| row.and_then(|row| row.get::<i64>(0)))
+                .collect()
+        });
+        if let Ok(mut found) = found {
+            found.sort_unstable();
+            assert_eq!(found, filled(7), "a row only s_old holds was read as s");
+        }
+    }
+
+    /// What this thread added to `PRAGMA INDEX_READ_STATS` while `read` ran
+    fn counted(read: impl FnOnce()) -> std::collections::BTreeMap<&'static str, u64> {
+        use stoolap::test_failpoints::thread_index_reads;
+        let before = thread_index_reads();
+        read();
+        let after = thread_index_reads();
+        (after.iter())
+            .map(|(name, by)| (*name, by - before[name]))
             .collect()
     }
 
@@ -587,15 +633,64 @@ mod windows {
         assert_eq!(keyed(&db, BY_G, 7), (left.clone(), true));
         assert_eq!(db.engine().cold_volumes_for_test("s"), (2, 2));
         stoolap::test_failpoints::take_read_paths();
-        let before = reads(&db);
-        assert_eq!(ids(&db, BY_G, 7), left);
-        let after = reads(&db);
+        let delta = counted(|| assert_eq!(ids(&db, BY_G, 7), left));
         let keyed = stoolap::test_failpoints::take_read_paths().contains(&"exec.index_get");
         assert!(keyed, "the key read answers");
-        let delta = |key: &str| after[key] - before[key];
-        assert_eq!(delta("candidates"), 10, "the side file names 207");
-        assert_eq!(delta("rows"), 9, "207 no longer holds the key");
-        assert_eq!(delta("reloads"), 2, "the rows come from both volumes");
+        assert_eq!(delta["candidates"], 10, "the side file names 207");
+        assert_eq!(delta["rows"], 9, "207 no longer holds the key");
+        assert_eq!(delta["reloads"], 2, "the rows come from both volumes");
+    }
+
+    #[test]
+    fn a_volume_another_read_loads_first_is_not_counted_reloaded() {
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = sealed(&dir);
+        db.execute("UPDATE s SET g = 8 WHERE id = 207", ()).unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        let left: Vec<i64> = filled(7).into_iter().filter(|id| *id != 207).collect();
+        assert_eq!(keyed(&db, BY_G, 7), (left.clone(), true));
+        assert_eq!(db.engine().cold_volumes_for_test("s"), (2, 2));
+        // Another thread loads the first volume after this read's fetch
+        // found it metadata-only; this read loads the second
+        let other = db.clone();
+        after_index_get_ids_taken(move || {
+            stoolap::test_failpoints::after_segment_row_hot_checked(move || {
+                std::thread::spawn(move || {
+                    let t: String = other.query_one("SELECT t FROM s WHERE id = 7", ()).unwrap();
+                    assert_eq!(t, "t7");
+                })
+                .join()
+                .unwrap();
+            });
+        });
+        let delta = counted(|| assert_eq!(ids(&db, BY_G, 7), left));
+        assert_eq!(delta["reloads"], 1, "one volume file was read by this read");
+    }
+
+    #[test]
+    fn a_hot_row_sealed_after_its_id_is_taken_is_not_counted_a_side_file_row() {
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = sealed(&dir);
+        // The volume's zone map prunes the key 999: the hot index alone names 2500
+        db.execute("INSERT INTO s VALUES (2500, 999, 't', 0.0)", ())
+            .unwrap();
+        assert_eq!(keyed(&db, BY_G, 999), (vec![2500], true));
+        let writer = db.clone();
+        after_index_get_ids_taken(move || {
+            writer.engine().seal_for_test().unwrap();
+        });
+        stoolap::test_failpoints::take_read_paths();
+        let delta = counted(|| assert_eq!(ids(&db, BY_G, 999), vec![2500]));
+        assert_eq!(
+            db.engine().volume_stats().len(),
+            2,
+            "the hot row was sealed"
+        );
+        let keyed = stoolap::test_failpoints::take_read_paths().contains(&"exec.index_get");
+        assert!(keyed, "the key read answers");
+        assert_eq!((delta["candidates"], delta["rows"]), (0, 0));
     }
 
     #[test]
@@ -627,20 +722,27 @@ mod windows {
     }
 
     #[test]
-    fn a_passed_deadline_ends_the_read_before_a_row_is_read() {
+    fn a_passed_deadline_ends_the_read_before_a_side_file_is_read() {
         use stoolap::test_failpoints::{
-            before_index_get_manager_taken, keep_deadlines, pass_deadlines, take_read_paths,
+            before_index_get_manager_taken, equality_probe_readers, keep_deadlines, pass_deadlines,
+            take_read_paths,
         };
         let _guard = FailpointGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         assert_eq!(keyed(&db, BY_G, 7), (filled(7), true));
         before_index_get_manager_taken(pass_deadlines);
+        let readers = equality_probe_readers();
         let found = db
             .query_with_timeout(BY_G, (7,), 60_000)
             .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
         keep_deadlines();
         assert!(found.is_err(), "the read ran past its deadline");
+        assert_eq!(
+            equality_probe_readers(),
+            readers,
+            "a side file was read past the deadline"
+        );
         assert!(
             !take_read_paths().contains(&"exec.index_get"),
             "the key read answered past its deadline"

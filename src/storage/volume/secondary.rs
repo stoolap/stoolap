@@ -5240,9 +5240,13 @@ impl HeldReads {
         }
     }
 
-    /// Counts what the read held back
-    pub(crate) fn release(self) {
-        let counts = HELD_READS.with(|held| held.take()).unwrap_or_default();
+    /// Counts what the read held back, and `rows` as the rows it answered
+    /// by the side files
+    pub(crate) fn release(self, rows: u64) {
+        let mut counts = HELD_READS.with(|held| held.take()).unwrap_or_default();
+        counts[ROWS_AT] = rows;
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::index_reads_counted(counts);
         for (counter, by) in READS.counters().into_iter().zip(counts) {
             if by > 0 {
                 counter.fetch_add(by, Ordering::Relaxed);
@@ -5265,8 +5269,8 @@ const ROWS_AT: usize = 3;
 const RELOADS_AT: usize = 9;
 
 impl ReadCounters {
-    /// Counts `by` on `counter`. A held read counts the rows it produces
-    /// where it reads them, not the ones its probe names
+    /// Counts `by` on `counter`. A held read counts its rows as it is
+    /// released, not the ones its probe names
     pub fn count(&self, counter: &AtomicU64, by: u64) {
         let held = HELD_READS.with(|held| {
             let mut counts = held.get()?;
@@ -5282,24 +5286,24 @@ impl ReadCounters {
         });
         if held.is_none() {
             counter.fetch_add(by, Ordering::Relaxed);
+            #[cfg(feature = "test-failpoints")]
+            if let Some(at) = self
+                .counters()
+                .iter()
+                .position(|c| std::ptr::eq(*c, counter))
+            {
+                let mut counts = [0; 10];
+                counts[at] = by;
+                crate::test_failpoints::index_reads_counted(counts);
+            }
         }
     }
 
-    /// Whether this thread's counts are held for a read
-    pub(crate) fn held(&self) -> bool {
-        HELD_READS.with(|held| held.get().is_some())
-    }
-
-    /// A held read's sealed rows, `rows` of its last round of reading them,
-    /// and one more volume it reloaded when `reloaded`; nothing when no
-    /// read is held
-    pub(crate) fn count_held_read(&self, rows: Option<u64>, reloaded: bool) {
+    /// A volume file a held read loaded; nothing when no read is held
+    pub(crate) fn count_held_reload(&self) {
         HELD_READS.with(|held| {
             if let Some(mut counts) = held.get() {
-                if let Some(rows) = rows {
-                    counts[ROWS_AT] = rows;
-                }
-                counts[RELOADS_AT] += reloaded as u64;
+                counts[RELOADS_AT] += 1;
                 held.set(Some(counts));
             }
         });

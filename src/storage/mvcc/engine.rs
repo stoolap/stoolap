@@ -10962,6 +10962,11 @@ impl MVCCEngine {
         self.ddl.check_reserved(store)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::before_index_get_manager();
+        // Taken before the name is checked, so a write the table takes under
+        // another name after the check ends the read
+        let Some(epoch) = store.publish_epoch_if_quiet() else {
+            return Ok(None);
+        };
         // Taken by name, none made; a rename after the check below moves this one
         let renames = self.renames.load(Ordering::Acquire);
         let mgrs = self.segment_managers.read();
@@ -10975,26 +10980,28 @@ impl MVCCEngine {
         {
             return Ok(None);
         }
+        // The manager is the store's while no rename ran across taking them
+        // both, whether it holds volumes or not
+        if self.renames.load(Ordering::Acquire) != renames {
+            return Ok(None);
+        }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::index_get_name_checked();
         // Ids taken in a settled state; only a persisting database seals
         let generation = match &mgr {
             Some(mgr) => {
                 let generation = mgr.settled_seal_generation();
                 if mgr.has_segments() {
-                    // The manager is the store's while no rename ran across
-                    // taking them both
-                    if INSTEAD || self.renames.load(Ordering::Acquire) != renames {
+                    if INSTEAD {
                         return Ok(None);
                     }
-                    let key = (column, value);
-                    return self.fetch_sealed_equal(store, mgr, key, (cap, token), sealed());
+                    let (key, held) = ((column, value), (cap, token, epoch));
+                    return self.fetch_sealed_equal(store, mgr, key, held, sealed());
                 }
                 Some(generation)
             }
             None if self.persistence.is_some() => return Ok(None),
             None => None,
-        };
-        let Some(epoch) = store.publish_epoch_if_quiet() else {
-            return Ok(None);
         };
         let schema = store.schema();
         let (Some(index), Some(name)) = (
@@ -11042,7 +11049,7 @@ impl MVCCEngine {
     /// volume keeps an updated row's old copy until compaction, so only the
     /// rows that hold `value` now are kept, before the caller asks any its
     /// WHERE. None when the probe declines or more than `cap` ids hold the
-    /// key, or the table publishes meanwhile
+    /// key, or the table publishes after `epoch`
     #[cold]
     #[inline(never)]
     fn fetch_sealed_equal(
@@ -11050,14 +11057,11 @@ impl MVCCEngine {
         store: &Arc<VersionStore>,
         mgr: &Arc<crate::storage::volume::manifest::SegmentManager>,
         (column, value): (usize, &Value),
-        (cap, token): (usize, crate::storage::mvcc::version_store::LayoutToken),
+        (cap, token, epoch): (usize, crate::storage::mvcc::version_store::LayoutToken, u64),
         (needed, deadline): (Option<&[bool]>, crate::common::deadline::Deadline),
     ) -> Result<Option<crate::core::RowVec>> {
         use crate::storage::expression::{ComparisonExpr, Expression};
         use crate::storage::traits::{CappedEqual, ProbeScratch};
-        let Some(epoch) = store.publish_epoch_if_quiet() else {
-            return Ok(None);
-        };
         let schema = store.schema();
         let Some(name) = schema.columns.get(column).map(|c| c.name.as_str()) else {
             return Ok(None);
@@ -11082,17 +11086,21 @@ impl MVCCEngine {
         // A declined read's side file decisions are the plan's to count
         let held = crate::storage::volume::secondary::HeldReads::new();
         let mut ids = Vec::new();
+        let mut scratch = ProbeScratch {
+            deadline,
+            side_ids: Some(Vec::new()),
+            ..ProbeScratch::default()
+        };
         let found = table.equality_candidates_in(
             &[name],
             std::slice::from_ref(value),
             cap,
             &mut ids,
-            &mut ProbeScratch::default(),
+            &mut scratch,
         )?;
         if found != Some(CappedEqual::Copied) {
             return Ok(None);
         }
-        deadline.check()?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::index_get_ids_taken();
         let key = ComparisonExpr::eq(name, value.clone()).with_column_index(column);
@@ -11107,7 +11115,13 @@ impl MVCCEngine {
             return Ok(None);
         }
         store.check_token(token)?;
-        held.release();
+        // The rows the side files answered: those they named that hold the key
+        let mut named = scratch.side_ids.unwrap_or_default();
+        named.sort_unstable();
+        let kept = (rows.iter())
+            .filter(|(id, _)| named.binary_search(id).is_ok())
+            .count();
+        held.release(kept as u64);
         Ok(Some(rows))
     }
 

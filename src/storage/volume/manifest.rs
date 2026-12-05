@@ -5446,6 +5446,7 @@ impl SegmentManager {
                 .read_volume_for(seg_id, Some(handle))
                 .map_err(|e| this.reload_error(seg_id, e))?;
             volume.mark_accessed();
+            super::secondary::READS.count_held_reload();
             Ok(Some(volume))
         };
 
@@ -5492,6 +5493,9 @@ impl SegmentManager {
             .read_volume_for(seg_id, pinned)
             .map_err(|e| self.reload_error(seg_id, e))?;
         volume.mark_accessed();
+        // Counted where the file is read, so two reads that found the volume
+        // metadata-only count the one load
+        super::secondary::READS.count_held_reload();
         let mut segments = self.segments.write();
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::segment_map_cloned();
