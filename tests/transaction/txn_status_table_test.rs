@@ -380,3 +380,55 @@ fn committed_rows_a_rolled_back_transaction_deleted_keep_their_keys() {
     }
     assert_eq!(rows(&db), all.len());
 }
+
+/// Two publications of one transaction over the same key, the second
+/// deleting the first's row and giving its key to another: the rollback
+/// takes them back newest first, whichever handle goes first
+#[test]
+fn publications_of_one_transaction_are_taken_back_newest_first() {
+    for first_dropped_first in [true, false] {
+        let db = table(&format!(
+            "memory://txn_status_two_publications_{first_dropped_first}"
+        ));
+        db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let store = db.engine().get_version_store("t").unwrap();
+        let open = |store: &Arc<_>| {
+            let local = TransactionVersionStore::new(Arc::clone(store), txn.id());
+            MVCCTable::new(txn.id(), Arc::clone(store), local)
+        };
+        let mut first = open(&store);
+        first
+            .insert(Row::from(vec![Value::Integer(1), Value::Integer(8)]))
+            .unwrap();
+        first
+            .txn_versions()
+            .unwrap()
+            .write_store()
+            .commit()
+            .unwrap();
+        let mut second = open(&store);
+        assert_eq!(second.delete_by_row_ids(&[1]).unwrap(), 1);
+        second
+            .insert(Row::from(vec![Value::Integer(2), Value::Integer(8)]))
+            .unwrap();
+        second
+            .txn_versions()
+            .unwrap()
+            .write_store()
+            .commit()
+            .unwrap();
+        if first_dropped_first {
+            drop(first);
+            drop(second);
+        } else {
+            drop(second);
+            drop(first);
+        }
+        txn.rollback().unwrap();
+        db.execute("INSERT INTO t VALUES (1, 9)", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (2, 10)", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (3, 8)", ()).unwrap();
+        assert_eq!(rows(&db), 3, "first dropped first: {first_dropped_first}");
+    }
+}

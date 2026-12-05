@@ -1876,7 +1876,29 @@ enum IndexUndo {
         index: Arc<dyn Index>,
         added: Vec<(i64, Vec<Value>)>,
         removed: Option<RemoveList>,
+        /// The places in `removed` of keys the index never held, as runs:
+        /// the undo puts back only what the commit took out
+        unheld: Vec<std::ops::Range<usize>>,
     },
+}
+
+/// The removals in `list` but the places in `unheld`, runs in order
+fn held_removals<'a>(
+    list: &'a [(i64, Vec<Value>)],
+    unheld: &[std::ops::Range<usize>],
+) -> Vec<(i64, &'a [Value])> {
+    let mut held = Vec::with_capacity(list.len());
+    let mut from = 0;
+    for run in unheld
+        .iter()
+        .chain(std::iter::once(&(list.len()..list.len())))
+    {
+        held.extend(
+            (list[from..run.start].iter()).map(|(row_id, values)| (*row_id, values.as_slice())),
+        );
+        from = run.end;
+    }
+    held
 }
 
 /// Takes back a commit's index updates, in reverse
@@ -1903,6 +1925,7 @@ fn undo_index_entries(undo: &[IndexUndo]) {
                 index,
                 added,
                 removed,
+                unheld,
             } => {
                 if !added.is_empty() {
                     let batch: Vec<(i64, &[Value])> = added
@@ -1911,12 +1934,11 @@ fn undo_index_entries(undo: &[IndexUndo]) {
                         .collect();
                     let _ = index.remove_batch_slice(&batch);
                 }
-                if let Some(removed) = removed.as_ref().filter(|list| !list.is_empty()) {
-                    let batch: Vec<(i64, &[Value])> = removed
-                        .iter()
-                        .map(|(row_id, values)| (*row_id, values.as_slice()))
-                        .collect();
-                    let _ = index.add_batch_slice(&batch);
+                if let Some(removed) = removed.as_ref() {
+                    let batch = held_removals(removed, unheld);
+                    if !batch.is_empty() {
+                        let _ = index.add_batch_slice(&batch);
+                    }
                 }
             }
         }
@@ -10291,7 +10313,7 @@ impl TransactionVersionStore {
         // OCC validation: detect concurrent write conflicts.
         // Rows removed by seal (missing from hot B-tree) are not conflicts —
         // they were moved to cold segments, not modified by another transaction.
-        let _keys = self.check_and_hold_keys(&self.parent_store)?;
+        let keys = self.check_and_hold_keys(&self.parent_store)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::commit_index_capture_next();
 
@@ -10385,6 +10407,17 @@ impl TransactionVersionStore {
         }
         // The rows are the parent store's now, where a lowering sees them
         self.stop_inserting();
+        drop(keys);
+        // A publication outside the transaction's commit, whose
+        // `begin_publish` gives each store it publishes its sequence first:
+        // the transaction's end settles it, in the order of the
+        // publications. An engine path that published without a sequence
+        // would park here
+        if self.commit_seq.load(Ordering::Relaxed) == 0
+            && (!self.applied.get_mut().is_empty() || !self.index_undo.get_mut().is_empty())
+        {
+            self.park_publication();
+        }
 
         Ok(())
     }
@@ -10599,31 +10632,6 @@ impl TransactionVersionStore {
         let removed_at = |idx: usize| -> &[(i64, Vec<crate::core::Value>)] {
             remove_batches[idx].as_deref().map_or(&[], Vec::as_slice)
         };
-        // What an undo puts back in each index, when it is not all the
-        // removals: those but the unheld
-        let held_removed: Option<SmallVec<[Option<RemoveList>; 4]>> =
-            (!unheld.is_empty()).then(|| {
-                (remove_batches.iter().zip(&unheld))
-                    .map(|(list, runs)| {
-                        let list = list.as_ref()?;
-                        if runs.is_empty() {
-                            return Some(Arc::clone(list));
-                        }
-                        let mut kept = Vec::new();
-                        let mut from = 0;
-                        for run in runs {
-                            kept.extend_from_slice(&list[from..run.start]);
-                            from = run.end;
-                        }
-                        kept.extend_from_slice(&list[from..]);
-                        (!kept.is_empty()).then(|| Arc::new(kept))
-                    })
-                    .collect()
-            });
-        let undo_removed = held_removed.as_ref().unwrap_or(&remove_batches);
-        let undone_at = |idx: usize| -> &[(i64, Vec<crate::core::Value>)] {
-            undo_removed[idx].as_deref().map_or(&[], Vec::as_slice)
-        };
 
         // PHASE 1: Pre-validate ALL unique indexes before modifying ANY index
         // This prevents index pollution when a later index fails
@@ -10754,11 +10762,10 @@ impl TransactionVersionStore {
 
                     // 2. Re-add removals we made to earlier indexes
                     for &rollback_idx in &completed_removals {
-                        let rollback_batch: Vec<(i64, &[crate::core::Value])> =
-                            undone_at(rollback_idx)
-                                .iter()
-                                .map(|(row_id, values)| (*row_id, values.as_slice()))
-                                .collect();
+                        let rollback_batch = held_removals(
+                            removed_at(rollback_idx),
+                            unheld.get(rollback_idx).map_or(&[], Vec::as_slice),
+                        );
                         // Rollback additions - ignore errors as we're in error recovery
                         let _ = indexes[rollback_idx].0.add_batch_slice(&rollback_batch);
                     }
@@ -10777,7 +10784,8 @@ impl TransactionVersionStore {
             undo.push(IndexUndo::Batch {
                 index: Arc::clone(index),
                 added: std::mem::take(&mut add_batches[idx]),
-                removed: undo_removed[idx].clone(),
+                removed: remove_batches[idx].clone(),
+                unheld: unheld.get_mut(idx).map(std::mem::take).unwrap_or_default(),
             });
         }
 
@@ -11654,6 +11662,8 @@ mod tests {
             false,
         )
         .unwrap();
+        // A transaction's commit, which gives the store its sequence first
+        txn.note_commit_seq(1);
         txn.commit().unwrap();
         assert_eq!(store.committed_row_count(), 1, "one deleted");
         txn.undo_publication();
@@ -11685,6 +11695,7 @@ mod tests {
             false,
         )
         .unwrap();
+        txn.note_commit_seq(2);
         txn.commit().unwrap();
         assert_eq!(store.committed_row_count(), 3);
         txn.undo_publication();
@@ -11710,6 +11721,7 @@ mod tests {
             txn_id += 1;
             let mut txn = TransactionVersionStore::new(Arc::clone(&store), txn_id);
             txn.put(2, Row::new(), true).unwrap();
+            txn.note_commit_seq(txn_id);
             txn.commit().unwrap();
             txn_id += 1;
             assert_eq!(store.committed_row_count(), 1);

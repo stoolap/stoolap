@@ -131,3 +131,94 @@ fn a_three_table_commit_keeps_its_publish_state_inline() {
         "a three-table COMMIT allocates {per_commit:.1} times"
     );
 }
+
+/// Allocations of the COMMIT of a transaction that deletes `rows` committed
+/// rows, and with `fresh` also a row it inserted itself
+fn allocs_of_delete_commit(rows: i64, fresh: bool) -> u64 {
+    let db = Database::open(&format!(
+        "memory://commit_undo_allocs_delete_{rows}_{fresh}"
+    ))
+    .unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER)", ())
+        .unwrap();
+    db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
+    db.execute(
+        &format!("INSERT INTO t SELECT g.value, g.value FROM generate_series(1, {rows}) g"),
+        (),
+    )
+    .unwrap();
+    db.execute("BEGIN", ()).unwrap();
+    if fresh {
+        db.execute("INSERT INTO t VALUES (0, 0)", ()).unwrap();
+    }
+    db.execute("DELETE FROM t", ()).unwrap();
+    let before = ALLOCS.load(Ordering::Relaxed);
+    db.execute("COMMIT", ()).unwrap();
+    ALLOCS.load(Ordering::Relaxed) - before
+}
+
+/// A row the transaction inserted and deleted beside committed rows it
+/// deletes adds the same allocations to the commit for few rows as for many:
+/// its undo keeps the removals it shares, not a copy of the others' keys
+#[test]
+fn a_fresh_row_deleted_beside_committed_rows_adds_no_allocation_per_row() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let added = |rows: i64| {
+        let (mixed, held) = (
+            allocs_of_delete_commit(rows, true),
+            allocs_of_delete_commit(rows, false),
+        );
+        mixed.checked_sub(held)
+    };
+    let (few, many) = (added(200), added(1600));
+    assert!(few.is_some(), "{few:?}");
+    assert_eq!(few, many, "allocations the fresh row adds to the COMMIT");
+}
+
+/// Another transaction's publication waiting for its end leaves the
+/// allocations of every other commit as they are
+#[test]
+fn a_parked_publication_leaves_other_commits_alone() {
+    use std::sync::Arc;
+    use stoolap::core::{Row, Value};
+    use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+    use stoolap::storage::mvcc::MVCCTable;
+    use stoolap::storage::traits::{Engine, Table};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let table = |name: &str| {
+        let db = Database::open(&format!("memory://commit_undo_allocs_{name}")).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT NOT NULL, v INTEGER)",
+            (),
+        )
+        .unwrap();
+        db
+    };
+    let alone = allocs_per_insert(&table("unparked"));
+    let db = table("parked");
+    let txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let local = TransactionVersionStore::new(Arc::clone(&store), txn.id());
+    let mut handle = MVCCTable::new(txn.id(), store, local);
+    handle
+        .insert(Row::from(vec![
+            Value::Integer(-1),
+            Value::text("parked"),
+            Value::Integer(0),
+        ]))
+        .unwrap();
+    handle
+        .txn_versions()
+        .unwrap()
+        .write_store()
+        .commit()
+        .unwrap();
+    drop(handle);
+    let beside = allocs_per_insert(&db);
+    drop(txn);
+    assert_eq!(
+        alone, beside,
+        "allocations per INSERT alone and beside a parked publication"
+    );
+}
