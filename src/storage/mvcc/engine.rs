@@ -1326,6 +1326,30 @@ impl DdlShared {
         self.serial.lock()
     }
 
+    /// The DDL guard, waited for up to `wait`; None when another thread
+    /// still holds it
+    fn guard_for(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<parking_lot::ReentrantMutexGuard<'_, ()>> {
+        #[cfg(feature = "test-failpoints")]
+        {
+            if let Some(guard) = self.serial.try_lock() {
+                return Some(guard);
+            }
+            crate::test_failpoints::ddl_guard_waiting();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let held = self.serial.try_lock_for(wait);
+        // Single-threaded: a guard held now is held by this thread
+        #[cfg(target_arch = "wasm32")]
+        let held = {
+            let _ = wait;
+            self.serial.try_lock()
+        };
+        held
+    }
+
     /// An error when `store`'s table has a column of the row identity's
     /// name, as only an older build let one: it serves DDL alone
     #[inline]
@@ -5686,7 +5710,19 @@ impl MVCCEngine {
     /// Refused too once a close has begun, which waits for no statement after
     pub fn ddl_statement_guard(&self) -> Result<parking_lot::ReentrantMutexGuard<'_, ()>> {
         self.refuse_inside_ddl_statement("a DDL statement")?;
-        let ddl = self.ddl.guard();
+        let ddl = match crate::storage::volume::manifest::holds_seal_read() {
+            false => self.ddl.guard(),
+            // A seal holding the guard may wait for the fence this thread
+            // holds, as an `UPDATE`'s setter does
+            true => self.ddl.guard_for(std::time::Duration::from_secs(2)).ok_or_else(|| {
+                Error::write_conflict(
+                    "",
+                    None,
+                    None,
+                    "a DDL statement run inside a write waited for another change holding the database",
+                )
+            })?,
+        };
         if !self.is_open() {
             return Err(Error::EngineNotOpen);
         }

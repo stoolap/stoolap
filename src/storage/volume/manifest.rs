@@ -1907,6 +1907,17 @@ impl StatementSnapshot {
     }
 }
 
+thread_local! {
+    /// How many seal fences this thread holds for reading, any table's
+    static SEAL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread holds a seal fence for reading: a seal holding the
+/// DDL guard may wait for it
+pub(crate) fn holds_seal_read() -> bool {
+    SEAL_READS.with(|reads| reads.get() > 0)
+}
+
 /// The read side of the seal fence; a test build counts how deep the
 /// current thread holds it
 pub struct SealRead<'a> {
@@ -1916,6 +1927,7 @@ pub struct SealRead<'a> {
 impl Drop for SealRead<'_> {
     #[inline]
     fn drop(&mut self) {
+        SEAL_READS.with(|reads| reads.set(reads.get() - 1));
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::seal_fence_left();
     }
@@ -4491,6 +4503,7 @@ impl SegmentManager {
     #[inline]
     pub fn acquire_seal_read(&self) -> SealRead<'_> {
         let guard = self.seal_fence.read();
+        SEAL_READS.with(|reads| reads.set(reads.get() + 1));
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::seal_fence_entered();
         SealRead { _guard: guard }

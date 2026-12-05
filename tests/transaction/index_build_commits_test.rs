@@ -789,15 +789,54 @@ mod windows {
         }
     }
 
+    /// A change a setter makes to the schema
+    type Ddl = fn(&Database) -> Result<(), Error>;
+
+    fn handle_index(db: &Database) -> Result<(), Error> {
+        let txn = db.engine().begin_transaction().unwrap();
+        let table = txn.get_table("q").unwrap();
+        table.create_index("ix", &["u"], false)
+    }
+
+    fn sql_index(db: &Database) -> Result<(), Error> {
+        db.execute("CREATE INDEX ix ON q(u)", ()).map(drop)
+    }
+
+    fn sql_table(db: &Database) -> Result<(), Error> {
+        db.execute("CREATE TABLE z (id INTEGER PRIMARY KEY)", ())
+            .map(drop)
+    }
+
     /// An `UPDATE` setter holds its table's seal fence for reading; a seal
     /// holding the DDL guard waits for it. An index the setter builds on
-    /// the table gets a write conflict instead of waiting for that guard
+    /// the table, or a DDL statement it runs, gets a write conflict instead
+    /// of waiting for that guard
     #[test]
-    fn an_index_built_by_a_setter_while_a_seal_waits_for_it_is_refused_not_left_waiting() {
+    fn a_schema_change_by_a_setter_while_a_seal_waits_for_it_is_refused_not_left_waiting() {
         let _guard = FailpointGuard::new();
         stoolap::functions::registry::global_registry()
             .register_scalar::<InSetter>()
             .unwrap();
+        let ddls: [(&str, Ddl); 3] = [
+            ("handle index", handle_index),
+            ("CREATE INDEX", sql_index),
+            ("CREATE TABLE", sql_table),
+        ];
+        for (what, ddl) in ddls {
+            assert_eq!(
+                in_setter_during_seal(ddl),
+                Ok((Some(1), true, true)),
+                "{what}"
+            );
+        }
+    }
+
+    /// Runs `ddl` from an `UPDATE` setter once a seal holds the DDL guard:
+    /// the rows updated, whether `ddl` got a write conflict, and whether
+    /// the seal finished; Err when they did not end within 20 s
+    fn in_setter_during_seal(
+        ddl: Ddl,
+    ) -> Result<(Option<i64>, bool, bool), mpsc::RecvTimeoutError> {
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || {
             let dir = tempfile::tempdir().unwrap();
@@ -820,9 +859,7 @@ mod windows {
                     })));
                     // The seal holds the DDL guard and goes on to the fence
                     holding.recv_timeout(Duration::from_secs(10)).unwrap();
-                    let txn = beside.engine().begin_transaction().unwrap();
-                    let table = txn.get_table("q").unwrap();
-                    slot.set(Some(table.create_index("ix", &["u"], false)));
+                    slot.set(Some(ddl(&beside)));
                 }))
             });
             let updated = db.execute("UPDATE q SET u = INDEX_BUILD_IN_SETTER(u) WHERE id = 4", ());
@@ -830,7 +867,6 @@ mod windows {
             let refused = matches!(created.take(), Some(Err(Error::WriteConflict { .. })));
             let _ = done.send((updated.ok(), refused, sealed.is_ok()));
         });
-        let finished = finished.recv_timeout(Duration::from_secs(20));
-        assert_eq!(finished, Ok((Some(1), true, true)));
+        finished.recv_timeout(Duration::from_secs(20))
     }
 }
