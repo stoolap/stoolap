@@ -630,6 +630,14 @@ pub trait Table: Send + Sync + AsTable {
     /// (no default): implementations must stay infallible for hot data.
     fn collect_hot_row_ids_into(&self, dest: &mut crate::common::KeySet<i64>);
 
+    /// Adds the ids of the hot rows a committed version decides, a delete
+    /// included, whatever this handle sees: a version published before its
+    /// transaction commits does not decide its row, as a rollback takes it
+    /// back. By default the rows [`Self::collect_hot_row_ids_into`] adds
+    fn collect_committed_row_ids_into(&self, dest: &mut crate::common::KeySet<i64>) {
+        self.collect_hot_row_ids_into(dest);
+    }
+
     /// Check whether a row ID exists, propagating failures from cold identity reads.
     fn has_row_id(&self, _row_id: i64) -> Result<bool> {
         Ok(false)
