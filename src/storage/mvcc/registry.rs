@@ -34,7 +34,7 @@ use super::commit_log::{
 };
 use crate::common::I64Map;
 use crate::core::{Error, IsolationLevel};
-use crate::storage::mvcc::version_store::{CommitOf, ParkedPublication};
+use crate::storage::mvcc::version_store::{CommitOf, ParkedPublication, VersionStore};
 use crate::storage::VisibilityChecker;
 
 /// Invalid transaction ID returned when registry is not accepting new transactions.
@@ -338,8 +338,9 @@ struct TxnTable {
 /// The publications one transaction made outside its commit
 #[derive(Default)]
 struct ParkedList {
-    /// A place per publication, taken as it begins, filled as it parks
-    places: Vec<Option<ParkedPublication>>,
+    /// A place per publication, taken as it begins, filled as it parks;
+    /// with the id of the store it publishes to, when it was given
+    places: Vec<(Option<u64>, Option<ParkedPublication>)>,
     /// Places taken and not yet filled
     open: usize,
     /// The transaction ended, rolled back or not, with a place still open:
@@ -1168,12 +1169,35 @@ impl TransactionRegistry {
         }
     }
 
+    /// Taken under the lock the transaction's end takes its parked
+    /// publications in: an end that comes first refuses the publication,
+    /// one that comes after finds its place. It remembers `store`, the id
+    /// of the store published to, when the caller gave it
+    fn reserve_place(&self, txn_id: i64, store: Option<u64>) -> Option<usize> {
+        let mut txns = self.transactions.lock();
+        if !txns
+            .get(txn_id)
+            .is_some_and(|state| state.is_active_or_committing())
+        {
+            return None;
+        }
+        let list = txns.parked.entry(txn_id).or_default();
+        list.places.push((store, None));
+        list.open += 1;
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::publication_place_taken();
+        Some(list.places.len() - 1)
+    }
+
     /// Settles the publications a transaction that ended had parked, taken
     /// in the lock section of its end: a rollback takes them back, the
     /// newest first, a commit lets them go
     #[cold]
     fn settle_parked(parked: ParkedList, rolled_back: bool) {
-        for publication in parked.places.into_iter().rev().flatten() {
+        for (_, publication) in parked.places.into_iter().rev() {
+            let Some(publication) = publication else {
+                continue;
+            };
             if rolled_back {
                 publication.undo();
             } else {
@@ -1188,6 +1212,8 @@ impl TransactionRegistry {
     /// not cover, is aborted instead
     pub fn forget_transaction(&self, txn_id: i64) {
         if !self.status.leave_open(txn_id, SLOT_ABORTED) {
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::forgotten_transaction_kept();
             self.abort_transaction(txn_id);
             return;
         }
@@ -2041,21 +2067,14 @@ impl VisibilityChecker for TransactionRegistry {
         }
     }
 
-    /// Taken under the lock the transaction's end takes its parked
-    /// publications in: an end that comes first refuses the publication,
-    /// one that comes after finds its place
+    /// A place for a store not named: an index build on any table of the
+    /// transaction counts it while it is open
     fn reserve_publication(&self, txn_id: i64) -> Option<usize> {
-        let mut txns = self.transactions.lock();
-        if !txns
-            .get(txn_id)
-            .is_some_and(|state| state.is_active_or_committing())
-        {
-            return None;
-        }
-        let list = txns.parked.entry(txn_id).or_default();
-        list.places.push(None);
-        list.open += 1;
-        Some(list.places.len() - 1)
+        self.reserve_place(txn_id, None)
+    }
+
+    fn reserve_publication_in(&self, txn_id: i64, store: &VersionStore) -> Option<usize> {
+        self.reserve_place(txn_id, Some(store.store_id()))
     }
 
     /// Parked under the lock the transaction's end takes its parked
@@ -2073,13 +2092,13 @@ impl VisibilityChecker for TransactionRegistry {
                 return Err(parked);
             }
             let list = txns.parked.entry(txn_id).or_default();
-            list.places.push(Some(*parked));
+            list.places.push((Some(parked.store_id()), Some(*parked)));
             return Ok(());
         };
         let Some(list) = txns.parked.get_mut(txn_id) else {
             return Err(parked);
         };
-        let Some(slot) = list.places.get_mut(place) else {
+        let Some((_, slot)) = list.places.get_mut(place) else {
             return Err(parked);
         };
         *slot = Some(*parked);
@@ -2094,6 +2113,18 @@ impl VisibilityChecker for TransactionRegistry {
             TransactionRegistry::settle_parked(list, rolled_back);
         }
         Ok(())
+    }
+
+    /// Asked under the lock places are taken and filled in, so a place
+    /// taken before the ask is found, filled or not
+    fn published_early(&self, txn_id: i64, store: &VersionStore) -> bool {
+        let txns = self.transactions.lock();
+        txns.parked.get(txn_id).is_some_and(|list| {
+            (list.places.iter()).any(|(id, place)| {
+                id.is_none_or(|id| id == store.store_id())
+                    && place.as_ref().is_none_or(ParkedPublication::changed)
+            })
+        })
     }
 
     /// When the log does not reach `time`, the point that sees what no

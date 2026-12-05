@@ -1009,6 +1009,13 @@ pub trait VisibilityChecker: Send + Sync {
         None
     }
 
+    /// [`Self::reserve_publication`] for a publication to `store`, which
+    /// the place remembers
+    fn reserve_publication_in(&self, txn_id: i64, store: &VersionStore) -> Option<usize> {
+        let _ = store;
+        self.reserve_publication(txn_id)
+    }
+
     /// Keeps `parked` until `txn_id` ends, in `place` when it took one or
     /// after the others while the transaction is open; gives it back when
     /// it has to be settled now
@@ -1019,6 +1026,12 @@ pub trait VisibilityChecker: Send + Sync {
         parked: Box<ParkedPublication>,
     ) -> Result<(), Box<ParkedPublication>> {
         Err(parked)
+    }
+
+    /// Whether `txn_id` parked a publication that changed `store`, or
+    /// holds a place not yet filled
+    fn published_early(&self, _txn_id: i64, _store: &VersionStore) -> bool {
+        false
     }
 
     /// The point a retention pass takes for `time` (nanoseconds): a version
@@ -1762,6 +1775,16 @@ impl Drop for PublishGuard {
     }
 }
 
+/// New commits held off a table while an index is built on it; see
+/// VersionStore::hold_commits_for_index
+pub struct IndexBuildHold<'a>(&'a VersionStore);
+
+impl Drop for IndexBuildHold<'_> {
+    fn drop(&mut self) {
+        self.0.index_build.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A table closed for a change of a column's definition, opened again when
 /// this goes, whether the change completed or not
 pub struct ColumnClosure {
@@ -1822,6 +1845,8 @@ impl Drop for GcAdmission<'_> {
 pub struct PublishHold {
     guards: SmallVec<[PublishGuard; 4]>,
     stores: SmallVec<[Arc<TxnTableStore>; 4]>,
+    /// An index was being built on a table as the commit was counted on it
+    building: bool,
 }
 
 impl PublishHold {
@@ -1832,7 +1857,45 @@ impl PublishHold {
         commit_seq: i64,
     ) {
         self.guards.push(version_store.begin_publish(commit_seq));
+        // Read after the count: a build raises its flag before it reads
+        // the count, so one of the two sees the other
+        self.building |= version_store.index_build.load(Ordering::SeqCst);
         self.stores.push(txn_store);
+    }
+
+    /// Waits, counted on none of its tables, while an index is built on
+    /// any of them: the build waits for its table's count to reach zero,
+    /// and the commit, counted again once none is built, reads the indexes
+    /// with the new ones among them. Called with no lock held
+    pub fn wait_for_index_builds(&self) {
+        if self.building {
+            self.step_out_for_index_builds();
+        }
+    }
+
+    #[inline]
+    fn building(&self) -> bool {
+        (self.guards.iter()).any(|guard| guard.store.index_build.load(Ordering::SeqCst))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_out_for_index_builds(&self) {
+        while self.building() {
+            for guard in &self.guards {
+                guard.store.publishing.fetch_sub(1, Ordering::SeqCst);
+            }
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::commit_waiting_for_index();
+            // Single-threaded: no build runs beside a commit
+            #[cfg(not(target_arch = "wasm32"))]
+            while self.building() {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            for guard in &self.guards {
+                guard.store.publishing.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     /// True when a table this commit wrote holds `max_rows` committed hot
@@ -1975,6 +2038,16 @@ impl ParkedPublication {
         for entry in self.applied.iter().rev() {
             self.store.unpublish_version(entry, self.txn_id);
         }
+    }
+
+    /// Whether this publication left versions or index updates in its store
+    pub(crate) fn changed(&self) -> bool {
+        !(self.applied.is_empty() && self.index_undo.is_empty() && self.removals.is_none())
+    }
+
+    /// The id of the store this publication was made in
+    pub(crate) fn store_id(&self) -> u64 {
+        self.store.store_id
     }
 
     /// The published removals end: after an undo the keys are back, after
@@ -2220,6 +2293,9 @@ pub struct VersionStore {
     upsert_mutex: Arc<parking_lot::Mutex<()>>,
     /// Commits between their index updates and their versions being visible
     publishing: AtomicUsize,
+    /// Raised while an index is filled and added: a commit that would begin
+    /// publishing waits for it to fall; see `hold_commits_for_index`
+    index_build: AtomicBool,
     /// Publishes completed
     publish_epoch: AtomicU64,
     /// The largest commit sequence that began publishing here, set before
@@ -2442,6 +2518,7 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             publishing: AtomicUsize::new(0),
+            index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
             newest_commit_seq: AtomicI64::new(0),
             index_seq: AtomicI64::new(0),
@@ -2492,6 +2569,7 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             publishing: AtomicUsize::new(0),
+            index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
             newest_commit_seq: AtomicI64::new(0),
             index_seq: AtomicI64::new(0),
@@ -2597,6 +2675,11 @@ impl VersionStore {
     /// Returns the table name
     pub fn table_name(&self) -> &str {
         &self.table_name
+    }
+
+    /// This store's number, distinct from every other store's
+    pub(crate) fn store_id(&self) -> u64 {
+        self.store_id
     }
 
     #[inline]
@@ -5026,6 +5109,48 @@ impl VersionStore {
         PublishGuard {
             store: Arc::clone(self),
         }
+    }
+
+    /// Holds new commits off the table until the returned hold goes, once
+    /// those publishing now are done: an index filled and added under it
+    /// misses no row a commit publishes. None when another build holds the
+    /// table, or a publication is still running, at `deadline`
+    pub fn hold_commits_for_index(
+        &self,
+        deadline: crate::common::time_compat::Instant,
+    ) -> Option<IndexBuildHold<'_>> {
+        while self
+            .index_build
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::index_build_waiting();
+            if cfg!(target_arch = "wasm32")
+                || crate::common::time_compat::Instant::now() >= deadline
+            {
+                return None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        let hold = IndexBuildHold(self);
+        self.wait_until_quiet(deadline).then_some(hold)
+    }
+
+    /// Whether an index build holds the table: a publication outside a
+    /// commit counts in no commit the build waits for, so it asks once its
+    /// place is taken; see [`Self::published_early_by`]
+    fn index_building(&self) -> bool {
+        self.index_build.load(Ordering::SeqCst)
+    }
+
+    /// Whether `txn_id` published rows here outside its commit, or is
+    /// publishing them: asked by a build that holds the table, as an index
+    /// filled from the committed rows would miss them once it commits
+    pub(crate) fn published_early_by(&self, txn_id: i64) -> bool {
+        (self.visibility_checker.as_ref())
+            .is_some_and(|checker| checker.published_early(txn_id, self))
     }
 
     /// Admits a GC pass until the guard goes; None once a column change
@@ -8917,6 +9042,8 @@ pub struct TxnTableStore {
     /// The layout the transaction's rows are written under, or `NO_ROWS`
     rows: AtomicU64,
     parent: u64,
+    /// The parent's unique index generation before any write was checked
+    unique_at: u64,
 }
 
 impl TxnTableStore {
@@ -8927,8 +9054,21 @@ impl TxnTableStore {
     /// A store whose first handle reads under `layout`, admitted before any
     /// other handle of the transaction can reach the store
     pub fn admitted_at(store: TransactionVersionStore, layout: u64) -> Self {
+        let unique_at = store.parent_store.unique_generation();
+        Self::admitted_with(store, layout, unique_at)
+    }
+
+    /// `admitted_at`, opened when the parent's unique index generation was
+    /// `unique_at`: read before the store is made, as reading the store's
+    /// parent first copies the store
+    pub(crate) fn admitted_with(
+        store: TransactionVersionStore,
+        layout: u64,
+        unique_at: u64,
+    ) -> Self {
         Self {
             parent: store.parent_store.store_id,
+            unique_at,
             rows: AtomicU64::new(store.layout_bound().unwrap_or(NO_ROWS)),
             store: RwLock::new(store),
             newest: AtomicU64::new(layout),
@@ -8943,6 +9083,12 @@ impl TxnTableStore {
     /// Whether the store was opened over `store`
     pub(crate) fn is_over(&self, store: &VersionStore) -> bool {
         self.parent == store.store_id
+    }
+
+    /// Whether `store`'s indexes changed since this store was opened, so a
+    /// unique index the writes were not checked against may stand
+    pub(crate) fn indexes_moved(&self, store: &VersionStore) -> bool {
+        store.unique_generation() != self.unique_at
     }
 
     /// Admits a handle that reads `store` under `layout`: the transaction's
@@ -10320,12 +10466,41 @@ impl TransactionVersionStore {
     }
 
     /// [`Self::commit`] of a store without a sequence: the records park in
-    /// the place taken before the rows became visible
+    /// the place taken before the rows became visible. The place is taken
+    /// before an index build is looked for, and a build looks for places
+    /// once it holds the table, so one of them sees the other: a build of
+    /// the transaction's own is refused, or this publication is, as a write
+    /// conflict that publishes nothing. It does not wait: its caller holds
+    /// this store, which a build of the transaction's own reads. A build
+    /// seen before the place is taken refuses it with no place taken, and
+    /// a transaction that ended gets its own error, build or not
     #[cold]
     fn publish_outside_commit(&mut self) -> Result<(), Error> {
-        let place = (self.parent_store.visibility_checker.as_ref())
-            .and_then(|checker| checker.reserve_publication(self.txn_id));
-        let published = self.publish();
+        let (store, txn_id) = (Arc::clone(&self.parent_store), self.txn_id);
+        // Asked without touching the transaction's state: an open one is
+        // refused as a conflict, one that ended goes on to its own error
+        let building = || {
+            store.index_building()
+                && (store.visibility_checker.as_ref())
+                    .is_none_or(|checker| matches!(checker.writer_state(txn_id), WriterState::Open))
+        };
+        let conflict = || {
+            Error::write_conflict(
+                store.table_name(),
+                None,
+                None,
+                "an index was being built on the table",
+            )
+        };
+        if building() {
+            return Err(conflict());
+        }
+        let place = (store.visibility_checker.as_ref())
+            .and_then(|checker| checker.reserve_publication_in(txn_id, &store));
+        let published = match building() {
+            true => Err(conflict()),
+            false => self.publish(),
+        };
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::raw_publication_made();
         if place.is_some()

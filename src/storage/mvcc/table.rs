@@ -34,6 +34,7 @@ use crate::storage::mvcc::index_plan::{self, IndexPlan, Read};
 use crate::storage::mvcc::registry::{CommitCut, StatementView};
 use crate::storage::mvcc::scanner::{HotScanner, MVCCScanner};
 use crate::storage::mvcc::txn_gate::{GateRef, TxnGate};
+use crate::storage::mvcc::version_store::IndexBuildHold;
 use crate::storage::mvcc::version_store::LayoutToken;
 use crate::storage::mvcc::version_store::Reader;
 use crate::storage::mvcc::version_store::TxnStoreWrite;
@@ -42,11 +43,19 @@ use crate::storage::mvcc::version_store::{unique_beside_key, unique_error};
 use crate::storage::mvcc::RowVersion;
 use crate::storage::mvcc::{TransactionVersionStore, TxnTableStore, VersionStore};
 use crate::storage::traits::{
-    FoundVersions, Index, InsertCheck, PlannedUpdate, QueryResult, ScanAccess, Scanner, Table,
-    VersionMark,
+    FoundVersions, Index, IndexJudge, InsertCheck, PlannedUpdate, QueryResult, ScanAccess, Scanner,
+    Table, VersionMark,
 };
 use crate::storage::volume::side_index::{resolve_all, Domain, Resolved};
 use crate::storage::MemoryResult;
+
+/// What an index is filled from: every committed row as it stands, with
+/// commits held off. The transaction building it adds its own rows as it
+/// commits them, and a snapshot it reads at would miss later commits
+const NEWEST_COMMITTED: Reader<'static> = Reader {
+    txn_id: crate::storage::mvcc::registry::INVALID_TRANSACTION_ID + 1,
+    view: None,
+};
 
 /// Given the index entries found for a key, the index's columns and the
 /// key, the row of an entry that still holds the key
@@ -578,6 +587,34 @@ impl MVCCTable {
             txn_id: self.txn_id,
             view: self.view.as_ref(),
         }
+    }
+
+    /// Holds new commits off the table while an index is filled and added,
+    /// once the commits publishing now are done; a write conflict when they
+    /// are not, or another build holds the table, within 2 s. Refused when
+    /// this transaction published rows here before its commit: the fill
+    /// would leave them out, and the index would miss them once it commits
+    fn hold_commits_for_index(&self) -> Result<IndexBuildHold<'_>> {
+        use crate::common::time_compat::Instant;
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let hold = self
+            .version_store
+            .hold_commits_for_index(deadline)
+            .ok_or_else(|| {
+                Error::write_conflict(
+                    self.name(),
+                    None,
+                    None,
+                    "the table kept committing while an index waited for it",
+                )
+            })?;
+        if self.version_store.published_early_by(self.txn_id) {
+            return Err(Error::NotSupported(
+                "an index on a table this transaction published rows to before its commit"
+                    .to_string(),
+            ));
+        }
+        Ok(hold)
     }
 
     /// Admits this handle to the transaction's rows it shares with earlier
@@ -4855,9 +4892,29 @@ impl Table for MVCCTable {
         index_type: Option<IndexType>,
         beside: Option<&str>,
     ) -> Result<()> {
+        self.create_index_judged(
+            name,
+            columns,
+            is_unique,
+            index_type,
+            beside,
+            &mut IndexJudge::new(&mut |_| Ok(()), false),
+        )
+    }
+
+    fn create_index_judged(
+        &self,
+        name: &str,
+        columns: &[&str],
+        is_unique: bool,
+        index_type: Option<IndexType>,
+        beside: Option<&str>,
+        judge: &mut IndexJudge<'_>,
+    ) -> Result<()> {
         if columns.is_empty() {
             return Err(Error::internal("index must have at least one column"));
         }
+        let _hold = self.hold_commits_for_index()?;
 
         let schema = self.version_store.schema();
 
@@ -5055,10 +5112,10 @@ impl Table for MVCCTable {
         // Collect all entries first, then add in a single batch operation
         let mut entries: Vec<(i64, Vec<Value>)> = Vec::new();
 
-        for row_id in self.version_store.get_all_visible_row_ids(self.reader()) {
+        for row_id in self.version_store.get_all_visible_row_ids(NEWEST_COMMITTED) {
             if let Some(version) = self
                 .version_store
-                .get_visible_version(row_id, self.reader())
+                .get_visible_version(row_id, NEWEST_COMMITTED)
                 && !version.is_deleted()
             {
                 let values: Vec<Value> = col_indices
@@ -5083,7 +5140,11 @@ impl Table for MVCCTable {
                 .collect();
             index.add_batch_slice(&entry_refs)?;
         }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::index_filled();
+        judge.fill(&*index)?;
         self.check_local_unique(&*index, &col_indices)?;
+        judge.judge(&entries)?;
 
         // Add to version store
         self.version_store.add_index(name.to_string(), index);
@@ -5101,7 +5162,31 @@ impl Table for MVCCTable {
         ef_search: usize,
         metric: crate::storage::index::HnswDistanceMetric,
     ) -> Result<()> {
+        self.create_hnsw_index_judged(
+            name,
+            column,
+            is_unique,
+            m,
+            ef_construction,
+            ef_search,
+            metric,
+            &mut IndexJudge::new(&mut |_| Ok(()), false),
+        )
+    }
+
+    fn create_hnsw_index_judged(
+        &self,
+        name: &str,
+        column: &str,
+        is_unique: bool,
+        m: usize,
+        ef_construction: usize,
+        ef_search: usize,
+        metric: crate::storage::index::HnswDistanceMetric,
+        judge: &mut IndexJudge<'_>,
+    ) -> Result<()> {
         super::engine::check_index_name(name, IndexType::Hnsw)?;
+        let _hold = self.hold_commits_for_index()?;
         let schema = self.version_store.schema();
         let (col_idx, col) = schema
             .find_column(column)
@@ -5150,10 +5235,10 @@ impl Table for MVCCTable {
 
         // Populate with existing data
         let mut entries: Vec<(i64, Vec<Value>)> = Vec::new();
-        for row_id in self.version_store.get_all_visible_row_ids(self.reader()) {
+        for row_id in self.version_store.get_all_visible_row_ids(NEWEST_COMMITTED) {
             if let Some(version) = self
                 .version_store
-                .get_visible_version(row_id, self.reader())
+                .get_visible_version(row_id, NEWEST_COMMITTED)
                 && !version.is_deleted()
             {
                 let val = version
@@ -5171,6 +5256,9 @@ impl Table for MVCCTable {
                 .collect();
             index.add_batch_slice(&entry_refs)?;
         }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::index_filled();
+        judge.fill(&*index)?;
         self.check_local_unique(&*index, &[col_idx])?;
 
         self.version_store.add_index(name.to_string(), index);
@@ -5420,6 +5508,19 @@ impl Table for MVCCTable {
         is_unique: bool,
         custom_name: Option<&str>,
     ) -> Result<()> {
+        let mut accept = |_: &[(i64, Vec<Value>)]| Ok(());
+        let judge = &mut IndexJudge::new(&mut accept, false);
+        self.create_btree_index_judged(column_name, is_unique, custom_name, judge)
+    }
+
+    fn create_btree_index_judged(
+        &self,
+        column_name: &str,
+        is_unique: bool,
+        custom_name: Option<&str>,
+        judge: &mut IndexJudge<'_>,
+    ) -> Result<()> {
+        let _hold = self.hold_commits_for_index()?;
         // Find the column
         let schema = self.version_store.schema();
         let (col_idx, col) = schema
@@ -5474,10 +5575,10 @@ impl Table for MVCCTable {
         let mut entries: Vec<(i64, Vec<Value>)> = Vec::new();
 
         // Scan all visible rows
-        for row_id in self.version_store.get_all_visible_row_ids(self.reader()) {
+        for row_id in self.version_store.get_all_visible_row_ids(NEWEST_COMMITTED) {
             if let Some(version) = self
                 .version_store
-                .get_visible_version(row_id, self.reader())
+                .get_visible_version(row_id, NEWEST_COMMITTED)
                 && !version.is_deleted()
                 && let Some(value) = version.data.get(col_idx)
             {
@@ -5493,7 +5594,10 @@ impl Table for MVCCTable {
                 .collect();
             index.add_batch_slice(&entry_refs)?;
         }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::index_filled();
         self.check_local_unique(&index, &[col_idx])?;
+        judge.judge(&entries)?;
 
         // Add to version store
         self.version_store.add_index(index_name, Arc::new(index));

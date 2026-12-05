@@ -42,6 +42,80 @@ impl<T: Table> AsTable for T {
     }
 }
 
+/// What an index build hands the rows it filled the index with, as (row
+/// id, key), and the filled index, before the index is added; an error
+/// refuses the index. Only the crate builds one. A table that overrides a
+/// judged build calls [`Self::fill`] and [`Self::judge`] with commits
+/// held off its rows, then adds the index
+pub struct IndexJudge<'a> {
+    check: &'a mut JudgeRows<'a>,
+    /// The table has sealed rows the filled rows are judged against
+    sealed: bool,
+    /// Adds the sealed rows to the filled index, before it is added
+    fill: Option<&'a mut FillIndex<'a>>,
+}
+
+type JudgeRows<'a> = dyn FnMut(&[(i64, Vec<Value>)]) -> Result<()> + 'a;
+type FillIndex<'a> = dyn FnMut(&dyn Index) -> Result<()> + 'a;
+
+impl<'a> IndexJudge<'a> {
+    pub(crate) fn new(check: &'a mut JudgeRows<'a>, sealed: bool) -> Self {
+        Self {
+            check,
+            sealed,
+            fill: None,
+        }
+    }
+
+    /// The judge with `fill` adding the sealed rows to the index
+    pub(crate) fn filling(self, fill: &'a mut FillIndex<'a>) -> Self {
+        Self {
+            fill: Some(fill),
+            ..self
+        }
+    }
+
+    /// Judges the rows the index was filled with
+    pub fn judge(&mut self, rows: &[(i64, Vec<Value>)]) -> Result<()> {
+        (self.check)(rows)
+    }
+
+    /// Adds the sealed rows to `index`, filled from the hot rows and not
+    /// yet added
+    pub fn fill(&mut self, index: &dyn Index) -> Result<()> {
+        match &mut self.fill {
+            Some(fill) => fill(index),
+            None => Ok(()),
+        }
+    }
+
+    /// For a table that cannot fill an index it has not added yet: the
+    /// sealed rows go into `name` once it is made, and an error drops it
+    fn fill_made(&mut self, table: &(impl Table + ?Sized), name: &str) -> Result<()> {
+        let Some(index) = table.get_index(name) else {
+            return Ok(());
+        };
+        let filled = self
+            .fill(&*index)
+            .and_then(|()| table.check_local_rows_unique(name));
+        if filled.is_err() {
+            let _ = table.drop_index(name);
+        }
+        filled
+    }
+
+    /// For a table that cannot hand over its rows: refused when there are
+    /// sealed rows to judge them against
+    pub(crate) fn without_rows(&self) -> Result<()> {
+        match self.sealed {
+            true => Err(Error::NotSupported(
+                "a unique index over sealed rows on this table".to_string(),
+            )),
+            false => Ok(()),
+        }
+    }
+}
+
 /// The volume key check a segmented table runs inside its hot table's
 /// insert, and what it keeps of the row; only the crate builds one
 pub struct InsertCheck<'a> {
@@ -999,6 +1073,29 @@ pub trait Table: Send + Sync + AsTable {
         Err(Error::NotSupported("create_index_beside".to_string()))
     }
 
+    /// Creates an index as [`Self::create_index_beside`] does, handing
+    /// `judge` the rows it was filled with, as (row id, key), before it is
+    /// added; an error from `judge` leaves no index behind. A table that
+    /// cannot hand its rows over is refused one over sealed rows, and
+    /// otherwise creates it as [`Self::create_index`] or
+    /// [`Self::create_index_beside`] does
+    fn create_index_judged(
+        &self,
+        name: &str,
+        columns: &[&str],
+        is_unique: bool,
+        index_type: Option<IndexType>,
+        beside: Option<&str>,
+        judge: &mut IndexJudge<'_>,
+    ) -> Result<()> {
+        judge.without_rows()?;
+        match (index_type, beside) {
+            (None, None) => self.create_index(name, columns, is_unique)?,
+            _ => self.create_index_beside(name, columns, is_unique, index_type, beside)?,
+        }
+        judge.fill_made(self, name)
+    }
+
     /// Creates an HNSW index with custom parameters
     ///
     /// # Arguments
@@ -1034,6 +1131,33 @@ pub trait Table: Send + Sync + AsTable {
         ))
     }
 
+    /// Creates an HNSW index as [`Self::create_hnsw_index`] does, judged
+    /// as [`Self::create_index_judged`] judges
+    #[allow(clippy::too_many_arguments)]
+    fn create_hnsw_index_judged(
+        &self,
+        name: &str,
+        column: &str,
+        is_unique: bool,
+        m: usize,
+        ef_construction: usize,
+        ef_search: usize,
+        metric: crate::storage::index::HnswDistanceMetric,
+        judge: &mut IndexJudge<'_>,
+    ) -> Result<()> {
+        judge.without_rows()?;
+        self.create_hnsw_index(
+            name,
+            column,
+            is_unique,
+            m,
+            ef_construction,
+            ef_search,
+            metric,
+        )?;
+        judge.fill_made(self, name)
+    }
+
     /// Refuses the unique index `name` when this transaction's own new rows
     /// break it against what the index holds now, as after a later fill
     fn check_local_rows_unique(&self, name: &str) -> Result<()> {
@@ -1055,6 +1179,19 @@ pub trait Table: Send + Sync + AsTable {
         is_unique: bool,
         custom_name: Option<&str>,
     ) -> Result<()>;
+
+    /// Creates a btree index as [`Self::create_btree_index`] does, judged
+    /// as [`Self::create_index_judged`] judges
+    fn create_btree_index_judged(
+        &self,
+        column_name: &str,
+        is_unique: bool,
+        custom_name: Option<&str>,
+        judge: &mut IndexJudge<'_>,
+    ) -> Result<()> {
+        judge.without_rows()?;
+        self.create_btree_index(column_name, is_unique, custom_name)
+    }
 
     /// Checks if an index exists on a specific column
     ///
