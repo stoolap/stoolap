@@ -1762,6 +1762,16 @@ impl Drop for PublishGuard {
     }
 }
 
+/// New commits held off a table while an index is built on it; see
+/// VersionStore::hold_commits_for_index
+pub struct IndexBuildHold<'a>(&'a VersionStore);
+
+impl Drop for IndexBuildHold<'_> {
+    fn drop(&mut self) {
+        self.0.index_build.store(false, Ordering::SeqCst);
+    }
+}
+
 /// A table closed for a change of a column's definition, opened again when
 /// this goes, whether the change completed or not
 pub struct ColumnClosure {
@@ -1822,6 +1832,8 @@ impl Drop for GcAdmission<'_> {
 pub struct PublishHold {
     guards: SmallVec<[PublishGuard; 4]>,
     stores: SmallVec<[Arc<TxnTableStore>; 4]>,
+    /// An index was being built on a table as the commit was counted on it
+    building: bool,
 }
 
 impl PublishHold {
@@ -1832,7 +1844,45 @@ impl PublishHold {
         commit_seq: i64,
     ) {
         self.guards.push(version_store.begin_publish(commit_seq));
+        // Read after the count: a build raises its flag before it reads
+        // the count, so one of the two sees the other
+        self.building |= version_store.index_build.load(Ordering::SeqCst);
         self.stores.push(txn_store);
+    }
+
+    /// Waits, counted on none of its tables, while an index is built on
+    /// any of them: the build waits for its table's count to reach zero,
+    /// and the commit, counted again once none is built, reads the indexes
+    /// with the new ones among them. Called with no lock held
+    pub fn wait_for_index_builds(&self) {
+        if self.building {
+            self.step_out_for_index_builds();
+        }
+    }
+
+    #[inline]
+    fn building(&self) -> bool {
+        (self.guards.iter()).any(|guard| guard.store.index_build.load(Ordering::SeqCst))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_out_for_index_builds(&self) {
+        while self.building() {
+            for guard in &self.guards {
+                guard.store.publishing.fetch_sub(1, Ordering::SeqCst);
+            }
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::commit_waiting_for_index();
+            // Single-threaded: no build runs beside a commit
+            #[cfg(not(target_arch = "wasm32"))]
+            while self.building() {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            for guard in &self.guards {
+                guard.store.publishing.fetch_add(1, Ordering::SeqCst);
+            }
+        }
     }
 
     /// True when a table this commit wrote holds `max_rows` committed hot
@@ -2220,6 +2270,9 @@ pub struct VersionStore {
     upsert_mutex: Arc<parking_lot::Mutex<()>>,
     /// Commits between their index updates and their versions being visible
     publishing: AtomicUsize,
+    /// Raised while an index is filled and added: a commit that would begin
+    /// publishing waits for it to fall; see `hold_commits_for_index`
+    index_build: AtomicBool,
     /// Publishes completed
     publish_epoch: AtomicU64,
     /// The largest commit sequence that began publishing here, set before
@@ -2442,6 +2495,7 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             publishing: AtomicUsize::new(0),
+            index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
             newest_commit_seq: AtomicI64::new(0),
             index_seq: AtomicI64::new(0),
@@ -2492,6 +2546,7 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             publishing: AtomicUsize::new(0),
+            index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
             newest_commit_seq: AtomicI64::new(0),
             index_seq: AtomicI64::new(0),
@@ -5026,6 +5081,31 @@ impl VersionStore {
         PublishGuard {
             store: Arc::clone(self),
         }
+    }
+
+    /// Holds new commits off the table until the returned hold goes, once
+    /// those publishing now are done: an index filled and added under it
+    /// misses no row a commit publishes. None when another build holds the
+    /// table, or a publication is still running, at `deadline`
+    pub fn hold_commits_for_index(
+        &self,
+        deadline: crate::common::time_compat::Instant,
+    ) -> Option<IndexBuildHold<'_>> {
+        while self
+            .index_build
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            if cfg!(target_arch = "wasm32")
+                || crate::common::time_compat::Instant::now() >= deadline
+            {
+                return None;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        let hold = IndexBuildHold(self);
+        self.wait_until_quiet(deadline).then_some(hold)
     }
 
     /// Admits a GC pass until the guard goes; None once a column change
@@ -8917,6 +8997,8 @@ pub struct TxnTableStore {
     /// The layout the transaction's rows are written under, or `NO_ROWS`
     rows: AtomicU64,
     parent: u64,
+    /// The parent's unique index generation before any write was checked
+    unique_at: u64,
 }
 
 impl TxnTableStore {
@@ -8927,8 +9009,21 @@ impl TxnTableStore {
     /// A store whose first handle reads under `layout`, admitted before any
     /// other handle of the transaction can reach the store
     pub fn admitted_at(store: TransactionVersionStore, layout: u64) -> Self {
+        let unique_at = store.parent_store.unique_generation();
+        Self::admitted_with(store, layout, unique_at)
+    }
+
+    /// `admitted_at`, opened when the parent's unique index generation was
+    /// `unique_at`: read before the store is made, as reading the store's
+    /// parent first copies the store
+    pub(crate) fn admitted_with(
+        store: TransactionVersionStore,
+        layout: u64,
+        unique_at: u64,
+    ) -> Self {
         Self {
             parent: store.parent_store.store_id,
+            unique_at,
             rows: AtomicU64::new(store.layout_bound().unwrap_or(NO_ROWS)),
             store: RwLock::new(store),
             newest: AtomicU64::new(layout),
@@ -8943,6 +9038,12 @@ impl TxnTableStore {
     /// Whether the store was opened over `store`
     pub(crate) fn is_over(&self, store: &VersionStore) -> bool {
         self.parent == store.store_id
+    }
+
+    /// Whether `store`'s indexes changed since this store was opened, so a
+    /// unique index the writes were not checked against may stand
+    pub(crate) fn indexes_moved(&self, store: &VersionStore) -> bool {
+        store.unique_generation() != self.unique_at
     }
 
     /// Admits a handle that reads `store` under `layout`: the transaction's

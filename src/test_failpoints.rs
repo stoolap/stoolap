@@ -3637,6 +3637,9 @@ thread_local! {
     static BLOCK_STORE_DROPS: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
     static COMMIT_FENCE_HOOK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    static INDEX_SEALED_KEYS_HOOK: HookSlot = RefCell::new(None);
+    static INDEX_FILLED_HOOK: HookSlot = RefCell::new(None);
+    static COMMIT_WAITING_FOR_INDEX_HOOK: HookSlot = RefCell::new(None);
     static SEAL_GENERATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_ROUND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RECHECK_STORE_LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3668,6 +3671,36 @@ pub(crate) fn commit_fence_next() {
             }
         });
     }
+}
+
+/// Run once on this thread when a unique index it builds on a table with
+/// volumes has read the sealed rows' keys, before commits are held off
+pub fn on_index_sealed_keys_read(hook: impl FnOnce() + 'static) {
+    INDEX_SEALED_KEYS_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn index_sealed_keys_read() {
+    run_hook(&INDEX_SEALED_KEYS_HOOK);
+}
+
+/// Run once on this thread when an index it builds is filled and judged,
+/// commits held off, before it is added
+pub fn on_index_filled(hook: impl FnOnce() + 'static) {
+    INDEX_FILLED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn index_filled() {
+    run_hook(&INDEX_FILLED_HOOK);
+}
+
+/// Run once on this thread when its commit waits for an index build on a
+/// table it writes, out of the table's publishing count
+pub fn on_commit_waiting_for_index(hook: impl FnOnce() + 'static) {
+    COMMIT_WAITING_FOR_INDEX_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn commit_waiting_for_index() {
+    run_hook(&COMMIT_WAITING_FOR_INDEX_HOOK);
 }
 
 /// Run once on this thread when its commit dropped a cold recheck round
@@ -4821,6 +4854,9 @@ pub fn reset_all() {
     COLD_RECHECK_HOOK.with(|slot| *slot.borrow_mut() = None);
     TABLE_WAL_RECORDED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_FENCE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_SEALED_KEYS_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_FILLED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMMIT_WAITING_FOR_INDEX_HOOK.with(|slot| *slot.borrow_mut() = None);
     SEAL_GENERATION_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_ROUND_HOOK.with(|slot| *slot.borrow_mut() = None);
     STATEMENT_ADMITTED_HOOK.with(|slot| *slot.borrow_mut() = None);

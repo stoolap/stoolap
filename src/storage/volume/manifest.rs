@@ -2108,6 +2108,11 @@ pub struct SegmentManager {
     /// The table has its id and its files still lie in the directory named
     /// after it: the log may not restate the table with the id yet
     awaits_move: std::sync::atomic::AtomicBool,
+    /// The engine's DDL guard, which an index build on the table holds: a
+    /// seal, a volume load and a compaction publish under it, so the
+    /// volumes stay as the build read them. Unset for a manager no engine
+    /// opened a table handle over
+    ddl: std::sync::OnceLock<Arc<parking_lot::ReentrantMutex<()>>>,
 }
 
 impl SegmentManager {
@@ -2147,6 +2152,7 @@ impl SegmentManager {
             shortcut_trusted: std::sync::atomic::AtomicBool::new(true),
             table_id: std::sync::OnceLock::new(),
             awaits_move: std::sync::atomic::AtomicBool::new(false),
+            ddl: std::sync::OnceLock::new(),
         }
     }
 
@@ -2203,7 +2209,21 @@ impl SegmentManager {
             shortcut_trusted: std::sync::atomic::AtomicBool::new(trusted),
             table_id,
             awaits_move: std::sync::atomic::AtomicBool::new(false),
+            ddl: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Hands the manager the engine's DDL guard, once
+    pub(crate) fn note_ddl_guard(&self, ddl: &Arc<parking_lot::ReentrantMutex<()>>) {
+        if self.ddl.get().is_none() {
+            let _ = self.ddl.set(Arc::clone(ddl));
+        }
+    }
+
+    /// The DDL guard an index build holds, so the volumes stay as it read
+    /// them and no seal moves hot rows out from under it
+    pub(crate) fn hold_volumes(&self) -> Option<parking_lot::ReentrantMutexGuard<'_, ()>> {
+        self.ddl.get().map(|ddl| ddl.lock())
     }
 
     /// Get the table name.

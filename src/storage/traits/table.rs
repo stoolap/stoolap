@@ -42,6 +42,10 @@ impl<T: Table> AsTable for T {
     }
 }
 
+/// What an index build hands the rows it filled the index with, as (row
+/// id, key), before the index is added; an error refuses the index
+pub type IndexJudge<'a> = dyn FnMut(&[(i64, Vec<Value>)]) -> Result<()> + 'a;
+
 /// The volume key check a segmented table runs inside its hot table's
 /// insert, and what it keeps of the row; only the crate builds one
 pub struct InsertCheck<'a> {
@@ -999,6 +1003,23 @@ pub trait Table: Send + Sync + AsTable {
         Err(Error::NotSupported("create_index_beside".to_string()))
     }
 
+    /// Creates an index as [`Self::create_index_beside`] does, handing
+    /// `judge` the rows it was filled with, as (row id, key), before it is
+    /// added; an error from `judge` leaves no index behind. A table that
+    /// cannot hand its rows over hands none, and judges before it creates
+    fn create_index_judged(
+        &self,
+        name: &str,
+        columns: &[&str],
+        is_unique: bool,
+        index_type: Option<IndexType>,
+        beside: Option<&str>,
+        judge: &mut IndexJudge<'_>,
+    ) -> Result<()> {
+        judge(&[])?;
+        self.create_index_beside(name, columns, is_unique, index_type, beside)
+    }
+
     /// Creates an HNSW index with custom parameters
     ///
     /// # Arguments
@@ -1055,6 +1076,19 @@ pub trait Table: Send + Sync + AsTable {
         is_unique: bool,
         custom_name: Option<&str>,
     ) -> Result<()>;
+
+    /// Creates a btree index as [`Self::create_btree_index`] does, judged
+    /// as [`Self::create_index_judged`] judges
+    fn create_btree_index_judged(
+        &self,
+        column_name: &str,
+        is_unique: bool,
+        custom_name: Option<&str>,
+        judge: &mut IndexJudge<'_>,
+    ) -> Result<()> {
+        judge(&[])?;
+        self.create_btree_index(column_name, is_unique, custom_name)
+    }
 
     /// Checks if an index exists on a specific column
     ///
