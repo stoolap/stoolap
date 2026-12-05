@@ -560,29 +560,25 @@ impl Ord for Ranked {
 const TOP_K_WALK_BUDGET: usize = 65_536;
 
 /// About how many rows a walk passes, its filter read on each, for the cost
-/// of one row an index read finds and builds whole
-const TOP_K_WALK_ROWS_PER_READ: f64 = 8.0;
+/// of one row an index read finds
+const TOP_K_WALK_ROWS_PER_READ: usize = 8;
 
 /// Whether a walk that passed `walked` sealed rows and found `found` of the
 /// `needed` its WHERE passes is past its budget, with more left to walk
-/// than the index read costs, both judged by the share of rows passed that
-/// the WHERE kept. The walk passes at most the rows it has not; the read
-/// builds each row it finds in the `sided` rows of volumes whose side file
-/// reads the WHERE's index, and scans the `unsided` rest whole
+/// than the `read` the volumes' own read of the WHERE costs. The walk is
+/// judged by the share of rows passed that the WHERE kept, and passes at
+/// most the `left` rows it has not reached
 fn walk_costs_more(
-    found: usize,
-    needed: usize,
-    walked: usize,
-    (sided, unsided): (usize, usize),
+    (found, needed): (usize, usize),
+    (walked, left): (usize, usize),
+    read: usize,
 ) -> bool {
     if walked < TOP_K_WALK_BUDGET {
         return false;
     }
     let share = (found as f64 + 1.0) / walked as f64;
-    let left = sided.saturating_add(unsided).saturating_sub(walked) as f64;
-    let walk = (needed.saturating_sub(found) as f64 / share).min(left);
-    let read = TOP_K_WALK_ROWS_PER_READ * share * sided as f64 + unsided as f64;
-    walk > read
+    let walk = (needed.saturating_sub(found) as f64 / share).min(left as f64);
+    walk > read as f64
 }
 
 /// The best `k` rows seen so far by one column, ties broken by row id
@@ -8369,9 +8365,10 @@ impl Table for SegmentedTable {
                         && !eq_names(column, column_name)
                         && self.hot.has_index_on_column(column)
                 });
-            // The sealed rows of volumes a side file the WHERE asks reads, and
-            // of those none does; taken once the walk reaches its budget
-            let mut split: Option<(usize, usize)> = None;
+            // What the volumes' own read of the WHERE would read of each
+            // volume and its cost, taken once the walk reaches its budget
+            let mut asks: Option<ReachAsks<'_>> = None;
+            let (mut read, mut reaches) = (0usize, Vec::new());
             let (mut walked, mut found) = (0usize, 0usize);
             let wanted = needed;
             let mut hot_skip: KeySet<i64> =
@@ -8421,6 +8418,11 @@ impl Table for SegmentedTable {
                 }
             }
             ordered.sort_by(|a, b| keep.bound_order(a.2, b.2));
+            // The sealed rows the walk has not reached yet
+            let mut unreached: usize = ordered
+                .iter()
+                .map(|&(i, ..)| volumes[i].1.volume.meta.row_count)
+                .sum();
 
             let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
             #[cfg(any(test, feature = "test-failpoints"))]
@@ -8465,7 +8467,10 @@ impl Table for SegmentedTable {
                                 cs: &super::manifest::ColdSegment,
                                 mapping: &super::writer::ColumnMapping,
                                 (start, end): (usize, usize),
-                                walk: Option<super::secondary::SidePlan>,
+                                (walk, positions): (
+                Option<super::secondary::SidePlan>,
+                Option<Vec<usize>>,
+            ),
                                 ordered: Option<bool>|
              -> Result<VolumeScanner> {
                 let mut scanner =
@@ -8481,6 +8486,9 @@ impl Table for SegmentedTable {
                 }
                 if let Some(walk) = walk {
                     scanner.set_side_plan(walk);
+                }
+                if let Some(positions) = positions {
+                    scanner.set_positions(positions);
                 }
                 if let Some(ascending) = ordered {
                     scanner.set_ordered_walk(ascending);
@@ -8553,6 +8561,7 @@ impl Table for SegmentedTable {
                     break;
                 }
                 let (seg_id, cs) = &volumes[i];
+                unreached -= cs.volume.meta.row_count;
                 let (should_skip, mut narrow_start, mut narrow_end) =
                     Self::prune_volume(&cs.volume, &cs.mapping, &comparisons, &bloom_hashes)?;
                 if should_skip {
@@ -8601,8 +8610,14 @@ impl Table for SegmentedTable {
                                 #[cfg(feature = "test-failpoints")]
                                 crate::test_failpoints::top_k_side_round();
                                 let rows = (0, vol.meta.row_count);
-                                let mut scanner =
-                                    open_scanner(vol, cs, &mapping, rows, Some(walk), None)?;
+                                let mut scanner = open_scanner(
+                                    vol,
+                                    cs,
+                                    &mapping,
+                                    rows,
+                                    (Some(walk), None),
+                                    None,
+                                )?;
                                 keep.held_from(slot, &mut held_here);
                                 take_rows(&mut scanner, keep, (slot, vcol, sorted), &held_here)?;
                                 Ok(scanner.side_walked())
@@ -8644,6 +8659,7 @@ impl Table for SegmentedTable {
                 // Bound order, not physical order: a volume written out of time order
                 // has its best group anywhere. A group without a bound goes first.
                 groups.sort_by(|a, b| keep.bound_order(a.2, b.2));
+                let mut unreached_here: usize = groups.iter().map(|g| g.1 - g.0).sum();
 
                 for (start, end, group_bound) in groups {
                     if let Some(bound) = group_bound
@@ -8658,7 +8674,8 @@ impl Table for SegmentedTable {
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::top_k_group_scanned();
                     let mut scanner =
-                        open_scanner(vol, cs, &mapping, (start, end), None, walk_order)?;
+                        open_scanner(vol, cs, &mapping, (start, end), (None, None), walk_order)?;
+                    unreached_here -= end - start;
                     let passed =
                         take_rows(&mut scanner, &mut keep, (slot, vcol, sorted), &held_here)?;
                     if switchable && found < wanted {
@@ -8674,70 +8691,78 @@ impl Table for SegmentedTable {
                         if walked < TOP_K_WALK_BUDGET {
                             continue;
                         }
-                        let split = *split.get_or_insert_with(|| {
-                            let sides = self.side_asks(&comparisons);
-                            volumes.iter().fold((0, 0), |(sided, unsided), (_, cs)| {
-                                let rows = cs.volume.meta.row_count;
-                                match sides.iter().any(|ask| {
-                                    cs.side_for(&ask.def, ask.keys.range().capability())
-                                        .is_some()
-                                }) {
-                                    true => (sided + rows, unsided),
-                                    false => (sided, unsided + rows),
-                                }
-                            })
-                        });
-                        if walk_costs_more(found, wanted, walked, split) {
+                        // Each volume as the WHERE's own read would take it:
+                        // the rows a side file or a unique index finds, or
+                        // the range it scans
+                        if asks.is_none() {
+                            let priced = asks.insert(self.reach_asks(&comparisons)?);
+                            for (at, (_, cs)) in volumes.iter().enumerate() {
+                                let Some(reach) = self.volume_reach(cs, priced)? else {
+                                    continue;
+                                };
+                                read += match (&reach.positions, &reach.walk) {
+                                    (Some(positions), _) => {
+                                        TOP_K_WALK_ROWS_PER_READ * positions.len()
+                                    }
+                                    (None, Some(walk)) => {
+                                        TOP_K_WALK_ROWS_PER_READ * walk.candidates() as usize
+                                    }
+                                    (None, None) => reach.end - reach.start,
+                                };
+                                reaches.push((at, reach));
+                            }
+                        }
+                        let left = unreached + unreached_here;
+                        if walk_costs_more((found, wanted), (walked, left), read) {
                             by_index = true;
                             break 'walk;
                         }
                     }
                 }
             }
-            // The volumes' rows the WHERE passes, read as the statement's own
-            // read takes them, by the side files where they answer, beside
-            // the hot rows and the sealed ones already kept
-            if by_index {
+            // The volumes' rows the WHERE passes, read as the walk priced
+            // them, beside the hot rows and the sealed ones already kept.
+            // Rows are kept as the walk keeps them, built whole only once
+            // past the offset
+            if let Some(asks) = asks.filter(|_| by_index) {
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::top_k_index_read();
-                let held: KeySet<i64> = keep.row_ids().collect();
-                let read: Option<Vec<bool>> = needed.as_ref().map(|read| {
-                    read.iter()
-                        .enumerate()
-                        .map(|(ci, &read)| {
-                            read || columns.is_none_or(|c| *c.get(ci).unwrap_or(&true))
-                        })
-                        .collect()
-                });
-                let Some(scanners) = self.create_segment_scanners_filtered(
-                    &all_cols,
-                    read.as_deref(),
-                    where_expr,
-                    (*hot_skip_arc).clone(),
-                    generation,
-                    cut.clone(),
-                    deadline,
-                )?
-                else {
-                    return Ok(None);
-                };
-                for mut scanner in scanners {
-                    while scanner.next() {
-                        // Taken only when kept, so a passed row leaves its buffer
-                        let row_id = scanner.current_row_id();
-                        if held.contains(&row_id)
-                            || !(scanner.row().get(col_idx))
-                                .is_some_and(|key| keep.admits(key, row_id))
-                            || (sealed_copies_checked && self.hot.has_row_id(row_id)?)
-                        {
-                            continue;
-                        }
-                        let (row_id, row) = scanner.take_row_with_id();
-                        keep.offer(row_id, row);
+                let mut held: Vec<i64> = keep.row_ids().collect();
+                held.sort_unstable();
+                for (at, reach) in reaches {
+                    let (seg_id, cs) = &volumes[at];
+                    let loaded;
+                    let vol: &Arc<FrozenVolume> = if cs.volume.is_cold() {
+                        loaded = match self.load_captured(*seg_id, cs.file.as_ref())? {
+                            Some(v) => v,
+                            None => continue,
+                        };
+                        &loaded
+                    } else {
+                        &cs.volume
+                    };
+                    let Some(range) = Self::reach_range(cs, vol, (&reach, false), &asks)? else {
+                        continue;
+                    };
+                    let Some(vcol) = cs.mapping.volume_column(vol, &col_lower) else {
+                        return Ok(Some(None));
+                    };
+                    let slot = kept_from.len();
+                    if needed.is_some() {
+                        kept_from.push((Arc::clone(vol), cs.mapping.clone()));
                     }
-                    if let Some(e) = scanner.err() {
-                        return Err(e.clone());
-                    }
+                    let VolumeReach {
+                        walk, positions, ..
+                    } = reach;
+                    let mut scanner = open_scanner(
+                        vol,
+                        cs,
+                        &cs.mapping,
+                        range,
+                        (walk.map(|walk| *walk), positions),
+                        None,
+                    )?;
+                    take_rows(&mut scanner, &mut keep, (slot, vcol, false), &held)?;
                 }
             }
             self.check_cold()?;

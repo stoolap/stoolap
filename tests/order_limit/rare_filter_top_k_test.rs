@@ -307,6 +307,31 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
             ],
             "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 1",
         ),
+        (
+            "a key the side file holds for more than the volumes' read takes by it: \
+             the read scans them whole",
+            &[
+                "CREATE INDEX su ON s(u)",
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value <= 65536 THEN 2 * (value % 2) ELSE value % 2 END \
+                 FROM generate_series(1, 200000)",
+                "PRAGMA CHECKPOINT",
+            ],
+            "SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 1",
+        ),
+        (
+            "the zone maps rule out the first three of four row groups and the last \
+             is walked whole: no row is left to walk",
+            &[
+                "CREATE INDEX su ON s(u)",
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value > 196608 AND value % 128 = 0 THEN 7 \
+                 ELSE 1000 + value % 997 END \
+                 FROM generate_series(1, 262144)",
+                "PRAGMA CHECKPOINT",
+            ],
+            "SELECT id, v FROM s WHERE u = 7 ORDER BY v LIMIT 1 OFFSET 9999",
+        ),
     ];
     for &(meets, setup, sql) in shapes {
         let dir = tempfile::tempdir().unwrap();
