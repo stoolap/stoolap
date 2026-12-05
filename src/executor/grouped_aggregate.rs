@@ -19,6 +19,7 @@ use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::names::eq_names;
 use crate::common::SmartString;
 use crate::core::{DataType, Error, Result, Row, RowVec, Schema, Value};
+use crate::functions::global_registry;
 use crate::parser::ast::{Expression, GroupByModifier, SelectStatement};
 use crate::storage::expression::Expression as StorageExpr;
 use crate::storage::index::id_list::GroupIds;
@@ -40,6 +41,7 @@ use super::planned_aggregate::{AggregatePlan, AggregateRead};
 use super::prepared_select::PreparedCalls;
 use super::query_classification::QueryClassification;
 use super::row_count::rows_needed;
+use super::volatility::statement_draws_per_call;
 use super::Executor;
 
 /// Where a statement that groups one table by its columns reads its
@@ -381,7 +383,8 @@ impl Executor {
     /// its projection, `computed` its WHERE's computed conditions' programs.
     /// The table gives its groups in another order than the scan meets
     /// them, so an error of one of them is the scan's to raise: it meets
-    /// the groups in the order the statement's rows give them
+    /// the groups in the order the statement's rows give them. A statement
+    /// drawing per call would draw again in the scan, so its error stands
     pub(crate) fn grouped_aggregate(
         &self,
         table: &dyn Table,
@@ -398,6 +401,7 @@ impl Executor {
     ) -> Result<Option<Box<dyn QueryResult>>> {
         match self.table_groups(table, stmt, aggregations, read, run, all_columns) {
             Err(Error::QueryCancelled) => Err(Error::QueryCancelled),
+            Err(e) if statement_draws_per_call(stmt, global_registry()) => Err(e),
             Err(_) => Ok(None),
             answer => answer,
         }

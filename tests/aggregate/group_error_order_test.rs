@@ -16,6 +16,11 @@
 //! group the statement's rows give first, whether the table groups the rows
 //! or the scan does
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use stoolap::core::Value;
+use stoolap::functions::scalar::SleepFunction;
+use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
 use stoolap::Database;
 
 use crate::oracle;
@@ -84,4 +89,79 @@ fn a_failing_group_raises_the_error_of_the_first_group_read() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+static DRAWS: AtomicI64 = AtomicI64::new(0);
+
+/// TEXT that reads as no INTEGER at its first call, then as 7
+#[derive(Default)]
+struct FirstBad;
+
+impl ScalarFunction for FirstBad {
+    fn name(&self) -> &str {
+        "GROUP_ERROR_FIRST_BAD"
+    }
+
+    fn info(&self) -> FunctionInfo {
+        FunctionInfo {
+            name: "GROUP_ERROR_FIRST_BAD".into(),
+            ..SleepFunction.info()
+        }
+    }
+
+    fn evaluate(&self, _args: &[Value]) -> stoolap::core::Result<Value> {
+        let text = match DRAWS.fetch_add(1, Ordering::Relaxed) {
+            0 => "bad",
+            _ => "7",
+        };
+        Ok(Value::text(text))
+    }
+
+    fn clone_box(&self) -> Box<dyn ScalarFunction> {
+        Box::new(Self)
+    }
+}
+
+/// A statement drawing per call keeps the error of its first draw, as the
+/// scan would draw again
+#[test]
+fn a_grouping_drawing_per_call_is_not_drawn_again_after_its_error() {
+    let _ = global_registry().register_scalar::<FirstBad>();
+    let db = Database::open("memory://group_error_order_per_call").unwrap();
+    for sql in [
+        "CREATE TABLE s (k INTEGER, v INTEGER)",
+        "CREATE INDEX s_k ON s(k)",
+        "INSERT INTO s VALUES (1, 1), (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT k FROM s GROUP BY k HAVING CAST(GROUP_ERROR_FIRST_BAD() AS INTEGER) > 0";
+    DRAWS.store(0, Ordering::Relaxed);
+    let error = "type error: cannot cast TEXT 'bad' to INTEGER".to_string();
+    assert_eq!(rows(&db, sql), Err(error));
+    assert_eq!(DRAWS.load(Ordering::Relaxed), 1);
+}
+
+/// A grouping the deadline stops is not read again by the scan, which
+/// charges no deadline at the table's grouping and would answer
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_cancelled_grouping_is_not_read_again() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{keep_deadlines, pass_deadline_at, FailpointGuard};
+
+    let _guard = FailpointGuard::new();
+    let db = Database::open("memory://group_error_order_cancel").unwrap();
+    for sql in [
+        "PRAGMA QUERY_TIMEOUT = 60000",
+        "CREATE TABLE t (k INTEGER, v INTEGER)",
+        "INSERT INTO t VALUES (1, 1), (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT k, SUM(v) FROM t GROUP BY k HAVING k > 0";
+    pass_deadline_at(DeadlineSite::StorageAggregate);
+    let answer = rows(&db, sql);
+    keep_deadlines();
+    assert_eq!(answer, Err("query cancelled".into()));
 }
