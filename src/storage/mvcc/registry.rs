@@ -1154,9 +1154,10 @@ impl TransactionRegistry {
             taken
         };
         for (_, publication) in taken {
-            match rolled_back {
-                true => publication.undo(),
-                false => publication.release(),
+            if rolled_back {
+                publication.undo();
+            } else {
+                publication.release();
             }
         }
     }
