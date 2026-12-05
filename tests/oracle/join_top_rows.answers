@@ -11,7 +11,7 @@
 4	0e60e062ab76041b	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT $1 [3]
 9	3348ebf883eb0f8f	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT $1 [8]
 6	84949798fe559c89	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT 5
-8	2e90f44d61a7592f	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x LIMIT 7 OFFSET 3
+8	44edc55ab88db806	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x LIMIT 7 OFFSET 3
 1	6abbf4d18cd1f942	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x, t.id LIMIT 0
 8	0a4202bbd74e81c7	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x, t.id OFFSET 150
 1	f0b3060a5cca73d4	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a WHERE CAST(CASE WHEN t.id = 184 THEN 'where' ELSE '1' END AS INTEGER) + u.x > 0 ORDER BY CAST(CASE WHEN t.id = 4 THEN 'early' ELSE '1' END AS INTEGER), t.id LIMIT 3
@@ -32,7 +32,7 @@
 4	dab9f90ac1aa1979	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT $1 [3]
 9	135a6ee11f6d847c	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT $1 [8]
 6	9276db9e198722cb	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT 5
-8	c0f2c912383af461	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x LIMIT 7 OFFSET 3
+8	13b987150832bbcd	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x LIMIT 7 OFFSET 3
 1	6abbf4d18cd1f942	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x, t.id LIMIT 0
 21	4c13ff0732e6b0e2	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x, t.id OFFSET 150
 1	f0b3060a5cca73d4	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a WHERE CAST(CASE WHEN t.id = 184 THEN 'where' ELSE '1' END AS INTEGER) + u.x > 0 ORDER BY CAST(CASE WHEN t.id = 4 THEN 'early' ELSE '1' END AS INTEGER), t.id LIMIT 3

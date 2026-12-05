@@ -5900,32 +5900,36 @@ impl Table for MVCCTable {
         // A cancel is seen every hundred rows, and raised once the walk has
         // let the index go
         let (mut visits, mut cancel) = (0usize, false);
-        let walked = index.walk_keys_ordered(ascending, &nulls_first, &mut |row_id, key| {
-            #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::hot_top_k_visited();
-            visits += 1;
-            if visits % 100 == 0 && deadline.charge(DeadlineSite::IndexWalk, 100).is_err() {
-                cancel = true;
-                return false;
-            }
-            if let Some(version) = self
-                .version_store
-                .get_visible_version(row_id, self.reader())
-                .filter(|version| !version.is_deleted())
-            {
-                let row = self.normalize_row_to_schema(version.data, schema);
-                if columns
-                    .iter()
-                    .zip(key)
-                    .any(|(&at, key)| row.get(at) != Some(key))
-                {
-                    stale = true;
+        // Rows tied across the index's further columns are gathered before
+        // the first is read: past a quarter of the rows, the sort too
+        let tied_most = self.version_store.committed_row_count() / 4;
+        let walked =
+            index.walk_keys_ordered(ascending, &nulls_first, tied_most, &mut |row_id, key| {
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::hot_top_k_visited();
+                visits += 1;
+                if visits % 100 == 0 && deadline.charge(DeadlineSite::IndexWalk, 100).is_err() {
+                    cancel = true;
                     return false;
                 }
-                rows.push((row_id, row));
-            }
-            rows.len() < needed
-        });
+                if let Some(version) = self
+                    .version_store
+                    .get_visible_version(row_id, self.reader())
+                    .filter(|version| !version.is_deleted())
+                {
+                    let row = self.normalize_row_to_schema(version.data, schema);
+                    if columns
+                        .iter()
+                        .zip(key)
+                        .any(|(&at, key)| row.get(at) != Some(key))
+                    {
+                        stale = true;
+                        return false;
+                    }
+                    rows.push((row_id, row));
+                }
+                rows.len() < needed
+            });
         if cancel {
             return Err(Error::QueryCancelled);
         }
