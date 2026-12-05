@@ -125,7 +125,7 @@ impl DeadlineSite {
 
 /// The instant past which a call's statements stop, copied into every
 /// context and result of the call; None runs them to their end
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Deadline(Option<Instant>);
 
 impl Deadline {
