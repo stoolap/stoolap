@@ -1429,6 +1429,11 @@ fn next_memory_index_identity() -> u64 {
 /// made only when asked
 pub(crate) type InsteadKeys<'a> = (usize, &'a dyn Fn(usize) -> Option<(usize, Value)>);
 
+/// The columns a key read of sealed rows reads and the deadline it reads
+/// them under, made only when asked
+pub(crate) type SealedRead<'a> =
+    &'a dyn Fn() -> (Option<&'a [bool]>, crate::common::deadline::Deadline);
+
 /// MVCC Storage Engine
 ///
 /// Provides multi-version concurrency control with snapshot isolation.
@@ -10934,7 +10939,8 @@ impl MVCCEngine {
     /// committed state of one quiet publish epoch, in row id order while the
     /// table has no sealed rows; None when it has and `INSTEAD`, more than
     /// `cap` rows may hold every key, an index cannot answer or the table
-    /// publishes or seals meanwhile
+    /// publishes or seals meanwhile. A sealed row is read as `sealed` asks
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn fetch_latest_equal_in<const INSTEAD: bool>(
         &self,
         table_name: &str,
@@ -10943,6 +10949,7 @@ impl MVCCEngine {
         instead: InsteadKeys<'_>,
         cap: usize,
         token: crate::storage::mvcc::version_store::LayoutToken,
+        sealed: SealedRead<'_>,
     ) -> Result<Option<crate::core::RowVec>> {
         use crate::storage::traits::CappedEqual;
         if !self.is_open() {
@@ -10956,9 +10963,12 @@ impl MVCCEngine {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::before_index_get_manager();
         // Taken by name, none made; a rename after the check below moves this one
+        let renames = self.renames.load(Ordering::Acquire);
         let mgrs = self.segment_managers.read();
         let mgr = mgrs.get(table_name).cloned();
         drop(mgrs);
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::index_get_manager_taken();
         if !self
             .get_version_store(table_name)
             .is_ok_and(|named| Arc::ptr_eq(&named, store))
@@ -10970,10 +10980,13 @@ impl MVCCEngine {
             Some(mgr) => {
                 let generation = mgr.settled_seal_generation();
                 if mgr.has_segments() {
-                    if INSTEAD {
+                    // The manager is the store's while no rename ran across
+                    // taking them both
+                    if INSTEAD || self.renames.load(Ordering::Acquire) != renames {
                         return Ok(None);
                     }
-                    return self.fetch_sealed_equal(table_name, store, (column, value), cap, token);
+                    let key = (column, value);
+                    return self.fetch_sealed_equal(store, mgr, key, (cap, token), sealed());
                 }
                 Some(generation)
             }
@@ -11025,21 +11038,22 @@ impl MVCCEngine {
 
     /// [`Self::fetch_latest_equal_in`]'s read of a table with sealed rows:
     /// the ids the volumes' side files and the hot index hold for `value`,
-    /// each row read as it is now. A volume keeps an updated row's old copy
-    /// until compaction, so a row may no longer hold `value`: the caller
-    /// asks each row the whole WHERE. None when the probe declines or more
-    /// than `cap` ids hold the key, or the table publishes, or is renamed,
-    /// meanwhile
+    /// each row read as it is now from `store` and its manager `mgr`. A
+    /// volume keeps an updated row's old copy until compaction, so only the
+    /// rows that hold `value` now are kept, before the caller asks any its
+    /// WHERE. None when the probe declines or more than `cap` ids hold the
+    /// key, or the table publishes meanwhile
     #[cold]
     #[inline(never)]
     fn fetch_sealed_equal(
         &self,
-        table_name: &str,
         store: &Arc<VersionStore>,
+        mgr: &Arc<crate::storage::volume::manifest::SegmentManager>,
         (column, value): (usize, &Value),
-        cap: usize,
-        token: crate::storage::mvcc::version_store::LayoutToken,
+        (cap, token): (usize, crate::storage::mvcc::version_store::LayoutToken),
+        (needed, deadline): (Option<&[bool]>, crate::common::deadline::Deadline),
     ) -> Result<Option<crate::core::RowVec>> {
+        use crate::storage::expression::{ComparisonExpr, Expression};
         use crate::storage::traits::{CappedEqual, ProbeScratch};
         let Some(epoch) = store.publish_epoch_if_quiet() else {
             return Ok(None);
@@ -11048,16 +11062,23 @@ impl MVCCEngine {
         let Some(name) = schema.columns.get(column).map(|c| c.name.as_str()) else {
             return Ok(None);
         };
-        #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::before_index_get_sealed_table();
-        // A latest committed handle: the probe declines under a snapshot
-        let table = self.operations().get_table_for_transaction(
-            INVALID_TRANSACTION_ID + 1,
-            table_name,
+        // A latest committed handle on the store and manager the plan holds,
+        // as a read committed statement without a view opens one; an
+        // unloaded volume is the normal path's to report
+        let generation = mgr.schema_generation();
+        let hot = MVCCTable::new_for_read(INVALID_TRANSACTION_ID + 1, Arc::clone(store));
+        if mgr.check_available().is_err()
+            || hot.admit_local_rows().is_err()
+            || !mgr.schema_generation_is(generation)
+        {
+            return Ok(None);
+        }
+        let table = crate::storage::volume::table::SegmentedTable::from_captured_schema(
+            Box::new(hot),
+            Arc::clone(mgr),
             None,
-            None,
-            TableUse::Read,
-        )?;
+            generation,
+        );
         // A declined read's side file decisions are the plan's to count
         let held = crate::storage::volume::secondary::HeldReads::new();
         let mut ids = Vec::new();
@@ -11071,19 +11092,18 @@ impl MVCCEngine {
         if found != Some(CappedEqual::Copied) {
             return Ok(None);
         }
+        deadline.check()?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::index_get_ids_taken();
-        let all = crate::storage::expression::ConstBoolExpr::true_expr();
+        let key = ComparisonExpr::eq(name, value.clone()).with_column_index(column);
         let mut rows = crate::core::RowVec::with_capacity(ids.len());
-        let none = crate::common::deadline::Deadline::NONE;
-        table.fetch_rows_by_ids_into(&ids, &all, &mut rows, none)?;
-        // The handle was found by name: the table under it must still be
-        // the store the plan holds
-        if store.publish_epoch_if_quiet() != Some(epoch)
-            || !self
-                .get_version_store(table_name)
-                .is_ok_and(|named| Arc::ptr_eq(&named, store))
-        {
+        table.fetch_rows_needed_into(
+            &ids,
+            (&key as &dyn Expression, needed),
+            &mut rows,
+            deadline,
+        )?;
+        if store.publish_epoch_if_quiet() != Some(epoch) {
             return Ok(None);
         }
         store.check_token(token)?;

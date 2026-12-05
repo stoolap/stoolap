@@ -4473,7 +4473,7 @@ impl SegmentedTable {
         };
         // A volume no side file stands for leaves the probe unanswered
         // before any volume's pages are read
-        let mut pruned: smallvec::SmallVec<[bool; 8]> = smallvec::SmallVec::new();
+        scratch.pruned.clear();
         for (_, cs) in view.volumes() {
             let (skip, _, _) = Self::prune_volume(&cs.volume, &cs.mapping, &comparisons, &bloom)?;
             if !skip
@@ -4483,11 +4483,11 @@ impl SegmentedTable {
                 READS.count(&READS.ineligible, 1);
                 return Ok(None);
             }
-            pruned.push(skip);
+            scratch.pruned.push(skip);
         }
         let start = out.len();
-        for ((seg_id, cs), skip) in view.volumes().zip(pruned) {
-            if skip {
+        for (at, (_, cs)) in view.volumes().enumerate() {
+            if scratch.pruned.get(at).copied().unwrap_or(true) {
                 continue;
             }
             // The reader is built on the space the caller keeps, so the pages
@@ -4552,10 +4552,6 @@ impl SegmentedTable {
             }
             READS.count(&READS.rows, served);
             reader.release_into(&mut scratch.reader);
-            if served > 0 && cs.volume.is_cold() && !scratch.reloads.contains(&seg_id) {
-                scratch.reloads.push(seg_id);
-                READS.count(&READS.reloads, 1);
-            }
         }
         Ok(Some(CappedEqual::Copied))
     }
@@ -5776,21 +5772,26 @@ impl SegmentedTable {
         Ok(())
     }
 
-    /// The sealed rows of `row_ids` that `filter` keeps, added to `buffer`;
-    /// the ids no volume holds go to `hot_ids`, `cached` keeps the reader of
-    /// the last volume read. The hot check of each id charges `deadline`
+    /// The sealed rows of `row_ids` that `filter` keeps, each read with the
+    /// columns `needed` marks, added to `buffer`; the ids no volume holds go
+    /// to `hot_ids`, `cached` keeps the reader of the last volume read. The
+    /// hot check of each id charges `deadline`. A held read counts once each
+    /// volume the lookup found metadata-only, in `reloaded`
     #[inline(always)]
+    #[allow(clippy::type_complexity)]
     fn sealed_rows_into(
         &self,
         row_ids: &[i64],
-        (filter, fallible, deadline): (&dyn Expression, bool, Deadline),
+        (filter, fallible, deadline, needed): (&dyn Expression, bool, Deadline, Option<&[bool]>),
         lookup: &SegmentLookup,
         buffer: &mut RowVec,
-        (hot_ids, cached): (
+        (hot_ids, cached, reloaded): (
             &mut Vec<i64>,
             &mut Option<(super::writer::RowReader, super::writer::ColumnMapping)>,
+            &mut smallvec::SmallVec<[u64; 4]>,
         ),
     ) -> Result<()> {
+        use super::secondary::READS;
         for &row_id in row_ids {
             match self.find_segment_row_by(row_id, deadline, lookup)? {
                 Some(found) => {
@@ -5803,12 +5804,19 @@ impl SegmentedTable {
                             super::writer::RowReader::new(Arc::clone(&found.volume)),
                             found.mapping()?.clone(),
                         ));
+                        let was_cold = || {
+                            (lookup.1.segs.get(&found.seg_id)).is_some_and(|cs| cs.volume.is_cold())
+                        };
+                        if READS.held() && !reloaded.contains(&found.seg_id) && was_cold() {
+                            reloaded.push(found.seg_id);
+                            READS.count_held_read(None, true);
+                        }
                     }
                     let (reader, mapping) = cached
                         .as_mut()
                         .map(|(reader, mapping)| (reader, &*mapping))
                         .expect("reader just set");
-                    let row = reader.row(idx, mapping)?;
+                    let row = reader.row_needed(idx, None, mapping, needed)?;
                     if passes(filter, fallible, &row)? {
                         buffer.push((row_id, row));
                     }
@@ -5822,30 +5830,35 @@ impl SegmentedTable {
     }
 
     /// One round of `fetch_rows_by_ids_into` across seals: the rows of
-    /// `row_ids`, sealed then hot, that `read.0` keeps, added to `buffer`;
-    /// `TIMED` charges `deadline` a run of ids at a time
+    /// `row_ids`, sealed then hot, that `read.0` keeps, a sealed one read
+    /// with the columns `read.2` marks, added to `buffer`; `TIMED` charges
+    /// `deadline` a run of ids at a time
     #[inline(always)]
     fn fetch_round<const TIMED: bool>(
         &self,
         row_ids: &[i64],
-        read: (&dyn Expression, bool),
+        read: (&dyn Expression, bool, Option<&[bool]>),
         buffer: &mut RowVec,
         deadline: Deadline,
     ) -> Result<()> {
         let mut hot_ids = Vec::new();
         let mut cached = None;
-        let sealed = (read.0, read.1, deadline);
+        let mut reloaded = smallvec::SmallVec::new();
+        let sealed = (read.0, read.1, deadline, read.2);
         let lookup = self.segment_lookup();
+        let start = buffer.len();
         if TIMED {
             for ids in row_ids.chunks(CHARGE_BEAT) {
                 deadline.charge(DeadlineSite::StorageRead, ids.len())?;
-                let held = (&mut hot_ids, &mut cached);
+                let held = (&mut hot_ids, &mut cached, &mut reloaded);
                 self.sealed_rows_into(ids, sealed, &lookup, buffer, held)?;
             }
         } else {
-            let held = (&mut hot_ids, &mut cached);
+            let held = (&mut hot_ids, &mut cached, &mut reloaded);
             self.sealed_rows_into(row_ids, sealed, &lookup, buffer, held)?;
         }
+        let sealed_rows = (buffer.len() - start) as u64;
+        super::secondary::READS.count_held_read(Some(sealed_rows), false);
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::row_ids_classified();
 
@@ -5862,11 +5875,42 @@ impl SegmentedTable {
     fn fetch_round_timed(
         &self,
         row_ids: &[i64],
-        read: (&dyn Expression, bool),
+        read: (&dyn Expression, bool, Option<&[bool]>),
         buffer: &mut RowVec,
         deadline: Deadline,
     ) -> Result<()> {
         self.fetch_round::<true>(row_ids, read, buffer, deadline)
+    }
+
+    /// `fetch_rows_by_ids_into`, a sealed row read with only the columns
+    /// `needed` marks, the others typed NULLs; every column without a mask
+    pub(crate) fn fetch_rows_needed_into(
+        &self,
+        row_ids: &[i64],
+        (filter, needed): (&dyn Expression, Option<&[bool]>),
+        buffer: &mut RowVec,
+        deadline: Deadline,
+    ) -> Result<()> {
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::note_read("seg.fetch_rows_by_ids_into");
+        // Taken before the hot-only attempt, so a refused one's rows go too
+        let start = buffer.len();
+        if let Some(result) =
+            self.unsealed(|hot| hot.fetch_rows_by_ids_into(row_ids, filter, buffer, deadline))
+        {
+            return result;
+        }
+
+        let read = (filter, filter.can_fail(), needed);
+        // An id decided hot before a seal and read after it finds nothing,
+        // so the read is settled: a seal landing across it starts it over
+        self.settled_across_seals(|| {
+            buffer.truncate(start);
+            match deadline.is_none() {
+                true => self.fetch_round::<false>(row_ids, read, buffer, deadline),
+                false => self.fetch_round_timed(row_ids, read, buffer, deadline),
+            }
+        })
     }
 
     fn find_segment_row(&self, row_id: i64, deadline: Deadline) -> Result<Option<SegmentRow>> {
@@ -6518,26 +6562,7 @@ impl Table for SegmentedTable {
         buffer: &mut RowVec,
         deadline: Deadline,
     ) -> Result<()> {
-        #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.fetch_rows_by_ids_into");
-        // Taken before the hot-only attempt, so a refused one's rows go too
-        let start = buffer.len();
-        if let Some(result) =
-            self.unsealed(|hot| hot.fetch_rows_by_ids_into(row_ids, filter, buffer, deadline))
-        {
-            return result;
-        }
-
-        let read = (filter, filter.can_fail());
-        // An id decided hot before a seal and read after it finds nothing,
-        // so the read is settled: a seal landing across it starts it over
-        self.settled_across_seals(|| {
-            buffer.truncate(start);
-            match deadline.is_none() {
-                true => self.fetch_round::<false>(row_ids, read, buffer, deadline),
-                false => self.fetch_round_timed(row_ids, read, buffer, deadline),
-            }
-        })
+        self.fetch_rows_needed_into(row_ids, (filter, None), buffer, deadline)
     }
 
     // =========================================================================
@@ -8809,7 +8834,6 @@ impl Table for SegmentedTable {
             return Ok(None);
         };
         let start = out.len();
-        scratch.reloads.clear();
         let view = if self.segment_mgr.has_segments() {
             self.hot.side_index_defs_into(&mut scratch.defs);
             self.segment_mgr

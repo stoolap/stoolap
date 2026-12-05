@@ -211,7 +211,18 @@ fn an_index_made_after_the_seal_is_read_once_its_side_files_are_built() {
     #[cfg(feature = "test-failpoints")]
     assert!(!by_key, "a volume without a side file is the plan's");
     let _ = by_key;
-    db.execute("PRAGMA INDEX_BACKFILL", ()).unwrap();
+    // A pass beside another's build, here or in another test, leaves the
+    // volume for the next
+    let left = || {
+        let mut report = db.query("PRAGMA INDEX_BACKFILL", ()).unwrap();
+        report.next().unwrap().unwrap().get::<i64>(5).unwrap()
+    };
+    let mut passes = 0;
+    while left() > 0 {
+        passes += 1;
+        assert!(passes < 500, "the volume's side file was never built");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert_eq!(keyed(&db, BY_G, 7), (filled(7), true));
 }
 
@@ -330,13 +341,30 @@ fn a_column_added_after_the_seal_reads_its_default() {
     assert!(keyed(&db, sql, 7).1, "the key read answers");
 }
 
+#[test]
+fn a_row_that_left_the_key_is_not_asked_the_where() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed(&dir);
+    // The volume keeps 207 under the key 7; its new copy overflows the sum
+    for sql in [
+        "ALTER TABLE s ADD COLUMN n INTEGER DEFAULT 0",
+        "UPDATE s SET g = 8, n = 1 WHERE id = 207",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT id FROM s WHERE 9223372036854775807 + n > 0 AND g = $1";
+    let left: Vec<i64> = filled(7).into_iter().filter(|id| *id != 207).collect();
+    assert_eq!(keyed(&db, sql, 7), (left.clone(), true));
+    assert_eq!(planned(&db, sql, 7), left);
+}
+
 #[cfg(feature = "test-failpoints")]
 mod windows {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
     use stoolap::test_failpoints::{
-        after_index_get_ids_taken, before_index_get_sealed_table_taken, FailpointGuard,
+        after_index_get_ids_taken, after_index_get_manager_taken, FailpointGuard,
     };
 
     /// Rows 2001 to 2040 filled as the sealed ones are: the key 7 holds one
@@ -454,7 +482,7 @@ mod windows {
     }
 
     #[test]
-    fn a_table_renamed_and_made_again_before_it_is_opened_is_not_read_by_its_new_layout() {
+    fn a_table_renamed_and_made_again_after_its_manager_is_taken_is_not_read_by_its_new_layout() {
         let _guard = FailpointGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
@@ -462,7 +490,7 @@ mod windows {
         ids(&db, sql, 7);
         let writer = db.clone();
         // A table of the old name with its columns in another order
-        before_index_get_sealed_table_taken(move || {
+        after_index_get_manager_taken(move || {
             for sql in [
                 "ALTER TABLE s RENAME TO s_old",
                 "CREATE TABLE s (id INTEGER PRIMARY KEY, t TEXT, g INTEGER, f FLOAT)",
@@ -501,5 +529,121 @@ mod windows {
             }
             Err(e) => assert!(e.contains("schema") || e.contains("Schema"), "{e}"),
         }
+    }
+
+    #[test]
+    fn a_table_renamed_away_and_back_while_its_manager_is_taken_is_not_read_by_another_s_volumes() {
+        use stoolap::test_failpoints::before_index_get_manager_taken;
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = sealed(&dir);
+        // A table of the same columns whose volume prunes the key 7: read
+        // by its manager, s would hold no sealed row of it
+        for sql in [
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, g INTEGER, t TEXT, f FLOAT)",
+            "CREATE INDEX u_g ON u(g)",
+            "INSERT INTO u SELECT value, 1000 + value % 200, 'u', 0.0 \
+             FROM generate_series(5001, 7000)",
+            "PRAGMA CHECKPOINT",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        assert_eq!(keyed(&db, BY_G, 7), (filled(7), true));
+        let swap = |db: Database| {
+            move || {
+                for sql in [
+                    "ALTER TABLE s RENAME TO x",
+                    "ALTER TABLE u RENAME TO s",
+                    "ALTER TABLE x RENAME TO u",
+                ] {
+                    db.execute(sql, ()).unwrap();
+                }
+            }
+        };
+        // The manager is taken while u is s, the store found once s is back
+        before_index_get_manager_taken(swap(db.clone()));
+        after_index_get_manager_taken(swap(db.clone()));
+        assert_eq!(ids(&db, BY_G, 7), filled(7));
+    }
+
+    /// The read counters of `PRAGMA INDEX_READ_STATS`, by column name
+    fn reads(db: &Database) -> std::collections::BTreeMap<String, i64> {
+        let rows = db.query("PRAGMA INDEX_READ_STATS", ()).unwrap();
+        let columns: Vec<String> = rows.columns().to_vec();
+        let row = rows.into_iter().next().unwrap().unwrap();
+        (columns.iter().enumerate())
+            .map(|(i, c)| (c.clone(), row.get::<i64>(i).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn a_key_read_counts_the_rows_it_keeps_and_each_volume_it_reloads_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = sealed(&dir);
+        // The first volume keeps 207 under the key 7, the second its new copy
+        db.execute("UPDATE s SET g = 8 WHERE id = 207", ()).unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        let left: Vec<i64> = filled(7).into_iter().filter(|id| *id != 207).collect();
+        assert_eq!(keyed(&db, BY_G, 7), (left.clone(), true));
+        assert_eq!(db.engine().cold_volumes_for_test("s"), (2, 2));
+        stoolap::test_failpoints::take_read_paths();
+        let before = reads(&db);
+        assert_eq!(ids(&db, BY_G, 7), left);
+        let after = reads(&db);
+        let keyed = stoolap::test_failpoints::take_read_paths().contains(&"exec.index_get");
+        assert!(keyed, "the key read answers");
+        let delta = |key: &str| after[key] - before[key];
+        assert_eq!(delta("candidates"), 10, "the side file names 207");
+        assert_eq!(delta("rows"), 9, "207 no longer holds the key");
+        assert_eq!(delta("reloads"), 2, "the rows come from both volumes");
+    }
+
+    #[test]
+    fn a_column_the_statement_does_not_name_is_not_decoded() {
+        use stoolap::test_failpoints::take_group_column_decodes;
+        let dir = tempfile::tempdir().unwrap();
+        drop(sealed(&dir));
+        // Reopened, the volume is read group by group
+        let db = Database::open(&format!(
+            "file://{}?checkpoint_interval=3600&compact_threshold=1000",
+            dir.path().display()
+        ))
+        .unwrap();
+        take_group_column_decodes();
+        assert_eq!(keyed(&db, BY_G, 7), (filled(7), true));
+        let decodes = take_group_column_decodes();
+        assert!(
+            decodes.iter().all(|&(column, _)| column < 2),
+            "decoded t or f: {decodes:?}"
+        );
+        let sql = "SELECT id, t FROM s WHERE g = $1";
+        assert_eq!(keyed(&db, sql, 8), (filled(8), true));
+        assert!(
+            take_group_column_decodes()
+                .iter()
+                .any(|&(column, _)| column == 2),
+            "the statement naming t decoded no block of it"
+        );
+    }
+
+    #[test]
+    fn a_passed_deadline_ends_the_read_before_a_row_is_read() {
+        use stoolap::test_failpoints::{
+            before_index_get_manager_taken, keep_deadlines, pass_deadlines, take_read_paths,
+        };
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = sealed(&dir);
+        assert_eq!(keyed(&db, BY_G, 7), (filled(7), true));
+        before_index_get_manager_taken(pass_deadlines);
+        let found = db
+            .query_with_timeout(BY_G, (7,), 60_000)
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
+        keep_deadlines();
+        assert!(found.is_err(), "the read ran past its deadline");
+        assert!(
+            !take_read_paths().contains(&"exec.index_get"),
+            "the key read answered past its deadline"
+        );
     }
 }

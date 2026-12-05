@@ -566,7 +566,7 @@ thread_local! {
     static CHECKPOINT_MANAGERS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static INDEX_GET_IDS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static INDEX_GET_MANAGER_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    static INDEX_GET_SEALED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INDEX_GET_MANAGER_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static KEY_READS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WAL_LISTING_FAILS_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
     static CATALOG_COPIES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -936,14 +936,14 @@ pub(crate) fn before_index_get_manager() {
     run_hook(&INDEX_GET_MANAGER_HOOK);
 }
 
-/// Run once on this thread when its next index key read of a table with
-/// sealed rows found it under its name and is about to open it by that name
-pub fn before_index_get_sealed_table_taken(hook: impl FnOnce() + 'static) {
-    INDEX_GET_SEALED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+/// Run once on this thread when its next index key read took its table's
+/// segment manager by name and is about to find its version store by it
+pub fn after_index_get_manager_taken(hook: impl FnOnce() + 'static) {
+    INDEX_GET_MANAGER_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
-pub(crate) fn before_index_get_sealed_table() {
-    run_hook(&INDEX_GET_SEALED_HOOK);
+pub(crate) fn index_get_manager_taken() {
+    run_hook(&INDEX_GET_MANAGER_TAKEN_HOOK);
 }
 
 /// Plan the statements this thread plans from now on without a key read,
@@ -4701,7 +4701,7 @@ pub fn reset_all() {
     CLOSE_BEGAN_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_GET_IDS_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_GET_MANAGER_HOOK.with(|slot| *slot.borrow_mut() = None);
-    INDEX_GET_SEALED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_GET_MANAGER_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     KEY_READS_OFF.with(|off| off.set(false));
     WAL_LISTING_FAILS_FOR.with(|slot| *slot.borrow_mut() = None);
     CATALOG_COPIES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);

@@ -5260,7 +5260,13 @@ impl Drop for HeldReads {
     }
 }
 
+/// Where `rows` and `reloads` sit in [`ReadCounters::counters`]
+const ROWS_AT: usize = 3;
+const RELOADS_AT: usize = 9;
+
 impl ReadCounters {
+    /// Counts `by` on `counter`. A held read counts the rows it produces
+    /// where it reads them, not the ones its probe names
     pub fn count(&self, counter: &AtomicU64, by: u64) {
         let held = HELD_READS.with(|held| {
             let mut counts = held.get()?;
@@ -5268,13 +5274,35 @@ impl ReadCounters {
                 .counters()
                 .iter()
                 .position(|c| std::ptr::eq(*c, counter))?;
-            counts[at] += by;
+            if at != ROWS_AT {
+                counts[at] += by;
+            }
             held.set(Some(counts));
             Some(())
         });
         if held.is_none() {
             counter.fetch_add(by, Ordering::Relaxed);
         }
+    }
+
+    /// Whether this thread's counts are held for a read
+    pub(crate) fn held(&self) -> bool {
+        HELD_READS.with(|held| held.get().is_some())
+    }
+
+    /// A held read's sealed rows, `rows` of its last round of reading them,
+    /// and one more volume it reloaded when `reloaded`; nothing when no
+    /// read is held
+    pub(crate) fn count_held_read(&self, rows: Option<u64>, reloaded: bool) {
+        HELD_READS.with(|held| {
+            if let Some(mut counts) = held.get() {
+                if let Some(rows) = rows {
+                    counts[ROWS_AT] = rows;
+                }
+                counts[RELOADS_AT] += reloaded as u64;
+                held.set(Some(counts));
+            }
+        });
     }
 
     fn counters(&self) -> [&AtomicU64; 10] {
