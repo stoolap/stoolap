@@ -9014,9 +9014,16 @@ impl Table for SegmentedTable {
                     let Some(range) = Self::reach_range(cs, vol, (&reach, false), &asks)? else {
                         continue;
                     };
+                    // A cold volume, loaded, may narrow its range by its
+                    // sorted columns to no group left open
+                    if rows_open(&keep, at, vcol, range) == 0 {
+                        continue;
+                    }
                     let Some(vcol) = cs.mapping.volume_column(vol, &col_lower) else {
                         return Ok(Some(None));
                     };
+                    #[cfg(feature = "test-failpoints")]
+                    crate::test_failpoints::top_k_index_volume_opened();
                     let slot = kept_from.len();
                     if needed.is_some() {
                         kept_from.push((Arc::clone(vol), cs.mapping.clone()));

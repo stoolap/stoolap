@@ -747,6 +747,68 @@ fn a_volume_its_read_narrows_to_no_group_is_neither_priced_nor_read() {
 }
 
 #[test]
+fn a_cold_volume_its_loaded_read_narrows_to_no_group_is_not_opened() {
+    // The volumes above, sealed metadata-only, the second's second group
+    // holding u = 500 on one row: priced cold, its sorted x unsearched, its
+    // side file names that row. Loaded by the index read, its x narrows
+    // the read to the first group, which the zone maps rule out, so only
+    // the first and third volumes are opened
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER, x INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+        "INSERT INTO s SELECT value, value, \
+             CASE WHEN value = 30000 THEN 500 ELSE 1000 + value % 997 END, 0 \
+             FROM generate_series(1, 65536)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value, \
+             CASE WHEN value = 150000 THEN 500 ELSE 501 + value % 499 END, \
+             CASE WHEN value <= 131072 THEN 0 ELSE 1 END \
+             FROM generate_series(65537, 196608)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value, \
+             CASE WHEN value = 262144 THEN 500 ELSE 1000 + value % 997 END, 0 \
+             FROM generate_series(196609, 262144)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    assert_eq!(
+        db.engine().cold_volumes_for_test("s"),
+        (3, 3),
+        "the volumes are metadata-only"
+    );
+    let sql = "SELECT id, v FROM s WHERE u = 500 AND x < 1 ORDER BY v LIMIT 2";
+    let (before, opened) = (
+        top_k_index_reads(),
+        stoolap::test_failpoints::top_k_index_volumes(),
+    );
+    let given = answer(db.query(sql, ()));
+    let took = top_k_index_reads() > before;
+    let opened = stoolap::test_failpoints::top_k_index_volumes() - opened;
+    let error =
+        oracle::check_confirmed(&STOPPED, &format!("{sql} [narrowed cold]"), &given, || {
+            answer(db.query(
+                "SELECT id, v FROM s WHERE u = 500 AND x < 1 ORDER BY v + 0, id LIMIT 2",
+                (),
+            ))
+        });
+    assert!(error.is_none(), "{error:?}");
+    assert!(took, "{sql} kept its walk");
+    assert_eq!(
+        opened, 2,
+        "{sql}: volumes opened, the first and third alone"
+    );
+}
+
+#[test]
 fn a_walks_judgment_reads_no_block_of_a_volume_ahead() {
     // The first volume holds one match; the second's zone holds u = 500,
     // which its bloom rules out, and its sorted v crosses 200,000. Reopened

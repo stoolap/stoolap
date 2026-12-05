@@ -3500,6 +3500,7 @@ thread_local! {
     static TOP_K_SIDE_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_INDEX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOP_K_INDEX_VOLUMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_WALK_JUDGMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SEAL_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOT_TOP_K_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -4411,6 +4412,15 @@ pub fn top_k_index_reads() -> usize {
 
 pub(crate) fn top_k_index_read() {
     TOP_K_INDEX_READS.with(|n| n.set(n.get() + 1));
+}
+
+/// Volumes this thread's sealed top-k index reads opened a scanner on, so far
+pub fn top_k_index_volumes() -> usize {
+    TOP_K_INDEX_VOLUMES.with(std::cell::Cell::get)
+}
+
+pub(crate) fn top_k_index_volume_opened() {
+    TOP_K_INDEX_VOLUMES.with(|n| n.set(n.get() + 1));
 }
 
 /// Times this thread's sealed top-k walks judged what they had left, so far

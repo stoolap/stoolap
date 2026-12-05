@@ -8,6 +8,7 @@
 1	b763d6a6a0c57ed9	SELECT id, v FROM s WHERE u = 500 AND v <= 200000 ORDER BY v LIMIT 10 [blocks]
 2	57d5cab9e13637c7	SELECT id, v FROM s WHERE u = 500 AND w >= 1 ORDER BY v LIMIT 2 [no group passed]
 2	0571388841ae3a9f	SELECT id, v FROM s WHERE u = 500 AND w >= 1 ORDER BY v LIMIT 2 [no group]
+2	0571388841ae3a9f	SELECT id, v FROM s WHERE u = 500 AND x < 1 ORDER BY v LIMIT 2 [narrowed cold]
 2	0571388841ae3a9f	SELECT id, v FROM s WHERE u = 500 AND x < 1 ORDER BY v LIMIT 2 [narrowed]
 1	2576ac53e32bd845	SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 1 [an INTEGER hash index, which no side file holds]
 1	399da9fe7f1c865d	SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 1 [blooms]
