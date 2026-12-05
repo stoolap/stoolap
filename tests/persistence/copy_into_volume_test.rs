@@ -1049,29 +1049,44 @@ mod in_setter {
     #[test]
     fn a_copy_publishing_while_a_setter_waits_for_the_ddl_guard_loads_through_the_table() {
         let _guard = stoolap::test_failpoints::FailpointGuard::new();
-        let finished = copy_in_setter(false);
+        let finished = copy_in_setter(3_600_000, None);
         let loaded = Some((true, None, ROWS as usize));
         assert_eq!(finished, Ok((Some(1), loaded, ROWS + 1)));
     }
 
     /// A COPY whose deadline passed while it waited for the fence loads no
-    /// row through the table: the first row it would load stops it
+    /// row through the table, though the rows it read left charges unpaid
+    /// that would let some through unread by the clock
     #[test]
     fn a_copy_past_its_deadline_at_the_fence_loads_nothing_through_the_table() {
         let _guard = stoolap::test_failpoints::FailpointGuard::new();
-        let finished = copy_in_setter(true);
-        stoolap::test_failpoints::keep_deadlines();
+        // Read well within the second; the fence waits two
+        let finished = copy_in_setter(1_000, None);
         let cancelled = Some((true, Some("QueryCancelled".to_string()), 0));
         assert_eq!(finished, Ok((Some(1), cancelled, 1)));
     }
 
-    /// Runs a COPY of `ROWS` rows from an `UPDATE` setter on `t` and creates
-    /// a table once the COPY holds the DDL guard, its deadline then passed
-    /// when `cancel`: the rows updated, whether the table was made and the
-    /// COPY's error if any, and the rows `t` holds after
+    /// A COPY whose deadline passes as it loads through the table stops
+    /// there: each row loaded is charged
+    #[test]
+    fn a_copy_whose_deadline_passes_as_it_loads_through_the_table_stops() {
+        let _guard = stoolap::test_failpoints::FailpointGuard::new();
+        let finished = copy_in_setter(3_600_000, Some(5));
+        stoolap::test_failpoints::keep_deadlines();
+        let cancelled = Some((true, Some("QueryCancelled".to_string()), 5));
+        assert_eq!(finished, Ok((Some(1), cancelled, 1)));
+    }
+
+    /// Runs a COPY of `ROWS` rows with a deadline of `timeout_ms` from an
+    /// `UPDATE` setter on `t`, and creates a table once the COPY holds the
+    /// DDL guard, from when the deadline passes after `pass_after` charges
+    /// when given: the rows updated, whether the table was made, the COPY's
+    /// error if any and the rows it loaded through the table, and the rows
+    /// `t` holds after
     #[allow(clippy::type_complexity)]
     fn copy_in_setter(
-        cancel: bool,
+        timeout_ms: u64,
+        pass_after: Option<usize>,
     ) -> Result<(Option<i64>, Option<(bool, Option<String>, usize)>, i64), mpsc::RecvTimeoutError>
     {
         stoolap::functions::registry::global_registry()
@@ -1094,15 +1109,15 @@ mod in_setter {
                     let loader = beside.clone();
                     let copy = std::thread::spawn(move || {
                         stoolap::test_failpoints::after_volume_load_holds_ddl(move || {
-                            if cancel {
+                            if let Some(charges) = pass_after {
                                 stoolap::test_failpoints::pass_deadline_after(
                                     stoolap::executor::DeadlineSite::Copy,
-                                    0,
+                                    charges,
                                 );
                             }
                             let _ = held.send(());
                         });
-                        let copied = loader.execute_with_timeout(&copy_sql(&file), (), 3_600_000);
+                        let copied = loader.execute_with_timeout(&copy_sql(&file), (), timeout_ms);
                         (copied, stoolap::test_failpoints::volume_load_rows_drained())
                     });
                     // The COPY holds the DDL guard and goes on to the fence

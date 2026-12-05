@@ -7658,7 +7658,10 @@ impl MVCCEngine {
         if force {
             self.force_seal_all.store(true, Ordering::Release);
         }
-        let mut seal_result = self.seal_hot_buffers();
+        // Tables whose seal gave up waiting for the fence wait for the next
+        // cycle, not for the second pass below
+        let mut given_up = Vec::new();
+        let mut seal_result = self.seal_hot_buffers(&mut given_up);
         if force {
             self.force_seal_all.store(false, Ordering::Release);
         }
@@ -7676,7 +7679,7 @@ impl MVCCEngine {
         if seal_result.is_ok() && !all_hot_empty && !force {
             // Force-seal the stragglers (small tables below threshold)
             self.force_seal_all.store(true, Ordering::Release);
-            seal_result = self.seal_hot_buffers();
+            seal_result = self.seal_hot_buffers(&mut given_up);
             self.force_seal_all.store(false, Ordering::Release);
         }
 
@@ -8405,9 +8408,16 @@ impl MVCCEngine {
     #[cfg(feature = "test-failpoints")]
     pub fn seal_for_test(&self) -> Result<()> {
         self.force_seal_all.store(true, Ordering::Release);
-        let sealed = self.seal_hot_buffers();
+        let sealed = self.seal_hot_buffers(&mut Vec::new());
         self.force_seal_all.store(false, Ordering::Release);
         sealed
+    }
+
+    /// Runs the checkpoint cycle the background thread runs on this thread:
+    /// a seal by the thresholds, then the stragglers
+    #[cfg(feature = "test-failpoints")]
+    pub fn background_checkpoint_for_test(&self) -> Result<()> {
+        self.checkpoint_cycle_inner(false)
     }
 
     /// Runs the compaction a checkpoint runs after its seal, without the
@@ -9791,7 +9801,11 @@ impl MVCCEngine {
     ///
     /// Threshold: 100K rows (first seal) or 10K rows (subsequent seals).
     /// Output is split into target_volume_rows-sized volumes.
-    fn seal_hot_buffers(&self) -> Result<()> {
+    ///
+    /// A table whose fence stayed held past `SEAL_FENCE_WAIT` is added to
+    /// `given_up`, and a table already there is not sealed: the next cycle
+    /// builds its volumes again, not another pass of this one
+    fn seal_hot_buffers(&self, given_up: &mut Vec<Arc<VersionStore>>) -> Result<()> {
         const SEAL_ROW_THRESHOLD: usize = 100_000;
         const SEAL_INCREMENTAL_THRESHOLD: usize = 10_000;
         let hot_max_rows = self.hot_limits.max_rows.load(Ordering::Relaxed);
@@ -9832,7 +9846,9 @@ impl MVCCEngine {
                     // An unavailable table's rows stay hot until it is repaired:
                     // a seal would weigh its tombstones against loaded volumes
                     // only. A read-only table takes no volume
-                    if store.is_cold_restricted() {
+                    if store.is_cold_restricted()
+                        || given_up.iter().any(|gone| Arc::ptr_eq(gone, store))
+                    {
                         return None;
                     }
                     let row_count = store.committed_row_count();
@@ -10161,6 +10177,7 @@ impl MVCCEngine {
                 let mut refused = None;
                 let Some((_seal_guard, outcome, published)) = (loop {
                     let Some(guard) = mgr.try_seal_write(SEAL_FENCE_WAIT) else {
+                        given_up.push(Arc::clone(&store));
                         break None;
                     };
                     // Read after the extraction classified its heads: a snapshot

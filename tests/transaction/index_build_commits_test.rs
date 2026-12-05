@@ -948,4 +948,54 @@ mod windows {
             assert_eq!(finished, Ok((Some(1), Some(true), true, 3)), "{kind:?}");
         }
     }
+
+    /// Counts into `built` every seal on this thread that builds volumes
+    fn count_seals(built: std::rc::Rc<std::cell::Cell<usize>>) {
+        stoolap::test_failpoints::after_seal_volumes_built(move || {
+            built.set(built.get() + 1);
+            count_seals(built);
+        });
+    }
+
+    /// A background checkpoint whose seal of a table past its threshold gave
+    /// up waiting for the fence leaves the table to the next cycle: its
+    /// second pass, which seals the tables under their thresholds, does not
+    /// build the table's volumes again
+    #[test]
+    fn a_seal_given_up_is_not_built_again_by_the_same_checkpoint() {
+        let _guard = FailpointGuard::new();
+        stoolap::functions::registry::global_registry()
+            .register_scalar::<InSetter>()
+            .unwrap();
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let db = table(Kind::Sealed, dir.path(), "seal_given_up");
+            // Past the threshold of a table with volumes
+            db.execute(
+                "INSERT INTO q SELECT value, value FROM generate_series(10, 10009)",
+                (),
+            )
+            .unwrap();
+            let engine = db.engine().clone();
+            let outcome = std::rc::Rc::new(std::cell::Cell::new(None));
+            let slot = std::rc::Rc::clone(&outcome);
+            IN_SETTER.with(|setter| {
+                *setter.borrow_mut() = Some(Box::new(move || {
+                    let built = std::rc::Rc::new(std::cell::Cell::new(0));
+                    count_seals(std::rc::Rc::clone(&built));
+                    let checkpoint = engine.background_checkpoint_for_test().is_ok();
+                    stoolap::test_failpoints::after_seal_volumes_built(|| {});
+                    slot.set(Some((checkpoint, built.get())));
+                }))
+            });
+            let updated = db.execute(
+                "UPDATE q SET u = INDEX_BUILD_IN_SETTER(u) WHERE id = 10",
+                (),
+            );
+            let _ = done.send((updated.ok(), outcome.take()));
+        });
+        let finished = finished.recv_timeout(Duration::from_secs(30));
+        assert_eq!(finished, Ok((Some(1), Some((true, 1)))));
+    }
 }

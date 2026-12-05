@@ -595,8 +595,10 @@ impl CopySink {
                 match engine.publish_volume_load(load, &|| ctx.check_deadline())? {
                     None => Ok(true),
                     // Loaded through the table, charged as the rows were
-                    // read: a deadline passed meanwhile stops it at once
+                    // read; the clock read first, as the charges read it
+                    // only once a beat
                     Some(load) => {
+                        ctx.check_deadline()?;
                         let deadline = ctx.deadline_of_call();
                         load.drain(&mut |row| {
                             deadline.charge(DeadlineSite::Copy, 1)?;

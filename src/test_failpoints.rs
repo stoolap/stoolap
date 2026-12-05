@@ -3267,6 +3267,23 @@ pub(crate) fn volume_load_ddl_held() {
 }
 
 thread_local! {
+    static VOLUMES_LISTED_FOR_DELETE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next removal of a table's volumes has
+/// listed them, before it deletes any
+pub fn after_volumes_listed_for_delete(hook: impl FnOnce() + 'static) {
+    VOLUMES_LISTED_FOR_DELETE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn volumes_listed_for_delete() {
+    let hook = VOLUMES_LISTED_FOR_DELETE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
     static VOLUME_LOAD_ROWS_DRAINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
