@@ -3499,6 +3499,9 @@ thread_local! {
     static TOP_K_COLD_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_SIDE_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOP_K_INDEX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOP_K_INDEX_VOLUMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOP_K_WALK_JUDGMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SEAL_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOT_TOP_K_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEPT_MEMBER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -4400,6 +4403,67 @@ pub fn top_k_groups() -> usize {
 
 pub(crate) fn top_k_group_scanned() {
     TOP_K_GROUPS.with(|n| n.set(n.get() + 1));
+}
+
+/// Sealed top-k reads this thread left for the WHERE's index read, so far
+pub fn top_k_index_reads() -> usize {
+    TOP_K_INDEX_READS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn top_k_index_read() {
+    TOP_K_INDEX_READS.with(|n| n.set(n.get() + 1));
+}
+
+/// Volumes this thread's sealed top-k index reads opened a scanner on, so far
+pub fn top_k_index_volumes() -> usize {
+    TOP_K_INDEX_VOLUMES.with(std::cell::Cell::get)
+}
+
+pub(crate) fn top_k_index_volume_opened() {
+    TOP_K_INDEX_VOLUMES.with(|n| n.set(n.get() + 1));
+}
+
+/// Times this thread's sealed top-k walks judged what they had left, so far
+pub fn top_k_walk_judgments() -> usize {
+    TOP_K_WALK_JUDGMENTS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn top_k_walk_judged() {
+    TOP_K_WALK_JUDGMENTS.with(|n| n.set(n.get() + 1));
+}
+
+thread_local! {
+    static TOP_K_VOLUME_PRICED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next sealed top-k walk has priced a
+/// volume's read, before it prices the next
+pub fn after_top_k_volume_priced(hook: impl FnOnce() + 'static) {
+    TOP_K_VOLUME_PRICED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn top_k_volume_priced() {
+    let hook = TOP_K_VOLUME_PRICED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    static TOP_K_VOLUME_INDEX_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next sealed top-k index read has read
+/// a volume's rows, before it reads the next
+pub fn after_top_k_volume_index_read(hook: impl FnOnce() + 'static) {
+    TOP_K_VOLUME_INDEX_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn top_k_volume_index_read() {
+    let hook = TOP_K_VOLUME_INDEX_READ_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 thread_local! {

@@ -123,6 +123,35 @@ impl Drop for SideState {
     }
 }
 
+/// Whether the rows of `volume` that `zone_maps` bound, a row group's or
+/// the whole volume's, hold no row `comparisons` can match, a comparison's
+/// column found in the volume by `column`: the rule a filtered scan skips
+/// its groups by
+pub(crate) fn zone_rules_out(
+    volume: &FrozenVolume,
+    zone_maps: &[super::column::ZoneMap],
+    comparisons: &[(&str, crate::core::Operator, &Value)],
+    column: impl Fn(&str) -> Option<usize>,
+) -> bool {
+    comparisons.iter().any(|&(col_name, op, value)| {
+        let Some(col_idx) = column(col_name).filter(|&idx| idx < zone_maps.len()) else {
+            return false;
+        };
+        let zm = &zone_maps[col_idx];
+        let nans = volume.meta.nan_count(col_idx) != Some(0);
+        match op {
+            crate::core::Operator::Eq => !zm.may_contain_eq(value, nans),
+            crate::core::Operator::Gt | crate::core::Operator::Gte => {
+                !zm.may_contain_gte(value, nans)
+            }
+            crate::core::Operator::Lt | crate::core::Operator::Lte => {
+                !zm.may_contain_lte(value, nans)
+            }
+            _ => false,
+        }
+    })
+}
+
 pub struct VolumeScanner {
     /// Shared reference to the frozen volume
     volume: Arc<FrozenVolume>,
@@ -220,6 +249,8 @@ pub struct VolumeScanner {
     /// Stop when the raw key of the row under the cursor is past this bound:
     /// (physical column, key, ascending). Only meaningful on a sorted column.
     stop_key: Option<(usize, i64, bool)>,
+    /// The row whose key passed `stop_key`, once one did
+    stopped_at: Option<usize>,
     /// Pass over, without building it, a row whose raw key is past this
     /// bound; the same form as `stop_key`, for a column in any order
     skip_key: Option<(usize, i64, bool)>,
@@ -256,6 +287,19 @@ impl VolumeScanner {
         if let Some(key) = self.raw_key(col_idx, bound, ascending) {
             self.stop_key = Some(key);
         }
+    }
+
+    /// The row whose key passed the stop key, where the walk ended; None
+    /// while none has. Set once per opening of the scanner
+    pub fn stopped_at(&self) -> Option<usize> {
+        self.stopped_at
+    }
+
+    /// Whether the filter's zone maps rule out the row group holding row
+    /// `idx`, which the scanner then passes without reading a row
+    pub fn skips_group_of(&self, idx: usize) -> bool {
+        let group = idx >> self.group_shift;
+        (self.row_group_skips.as_ref()).is_some_and(|skips| skips.get(group) == Some(&true))
     }
 
     /// Pass over each row whose key is past `bound`, as `set_stop_key`
@@ -464,6 +508,7 @@ impl VolumeScanner {
                 idx
             };
             if self.stop_key.is_some() && self.past_stop_key(idx)? {
+                self.stopped_at = Some(idx);
                 self.end_idx = self.current_idx;
                 self.has_current = false;
                 return Ok(false);
@@ -548,6 +593,7 @@ impl VolumeScanner {
             reverse: false,
             ordered_walk: false,
             stop_key: None,
+            stopped_at: None,
             skip_key: None,
             skip_other: None,
             group_candidates: Vec::new(),
@@ -617,6 +663,7 @@ impl VolumeScanner {
             reverse: false,
             ordered_walk: false,
             stop_key: None,
+            stopped_at: None,
             skip_key: None,
             skip_other: None,
             group_candidates: Vec::new(),
@@ -718,6 +765,7 @@ impl VolumeScanner {
             reverse: false,
             ordered_walk: false,
             stop_key: None,
+            stopped_at: None,
             skip_key: None,
             skip_other: None,
             group_candidates: Vec::new(),
@@ -755,28 +803,9 @@ impl VolumeScanner {
                 .row_groups
                 .iter()
                 .map(|rg| {
-                    for &(col_name, op, value) in &comparisons {
-                        let col_idx = match self.filter_column(col_name) {
-                            Some(idx) if idx < rg.zone_maps.len() => idx,
-                            _ => continue,
-                        };
-                        let zm = &rg.zone_maps[col_idx];
-                        let nans = self.volume.meta.nan_count(col_idx) != Some(0);
-                        let dominated = match op {
-                            crate::core::Operator::Eq => !zm.may_contain_eq(value, nans),
-                            crate::core::Operator::Gt | crate::core::Operator::Gte => {
-                                !zm.may_contain_gte(value, nans)
-                            }
-                            crate::core::Operator::Lt | crate::core::Operator::Lte => {
-                                !zm.may_contain_lte(value, nans)
-                            }
-                            _ => false,
-                        };
-                        if dominated {
-                            return true; // skip this group
-                        }
-                    }
-                    false
+                    zone_rules_out(&self.volume, &rg.zone_maps, &comparisons, |name| {
+                        self.filter_column(name)
+                    })
                 })
                 .collect();
             // Only store if at least one group can be skipped
@@ -1726,6 +1755,7 @@ impl VolumeScanner {
             }
 
             if self.stop_key.is_some() && self.past_stop_key(self.current_idx)? {
+                self.stopped_at = Some(self.current_idx);
                 self.current_idx = self.end_idx;
                 self.has_current = false;
                 return Ok(false);

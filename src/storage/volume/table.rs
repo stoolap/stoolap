@@ -59,7 +59,7 @@ use crate::storage::traits::{
 use super::column::ZoneMap;
 use super::manifest::{Pending, SegmentManager};
 use super::row_ids::{GroupRowIds, RowIds};
-use super::scanner::{RowVecScanner, VolumeScanner};
+use super::scanner::{zone_rules_out, RowVecScanner, VolumeScanner};
 use super::side_index::{resolve, ByteRange, Capability, Domain, KeyKind, Resolved, SideIndexDef};
 use super::writer::FrozenVolume;
 
@@ -229,6 +229,10 @@ struct VolumeReach {
     walk: Option<Box<super::secondary::SidePlan>>,
     positions: Option<Vec<usize>>,
 }
+
+/// A volume's reach with the range its zone maps, blooms and sorted columns
+/// leave before any index is asked, None when they rule the volume out
+type PrunedReach = (Option<(usize, usize)>, Option<VolumeReach>);
 
 impl VolumeReach {
     /// Calls `each` with every position the reach names: its positions, its
@@ -560,6 +564,31 @@ impl Ord for Ranked {
     }
 }
 
+/// The sealed rows an ordered walk passes before it judges what is left
+const TOP_K_WALK_BUDGET: usize = 65_536;
+
+/// About how many rows a walk passes, its filter read on each, for the cost
+/// of one row an index read finds
+const TOP_K_WALK_ROWS_PER_READ: usize = 8;
+
+/// Whether a walk that passed `walked` sealed rows and found `found` of the
+/// `needed` its WHERE passes is past its budget, with more left to walk
+/// than the `read` the volumes' own read of the WHERE costs. The walk is
+/// judged by the share of rows passed that the WHERE kept, and passes at
+/// most the `left` rows it has not reached
+fn walk_costs_more(
+    (found, needed): (usize, usize),
+    (walked, left): (usize, usize),
+    read: usize,
+) -> bool {
+    if walked < TOP_K_WALK_BUDGET {
+        return false;
+    }
+    let share = (found as f64 + 1.0) / walked as f64;
+    let walk = (needed.saturating_sub(found) as f64 / share).min(left as f64);
+    walk > read as f64
+}
+
 /// The best `k` rows seen so far by one column, ties broken by row id
 /// (the newest row first on DESC, the oldest first on ASC).
 struct TopK {
@@ -586,6 +615,14 @@ impl TopK {
             worst: 0,
             heap: std::collections::BinaryHeap::new(),
         }
+    }
+
+    /// The row ids of the rows held
+    fn row_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.filling
+            .iter()
+            .chain(self.heap.iter())
+            .map(|r| r.row_id)
     }
 
     fn offer(&mut self, row_id: i64, row: Row) {
@@ -701,6 +738,48 @@ impl TopK {
             (Some(a), Some(b)) => self.order(a, b),
             (a, b) => b.is_none().cmp(&a.is_none()),
         }
+    }
+
+    /// The row groups of `vol` a walk by schema column `vcol` opens, as
+    /// (start, end, bound), in bound order and clipped to `start..end`: a
+    /// group the zone maps of `vcol` rule out is left out, and a volume
+    /// without group metadata is one group. Bounded when `group_bounds`,
+    /// NULLs kept out when `null_free`
+    fn walk_groups<'v>(
+        &self,
+        vol: &'v FrozenVolume,
+        vcol: usize,
+        (group_bounds, null_free): (bool, bool),
+        (start, end): (usize, usize),
+    ) -> Vec<(usize, usize, Option<&'v Value>)> {
+        let mut groups: Vec<(usize, usize, Option<&Value>)> = vol
+            .meta
+            .row_groups
+            .iter()
+            .filter_map(|rg| {
+                let bound = match rg.zone_maps.get(vcol) {
+                    Some(zm) if group_bounds => match self.zone_bound(zm, null_free) {
+                        ZoneBound::Empty => return None,
+                        ZoneBound::Unbounded => None,
+                        ZoneBound::Key(key) => Some(key),
+                    },
+                    _ => None,
+                };
+                Some((rg.start_idx as usize, rg.end_idx as usize, bound))
+            })
+            .collect();
+        if vol.meta.row_groups.is_empty() {
+            groups.push((0, vol.meta.row_count, None));
+        }
+        for group in &mut groups {
+            group.0 = group.0.max(start);
+            group.1 = group.1.min(end);
+        }
+        groups.retain(|g| g.0 < g.1);
+        // Bound order, not physical order: a volume written out of time order
+        // has its best group anywhere. A group without a bound goes first.
+        groups.sort_by(|a, b| self.bound_order(a.2, b.2));
+        groups
     }
 
     /// True once k rows are held and no row bounded by `bound` can beat the worst
@@ -4923,12 +5002,28 @@ impl SegmentedTable {
         cs: &super::manifest::ColdSegment,
         asks: &ReachAsks<'_>,
     ) -> Result<Option<VolumeReach>> {
+        Ok(self.volume_reach_pruned(cs, asks, &|_| true)?.1)
+    }
+
+    /// `volume_reach`, with the range the zone maps, blooms and sorted
+    /// columns leave before any index is asked, None when they rule the
+    /// volume out; no index is asked for a range `holds` finds empty
+    fn volume_reach_pruned(
+        &self,
+        cs: &super::manifest::ColdSegment,
+        asks: &ReachAsks<'_>,
+        holds: &dyn Fn((usize, usize)) -> bool,
+    ) -> Result<PrunedReach> {
         let vol = &cs.volume;
         let comparisons = asks.comparisons;
         let (should_skip, start, end) =
             Self::prune_volume(vol, &cs.mapping, comparisons, &asks.bloom_hashes)?;
         if should_skip {
-            return Ok(None);
+            return Ok((None, None));
+        }
+        let pruned = Some((start, end));
+        if !holds((start, end)) {
+            return Ok((pruned, None));
         }
         let reach = |walk, positions| VolumeReach {
             start,
@@ -4936,14 +5031,14 @@ impl SegmentedTable {
             walk,
             positions,
         };
-        Ok(match self.unique_decision(cs, &asks.unique_keys) {
+        let reach = match self.unique_decision(cs, &asks.unique_keys) {
             UniqueDecision::Empty => None,
             UniqueDecision::Positions(positions) => Some(reach(None, Some(positions))),
             UniqueDecision::Pass => {
                 let (start, end) =
                     Self::narrow_to_equalities(vol, &cs.mapping, comparisons, start, end)?;
-                if start >= end {
-                    return Ok(None);
+                if start >= end || !holds((start, end)) {
+                    return Ok((pruned, None));
                 }
                 let narrowed = |walk| VolumeReach {
                     start,
@@ -4961,7 +5056,8 @@ impl SegmentedTable {
                     }
                 }
             }
-        })
+        };
+        Ok((pruned, reach))
     }
 
     /// The rows of `vol`, `cs`'s volume as it is read, that `reach` reads
@@ -8425,6 +8521,31 @@ impl Table for SegmentedTable {
             {
                 return Ok(Some(None));
             }
+            // A WHERE that keeps few rows has the walk pass most of the table
+            // before it finds `needed` sealed rows, past which no row it
+            // reads can be kept. When an equality reads another indexed
+            // column and the WHERE cannot fail, the volumes' own read of the
+            // WHERE answers once the walk costs more than it. Both are judged
+            // over the sealed rows alone, the hot ones kept either way
+            let switchable = !walked_only
+                && where_expr.is_some_and(|w| !w.can_fail())
+                && comparisons.iter().any(|&(column, op, value)| {
+                    op == crate::core::Operator::Eq
+                        && !value.is_null()
+                        && !eq_names(column, column_name)
+                        && self.hot.has_index_on_column(column)
+                });
+            // What the volumes' own read of the WHERE would read of each
+            // volume in bound order, the range its zone maps, blooms and
+            // sorted columns leave and its cost, taken a volume at a time
+            // while the walk left costs more than the volumes priced
+            let mut asks: Option<ReachAsks<'_>> = None;
+            let mut priced: Vec<(usize, PrunedReach)> = Vec::new();
+            let (mut walked, mut found) = (0usize, 0usize);
+            // Judged at the budget and again each time the rows walked
+            // double, so the judgments cost the walk a share of its rows
+            let mut judged_at = TOP_K_WALK_BUDGET;
+            let wanted = needed;
             let mut hot_skip: KeySet<i64> =
                 KeySet::with_capacity_and_hasher(hot_rows.len(), Default::default());
             let mut keep = TopK::new(needed, col_idx, ascending, nulls_first);
@@ -8516,7 +8637,10 @@ impl Table for SegmentedTable {
                                 cs: &super::manifest::ColdSegment,
                                 mapping: &super::writer::ColumnMapping,
                                 (start, end): (usize, usize),
-                                walk: Option<super::secondary::SidePlan>,
+                                (walk, positions): (
+                Option<super::secondary::SidePlan>,
+                Option<Vec<usize>>,
+            ),
                                 ordered: Option<bool>|
              -> Result<VolumeScanner> {
                 let mut scanner =
@@ -8533,6 +8657,9 @@ impl Table for SegmentedTable {
                 if let Some(walk) = walk {
                     scanner.set_side_plan(walk);
                 }
+                if let Some(positions) = positions {
+                    scanner.set_positions(positions);
+                }
                 if let Some(ascending) = ordered {
                     scanner.set_ordered_walk(ascending);
                 }
@@ -8547,7 +8674,7 @@ impl Table for SegmentedTable {
                              keep: &mut TopK,
                              (slot, vcol, sorted): (usize, usize, bool),
                              held: &[i64]|
-             -> Result<()> {
+             -> Result<usize> {
                 if let Some(worst) = keep.worst_key() {
                     if sorted {
                         scanner.set_stop_key(vcol, worst, ascending);
@@ -8555,7 +8682,9 @@ impl Table for SegmentedTable {
                         scanner.set_skip_key(vcol, worst, ascending);
                     }
                 }
+                let mut found = 0usize;
                 while scanner.next() {
+                    found += 1;
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::top_k_cold_row_built();
                     // Taken only when kept, so a passed row leaves its buffer
@@ -8591,11 +8720,33 @@ impl Table for SegmentedTable {
                 }
                 match scanner.err() {
                     Some(e) => Err(e.clone()),
-                    None => Ok(()),
+                    None => Ok(found),
                 }
             };
 
-            for (i, vcol, bound) in ordered {
+            // The rows of the groups a walk would open in volume `i`'s
+            // `range` that `keep` could still use, less those the zone maps
+            // rule out
+            let rows_open = |keep: &TopK, i: usize, vcol: usize, range: (usize, usize)| {
+                let cs = &volumes[i].1;
+                let vol = &cs.volume;
+                let column = |name: &str| cs.mapping.volume_column(vol, name);
+                let group_bounds = bounded && !nan_first(vol, vcol);
+                let shift = vol.meta.group_shift();
+                keep.walk_groups(vol, vcol, (group_bounds, null_free), range)
+                    .into_iter()
+                    .take_while(|&(.., bound)| bound.is_none_or(|b| !keep.cannot_improve(b)))
+                    .filter(|&(start, ..)| {
+                        vol.meta.row_groups.get(start >> shift).is_none_or(|rg| {
+                            !zone_rules_out(vol, &rg.zone_maps, &comparisons, column)
+                        })
+                    })
+                    .map(|(start, end, _)| end - start)
+                    .sum::<usize>()
+            };
+            // Whether the walk left for the volumes' own read of the WHERE
+            let mut by_index = false;
+            'walk: for (at, &(i, vcol, bound)) in ordered.iter().enumerate() {
                 if bound.is_some_and(|bound| keep.cannot_improve(bound)) {
                     break;
                 }
@@ -8648,8 +8799,14 @@ impl Table for SegmentedTable {
                                 #[cfg(feature = "test-failpoints")]
                                 crate::test_failpoints::top_k_side_round();
                                 let rows = (0, vol.meta.row_count);
-                                let mut scanner =
-                                    open_scanner(vol, cs, &mapping, rows, Some(walk), None)?;
+                                let mut scanner = open_scanner(
+                                    vol,
+                                    cs,
+                                    &mapping,
+                                    rows,
+                                    (Some(walk), None),
+                                    None,
+                                )?;
                                 keep.held_from(slot, &mut held_here);
                                 take_rows(&mut scanner, keep, (slot, vcol, sorted), &held_here)?;
                                 Ok(scanner.side_walked())
@@ -8661,38 +8818,15 @@ impl Table for SegmentedTable {
                         keep.held_from(slot, &mut held_here);
                     }
                 }
-                // Row groups in bound order, clipped to the narrowed range; a
-                // volume without group metadata is one group
                 let group_bounds = bounded && !nan_first(vol, vcol);
-                let mut groups: Vec<(usize, usize, Option<&Value>)> = vol
-                    .meta
-                    .row_groups
-                    .iter()
-                    .filter_map(|rg| {
-                        let bound = match rg.zone_maps.get(vcol) {
-                            Some(zm) if group_bounds => match keep.zone_bound(zm, null_free) {
-                                ZoneBound::Empty => return None,
-                                ZoneBound::Unbounded => None,
-                                ZoneBound::Key(key) => Some(key),
-                            },
-                            _ => None,
-                        };
-                        Some((rg.start_idx as usize, rg.end_idx as usize, bound))
-                    })
-                    .collect();
-                if vol.meta.row_groups.is_empty() {
-                    groups.push((0, vol.meta.row_count, None));
-                }
-                for group in &mut groups {
-                    group.0 = group.0.max(narrow_start);
-                    group.1 = group.1.min(narrow_end);
-                }
-                groups.retain(|g| g.0 < g.1);
-                // Bound order, not physical order: a volume written out of time order
-                // has its best group anywhere. A group without a bound goes first.
-                groups.sort_by(|a, b| keep.bound_order(a.2, b.2));
+                let groups = keep.walk_groups(
+                    vol,
+                    vcol,
+                    (group_bounds, null_free),
+                    (narrow_start, narrow_end),
+                );
 
-                for (start, end, group_bound) in groups {
+                for (g, &(start, end, group_bound)) in groups.iter().enumerate() {
                     if let Some(bound) = group_bound
                         && keep.cannot_improve(bound)
                     {
@@ -8705,8 +8839,209 @@ impl Table for SegmentedTable {
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::top_k_group_scanned();
                     let mut scanner =
-                        open_scanner(vol, cs, &mapping, (start, end), None, walk_order)?;
-                    take_rows(&mut scanner, &mut keep, (slot, vcol, sorted), &held_here)?;
+                        open_scanner(vol, cs, &mapping, (start, end), (None, None), walk_order)?;
+                    let passed =
+                        take_rows(&mut scanner, &mut keep, (slot, vcol, sorted), &held_here)?;
+                    if switchable && found < wanted {
+                        found += passed;
+                        // A walk its stop key ended passed the rows before
+                        // it; a group the zone maps rule out, none
+                        walked += match (scanner.stopped_at(), walk_order) {
+                            (Some(at), Some(false)) => end.saturating_sub(at + 1),
+                            (Some(at), _) => at.saturating_sub(start),
+                            (None, _) if scanner.skips_group_of(start) => 0,
+                            (None, _) => end - start,
+                        };
+                        if found >= wanted || walked < judged_at {
+                            continue;
+                        }
+                        judged_at = walked.saturating_mul(2);
+                        #[cfg(feature = "test-failpoints")]
+                        crate::test_failpoints::top_k_walk_judged();
+                        let can_improve =
+                            |bound: Option<&Value>| bound.is_none_or(|b| !keep.cannot_improve(b));
+                        // The groups the walk would still open, by the
+                        // metadata it holds: the current volume's ahead,
+                        // then each volume ahead the heap's cut leaves
+                        let mut left: usize = groups[g + 1..]
+                            .iter()
+                            .take_while(|group| can_improve(group.2))
+                            .filter(|group| !scanner.skips_group_of(group.0))
+                            .map(|group| group.1 - group.0)
+                            .sum();
+                        let rows_in = |i: usize, vcol: usize, range: (usize, usize)| {
+                            rows_open(&keep, i, vcol, range)
+                        };
+                        // A volume's rows by its zone maps alone, an upper
+                        // bound read from no file
+                        let zone_rows = |i: usize, vcol: usize| {
+                            let cs = &volumes[i].1;
+                            let vol = &cs.volume;
+                            let column = |name: &str| cs.mapping.volume_column(vol, name);
+                            if zone_rules_out(vol, &vol.meta.zone_maps, &comparisons, column) {
+                                0
+                            } else {
+                                rows_in(i, vcol, (0, vol.meta.row_count))
+                            }
+                        };
+                        // A volume priced already counts the range its
+                        // zone maps, blooms and sorted columns leave, as
+                        // the walk's own read; one not priced yet, by its
+                        // zone maps alone
+                        let mut ahead: Vec<usize> = Vec::new();
+                        for (pos, &(i, vcol, bound)) in ordered.iter().enumerate().skip(at + 1) {
+                            if !can_improve(bound) {
+                                break;
+                            }
+                            ahead.push(match priced.get(pos) {
+                                Some(&(_, (range, _))) => {
+                                    range.map_or(0, |range| rows_in(i, vcol, range))
+                                }
+                                None => zone_rows(i, vcol),
+                            });
+                        }
+                        left += ahead.iter().sum::<usize>();
+                        // A volume priced counts its read only while the
+                        // heap's cut leaves a group of its range open
+                        let mut read: usize = (priced.iter().zip(&ordered))
+                            .take_while(|(_, volume)| can_improve(volume.2))
+                            .filter(|&(&(_, (range, _)), &(i, vcol, _))| {
+                                range.is_some_and(|range| rows_in(i, vcol, range) > 0)
+                            })
+                            .map(|(&(cost, _), _)| cost)
+                            .sum();
+                        // Each volume in bound order as the WHERE's own read
+                        // would take it, while the walk left costs more than
+                        // those priced: the rows a side file or a unique
+                        // index finds, or the range it scans. A volume the
+                        // heap's cut rules out is never read, as the walk
+                        // never reads it
+                        while walk_costs_more((found, wanted), (walked, left), read) {
+                            let pos = priced.len();
+                            let Some(&(i, vcol, _)) =
+                                ordered.get(pos).filter(|volume| can_improve(volume.2))
+                            else {
+                                by_index = true;
+                                break 'walk;
+                            };
+                            // A volume whose zone maps leave the walk no
+                            // group, ahead of it or passed, holds no row the
+                            // WHERE passes the heap could keep: neither
+                            // priced nor read
+                            let rows = match pos.checked_sub(at + 1) {
+                                Some(n) => ahead.get(n).copied(),
+                                None => Some(zone_rows(i, vcol)),
+                            };
+                            if rows == Some(0) {
+                                priced.push((0, (None, None)));
+                                continue;
+                            }
+                            let asks = match &mut asks {
+                                Some(asks) => &*asks,
+                                slot @ None => &*slot.insert(self.reach_asks(&comparisons)?),
+                            };
+                            // Before the volume's bloom and side file, which
+                            // may be read from its file
+                            deadline.check()?;
+                            // A range the read narrows to no group the walk
+                            // would open holds no row the heap could keep:
+                            // no index is asked for it
+                            let (range, reach) =
+                                self.volume_reach_pruned(&volumes[i].1, asks, &|range| {
+                                    rows_in(i, vcol, range) > 0
+                                })?;
+                            let narrowed = range.map_or(0, |range| rows_in(i, vcol, range));
+                            let cost = reach.as_ref().map_or(0, |reach| {
+                                match (&reach.positions, &reach.walk) {
+                                    (Some(positions), _) => {
+                                        TOP_K_WALK_ROWS_PER_READ * positions.len()
+                                    }
+                                    (None, Some(walk)) => {
+                                        TOP_K_WALK_ROWS_PER_READ * walk.candidates() as usize
+                                    }
+                                    (None, None) => reach.end - reach.start,
+                                }
+                            });
+                            read += cost;
+                            if let Some(rows) =
+                                pos.checked_sub(at + 1).and_then(|n| ahead.get_mut(n))
+                            {
+                                left = left - *rows + narrowed;
+                                *rows = narrowed;
+                            }
+                            priced.push((cost, (range, reach)));
+                            #[cfg(feature = "test-failpoints")]
+                            crate::test_failpoints::top_k_volume_priced();
+                        }
+                    }
+                }
+            }
+            // The volumes' rows the WHERE passes, read as the walk priced
+            // them, beside the hot rows and the sealed ones already kept.
+            // Rows are kept as the walk keeps them, built whole only once
+            // past the offset
+            if let Some(asks) = asks.filter(|_| by_index) {
+                // Before the rows held are gathered
+                deadline.check()?;
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::top_k_index_read();
+                let mut held: Vec<i64> = keep.row_ids().collect();
+                held.sort_unstable();
+                for ((_, (range, reach)), &(at, vcol, bound)) in priced.into_iter().zip(&ordered) {
+                    if bound.is_some_and(|bound| keep.cannot_improve(bound)) {
+                        break;
+                    }
+                    // A volume none of whose groups in its range the rows
+                    // kept so far leave open is not read
+                    let Some(reach) = reach.filter(|_| {
+                        range.is_some_and(|range| rows_open(&keep, at, vcol, range) > 0)
+                    }) else {
+                        continue;
+                    };
+                    // Before the volume's file, side file or index window
+                    deadline.check()?;
+                    let (seg_id, cs) = &volumes[at];
+                    let loaded;
+                    let vol: &Arc<FrozenVolume> = if cs.volume.is_cold() {
+                        loaded = match self.load_captured(*seg_id, cs.file.as_ref())? {
+                            Some(v) => v,
+                            None => continue,
+                        };
+                        &loaded
+                    } else {
+                        &cs.volume
+                    };
+                    let Some(range) = Self::reach_range(cs, vol, (&reach, false), &asks)? else {
+                        continue;
+                    };
+                    // A cold volume, loaded, may narrow its range by its
+                    // sorted columns to no group left open
+                    if rows_open(&keep, at, vcol, range) == 0 {
+                        continue;
+                    }
+                    let Some(vcol) = cs.mapping.volume_column(vol, &col_lower) else {
+                        return Ok(Some(None));
+                    };
+                    #[cfg(feature = "test-failpoints")]
+                    crate::test_failpoints::top_k_index_volume_opened();
+                    let slot = kept_from.len();
+                    if needed.is_some() {
+                        kept_from.push((Arc::clone(vol), cs.mapping.clone()));
+                    }
+                    let VolumeReach {
+                        walk, positions, ..
+                    } = reach;
+                    let mut scanner = open_scanner(
+                        vol,
+                        cs,
+                        &cs.mapping,
+                        range,
+                        (walk.map(|walk| *walk), positions),
+                        None,
+                    )?;
+                    take_rows(&mut scanner, &mut keep, (slot, vcol, false), &held)?;
+                    #[cfg(feature = "test-failpoints")]
+                    crate::test_failpoints::top_k_volume_index_read();
                 }
             }
             self.check_cold()?;
