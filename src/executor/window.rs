@@ -1932,6 +1932,19 @@ impl Executor {
             input_columns: crate::common::CompactArc::new(base_columns.to_vec()),
             sources,
         });
+        // The rows reach the statement's ORDER BY in row id order, which its
+        // ties keep, whatever order the windows read them in
+        if laid_out && group_slots.is_empty() && !base_rows.is_sorted_by_key(|(id, _)| *id) {
+            let mut order: Vec<usize> = (0..num_rows).collect();
+            order.sort_by_key(|&i| base_rows[i].0);
+            for column in &mut column_data {
+                let mut read = std::mem::take(column);
+                *column = order
+                    .iter()
+                    .map(|&i| std::mem::take(&mut read[i]))
+                    .collect();
+            }
+        }
 
         // Return ColumnarResult which materializes rows lazily with zero per-row allocation
         Ok((

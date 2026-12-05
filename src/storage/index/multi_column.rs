@@ -126,9 +126,9 @@ impl KeyOrder<'_> {
     }
 
     /// Every row of the keys that start with `prefix`, below `upper`: they
-    /// tie on the ordered columns, so they are read by row id. A key of the
-    /// ordered columns alone holds its ids in that order; keys with columns
-    /// past them hold theirs apart, read together
+    /// tie on the ordered columns, so they are read by row id. A lone key
+    /// holds its ids in that order; several keys hold theirs apart, read
+    /// together
     fn rows(
         &self,
         prefix: &[Value],
@@ -143,19 +143,19 @@ impl KeyOrder<'_> {
                 upper.map_or(Bound::Unbounded, Bound::Excluded),
             ))
             .take_while(|(key, _)| key.0.starts_with(prefix));
-        let Some((first, rows)) = range.next() else {
+        let Some(first) = range.next() else {
             return true;
         };
-        if first.0.len() == prefix.len() {
-            return rows.iter().all(|id| visit(id, &first.0));
-        }
-        let mut tied: Vec<(i64, &[Value])> = rows.iter().map(|id| (id, &first.0[..])).collect();
-        for (key, rows) in range {
-            tied.extend(rows.iter().map(|id| (id, &key.0[..])));
-            if tied.len() > self.tied_most {
+        let Some(second) = range.next() else {
+            return first.1.iter().all(|id| visit(id, &first.0 .0));
+        };
+        let mut tied: Vec<(i64, &[Value])> = Vec::new();
+        for (key, rows) in [first, second].into_iter().chain(range) {
+            if tied.len() + rows.len() > self.tied_most {
                 self.declined.set(true);
                 return false;
             }
+            tied.extend(rows.iter().map(|id| (id, &key.0[..])));
         }
         tied.sort_unstable_by_key(|&(id, _)| id);
         tied.into_iter().all(|(id, key)| visit(id, key))
@@ -1296,6 +1296,34 @@ mod tests {
         assert!(!index.walk_keys_ordered(true, &[], usize::MAX, &mut |_, _| true));
         // Rows tied on the first column across the others, past the most
         // gathered, decline the walk
+        assert!(!index.walk_keys_ordered(true, &[true], 1, &mut |_, _| true));
+    }
+
+    #[test]
+    fn a_lone_key_past_the_tied_most_is_walked_by_its_own_ids() {
+        let index = MultiColumnIndex::new(
+            "idx".into(),
+            "t".into(),
+            vec!["a".into(), "b".into()],
+            vec![0, 1],
+            vec![DataType::Integer; 2],
+            false,
+            0,
+        );
+        let key = |a: i64, b: i64| vec![Value::Integer(a), Value::Integer(b)];
+        for id in [5, 3, 4] {
+            index.add(&key(1, 1), id, id).unwrap();
+        }
+        index.add(&key(2, 1), 2, 2).unwrap();
+        index.add(&key(2, 2), 1, 1).unwrap();
+        // `a = 1` holds one key, read as it is; `a = 2` two, gathered
+        let mut got = Vec::new();
+        assert!(index.walk_keys_ordered(true, &[true], 3, &mut |id, _| {
+            got.push(id);
+            true
+        }));
+        assert_eq!(got, [3, 4, 5, 1, 2]);
+        // A group past the most declines before it gathers its keys
         assert!(!index.walk_keys_ordered(true, &[true], 1, &mut |_, _| true));
     }
 

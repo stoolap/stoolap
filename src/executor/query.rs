@@ -10599,7 +10599,7 @@ impl Executor {
             .to_vec();
         let active = self.active_transaction.lock();
         let deadline = ctx.deadline_of_call();
-        let rows = match (active.as_ref(), ctx.statement_snapshot()) {
+        let mut rows = match (active.as_ref(), ctx.statement_snapshot()) {
             (Some(tx), _) => tx.transaction.rows_at(name, &point, deadline)?,
             (None, Some(snapshot)) => {
                 drop(active);
@@ -10612,6 +10612,10 @@ impl Executor {
         };
         // A read whose last charge read no clock is checked once more
         deadline.check()?;
+        // The rows come in row id order, which an ORDER BY's ties keep
+        if !rows.is_sorted_by_key(|(id, _)| *id) {
+            rows.sort_unstable_by_key(|(id, _)| *id);
+        }
         Ok((columns, rows))
     }
 

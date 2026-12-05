@@ -193,6 +193,19 @@ fn statements(table: &str, (id, rowid): (&str, &str), filters: &[&str]) -> Vec<(
     all
 }
 
+/// Each of `sources` without a LIMIT and then with each one, beside its
+/// twin ordered by `w + 0` and then by `id`
+fn handed(sources: &[&str]) -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    for sql in sources {
+        for limit in ["", " LIMIT 3", " LIMIT 4 OFFSET 690"] {
+            let twin = format!("{}, id{limit}", sql.replace("w", "w + 0"));
+            all.push((format!("{sql}{limit}"), twin.replace("+ 0 + 0", "+ 0")));
+        }
+    }
+    all
+}
+
 #[test]
 fn tied_keys_come_in_row_id_order_whether_the_rows_are_hot_or_sealed() {
     let filters = ["", "WHERE u = 3 ", "WHERE w >= 0 "];
@@ -213,24 +226,23 @@ fn tied_keys_come_in_row_id_order_whether_the_rows_are_hot_or_sealed() {
             ));
         }
     }
+    // Rows a window step hands the sort, whatever order the window reads
+    // them in, and an AS OF read's rows
+    let sources = [
+        "SELECT id, ROW_NUMBER() OVER () AS r FROM s ORDER BY w + 0 DESC",
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY u) AS r FROM s ORDER BY w + 0 DESC",
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY u) AS r FROM s ORDER BY w + 0 DESC",
+        "SELECT id FROM s AS OF TIMESTAMP NOW() ORDER BY w DESC",
+        "SELECT id FROM s AS OF TIMESTAMP NOW() WHERE u = 3 ORDER BY w",
+    ];
+    all.extend(handed(&sources));
     let mut wrong = Vec::new();
     for state in STATES {
         check_state(state, &all, &mut wrong);
     }
-    // Rows a window step or a view hands the sort keep the order they come
-    // in, here the row ids': cut by a LIMIT or not
-    let sources = [
-        "SELECT id, ROW_NUMBER() OVER () AS r FROM s ORDER BY w + 0 DESC",
-        "SELECT id FROM sv ORDER BY w DESC",
-    ];
-    let mut handed = Vec::new();
-    for sql in sources {
-        for limit in ["", " LIMIT 3", " LIMIT 4 OFFSET 690"] {
-            let twin = format!("{}, id{limit}", sql.replace("w DESC", "w + 0 DESC"));
-            handed.push((format!("{sql}{limit}"), twin.replace("+ 0 + 0", "+ 0")));
-        }
-    }
-    check_state("memory", &handed, &mut wrong);
+    // A view's rows keep the order they come in, here the row ids'
+    let view = handed(&["SELECT id FROM sv ORDER BY w DESC"]);
+    check_state("memory", &view, &mut wrong);
     assert!(
         wrong.is_empty(),
         "{} wrong:\n{}",
