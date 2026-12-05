@@ -486,7 +486,15 @@ mod windows {
             let mut raw = raw_handle(&db, txn.id());
             raw.insert(row(2, 9)).unwrap();
             let store = std::sync::Arc::clone(raw.txn_versions().unwrap());
-            let publish = move || store.write_store().commit();
+            // Refused as it begins, it takes no place to keep until the end
+            let placed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = std::sync::Arc::clone(&placed);
+            let publish = move || {
+                stoolap::test_failpoints::after_raw_publication_made(move || {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                store.write_store().commit()
+            };
             let build = || match same_store {
                 true => raw.create_index("ix", &["u"], true),
                 false => (txn.get_table("q").unwrap()).create_index("ix", &["u"], false),
@@ -498,11 +506,37 @@ mod windows {
                 matches!(published, Err(Error::WriteConflict { .. })),
                 "{same_store}: {published:?}"
             );
+            assert!(
+                !placed.load(std::sync::atomic::Ordering::SeqCst),
+                "{same_store}"
+            );
             (raw.txn_versions().unwrap().write_store().commit()).unwrap();
             drop(raw);
             txn.commit().unwrap();
             assert_eq!(indexed(&db, 9), vec![2], "{same_store}");
         }
+    }
+
+    /// A raw publication of a transaction that ended gets that error while
+    /// an index is built on the table, not a conflict to try again
+    #[test]
+    fn a_raw_publication_of_an_ended_transaction_while_an_index_is_filled_is_told_so() {
+        let _guard = FailpointGuard::new();
+        let db = table(Kind::Memory, std::path::Path::new(""), "raw_ended");
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut raw = raw_handle(&db, txn.id());
+        raw.insert(row(2, 9)).unwrap();
+        txn.rollback().unwrap();
+        let store = std::sync::Arc::clone(raw.txn_versions().unwrap());
+        let publish = move || store.write_store().commit();
+        let (built, _, published) = in_window(filled, commit_waits, publish, || {
+            db.execute("CREATE INDEX ix ON q(u)", ()).map(drop)
+        });
+        built.unwrap();
+        assert!(
+            matches!(published, Err(Error::TransactionEnded)),
+            "{published:?}"
+        );
     }
 
     /// A raw publication to one table, still parking, refuses no index

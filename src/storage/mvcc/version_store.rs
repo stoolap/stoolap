@@ -1005,8 +1005,15 @@ pub trait VisibilityChecker: Send + Sync {
 
     /// A place among the publications `txn_id` makes outside its commit,
     /// taken as one begins while the transaction is open; None otherwise
-    fn reserve_publication(&self, _txn_id: i64, _store: &VersionStore) -> Option<usize> {
+    fn reserve_publication(&self, _txn_id: i64) -> Option<usize> {
         None
+    }
+
+    /// [`Self::reserve_publication`] for a publication to `store`, which
+    /// the place remembers
+    fn reserve_publication_in(&self, txn_id: i64, store: &VersionStore) -> Option<usize> {
+        let _ = store;
+        self.reserve_publication(txn_id)
     }
 
     /// Keeps `parked` until `txn_id` ends, in `place` when it took one or
@@ -10464,18 +10471,28 @@ impl TransactionVersionStore {
     /// once it holds the table, so one of them sees the other: a build of
     /// the transaction's own is refused, or this publication is, as a write
     /// conflict that publishes nothing. It does not wait: its caller holds
-    /// this store, which a build of the transaction's own reads
+    /// this store, which a build of the transaction's own reads. A build
+    /// seen before the place is taken refuses it with no place taken, and
+    /// a transaction that ended gets its own error, build or not
     #[cold]
     fn publish_outside_commit(&mut self) -> Result<(), Error> {
-        let place = (self.parent_store.visibility_checker.as_ref())
-            .and_then(|checker| checker.reserve_publication(self.txn_id, &self.parent_store));
-        let published = match self.parent_store.index_building() {
-            true => Err(Error::write_conflict(
-                self.parent_store.table_name(),
+        let (store, txn_id) = (Arc::clone(&self.parent_store), self.txn_id);
+        let building = || store.index_building() && store.admit_publication(txn_id);
+        let conflict = || {
+            Error::write_conflict(
+                store.table_name(),
                 None,
                 None,
                 "an index was being built on the table",
-            )),
+            )
+        };
+        if building() {
+            return Err(conflict());
+        }
+        let place = (store.visibility_checker.as_ref())
+            .and_then(|checker| checker.reserve_publication_in(txn_id, &store));
+        let published = match building() {
+            true => Err(conflict()),
             false => self.publish(),
         };
         #[cfg(feature = "test-failpoints")]
