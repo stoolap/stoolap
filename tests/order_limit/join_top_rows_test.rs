@@ -421,4 +421,17 @@ fn a_key_names_a_joined_sides_merged_column() {
                ORDER BY a.x NULLS LAST LIMIT 1";
     let answer = Ok(vec!["v".to_string(), "[Some(Integer(0))]".to_string()]);
     assert_eq!(run(&db, sql, None), answer, "{sql}");
+    // b.k reads b's column beside a later source's own k, named or not
+    for source in ["(SELECT 0 AS k)", "(SELECT 0 AS k) AS q"] {
+        let sql = format!(
+            "SELECT a.x FROM a RIGHT JOIN b USING (k) CROSS JOIN {source} \
+             JOIN c ON c.id = b.y ORDER BY b.k DESC, a.x NULLS FIRST LIMIT 1"
+        );
+        let answer = Ok(vec!["x".to_string(), "[Some(Integer(0))]".to_string()]);
+        assert_eq!(run(&db, &sql, None), answer, "{sql}");
+    }
+    // c has no k: the missing name comes before a key's error
+    let sql = "SELECT c.k FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+               ORDER BY CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER)";
+    same_under_limit(&db, sql, Err("column 'c.k' not found".into()));
 }

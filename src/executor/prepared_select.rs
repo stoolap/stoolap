@@ -11346,6 +11346,20 @@ impl JoinBlocks {
         at
     }
 
+    /// Whether a joined side's merged column reads other than its left
+    /// column, as a RIGHT or FULL join's
+    pub(crate) fn sides_merge_apart(&self) -> bool {
+        (self.side_merges()).any(|(left, ..)| self.side_merged_at(left) != left)
+    }
+
+    /// `expr` with each name bound to its column of the joined row by the
+    /// joined scope, a merged pair's bare name to the column its merge reads;
+    /// an error for a name the scope does not answer
+    pub(crate) fn bind_joined(&self, expr: &Expression) -> Result<Expression> {
+        let scopes = [&self.scope];
+        bind_own(&Chain { scopes: &scopes }, expr, &|_| false)
+    }
+
     /// Every pair the joined row merges, the join's own and its sides',
     /// each its left and right column in the joined row and the one its
     /// merged column reads

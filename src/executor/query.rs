@@ -1112,27 +1112,6 @@ fn merged_side_rows(
     (columns, rows)
 }
 
-/// `columns` of joined rows with the bare name of each pair `held`'s joined
-/// sides merge on the column its merged column reads, when that is not the
-/// pair's left column, as a RIGHT or FULL join's: the bare name reads the
-/// merged column, a table's own name still its table's column. None when
-/// every merged column reads its left column
-fn merged_side_names(held: &JoinBlocks, columns: &[String]) -> Option<Vec<String>> {
-    let mut names: Option<Vec<String>> = None;
-    for (left, ..) in held.side_merges() {
-        let read = held.side_merged_at(left);
-        if read != left
-            && let Some(name) = columns
-                .get(left)
-                .map(|column| bare_name(column).to_string())
-            && let Some(slot) = names.get_or_insert_with(|| columns.to_vec()).get_mut(read)
-        {
-            *slot = name;
-        }
-    }
-    names
-}
-
 /// Whether a clause of `stmt` the projection, grouping or sort reads by name
 /// names `name` bare, or reads more than its names say
 fn names_bare(stmt: &SelectStatement, name: &str) -> bool {
@@ -5166,11 +5145,6 @@ impl Executor {
                     let mut result_rows = RowVec::new();
                     // Whether the join kept the rows its ORDER BY's top-N holds
                     let mut joined_top = false;
-                    // A key names a joined side's merged column bare
-                    let renamed = blocks
-                        .as_deref()
-                        .and_then(|held| merged_side_names(held, &all_columns));
-                    let key_names = renamed.as_deref().unwrap_or(&all_columns);
                     // A primary key join without a limit fetches its rows in one
                     // batch; an index lookup streams, which costs less than the
                     // batch's key maps for it
@@ -5397,7 +5371,7 @@ impl Executor {
                             stmt,
                             classification,
                             ctx,
-                            key_names,
+                            &all_columns,
                             conditioned,
                         );
                         let top = bounds.and_then(|bounds| {
@@ -5416,7 +5390,11 @@ impl Executor {
                                 Ok(rows)
                             };
                             // A key that does not compile leaves the rows to the sort
-                            Self::join_order_programs(prepared, stmt, key_names, |p| keep(p)).ok()
+                            let held = blocks.as_deref();
+                            Self::join_order_programs(prepared, held, stmt, &all_columns, |p| {
+                                keep(p)
+                            })
+                            .ok()
                         });
                         match top {
                             Some(rows) => {
@@ -5517,8 +5495,13 @@ impl Executor {
                             Some(indices)
                         };
                         ctx.charge(DeadlineSite::Sort, final_rows.len())?;
-                        let ordered =
-                            Self::join_order_programs(prepared, stmt, key_names, order_of);
+                        let ordered = Self::join_order_programs(
+                            prepared,
+                            blocks.as_deref(),
+                            stmt,
+                            &all_columns,
+                            order_of,
+                        );
                         // A sort runs to its end; a deadline it outlasted fails it after
                         ctx.check_deadline()?;
                         if let Ok(Some(indices)) = ordered {
@@ -8178,20 +8161,31 @@ impl Executor {
 
     /// What `read` makes of the programs of `stmt`'s ORDER BY keys over the
     /// joined rows' `columns`, held by the `prepared` join when there is one;
-    /// Err when a key does not compile
+    /// Err when a key does not compile. A joined side's merged column that
+    /// reads other than its left column, as a RIGHT or FULL join's, is not
+    /// among `columns` by its bare name, so the keys are bound by `held`'s
+    /// joined scope instead, as the standard path's names are
     fn join_order_programs<R>(
         prepared: Option<&PreparedJoin>,
+        held: Option<&JoinBlocks>,
         stmt: &SelectStatement,
         columns: &[String],
         read: impl FnOnce(&[SharedProgram]) -> R,
     ) -> Result<R> {
         let compile = || -> Result<BuiltPrograms> {
-            let compile_ctx = CompileContext::new(columns, global_registry());
+            let registry = global_registry();
+            let scoped = held.filter(|held| held.sides_merge_apart());
+            let compile_ctx = match scoped {
+                Some(_) => CompileContext::bound(registry),
+                None => CompileContext::new(columns, registry),
+            };
             stmt.order_by
                 .iter()
                 .map(|ob| {
+                    let bound = scoped.map(|held| held.bind_joined(&ob.expression));
+                    let key = bound.transpose()?;
                     ExprCompiler::new(&compile_ctx)
-                        .compile(&ob.expression)
+                        .compile(key.as_ref().unwrap_or(&ob.expression))
                         .map(CompactArc::new)
                         .map_err(|e| Error::internal(format!("Compile error: {}", e)))
                 })
