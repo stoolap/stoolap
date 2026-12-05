@@ -1256,12 +1256,12 @@ impl WALManager {
                 .append(true)
                 .open(&wal_path)
                 .map_err(|e| Error::internal(format!("failed to create WAL file: {}", e)))?;
-            // The name is owed before any record in it is synced, as a
-            // rotation owes the new file's
-            Self::sync_directory(&path)?;
-
             wal_file = Some(file);
         }
+        // The file's name is owed before any record in it is synced, as a
+        // rotation owes the new file's: an open that made it may have
+        // stopped before its own sync
+        Self::sync_directory(&path)?;
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)

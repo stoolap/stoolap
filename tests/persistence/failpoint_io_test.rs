@@ -1658,23 +1658,30 @@ fn a_rotation_with_an_unsynced_tail_syncs_the_new_name_too() {
 }
 
 /// The first WAL file of a new database: its name is durable before any
-/// record in it is, with no rotation to sync the directory
+/// record in it is, with no rotation to sync the directory, also when an
+/// earlier open made the file and stopped before its sync
 #[test]
 fn the_first_wal_file_s_name_is_synced_as_it_is_created() {
     use stoolap::storage::mvcc::wal_manager::WALManager;
     use stoolap::storage::SyncMode;
 
     let _guard = failpoint_guard();
-    let dir = tempdir().unwrap();
-    let synced = std::sync::Arc::new(AtomicBool::new(false));
-    let seen = std::sync::Arc::clone(&synced);
-    test_failpoints::on_wal_directory_sync(move || seen.store(true, Ordering::Release));
-    let wal = WALManager::with_config(dir.path(), SyncMode::Full, None).unwrap();
-    assert!(
-        synced.load(Ordering::Acquire),
-        "the first file's name must be synced before a record in it is"
-    );
-    drop(wal);
+    for left_by_an_earlier_open in [false, true] {
+        let dir = tempdir().unwrap();
+        if left_by_an_earlier_open {
+            std::fs::File::create(dir.path().join("wal-20260101-000000-lsn-0.log")).unwrap();
+        }
+        let synced = std::sync::Arc::new(AtomicBool::new(false));
+        let seen = std::sync::Arc::clone(&synced);
+        test_failpoints::on_wal_directory_sync(move || seen.store(true, Ordering::Release));
+        let wal = WALManager::with_config(dir.path(), SyncMode::Full, None).unwrap();
+        assert!(
+            synced.load(Ordering::Acquire),
+            "the first file's name must be synced before a record in it is \
+             (left by an earlier open: {left_by_an_earlier_open})"
+        );
+        drop(wal);
+    }
 }
 
 // ============================================================================

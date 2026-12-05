@@ -5063,11 +5063,19 @@ static DEADLINE_CHARGES: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 const PASSED_AT: usize = 2;
 const PASSED_AFTER: usize = 64;
 const COUNTED_AT: usize = 128;
+const CHECKS_PASSED: usize = 256;
 
 /// Every statement with a deadline finds it passed at its next check or
 /// charge, on any thread, until [`keep_deadlines`]
 pub fn pass_deadlines() {
     DEADLINES_PASSED.store(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Every statement with a deadline finds it passed at a check that reads
+/// the clock alone; charges keep their beat and pass, until
+/// [`keep_deadlines`]
+pub fn pass_deadline_checks() {
+    DEADLINES_PASSED.store(CHECKS_PASSED, std::sync::atomic::Ordering::Release);
 }
 
 /// Every statement with a deadline finds it passed at its next charge at
@@ -5111,7 +5119,10 @@ pub fn keep_deadlines() {
 
 /// Whether a test passes some deadlines, so a charge reads them at once
 pub(crate) fn deadline_forced() -> bool {
-    DEADLINES_PASSED.load(std::sync::atomic::Ordering::Acquire) != 0
+    !matches!(
+        DEADLINES_PASSED.load(std::sync::atomic::Ordering::Acquire),
+        0 | CHECKS_PASSED
+    )
 }
 
 /// Whether a test has passed the deadline read at `site`, or at a
@@ -5122,6 +5133,7 @@ pub(crate) fn deadline_passed_at(site: Option<crate::executor::DeadlineSite>) ->
     match DEADLINES_PASSED.load(Ordering::Acquire) {
         0 => false,
         1 => true,
+        CHECKS_PASSED => site.is_none(),
         mode if mode >= COUNTED_AT => {
             if at(COUNTED_AT) == Some(mode) {
                 DEADLINE_CHARGES.fetch_add(1, Ordering::AcqRel);
