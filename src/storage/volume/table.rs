@@ -4475,8 +4475,9 @@ impl SegmentedTable {
         // before any volume's pages are read
         scratch.pruned.clear();
         for (_, cs) in view.volumes() {
-            // Before the volume's bloom filter, which may be read from its file
-            scratch.deadline.charge(DeadlineSite::StorageRead, 1)?;
+            // Before the volume's bloom filter, which may be read from its
+            // file: the clock is read each time, as a read takes long
+            scratch.deadline.check()?;
             let (skip, _, _) = Self::prune_volume(&cs.volume, &cs.mapping, &comparisons, &bloom)?;
             if !skip
                 && (cs.side_for(def, keys.capability()).is_none()
@@ -4492,7 +4493,7 @@ impl SegmentedTable {
             if scratch.pruned.get(at).copied().unwrap_or(true) {
                 continue;
             }
-            scratch.deadline.charge(DeadlineSite::StorageRead, 1)?;
+            scratch.deadline.check()?;
             // The reader is built on the space the caller keeps, so the pages
             // are admitted beside what that space does not hold yet
             let left = max - (out.len() - start);

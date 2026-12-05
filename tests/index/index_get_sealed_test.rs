@@ -749,20 +749,15 @@ mod windows {
         );
     }
 
-    #[test]
-    fn a_passed_deadline_ends_the_read_before_a_bloom_filter_is_read() {
-        use stoolap::test_failpoints::{
-            before_index_get_manager_taken, bloom_filter_reads, keep_deadlines, pass_deadlines,
-        };
-        let _guard = FailpointGuard::new();
-        let dir = tempfile::tempdir().unwrap();
+    /// Four volumes of even keys, reopened so their bloom filters are in
+    /// their files, and `BY_G` planned by a key past every zone map, which
+    /// reads none: an odd key inside the zone maps is left to the filters
+    fn even_volumes(dir: &tempfile::TempDir) -> Database {
         let dsn = format!(
             "file://{}?checkpoint_interval=3600&compact_threshold=1000",
             dir.path().display()
         );
         {
-            // Four volumes of even keys: an odd key inside their zone maps is
-            // left to their bloom filters
             let db = Database::open(&dsn).unwrap();
             db.execute("CREATE TABLE s (id INTEGER PRIMARY KEY, g INTEGER)", ())
                 .unwrap();
@@ -781,12 +776,21 @@ mod windows {
             }
             assert_eq!(db.engine().volume_stats().len(), 4);
         }
-        // Reopened, the filters are in the files; the plan is made by a key
-        // past every zone map, which reads none
         let db = Database::open(&dsn).unwrap();
         for _ in 0..2 {
             assert_eq!(ids(&db, BY_G, 10_000), Vec::<i64>::new());
         }
+        db
+    }
+
+    #[test]
+    fn a_passed_deadline_ends_the_read_before_a_bloom_filter_is_read() {
+        use stoolap::test_failpoints::{
+            before_index_get_manager_taken, bloom_filter_reads, keep_deadlines, pass_deadlines,
+        };
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = even_volumes(&dir);
         let blooms = bloom_filter_reads();
         before_index_get_manager_taken(pass_deadlines);
         let found = db
@@ -804,6 +808,62 @@ mod windows {
         assert!(
             bloom_filter_reads() > blooms,
             "the key was not left to the filters"
+        );
+    }
+
+    #[test]
+    fn a_deadline_passing_while_a_side_file_is_read_ends_the_read_before_the_next() {
+        use stoolap::test_failpoints::{after_equality_probe_reader_taken, equality_probe_readers};
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = sealed(&dir);
+        // Three more volumes filled as the first: the key 7 is in each
+        for at in 1..4 {
+            let (first, last) = (at * 2000 + 1, at * 2000 + 2000);
+            db.execute(
+                &format!(
+                    "INSERT INTO s SELECT value, value % 200, 't', 0.0 \
+                     FROM generate_series({first}, {last})"
+                ),
+                (),
+            )
+            .unwrap();
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        assert_eq!(db.engine().volume_stats().len(), 4);
+        let expected: Vec<i64> = (1..=8000).filter(|id| id % 200 == 7).collect();
+        assert_eq!(keyed(&db, BY_G, 7), (expected, true));
+        let readers = equality_probe_readers();
+        // The clock alone passes the deadline, during the first side file's read
+        after_equality_probe_reader_taken(|| std::thread::sleep(Duration::from_millis(400)));
+        let found = db
+            .query_with_timeout(BY_G, (7,), 200)
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
+        assert!(found.is_err(), "the read ran past its deadline");
+        assert_eq!(
+            equality_probe_readers() - readers,
+            1,
+            "a side file was read after the deadline passed"
+        );
+    }
+
+    #[test]
+    fn a_deadline_passing_while_a_bloom_filter_is_read_ends_the_read_before_the_next() {
+        use stoolap::test_failpoints::{after_bloom_filter_read, bloom_filter_reads};
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = even_volumes(&dir);
+        let blooms = bloom_filter_reads();
+        // The clock alone passes the deadline, during the first filter's read
+        after_bloom_filter_read(|| std::thread::sleep(Duration::from_millis(400)));
+        let found = db
+            .query_with_timeout(BY_G, (7,), 200)
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
+        assert!(found.is_err(), "the read ran past its deadline");
+        assert_eq!(
+            bloom_filter_reads() - blooms,
+            1,
+            "a bloom filter was read after the deadline passed"
         );
     }
 
