@@ -614,6 +614,16 @@ impl MVCCTable {
                     .to_string(),
             ));
         }
+        // Another transaction's rows published before its commit are in no
+        // committed state the fill reads, and its commit adds them to no index
+        if self.version_store.published_early_by_any() {
+            return Err(Error::write_conflict(
+                self.name(),
+                None,
+                None,
+                "another transaction published rows to the table before its commit",
+            ));
+        }
         Ok(hold)
     }
 
@@ -4093,6 +4103,10 @@ impl Table for MVCCTable {
             self.version_store
                 .collect_decided_row_ids_into(self.reader(), dest);
         }
+    }
+
+    fn collect_committed_row_ids_into(&self, dest: &mut crate::common::KeySet<i64>) {
+        (self.version_store).collect_seen_row_ids_into(NEWEST_COMMITTED, dest);
     }
 
     fn has_row_id(&self, row_id: i64) -> Result<bool> {
