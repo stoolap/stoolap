@@ -285,8 +285,11 @@ fn a_failing_key_comes_after_the_deadline() {
     use stoolap::executor::DeadlineSite;
     use stoolap::test_failpoints::{
         count_deadline_charges, deadline_charges, keep_deadlines, pass_deadline_after,
+        FailpointGuard,
     };
 
+    // The deadline failpoints are process-wide
+    let _guard = FailpointGuard::new();
     let db = bad_row("memory://join_top_rows_deadline");
     db.execute("PRAGMA QUERY_TIMEOUT = 60000", ()).unwrap();
     let sql = "SELECT t.id FROM t JOIN u ON u.id = t.id ORDER BY CAST(t.s AS INTEGER)";
