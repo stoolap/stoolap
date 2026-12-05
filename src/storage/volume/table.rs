@@ -8861,6 +8861,10 @@ impl Table for SegmentedTable {
                             // may be read from its file
                             deadline.check()?;
                             let (range, reach) = self.volume_reach_pruned(&volumes[i].1, asks)?;
+                            // A range the read narrows to no group the walk
+                            // would open holds no row the heap could keep
+                            let narrowed = range.map_or(0, |range| rows_in(i, vcol, range));
+                            let reach = reach.filter(|_| narrowed > 0);
                             let cost = reach.as_ref().map_or(0, |reach| {
                                 match (&reach.positions, &reach.walk) {
                                     (Some(positions), _) => {
@@ -8876,7 +8880,6 @@ impl Table for SegmentedTable {
                             if let Some(rows) =
                                 pos.checked_sub(at + 1).and_then(|n| ahead.get_mut(n))
                             {
-                                let narrowed = range.map_or(0, |range| rows_in(i, vcol, range));
                                 left = left - *rows + narrowed;
                                 *rows = narrowed;
                             }
@@ -8892,8 +8895,6 @@ impl Table for SegmentedTable {
             // Rows are kept as the walk keeps them, built whole only once
             // past the offset
             if let Some(asks) = asks.filter(|_| by_index) {
-                // Before the first volume's side file or index window
-                deadline.check()?;
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::top_k_index_read();
                 let mut held: Vec<i64> = keep.row_ids().collect();
@@ -8905,6 +8906,8 @@ impl Table for SegmentedTable {
                     let Some(reach) = reach else {
                         continue;
                     };
+                    // Before the volume's file, side file or index window
+                    deadline.check()?;
                     let (seg_id, cs) = &volumes[at];
                     let loaded;
                     let vol: &Arc<FrozenVolume> = if cs.volume.is_cold() {
@@ -8938,6 +8941,8 @@ impl Table for SegmentedTable {
                         None,
                     )?;
                     take_rows(&mut scanner, &mut keep, (slot, vcol, false), &held)?;
+                    #[cfg(feature = "test-failpoints")]
+                    crate::test_failpoints::top_k_volume_index_read();
                 }
             }
             self.check_cold()?;

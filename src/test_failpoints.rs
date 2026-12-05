@@ -4361,6 +4361,23 @@ pub(crate) fn top_k_volume_priced() {
 }
 
 thread_local! {
+    static TOP_K_VOLUME_INDEX_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next sealed top-k index read has read
+/// a volume's rows, before it reads the next
+pub fn after_top_k_volume_index_read(hook: impl FnOnce() + 'static) {
+    TOP_K_VOLUME_INDEX_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn top_k_volume_index_read() {
+    let hook = TOP_K_VOLUME_INDEX_READ_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
     static TOP_K_VOLUMES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 

@@ -675,6 +675,53 @@ fn a_volume_passed_whose_zone_maps_leave_no_group_is_neither_priced_nor_read() {
 }
 
 #[test]
+fn a_volume_its_read_narrows_to_no_group_is_neither_priced_nor_read() {
+    // One match in the first volume and one on the last row of the third.
+    // The second's zone holds u = 500 and x = 0, its x sorted: its first
+    // group holds x = 0 with u past 500, its second u = 500 with x = 1. Its
+    // read narrows to the first group by x, which the zone maps rule out,
+    // so the third's one candidate is read by the index
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER, x INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value = 30000 THEN 500 ELSE 1000 + value % 997 END, 0 \
+         FROM generate_series(1, 65536)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value <= 131072 THEN 501 + value % 499 ELSE 500 END, \
+         CASE WHEN value <= 131072 THEN 0 ELSE 1 END \
+         FROM generate_series(65537, 196608)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value = 262144 THEN 500 ELSE 1000 + value % 997 END, 0 \
+         FROM generate_series(196609, 262144)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT id, v FROM s WHERE u = 500 AND x < 1 ORDER BY v LIMIT 2";
+    let before = top_k_index_reads();
+    let given = answer(db.query(sql, ()));
+    let took = top_k_index_reads() > before;
+    let error = oracle::check_confirmed(&STOPPED, &format!("{sql} [narrowed]"), &given, || {
+        answer(db.query(
+            "SELECT id, v FROM s WHERE u = 500 AND x < 1 ORDER BY v + 0, id LIMIT 2",
+            (),
+        ))
+    });
+    assert!(error.is_none(), "{error:?}");
+    assert!(took, "{sql} kept its walk");
+}
+
+#[test]
 fn a_walks_judgment_reads_no_block_of_a_volume_ahead() {
     // The first volume holds one match; the second's zone holds u = 500,
     // which its bloom rules out, and its sorted v crosses 200,000. Reopened
@@ -885,46 +932,92 @@ fn a_deadline_passing_while_a_volume_is_priced_ends_the_read_before_the_next() {
     );
 }
 
-#[test]
-fn a_deadline_passing_at_the_last_price_ends_the_read_before_its_index() {
-    use stoolap::test_failpoints::{
-        after_top_k_volume_priced, keep_deadlines, pass_deadlines, FailpointGuard,
-    };
+/// The volume and side file reads this thread has made
+fn file_reads() -> usize {
+    let (side, side_fenced) = stoolap::test_failpoints::side_file_reads();
+    let (whole, whole_fenced) = stoolap::test_failpoints::volume_file_reads_by_fence();
+    side + side_fenced + whole + whole_fenced
+}
+
+/// `sql` on `db` with the deadline passed by `arm`'s hook, which notes the
+/// file reads made by then: cancelled, with no file read after
+fn cancelled_with_no_read_after(db: &Database, sql: &str, arm: impl FnOnce(Box<dyn FnOnce()>)) {
+    use std::{cell::Cell, rc::Rc};
+    use stoolap::test_failpoints::{keep_deadlines, pass_deadlines, FailpointGuard};
     let _guard = FailpointGuard::new();
-    // One volume of two row groups, a match in each, fewer than the LIMIT:
-    // past the first group the walk prices its one volume and leaves for
-    // the index read, which the deadline passed at the price never starts
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(&format!(
-        "file://{}?checkpoint_interval=0",
-        dir.path().display()
-    ))
-    .unwrap();
-    for sql in [
-        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
-        "CREATE INDEX sv ON s(v)",
-        "CREATE INDEX su ON s(u)",
-        "INSERT INTO s SELECT value, value, \
-         CASE WHEN value IN (30000, 100000) THEN 500 ELSE 1000 + value % 997 END \
-         FROM generate_series(1, 131072)",
-        "PRAGMA CHECKPOINT",
-    ] {
-        db.execute(sql, ()).unwrap();
-    }
-    let sql = "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 5";
-    let reads = top_k_index_reads();
-    after_top_k_volume_priced(pass_deadlines);
+    let at = Rc::new(Cell::new(None));
+    let noted = Rc::clone(&at);
+    arm(Box::new(move || {
+        pass_deadlines();
+        noted.set(Some(file_reads()));
+    }));
     let found = db
         .query_with_timeout(sql, (), 3_600_000)
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
     keep_deadlines();
     assert!(
         matches!(found, Err(stoolap::Error::QueryCancelled)),
-        "{found:?}"
+        "{sql}: {found:?}"
     );
     assert_eq!(
-        top_k_index_reads(),
-        reads,
-        "the index read started after the deadline passed"
+        Some(file_reads()),
+        at.get(),
+        "{sql}: a file was read after the deadline passed"
+    );
+}
+
+#[test]
+fn a_deadline_passing_at_the_last_price_ends_the_read_before_its_index() {
+    // One volume of two row groups, a match in each, fewer than the LIMIT,
+    // reopened so its side file is read from its file: past the first
+    // group the walk prices its one volume and leaves for the index read,
+    // which reads no window once the deadline passed at the price
+    let dir = tempfile::tempdir().unwrap();
+    let db = reopened(
+        &dir,
+        &[
+            "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+            "CREATE INDEX sv ON s(v)",
+            "CREATE INDEX su ON s(u)",
+            "INSERT INTO s SELECT value, value, \
+             CASE WHEN value IN (30000, 100000) THEN 500 ELSE 1000 + value % 997 END \
+             FROM generate_series(1, 131072)",
+            "PRAGMA CHECKPOINT",
+        ],
+    );
+    cancelled_with_no_read_after(
+        &db,
+        "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 5",
+        stoolap::test_failpoints::after_top_k_volume_priced,
+    );
+}
+
+#[test]
+fn a_deadline_passing_as_the_index_read_ends_a_volume_reads_no_next() {
+    // Two volumes with 13 matches each, fewer than the LIMIT, reopened so
+    // their files are read from disk: the walk passes the first, prices
+    // both and leaves for the index read, which opens neither the second
+    // volume nor its side file once the deadline passed at the first's end
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = vec![
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)".to_string(),
+        "CREATE INDEX sv ON s(v)".to_string(),
+        "CREATE INDEX su ON s(u)".to_string(),
+    ];
+    for at in 0..2 {
+        let (first, last) = (at * 65536 + 1, at * 65536 + 65536);
+        setup.push(format!(
+            "INSERT INTO s SELECT value, value, \
+             CASE WHEN value % 5000 = 0 THEN 500 ELSE 1000 + value % 997 END \
+             FROM generate_series({first}, {last})"
+        ));
+        setup.push("PRAGMA CHECKPOINT".to_string());
+    }
+    let setup: Vec<&str> = setup.iter().map(String::as_str).collect();
+    let db = reopened(&dir, &setup);
+    cancelled_with_no_read_after(
+        &db,
+        "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 100",
+        stoolap::test_failpoints::after_top_k_volume_index_read,
     );
 }
