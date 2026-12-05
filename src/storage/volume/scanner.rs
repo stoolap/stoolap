@@ -123,20 +123,21 @@ impl Drop for SideState {
     }
 }
 
-/// Whether row group `rg` of `volume` holds no row `comparisons` can match
-/// by its zone maps, a comparison's column found in the volume by `column`:
-/// the rule a filtered scan skips its groups by
+/// Whether the rows of `volume` that `zone_maps` bound, a row group's or
+/// the whole volume's, hold no row `comparisons` can match, a comparison's
+/// column found in the volume by `column`: the rule a filtered scan skips
+/// its groups by
 pub(crate) fn zone_rules_out(
     volume: &FrozenVolume,
-    rg: &super::column::RowGroupMeta,
+    zone_maps: &[super::column::ZoneMap],
     comparisons: &[(&str, crate::core::Operator, &Value)],
     column: impl Fn(&str) -> Option<usize>,
 ) -> bool {
     comparisons.iter().any(|&(col_name, op, value)| {
-        let Some(col_idx) = column(col_name).filter(|&idx| idx < rg.zone_maps.len()) else {
+        let Some(col_idx) = column(col_name).filter(|&idx| idx < zone_maps.len()) else {
             return false;
         };
-        let zm = &rg.zone_maps[col_idx];
+        let zm = &zone_maps[col_idx];
         let nans = volume.meta.nan_count(col_idx) != Some(0);
         match op {
             crate::core::Operator::Eq => !zm.may_contain_eq(value, nans),
@@ -802,7 +803,7 @@ impl VolumeScanner {
                 .row_groups
                 .iter()
                 .map(|rg| {
-                    zone_rules_out(&self.volume, rg, &comparisons, |name| {
+                    zone_rules_out(&self.volume, &rg.zone_maps, &comparisons, |name| {
                         self.filter_column(name)
                     })
                 })

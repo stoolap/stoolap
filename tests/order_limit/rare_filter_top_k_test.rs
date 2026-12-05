@@ -338,10 +338,11 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
             false,
         ),
         (
-            "the first volume walked whole and the second's sorted v narrowing it \
-             to one row: one row is left to walk",
+            "an INTEGER hash index, the first volume walked whole and the second's \
+             sorted v narrowing its read to one row: the walk left, by the zone \
+             maps, is the one group holding v <= 65537, less than the read",
             &[
-                "CREATE INDEX su ON s(u)",
+                "CREATE INDEX su ON s(u) USING HASH",
                 "INSERT INTO s SELECT value, value, \
                  CASE WHEN value = 40000 THEN 1 ELSE 2 + value % 997 END \
                  FROM generate_series(1, 65536)",
@@ -519,6 +520,55 @@ fn a_walk_judges_what_it_has_left_only_as_its_rows_double() {
     assert_eq!(given, Ok(Vec::new()));
     assert_eq!(top_k_index_reads(), reads, "{sql} left for the index read");
     assert_eq!(judged, 3, "{sql} judgments");
+}
+
+#[test]
+fn a_walks_judgment_reads_no_block_of_a_volume_ahead() {
+    // The first volume holds one match; the second's zone holds u = 500,
+    // which its bloom rules out, and its sorted v crosses 200,000. Reopened
+    // and read once by u alone, so the second volume is loaded with its
+    // v unread. The walk passes the first volume and judges what is left;
+    // its own read of the second stops at the bloom, and so does the
+    // judgment: the only v block it reads is the first volume's
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value = 30000 THEN 500 ELSE 1000 + value % 997 END \
+         FROM generate_series(1, 65536)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, 2 * value, \
+         CASE WHEN value % 1000 = 500 THEN 499 ELSE value % 1000 END \
+         FROM generate_series(65537, 131072)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    answer(db.query("SELECT COUNT(*) FROM s WHERE u + 0 = 1", ())).unwrap();
+    let sql = "SELECT id, v FROM s WHERE u = 500 AND v <= 200000 ORDER BY v LIMIT 10";
+    stoolap::test_failpoints::take_group_column_decodes();
+    let given = answer(db.query(sql, ()));
+    let v_blocks = stoolap::test_failpoints::take_group_column_decodes()
+        .into_iter()
+        .filter(|&(column, _)| column == 1)
+        .count();
+    let error = oracle::check_confirmed(&STOPPED, &format!("{sql} [blocks]"), &given, || {
+        answer(db.query(
+            "SELECT id, v FROM s WHERE u = 500 AND v <= 200000 ORDER BY v + 0, id LIMIT 10",
+            (),
+        ))
+    });
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(
+        v_blocks, 1,
+        "{sql}: v blocks read, the first volume's alone"
+    );
 }
 
 #[test]

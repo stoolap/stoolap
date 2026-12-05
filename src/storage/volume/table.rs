@@ -8761,24 +8761,23 @@ impl Table for SegmentedTable {
                             }
                             let cs = &volumes[ahead].1;
                             let vol = &cs.volume;
-                            // Without the blooms, which a cold volume reads
-                            // from its file
-                            let (skip, start, end) =
-                                Self::prune_volume(vol, &cs.mapping, &comparisons, &[])?;
-                            if skip {
+                            // By the zone maps alone, an upper bound on the
+                            // walk's: its blooms and its sorted columns'
+                            // search can read the volume's file
+                            let column = |name: &str| cs.mapping.volume_column(vol, name);
+                            if zone_rules_out(vol, &vol.meta.zone_maps, &comparisons, column) {
                                 continue;
                             }
                             let group_bounds = bounded && !nan_first(vol, vcol);
                             let shift = vol.meta.group_shift();
+                            let rows = (0, vol.meta.row_count);
                             left += keep
-                                .walk_groups(vol, vcol, (group_bounds, null_free), (start, end))
+                                .walk_groups(vol, vcol, (group_bounds, null_free), rows)
                                 .into_iter()
                                 .take_while(|&(.., bound)| can_improve(bound))
                                 .filter(|&(start, ..)| {
                                     vol.meta.row_groups.get(start >> shift).is_none_or(|rg| {
-                                        !zone_rules_out(vol, rg, &comparisons, |name| {
-                                            cs.mapping.volume_column(vol, name)
-                                        })
+                                        !zone_rules_out(vol, &rg.zone_maps, &comparisons, column)
                                     })
                                 })
                                 .map(|(start, end, _)| end - start)
