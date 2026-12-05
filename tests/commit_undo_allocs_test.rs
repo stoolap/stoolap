@@ -29,6 +29,7 @@ use std::sync::Mutex;
 use stoolap::Database;
 
 static ALLOCS: AtomicU64 = AtomicU64::new(0);
+static BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// The counter is process-wide, so the tests in this file never overlap
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -38,6 +39,7 @@ struct Counting;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.fetch_add(1, Ordering::Relaxed);
+        BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         unsafe { System.alloc(layout) }
     }
 
@@ -221,4 +223,64 @@ fn a_parked_publication_leaves_other_commits_alone() {
         alone, beside,
         "allocations per INSERT alone and beside a parked publication"
     );
+}
+
+/// Bytes the rollback of a transaction allocates that published `rows`
+/// rows it inserted and deleted outside its commit, with `unique` a unique
+/// index beside the primary key's
+fn rollback_bytes_of_unheld_rows(rows: i64, unique: bool) -> u64 {
+    use std::sync::Arc;
+    use stoolap::core::{Row, Value};
+    use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+    use stoolap::storage::mvcc::MVCCTable;
+    use stoolap::storage::traits::{Engine, Table};
+
+    let db = Database::open(&format!(
+        "memory://commit_undo_allocs_unheld_{rows}_{unique}"
+    ))
+    .unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER)", ())
+        .unwrap();
+    if unique {
+        db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
+    }
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let local = TransactionVersionStore::new(Arc::clone(&store), txn.id());
+    let mut handle = MVCCTable::new(txn.id(), store, local);
+    let ids: Vec<i64> = (1..=rows).collect();
+    for &id in &ids {
+        handle
+            .insert(Row::from(vec![Value::Integer(id), Value::Integer(id)]))
+            .unwrap();
+    }
+    handle.delete_by_row_ids(&ids).unwrap();
+    handle
+        .txn_versions()
+        .unwrap()
+        .write_store()
+        .commit()
+        .unwrap();
+    drop(handle);
+    let before = BYTES.load(Ordering::Relaxed);
+    txn.rollback().unwrap();
+    BYTES.load(Ordering::Relaxed) - before
+}
+
+/// An index whose keys the rolled back rows never held adds the same bytes
+/// to the rollback for few rows as for many: its undo puts nothing back,
+/// so it sizes nothing by the rows
+#[test]
+fn an_undo_with_no_key_to_put_back_sizes_nothing_by_the_rows() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let added = |rows: i64| {
+        let (with, without) = (
+            rollback_bytes_of_unheld_rows(rows, true),
+            rollback_bytes_of_unheld_rows(rows, false),
+        );
+        with.checked_sub(without)
+    };
+    let (few, many) = (added(200), added(1600));
+    assert!(few.is_some(), "{few:?}");
+    assert_eq!(few, many, "bytes the unique index adds to the ROLLBACK");
 }
