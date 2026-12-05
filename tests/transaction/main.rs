@@ -37,6 +37,7 @@ mod large_insert_transaction_test;
 mod local_key_reads_test;
 mod mvcc_isolation_sql_test;
 mod noview_commit_window_test;
+mod refused_claim_again_test;
 mod reinsert_deleted_key_in_transaction_test;
 mod returning_atomicity_test;
 mod savepoint_semantics_test;

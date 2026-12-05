@@ -9617,6 +9617,11 @@ impl TransactionVersionStore {
                     }
                 }
 
+                // An existing row is claimed before its entry: a refused
+                // claim leaves no entry to skip the claim at the next write
+                if row_exists {
+                    self.parent_store.try_claim_row(row_id, self.txn_id)?;
+                }
                 self.ensure_write_set().insert(
                     row_id,
                     WriteSetEntry {
@@ -9625,11 +9630,6 @@ impl TransactionVersionStore {
                         shared: false,
                     },
                 );
-
-                // For existing rows, try to claim them
-                if row_exists {
-                    self.parent_store.try_claim_row(row_id, self.txn_id)?;
-                }
             }
             if !is_delete {
                 self.note_key_change(row_id, &rv.data);
@@ -9723,6 +9723,8 @@ impl TransactionVersionStore {
                 .is_none_or(|ws| !ws.contains_key(row_id));
 
             if needs_write_set_entry {
+                // Claimed before its entry, which a refused claim leaves out
+                self.parent_store.try_claim_row(row_id, self.txn_id)?;
                 self.ensure_write_set().insert(
                     row_id,
                     WriteSetEntry {
@@ -9731,9 +9733,6 @@ impl TransactionVersionStore {
                         shared: false,
                     },
                 );
-
-                // Claim the row for update
-                self.parent_store.try_claim_row(row_id, self.txn_id)?;
             }
             if !is_delete {
                 self.note_key_change(row_id, &rv.data);
@@ -9880,8 +9879,11 @@ impl TransactionVersionStore {
                     let read_version = self
                         .parent_store
                         .get_visible_version(row_id, self.txn_id.into());
-                    let row_exists = read_version.is_some();
-
+                    // An existing row is claimed before its entry, which a
+                    // refused claim leaves out
+                    if read_version.is_some() {
+                        self.parent_store.try_claim_row(row_id, self.txn_id)?;
+                    }
                     self.ensure_write_set().insert(
                         row_id,
                         WriteSetEntry {
@@ -9890,11 +9892,6 @@ impl TransactionVersionStore {
                             shared: false,
                         },
                     );
-
-                    // For existing rows, try to claim them
-                    if row_exists {
-                        self.parent_store.try_claim_row(row_id, self.txn_id)?;
-                    }
                 }
             }
 
@@ -9949,6 +9946,8 @@ impl TransactionVersionStore {
                 .is_none_or(|ws| !ws.contains_key(row_id));
 
             if needs_write_set_entry {
+                // Claimed before its entry, which a refused claim leaves out
+                self.parent_store.try_claim_row(row_id, self.txn_id)?;
                 self.ensure_write_set().insert(
                     row_id,
                     WriteSetEntry {
@@ -9957,9 +9956,6 @@ impl TransactionVersionStore {
                         shared: false,
                     },
                 );
-
-                // Claim the row for delete
-                self.parent_store.try_claim_row(row_id, self.txn_id)?;
             }
 
             // Insert deleted version for this row
