@@ -127,8 +127,9 @@ const PREPARED: (&str, &str) = (
 );
 
 /// t: 100,000 rows, v = id but NULL on two rows of u = 500, u = 500 for
-/// the last 500 rows and id % 97 before them, w = id % 37 but NULL on one
-/// row of u = 500, f true where u = 500; each of v, u, w and f indexed
+/// the last 500 rows and id % 997 before them but 501 for 500, so every
+/// row group's zone holds 500; w = id % 37 but NULL on one row of u = 500,
+/// f true where u = 500; each of v, u, w and f indexed
 fn setup(db: &Database) {
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER, w INTEGER, f BOOLEAN)",
@@ -138,7 +139,8 @@ fn setup(db: &Database) {
         "CREATE INDEX i_f ON t(f)",
         "INSERT INTO t SELECT value, \
          CASE WHEN value IN (99600, 99700) THEN NULL ELSE value END, \
-         CASE WHEN value > 99500 THEN 500 ELSE value % 97 END, \
+         CASE WHEN value > 99500 THEN 500 WHEN value % 997 = 500 THEN 501 \
+         ELSE value % 997 END, \
          CASE WHEN value = 99503 THEN NULL ELSE value % 37 END, value > 99500 \
          FROM generate_series(1, 100000)",
     ] {
@@ -253,35 +255,86 @@ fn a_rare_filter_far_along_the_order_reads_its_rows_by_its_index() {
 }
 
 #[test]
-fn a_walk_its_stop_key_ends_counts_only_the_rows_it_passed() {
-    // s: 200,000 sealed rows in v's order, u = 1 on every even row; a hot
-    // row holds the best v, so the first sealed row group's walk stops at
-    // its second row, past the hot row's key
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(&format!(
-        "file://{}?checkpoint_interval=0",
-        dir.path().display()
-    ))
-    .unwrap();
-    for sql in [
-        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
-        "CREATE INDEX sv ON s(v)",
-        "CREATE INDEX su ON s(u)",
-        "INSERT INTO s SELECT value, value, \
-         CASE WHEN value % 2 = 0 THEN 1 ELSE 2 + value % 97 END \
-         FROM generate_series(1, 200000)",
-        "PRAGMA CHECKPOINT",
-        "INSERT INTO s VALUES (200001, 1, 1)",
-    ] {
-        db.execute(sql, ()).unwrap();
+fn a_walk_counts_only_the_work_it_did_and_has_left() {
+    // (what the walk meets, s's setup after its CREATE TABLE, the
+    // statement): s holds sealed rows in v's order, v = id; none of these
+    // walks leaves for the index read
+    let shapes: &[(&str, &[&str], &str)] = &[
+        (
+            "a hot row holds the best v: the first row group's walk stops at its \
+             second row, past the hot row's key",
+            &[
+                "CREATE INDEX su ON s(u)",
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value % 2 = 0 THEN 1 ELSE 2 + value % 97 END \
+                 FROM generate_series(1, 200000)",
+                "PRAGMA CHECKPOINT",
+                "INSERT INTO s VALUES (200001, 1, 1)",
+            ],
+            "SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 1",
+        ),
+        (
+            "the zone maps rule out the first row group, passed without a row read",
+            &[
+                "CREATE INDEX su ON s(u)",
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value > 65536 AND value % 2 = 0 THEN 7 ELSE 0 END \
+                 FROM generate_series(1, 200000)",
+                "PRAGMA CHECKPOINT",
+            ],
+            "SELECT id, v FROM s WHERE u = 7 ORDER BY v LIMIT 1",
+        ),
+        (
+            "one row group, walked whole: no row is left to walk",
+            &[
+                "CREATE INDEX su ON s(u)",
+                "INSERT INTO s SELECT value, value, value % 8 \
+                 FROM generate_series(1, 65536)",
+                "PRAGMA CHECKPOINT",
+            ],
+            "SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 20000 OFFSET 8190",
+        ),
+        (
+            "an INTEGER hash index, which no side file holds: the volumes' read \
+             scans them whole",
+            &[
+                "CREATE INDEX su ON s(u) USING HASH",
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value = 65537 THEN 500 WHEN value % 1001 = 500 THEN 0 \
+                 ELSE value % 1001 END \
+                 FROM generate_series(1, 200000)",
+                "PRAGMA CHECKPOINT",
+            ],
+            "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 1",
+        ),
+    ];
+    for &(meets, setup, sql) in shapes {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&format!(
+            "file://{}?checkpoint_interval=0",
+            dir.path().display()
+        ))
+        .unwrap();
+        db.execute(
+            "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+            (),
+        )
+        .unwrap();
+        db.execute("CREATE INDEX sv ON s(v)", ()).unwrap();
+        for sql in setup {
+            db.execute(sql, ()).unwrap();
+        }
+        let run = |sql: &str| answer(db.query(sql, ()));
+        let twin = sql.replace("ORDER BY v", "ORDER BY v + 0, id");
+        let before = top_k_index_reads();
+        let given = run(sql);
+        let took = top_k_index_reads() > before;
+        let key = format!(
+            "{sql} [{}]",
+            &meets[..meets.find(':').unwrap_or(meets.len())]
+        );
+        let error = oracle::check_confirmed(&STOPPED, &key, &given, || run(&twin));
+        assert!(error.is_none(), "{meets}: {error:?}");
+        assert!(!took, "{meets}: {sql} left for the index read");
     }
-    let run = |sql: &str| answer(db.query(sql, ()));
-    let sql = "SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 1";
-    let twin = "SELECT id, v FROM s WHERE u = 1 ORDER BY v + 0, id LIMIT 1";
-    let before = top_k_index_reads();
-    let given = run(sql);
-    let took = top_k_index_reads() > before;
-    let error = oracle::check_confirmed(&STOPPED, sql, &given, || run(twin));
-    assert!(error.is_none(), "{error:?}");
-    assert!(!took, "{sql}: the ending walk left for the index read");
 }

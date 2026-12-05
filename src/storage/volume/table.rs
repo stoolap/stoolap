@@ -563,18 +563,26 @@ const TOP_K_WALK_BUDGET: usize = 65_536;
 /// of one row an index read finds and builds whole
 const TOP_K_WALK_ROWS_PER_READ: f64 = 8.0;
 
-/// Whether a walk that passed `walked` of `rows` sealed rows and found
-/// `found` of the `needed` its WHERE passes is past its budget, with more
-/// left to walk than reading every row its WHERE passes costs: both judged
-/// by the share of rows passed that the WHERE kept
-fn walk_costs_more(found: usize, needed: usize, walked: usize, rows: usize) -> bool {
+/// Whether a walk that passed `walked` sealed rows and found `found` of the
+/// `needed` its WHERE passes is past its budget, with more left to walk
+/// than the index read costs, both judged by the share of rows passed that
+/// the WHERE kept. The walk passes at most the rows it has not; the read
+/// builds each row it finds in the `sided` rows of volumes whose side file
+/// reads the WHERE's index, and scans the `unsided` rest whole
+fn walk_costs_more(
+    found: usize,
+    needed: usize,
+    walked: usize,
+    (sided, unsided): (usize, usize),
+) -> bool {
     if walked < TOP_K_WALK_BUDGET {
         return false;
     }
     let share = (found as f64 + 1.0) / walked as f64;
-    let walk = needed.saturating_sub(found) as f64 / share;
-    let read = share * rows as f64;
-    walk > TOP_K_WALK_ROWS_PER_READ * read
+    let left = sided.saturating_add(unsided).saturating_sub(walked) as f64;
+    let walk = (needed.saturating_sub(found) as f64 / share).min(left);
+    let read = TOP_K_WALK_ROWS_PER_READ * share * sided as f64 + unsided as f64;
+    walk > read
 }
 
 /// The best `k` rows seen so far by one column, ties broken by row id
@@ -603,6 +611,14 @@ impl TopK {
             worst: 0,
             heap: std::collections::BinaryHeap::new(),
         }
+    }
+
+    /// The row ids of the rows held
+    fn row_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.filling
+            .iter()
+            .chain(self.heap.iter())
+            .map(|r| r.row_id)
     }
 
     fn offer(&mut self, row_id: i64, row: Row) {
@@ -8297,10 +8313,7 @@ impl Table for SegmentedTable {
             || where_expr.is_some_and(|w| index_plan::excludes_null(w, schema, column_name));
         let bounded = self.bounds_order(Some(col_idx));
 
-        // The index read the walk left for, when it did
-        let mut by_index: Option<IndexPlan> = None;
-        let answer = self.newest_across_seals(|generation| {
-            by_index = None;
+        self.newest_across_seals(|generation| {
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::merged_read_began();
             // The hot store answers from an index when it can; then only its
@@ -8345,10 +8358,10 @@ impl Table for SegmentedTable {
             // A WHERE that keeps few rows has the walk pass most of the table
             // before it finds `needed` sealed rows, past which no row it
             // reads can be kept. When an equality reads another indexed
-            // column and the WHERE cannot fail, the statement's own read of
-            // that index answers once the walk costs more than it. Both are
-            // judged over the sealed rows alone, the hot ones read either way
-            let mut switchable = !walked_only
+            // column and the WHERE cannot fail, the volumes' own read of the
+            // WHERE answers once the walk costs more than it. Both are judged
+            // over the sealed rows alone, the hot ones kept either way
+            let switchable = !walked_only
                 && where_expr.is_some_and(|w| !w.can_fail())
                 && comparisons.iter().any(|&(column, op, value)| {
                     op == crate::core::Operator::Eq
@@ -8356,7 +8369,9 @@ impl Table for SegmentedTable {
                         && !eq_names(column, column_name)
                         && self.hot.has_index_on_column(column)
                 });
-            let mut sealed_rows = 0usize;
+            // The sealed rows of volumes a side file the WHERE asks reads, and
+            // of those none does; taken once the walk reaches its budget
+            let mut split: Option<(usize, usize)> = None;
             let (mut walked, mut found) = (0usize, 0usize);
             let wanted = needed;
             let mut hot_skip: KeySet<i64> =
@@ -8390,7 +8405,6 @@ impl Table for SegmentedTable {
                 Vec::with_capacity(volumes.len());
             for (i, (_, cs)) in volumes.iter().enumerate() {
                 let vol = &cs.volume;
-                sealed_rows += vol.meta.row_count;
                 // Through the mapping, so a renamed column's bounds and stop
                 // key come from the column the schema means
                 let Some(vcol) = cs.mapping.volume_column(vol, &col_lower) else {
@@ -8532,7 +8546,9 @@ impl Table for SegmentedTable {
                 }
             };
 
-            for (i, vcol, bound) in ordered {
+            // Whether the walk left for the volumes' own read of the WHERE
+            let mut by_index = false;
+            'walk: for (i, vcol, bound) in ordered {
                 if bound.is_some_and(|bound| keep.cannot_improve(bound)) {
                     break;
                 }
@@ -8647,22 +8663,80 @@ impl Table for SegmentedTable {
                         take_rows(&mut scanner, &mut keep, (slot, vcol, sorted), &held_here)?;
                     if switchable && found < wanted {
                         found += passed;
-                        // A walk its stop key ended passed the rows before it
+                        // A walk its stop key ended passed the rows before
+                        // it; a group the zone maps rule out, none
                         walked += match (scanner.stopped_at(), walk_order) {
                             (Some(at), Some(false)) => end.saturating_sub(at),
                             (Some(at), _) => at.saturating_sub(start),
+                            (None, _) if scanner.skips_group_of(start) => 0,
                             (None, _) => end - start,
                         };
-                        if walk_costs_more(found, wanted, walked, sealed_rows) {
-                            // Only an index read of an equality is the read
-                            // the cost judged; without one the walk goes on
-                            let plan = where_expr.and_then(|w| self.index_plan(w));
-                            if plan.as_ref().is_some_and(IndexPlan::reads_equality) {
-                                by_index = plan;
-                                return Ok(Some(None));
-                            }
-                            switchable = false;
+                        if walked < TOP_K_WALK_BUDGET {
+                            continue;
                         }
+                        let split = *split.get_or_insert_with(|| {
+                            let sides = self.side_asks(&comparisons);
+                            volumes.iter().fold((0, 0), |(sided, unsided), (_, cs)| {
+                                let rows = cs.volume.meta.row_count;
+                                match sides.iter().any(|ask| {
+                                    cs.side_for(&ask.def, ask.keys.range().capability())
+                                        .is_some()
+                                }) {
+                                    true => (sided + rows, unsided),
+                                    false => (sided, unsided + rows),
+                                }
+                            })
+                        });
+                        if walk_costs_more(found, wanted, walked, split) {
+                            by_index = true;
+                            break 'walk;
+                        }
+                    }
+                }
+            }
+            // The volumes' rows the WHERE passes, read as the statement's own
+            // read takes them, by the side files where they answer, beside
+            // the hot rows and the sealed ones already kept
+            if by_index {
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::top_k_index_read();
+                let held: KeySet<i64> = keep.row_ids().collect();
+                let read: Option<Vec<bool>> = needed.as_ref().map(|read| {
+                    read.iter()
+                        .enumerate()
+                        .map(|(ci, &read)| {
+                            read || columns.is_none_or(|c| *c.get(ci).unwrap_or(&true))
+                        })
+                        .collect()
+                });
+                let Some(scanners) = self.create_segment_scanners_filtered(
+                    &all_cols,
+                    read.as_deref(),
+                    where_expr,
+                    (*hot_skip_arc).clone(),
+                    generation,
+                    cut.clone(),
+                    deadline,
+                )?
+                else {
+                    return Ok(None);
+                };
+                for mut scanner in scanners {
+                    while scanner.next() {
+                        // Taken only when kept, so a passed row leaves its buffer
+                        let row_id = scanner.current_row_id();
+                        if held.contains(&row_id)
+                            || !(scanner.row().get(col_idx))
+                                .is_some_and(|key| keep.admits(key, row_id))
+                            || (sealed_copies_checked && self.hot.has_row_id(row_id)?)
+                        {
+                            continue;
+                        }
+                        let (row_id, row) = scanner.take_row_with_id();
+                        keep.offer(row_id, row);
+                    }
+                    if let Some(e) = scanner.err() {
+                        return Err(e.clone());
                     }
                 }
             }
@@ -8685,40 +8759,7 @@ impl Table for SegmentedTable {
                 kept.fill(slot, position, row)
             })?;
             Ok(Some(Some(rows)))
-        })?;
-        let (Some(plan), Some(where_expr)) = (by_index, where_expr) else {
-            return Ok(answer);
-        };
-        #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::top_k_index_read();
-        // The rows the WHERE keeps, ranked as the walk ranks them, so ties
-        // break by row id either way
-        let all: Vec<usize> = (0..schema.columns.len()).collect();
-        let read: Option<Vec<bool>> = columns.map(|c| {
-            (0..all.len())
-                .map(|ci| ci == col_idx || c.get(ci).copied().unwrap_or(true))
-                .collect()
-        });
-        let mut scanner = self.scan_access(
-            ScanAccess::Index(&plan),
-            &all,
-            read.as_deref(),
-            Some(where_expr),
-            deadline,
-        )?;
-        let mut keep = TopK::new(needed, col_idx, ascending, nulls_first);
-        while scanner.next() {
-            // Taken only when kept, so a passed row leaves its buffer
-            let row_id = scanner.current_row_id();
-            if (scanner.row().get(col_idx)).is_some_and(|key| keep.admits(key, row_id)) {
-                let (row_id, row) = scanner.take_row_with_id();
-                keep.offer(row_id, row);
-            }
-        }
-        if let Some(err) = scanner.err() {
-            return Err(err.clone());
-        }
-        keep.into_rows(offset, |_, _, _| Ok(())).map(Some)
+        })
     }
 
     // Index operations

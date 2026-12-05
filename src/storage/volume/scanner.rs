@@ -261,9 +261,16 @@ impl VolumeScanner {
     }
 
     /// The row whose key passed the stop key, where the walk ended; None
-    /// while none has
+    /// while none has. Set once per opening of the scanner
     pub fn stopped_at(&self) -> Option<usize> {
         self.stopped_at
+    }
+
+    /// Whether the filter's zone maps rule out the row group holding row
+    /// `idx`, which the scanner then passes without reading a row
+    pub fn skips_group_of(&self, idx: usize) -> bool {
+        let group = idx >> self.group_shift;
+        (self.row_group_skips.as_ref()).is_some_and(|skips| skips.get(group) == Some(&true))
     }
 
     /// Pass over each row whose key is past `bound`, as `set_stop_key`

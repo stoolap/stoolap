@@ -169,18 +169,6 @@ impl IndexPlan {
         matches!(self, Self::Key | Self::Keys)
     }
 
-    /// Whether every row the plan names is found by an equality or an IN
-    /// list on some column, so it names no more rows than that holds
-    pub fn reads_equality(&self) -> bool {
-        match self {
-            Self::Key | Self::Keys => true,
-            Self::Read { read, .. } => matches!(read, Read::Equal | Read::In),
-            Self::Prefix { equal, .. } => *equal > 0,
-            Self::Intersect(reads) => reads.iter().any(Self::reads_equality),
-            Self::Union(_) | Self::Mixed(_) => false,
-        }
-    }
-
     fn explain_into(&self, depth: usize, lines: &mut Vec<String>) {
         let indent = "  ".repeat(depth);
         match self {
