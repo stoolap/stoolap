@@ -3982,6 +3982,24 @@ pub(crate) fn side_walk_decided(candidates: u64) {
     });
 }
 
+thread_local! {
+    static EQUALITY_READERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The side file readers this thread's equality probes took, one a volume
+/// whose pages they read
+pub fn equality_probe_readers() -> usize {
+    EQUALITY_READERS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn equality_probe_reader_taken() {
+    EQUALITY_READERS.with(|n| n.set(n.get() + 1));
+}
+
+pub(crate) fn set_side_decisions(decisions: (usize, usize)) {
+    SIDE_DECISIONS.with(|c| c.set(decisions));
+}
+
 pub(crate) fn side_scan_decided() {
     SIDE_DECISIONS.with(|c| {
         let (named, scans) = c.get();

@@ -129,6 +129,9 @@ pub struct ProbeScratch {
     pub(crate) reader: crate::storage::volume::secondary::ReaderSpace,
     /// A probe's ordered-bytes key followed by its successor
     pub(crate) key: crate::storage::volume::secondary::KeyBuffer,
+    /// The metadata-only volumes a probe named candidates in, which the
+    /// rows' fetch reloads, each counted once a probe
+    pub(crate) reloads: Vec<u64>,
 }
 
 /// `Table::visible_row_ids_excluding` from every active row id, sorted

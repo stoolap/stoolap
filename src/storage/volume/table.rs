@@ -4463,9 +4463,30 @@ impl SegmentedTable {
         };
         let bloom =
             [stored_as_asked.then(|| super::column::ColumnBloomFilter::hash_value_static(key))];
-        let start = out.len();
+        let keys = match text {
+            Some(split) => KeyRange::Bytes {
+                lower: &scratch.key.bytes()[..split],
+                upper: Some(&scratch.key.bytes()[split..]),
+                capability: Capability::Equality,
+            },
+            None => KeyRange::I64(low, high),
+        };
+        // A volume no side file stands for leaves the probe unanswered
+        // before any volume's pages are read
+        let mut pruned: smallvec::SmallVec<[bool; 8]> = smallvec::SmallVec::new();
         for (_, cs) in view.volumes() {
             let (skip, _, _) = Self::prune_volume(&cs.volume, &cs.mapping, &comparisons, &bloom)?;
+            if !skip
+                && (cs.side_for(def, keys.capability()).is_none()
+                    || Self::range_misses_nan(cs, def, &keys))
+            {
+                READS.count(&READS.ineligible, 1);
+                return Ok(None);
+            }
+            pruned.push(skip);
+        }
+        let start = out.len();
+        for ((seg_id, cs), skip) in view.volumes().zip(pruned) {
             if skip {
                 continue;
             }
@@ -4476,19 +4497,13 @@ impl SegmentedTable {
             let window = left.min(super::secondary::SIDE_WINDOW);
             let reserve = super::secondary::reader_bytes(window)
                 .saturating_sub(scratch.reader.reserved_bytes());
-            let keys = match text {
-                Some(split) => KeyRange::Bytes {
-                    lower: &scratch.key.bytes()[..split],
-                    upper: Some(&scratch.key.bytes()[split..]),
-                    capability: Capability::Equality,
-                },
-                None => KeyRange::I64(low, high),
-            };
             let side = match self.side_admits(cs, def, keys, reserve, true)? {
                 SideAdmission::Empty => continue,
                 SideAdmission::Scan => return Ok(None),
                 SideAdmission::Probe(side) => side,
             };
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::equality_probe_reader_taken();
             let mut reader = match side.reader_in(def.identity, window, &mut scratch.reader) {
                 Ok(reader) => reader,
                 Err(error) if is_refused(&error) => {
@@ -4537,6 +4552,10 @@ impl SegmentedTable {
             }
             READS.count(&READS.rows, served);
             reader.release_into(&mut scratch.reader);
+            if served > 0 && cs.volume.is_cold() && !scratch.reloads.contains(&seg_id) {
+                scratch.reloads.push(seg_id);
+                READS.count(&READS.reloads, 1);
+            }
         }
         Ok(Some(CappedEqual::Copied))
     }
@@ -8790,6 +8809,7 @@ impl Table for SegmentedTable {
             return Ok(None);
         };
         let start = out.len();
+        scratch.reloads.clear();
         let view = if self.segment_mgr.has_segments() {
             self.hot.side_index_defs_into(&mut scratch.defs);
             self.segment_mgr

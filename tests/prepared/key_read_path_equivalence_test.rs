@@ -102,10 +102,6 @@ const CASES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The paths that read hot rows alone: a sealed table's run reads as its
-/// plan would without them
-const HOT_ONLY: &[&str] = &["index_get"];
-
 fn open(dsn: &str, sealed: bool) -> Database {
     let db = Database::open(dsn).unwrap();
     for sql in [
@@ -121,6 +117,9 @@ fn open(dsn: &str, sealed: bool) -> Database {
         "INSERT INTO k VALUES (10, 1, 'x', 100), (20, 2, 'y', 200), (30, 3, 'z', 300)",
         "INSERT INTO n VALUES (1, 'x'), (2, 'y'), (3, 'z')",
         "INSERT INTO m VALUES (1, 1, 'p'), (2, 2, 'q'), (3, 1, 'r'), (4, 1, 's'), (5, 2, 't')",
+        // Rows of other keys, so each key asked holds under one row in
+        // twenty and a sealed volume's side file answers it
+        "INSERT INTO m SELECT value, 1000 + value, 'f' FROM generate_series(6, 80)",
     ] {
         db.execute(sql, ()).unwrap();
     }
@@ -173,8 +172,7 @@ fn every_key_read_path_answers_as_a_scan_does() {
             for run in ["first", "held"] {
                 reset_key_read_paths();
                 let got = answer(db, sql);
-                let expected = *layout == "hot" || !HOT_ONLY.contains(path);
-                if run == "held" && key_read_paths_taken().contains(path) != expected {
+                if run == "held" && !key_read_paths_taken().contains(path) {
                     wrong.push(format!(
                         "{layout} {run}: {sql} took {:?}",
                         key_read_paths_taken()

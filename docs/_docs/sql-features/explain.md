@@ -207,6 +207,8 @@ Project id, name, category, value
       Index idx_value (value range)
 ```
 
+An `IndexGet` run reads the rows sealed to volumes through each volume's side file for the index, and the rows not sealed yet through the index itself. It takes the read after `else` inside a transaction, under snapshot isolation, while a commit is publishing to the table, when the key holds more than 256 rows or more than one row in twenty of a volume, when a volume has no side file for the index (one sealed before the index was made, until `PRAGMA INDEX_BACKFILL` builds it), and, for `by the fewest of`, whenever the table holds sealed rows. A run that takes the read after `else` leaves the side files to that read, so `PRAGMA INDEX_READ_STATS` counts each volume's decision once.
+
 A `<>` on a column a B-tree index holds shows `<> as two ranges, if the value holds most rows`. Each run counts in the index the rows that hold the value and the rows on either side of it: when the value holds at least as many, the run reads the two ranges around it, otherwise it scans. So `status <> 'done'` reads the few rows that are not done, and `status <> 'open'`, with few rows open, scans. The `Paths:` line of EXPLAIN ANALYZE shows which one the run took. A Hash, Bitmap or BOOLEAN index is not read for a `<>`.
 
 An OR whose operands an index reads only some of is read by every row, unless a LIMIT stops the read: then the indexed operands are read first, and a scan finds the rest only if they do not fill it. The plan shows both:

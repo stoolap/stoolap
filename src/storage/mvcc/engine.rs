@@ -11058,6 +11058,8 @@ impl MVCCEngine {
             None,
             TableUse::Read,
         )?;
+        // A declined read's side file decisions are the plan's to count
+        let held = crate::storage::volume::secondary::HeldReads::new();
         let mut ids = Vec::new();
         let found = table.equality_candidates_in(
             &[name],
@@ -11085,6 +11087,7 @@ impl MVCCEngine {
             return Ok(None);
         }
         store.check_token(token)?;
+        held.release();
         Ok(Some(rows))
     }
 

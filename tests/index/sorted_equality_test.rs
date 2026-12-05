@@ -116,6 +116,8 @@ fn an_equality_on_a_sorted_column_answers_as_on_an_unsorted_one() {
 fn an_equality_on_a_sorted_column_scans_only_its_rows() {
     use stoolap::test_failpoints::volume_rows_left;
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // The plan's range, not the key read a single equality takes
+    stoolap::test_failpoints::plan_without_key_reads();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     create(&db);

@@ -5218,9 +5218,78 @@ pub static READS: ReadCounters = ReadCounters {
     reloads: AtomicU64::new(0),
 };
 
+thread_local! {
+    /// The counts of a read whose decisions may yet be left to another read
+    static HELD_READS: std::cell::Cell<Option<[u64; 10]>> = const { std::cell::Cell::new(None) };
+}
+
+/// This thread's counts held back from [`READS`] while it lives: released
+/// into them when the read it counts answers, dropped when the read leaves
+/// its decisions to one that asks again, so each decision counts once
+pub(crate) struct HeldReads {
+    #[cfg(feature = "test-failpoints")]
+    decisions: (usize, usize),
+}
+
+impl HeldReads {
+    pub(crate) fn new() -> Self {
+        HELD_READS.with(|held| held.set(Some([0; 10])));
+        Self {
+            #[cfg(feature = "test-failpoints")]
+            decisions: crate::test_failpoints::side_decisions(),
+        }
+    }
+
+    /// Counts what the read held back
+    pub(crate) fn release(self) {
+        let counts = HELD_READS.with(|held| held.take()).unwrap_or_default();
+        for (counter, by) in READS.counters().into_iter().zip(counts) {
+            if by > 0 {
+                counter.fetch_add(by, Ordering::Relaxed);
+            }
+        }
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for HeldReads {
+    fn drop(&mut self) {
+        HELD_READS.with(|held| held.set(None));
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::set_side_decisions(self.decisions);
+    }
+}
+
 impl ReadCounters {
     pub fn count(&self, counter: &AtomicU64, by: u64) {
-        counter.fetch_add(by, Ordering::Relaxed);
+        let held = HELD_READS.with(|held| {
+            let mut counts = held.get()?;
+            let at = self
+                .counters()
+                .iter()
+                .position(|c| std::ptr::eq(*c, counter))?;
+            counts[at] += by;
+            held.set(Some(counts));
+            Some(())
+        });
+        if held.is_none() {
+            counter.fetch_add(by, Ordering::Relaxed);
+        }
+    }
+
+    fn counters(&self) -> [&AtomicU64; 10] {
+        [
+            &self.probes,
+            &self.misses,
+            &self.candidates,
+            &self.rows,
+            &self.windows,
+            &self.refused,
+            &self.ineligible,
+            &self.cost_scans,
+            &self.page_scans,
+            &self.reloads,
+        ]
     }
 
     /// The counters by name, in a fixed order

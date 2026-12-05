@@ -346,6 +346,38 @@ mod windows {
                         FROM generate_series(2001, 2040)";
 
     #[test]
+    fn a_volume_without_a_side_file_leaves_the_read_to_the_plan_before_any_page_is_read() {
+        use stoolap::test_failpoints::equality_probe_readers;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&format!(
+            "file://{}?checkpoint_interval=3600&compact_threshold=1000",
+            dir.path().display()
+        ))
+        .unwrap();
+        // The older volume sealed before the index, the newer one after it
+        for sql in [
+            "CREATE TABLE s (id INTEGER PRIMARY KEY, g INTEGER)",
+            "INSERT INTO s SELECT value, value % 200 FROM generate_series(1, 2000)",
+            "PRAGMA CHECKPOINT",
+            "CREATE INDEX s_g ON s(g)",
+            "INSERT INTO s SELECT value, value % 200 FROM generate_series(2001, 4000)",
+            "PRAGMA CHECKPOINT",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        assert_eq!(db.engine().volume_stats().len(), 2);
+        let expected: Vec<i64> = (1..=4000).filter(|id| id % 200 == 7).collect();
+        ids(&db, BY_G, 7);
+        let readers = equality_probe_readers();
+        assert_eq!(keyed(&db, BY_G, 7), (expected, false));
+        assert_eq!(
+            equality_probe_readers(),
+            readers,
+            "the newer volume's side file was not read"
+        );
+    }
+
+    #[test]
     fn a_commit_moving_a_sealed_row_between_the_ids_and_the_rows_is_not_read_half_done() {
         let _guard = FailpointGuard::new();
         let dir = tempfile::tempdir().unwrap();
