@@ -2540,12 +2540,13 @@ impl SegmentedTable {
         let ts = self.segment_mgr.tombstone_set_arc();
         let mut seen_values: ahash::AHashMap<Vec<Value>, i64> = ahash::AHashMap::new();
 
-        // Rows a hot version shadows. The building transaction's own pending
-        // tombstones do not count: the index stands whether it commits or
-        // rolls back, and a rollback brings the sealed row back
+        // Rows a committed hot version shadows. Pending versions do not
+        // count, the building transaction's own or one another published
+        // before its commit: the index stands whether they commit or roll
+        // back, and a rollback brings the sealed row back
         let mut hot_skip: KeySet<i64> =
             KeySet::with_capacity_and_hasher(10_000, Default::default());
-        self.hot.collect_hot_row_ids_into(&mut hot_skip);
+        self.hot.collect_committed_row_ids_into(&mut hot_skip);
 
         for (_, cs) in volumes.iter() {
             let vol = &cs.volume;
@@ -6938,6 +6939,10 @@ impl Table for SegmentedTable {
 
     fn collect_hot_row_ids_into(&self, dest: &mut KeySet<i64>) {
         self.hot.collect_hot_row_ids_into(dest);
+    }
+
+    fn collect_committed_row_ids_into(&self, dest: &mut KeySet<i64>) {
+        self.hot.collect_committed_row_ids_into(dest);
     }
 
     // =========================================================================

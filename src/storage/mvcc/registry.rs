@@ -346,16 +346,27 @@ struct ParkedList {
     /// The transaction ended, rolled back or not, with a place still open:
     /// the publication that fills the last one settles the list
     ended: Option<bool>,
+    /// The stores a rollback is taking publications back from, left once
+    /// the list is settled until the undo is done
+    undoing: SmallVec<[Option<u64>; 2]>,
 }
 
 impl ParkedList {
-    /// Whether a publication changed the store `store_id`, or a place not
-    /// yet filled may, as one that named no store may publish to any
+    /// Whether a publication changed the store `store_id` and may still be
+    /// taken back, or a place not yet filled may change it, as one that
+    /// named no store may publish to any. A committed transaction's filled
+    /// places changed rows its commit made committed
     fn publishes_to(&self, store_id: u64) -> bool {
-        (self.places.iter()).any(|(id, place)| {
-            id.is_none_or(|id| id == store_id)
-                && place.as_ref().is_none_or(ParkedPublication::changed)
-        })
+        let names = |id: &Option<u64>| id.is_none_or(|id| id == store_id);
+        let committed = self.ended == Some(false);
+        (self.undoing.iter()).any(names)
+            || (self.places.iter()).any(|(id, place)| {
+                names(id)
+                    && match place {
+                        None => true,
+                        Some(place) => !committed && place.changed(),
+                    }
+            })
     }
 }
 
@@ -383,7 +394,28 @@ impl TxnTable {
             list.ended = Some(rolled_back);
             return None;
         }
-        self.parked.remove(txn_id)
+        self.remove_parked(txn_id, rolled_back)
+    }
+
+    /// Removes the publications of `txn_id` to settle them. A rollback
+    /// leaves the stores it changed named until [`TransactionRegistry::undone`]:
+    /// an index build until then would miss the rows the undo brings back
+    fn remove_parked(&mut self, txn_id: i64, rolled_back: bool) -> Option<ParkedList> {
+        let list = self.parked.remove(txn_id)?;
+        if rolled_back {
+            let undoing: SmallVec<[Option<u64>; 2]> = (list.places.iter())
+                .filter(|(_, place)| place.as_ref().is_none_or(ParkedPublication::changed))
+                .map(|(id, _)| *id)
+                .collect();
+            if !undoing.is_empty() {
+                let marker = ParkedList {
+                    undoing,
+                    ..ParkedList::default()
+                };
+                self.parked.insert(txn_id, marker);
+            }
+        }
+        Some(list)
     }
 
     /// Ends `seq`'s place among the commits not yet complete
@@ -1094,7 +1126,7 @@ impl TransactionRegistry {
         };
         self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
         if let Some(parked) = parked {
-            Self::settle_parked(parked, false);
+            self.settle_parked(txn_id, parked, false);
         }
     }
 
@@ -1130,7 +1162,7 @@ impl TransactionRegistry {
         };
         self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
         if let Some(parked) = parked {
-            Self::settle_parked(parked, false);
+            self.settle_parked(txn_id, parked, false);
         }
 
         commit_seq
@@ -1176,7 +1208,7 @@ impl TransactionRegistry {
             self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(parked) = parked {
-            Self::settle_parked(parked, true);
+            self.settle_parked(txn_id, parked, true);
         }
     }
 
@@ -1204,7 +1236,11 @@ impl TransactionRegistry {
     /// in the lock section of its end: a rollback takes them back, the
     /// newest first, a commit lets them go
     #[cold]
-    fn settle_parked(parked: ParkedList, rolled_back: bool) {
+    fn settle_parked(&self, txn_id: i64, parked: ParkedList, rolled_back: bool) {
+        #[cfg(feature = "test-failpoints")]
+        if rolled_back {
+            crate::test_failpoints::parked_undo();
+        }
         for (_, publication) in parked.places.into_iter().rev() {
             let Some(publication) = publication else {
                 continue;
@@ -1214,6 +1250,18 @@ impl TransactionRegistry {
             } else {
                 publication.release();
             }
+        }
+        if rolled_back {
+            self.undone(txn_id);
+        }
+    }
+
+    /// Ends the mark a rollback of `txn_id` left on the stores it took
+    /// publications back from, once its undo is done
+    fn undone(&self, txn_id: i64) {
+        let mut txns = self.transactions.lock();
+        if (txns.parked.get(txn_id)).is_some_and(|list| list.places.is_empty()) {
+            txns.parked.remove(txn_id);
         }
     }
 
@@ -1245,7 +1293,7 @@ impl TransactionRegistry {
             self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(parked) = parked {
-            Self::settle_parked(parked, true);
+            self.settle_parked(txn_id, parked, true);
         }
     }
 
@@ -2118,10 +2166,10 @@ impl VisibilityChecker for TransactionRegistry {
             Some(rolled_back) if list.open == 0 => rolled_back,
             _ => return Ok(()),
         };
-        let list = txns.parked.remove(txn_id);
+        let list = txns.remove_parked(txn_id, rolled_back);
         drop(txns);
         if let Some(list) = list {
-            TransactionRegistry::settle_parked(list, rolled_back);
+            self.settle_parked(txn_id, list, rolled_back);
         }
         Ok(())
     }
