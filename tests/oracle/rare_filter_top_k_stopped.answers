@@ -13,6 +13,8 @@
 1	399da9fe7f1c865d	SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 1 [blooms]
 2	394e58afbcab99d7	SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 2 [cut]
 2	884c8acfa1a94ce1	SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 2 [priced]
+3	d5d26b848cef8ba6	SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 3 [cut since]
+3	eb56af6ed938ddf8	SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 3 [read cut]
 1	52e3d2d936b95615	SELECT id, v FROM s WHERE u = 7 ORDER BY v DESC LIMIT 1 [desc stop]
 0	cbf29ce484222325	SELECT id, v FROM s WHERE u = 7 ORDER BY v LIMIT 1 OFFSET 9999 [the zone maps rule out the first three of four row groups and the last is walked whole]
 1	547ce9c5a6cfc9d1	SELECT id, v FROM s WHERE u = 7 ORDER BY v LIMIT 1 [the zone maps rule out the first row group, passed without a row read]

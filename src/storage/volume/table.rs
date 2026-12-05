@@ -4931,16 +4931,17 @@ impl SegmentedTable {
         cs: &super::manifest::ColdSegment,
         asks: &ReachAsks<'_>,
     ) -> Result<Option<VolumeReach>> {
-        Ok(self.volume_reach_pruned(cs, asks)?.1)
+        Ok(self.volume_reach_pruned(cs, asks, &|_| true)?.1)
     }
 
     /// `volume_reach`, with the range the zone maps, blooms and sorted
     /// columns leave before any index is asked, None when they rule the
-    /// volume out
+    /// volume out; no index is asked for a range `holds` finds empty
     fn volume_reach_pruned(
         &self,
         cs: &super::manifest::ColdSegment,
         asks: &ReachAsks<'_>,
+        holds: &dyn Fn((usize, usize)) -> bool,
     ) -> Result<PrunedReach> {
         let vol = &cs.volume;
         let comparisons = asks.comparisons;
@@ -4950,6 +4951,9 @@ impl SegmentedTable {
             return Ok((None, None));
         }
         let pruned = Some((start, end));
+        if !holds((start, end)) {
+            return Ok((pruned, None));
+        }
         let reach = |walk, positions| VolumeReach {
             start,
             end,
@@ -4962,7 +4966,7 @@ impl SegmentedTable {
             UniqueDecision::Pass => {
                 let (start, end) =
                     Self::narrow_to_equalities(vol, &cs.mapping, comparisons, start, end)?;
-                if start >= end {
+                if start >= end || !holds((start, end)) {
                     return Ok((pruned, None));
                 }
                 let narrowed = |walk| VolumeReach {
@@ -8649,6 +8653,26 @@ impl Table for SegmentedTable {
                 }
             };
 
+            // The rows of the groups a walk would open in volume `i`'s
+            // `range` that `keep` could still use, less those the zone maps
+            // rule out
+            let rows_open = |keep: &TopK, i: usize, vcol: usize, range: (usize, usize)| {
+                let cs = &volumes[i].1;
+                let vol = &cs.volume;
+                let column = |name: &str| cs.mapping.volume_column(vol, name);
+                let group_bounds = bounded && !nan_first(vol, vcol);
+                let shift = vol.meta.group_shift();
+                keep.walk_groups(vol, vcol, (group_bounds, null_free), range)
+                    .into_iter()
+                    .take_while(|&(.., bound)| bound.is_none_or(|b| !keep.cannot_improve(b)))
+                    .filter(|&(start, ..)| {
+                        vol.meta.row_groups.get(start >> shift).is_none_or(|rg| {
+                            !zone_rules_out(vol, &rg.zone_maps, &comparisons, column)
+                        })
+                    })
+                    .map(|(start, end, _)| end - start)
+                    .sum::<usize>()
+            };
             // Whether the walk left for the volumes' own read of the WHERE
             let mut by_index = false;
             'walk: for (at, &(i, vcol, bound)) in ordered.iter().enumerate() {
@@ -8774,25 +8798,8 @@ impl Table for SegmentedTable {
                             .filter(|group| !scanner.skips_group_of(group.0))
                             .map(|group| group.1 - group.0)
                             .sum();
-                        // The rows of the groups the walk would open in a
-                        // volume ahead's `range`, less those the zone maps
-                        // rule out
                         let rows_in = |i: usize, vcol: usize, range: (usize, usize)| {
-                            let cs = &volumes[i].1;
-                            let vol = &cs.volume;
-                            let column = |name: &str| cs.mapping.volume_column(vol, name);
-                            let group_bounds = bounded && !nan_first(vol, vcol);
-                            let shift = vol.meta.group_shift();
-                            keep.walk_groups(vol, vcol, (group_bounds, null_free), range)
-                                .into_iter()
-                                .take_while(|&(.., bound)| can_improve(bound))
-                                .filter(|&(start, ..)| {
-                                    vol.meta.row_groups.get(start >> shift).is_none_or(|rg| {
-                                        !zone_rules_out(vol, &rg.zone_maps, &comparisons, column)
-                                    })
-                                })
-                                .map(|(start, end, _)| end - start)
-                                .sum::<usize>()
+                            rows_open(&keep, i, vcol, range)
                         };
                         // A volume's rows by its zone maps alone, an upper
                         // bound read from no file
@@ -8823,8 +8830,13 @@ impl Table for SegmentedTable {
                             });
                         }
                         left += ahead.iter().sum::<usize>();
+                        // A volume priced counts its read only while the
+                        // heap's cut leaves a group of its range open
                         let mut read: usize = (priced.iter().zip(&ordered))
                             .take_while(|(_, volume)| can_improve(volume.2))
+                            .filter(|&(&(_, (range, _)), &(i, vcol, _))| {
+                                range.is_some_and(|range| rows_in(i, vcol, range) > 0)
+                            })
                             .map(|(&(cost, _), _)| cost)
                             .sum();
                         // Each volume in bound order as the WHERE's own read
@@ -8860,11 +8872,14 @@ impl Table for SegmentedTable {
                             // Before the volume's bloom and side file, which
                             // may be read from its file
                             deadline.check()?;
-                            let (range, reach) = self.volume_reach_pruned(&volumes[i].1, asks)?;
                             // A range the read narrows to no group the walk
-                            // would open holds no row the heap could keep
+                            // would open holds no row the heap could keep:
+                            // no index is asked for it
+                            let (range, reach) =
+                                self.volume_reach_pruned(&volumes[i].1, asks, &|range| {
+                                    rows_in(i, vcol, range) > 0
+                                })?;
                             let narrowed = range.map_or(0, |range| rows_in(i, vcol, range));
-                            let reach = reach.filter(|_| narrowed > 0);
                             let cost = reach.as_ref().map_or(0, |reach| {
                                 match (&reach.positions, &reach.walk) {
                                     (Some(positions), _) => {
@@ -8895,15 +8910,21 @@ impl Table for SegmentedTable {
             // Rows are kept as the walk keeps them, built whole only once
             // past the offset
             if let Some(asks) = asks.filter(|_| by_index) {
+                // Before the rows held are gathered
+                deadline.check()?;
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::top_k_index_read();
                 let mut held: Vec<i64> = keep.row_ids().collect();
                 held.sort_unstable();
-                for ((_, (_, reach)), &(at, _, bound)) in priced.into_iter().zip(&ordered) {
+                for ((_, (range, reach)), &(at, vcol, bound)) in priced.into_iter().zip(&ordered) {
                     if bound.is_some_and(|bound| keep.cannot_improve(bound)) {
                         break;
                     }
-                    let Some(reach) = reach else {
+                    // A volume none of whose groups in its range the rows
+                    // kept so far leave open is not read
+                    let Some(reach) = reach.filter(|_| {
+                        range.is_some_and(|range| rows_open(&keep, at, vcol, range) > 0)
+                    }) else {
                         continue;
                     };
                     // Before the volume's file, side file or index window

@@ -32,6 +32,17 @@ const RECORDED: oracle::Answers = answers!("rare_filter_top_k");
 
 const STOPPED: oracle::Answers = answers!("rare_filter_top_k_stopped");
 
+/// The side index build budget is process-wide: a test building its side
+/// files beside another may have one refused, so the tests run one at a
+/// time whatever the runner does
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// (statement, its twin over the general path, whether the sealed read
 /// leaves its walk for the index read). A twin's computed key takes the
 /// general path; its `id` names the tie order the top-k read keeps (the
@@ -182,6 +193,7 @@ fn check(
 
 #[test]
 fn a_rare_filter_far_along_the_order_reads_its_rows_by_its_index() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     // A memory DSN opens a file database with a background checkpoint
     // under test-filedb, which could seal the 100,000 rows mid-test
@@ -269,6 +281,7 @@ fn a_rare_filter_far_along_the_order_reads_its_rows_by_its_index() {
 
 #[test]
 fn a_walk_counts_only_the_work_it_did_and_has_left() {
+    let _serial = serial();
     // (what the walk meets, s's setup after its CREATE TABLE, the
     // statement, whether a side file decides a volume's read for its
     // price): s holds sealed rows in v's order, v = id; none of these
@@ -512,6 +525,7 @@ fn a_walk_judges_what_it_has_left_only_as_its_rows_double() {
     // Six row groups of 65,536 rows walked whole under an INTEGER hash
     // index, which no side file holds, the matches fewer than the OFFSET:
     // judged at 65,536, 131,072 and 262,144 rows walked, not on each group
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=0",
@@ -542,6 +556,7 @@ fn a_descending_walk_its_stop_key_ends_counts_the_rows_before_the_stop() {
     // one match on the first row, v = 2; a hot row of v = 3 fills the heap,
     // so the walk stops at the first row, having passed the 65,535 after
     // it: short of the budget, it judges nothing
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=0",
@@ -582,6 +597,7 @@ fn a_volume_ahead_whose_zone_maps_leave_no_group_is_neither_priced_nor_read() {
     // side file holds u = 500 for half its rows, which a read would scan;
     // the walk opens none of its groups, so the third's one candidate is
     // read by the index
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=0",
@@ -629,6 +645,7 @@ fn a_volume_passed_whose_zone_maps_leave_no_group_is_neither_priced_nor_read() {
     // Priced as a read, its side file would scan its 131,072 rows, more
     // than the walk left; it holds no row the heap could keep, so the last
     // volume's one candidate is read by the index
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=0",
@@ -680,7 +697,9 @@ fn a_volume_its_read_narrows_to_no_group_is_neither_priced_nor_read() {
     // The second's zone holds u = 500 and x = 0, its x sorted: its first
     // group holds x = 0 with u past 500, its second u = 500 with x = 1. Its
     // read narrows to the first group by x, which the zone maps rule out,
-    // so the third's one candidate is read by the index
+    // so its side file is not asked and the third's one candidate is read
+    // by the index
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=0",
@@ -708,9 +727,10 @@ fn a_volume_its_read_narrows_to_no_group_is_neither_priced_nor_read() {
         db.execute(sql, ()).unwrap();
     }
     let sql = "SELECT id, v FROM s WHERE u = 500 AND x < 1 ORDER BY v LIMIT 2";
-    let before = top_k_index_reads();
+    let (before, (named, scans)) = (top_k_index_reads(), side_decisions());
     let given = answer(db.query(sql, ()));
     let took = top_k_index_reads() > before;
+    let decided = (side_decisions().0 - named, side_decisions().1 - scans);
     let error = oracle::check_confirmed(&STOPPED, &format!("{sql} [narrowed]"), &given, || {
         answer(db.query(
             "SELECT id, v FROM s WHERE u = 500 AND x < 1 ORDER BY v + 0, id LIMIT 2",
@@ -719,6 +739,11 @@ fn a_volume_its_read_narrows_to_no_group_is_neither_priced_nor_read() {
     });
     assert!(error.is_none(), "{error:?}");
     assert!(took, "{sql} kept its walk");
+    assert_eq!(
+        decided,
+        (2, 0),
+        "{sql}: side decisions (candidates named, scans), the first and third volumes' alone"
+    );
 }
 
 #[test]
@@ -729,6 +754,7 @@ fn a_walks_judgment_reads_no_block_of_a_volume_ahead() {
     // v unread. The walk passes the first volume and judges what is left;
     // its own read of the second stops at the bloom, and so does the
     // judgment: the only v block it reads is the first volume's
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
     let db = Database::open(&dsn).unwrap();
@@ -776,6 +802,7 @@ fn a_volume_the_heaps_cut_rules_out_is_neither_priced_nor_read() {
     // the first volume whole, its one match keyed past the cut; the second,
     // from 65,537, holds two and the third, from 131,073, five, which no
     // key of it can place
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=0",
@@ -839,6 +866,7 @@ fn pricing_stops_once_the_volumes_priced_cost_more_than_the_walk_left() {
     // judges left after one match in it. The second volume's first row is
     // the other match, and the third's zone holds the key, its v beyond
     // both: neither the walk nor the pricing reads the third's bloom
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let db = reopened(
         &dir,
@@ -883,6 +911,7 @@ fn a_deadline_passing_while_a_volume_is_priced_ends_the_read_before_the_next() {
     use stoolap::test_failpoints::{
         after_top_k_volume_priced, keep_deadlines, pass_deadlines, FailpointGuard,
     };
+    let _serial = serial();
     let _guard = FailpointGuard::new();
     // Four volumes, each with 13 matches spread along it, fewer than the
     // LIMIT: past the first volume the walk prices them one by one, each
@@ -971,7 +1000,8 @@ fn a_deadline_passing_at_the_last_price_ends_the_read_before_its_index() {
     // One volume of two row groups, a match in each, fewer than the LIMIT,
     // reopened so its side file is read from its file: past the first
     // group the walk prices its one volume and leaves for the index read,
-    // which reads no window once the deadline passed at the price
+    // which never starts once the deadline passed at the price
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let db = reopened(
         &dir,
@@ -985,11 +1015,14 @@ fn a_deadline_passing_at_the_last_price_ends_the_read_before_its_index() {
             "PRAGMA CHECKPOINT",
         ],
     );
+    let reads = top_k_index_reads();
     cancelled_with_no_read_after(
         &db,
         "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 5",
         stoolap::test_failpoints::after_top_k_volume_priced,
     );
+    // Nor are the rows held gathered for it
+    assert_eq!(top_k_index_reads(), reads, "the index read started");
 }
 
 #[test]
@@ -998,6 +1031,7 @@ fn a_deadline_passing_as_the_index_read_ends_a_volume_reads_no_next() {
     // their files are read from disk: the walk passes the first, prices
     // both and leaves for the index read, which opens neither the second
     // volume nor its side file once the deadline passed at the first's end
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let mut setup = vec![
         "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)".to_string(),
@@ -1019,5 +1053,129 @@ fn a_deadline_passing_as_the_index_read_ends_a_volume_reads_no_next() {
         &db,
         "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 100",
         stoolap::test_failpoints::after_top_k_volume_index_read,
+    );
+}
+
+#[test]
+fn a_volume_priced_whose_groups_the_heaps_cut_closed_since_costs_nothing() {
+    // Hot rows at v = 0 and 2,000,000 and the first volume's match at
+    // v = 100 fill the heap. In bound order the volumes are the first,
+    // from v = 1, then one from v = 3 by tens with its match on its last
+    // row, v = 655,353, one from v = 4 with its match at v = 60, and one
+    // from v = 500,000 whose first group holds no u = 500 and whose other
+    // two hold it on every row from v = 1,065,537. Judged after the first,
+    // that last prices as a scan of its 196,608 rows, more than the walk
+    // left: the walk goes on. Judged again after the second, the heap's
+    // worst row is 655,353, which leaves the last volume no group, so
+    // only the third's one match is left to read and the walk leaves for
+    // the index read
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value = 100 THEN 500 ELSE 1000 + value % 997 END \
+         FROM generate_series(1, 65536)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, \
+         CASE WHEN value <= 131072 THEN value + 434463 ELSE value + 1000000 END, \
+         CASE WHEN value <= 131072 THEN 1000 + value % 997 ELSE 500 END \
+         FROM generate_series(65537, 262144)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, 3 + (value - 262145) * 10, \
+         CASE WHEN value = 327680 THEN 500 ELSE 1000 + value % 997 END \
+         FROM generate_series(262145, 327680)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value - 327677, \
+         CASE WHEN value - 327677 = 60 THEN 500 ELSE 1000 + value % 997 END \
+         FROM generate_series(327681, 393216)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s VALUES (400000, 0, 500), (400001, 2000000, 500)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 3";
+    let (before, judged) = (top_k_index_reads(), top_k_walk_judgments());
+    let given = answer(db.query(sql, ()));
+    let took = top_k_index_reads() > before;
+    let judged = top_k_walk_judgments() - judged;
+    let error = oracle::check_confirmed(&STOPPED, &format!("{sql} [cut since]"), &given, || {
+        answer(db.query(
+            "SELECT id, v FROM s WHERE u = 500 ORDER BY v + 0, id LIMIT 3",
+            (),
+        ))
+    });
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(judged, 2, "{sql} judgments");
+    assert!(took, "{sql} kept its walk");
+}
+
+#[test]
+fn a_volume_whose_open_groups_the_rows_read_before_it_cut_is_not_read() {
+    use std::{cell::Cell, rc::Rc};
+    use stoolap::test_failpoints::after_top_k_volume_index_read;
+    // The walk passes a first volume with one match, v = 60,000, and
+    // judges; the second, from v = 5, holds three at v = 10, 11 and 12,
+    // the third, from v = 6, its one in its second group, from v =
+    // 100,000, its first holding no u = 500. Once the index read has taken
+    // the second, the third's bound beats the heap's worst row, but no
+    // group of it the WHERE can pass does: its side file is not read
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let db = reopened(
+        &dir,
+        &[
+            "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+            "CREATE INDEX sv ON s(v)",
+            "CREATE INDEX su ON s(u)",
+            "INSERT INTO s SELECT value, value, \
+             CASE WHEN value = 60000 THEN 500 ELSE 1000 + value % 997 END \
+             FROM generate_series(1, 65536)",
+            "PRAGMA CHECKPOINT",
+            "INSERT INTO s SELECT value, value - 65532, \
+             CASE WHEN value - 65532 IN (10, 11, 12) THEN 500 ELSE 1000 + value % 997 END \
+             FROM generate_series(65537, 131072)",
+            "PRAGMA CHECKPOINT",
+            "INSERT INTO s SELECT value, \
+             CASE WHEN value <= 196608 THEN value - 131067 ELSE value - 96608 END, \
+             CASE WHEN value <= 196608 THEN 1000 + value % 997 \
+             WHEN value = 200000 THEN 500 ELSE value % 499 END \
+             FROM generate_series(131073, 262144)",
+            "PRAGMA CHECKPOINT",
+        ],
+    );
+    let sql = "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 3";
+    let at = Rc::new(Cell::new(None));
+    let noted = Rc::clone(&at);
+    // Noted once the index read has taken the first two volumes
+    after_top_k_volume_index_read(move || {
+        after_top_k_volume_index_read(move || noted.set(Some(file_reads())));
+    });
+    let before = top_k_index_reads();
+    let given = answer(db.query(sql, ()));
+    let (took, after) = (top_k_index_reads() > before, file_reads());
+    let error = oracle::check_confirmed(&STOPPED, &format!("{sql} [read cut]"), &given, || {
+        answer(db.query(
+            "SELECT id, v FROM s WHERE u = 500 ORDER BY v + 0, id LIMIT 3",
+            (),
+        ))
+    });
+    assert!(error.is_none(), "{error:?}");
+    assert!(took, "{sql} kept its walk");
+    assert!(
+        at.get().is_some(),
+        "{sql}: the index read took no second volume"
+    );
+    assert_eq!(
+        Some(after),
+        at.get(),
+        "{sql}: the third volume's side file was read"
     );
 }
