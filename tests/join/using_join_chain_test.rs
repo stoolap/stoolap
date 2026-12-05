@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A chain of RIGHT JOINs with USING merges each key into the next table's:
-//! a SELECT item naming a table's own key reads that table's column, NULL on
-//! a row the table has no part in, not the merged column the chain reads
+//! A chain of joins with USING merges each key into the next merge: a name
+//! qualified by a table reads that table's column, NULL on a row the table
+//! has no part in, in the SELECT list, ORDER BY and DISTINCT ON alike, and
+//! the bare name reads the chain's merged column
 
 use crate::oracle;
 
@@ -65,47 +66,64 @@ fn databases(dir: &tempfile::TempDir, name: &str) -> [(&'static str, Database); 
     [("hot", hot), ("sealed", sealed)]
 }
 
-const RECORDED: oracle::Answers = answers!("right_join_using_chain");
+const RECORDED: oracle::Answers = answers!("using_join_chain");
 
-const THREE: &str = "a RIGHT JOIN b USING (k) RIGHT JOIN d USING (k)";
-const THREE_ON: &str = "a RIGHT JOIN b ON b.k = a.k RIGHT JOIN d ON d.k = b.k";
-const FOUR: &str = "a RIGHT JOIN b USING (k) RIGHT JOIN d USING (k) RIGHT JOIN e USING (k)";
-const FOUR_ON: &str =
-    "a RIGHT JOIN b ON b.k = a.k RIGHT JOIN d ON d.k = b.k RIGHT JOIN e ON e.k = d.k";
+const RIGHT: &str = "a RIGHT JOIN b USING (k) RIGHT JOIN d USING (k)";
 
-/// Each statement over a USING chain and the same over the ON chain, the
-/// merged `k` written as the last table's key it reads
-const CASES: &[(&str, &str, &str, &str)] = &[
-    ("b.k, b.y, d.k", "b.k, b.y, d.k", "", "ORDER BY d.k"),
+/// Each chain, the same chain joined ON its merges' equalities, and the
+/// merged `k` written over the ON chain; every chain's merged `k` is
+/// unique, so sorting by it last orders every row
+const CHAINS: &[(&str, &str, &str)] = &[
     (
-        "b.k AS bk, a.k AS ak, d.k",
-        "b.k AS bk, a.k AS ak, d.k",
-        "",
-        "ORDER BY d.k",
-    ),
-    ("a.k, b.k, d.k, k", "a.k, b.k, d.k, d.k", "", "ORDER BY d.k"),
-    ("b.k", "b.k", "WHERE d.z = $1", "ORDER BY d.k"),
-    ("b.k, d.k", "b.k, d.k", "", "ORDER BY d.k LIMIT 2"),
-    ("b.*, d.k", "b.*, d.k", "", "ORDER BY d.k"),
-    (
-        "b.k, COUNT(*)",
-        "b.k, COUNT(*)",
-        "",
-        "GROUP BY b.k ORDER BY b.k",
+        RIGHT,
+        "a RIGHT JOIN b ON b.k = a.k RIGHT JOIN d ON d.k = b.k",
+        "d.k",
     ),
     (
-        "b.k, ROW_NUMBER() OVER (ORDER BY d.k) AS n",
-        "b.k, ROW_NUMBER() OVER (ORDER BY d.k) AS n",
+        "a RIGHT JOIN b USING (k) RIGHT JOIN d USING (k) RIGHT JOIN e USING (k)",
+        "a RIGHT JOIN b ON b.k = a.k RIGHT JOIN d ON d.k = b.k RIGHT JOIN e ON e.k = d.k",
+        "e.k",
+    ),
+    (
+        "d LEFT JOIN b USING (k) LEFT JOIN a USING (k)",
+        "d LEFT JOIN b ON b.k = d.k LEFT JOIN a ON a.k = d.k",
+        "d.k",
+    ),
+    (
+        "a FULL JOIN b USING (k) FULL JOIN d USING (k)",
+        "a FULL JOIN b ON b.k = a.k FULL JOIN d ON d.k = COALESCE(a.k, b.k)",
+        "COALESCE(a.k, b.k, d.k)",
+    ),
+];
+
+/// Each statement's SELECT list, WHERE and tail, `@k` the merged `k`
+const CASES: &[(&str, &str, &str)] = &[
+    ("b.k, b.y, d.k", "", "ORDER BY @k"),
+    ("a.k, b.k, d.k, @k AS k", "", "ORDER BY @k"),
+    ("b.k AS bk, a.k AS ak, d.k", "", "ORDER BY @k"),
+    ("b.k", "WHERE d.z = $1", "ORDER BY @k"),
+    ("b.k, d.k", "", "ORDER BY @k LIMIT 2"),
+    ("b.*, d.k", "", "ORDER BY @k"),
+    // Keys the SELECT list leaves out
+    ("b.k AS bk, a.k AS ak", "", "ORDER BY d.k, @k"),
+    ("b.k, a.k", "", "ORDER BY d.k, @k"),
+    ("d.z", "", "ORDER BY b.k, d.z"),
+    ("d.k", "", "ORDER BY a.k DESC, @k"),
+    ("d.z", "", "ORDER BY b.k, d.z LIMIT 3"),
+    ("DISTINCT ON (b.k) d.z", "", "ORDER BY b.k, d.z"),
+    ("b.k, COUNT(*)", "", "GROUP BY b.k ORDER BY b.k"),
+    (
+        "b.k, ROW_NUMBER() OVER (ORDER BY @k) AS n",
         "",
-        "ORDER BY d.k",
+        "ORDER BY @k",
     ),
 ];
 
 #[test]
 fn a_table_s_own_key_after_two_right_joins_using_reads_that_table() {
     let dir = tempfile::tempdir().unwrap();
-    for (_, db) in databases(&dir, "right_join_using_chain_own_key") {
-        let sql = format!("SELECT b.k, b.y, d.k FROM {THREE} ORDER BY d.k");
+    for (_, db) in databases(&dir, "using_join_chain_own_key") {
+        let sql = format!("SELECT b.k, b.y, d.k FROM {RIGHT} ORDER BY d.k");
         assert_eq!(
             rows(&db, &sql, false).unwrap(),
             [
@@ -116,27 +134,31 @@ fn a_table_s_own_key_after_two_right_joins_using_reads_that_table() {
                 "Null(Null)|Null(Null)|Integer(6)",
             ]
         );
+        let sql = format!("SELECT b.k AS bk, a.k AS ak FROM {RIGHT} ORDER BY d.k");
+        assert_eq!(
+            rows(&db, &sql, false).unwrap(),
+            [
+                "bk|ak",
+                "Integer(2)|Integer(2)",
+                "Null(Null)|Null(Null)",
+                "Integer(4)|Integer(4)",
+                "Null(Null)|Null(Null)",
+            ]
+        );
     }
 }
 
 #[test]
-fn a_right_join_using_chain_answers_as_the_on_chain() {
+fn a_using_join_chain_answers_as_the_on_chain() {
     let dir = tempfile::tempdir().unwrap();
     let mut wrong = Vec::new();
-    for (context, db) in databases(&dir, "right_join_using_chain_on_twin") {
-        let chains = [(THREE, THREE_ON, "d.k"), (FOUR, FOUR_ON, "e.k")];
-        for (using, on, last) in chains {
-            for (items, on_items, filter, tail) in CASES {
-                // The four-table chain's merged `k` reads e's key
-                let on_items = match last {
-                    "e.k" => on_items.replace("d.k, d.k", "d.k, e.k"),
-                    _ => on_items.to_string(),
-                };
-                let tail = tail.replace("d.k", last);
-                let rest = [*filter, &tail].join(" ");
+    for (context, db) in databases(&dir, "using_join_chain_on_twin") {
+        for (using, on, merged) in CHAINS {
+            for (items, filter, tail) in CASES {
+                let rest = [*filter, tail].join(" ");
                 let rest = rest.trim_start();
-                let sql = format!("SELECT {items} FROM {using} {rest}");
-                let twin = format!("SELECT {on_items} FROM {on} {rest}");
+                let sql = format!("SELECT {items} FROM {using} {rest}").replace("@k", "k");
+                let twin = format!("SELECT {items} FROM {on} {rest}").replace("@k", merged);
                 let params = !filter.is_empty();
                 let answer = rows(&db, &sql, params);
                 wrong.extend(

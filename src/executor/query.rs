@@ -1030,13 +1030,22 @@ fn appended_merges<'a>(
 /// apart, renamed in place: the column each pair's merged column reads
 /// bare, as the one a bare name reads; the other, when no qualifier names
 /// it, takes a name no reference spells, as only that merged column answers
-/// its name
+/// its name. A table's column an inner merge named bare, which an outer
+/// merge reads through, takes its qualified name back
 fn merged_names(mut named: Vec<String>, merges: &[(usize, usize, usize)]) -> Vec<String> {
+    let mut bared: smallvec::SmallVec<[(usize, String); 2]> = smallvec::SmallVec::new();
     for &(left, right, read) in merges {
-        named[read] = bare_name(&named[read]).to_string();
+        let bare = bare_name(&named[read]).to_string();
+        let spelled = std::mem::replace(&mut named[read], bare);
+        if split_qualified(&spelled).is_some() {
+            bared.push((read, spelled));
+        }
         for other in [left, right].into_iter().filter(|&at| at != read) {
             if split_qualified(&named[other]).is_none() {
-                named[other] = format!("\u{0}merged#{other}");
+                named[other] = match bared.iter().position(|(at, _)| *at == other) {
+                    Some(i) => bared.swap_remove(i).1,
+                    None => format!("\u{0}merged#{other}"),
+                };
             }
         }
     }
