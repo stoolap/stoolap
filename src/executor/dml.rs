@@ -287,7 +287,7 @@ pub(crate) fn build_default_slots(schema: &crate::core::Schema) -> (Vec<Value>, 
     let mut programs: Vec<DefaultSlot> = vec![None; n];
     for (i, c) in schema.columns.iter().enumerate() {
         let Some(expr_str) = c.default_expr.as_ref() else {
-            values.push(Value::null_unknown());
+            values.push(Value::null(c.data_type));
             continue;
         };
         let target = c.data_type;
