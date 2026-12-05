@@ -8794,31 +8794,33 @@ impl Table for SegmentedTable {
                                 .map(|(start, end, _)| end - start)
                                 .sum::<usize>()
                         };
+                        // A volume's rows by its zone maps alone, an upper
+                        // bound read from no file
+                        let zone_rows = |i: usize, vcol: usize| {
+                            let cs = &volumes[i].1;
+                            let vol = &cs.volume;
+                            let column = |name: &str| cs.mapping.volume_column(vol, name);
+                            if zone_rules_out(vol, &vol.meta.zone_maps, &comparisons, column) {
+                                0
+                            } else {
+                                rows_in(i, vcol, (0, vol.meta.row_count))
+                            }
+                        };
                         // A volume priced already counts the range its
                         // zone maps, blooms and sorted columns leave, as
                         // the walk's own read; one not priced yet, by its
-                        // zone maps alone, an upper bound read from no file
+                        // zone maps alone
                         let mut ahead: Vec<usize> = Vec::new();
                         for (pos, &(i, vcol, bound)) in ordered.iter().enumerate().skip(at + 1) {
                             if !can_improve(bound) {
                                 break;
                             }
-                            let range = match priced.get(pos) {
-                                Some(&(_, (range, _))) => range,
-                                None => {
-                                    let cs = &volumes[i].1;
-                                    let vol = &cs.volume;
-                                    let column = |name: &str| cs.mapping.volume_column(vol, name);
-                                    (!zone_rules_out(
-                                        vol,
-                                        &vol.meta.zone_maps,
-                                        &comparisons,
-                                        column,
-                                    ))
-                                    .then_some((0, vol.meta.row_count))
+                            ahead.push(match priced.get(pos) {
+                                Some(&(_, (range, _))) => {
+                                    range.map_or(0, |range| rows_in(i, vcol, range))
                                 }
-                            };
-                            ahead.push(range.map_or(0, |range| rows_in(i, vcol, range)));
+                                None => zone_rows(i, vcol),
+                            });
                         }
                         left += ahead.iter().sum::<usize>();
                         let mut read: usize = (priced.iter().zip(&ordered))
@@ -8839,11 +8841,15 @@ impl Table for SegmentedTable {
                                 by_index = true;
                                 break 'walk;
                             };
-                            // A volume ahead whose zone maps leave the walk
-                            // no group holds no row the WHERE passes the
-                            // heap could keep: neither priced nor read
-                            let rows_ahead = pos.checked_sub(at + 1).and_then(|n| ahead.get(n));
-                            if rows_ahead == Some(&0) {
+                            // A volume whose zone maps leave the walk no
+                            // group, ahead of it or passed, holds no row the
+                            // WHERE passes the heap could keep: neither
+                            // priced nor read
+                            let rows = match pos.checked_sub(at + 1) {
+                                Some(n) => ahead.get(n).copied(),
+                                None => Some(zone_rows(i, vcol)),
+                            };
+                            if rows == Some(0) {
                                 priced.push((0, (None, None)));
                                 continue;
                             }
@@ -8886,6 +8892,8 @@ impl Table for SegmentedTable {
             // Rows are kept as the walk keeps them, built whole only once
             // past the offset
             if let Some(asks) = asks.filter(|_| by_index) {
+                // Before the first volume's side file or index window
+                deadline.check()?;
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::top_k_index_read();
                 let mut held: Vec<i64> = keep.row_ids().collect();

@@ -623,6 +623,58 @@ fn a_volume_ahead_whose_zone_maps_leave_no_group_is_neither_priced_nor_read() {
 }
 
 #[test]
+fn a_volume_passed_whose_zone_maps_leave_no_group_is_neither_priced_nor_read() {
+    // The volume above with no group for the walk, now first in v: the walk
+    // passes it without a row, then the volume with one match, and judges.
+    // Priced as a read, its side file would scan its 131,072 rows, more
+    // than the walk left; it holds no row the heap could keep, so the last
+    // volume's one candidate is read by the index
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER, w INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+        "INSERT INTO s SELECT value, value + 131072, \
+         CASE WHEN value = 30000 THEN 500 ELSE 1000 + value % 997 END, 1 \
+         FROM generate_series(1, 65536)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value - 65536, \
+         CASE WHEN value <= 131072 THEN 500 ELSE value % 499 END, \
+         CASE WHEN value <= 131072 THEN 0 ELSE 1 + value % 2 END \
+         FROM generate_series(65537, 196608)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value = 262144 THEN 500 ELSE 1000 + value % 997 END, 1 \
+         FROM generate_series(196609, 262144)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT id, v FROM s WHERE u = 500 AND w >= 1 ORDER BY v LIMIT 2";
+    let before = top_k_index_reads();
+    let given = answer(db.query(sql, ()));
+    let took = top_k_index_reads() > before;
+    let error = oracle::check_confirmed(
+        &STOPPED,
+        &format!("{sql} [no group passed]"),
+        &given,
+        || {
+            answer(db.query(
+                "SELECT id, v FROM s WHERE u = 500 AND w >= 1 ORDER BY v + 0, id LIMIT 2",
+                (),
+            ))
+        },
+    );
+    assert!(error.is_none(), "{error:?}");
+    assert!(took, "{sql} kept its walk");
+}
+
+#[test]
 fn a_walks_judgment_reads_no_block_of_a_volume_ahead() {
     // The first volume holds one match; the second's zone holds u = 500,
     // which its bloom rules out, and its sorted v crosses 200,000. Reopened
@@ -830,5 +882,49 @@ fn a_deadline_passing_while_a_volume_is_priced_ends_the_read_before_the_next() {
         side_decisions().0 - named,
         13,
         "a side file was read after the deadline passed: the first volume's alone"
+    );
+}
+
+#[test]
+fn a_deadline_passing_at_the_last_price_ends_the_read_before_its_index() {
+    use stoolap::test_failpoints::{
+        after_top_k_volume_priced, keep_deadlines, pass_deadlines, FailpointGuard,
+    };
+    let _guard = FailpointGuard::new();
+    // One volume of two row groups, a match in each, fewer than the LIMIT:
+    // past the first group the walk prices its one volume and leaves for
+    // the index read, which the deadline passed at the price never starts
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value IN (30000, 100000) THEN 500 ELSE 1000 + value % 997 END \
+         FROM generate_series(1, 131072)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 5";
+    let reads = top_k_index_reads();
+    after_top_k_volume_priced(pass_deadlines);
+    let found = db
+        .query_with_timeout(sql, (), 3_600_000)
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
+    keep_deadlines();
+    assert!(
+        matches!(found, Err(stoolap::Error::QueryCancelled)),
+        "{found:?}"
+    );
+    assert_eq!(
+        top_k_index_reads(),
+        reads,
+        "the index read started after the deadline passed"
     );
 }

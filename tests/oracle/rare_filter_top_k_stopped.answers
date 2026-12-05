@@ -6,6 +6,7 @@
 66	1a398cdcbe226fed	SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 100 [one row group, walked whole with every match found]
 2	e9584f690a23dd15	SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 20000 OFFSET 8190 [one row group, walked whole]
 1	b763d6a6a0c57ed9	SELECT id, v FROM s WHERE u = 500 AND v <= 200000 ORDER BY v LIMIT 10 [blocks]
+2	57d5cab9e13637c7	SELECT id, v FROM s WHERE u = 500 AND w >= 1 ORDER BY v LIMIT 2 [no group passed]
 2	0571388841ae3a9f	SELECT id, v FROM s WHERE u = 500 AND w >= 1 ORDER BY v LIMIT 2 [no group]
 1	2576ac53e32bd845	SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 1 [an INTEGER hash index, which no side file holds]
 1	399da9fe7f1c865d	SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 1 [blooms]
