@@ -496,6 +496,37 @@ impl<'r, 'p> JoinedWhere<'r, 'p> {
     }
 }
 
+/// Whether `expr` gives its value for every row without an error: a column,
+/// a literal, a parameter or a star, aliased or not
+fn cannot_fail_value(expr: &Expression) -> bool {
+    match expr {
+        Expression::Aliased(aliased) => cannot_fail_value(&aliased.expression),
+        Expression::Identifier(_)
+        | Expression::QualifiedIdentifier(_)
+        | Expression::Column(_)
+        | Expression::IntegerLiteral(_)
+        | Expression::FloatLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::Parameter(_)
+        | Expression::Star(_)
+        | Expression::QualifiedStar(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether every name in `expr`, at any depth the statement's name check
+/// reaches, reads a column of `names`
+fn names_bound(names: &CompileContext<'_>, expr: &Expression) -> bool {
+    match names.reference(expr) {
+        Some(reference) => matches!(reference, super::expression::Reference::Column(_)),
+        None => expr
+            .try_for_each_child(&mut |child| names_bound(names, child).then_some(()).ok_or(()))
+            .is_ok(),
+    }
+}
+
 /// The values a NATURAL or USING join adds to each joined row: per full join
 /// pair (left, right) its left value unless NULL, else its right one, then
 /// the value at each place in `appended`
@@ -5112,6 +5143,8 @@ impl Executor {
                     let in_parts = parts_shape && family.in_parts();
                     let family = family.held().0;
                     let mut result_rows = RowVec::new();
+                    // Whether the join kept the rows its ORDER BY's top-N holds
+                    let mut joined_top = false;
                     // A primary key join without a limit fetches its rows in one
                     // batch; an index lookup streams, which costs less than the
                     // batch's key maps for it
@@ -5331,13 +5364,50 @@ impl Executor {
                                 (classification, family),
                             );
                         }
-                        Self::collect_join_rows(
-                            &mut op,
-                            None,
-                            cross_row_filter.as_mut(),
-                            where_blocks,
-                            &mut result_rows,
-                        )?;
+                        // An ORDER BY the join answers under a LIMIT or OFFSET
+                        // keeps only the rows its top-N holds as they are made
+                        let conditioned = cross_row_filter.is_some() || op.filters_pairs();
+                        let bounds = Self::join_top_bounds(
+                            stmt,
+                            classification,
+                            ctx,
+                            &all_columns,
+                            conditioned,
+                        );
+                        let top = bounds.and_then(|bounds| {
+                            let mut keep = |programs: &[SharedProgram]| -> Result<RowVec> {
+                                op.open()?;
+                                let rows = Self::top_joined_rows(
+                                    |row| op.next_joined_into(row),
+                                    cross_row_filter.as_mut(),
+                                    where_blocks,
+                                    programs,
+                                    &stmt.order_by,
+                                    bounds,
+                                    ctx,
+                                )?;
+                                op.close()?;
+                                Ok(rows)
+                            };
+                            // A key that does not compile leaves the rows to the sort
+                            Self::join_order_programs(prepared, stmt, &all_columns, |p| keep(p))
+                                .ok()
+                        });
+                        match top {
+                            Some(rows) => {
+                                result_rows = rows?;
+                                // A sort runs to its end; a deadline it outlasted fails it after
+                                ctx.check_deadline()?;
+                                joined_top = true;
+                            }
+                            None => Self::collect_join_rows(
+                                &mut op,
+                                None,
+                                cross_row_filter.as_mut(),
+                                where_blocks,
+                                &mut result_rows,
+                            )?,
+                        }
                     }
 
                     let mut final_rows = result_rows;
@@ -5346,45 +5416,18 @@ impl Executor {
                     let has_agg = classification.has_aggregation;
                     let has_window = classification.has_window_functions;
 
-                    // Apply ORDER BY if present. Aggregation/window queries
-                    // order after aggregating, so they see the untruncated
-                    // rows. An ORDER BY expression the join-local
-                    // evaluator cannot resolve (SELECT aliases, positions)
-                    // also defers ordering to the standard path.
-                    // An ordinal, or a name bound to an alias's column, reads
-                    // the output, which only the standard path holds
-                    let reads_output = stmt.order_by.iter().any(|ob| {
-                        matches!(
-                            bind_order_key(&ob.expression, stmt),
-                            OrderKey::Ordinal(_) | OrderKey::Item(_)
-                        )
-                    });
-                    let mut order_limit_applied = false;
-                    // DISTINCT merges rows before the LIMIT counts them, so
-                    // its ordering and LIMIT are left to the standard path
-                    let distinct = stmt.distinct || !stmt.distinct_on.is_empty();
-                    if !has_agg
-                        && !has_window
-                        && !reads_output
-                        && !distinct
-                        && !stmt.order_by.is_empty()
-                    {
+                    // Apply ORDER BY if present, where the join orders its
+                    // rows. An ORDER BY expression the join-local evaluator
+                    // cannot resolve (SELECT aliases, positions) also defers
+                    // ordering to the standard path. Rows the join kept as
+                    // it made them are ordered already, LIMIT and OFFSET applied
+                    let mut order_limit_applied = joined_top;
+                    if joined_top {
+                        OrderLimitPath::JoinIndexSort.taken();
+                    }
+                    if !joined_top && Self::join_sorts_rows(stmt, classification) {
                         // Compute sort keys and indices; compile and
                         // evaluation errors both defer to the standard path
-                        let compile = || -> Result<BuiltPrograms> {
-                            let compile_ctx = CompileContext::new(&all_columns, global_registry());
-                            stmt.order_by
-                                .iter()
-                                .map(|ob| {
-                                    ExprCompiler::new(&compile_ctx)
-                                        .compile(&ob.expression)
-                                        .map(CompactArc::new)
-                                        .map_err(|e| {
-                                            Error::internal(format!("Compile error: {}", e))
-                                        })
-                                })
-                                .collect()
-                        };
                         let counts = row_counts(stmt, ctx)?;
                         let offset = counts.offset;
                         let limit = counts.limit.unwrap_or(usize::MAX);
@@ -5449,20 +5492,8 @@ impl Executor {
                             Some(indices)
                         };
                         ctx.charge(DeadlineSite::Sort, final_rows.len())?;
-                        let ordered = match &prepared {
-                            Some(prepared) => prepared.programs(
-                                |held| {
-                                    matches!(held, JoinProgramKey::OrderKeys { columns }
-                                        if *columns == all_columns)
-                                },
-                                || JoinProgramKey::OrderKeys {
-                                    columns: all_columns.clone(),
-                                },
-                                compile,
-                                order_of,
-                            ),
-                            None => compile().map(|programs| order_of(&programs)),
-                        };
+                        let ordered =
+                            Self::join_order_programs(prepared, stmt, &all_columns, order_of);
                         // A sort runs to its end; a deadline it outlasted fails it after
                         ctx.check_deadline()?;
                         if let Ok(Some(indices)) = ordered {
@@ -8097,6 +8128,184 @@ impl Executor {
             }
         }
         join_op.close()
+    }
+
+    /// Whether a join orders its rows itself: an ORDER BY, without an
+    /// aggregate or window function, which order after aggregating and so
+    /// see the untruncated rows, without DISTINCT, which merges rows before
+    /// the LIMIT counts them, and without a key reading the output (an
+    /// ordinal, or a name bound to an alias's column), which only the
+    /// standard path holds
+    fn join_sorts_rows(stmt: &SelectStatement, classification: &QueryClassification) -> bool {
+        let reads_output = stmt.order_by.iter().any(|ob| {
+            matches!(
+                bind_order_key(&ob.expression, stmt),
+                OrderKey::Ordinal(_) | OrderKey::Item(_)
+            )
+        });
+        !classification.has_aggregation
+            && !classification.has_window_functions
+            && !reads_output
+            && !stmt.distinct
+            && stmt.distinct_on.is_empty()
+            && !stmt.order_by.is_empty()
+    }
+
+    /// What `read` makes of the programs of `stmt`'s ORDER BY keys over the
+    /// joined rows' `columns`, held by the `prepared` join when there is one;
+    /// Err when a key does not compile
+    fn join_order_programs<R>(
+        prepared: Option<&PreparedJoin>,
+        stmt: &SelectStatement,
+        columns: &[String],
+        read: impl FnOnce(&[SharedProgram]) -> R,
+    ) -> Result<R> {
+        let compile = || -> Result<BuiltPrograms> {
+            let compile_ctx = CompileContext::new(columns, global_registry());
+            stmt.order_by
+                .iter()
+                .map(|ob| {
+                    ExprCompiler::new(&compile_ctx)
+                        .compile(&ob.expression)
+                        .map(CompactArc::new)
+                        .map_err(|e| Error::internal(format!("Compile error: {}", e)))
+                })
+                .collect()
+        };
+        match prepared {
+            Some(prepared) => prepared.programs(
+                |held| matches!(held, JoinProgramKey::OrderKeys { columns: held } if held == columns),
+                || JoinProgramKey::OrderKeys {
+                    columns: columns.to_vec(),
+                },
+                compile,
+                read,
+            ),
+            None => compile().map(|programs| read(&programs)),
+        }
+    }
+
+    /// The LIMIT and OFFSET under which a join keeps only the rows its
+    /// top-N holds as it makes them, from the joined rows' `columns`. A LIMIT
+    /// bounds them; with an OFFSET alone every row would be kept. The rows
+    /// it lets go are gone, so a key that fails cannot hand them to the
+    /// standard path as a sort over every row does; there the SELECT list
+    /// and keys run row by row after every row's conditions. A failing key
+    /// is the statement's error only where nothing else can fail first: no
+    /// SELECT item, no name of an item or key that no joined column answers,
+    /// no condition on the joined rows (`conditioned` tells), so a key that
+    /// may fail beside them, or that draws per call, leaves the rows to that
+    /// sort
+    fn join_top_bounds(
+        stmt: &SelectStatement,
+        classification: &QueryClassification,
+        ctx: &ExecutionContext,
+        columns: &[String],
+        conditioned: bool,
+    ) -> Option<(usize, usize)> {
+        if !Self::join_sorts_rows(stmt, classification) {
+            return None;
+        }
+        // An error here is the standard path's, after the rows
+        let counts = row_counts(stmt, ctx).ok()?;
+        let limit = counts.limit?;
+        let bounds = (limit, counts.offset);
+        let keys = || stmt.order_by.iter().map(|ob| &ob.expression);
+        if keys().all(cannot_fail_value) {
+            return Some(bounds);
+        }
+        if conditioned || !stmt.columns.iter().all(cannot_fail_value) {
+            return None;
+        }
+        // A key drawing per call is drawn again by the sort over every row
+        // after its error, which may then give rows
+        let registry = global_registry();
+        if keys().any(|key| expression_volatility(key, registry) == Volatility::PerCall) {
+            return None;
+        }
+        let names = CompileContext::new(columns, registry);
+        let mut every = stmt.columns.iter().chain(keys());
+        every
+            .all(|expr| names_bound(&names, expr))
+            .then_some(bounds)
+    }
+
+    /// The rows of the opened join `next` writes that the statement's top-N
+    /// keeps past `offset`, at most `limit`, by the keys `programs` compute
+    /// in the order of `order_by`, each row first asked `cross`; a row the
+    /// top-N lets go lends its storage to the next row. A key's error is the
+    /// statement's
+    #[allow(clippy::too_many_arguments)]
+    fn top_joined_rows(
+        mut next: impl FnMut(&mut Row) -> Result<bool>,
+        mut cross: Option<&mut JoinedWhere<'_, '_>>,
+        blocks: Option<&dyn SubqueryExecutor>,
+        programs: &[SharedProgram],
+        order_by: &[OrderByExpression],
+        (limit, offset): (usize, usize),
+        ctx: &ExecutionContext,
+    ) -> Result<RowVec> {
+        let order: Vec<(Option<usize>, bool, Option<bool>)> = (order_by.iter().enumerate())
+            .map(|(at, ob)| (Some(at), ob.ascending, ob.nulls_first))
+            .collect();
+        let compare = move |a: &Row, b: &Row| Self::compare_rows_with_indices(a, b, &order);
+        let mut top = super::result::TopN::new(compare, limit, offset);
+        // The rows kept, each with its place among the joined rows, in the
+        // slot its keys name after them; a slot let go is taken again
+        let mut held: Vec<(i64, Row)> = Vec::new();
+        let mut free: Vec<usize> = Vec::new();
+        let slot_of = |keyed: &Row| match keyed.get(programs.len()) {
+            Some(Value::Integer(slot)) => *slot as usize,
+            _ => usize::MAX,
+        };
+        let mut vm = ExprVM::new();
+        let mut row = Row::new();
+        let mut spare: Vec<Value> = Vec::new();
+        let mut joined = 0usize;
+        while next(&mut row)? {
+            let place = joined as i64;
+            joined += 1;
+            if let Some(filter) = cross.as_deref_mut()
+                && !filter.matches(&row, blocks)?
+            {
+                continue;
+            }
+            let mut keys = std::mem::take(&mut spare);
+            keys.clear();
+            let exec = super::aggregation::slot_context(&row, ctx);
+            for program in programs {
+                // A deadline the keys outlasted comes before their error, as
+                // after a sort over every row
+                let key = vm.execute(program, &exec);
+                keys.push(key.map_err(|e| ctx.check_deadline().err().unwrap_or(e))?);
+            }
+            let slot = free.last().copied().unwrap_or(held.len());
+            keys.push(Value::Integer(slot as i64));
+            let keyed = Row::from_values(keys);
+            if !top.admits(&keyed) {
+                spare = keyed.into_values();
+                continue;
+            }
+            match free.pop() {
+                Some(slot) => {
+                    held[slot].0 = place;
+                    std::mem::swap(&mut held[slot].1, &mut row);
+                }
+                None => held.push((place, std::mem::take(&mut row))),
+            }
+            if let Some(dropped) = top.push(keyed) {
+                free.push(slot_of(&dropped));
+                spare = dropped.into_values();
+            }
+        }
+        ctx.charge(DeadlineSite::Sort, joined)?;
+        let mut rows = RowVec::new();
+        for keyed in top.into_rows() {
+            if let Some((place, row)) = held.get_mut(slot_of(&keyed)) {
+                rows.push((*place, std::mem::take(row)));
+            }
+        }
+        Ok(rows)
     }
 
     /// The first `cap` rows of `result`, shared as they are when it holds no

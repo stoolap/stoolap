@@ -1,0 +1,42 @@
+5	7ec80626fef406e1	memory: SELECT * FROM t JOIN u USING (id) ORDER BY u.x DESC, id LIMIT 4
+1	bb04d52f58078d02	memory: SELECT t.id, CAST(CASE WHEN t.id = 4 THEN 'item' ELSE '1' END AS INTEGER) AS q FROM t JOIN u ON u.id = t.a ORDER BY CAST(CASE WHEN t.id = 184 THEN 'late' ELSE '1' END AS INTEGER), t.id LIMIT 3
+1	bb04d52f58078d02	memory: SELECT t.id, CAST(CASE WHEN t.id = 4 THEN 'item' ELSE '1' END AS INTEGER) AS q FROM t JOIN u ON u.id = t.a ORDER BY t.id LIMIT 5
+4	6d75e80074327e58	memory: SELECT t.id, CAST(CASE WHEN t.id = 4 THEN 'item' ELSE '1' END AS INTEGER) AS q FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT 3
+5	9b7a4fe53b75e66c	memory: SELECT t.id, t.b, u.x FROM t NATURAL JOIN u ORDER BY t.b, t.id DESC LIMIT 4
+5	432644defdb5cf67	memory: SELECT t.id, u.x + 0 AS y FROM t JOIN u ON u.id = t.a ORDER BY u.x + 0, t.id LIMIT 4 OFFSET 2
+1	eedb05b2f6445130	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a AND CAST(CASE WHEN t.id = 184 THEN 'on' ELSE '1' END AS INTEGER) + u.x > 0 ORDER BY CAST(CASE WHEN t.id = 4 THEN 'early' ELSE '1' END AS INTEGER), t.id LIMIT 3
+6	d73a9825d6dea0a1	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a AND t.b < u.x ORDER BY u.x, t.id LIMIT 5
+1	2f22ed791ba4297b	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY CAST(CASE WHEN t.id = 184 THEN 'late' ELSE '1' END AS INTEGER), t.id LIMIT 3
+1	9cb6b398cb195c34	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY CAST(CASE WHEN t.id = 4 THEN 'early' ELSE '1' END AS INTEGER), t.id LIMIT 3
+4	0e60e062ab76041b	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT $1 [3]
+9	3348ebf883eb0f8f	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT $1 [8]
+6	84949798fe559c89	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT 5
+8	2e90f44d61a7592f	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x LIMIT 7 OFFSET 3
+1	6abbf4d18cd1f942	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x, t.id LIMIT 0
+8	0a4202bbd74e81c7	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x, t.id OFFSET 150
+1	f0b3060a5cca73d4	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a WHERE CAST(CASE WHEN t.id = 184 THEN 'where' ELSE '1' END AS INTEGER) + u.x > 0 ORDER BY CAST(CASE WHEN t.id = 4 THEN 'early' ELSE '1' END AS INTEGER), t.id LIMIT 3
+6	1454b6381a0a9c5e	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a WHERE t.b + u.x > (SELECT MIN(x) FROM u) ORDER BY u.x, t.id LIMIT 5
+12	931fa17a9150090f	memory: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a WHERE t.id < 12 ORDER BY u.x, t.id LIMIT 50
+7	dc2de02190b97782	memory: SELECT t.id, u.x FROM t LEFT JOIN u ON u.id = t.a ORDER BY u.x NULLS FIRST, t.id LIMIT 6
+6	5086ebb286d91ffe	memory: SELECT u.id, t.id, u.x FROM u JOIN t ON t.id = u.k ORDER BY u.x, u.id LIMIT 5
+5	f9469d09c7d5f4ba	sealed: SELECT * FROM t JOIN u USING (id) ORDER BY u.x DESC, id LIMIT 4
+1	bb04d52f58078d02	sealed: SELECT t.id, CAST(CASE WHEN t.id = 4 THEN 'item' ELSE '1' END AS INTEGER) AS q FROM t JOIN u ON u.id = t.a ORDER BY CAST(CASE WHEN t.id = 184 THEN 'late' ELSE '1' END AS INTEGER), t.id LIMIT 3
+1	bb04d52f58078d02	sealed: SELECT t.id, CAST(CASE WHEN t.id = 4 THEN 'item' ELSE '1' END AS INTEGER) AS q FROM t JOIN u ON u.id = t.a ORDER BY t.id LIMIT 5
+4	d9c58d7a49ea4979	sealed: SELECT t.id, CAST(CASE WHEN t.id = 4 THEN 'item' ELSE '1' END AS INTEGER) AS q FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT 3
+5	9f30c2f6e1b1feff	sealed: SELECT t.id, t.b, u.x FROM t NATURAL JOIN u ORDER BY t.b, t.id DESC LIMIT 4
+5	cc7c02d8a2949071	sealed: SELECT t.id, u.x + 0 AS y FROM t JOIN u ON u.id = t.a ORDER BY u.x + 0, t.id LIMIT 4 OFFSET 2
+1	eedb05b2f6445130	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a AND CAST(CASE WHEN t.id = 184 THEN 'on' ELSE '1' END AS INTEGER) + u.x > 0 ORDER BY CAST(CASE WHEN t.id = 4 THEN 'early' ELSE '1' END AS INTEGER), t.id LIMIT 3
+6	2c116d9077a59e0f	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a AND t.b < u.x ORDER BY u.x, t.id LIMIT 5
+1	2f22ed791ba4297b	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY CAST(CASE WHEN t.id = 184 THEN 'late' ELSE '1' END AS INTEGER), t.id LIMIT 3
+1	9cb6b398cb195c34	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY CAST(CASE WHEN t.id = 4 THEN 'early' ELSE '1' END AS INTEGER), t.id LIMIT 3
+4	dab9f90ac1aa1979	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT $1 [3]
+9	135a6ee11f6d847c	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT $1 [8]
+6	9276db9e198722cb	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x DESC, t.id LIMIT 5
+8	c0f2c912383af461	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x LIMIT 7 OFFSET 3
+1	6abbf4d18cd1f942	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x, t.id LIMIT 0
+21	4c13ff0732e6b0e2	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x, t.id OFFSET 150
+1	f0b3060a5cca73d4	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a WHERE CAST(CASE WHEN t.id = 184 THEN 'where' ELSE '1' END AS INTEGER) + u.x > 0 ORDER BY CAST(CASE WHEN t.id = 4 THEN 'early' ELSE '1' END AS INTEGER), t.id LIMIT 3
+6	146ffefc0c222887	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a WHERE t.b + u.x > (SELECT MIN(x) FROM u) ORDER BY u.x, t.id LIMIT 5
+11	14b1ba4844c95894	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a WHERE t.id < 12 ORDER BY u.x, t.id LIMIT 50
+7	d96a9a4e4fe712d4	sealed: SELECT t.id, u.x FROM t LEFT JOIN u ON u.id = t.a ORDER BY u.x NULLS FIRST, t.id LIMIT 6
+6	6b1d7a0379dd70e9	sealed: SELECT u.id, t.id, u.x FROM u JOIN t ON t.id = u.k ORDER BY u.x, u.id LIMIT 5

@@ -1050,6 +1050,50 @@ fn combine_rows(
     }
 }
 
+/// [`combine_rows`] written into `out`, whose storage it keeps
+#[inline]
+fn combine_into(
+    projection: &Option<JoinProjection>,
+    outer_on_right: bool,
+    outer: &Row,
+    inner: &Row,
+    out: &mut Row,
+) {
+    out.clear();
+    let values = out.values_mut();
+    match projection {
+        Some(proj) => {
+            // Fused projection: only the columns needed, in SELECT order
+            let outer_slice = outer.as_slice();
+            let inner_slice = inner.as_slice();
+
+            values.reserve(proj.columns.len());
+            for col_source in &proj.columns {
+                match col_source {
+                    ColumnSource::Outer(idx) => {
+                        // SAFETY: indices validated at planning time against outer table schema.
+                        values.push(unsafe { outer_slice.get_unchecked(*idx) }.clone());
+                    }
+                    ColumnSource::Inner(idx) => {
+                        // SAFETY: indices validated at planning time against inner table schema.
+                        values.push(unsafe { inner_slice.get_unchecked(*idx) }.clone());
+                    }
+                }
+            }
+        }
+        None => {
+            let (left, right) = if outer_on_right {
+                (inner, outer)
+            } else {
+                (outer, inner)
+            };
+            values.reserve(left.len() + right.len());
+            values.extend_clone(left.as_slice());
+            values.extend_clone(right.as_slice());
+        }
+    }
+}
+
 /// Batch Index Nested Loop Join Operator.
 ///
 /// Optimized for queries without LIMIT. Instead of looking up one row at a time,
@@ -1204,6 +1248,32 @@ impl<'a> BatchIndexNestedLoopJoinOperator<'a> {
     /// The next joined row of the opened join; None once every row was made
     #[inline]
     pub(crate) fn next_joined(&mut self) -> Result<Option<Row>> {
+        self.joined_with(combine_rows)
+    }
+
+    /// Whether a condition beyond the key asks each pair, which may fail
+    pub(crate) fn filters_pairs(&self) -> bool {
+        self.residual_filter.is_some()
+    }
+
+    /// Into `out`, whose storage it keeps, the next joined row of the
+    /// opened join; false once every row was made
+    #[inline]
+    pub(crate) fn next_joined_into(&mut self, out: &mut Row) -> Result<bool> {
+        let made = self.joined_with(|projection, outer_on_right, outer, inner| {
+            combine_into(projection, outer_on_right, outer, inner, out)
+        })?;
+        Ok(made.is_some())
+    }
+
+    /// What `make` makes of the next joined pair of the opened join, from
+    /// its projection, whether the outer side is the right one, and the
+    /// outer and inner rows; None once every row was made
+    #[inline]
+    fn joined_with<T>(
+        &mut self,
+        make: impl FnOnce(&Option<JoinProjection>, bool, &Row, &Row) -> T,
+    ) -> Result<Option<T>> {
         if !self.opened {
             return Err(crate::core::Error::internal(
                 "BatchIndexNestedLoopJoinOperator::next called before open",
@@ -1272,7 +1342,7 @@ impl<'a> BatchIndexNestedLoopJoinOperator<'a> {
                 f.matched[outer_idx] = true;
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::join_part_held(1);
-                return Ok(Some(combine_rows(
+                return Ok(Some(make(
                     projection,
                     *outer_on_right,
                     outer_row,
@@ -1288,8 +1358,12 @@ impl<'a> BatchIndexNestedLoopJoinOperator<'a> {
                 deadline.charge(DeadlineSite::IndexProbe, 1)?;
                 f.alone_at += 1;
                 if !f.matched[f.alone_at - 1] {
-                    let row = combine_rows(projection, *outer_on_right, outer_row, null_inner);
-                    return Ok(Some(row));
+                    return Ok(Some(make(
+                        projection,
+                        *outer_on_right,
+                        outer_row,
+                        null_inner,
+                    )));
                 }
             }
         }
