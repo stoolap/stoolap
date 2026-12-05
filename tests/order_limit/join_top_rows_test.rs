@@ -344,3 +344,40 @@ fn a_key_drawing_per_call_is_drawn_again_after_its_error() {
         assert_eq!(run(&db, &sql, None), answer, "{sql}");
     }
 }
+
+/// A key naming bare the merged column of a joined side's RIGHT or FULL
+/// JOIN USING reads the merged value, not the left side's NULL: the rows
+/// are in the merged order, and a key failing only on the left side's NULL
+/// fails neither the whole sort nor the top rows
+#[test]
+fn a_key_names_a_joined_sides_merged_column() {
+    let db = Database::open("memory://join_top_rows_side_merge").unwrap();
+    for sql in [
+        "CREATE TABLE a (k INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE TABLE b (k INTEGER PRIMARY KEY, y INTEGER)",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, z INTEGER)",
+        "INSERT INTO a VALUES (2, 0)",
+        "INSERT INTO b VALUES (1, 1), (2, 1)",
+        "INSERT INTO c VALUES (1, 7)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let row = |k: i64| format!("[Some(Integer({k}))]");
+    for join in ["RIGHT", "FULL"] {
+        // Row b.k = 1 has no a row: its merged k is 1, a.k is NULL
+        let from = format!("FROM a {join} JOIN b USING (k) JOIN c ON c.id = b.y");
+        let ordered = format!("SELECT b.k {from} ORDER BY k + 0 DESC NULLS FIRST");
+        let failing = format!(
+            "SELECT b.k {from} ORDER BY CAST(COALESCE(CAST(k AS TEXT), 'bad') AS INTEGER) DESC"
+        );
+        for (sql, rows) in [
+            (ordered.clone(), vec![row(2), row(1)]),
+            (ordered + " LIMIT 1", vec![row(2)]),
+            (failing.clone(), vec![row(2), row(1)]),
+            (failing + " LIMIT 1", vec![row(2)]),
+        ] {
+            let answer = Ok([vec!["k".to_string()], rows].concat());
+            assert_eq!(run(&db, &sql, None), answer, "{sql}");
+        }
+    }
+}

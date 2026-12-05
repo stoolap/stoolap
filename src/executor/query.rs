@@ -5145,6 +5145,13 @@ impl Executor {
                     let mut result_rows = RowVec::new();
                     // Whether the join kept the rows its ORDER BY's top-N holds
                     let mut joined_top = false;
+                    // A joined side's merged column that reads other than its
+                    // left column, a RIGHT or FULL join's, is named bare only
+                    // after the rows, so the keys are left to the standard
+                    // path's sort
+                    let sides_merge = (blocks.as_deref()).is_some_and(|held| {
+                        (held.side_merges()).any(|(left, ..)| held.side_merged_at(left) != left)
+                    });
                     // A primary key join without a limit fetches its rows in one
                     // batch; an index lookup streams, which costs less than the
                     // batch's key maps for it
@@ -5373,7 +5380,8 @@ impl Executor {
                             ctx,
                             &all_columns,
                             conditioned,
-                        );
+                        )
+                        .filter(|_| !sides_merge);
                         let top = bounds.and_then(|bounds| {
                             let mut keep = |programs: &[SharedProgram]| -> Result<RowVec> {
                                 op.open()?;
@@ -5425,7 +5433,7 @@ impl Executor {
                     if joined_top {
                         OrderLimitPath::JoinIndexSort.taken();
                     }
-                    if !joined_top && Self::join_sorts_rows(stmt, classification) {
+                    if !joined_top && !sides_merge && Self::join_sorts_rows(stmt, classification) {
                         // Compute sort keys and indices; compile and
                         // evaluation errors both defer to the standard path
                         let counts = row_counts(stmt, ctx)?;
