@@ -60,6 +60,32 @@ fn rows_published_before_a_rollback_stay_hidden() {
     );
 }
 
+/// The rolled back row's keys are free again: its primary key, and a key
+/// of a unique index
+#[test]
+fn rows_published_before_a_rollback_leave_their_keys_free() {
+    let db = table("memory://txn_status_published_rollback_keys");
+    db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let local = TransactionVersionStore::new(Arc::clone(&store), txn.id());
+    let mut handle = MVCCTable::new(txn.id(), store, local);
+    handle
+        .insert(Row::from(vec![Value::Integer(1), Value::Integer(7)]))
+        .unwrap();
+    handle
+        .txn_versions()
+        .unwrap()
+        .write_store()
+        .commit()
+        .unwrap();
+    drop(handle);
+    txn.rollback().unwrap();
+    db.execute("INSERT INTO t VALUES (1, 9)", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (2, 7)", ()).unwrap();
+    assert_eq!(rows(&db), 2);
+}
+
 #[test]
 fn a_store_held_past_its_rollback_cannot_publish() {
     let db = table("memory://txn_status_publish_after_rollback");
@@ -215,23 +241,32 @@ fn a_late_publication_cannot_take_the_slot_of_the_transaction_that_reused_it() {
 
 #[test]
 fn a_key_a_rolled_back_transaction_inserted_and_deleted_is_free_for_the_next_insert() {
-    let db = table("memory://txn_status_rolled_back_key");
-    let mut txn = db.engine().begin_transaction().unwrap();
-    let store = db.engine().get_version_store("t").unwrap();
-    let local = TransactionVersionStore::new(Arc::clone(&store), txn.id());
-    let mut handle = MVCCTable::new(txn.id(), store, local);
-    handle
-        .insert(Row::from(vec![Value::Integer(1), Value::Integer(7)]))
-        .unwrap();
-    handle.delete_by_row_ids(&[1]).unwrap();
-    handle
-        .txn_versions()
-        .unwrap()
-        .write_store()
-        .commit()
-        .unwrap();
-    drop(handle);
-    txn.rollback().unwrap();
-    db.execute("INSERT INTO t VALUES (1, 9)", ()).unwrap();
-    assert_eq!(rows(&db), 1);
+    // One row commits through the single-row path, two through the batch one
+    for (n, ids) in [[1].as_slice(), &[1, 2]].into_iter().enumerate() {
+        let db = table(&format!("memory://txn_status_rolled_back_key_{n}"));
+        db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let store = db.engine().get_version_store("t").unwrap();
+        let local = TransactionVersionStore::new(Arc::clone(&store), txn.id());
+        let mut handle = MVCCTable::new(txn.id(), store, local);
+        for &id in ids {
+            handle
+                .insert(Row::from(vec![Value::Integer(id), Value::Integer(id + 6)]))
+                .unwrap();
+        }
+        handle.delete_by_row_ids(ids).unwrap();
+        handle
+            .txn_versions()
+            .unwrap()
+            .write_store()
+            .commit()
+            .unwrap();
+        drop(handle);
+        txn.rollback().unwrap();
+        for &id in ids {
+            db.execute("INSERT INTO t VALUES ($1, $2)", (id, id + 6))
+                .unwrap();
+        }
+        assert_eq!(rows(&db), ids.len());
+    }
 }

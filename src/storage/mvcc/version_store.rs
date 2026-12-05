@@ -10390,6 +10390,9 @@ impl TransactionVersionStore {
             (0..num_indexes).map(|_| Vec::new()).collect();
         let mut remove_batches: Vec<Vec<(i64, Vec<crate::core::Value>)>> =
             (0..num_indexes).map(|_| Vec::new()).collect();
+        // The removals of keys the index never held, by index position: an
+        // undo puts back only what the commit took out
+        let mut unheld: Vec<(usize, i64)> = Vec::new();
         let mut membership = false;
 
         // Collect index updates for each row
@@ -10476,6 +10479,11 @@ impl TransactionVersionStore {
                     // DELETE: collect values to remove from index
                     // Use old_row if available, otherwise fall back to new_row
                     let source_row = old_row.unwrap_or(new_row);
+                    // A hot index held no key of a row with no version before
+                    // this transaction: one it wrote, or a volume's
+                    if old_row.is_none() && !kept_sealed {
+                        unheld.push((idx, row_id));
+                    }
                     let values_to_remove: Vec<crate::core::Value> = column_ids
                         .iter()
                         .map(|&col_id| {
@@ -10535,6 +10543,25 @@ impl TransactionVersionStore {
         }
         let removed_at = |idx: usize| -> &[(i64, Vec<crate::core::Value>)] {
             remove_batches[idx].as_deref().map_or(&[], Vec::as_slice)
+        };
+        // What an undo puts back in each index, when it is not all the
+        // removals: those but the unheld
+        let held_removed: Option<SmallVec<[Option<RemoveList>; 4]>> =
+            (!unheld.is_empty()).then(|| {
+                let unheld: ahash::AHashSet<(usize, i64)> = unheld.into_iter().collect();
+                (remove_batches.iter().enumerate())
+                    .map(|(idx, list)| {
+                        let kept: Vec<_> = (list.as_deref()?.iter())
+                            .filter(|(row_id, _)| !unheld.contains(&(idx, *row_id)))
+                            .cloned()
+                            .collect();
+                        (!kept.is_empty()).then(|| Arc::new(kept))
+                    })
+                    .collect()
+            });
+        let undo_removed = held_removed.as_ref().unwrap_or(&remove_batches);
+        let undone_at = |idx: usize| -> &[(i64, Vec<crate::core::Value>)] {
+            undo_removed[idx].as_deref().map_or(&[], Vec::as_slice)
         };
 
         // PHASE 1: Pre-validate ALL unique indexes before modifying ANY index
@@ -10667,7 +10694,7 @@ impl TransactionVersionStore {
                     // 2. Re-add removals we made to earlier indexes
                     for &rollback_idx in &completed_removals {
                         let rollback_batch: Vec<(i64, &[crate::core::Value])> =
-                            removed_at(rollback_idx)
+                            undone_at(rollback_idx)
                                 .iter()
                                 .map(|(row_id, values)| (*row_id, values.as_slice()))
                                 .collect();
@@ -10689,7 +10716,7 @@ impl TransactionVersionStore {
             undo.push(IndexUndo::Batch {
                 index: Arc::clone(index),
                 added: std::mem::take(&mut add_batches[idx]),
-                removed: remove_batches[idx].clone(),
+                removed: undo_removed[idx].clone(),
             });
         }
 
@@ -10843,7 +10870,11 @@ impl TransactionVersionStore {
                     })
                     .collect();
                 let _ = index.remove(&values_to_remove, row_id, row_id);
-                completed_ops.push((idx, false, values_to_remove));
+                // A hot index held no key of a row with no version before
+                // this transaction: an undo puts back only what it took out
+                if old_row.is_some() || kept_sealed {
+                    completed_ops.push((idx, false, values_to_remove));
+                }
             } else {
                 // INSERT: add values to index
                 let new_values: SmallVec<[Value; 2]> = column_ids
@@ -11079,8 +11110,17 @@ impl TransactionVersionStore {
     fn let_go(&mut self) {
         self.stop_inserting();
         *self.local_indexes.get_mut() = None;
-        // A store dropped with its commit's records still held lets them
-        // go; a commit that became visible let them go already
+        // A store that published outside its transaction's commit and goes
+        // before that transaction committed takes its publication back: no
+        // commit holds its records to undo it later. A commit that became
+        // visible let them go already
+        let published = !self.applied.get_mut().is_empty();
+        if published
+            && (self.parent_store.visibility_checker.as_ref())
+                .is_some_and(|checker| checker.writer_state(self.txn_id) != WriterState::Ended)
+        {
+            self.undo_publication();
+        }
         drop(std::mem::take(self.applied.get_mut()));
         if let Some(removals) = self.removals.get_mut().take() {
             self.parent_store.end_removals(&removals);
