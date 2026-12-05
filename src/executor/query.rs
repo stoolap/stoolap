@@ -8180,8 +8180,9 @@ impl Executor {
         columns: &[String],
         read: impl FnOnce(&[SharedProgram]) -> R,
     ) -> Result<R> {
-        // No programs when the names alone refuse the keys, which the same
-        // plan and columns decide again on every run
+        // No programs when the keys do not compile here, which the same plan
+        // and columns decide again on every run; a function not found yet
+        // is the one refusal a later run may not repeat
         let compile = || -> Result<Option<BuiltPrograms>> {
             let registry = global_registry();
             let scoped = held.filter(|held| held.sides_merge());
@@ -8207,11 +8208,11 @@ impl Executor {
                     .compile(key.as_ref().unwrap_or(&ob.expression))
                 {
                     Ok(program) => programs.push(CompactArc::new(program)),
-                    Err(CompileError::ColumnNotFound(_) | CompileError::Ambiguous(_)) => {
-                        return Ok(None)
-                    }
                     // A function registered later may compile on the next run
-                    Err(e) => return Err(Error::internal(format!("Compile error: {}", e))),
+                    Err(e @ CompileError::FunctionNotFound(_)) => {
+                        return Err(Error::internal(format!("Compile error: {}", e)))
+                    }
+                    Err(_) => return Ok(None),
                 }
             }
             Ok(Some(programs))
