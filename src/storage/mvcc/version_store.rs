@@ -8800,18 +8800,24 @@ pub struct TxnTableStore {
     /// The layout the transaction's rows are written under, or `NO_ROWS`
     rows: AtomicU64,
     parent: u64,
+    /// The parent's unique index generation before any write was checked
+    unique_at: u64,
 }
 
 impl TxnTableStore {
     pub fn new(store: TransactionVersionStore) -> Self {
-        Self::admitted_at(store, 0)
+        let unique_at = store.parent_store.unique_generation();
+        Self::admitted_at(store, (0, unique_at))
     }
 
     /// A store whose first handle reads under `layout`, admitted before any
-    /// other handle of the transaction can reach the store
-    pub fn admitted_at(store: TransactionVersionStore, layout: u64) -> Self {
+    /// other handle of the transaction can reach the store, opened when the
+    /// parent's unique index generation was `unique_at`: read before the
+    /// store is made, as reading the store's parent first copies the store
+    pub fn admitted_at(store: TransactionVersionStore, (layout, unique_at): (u64, u64)) -> Self {
         Self {
             parent: store.parent_store.store_id,
+            unique_at,
             rows: AtomicU64::new(store.layout_bound().unwrap_or(NO_ROWS)),
             store: RwLock::new(store),
             newest: AtomicU64::new(layout),
@@ -8826,6 +8832,12 @@ impl TxnTableStore {
     /// Whether the store was opened over `store`
     pub(crate) fn is_over(&self, store: &VersionStore) -> bool {
         self.parent == store.store_id
+    }
+
+    /// Whether `store`'s indexes changed since this store was opened, so a
+    /// unique index the writes were not checked against may stand
+    pub(crate) fn indexes_moved(&self, store: &VersionStore) -> bool {
+        store.unique_generation() != self.unique_at
     }
 
     /// Admits a handle that reads `store` under `layout`: the transaction's

@@ -2516,9 +2516,44 @@ impl SegmentedTable {
         &self.segment_mgr
     }
 
-    /// Validate that cold segment data has no duplicate values for a unique index.
-    /// Called before CREATE UNIQUE INDEX to prevent certifying already-invalid data.
-    fn validate_cold_unique(&self, index_name: &str, columns: &[&str]) -> Result<()> {
+    /// Makes the unique index `name` with `create`, then judges the sealed
+    /// rows against each other and against the hot rows the index holds;
+    /// the index is dropped when they conflict. It stands before they are
+    /// judged: a commit that checked its writes without it has published
+    /// once the seal fence is free, and a later one rechecks the volumes.
+    /// No seal moves rows while they are judged
+    fn create_unique_judged(
+        &self,
+        name: &str,
+        columns: &[&str],
+        create: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        create()?;
+        let fence = parking_lot::RwLockWriteGuard::downgrade(self.segment_mgr.acquire_seal_write());
+        // A vector index takes the sealed rows in, judged as they enter
+        let judged = match self.hot.get_index(name) {
+            Some(index)
+                if index.index_type() != IndexType::Hnsw && self.segment_mgr.has_segments() =>
+            {
+                self.validate_cold_unique(name, columns, &*index)
+            }
+            _ => Ok(()),
+        };
+        drop(fence);
+        if judged.is_err() {
+            let _ = self.hot.drop_index(name);
+        }
+        judged
+    }
+
+    /// Validate that cold segment data has no duplicate values for a unique
+    /// index, and holds none `hot`, the index's hot rows, holds
+    fn validate_cold_unique(
+        &self,
+        index_name: &str,
+        columns: &[&str],
+        hot: &dyn Index,
+    ) -> Result<()> {
         let schema = self.hot.schema();
         let col_indices: Vec<usize> = columns
             .iter()
@@ -2594,7 +2629,11 @@ impl SegmentedTable {
                 if values.iter().any(|v| v.is_null()) {
                     continue;
                 }
-                if let Some(&existing_rid) = seen_values.get(&values) {
+                // The index holds a commit's rows once it published them, even
+                // before the commit is decided; a hot row is never the sealed
+                // row it shadows, as those are skipped above
+                let in_hot = hot.get_row_ids_equal(&values).first().copied();
+                if let Some(existing_rid) = in_hot.or_else(|| seen_values.get(&values).copied()) {
                     return Err(crate::core::Error::UniqueConstraint {
                         index: index_name.to_string(),
                         column: columns.join(", "),
@@ -8665,11 +8704,12 @@ impl Table for SegmentedTable {
 
     fn create_index(&self, name: &str, columns: &[&str], is_unique: bool) -> Result<()> {
         self.segment_mgr.check_writable()?;
-        // For unique indexes, validate cold data has no duplicates first.
-        if is_unique && self.segment_mgr.has_segments() {
-            self.validate_cold_unique(name, columns)?;
+        let create = || self.hot.create_index(name, columns, is_unique);
+        if is_unique {
+            self.create_unique_judged(name, columns, create)?;
+        } else {
+            create()?;
         }
-        self.hot.create_index(name, columns, is_unique)?;
         self.populate_if_hnsw(name, columns)
     }
 
@@ -8692,14 +8732,15 @@ impl Table for SegmentedTable {
         beside: Option<&str>,
     ) -> Result<()> {
         self.segment_mgr.check_writable()?;
-        // For unique indexes (non-HNSW), validate cold data has no duplicates first.
-        // HNSW unique validation happens during populate_index_from_cold via index.add().
-        if is_unique && index_type != Some(IndexType::Hnsw) && self.segment_mgr.has_segments() {
-            self.validate_cold_unique(name, columns)?;
+        let create = || {
+            self.hot
+                .create_index_beside(name, columns, is_unique, index_type, beside)
+        };
+        if is_unique {
+            self.create_unique_judged(name, columns, create)?;
+        } else {
+            create()?;
         }
-
-        self.hot
-            .create_index_beside(name, columns, is_unique, index_type, beside)?;
         self.populate_if_hnsw(name, columns)
     }
 
@@ -8750,11 +8791,19 @@ impl Table for SegmentedTable {
         custom_name: Option<&str>,
     ) -> Result<()> {
         self.segment_mgr.check_writable()?;
-        if is_unique && self.segment_mgr.has_segments() {
-            self.validate_cold_unique(custom_name.unwrap_or(column_name), &[column_name])?;
+        let create = || {
+            self.hot
+                .create_btree_index(column_name, is_unique, custom_name)
+        };
+        if !is_unique {
+            return create();
         }
-        self.hot
-            .create_btree_index(column_name, is_unique, custom_name)
+        // The name the hot store gives it
+        let name = custom_name.map_or_else(
+            || format!("idx_{}_{}_btree", self.hot.name(), column_name),
+            str::to_string,
+        );
+        self.create_unique_judged(&name, &[column_name], create)
     }
 
     fn has_index_on_column(&self, column_name: &str) -> bool {

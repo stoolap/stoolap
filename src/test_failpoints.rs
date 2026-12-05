@@ -3619,6 +3619,7 @@ thread_local! {
     static BLOCK_STORE_DROPS: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
     static COMMIT_FENCE_HOOK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    static COMMIT_FENCE_DECIDED_HOOK: HookSlot = RefCell::new(None);
     static SEAL_GENERATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_ROUND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RECHECK_STORE_LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3652,8 +3653,18 @@ pub(crate) fn commit_fence_next() {
     }
 }
 
+/// Run once on this thread when its commit, under a table's seal fence,
+/// found its writes need no recheck, before it publishes them
+pub fn after_commit_fence_decided(hook: impl FnOnce() + 'static) {
+    COMMIT_FENCE_DECIDED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn commit_fence_decided() {
+    run_hook(&COMMIT_FENCE_DECIDED_HOOK);
+}
+
 /// Run once on this thread when its commit dropped a cold recheck round
-/// whose seal generation moved, before the next round begins
+/// whose seal generation or unique indexes moved, before the next round begins
 pub fn after_commit_round_moved(hook: impl FnOnce() + 'static) {
     COMMIT_ROUND_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -4803,6 +4814,7 @@ pub fn reset_all() {
     COLD_RECHECK_HOOK.with(|slot| *slot.borrow_mut() = None);
     TABLE_WAL_RECORDED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_FENCE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMMIT_FENCE_DECIDED_HOOK.with(|slot| *slot.borrow_mut() = None);
     SEAL_GENERATION_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_ROUND_HOOK.with(|slot| *slot.borrow_mut() = None);
     STATEMENT_ADMITTED_HOOK.with(|slot| *slot.borrow_mut() = None);

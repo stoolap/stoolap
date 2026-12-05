@@ -11719,8 +11719,14 @@ impl EngineOperations {
                 drop(guard);
                 return Err(mgr.schema_changed());
             }
-            // With no record, only a table with no volumes needs no recheck
-            if mgr.seal_generation() == generation && (recorded.is_some() || !mgr.has_segments()) {
+            // With no record, only a table with no volumes needs no recheck;
+            // a unique index made since the writes were checked needs one
+            if mgr.seal_generation() == generation
+                && (recorded.is_some() || !mgr.has_segments())
+                && !txn_store.indexes_moved(version_store)
+            {
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::commit_fence_decided();
                 return Ok((None, guard));
             }
         }
@@ -11754,6 +11760,8 @@ impl EngineOperations {
                 let _fence = mgr.acquire_seal_read();
                 mgr.seal_generation()
             };
+            // The unique indexes the round judges, read before the round
+            let indexes = version_store.unique_generation();
             let snapshot = mgr.statement_snapshot();
             let found = self.recheck_keys(txn_id, txn_store, version_store, mgr, &snapshot, keys);
             // Residency only, under the segment lock's own owner and cold
@@ -11772,7 +11780,7 @@ impl EngineOperations {
                 drop(guard);
                 return Err(mgr.schema_changed());
             }
-            if mgr.seal_generation() == settled {
+            if mgr.seal_generation() == settled && version_store.unique_generation() == indexes {
                 found?;
                 return Ok((Some(read), guard));
             }
@@ -11987,8 +11995,10 @@ impl TransactionEngineOperations for EngineOperations {
                     (Some(Arc::clone(cached)), None)
                 } else {
                     let layout = version_store.layout();
+                    let unique_at = version_store.unique_generation();
                     let store = TransactionVersionStore::new(Arc::clone(&version_store), txn_id);
-                    let new_store = Arc::new(TxnTableStore::admitted_at(store, layout));
+                    let new_store =
+                        Arc::new(TxnTableStore::admitted_at(store, (layout, unique_at)));
                     // Built in place first: a store borrowed before it moves is copied
                     if self.tracks_keys(txn_id) {
                         new_store.write_store().track_keys();
