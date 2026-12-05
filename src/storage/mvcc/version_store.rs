@@ -10477,7 +10477,13 @@ impl TransactionVersionStore {
     #[cold]
     fn publish_outside_commit(&mut self) -> Result<(), Error> {
         let (store, txn_id) = (Arc::clone(&self.parent_store), self.txn_id);
-        let building = || store.index_building() && store.admit_publication(txn_id);
+        // Asked without touching the transaction's state: an open one is
+        // refused as a conflict, one that ended goes on to its own error
+        let building = || {
+            store.index_building()
+                && (store.visibility_checker.as_ref())
+                    .is_none_or(|checker| matches!(checker.writer_state(txn_id), WriterState::Open))
+        };
         let conflict = || {
             Error::write_conflict(
                 store.table_name(),

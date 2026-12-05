@@ -487,14 +487,8 @@ mod windows {
             raw.insert(row(2, 9)).unwrap();
             let store = std::sync::Arc::clone(raw.txn_versions().unwrap());
             // Refused as it begins, it takes no place to keep until the end
-            let placed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let seen = std::sync::Arc::clone(&placed);
-            let publish = move || {
-                stoolap::test_failpoints::after_raw_publication_made(move || {
-                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                });
-                store.write_store().commit()
-            };
+            let places = stoolap::test_failpoints::publication_places_taken();
+            let publish = move || store.write_store().commit();
             let build = || match same_store {
                 true => raw.create_index("ix", &["u"], true),
                 false => (txn.get_table("q").unwrap()).create_index("ix", &["u"], false),
@@ -506,10 +500,8 @@ mod windows {
                 matches!(published, Err(Error::WriteConflict { .. })),
                 "{same_store}: {published:?}"
             );
-            assert!(
-                !placed.load(std::sync::atomic::Ordering::SeqCst),
-                "{same_store}"
-            );
+            let taken = stoolap::test_failpoints::publication_places_taken();
+            assert_eq!(taken, places, "{same_store}");
             (raw.txn_versions().unwrap().write_store().commit()).unwrap();
             drop(raw);
             txn.commit().unwrap();
@@ -536,6 +528,38 @@ mod windows {
         assert!(
             matches!(published, Err(Error::TransactionEnded)),
             "{published:?}"
+        );
+    }
+
+    /// A raw publication refused during a build leaves its transaction as
+    /// it was: rolled back, it is forgotten, as one that published nothing
+    #[test]
+    fn a_raw_publication_refused_during_a_build_leaves_no_record_of_its_transaction() {
+        let _guard = FailpointGuard::new();
+        let db = table(
+            Kind::Memory,
+            std::path::Path::new(""),
+            "raw_refused_forgotten",
+        );
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut raw = raw_handle(&db, txn.id());
+        raw.insert(row(2, 9)).unwrap();
+        let store = std::sync::Arc::clone(raw.txn_versions().unwrap());
+        let publish = move || store.write_store().commit();
+        let (built, _, published) = in_window(filled, commit_waits, publish, || {
+            db.execute("CREATE INDEX ix ON q(u)", ()).map(drop)
+        });
+        built.unwrap();
+        assert!(
+            matches!(published, Err(Error::WriteConflict { .. })),
+            "{published:?}"
+        );
+        drop(raw);
+        let kept = stoolap::test_failpoints::forgotten_transactions_kept();
+        txn.rollback().unwrap();
+        assert_eq!(
+            stoolap::test_failpoints::forgotten_transactions_kept(),
+            kept
         );
     }
 

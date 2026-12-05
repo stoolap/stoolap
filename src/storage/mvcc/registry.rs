@@ -1184,6 +1184,8 @@ impl TransactionRegistry {
         let list = txns.parked.entry(txn_id).or_default();
         list.places.push((store, None));
         list.open += 1;
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::publication_place_taken();
         Some(list.places.len() - 1)
     }
 
@@ -1210,6 +1212,8 @@ impl TransactionRegistry {
     /// not cover, is aborted instead
     pub fn forget_transaction(&self, txn_id: i64) {
         if !self.status.leave_open(txn_id, SLOT_ABORTED) {
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::forgotten_transaction_kept();
             self.abort_transaction(txn_id);
             return;
         }
