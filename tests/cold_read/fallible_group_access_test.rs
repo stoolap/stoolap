@@ -420,6 +420,52 @@ fn range_scan_without_group_metadata_preserves_matching_rows() {
     assert_eq!(ids, vec![ROW_GROUP_SIZE as i64 + 1, rows as i64]);
 }
 
+/// A DESC top-k over a column the volume holds sorted, with no group
+/// metadata to search the tied run by: the rows before the tie are read
+/// from the volume's start, past the smaller keys, the oldest first
+#[test]
+fn a_desc_top_k_without_group_metadata_reads_the_tied_run_oldest_first() {
+    use std::sync::Arc;
+    use stoolap::core::{Row, SchemaBuilder, Value};
+    use stoolap::storage::traits::Table;
+    use stoolap::storage::volume::writer::VolumeBuilder;
+    let schema = SchemaBuilder::new("group_access")
+        .column("a", DataType::Integer, false, true)
+        .column("b", DataType::Integer, false, false)
+        .build();
+    let mut builder = VolumeBuilder::new(&schema);
+    let rows = ROW_GROUP_SIZE + 2;
+    for id in 1..=rows as i64 {
+        let b = i64::from(id > ROW_GROUP_SIZE as i64);
+        builder.add_row(
+            id,
+            &Row::from_values(vec![Value::Integer(id), Value::Integer(b)]),
+        );
+    }
+    let mut volume = builder.finish().unwrap();
+    assert!(volume.is_sorted(1));
+    let store = CompressedBlockStore::compress_columns(&volume.columns, rows).unwrap();
+    volume.columns = LazyColumns::deferred(store, vec![DataType::Integer; 2]);
+    Arc::get_mut(&mut volume.meta).unwrap().row_groups.clear();
+    let table = warm_table(volume);
+    let top = (table.scan_top_k(
+        None,
+        false,
+        None,
+        "b",
+        false,
+        true,
+        1,
+        0,
+        None,
+        Default::default(),
+    ))
+    .unwrap()
+    .expect("a sealed table answers its top-k");
+    let ids: Vec<i64> = top.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [ROW_GROUP_SIZE as i64 + 1]);
+}
+
 #[test]
 fn whole_column_rejects_incorrect_lz4_output_length() {
     let store = store(lz4rip::compress(&[0; 17]), 18, DataType::Integer);

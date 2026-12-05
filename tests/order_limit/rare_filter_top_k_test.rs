@@ -110,7 +110,7 @@ const TIES: &[(&str, &str, bool)] = &[
     ),
     (
         "SELECT id, v FROM t WHERE u = 500 ORDER BY w DESC NULLS LAST LIMIT 3",
-        "SELECT id, v FROM t WHERE u = 500 ORDER BY w + 0 DESC NULLS LAST, id DESC LIMIT 3",
+        "SELECT id, v FROM t WHERE u = 500 ORDER BY w + 0 DESC NULLS LAST, id LIMIT 3",
         true,
     ),
     // The NULL keys first: their row groups are read first, which fills it
@@ -128,7 +128,7 @@ const TIES: &[(&str, &str, bool)] = &[
     ),
     (
         "SELECT id, v FROM t WHERE u = 500 ORDER BY v DESC LIMIT 2 OFFSET 1",
-        "SELECT id, v FROM t WHERE u = 500 ORDER BY v + 0 DESC, id DESC LIMIT 2 OFFSET 1",
+        "SELECT id, v FROM t WHERE u = 500 ORDER BY v + 0 DESC, id LIMIT 2 OFFSET 1",
         false,
     ),
 ];

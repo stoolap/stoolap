@@ -5012,10 +5012,10 @@ impl BlockOrder {
     }
 }
 
-/// A row a block's LIMIT may keep: by its keys, then by when it was read
+/// A row a block's LIMIT may keep: by its keys, then by its row id
 struct HeldRow<'o> {
     keys: SmallVec<[Value; 2]>,
-    read: usize,
+    tie: i64,
     row: Row,
     order: &'o BlockOrder,
 }
@@ -5024,7 +5024,7 @@ impl Ord for HeldRow<'_> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.order
             .compare(&self.keys, &other.keys)
-            .then(self.read.cmp(&other.read))
+            .then(self.tie.cmp(&other.tie))
     }
 }
 
@@ -8967,7 +8967,7 @@ impl PreparedProjection {
             });
         let mut i = 0i64;
         let copies = !whole && matches!(rows, SortInput::Scan(..));
-        run.each_row(&mut rows, &mut |row| {
+        run.each_row(&mut rows, &mut |id, row| {
             let values = match spare.capacity() {
                 0 => Vec::with_capacity(width + 1),
                 _ => {
@@ -8991,14 +8991,14 @@ impl PreparedProjection {
                 }
             };
             i += 1;
-            if !top.admits(&out) {
+            if !top.admits_at(&out, id) {
                 spare = out.into_values();
                 return Ok(());
             }
             if copies {
                 scanned.insert(i - 1, row.clone());
             }
-            if let Some(dropped) = top.push(out) {
+            if let Some(dropped) = top.push_at(out, id) {
                 if let Some(Value::Integer(place)) = dropped.get(width) {
                     scanned.remove(place);
                 }
@@ -14757,11 +14757,14 @@ impl Executor {
             .filter(|_| stmt.order_by.is_empty())
             .filter(|_| !matches!(source, StatementSource::Values(..)))
             .map(|limit| limit.saturating_add(offset));
-        // Made on the first row: the scan's own answers need none
+        // Made on the first row: the scan's own answers need none. A table's
+        // row keeps its row id, which breaks a tie between its sort keys;
+        // another source's row, its place
+        let stored = matches!(source, StatementSource::Table(_));
         let mut kept: Option<RowVec> = None;
-        let mut keep = |_: i64, scanned: u64, row: Row| {
+        let mut keep = |id: i64, scanned: u64, row: Row| {
             let rows = kept.get_or_insert_with(|| RowVec::with_capacity(64));
-            rows.push((scanned as i64, row));
+            rows.push((if stored { id } else { scanned as i64 }, row));
             target.is_none_or(|target| rows.len() < target)
         };
         // A WHERE that keeps no row reads no row
@@ -15077,7 +15080,16 @@ impl Executor {
                 let input = scanned.take().unwrap_or(SortInput::Rows(&rows));
                 projection.project_first(input, &runner, order, limit, offset)?
             }
-            None => projection.project(rows, &runner)?,
+            None => {
+                // The general sort keeps ties in the order the rows come: a
+                // table's come by row id, which its read may not give, a
+                // row its transaction or a later version moved among them
+                let sorted_after = stored && !limit_applied && !stmt.order_by.is_empty();
+                if sorted_after && !rows.is_sorted_by_key(|(id, _)| *id) {
+                    rows.sort_unstable_by_key(|(id, _)| *id);
+                }
+                projection.project(rows, &runner)?
+            }
         };
         debug_assert!(scanned.is_none(), "a scan for the sort was not read");
         let result = ExecutorResult::with_arc_columns(CompactArc::clone(&output_columns), rows);
@@ -15120,9 +15132,9 @@ fn top_rows(
         limit,
         offset,
     );
-    runner.each_row(&mut rows, &mut |row| {
-        if top.admits(row) {
-            top.push(row.clone());
+    runner.each_row(&mut rows, &mut |id, row| {
+        if top.admits_at(row, id) {
+            top.push_at(row.clone(), id);
         }
         Ok(())
     })?;
@@ -15662,25 +15674,36 @@ impl Scanner for OneRow {
     }
 }
 
-/// A view's or a derived table's stream, read as a table's scan
+/// A view's or a derived table's stream, read as a table's scan; a row's
+/// id is its place in the stream, by which a sort's ties keep that order
 struct SourceScanner {
     result: Box<dyn QueryResult>,
     err: Option<Error>,
+    read: i64,
 }
 
 impl SourceScanner {
     fn new(result: Box<dyn QueryResult>) -> Self {
-        Self { result, err: None }
+        Self {
+            result,
+            err: None,
+            read: 0,
+        }
     }
 }
 
 impl Scanner for SourceScanner {
     fn next(&mut self) -> bool {
         if self.result.next() {
+            self.read += 1;
             return true;
         }
         self.err = self.result.last_error();
         false
+    }
+
+    fn current_row_id(&self) -> i64 {
+        self.read
     }
 
     fn row(&self) -> &Row {
@@ -16235,20 +16258,20 @@ impl<'a> PreparedRunner<'a> {
     fn each_row(
         &self,
         rows: &mut SortInput<'_>,
-        each: &mut dyn FnMut(&Row) -> Result<()>,
+        each: &mut dyn FnMut(i64, &Row) -> Result<()>,
     ) -> Result<()> {
         let scan = match rows {
             SortInput::Rows(rows) => {
-                return rows.iter().try_for_each(|(_, row)| {
+                return rows.iter().try_for_each(|(id, row)| {
                     self.ctx.charge(DeadlineSite::Sort, 1)?;
-                    each(row)
+                    each(*id, row)
                 })
             }
             SortInput::Scan(scan) => scan,
         };
         while scan.next() {
             self.ctx.charge(DeadlineSite::Scan, 1)?;
-            each(scan.row())?;
+            each(scan.current_row_id(), scan.row())?;
         }
         match scan.err() {
             Some(err) => Err(err.clone()),
@@ -18177,21 +18200,25 @@ impl PreparedRunner<'_> {
                 all.push((keys, seen, row.clone()));
                 continue;
             }
+            // A tie goes to the lower row id, a table's or the source's place
+            let tie = scanner.current_row_id();
             if held.len() < keep {
                 let row = row.clone();
                 held.push(HeldRow {
                     keys,
-                    read: passed,
+                    tie,
                     row,
                     order,
                 });
             } else if let Some(mut worst) = held.peek_mut()
-                && order.compare(&keys, &worst.keys).is_lt()
+                && (order.compare(&keys, &worst.keys))
+                    .then(tie.cmp(&worst.tie))
+                    .is_lt()
             {
                 let row = row.clone();
                 *worst = HeldRow {
                     keys,
-                    read: passed,
+                    tie,
                     row,
                     order,
                 };

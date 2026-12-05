@@ -739,7 +739,7 @@ impl Index for BTreeIndex {
                 let sorted_values = self.sorted_values.read();
                 let mut take = |key: &Value, rows: &Ids, after: Option<i64>| {
                     let before = ids.len();
-                    rows.copy_past_into(after, ascending, chunk - before, &mut ids);
+                    rows.copy_past_into(after, chunk - before, &mut ids);
                     if ids.len() > before {
                         keys.push((key.clone(), ids.len()));
                     }

@@ -103,6 +103,10 @@ struct KeyOrder<'a> {
     keys: &'a BTreeMap<CompositeKey, IdList>,
     ascending: bool,
     nulls_first: &'a [bool],
+    /// The most rows tied across further columns that are gathered to be
+    /// read by row id; past it the walk ends, declined
+    tied_most: usize,
+    declined: std::cell::Cell<bool>,
 }
 
 impl KeyOrder<'_> {
@@ -122,7 +126,9 @@ impl KeyOrder<'_> {
     }
 
     /// Every row of the keys that start with `prefix`, below `upper`: they
-    /// tie on the ordered columns, so they are read in key order
+    /// tie on the ordered columns, so they are read by row id. A lone key
+    /// holds its ids in that order; several keys hold theirs apart, read
+    /// together
     fn rows(
         &self,
         prefix: &[Value],
@@ -130,22 +136,29 @@ impl KeyOrder<'_> {
         visit: &mut dyn FnMut(i64, &[Value]) -> bool,
     ) -> bool {
         let start = CompositeKey(prefix.to_vec());
-        let range = self.keys.range((
-            Bound::Included(&start),
-            upper.map_or(Bound::Unbounded, Bound::Excluded),
-        ));
-        let mut emit =
-            |(key, rows): (&CompositeKey, &IdList)| rows.iter().all(|id| visit(id, &key.0));
-        if self.ascending {
-            range
-                .take_while(|(key, _)| key.0.starts_with(prefix))
-                .all(&mut emit)
-        } else {
-            range
-                .rev()
-                .take_while(|(key, _)| key.0.starts_with(prefix))
-                .all(&mut emit)
+        let mut range = self
+            .keys
+            .range((
+                Bound::Included(&start),
+                upper.map_or(Bound::Unbounded, Bound::Excluded),
+            ))
+            .take_while(|(key, _)| key.0.starts_with(prefix));
+        let Some(first) = range.next() else {
+            return true;
+        };
+        let Some(second) = range.next() else {
+            return first.1.iter().all(|id| visit(id, &first.0 .0));
+        };
+        let mut tied: Vec<(i64, &[Value])> = Vec::new();
+        for (key, rows) in [first, second].into_iter().chain(range) {
+            if tied.len() + rows.len() > self.tied_most {
+                self.declined.set(true);
+                return false;
+            }
+            tied.extend(rows.iter().map(|id| (id, &key.0[..])));
         }
+        tied.sort_unstable_by_key(|&(id, _)| id);
+        tied.into_iter().all(|(id, key)| visit(id, key))
     }
 
     /// The keys starting with `prefix` whose next column is NULL when
@@ -1067,19 +1080,34 @@ impl Index for MultiColumnIndex {
                 return true;
             }
         }
-        let range = order.range((start, end));
         if ascending {
-            for (value, row_id) in range {
+            for (value, row_id) in order.range((start, end)) {
                 if !visit(*row_id, value) {
                     break;
                 }
             }
-        } else {
-            for (value, row_id) in range.rev() {
+            return true;
+        }
+        // Keys from the highest, the ids of one key from the oldest
+        let mut range = order.range((start.clone(), end)).rev().peekable();
+        while let Some((value, row_id)) = range.next() {
+            if range.peek().is_none_or(|(next, _)| next != value) {
                 if !visit(*row_id, value) {
                     break;
                 }
+                continue;
             }
+            let run = (
+                Bound::Included((value.clone(), i64::MIN)),
+                Bound::Included((value.clone(), *row_id)),
+            );
+            for (value, row_id) in order.range(run) {
+                if !visit(*row_id, value) {
+                    return true;
+                }
+            }
+            let below = Bound::Excluded((value.clone(), i64::MIN));
+            range = order.range((start.clone(), below)).rev().peekable();
         }
         true
     }
@@ -1088,6 +1116,7 @@ impl Index for MultiColumnIndex {
         &self,
         ascending: bool,
         nulls_first: &[bool],
+        tied_most: usize,
         visit: &mut dyn FnMut(i64, &[Value]) -> bool,
     ) -> bool {
         if self.closed.load(AtomicOrdering::Acquire)
@@ -1102,9 +1131,11 @@ impl Index for MultiColumnIndex {
             keys: &sorted_values,
             ascending,
             nulls_first,
+            tied_most,
+            declined: std::cell::Cell::new(false),
         };
         order.walk(&mut Vec::with_capacity(nulls_first.len()), None, visit);
-        true
+        !order.declined.get()
     }
 
     fn get_row_ids_equal_into(&self, values: &[Value], buffer: &mut Vec<i64>) {
@@ -1239,18 +1270,21 @@ mod tests {
                             .collect::<Vec<_>>()
                     });
                     let mut got = Vec::new();
-                    assert!(
-                        index.walk_keys_ordered(ascending, &nulls_first, &mut |_, key| {
+                    assert!(index.walk_keys_ordered(
+                        ascending,
+                        &nulls_first,
+                        usize::MAX,
+                        &mut |_, key| {
                             got.push(key[..columns].to_vec());
                             true
-                        })
-                    );
+                        }
+                    ));
                     assert_eq!(
                         got, want,
                         "{columns} columns, ascending {ascending}, {nulls_first:?}"
                     );
                     let mut visited = 0;
-                    index.walk_keys_ordered(ascending, &nulls_first, &mut |_, _| {
+                    index.walk_keys_ordered(ascending, &nulls_first, usize::MAX, &mut |_, _| {
                         visited += 1;
                         visited < 5
                     });
@@ -1258,8 +1292,39 @@ mod tests {
                 }
             }
         }
-        assert!(!index.walk_keys_ordered(true, &[true; 4], &mut |_, _| true));
-        assert!(!index.walk_keys_ordered(true, &[], &mut |_, _| true));
+        assert!(!index.walk_keys_ordered(true, &[true; 4], usize::MAX, &mut |_, _| true));
+        assert!(!index.walk_keys_ordered(true, &[], usize::MAX, &mut |_, _| true));
+        // Rows tied on the first column across the others, past the most
+        // gathered, decline the walk
+        assert!(!index.walk_keys_ordered(true, &[true], 1, &mut |_, _| true));
+    }
+
+    #[test]
+    fn a_lone_key_past_the_tied_most_is_walked_by_its_own_ids() {
+        let index = MultiColumnIndex::new(
+            "idx".into(),
+            "t".into(),
+            vec!["a".into(), "b".into()],
+            vec![0, 1],
+            vec![DataType::Integer; 2],
+            false,
+            0,
+        );
+        let key = |a: i64, b: i64| vec![Value::Integer(a), Value::Integer(b)];
+        for id in [5, 3, 4] {
+            index.add(&key(1, 1), id, id).unwrap();
+        }
+        index.add(&key(2, 1), 2, 2).unwrap();
+        index.add(&key(2, 2), 1, 1).unwrap();
+        // `a = 1` holds one key, read as it is; `a = 2` two, gathered
+        let mut got = Vec::new();
+        assert!(index.walk_keys_ordered(true, &[true], 3, &mut |id, _| {
+            got.push(id);
+            true
+        }));
+        assert_eq!(got, [3, 4, 5, 1, 2]);
+        // A group past the most declines before it gathers its keys
+        assert!(!index.walk_keys_ordered(true, &[true], 1, &mut |_, _| true));
     }
 
     #[test]
