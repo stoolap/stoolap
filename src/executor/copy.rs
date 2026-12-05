@@ -309,7 +309,7 @@ impl Executor {
                 let col_idx = effective_indices[i];
 
                 if field == null_str {
-                    row_values[col_idx] = Value::null_unknown();
+                    row_values[col_idx] = Value::null(all_column_types[col_idx]);
                     continue;
                 }
 
@@ -701,7 +701,7 @@ fn json_value_to_stoolap(
     null_str: Option<&str>,
 ) -> Result<Value> {
     let val = match v {
-        serde_json::Value::Null => return Ok(Value::null_unknown()),
+        serde_json::Value::Null => return Ok(Value::null(target_type)),
         serde_json::Value::Bool(b) => Value::Boolean(*b),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
@@ -716,7 +716,7 @@ fn json_value_to_stoolap(
             if let Some(ns) = null_str
                 && s == ns
             {
-                return Ok(Value::null_unknown());
+                return Ok(Value::null(target_type));
             }
             Value::text(s)
         }

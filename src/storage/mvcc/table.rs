@@ -1966,7 +1966,7 @@ impl MVCCTable {
                 .iter()
                 .zip(row.as_slice())
                 .all(|(col, value)| match value {
-                    Value::Null(_) => col.nullable,
+                    Value::Null(of) => col.nullable && *of == col.data_type,
                     Value::Timestamp(t) => {
                         col.data_type == DataType::Timestamp
                             && crate::core::value::timestamp_fits(t)
@@ -2019,6 +2019,14 @@ impl MVCCTable {
             // Check NULL constraint
             if !col.nullable && value.is_null() {
                 return Err(Error::not_null_constraint(&col.name));
+            }
+
+            // A NULL is stored as its column's, as a sealed row reads it
+            if let Value::Null(of) = value
+                && *of != col.data_type
+            {
+                let _ = row.set(i, Value::null(col.data_type));
+                continue;
             }
 
             // A TIMESTAMP the engine cannot store is refused, not wrapped
@@ -6209,6 +6217,35 @@ mod tests {
 
         assert!(!scanner.next());
         scanner.close().unwrap();
+    }
+
+    /// A NULL handed to the table without its column's type is stored as
+    /// the column's NULL
+    #[test]
+    fn a_null_is_stored_as_its_column_s() {
+        let version_store = Arc::new(VersionStore::new("test_table".to_string(), test_schema()));
+        let txn_versions = TransactionVersionStore::new(Arc::clone(&version_store), 1);
+        let mut table = MVCCTable::new(1, version_store, txn_versions);
+        for (id, name) in [
+            (1, Value::null_unknown()),
+            (2, Value::null(DataType::Integer)),
+        ] {
+            table
+                .insert(Row::from_values(vec![Value::Integer(id), name]))
+                .unwrap();
+        }
+        let mut scanner = table.scan(&[0, 1], None, Deadline::NONE).unwrap();
+        let mut seen = 0;
+        while scanner.next() {
+            let cell = scanner.row().get(1).cloned();
+            assert!(
+                matches!(cell, Some(Value::Null(DataType::Text))),
+                "{cell:?}"
+            );
+            seen += 1;
+        }
+        scanner.close().unwrap();
+        assert_eq!(seen, 2);
     }
 
     /// A table of `rows` committed rows with an index on `k`, read by a

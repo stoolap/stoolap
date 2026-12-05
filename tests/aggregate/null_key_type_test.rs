@@ -109,6 +109,46 @@ fn each_write_stores_a_null_of_its_column_s_type() {
     std::fs::write(&csv, "id\n8\n").unwrap();
     db.execute(&format!("COPY w (id) FROM '{}'", csv.display()), ())
         .unwrap();
+    // NULLs COPY reads: an empty CSV field, the NULL text, a JSON null
+    let empty = dir.path().join("empty.csv");
+    std::fs::write(&empty, "id,n,s,f\n9,,,\n").unwrap();
+    db.execute(&format!("COPY w FROM '{}'", empty.display()), ())
+        .unwrap();
+    let marked = dir.path().join("marked.csv");
+    std::fs::write(&marked, "id,n,s,f\n10,NA,NA,NA\n").unwrap();
+    db.execute(
+        &format!(
+            "COPY w FROM '{}' WITH (FORMAT CSV, NULL 'NA')",
+            marked.display()
+        ),
+        (),
+    )
+    .unwrap();
+    let json = dir.path().join("w.json");
+    std::fs::write(
+        &json,
+        "{\"id\": 11, \"n\": null, \"s\": null, \"f\": null}\n\
+         {\"id\": 12, \"n\": \"NA\", \"s\": \"NA\", \"f\": \"NA\"}\n",
+    )
+    .unwrap();
+    db.execute(
+        &format!(
+            "COPY w FROM '{}' WITH (FORMAT JSON, NULL 'NA')",
+            json.display()
+        ),
+        (),
+    )
+    .unwrap();
+    // A row the API hands the table with untyped NULLs
+    db.execute(
+        "INSERT INTO w VALUES (13, $1, $2, $3)",
+        (
+            Value::null_unknown(),
+            Value::null_unknown(),
+            Value::null_unknown(),
+        ),
+    )
+    .unwrap();
     db.execute(
         "INSERT INTO w VALUES ($1, $2, $3, $4)",
         (
@@ -137,5 +177,5 @@ fn each_write_stores_a_null_of_its_column_s_type() {
         }
         seen += 1;
     }
-    assert_eq!(seen, 8);
+    assert_eq!(seen, 13);
 }
