@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A join that answers its ORDER BY with a LIMIT keeps its sort keys for
-//! the rows its top-N holds, not one key vector per joined row
+//! A primary key join that answers its ORDER BY with a LIMIT keeps only
+//! the rows its top-N holds as it makes them, not every joined row with
+//! its sort keys
 
 // The jemalloc feature, on by default, sets the library's own global allocator
 #![cfg(not(feature = "jemalloc"))]
@@ -76,24 +77,34 @@ fn a_join_order_by_limit_keeps_keys_for_its_top_rows() {
         (),
     )
     .unwrap();
-    let sql = |floor: i64| {
+    let sql = |items: &str, key: &str, floor: i64| {
         format!(
-            "SELECT u.id, u.age FROM users u JOIN users v ON u.id = v.id \
-             WHERE u.balance > {floor} ORDER BY u.age + 0, u.id LIMIT 10"
+            "SELECT {items} FROM users u JOIN users v ON u.id = v.id \
+             WHERE u.balance > {floor} ORDER BY {key}, u.id LIMIT 10"
         )
     };
-    // 490 and 4,990 joined rows, sorted by age and then id
-    let (few, few_allocs) = allocations(&db, &sql(950));
-    let (many, many_allocs) = allocations(&db, &sql(500));
-    assert_eq!(
-        few,
-        [980, 1960, 3990, 4970, 7980, 8960, 981, 1961, 3991, 4971]
-    );
-    assert_eq!(many, [560, 630, 700, 770, 840, 910, 980, 1540, 1610, 1680]);
-    // The joined rows are still built one each; a key vector each doubles it
     let more_rows = 4_990 - 490;
-    assert!(
-        many_allocs <= few_allocs + more_rows + more_rows / 4,
-        "{many_allocs} allocations over about 4,990 joined rows, {few_allocs} over 490"
-    );
+    for (items, key, kept) in [
+        ("u.id, u.age", "u.age", true),
+        ("u.id, u.age", "u.age + 0", true),
+        // A key that may fail beside an item that may fail leaves every
+        // joined row to the sort, as before
+        ("u.id, u.age + 0", "u.age + 0", false),
+    ] {
+        // 490 and 4,990 joined rows, sorted by age and then id
+        let (few, few_allocs) = allocations(&db, &sql(items, key, 950));
+        let (many, many_allocs) = allocations(&db, &sql(items, key, 500));
+        assert_eq!(
+            few,
+            [980, 1960, 3990, 4970, 7980, 8960, 981, 1961, 3991, 4971]
+        );
+        assert_eq!(many, [560, 630, 700, 770, 840, 910, 980, 1540, 1610, 1680]);
+        // A joined row the top-N lets go lends its storage to the next one
+        let held = many_allocs <= few_allocs + more_rows / 50;
+        assert_eq!(
+            held, kept,
+            "{items} by {key}: {many_allocs} allocations over 4,990 joined rows, \
+             {few_allocs} over 490"
+        );
+    }
 }
