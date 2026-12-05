@@ -59,7 +59,10 @@ fn a_failing_group_raises_the_error_of_the_first_group_read() {
              (9223372036854775807, 1)",
             "INSERT INTO s VALUES (9223372036854775807, 9223372036854775807), \
              (9223372036854775807, 1)",
+            "CREATE TABLE u (k INTEGER, v INTEGER)",
+            "INSERT INTO u VALUES (1, 1)",
             "PRAGMA CHECKPOINT",
+            "INSERT INTO u VALUES (2, 9223372036854775807), (2, 1)",
             "INSERT INTO t VALUES (9223372036854775806, 9223372036854775807), \
              (9223372036854775806, 2)",
             "INSERT INTO s VALUES (9223372036854775806, 9223372036854775807), \
@@ -73,6 +76,8 @@ fn a_failing_group_raises_the_error_of_the_first_group_read() {
             "SELECT k, COUNT(*) FROM s GROUP BY k HAVING k * 2 > 0",
             "SELECT k, COUNT(*) FROM s GROUP BY k HAVING k * 2 > 0 LIMIT 5",
             "SELECT k, SUM(v) FROM s GROUP BY k LIMIT 5",
+            // The scan stops at the first group, before the one that fails
+            "SELECT k, SUM(v) FROM u GROUP BY k LIMIT 1",
         ] {
             let got = rows(&db, sql);
             let confirm = || {
@@ -135,11 +140,18 @@ fn a_grouping_drawing_per_call_is_not_drawn_again_after_its_error() {
     ] {
         db.execute(sql, ()).unwrap();
     }
-    let sql = "SELECT k FROM s GROUP BY k HAVING CAST(GROUP_ERROR_FIRST_BAD() AS INTEGER) > 0";
-    DRAWS.store(0, Ordering::Relaxed);
-    let error = "type error: cannot cast TEXT 'bad' to INTEGER".to_string();
-    assert_eq!(rows(&db, sql), Err(error));
-    assert_eq!(DRAWS.load(Ordering::Relaxed), 1);
+    // Called in the HAVING itself, and in a subquery, which the statement
+    // holds as a prepared block
+    for sql in [
+        "SELECT k FROM s GROUP BY k HAVING CAST(GROUP_ERROR_FIRST_BAD() AS INTEGER) > 0",
+        "SELECT k FROM s GROUP BY k \
+         HAVING (SELECT CAST(GROUP_ERROR_FIRST_BAD() AS INTEGER) WHERE s.k > 0) > 0",
+    ] {
+        DRAWS.store(0, Ordering::Relaxed);
+        let error = "type error: cannot cast TEXT 'bad' to INTEGER".to_string();
+        assert_eq!(rows(&db, sql), Err(error), "{sql}");
+        assert_eq!(DRAWS.load(Ordering::Relaxed), 1, "{sql}");
+    }
 }
 
 /// A grouping the deadline stops is not read again by the scan, which

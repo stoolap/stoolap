@@ -384,7 +384,9 @@ impl Executor {
     /// The table gives its groups in another order than the scan meets
     /// them, so an error of one of them is the scan's to raise: it meets
     /// the groups in the order the statement's rows give them. A statement
-    /// drawing per call would draw again in the scan, so its error stands
+    /// drawing per call would draw again in the scan, so its error stands,
+    /// as does one with subqueries, whose blocks `stmt` holds as marks
+    /// that may draw
     pub(crate) fn grouped_aggregate(
         &self,
         table: &dyn Table,
@@ -401,7 +403,9 @@ impl Executor {
     ) -> Result<Option<Box<dyn QueryResult>>> {
         match self.table_groups(table, stmt, aggregations, read, run, all_columns) {
             Err(Error::QueryCancelled) => Err(Error::QueryCancelled),
-            Err(e) if statement_draws_per_call(stmt, global_registry()) => Err(e),
+            Err(e) if run.1.is_some() || statement_draws_per_call(stmt, global_registry()) => {
+                Err(e)
+            }
             Err(_) => Ok(None),
             answer => answer,
         }
