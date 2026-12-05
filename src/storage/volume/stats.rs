@@ -128,6 +128,16 @@ impl ColumnAggregateStats {
         (self.sum_int, self.sum_float)
     }
 
+    /// A bound on the magnitudes of the numeric values summed: their count
+    /// times the larger magnitude of the two bounds
+    pub fn magnitude_bound(&self) -> f64 {
+        let largest = |v: &Value| v.as_float64().map_or(f64::INFINITY, f64::abs);
+        match self.numeric_count {
+            0 => 0.0,
+            count => count as f64 * largest(&self.min).max(largest(&self.max)),
+        }
+    }
+
     /// Get the average value.
     #[cfg(test)]
     pub fn avg(&self) -> Option<f64> {

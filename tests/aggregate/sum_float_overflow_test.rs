@@ -174,8 +174,9 @@ fn an_overflow_and_an_infinite_value_in_different_runs_answer_as_in_one() {
 }
 
 /// Each table's rows, those sealed into a volume first, then those written
-/// after, one statement each: the values pass the FLOAT range when added in
-/// the order of their ids, and not in the order they were written
+/// after, one statement each, and row 4 then deleted, so the table reads
+/// its volume's rows: the values pass the FLOAT range when added in the
+/// order of their ids, and not in the order they were written
 const ORDERS: &[(&str, &[&str], &[&str])] = &[
     (
         "written",
@@ -191,6 +192,11 @@ const ORDERS: &[(&str, &[&str], &[&str])] = &[
         "hot_cancels",
         &["(1, 0, 8e307)"],
         &["(2, 0, 1e308)", "(3, 0, -1e308)"],
+    ),
+    (
+        "deleted",
+        &["(2, 0, 1.5e308)", "(4, 0, 1.0)"],
+        &["(1, 0, 4e307)", "(3, 0, -4e307)"],
     ),
 ];
 
@@ -228,6 +234,8 @@ fn a_float_sum_answers_as_the_statement_s_order_of_its_rows() {
                 db.execute(&format!("INSERT INTO {table} VALUES {row}"), ())
                     .unwrap();
             }
+            db.execute(&format!("DELETE FROM {table} WHERE id = 4"), ())
+                .unwrap();
         }
         for (table, _, _) in ORDERS {
             for sql in [

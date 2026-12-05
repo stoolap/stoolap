@@ -1,24 +1,32 @@
+1	61218f55a0ab7c91	file: SELECT AVG(v) FROM deleted
 1	61218f55a0ab7c91	file: SELECT AVG(v) FROM hot_after
 1	61218f55a0ab7c91	file: SELECT AVG(v) FROM hot_cancels
 1	61218f55a0ab7c91	file: SELECT AVG(v) FROM written
+1	8871e133504002cc	file: SELECT SUM(v) FROM deleted
 1	8871e133504002cc	file: SELECT SUM(v) FROM hot_after
 1	8871e133504002cc	file: SELECT SUM(v) FROM hot_cancels
 1	8871e133504002cc	file: SELECT SUM(v) FROM written
+1	61218f55a0ab7c91	file: SELECT k, AVG(v) FROM deleted GROUP BY k
 1	61218f55a0ab7c91	file: SELECT k, AVG(v) FROM hot_after GROUP BY k
 1	61218f55a0ab7c91	file: SELECT k, AVG(v) FROM hot_cancels GROUP BY k
 1	61218f55a0ab7c91	file: SELECT k, AVG(v) FROM written GROUP BY k
+1	8871e133504002cc	file: SELECT k, SUM(v) FROM deleted GROUP BY k
 1	8871e133504002cc	file: SELECT k, SUM(v) FROM hot_after GROUP BY k
 1	8871e133504002cc	file: SELECT k, SUM(v) FROM hot_cancels GROUP BY k
 1	8871e133504002cc	file: SELECT k, SUM(v) FROM written GROUP BY k
+1	61218f55a0ab7c91	memory: SELECT AVG(v) FROM deleted
 1	61218f55a0ab7c91	memory: SELECT AVG(v) FROM hot_after
 1	61218f55a0ab7c91	memory: SELECT AVG(v) FROM hot_cancels
 1	61218f55a0ab7c91	memory: SELECT AVG(v) FROM written
+1	8871e133504002cc	memory: SELECT SUM(v) FROM deleted
 1	8871e133504002cc	memory: SELECT SUM(v) FROM hot_after
 1	8871e133504002cc	memory: SELECT SUM(v) FROM hot_cancels
 1	8871e133504002cc	memory: SELECT SUM(v) FROM written
+1	61218f55a0ab7c91	memory: SELECT k, AVG(v) FROM deleted GROUP BY k
 1	61218f55a0ab7c91	memory: SELECT k, AVG(v) FROM hot_after GROUP BY k
 1	61218f55a0ab7c91	memory: SELECT k, AVG(v) FROM hot_cancels GROUP BY k
 1	61218f55a0ab7c91	memory: SELECT k, AVG(v) FROM written GROUP BY k
+1	8871e133504002cc	memory: SELECT k, SUM(v) FROM deleted GROUP BY k
 1	8871e133504002cc	memory: SELECT k, SUM(v) FROM hot_after GROUP BY k
 1	8871e133504002cc	memory: SELECT k, SUM(v) FROM hot_cancels GROUP BY k
 1	8871e133504002cc	memory: SELECT k, SUM(v) FROM written GROUP BY k

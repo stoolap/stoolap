@@ -7005,17 +7005,8 @@ impl Table for SegmentedTable {
                             let infinite =
                                 |v: &Value| matches!(v, Value::Float(f) if f.is_infinite());
                             let non_finite = infinite(&stats.min) || infinite(&stats.max);
-                            // Each value is at most the larger of the bounds
-                            let largest =
-                                |v: &Value| v.as_float64().map_or(f64::INFINITY, f64::abs);
-                            let magnitude = match stats.numeric_count {
-                                0 => 0.0,
-                                count => {
-                                    count as f64 * largest(&stats.min).max(largest(&stats.max))
-                                }
-                            };
                             cold.add_parts(
-                                (int_part, float_part, magnitude),
+                                (int_part, float_part, stats.magnitude_bound()),
                                 as_float,
                                 non_finite,
                                 stats.numeric_count,
@@ -7068,6 +7059,12 @@ impl Table for SegmentedTable {
                     None
                 };
                 let column = phys.map(|pi| vol.columns.get(pi)).transpose()?;
+                // The rows add no magnitudes: the volume's bounds stand for them
+                if let (true, Some(pi)) = (as_float, phys) {
+                    let bound = (vol.meta.stats.columns.get(pi))
+                        .map_or(f64::INFINITY, |stats| stats.magnitude_bound());
+                    total.add_parts((0, 0.0, bound), false, false, 0);
+                }
                 for rows in row_groups(start..vol.meta.row_count) {
                     deadline.charge(DeadlineSite::StorageAggregate, rows.len())?;
                     for i in rows.clone() {
@@ -7082,7 +7079,7 @@ impl Table for SegmentedTable {
                                 crate::storage::volume::column::ColumnData::Int64 {
                                     values,
                                     ..
-                                } if as_float => total.add_float_in_run(values[i] as f64),
+                                } if as_float => total.add_float_in_bounded_run(values[i] as f64),
                                 crate::storage::volume::column::ColumnData::Int64 {
                                     values,
                                     ..
@@ -7090,7 +7087,7 @@ impl Table for SegmentedTable {
                                 crate::storage::volume::column::ColumnData::Float64 {
                                     values,
                                     ..
-                                } => total.add_float_in_run(values[i]),
+                                } => total.add_float_in_bounded_run(values[i]),
                                 _ => {}
                             }
                         } else {

@@ -68,6 +68,15 @@ impl SumAccumulator {
         self.count += 1;
     }
 
+    /// [`Self::add_float_in_run`] for a run whose values' magnitudes the
+    /// caller adds once, through [`Self::add_parts`]
+    #[inline]
+    pub fn add_float_in_bounded_run(&mut self, v: f64) {
+        self.float += v;
+        self.has_float = true;
+        self.count += 1;
+    }
+
     /// Ends a run of [`Self::add_float_in_run`]. An infinite or NaN value
     /// keeps the sum non-finite, so a sum still finite needs no look; one
     /// that is not reads the run again through `run_held_non_finite`
