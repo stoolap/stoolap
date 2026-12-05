@@ -1192,7 +1192,7 @@ impl TransactionRegistry {
             return;
         }
         let snapshot = self.release_snapshot(txn_id);
-        let was_active = {
+        let (was_active, parked) = {
             let mut txns = self.transactions.lock();
             if let Some(view) = snapshot {
                 self.remove_view(&mut txns, view);
@@ -1201,10 +1201,14 @@ impl TransactionRegistry {
                 .remove(txn_id)
                 .is_some_and(|state| state.is_active_or_committing());
             self.advance_base(&txns);
-            was_active
+            // A publication that took its place and was not let in yet
+            (was_active, txns.take_parked(txn_id, true))
         };
         if was_active {
             self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(parked) = parked {
+            Self::settle_parked(parked, true);
         }
     }
 

@@ -305,6 +305,33 @@ fn a_late_publication_cannot_take_the_slot_of_the_transaction_that_reused_it() {
     assert!(reused.rollback().is_ok());
 }
 
+/// A rollback between a publication taking its place and the check that
+/// lets it in ends the place too: nothing stays parked, so the store goes
+/// with its last owner
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_publication_refused_after_taking_its_place_leaves_nothing_parked() {
+    let db = table("memory://txn_status_refused_place");
+    let txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let weak = Arc::downgrade(&store);
+    let local = TransactionVersionStore::new(Arc::clone(&store), txn.id());
+    let mut handle = MVCCTable::new(txn.id(), store, local);
+    handle
+        .insert(Row::from(vec![Value::Integer(1), Value::Integer(7)]))
+        .unwrap();
+    let mut ending = Some(txn);
+    stoolap::test_failpoints::after_status_run_checked(move || {
+        ending.take().unwrap().rollback().unwrap();
+    });
+    let published = handle.txn_versions().unwrap().write_store().commit();
+    assert!(published.is_err(), "the ended transaction was let in");
+    drop(handle);
+    assert_eq!(rows(&db), 0);
+    drop(db);
+    assert!(weak.upgrade().is_none(), "the store outlived its owners");
+}
+
 #[test]
 fn a_key_a_rolled_back_transaction_inserted_and_deleted_is_free_for_the_next_insert() {
     // One row commits through the single-row path, two through the batch one
