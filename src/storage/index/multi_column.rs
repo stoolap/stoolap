@@ -103,6 +103,10 @@ struct KeyOrder<'a> {
     keys: &'a BTreeMap<CompositeKey, IdList>,
     ascending: bool,
     nulls_first: &'a [bool],
+    /// The most rows tied across further columns that are gathered to be
+    /// read by row id; past it the walk ends, declined
+    tied_most: usize,
+    declined: std::cell::Cell<bool>,
 }
 
 impl KeyOrder<'_> {
@@ -148,6 +152,10 @@ impl KeyOrder<'_> {
         let mut tied: Vec<(i64, &[Value])> = rows.iter().map(|id| (id, &first.0[..])).collect();
         for (key, rows) in range {
             tied.extend(rows.iter().map(|id| (id, &key.0[..])));
+            if tied.len() > self.tied_most {
+                self.declined.set(true);
+                return false;
+            }
         }
         tied.sort_unstable_by_key(|&(id, _)| id);
         tied.into_iter().all(|(id, key)| visit(id, key))
@@ -1108,6 +1116,7 @@ impl Index for MultiColumnIndex {
         &self,
         ascending: bool,
         nulls_first: &[bool],
+        tied_most: usize,
         visit: &mut dyn FnMut(i64, &[Value]) -> bool,
     ) -> bool {
         if self.closed.load(AtomicOrdering::Acquire)
@@ -1122,9 +1131,11 @@ impl Index for MultiColumnIndex {
             keys: &sorted_values,
             ascending,
             nulls_first,
+            tied_most,
+            declined: std::cell::Cell::new(false),
         };
         order.walk(&mut Vec::with_capacity(nulls_first.len()), None, visit);
-        true
+        !order.declined.get()
     }
 
     fn get_row_ids_equal_into(&self, values: &[Value], buffer: &mut Vec<i64>) {
@@ -1259,18 +1270,21 @@ mod tests {
                             .collect::<Vec<_>>()
                     });
                     let mut got = Vec::new();
-                    assert!(
-                        index.walk_keys_ordered(ascending, &nulls_first, &mut |_, key| {
+                    assert!(index.walk_keys_ordered(
+                        ascending,
+                        &nulls_first,
+                        usize::MAX,
+                        &mut |_, key| {
                             got.push(key[..columns].to_vec());
                             true
-                        })
-                    );
+                        }
+                    ));
                     assert_eq!(
                         got, want,
                         "{columns} columns, ascending {ascending}, {nulls_first:?}"
                     );
                     let mut visited = 0;
-                    index.walk_keys_ordered(ascending, &nulls_first, &mut |_, _| {
+                    index.walk_keys_ordered(ascending, &nulls_first, usize::MAX, &mut |_, _| {
                         visited += 1;
                         visited < 5
                     });
@@ -1278,8 +1292,11 @@ mod tests {
                 }
             }
         }
-        assert!(!index.walk_keys_ordered(true, &[true; 4], &mut |_, _| true));
-        assert!(!index.walk_keys_ordered(true, &[], &mut |_, _| true));
+        assert!(!index.walk_keys_ordered(true, &[true; 4], usize::MAX, &mut |_, _| true));
+        assert!(!index.walk_keys_ordered(true, &[], usize::MAX, &mut |_, _| true));
+        // Rows tied on the first column across the others, past the most
+        // gathered, decline the walk
+        assert!(!index.walk_keys_ordered(true, &[true], 1, &mut |_, _| true));
     }
 
     #[test]

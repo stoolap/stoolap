@@ -15086,7 +15086,7 @@ impl Executor {
                 // row its transaction or a later version moved among them
                 let sorted_after = stored && !limit_applied && !stmt.order_by.is_empty();
                 if sorted_after && !rows.is_sorted_by_key(|(id, _)| *id) {
-                    rows.sort_by_key(|(id, _)| *id);
+                    rows.sort_unstable_by_key(|(id, _)| *id);
                 }
                 projection.project(rows, &runner)?
             }

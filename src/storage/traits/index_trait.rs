@@ -212,16 +212,19 @@ pub trait Index: Send + Sync {
 
     /// Visits the row ids in the order of the first `nulls_first.len()` key
     /// columns, all ascending or all descending, each column's NULL keys
-    /// first or last as `nulls_first` says for it. `visit` gets the row id
-    /// and its whole key and returns false to stop. Returns false when the
-    /// index cannot walk in that order.
+    /// first or last as `nulls_first` says for it, rows tied on them by row
+    /// id. `visit` gets the row id and its whole key and returns false to
+    /// stop. Returns false when the index cannot walk in that order, or when
+    /// rows tied across its further columns, gathered to be read by row id,
+    /// pass `tied_most`.
     fn walk_keys_ordered(
         &self,
         ascending: bool,
         nulls_first: &[bool],
+        tied_most: usize,
         visit: &mut dyn FnMut(i64, &[Value]) -> bool,
     ) -> bool {
-        let _ = (ascending, nulls_first, visit);
+        let _ = (ascending, nulls_first, tied_most, visit);
         false
     }
 
