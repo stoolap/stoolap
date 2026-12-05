@@ -5136,9 +5136,11 @@ pub fn deadline_charges() -> usize {
     DEADLINE_CHARGES.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Deadlines are read from the clock alone again
+/// Deadlines are read from the clock alone again, the calling thread's
+/// own mode cleared too
 pub fn keep_deadlines() {
     DEADLINES_PASSED.store(0, std::sync::atomic::Ordering::Release);
+    DEADLINE_HERE.with(|here| here.set(None));
 }
 
 /// Whether a test passes some deadlines, so a charge reads them at once
