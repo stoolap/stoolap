@@ -581,10 +581,6 @@ fn walk_costs_more(
     walk > read as f64
 }
 
-/// The volumes ahead of a top-k walk's, each by its bound with the rows and
-/// bound of each row group the walk would open in it, in bound order
-type GroupsAhead<'v> = Vec<(Option<&'v Value>, Vec<(usize, Option<&'v Value>)>)>;
-
 /// The best `k` rows seen so far by one column, ties broken by row id
 /// (the newest row first on DESC, the oldest first on ASC).
 struct TopK {
@@ -8450,8 +8446,11 @@ impl Table for SegmentedTable {
             // What the volumes' own read of the WHERE would read of each
             // volume and its cost, taken once the walk reaches its budget
             let mut asks: Option<ReachAsks<'_>> = None;
-            let (mut read, mut reaches) = (0usize, Vec::new());
+            let mut reaches = Vec::new();
             let (mut walked, mut found) = (0usize, 0usize);
+            // Judged at the budget and again each time the rows walked
+            // double, so the judgments cost the walk a share of its rows
+            let mut judged_at = TOP_K_WALK_BUDGET;
             let wanted = needed;
             let mut hot_skip: KeySet<i64> =
                 KeySet::with_capacity_and_hasher(hot_rows.len(), Default::default());
@@ -8500,9 +8499,6 @@ impl Table for SegmentedTable {
                 }
             }
             ordered.sort_by(|a, b| keep.bound_order(a.2, b.2));
-            // Each volume ahead of the walk's, its bound and its groups' rows
-            // and bounds, once the walk reaches its budget
-            let mut ahead: Option<GroupsAhead<'_>> = None;
 
             let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
             #[cfg(any(test, feature = "test-failpoints"))]
@@ -8742,60 +8738,52 @@ impl Table for SegmentedTable {
                             (None, _) if scanner.skips_group_of(start) => 0,
                             (None, _) => end - start,
                         };
-                        if found >= wanted || walked < TOP_K_WALK_BUDGET {
+                        if found >= wanted || walked < judged_at {
                             continue;
                         }
-                        // The groups of the volumes ahead the walk would
-                        // open, by the metadata it holds; taken once, the
-                        // heap's cut applied on each decision
-                        if ahead.is_none() {
-                            let mut groups_ahead = Vec::new();
-                            for &(ahead, vcol, bound) in &ordered[at + 1..] {
-                                let cs = &volumes[ahead].1;
-                                let vol = &cs.volume;
-                                // Without the blooms, which a cold volume
-                                // reads from its file
-                                let (skip, start, end) =
-                                    Self::prune_volume(vol, &cs.mapping, &comparisons, &[])?;
-                                if skip {
-                                    continue;
-                                }
-                                let group_bounds = bounded && !nan_first(vol, vcol);
-                                let shift = vol.meta.group_shift();
-                                let rows: Vec<(usize, Option<&Value>)> = keep
-                                    .walk_groups(vol, vcol, (group_bounds, null_free), (start, end))
-                                    .into_iter()
-                                    .filter(|&(start, ..)| {
-                                        vol.meta.row_groups.get(start >> shift).is_none_or(|rg| {
-                                            !zone_rules_out(vol, rg, &comparisons, |name| {
-                                                cs.mapping.volume_column(vol, name)
-                                            })
-                                        })
-                                    })
-                                    .map(|(start, end, bound)| (end - start, bound))
-                                    .collect();
-                                groups_ahead.push((bound, rows));
-                            }
-                            ahead = Some(groups_ahead);
-                        }
+                        judged_at = walked.saturating_mul(2);
+                        #[cfg(feature = "test-failpoints")]
+                        crate::test_failpoints::top_k_walk_judged();
                         let can_improve =
                             |bound: Option<&Value>| bound.is_none_or(|b| !keep.cannot_improve(b));
-                        let here: usize = groups[g + 1..]
+                        // The groups the walk would still open, by the
+                        // metadata it holds: the current volume's ahead,
+                        // then each volume ahead the heap's cut leaves
+                        let mut left: usize = groups[g + 1..]
                             .iter()
                             .take_while(|group| can_improve(group.2))
                             .filter(|group| !scanner.skips_group_of(group.0))
                             .map(|group| group.1 - group.0)
                             .sum();
-                        let later: usize = ahead
-                            .iter()
-                            .flatten()
-                            .take_while(|(bound, _)| can_improve(*bound))
-                            .flat_map(|(_, rows)| {
-                                rows.iter().take_while(|(_, bound)| can_improve(*bound))
-                            })
-                            .map(|&(rows, _)| rows)
-                            .sum();
-                        let left = here + later;
+                        for &(ahead, vcol, bound) in &ordered[at + 1..] {
+                            if !can_improve(bound) {
+                                break;
+                            }
+                            let cs = &volumes[ahead].1;
+                            let vol = &cs.volume;
+                            // Without the blooms, which a cold volume reads
+                            // from its file
+                            let (skip, start, end) =
+                                Self::prune_volume(vol, &cs.mapping, &comparisons, &[])?;
+                            if skip {
+                                continue;
+                            }
+                            let group_bounds = bounded && !nan_first(vol, vcol);
+                            let shift = vol.meta.group_shift();
+                            left += keep
+                                .walk_groups(vol, vcol, (group_bounds, null_free), (start, end))
+                                .into_iter()
+                                .take_while(|&(.., bound)| can_improve(bound))
+                                .filter(|&(start, ..)| {
+                                    vol.meta.row_groups.get(start >> shift).is_none_or(|rg| {
+                                        !zone_rules_out(vol, rg, &comparisons, |name| {
+                                            cs.mapping.volume_column(vol, name)
+                                        })
+                                    })
+                                })
+                                .map(|(start, end, _)| end - start)
+                                .sum::<usize>();
+                        }
                         // A walk with less left than any read costs reads
                         // nothing more of the volumes
                         if !walk_costs_more((found, wanted), (walked, left), 0) {
@@ -8803,14 +8791,18 @@ impl Table for SegmentedTable {
                         }
                         // Each volume as the WHERE's own read would take it:
                         // the rows a side file or a unique index finds, or
-                        // the range it scans
+                        // the range it scans. A volume the heap's cut rules
+                        // out is never read, as the walk never reads it
                         if asks.is_none() {
                             let priced = asks.insert(self.reach_asks(&comparisons)?);
-                            for (at, (_, cs)) in volumes.iter().enumerate() {
-                                let Some(reach) = self.volume_reach(cs, priced)? else {
+                            for &(at, _, bound) in &ordered {
+                                if !can_improve(bound) {
+                                    break;
+                                }
+                                let Some(reach) = self.volume_reach(&volumes[at].1, priced)? else {
                                     continue;
                                 };
-                                read += match (&reach.positions, &reach.walk) {
+                                let cost = match (&reach.positions, &reach.walk) {
                                     (Some(positions), _) => {
                                         TOP_K_WALK_ROWS_PER_READ * positions.len()
                                     }
@@ -8819,9 +8811,14 @@ impl Table for SegmentedTable {
                                     }
                                     (None, None) => reach.end - reach.start,
                                 };
-                                reaches.push((at, reach));
+                                reaches.push((at, bound, cost, reach));
                             }
                         }
+                        let read: usize = reaches
+                            .iter()
+                            .take_while(|reach| can_improve(reach.1))
+                            .map(|reach| reach.2)
+                            .sum();
                         if walk_costs_more((found, wanted), (walked, left), read) {
                             by_index = true;
                             break 'walk;
@@ -8838,7 +8835,10 @@ impl Table for SegmentedTable {
                 crate::test_failpoints::top_k_index_read();
                 let mut held: Vec<i64> = keep.row_ids().collect();
                 held.sort_unstable();
-                for (at, reach) in reaches {
+                for (at, bound, _, reach) in reaches {
+                    if bound.is_some_and(|bound| keep.cannot_improve(bound)) {
+                        break;
+                    }
                     let (seg_id, cs) = &volumes[at];
                     let loaded;
                     let vol: &Arc<FrozenVolume> = if cs.volume.is_cold() {

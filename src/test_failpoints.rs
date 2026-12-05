@@ -3458,6 +3458,7 @@ thread_local! {
     static TOP_K_SIDE_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_INDEX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOP_K_WALK_JUDGMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SEAL_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOT_TOP_K_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEPT_MEMBER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -4313,6 +4314,15 @@ pub fn top_k_index_reads() -> usize {
 
 pub(crate) fn top_k_index_read() {
     TOP_K_INDEX_READS.with(|n| n.set(n.get() + 1));
+}
+
+/// Times this thread's sealed top-k walks judged what they had left, so far
+pub fn top_k_walk_judgments() -> usize {
+    TOP_K_WALK_JUDGMENTS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn top_k_walk_judged() {
+    TOP_K_WALK_JUDGMENTS.with(|n| n.set(n.get() + 1));
 }
 
 thread_local! {

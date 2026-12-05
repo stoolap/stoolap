@@ -21,7 +21,9 @@
 
 #![cfg(feature = "test-failpoints")]
 
-use stoolap::test_failpoints::{bloom_filter_reads, side_decisions, top_k_index_reads};
+use stoolap::test_failpoints::{
+    bloom_filter_reads, side_decisions, top_k_index_reads, top_k_walk_judgments,
+};
 use stoolap::{Database, Rows};
 
 use crate::oracle;
@@ -404,6 +406,24 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
             "SELECT id, v FROM s WHERE u = 7 ORDER BY v LIMIT 1 OFFSET 9999",
             false,
         ),
+        (
+            "1,000 matches in a first volume and one in a second, each walked whole: \
+             once the walk is in the second volume, it is no longer ahead",
+            &[
+                "CREATE INDEX su ON s(u)",
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value % 65 = 0 AND value <= 65000 THEN 7 \
+                 ELSE 1000 + value % 997 END \
+                 FROM generate_series(1, 65536)",
+                "PRAGMA CHECKPOINT",
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value = 100000 THEN 7 ELSE 1000 + value % 997 END \
+                 FROM generate_series(65537, 131072)",
+                "PRAGMA CHECKPOINT",
+            ],
+            "SELECT id, v FROM s WHERE u = 7 ORDER BY v LIMIT 1100",
+            true,
+        ),
     ];
     for &(meets, setup, sql, priced) in shapes {
         let dir = tempfile::tempdir().unwrap();
@@ -470,4 +490,83 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
     });
     assert!(error.is_none(), "{error:?}");
     assert_eq!(read, 1, "blooms read: the first volume's alone");
+}
+
+#[test]
+fn a_walk_judges_what_it_has_left_only_as_its_rows_double() {
+    // Six row groups of 65,536 rows walked whole under an INTEGER hash
+    // index, which no side file holds, the matches fewer than the OFFSET:
+    // judged at 65,536, 131,072 and 262,144 rows walked, not on each group
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u) USING HASH",
+        "INSERT INTO s SELECT value, value, value % 1001 FROM generate_series(1, 393216)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 1 OFFSET 100000";
+    let (before, reads) = (top_k_walk_judgments(), top_k_index_reads());
+    let given = answer(db.query(sql, ()));
+    let judged = top_k_walk_judgments() - before;
+    assert_eq!(given, Ok(Vec::new()));
+    assert_eq!(top_k_index_reads(), reads, "{sql} left for the index read");
+    assert_eq!(judged, 3, "{sql} judgments");
+}
+
+#[test]
+fn a_volume_the_heaps_cut_rules_out_is_neither_priced_nor_read() {
+    // Two hot rows fill the heap, the worse at v = 100,000. The walk passes
+    // the first volume whole, its one match keyed past the cut; the second,
+    // from 65,537, holds two and the third, from 131,073, five, which no
+    // key of it can place
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+        "INSERT INTO s SELECT value, \
+         CASE WHEN value = 30000 THEN 150000 ELSE value END, \
+         CASE WHEN value = 30000 THEN 500 ELSE 1000 + value % 997 END \
+         FROM generate_series(1, 65536)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value IN (120001, 120002) THEN 500 ELSE 1000 + value % 997 END \
+         FROM generate_series(65537, 131072)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s SELECT value, value, \
+         CASE WHEN value % 1000 = 0 AND value <= 136000 THEN 500 \
+         ELSE 1000 + value % 997 END \
+         FROM generate_series(131073, 196608)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO s VALUES (200001, 0, 500), (200002, 100000, 500)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 2";
+    let (before, named) = (top_k_index_reads(), side_decisions().0);
+    let given = answer(db.query(sql, ()));
+    let took = top_k_index_reads() > before;
+    let named = side_decisions().0 - named;
+    let error = oracle::check_confirmed(&STOPPED, &format!("{sql} [cut]"), &given, || {
+        answer(db.query(
+            "SELECT id, v FROM s WHERE u = 500 ORDER BY v + 0, id LIMIT 2",
+            (),
+        ))
+    });
+    assert!(error.is_none(), "{error:?}");
+    assert!(took, "{sql} kept its walk");
+    assert_eq!(named, 3, "{sql}: candidates named, the third volume's none");
 }
