@@ -1005,7 +1005,7 @@ pub trait VisibilityChecker: Send + Sync {
 
     /// A place among the publications `txn_id` makes outside its commit,
     /// taken as one begins while the transaction is open; None otherwise
-    fn reserve_publication(&self, _txn_id: i64) -> Option<usize> {
+    fn reserve_publication(&self, _txn_id: i64, _store: &VersionStore) -> Option<usize> {
         None
     }
 
@@ -2033,10 +2033,14 @@ impl ParkedPublication {
         }
     }
 
-    /// Whether this publication left versions or index updates in `store`
-    pub(crate) fn changed(&self, store: &VersionStore) -> bool {
-        std::ptr::eq(Arc::as_ptr(&self.store), store)
-            && !(self.applied.is_empty() && self.index_undo.is_empty() && self.removals.is_none())
+    /// Whether this publication left versions or index updates in its store
+    pub(crate) fn changed(&self) -> bool {
+        !(self.applied.is_empty() && self.index_undo.is_empty() && self.removals.is_none())
+    }
+
+    /// The id of the store this publication was made in
+    pub(crate) fn store_id(&self) -> u64 {
+        self.store.store_id
     }
 
     /// The published removals end: after an undo the keys are back, after
@@ -2664,6 +2668,11 @@ impl VersionStore {
     /// Returns the table name
     pub fn table_name(&self) -> &str {
         &self.table_name
+    }
+
+    /// This store's number, distinct from every other store's
+    pub(crate) fn store_id(&self) -> u64 {
+        self.store_id
     }
 
     #[inline]
@@ -5122,19 +5131,11 @@ impl VersionStore {
         self.wait_until_quiet(deadline).then_some(hold)
     }
 
-    /// Waits while an index build holds the table: a publication outside
-    /// a commit counts in no commit the build waits for, so it waits here
-    /// once its place is taken; see [`Self::published_early_by`]
-    fn wait_for_index_build(&self) {
-        if self.index_build.load(Ordering::SeqCst) {
-            #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::raw_publication_waiting();
-            // Single-threaded: no build runs beside a publication
-            #[cfg(not(target_arch = "wasm32"))]
-            while self.index_build.load(Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_micros(200));
-            }
-        }
+    /// Whether an index build holds the table: a publication outside a
+    /// commit counts in no commit the build waits for, so it asks once its
+    /// place is taken; see [`Self::published_early_by`]
+    fn index_building(&self) -> bool {
+        self.index_build.load(Ordering::SeqCst)
     }
 
     /// Whether `txn_id` published rows here outside its commit, or is
@@ -10461,13 +10462,22 @@ impl TransactionVersionStore {
     /// the place taken before the rows became visible. The place is taken
     /// before an index build is looked for, and a build looks for places
     /// once it holds the table, so one of them sees the other: a build of
-    /// the transaction's own is refused, or this publication waits for it
+    /// the transaction's own is refused, or this publication is, as a write
+    /// conflict that publishes nothing. It does not wait: its caller holds
+    /// this store, which a build of the transaction's own reads
     #[cold]
     fn publish_outside_commit(&mut self) -> Result<(), Error> {
         let place = (self.parent_store.visibility_checker.as_ref())
-            .and_then(|checker| checker.reserve_publication(self.txn_id));
-        self.parent_store.wait_for_index_build();
-        let published = self.publish();
+            .and_then(|checker| checker.reserve_publication(self.txn_id, &self.parent_store));
+        let published = match self.parent_store.index_building() {
+            true => Err(Error::write_conflict(
+                self.parent_store.table_name(),
+                None,
+                None,
+                "an index was being built on the table",
+            )),
+            false => self.publish(),
+        };
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::raw_publication_made();
         if place.is_some()

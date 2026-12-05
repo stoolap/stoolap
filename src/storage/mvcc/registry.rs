@@ -338,8 +338,9 @@ struct TxnTable {
 /// The publications one transaction made outside its commit
 #[derive(Default)]
 struct ParkedList {
-    /// A place per publication, taken as it begins, filled as it parks
-    places: Vec<Option<ParkedPublication>>,
+    /// A place per publication, taken as it begins, filled as it parks;
+    /// with the id of the store it publishes to
+    places: Vec<(u64, Option<ParkedPublication>)>,
     /// Places taken and not yet filled
     open: usize,
     /// The transaction ended, rolled back or not, with a place still open:
@@ -1173,7 +1174,10 @@ impl TransactionRegistry {
     /// newest first, a commit lets them go
     #[cold]
     fn settle_parked(parked: ParkedList, rolled_back: bool) {
-        for publication in parked.places.into_iter().rev().flatten() {
+        for (_, publication) in parked.places.into_iter().rev() {
+            let Some(publication) = publication else {
+                continue;
+            };
             if rolled_back {
                 publication.undo();
             } else {
@@ -2044,7 +2048,7 @@ impl VisibilityChecker for TransactionRegistry {
     /// Taken under the lock the transaction's end takes its parked
     /// publications in: an end that comes first refuses the publication,
     /// one that comes after finds its place
-    fn reserve_publication(&self, txn_id: i64) -> Option<usize> {
+    fn reserve_publication(&self, txn_id: i64, store: &VersionStore) -> Option<usize> {
         let mut txns = self.transactions.lock();
         if !txns
             .get(txn_id)
@@ -2053,7 +2057,7 @@ impl VisibilityChecker for TransactionRegistry {
             return None;
         }
         let list = txns.parked.entry(txn_id).or_default();
-        list.places.push(None);
+        list.places.push((store.store_id(), None));
         list.open += 1;
         Some(list.places.len() - 1)
     }
@@ -2073,13 +2077,13 @@ impl VisibilityChecker for TransactionRegistry {
                 return Err(parked);
             }
             let list = txns.parked.entry(txn_id).or_default();
-            list.places.push(Some(*parked));
+            list.places.push((parked.store_id(), Some(*parked)));
             return Ok(());
         };
         let Some(list) = txns.parked.get_mut(txn_id) else {
             return Err(parked);
         };
-        let Some(slot) = list.places.get_mut(place) else {
+        let Some((_, slot)) = list.places.get_mut(place) else {
             return Err(parked);
         };
         *slot = Some(*parked);
@@ -2101,7 +2105,9 @@ impl VisibilityChecker for TransactionRegistry {
     fn published_early(&self, txn_id: i64, store: &VersionStore) -> bool {
         let txns = self.transactions.lock();
         txns.parked.get(txn_id).is_some_and(|list| {
-            (list.places.iter()).any(|place| place.as_ref().is_none_or(|p| p.changed(store)))
+            (list.places.iter()).any(|(id, place)| {
+                *id == store.store_id() && place.as_ref().is_none_or(ParkedPublication::changed)
+            })
         })
     }
 

@@ -3344,16 +3344,6 @@ pub fn after_raw_publication_made(hook: impl FnOnce() + 'static) {
     RAW_PUBLICATION_MADE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
-/// Run once on this thread when a publication outside a commit finds an
-/// index build holding its table, before it waits for it
-pub fn on_raw_publication_waiting(hook: impl FnOnce() + 'static) {
-    RAW_PUBLICATION_WAITING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-}
-
-pub(crate) fn raw_publication_waiting() {
-    run_hook(&RAW_PUBLICATION_WAITING_HOOK);
-}
-
 pub(crate) fn raw_publication_made() {
     let hook = RAW_PUBLICATION_MADE_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
@@ -3650,7 +3640,6 @@ thread_local! {
     static INDEX_SEALED_KEYS_HOOK: HookSlot = RefCell::new(None);
     static INDEX_FILLED_HOOK: HookSlot = RefCell::new(None);
     static INDEX_SEALED_FILL_HOOK: HookSlot = RefCell::new(None);
-    static RAW_PUBLICATION_WAITING_HOOK: HookSlot = RefCell::new(None);
     static INDEX_BUILD_WAITING_HOOK: HookSlot = RefCell::new(None);
     static COMMIT_WAITING_FOR_INDEX_HOOK: HookSlot = RefCell::new(None);
     static SEAL_GENERATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -3696,8 +3685,8 @@ pub(crate) fn index_sealed_keys_read() {
     run_hook(&INDEX_SEALED_KEYS_HOOK);
 }
 
-/// Run once on this thread when an index it builds is filled and judged,
-/// commits held off, before it is added
+/// Run once on this thread when an index it builds is filled from the
+/// hot rows, commits held off, before it is judged and added
 pub fn on_index_filled(hook: impl FnOnce() + 'static) {
     INDEX_FILLED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -4890,7 +4879,6 @@ pub fn reset_all() {
     INDEX_SEALED_KEYS_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_FILLED_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_SEALED_FILL_HOOK.with(|slot| *slot.borrow_mut() = None);
-    RAW_PUBLICATION_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_BUILD_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_WAITING_FOR_INDEX_HOOK.with(|slot| *slot.borrow_mut() = None);
     SEAL_GENERATION_HOOK.with(|slot| *slot.borrow_mut() = None);

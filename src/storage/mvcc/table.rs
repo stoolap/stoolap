@@ -5140,11 +5140,11 @@ impl Table for MVCCTable {
                 .collect();
             index.add_batch_slice(&entry_refs)?;
         }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::index_filled();
         judge.fill(&*index)?;
         self.check_local_unique(&*index, &col_indices)?;
         judge.judge(&entries)?;
-        #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::index_filled();
 
         // Add to version store
         self.version_store.add_index(name.to_string(), index);
@@ -5256,10 +5256,10 @@ impl Table for MVCCTable {
                 .collect();
             index.add_batch_slice(&entry_refs)?;
         }
-        judge.fill(&*index)?;
-        self.check_local_unique(&*index, &[col_idx])?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::index_filled();
+        judge.fill(&*index)?;
+        self.check_local_unique(&*index, &[col_idx])?;
 
         self.version_store.add_index(name.to_string(), index);
         Ok(())
@@ -5594,10 +5594,10 @@ impl Table for MVCCTable {
                 .collect();
             index.add_batch_slice(&entry_refs)?;
         }
-        self.check_local_unique(&index, &[col_idx])?;
-        judge.judge(&entries)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::index_filled();
+        self.check_local_unique(&index, &[col_idx])?;
+        judge.judge(&entries)?;
 
         // Add to version store
         self.version_store.add_index(index_name, Arc::new(index));

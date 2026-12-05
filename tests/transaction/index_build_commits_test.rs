@@ -348,8 +348,7 @@ mod windows {
     use std::time::Duration;
     use stoolap::test_failpoints::{
         after_side_files_compared, on_commit_waiting_for_index, on_ddl_guard_waiting,
-        on_index_filled, on_index_sealed_fill, on_index_sealed_keys_read,
-        on_raw_publication_waiting, FailpointGuard,
+        on_index_filled, on_index_sealed_fill, on_index_sealed_keys_read, FailpointGuard,
     };
 
     enum Commit {
@@ -436,10 +435,6 @@ mod windows {
         on_index_sealed_fill(hook);
     }
 
-    fn raw_waits(hook: Box<dyn FnOnce()>) {
-        on_raw_publication_waiting(hook);
-    }
-
     #[test]
     fn a_commit_reaching_a_table_while_a_unique_index_is_filled_waits_and_is_judged_by_it() {
         for kind in KINDS {
@@ -478,28 +473,63 @@ mod windows {
     }
 
     /// A raw publication of the building transaction that begins once the
-    /// build looked for one waits for the index, and the index finds it
+    /// build looked for one is refused, publishing nothing, and publishes
+    /// once the index stands: from the store the build reads, which it
+    /// holds as it is refused, or from another
     #[test]
-    fn a_raw_publication_reaching_a_table_while_its_transaction_fills_an_index_waits() {
+    fn a_raw_publication_reaching_a_table_while_its_transaction_fills_an_index_is_refused() {
+        for same_store in [true, false] {
+            let _guard = FailpointGuard::new();
+            let name = format!("raw_window_{same_store}");
+            let db = table(Kind::Memory, std::path::Path::new(""), &name);
+            let mut txn = db.engine().begin_transaction().unwrap();
+            let mut raw = raw_handle(&db, txn.id());
+            raw.insert(row(2, 9)).unwrap();
+            let store = std::sync::Arc::clone(raw.txn_versions().unwrap());
+            let publish = move || store.write_store().commit();
+            let build = || match same_store {
+                true => raw.create_index("ix", &["u"], true),
+                false => (txn.get_table("q").unwrap()).create_index("ix", &["u"], false),
+            };
+            let (built, waited, published) = in_window(filled, commit_waits, publish, build);
+            built.unwrap();
+            assert!(!waited, "{same_store}");
+            assert!(
+                matches!(published, Err(Error::WriteConflict { .. })),
+                "{same_store}: {published:?}"
+            );
+            (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+            drop(raw);
+            txn.commit().unwrap();
+            assert_eq!(indexed(&db, 9), vec![2], "{same_store}");
+        }
+    }
+
+    /// A raw publication to one table, still parking, refuses no index
+    /// its transaction builds on another
+    #[test]
+    fn a_raw_publication_to_one_table_refuses_no_index_on_another() {
         let _guard = FailpointGuard::new();
-        let db = table(Kind::Memory, std::path::Path::new(""), "raw_window");
-        let mut txn = db.engine().begin_transaction().unwrap();
-        let (writer, txn_id) = (db.clone(), txn.id());
-        let publish = move || {
-            let mut raw = raw_handle(&writer, txn_id);
-            raw.insert(row(2, 9))?;
-            raw.txn_versions().unwrap().write_store().commit()
+        let db = table(Kind::Memory, std::path::Path::new(""), "raw_two_tables");
+        db.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, u INTEGER)", ())
+            .unwrap();
+        let txn = db.engine().begin_transaction().unwrap();
+        let other = {
+            use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+            let store = db.engine().get_version_store("b").unwrap();
+            let local = TransactionVersionStore::new(std::sync::Arc::clone(&store), txn.id());
+            stoolap::storage::mvcc::MVCCTable::new(txn.id(), store, local)
         };
-        let table = txn.get_table("q").unwrap();
-        let (built, waited, published) = in_window(filled, raw_waits, publish, || {
-            table.create_index("ix", &["u"], false)
+        let built: Slot<Result<(), Error>> = Default::default();
+        let result = std::rc::Rc::clone(&built);
+        stoolap::test_failpoints::after_raw_publication_made(move || {
+            result.set(Some(other.create_index("bx", &["u"], false)));
         });
-        built.unwrap();
-        published.unwrap();
-        assert!(waited);
-        drop(table);
-        txn.commit().unwrap();
-        assert_eq!(indexed(&db, 9), vec![2]);
+        let mut raw = raw_handle(&db, txn.id());
+        raw.insert(row(2, 9)).unwrap();
+        (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+        let built = built.take().expect("the publication was made");
+        assert!(built.is_ok(), "{built:?}");
     }
 
     #[test]
