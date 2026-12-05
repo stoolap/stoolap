@@ -8180,9 +8180,9 @@ impl Executor {
         columns: &[String],
         read: impl FnOnce(&[SharedProgram]) -> R,
     ) -> Result<R> {
-        // No programs when the keys do not compile here, which the same plan
-        // and columns decide again on every run; a function not found yet
-        // is the one refusal a later run may not repeat
+        // No programs when a key's names or a subquery refuse it, which the
+        // same plan and columns decide again on every run; a refusal a
+        // function registered later may lift is not held
         let compile = || -> Result<Option<BuiltPrograms>> {
             let registry = global_registry();
             let scoped = held.filter(|held| held.sides_merge());
@@ -8199,6 +8199,10 @@ impl Executor {
             let alias = |id: &Identifier| select_alias(stmt, id);
             let mut programs = BuiltPrograms::new();
             for ob in &stmt.order_by {
+                // A subquery runs only in a prepared plan, never here
+                if Self::has_subqueries(&ob.expression) {
+                    return Ok(None);
+                }
                 let Ok(key) =
                     (scoped.map(|held| held.bind_joined(&ob.expression, &alias))).transpose()
                 else {
@@ -8208,11 +8212,11 @@ impl Executor {
                     .compile(key.as_ref().unwrap_or(&ob.expression))
                 {
                     Ok(program) => programs.push(CompactArc::new(program)),
-                    // A function registered later may compile on the next run
-                    Err(e @ CompileError::FunctionNotFound(_)) => {
-                        return Err(Error::internal(format!("Compile error: {}", e)))
+                    Err(CompileError::ColumnNotFound(_) | CompileError::Ambiguous(_)) => {
+                        return Ok(None)
                     }
-                    Err(_) => return Ok(None),
+                    // A function registered later may compile on the next run
+                    Err(e) => return Err(Error::internal(format!("Compile error: {}", e))),
                 }
             }
             Ok(Some(programs))

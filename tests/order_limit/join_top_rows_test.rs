@@ -22,7 +22,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use stoolap::core::Value;
 use stoolap::functions::scalar::SleepFunction;
-use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
+use stoolap::functions::{
+    global_registry, AggregateFunction, FunctionDataType, FunctionInfo, FunctionSignature,
+    FunctionType, ScalarFunction,
+};
 use stoolap::Database;
 
 use crate::oracle;
@@ -403,6 +406,81 @@ fn a_key_naming_a_function_registered_later_is_compiled_again() {
     );
     global_registry().register_scalar::<LateKey>().unwrap();
     assert_eq!(run().unwrap(), vec![Value::Integer(0)]);
+
+    // The same when the name first holds only an aggregate, which the key
+    // cannot read where the rows are not grouped
+    global_registry()
+        .register_aggregate::<LatePairAggregate>()
+        .unwrap();
+    let stmt = db
+        .prepare(
+            "SELECT CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER) AS v \
+             FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+             ORDER BY JOIN_TOP_LATE_PAIR(b.k) DESC LIMIT 1",
+        )
+        .unwrap();
+    let run = || -> stoolap::core::Result<Vec<Value>> {
+        stmt.query(())?.map(|row| row?.get::<Value>(0)).collect()
+    };
+    let _ = run();
+    global_registry().register_scalar::<LatePair>().unwrap();
+    assert_eq!(run().unwrap(), vec![Value::Integer(0)]);
+}
+
+/// Its argument, registered under the name of an aggregate already there
+#[derive(Default)]
+struct LatePair;
+
+impl ScalarFunction for LatePair {
+    fn name(&self) -> &str {
+        "JOIN_TOP_LATE_PAIR"
+    }
+
+    fn info(&self) -> FunctionInfo {
+        FunctionInfo {
+            name: "JOIN_TOP_LATE_PAIR".into(),
+            ..SleepFunction.info()
+        }
+    }
+
+    fn evaluate(&self, args: &[Value]) -> stoolap::core::Result<Value> {
+        Ok(args[0].clone())
+    }
+
+    fn clone_box(&self) -> Box<dyn ScalarFunction> {
+        Box::new(Self)
+    }
+}
+
+/// An aggregate answering NULL, under the name `LatePair` takes later
+#[derive(Default)]
+struct LatePairAggregate;
+
+impl AggregateFunction for LatePairAggregate {
+    fn name(&self) -> &str {
+        "JOIN_TOP_LATE_PAIR"
+    }
+
+    fn info(&self) -> FunctionInfo {
+        FunctionInfo::new(
+            "JOIN_TOP_LATE_PAIR",
+            FunctionType::Aggregate,
+            "answers NULL",
+            FunctionSignature::new(FunctionDataType::Any, vec![FunctionDataType::Any], 1, 1),
+        )
+    }
+
+    fn accumulate(&mut self, _value: &Value) {}
+
+    fn result(&self) -> stoolap::core::Result<Value> {
+        Ok(Value::Null(stoolap::core::DataType::Integer))
+    }
+
+    fn reset(&mut self) {}
+
+    fn clone_box(&self) -> Box<dyn AggregateFunction> {
+        Box::new(Self)
+    }
 }
 
 /// Tables `a`, `b`, `c` and `d` where `a RIGHT JOIN b USING (k)` has a row
