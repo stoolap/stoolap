@@ -387,3 +387,68 @@ fn a_bucket_of_a_volume_of_far_times_groups_as_its_parameter_twin() {
     assert_eq!(got, Ok(want.map(String::from).collect()));
     assert_eq!(taken, ["storage_grouped"]);
 }
+
+#[test]
+fn a_bucket_of_a_volume_of_far_times_keeps_the_statements_order() {
+    // Each case's rows, sealed then written, a statement and its answer
+    let cases: &[(&[&str], &str, &[&str])] = &[
+        // A group past the LIMIT whose sum overflows
+        (
+            &[
+                "(1, '2500-01-01 10:00:00', 1)",
+                "(2, '2500-01-02 10:00:00', 9223372036854775807), (3, '2500-01-02 11:00:00', 1)",
+            ],
+            "SELECT DATE_TRUNC('day', ts) AS b, SUM(v) AS s FROM t GROUP BY 1 LIMIT 1",
+            &["columns: b|s", "2500-01-01T00:00:00+00:00|i:1"],
+        ),
+        // Equal values of two types: the sealed row's is read first
+        (
+            &[
+                "(1, '2500-01-02 10:00:00', -1)",
+                "(2, '2500-01-02 11:00:00', 1)",
+            ],
+            "SELECT DATE_TRUNC('day', ts) AS b, MIN(CASE WHEN v > 0 THEN 2 ELSE 2.0 END) AS m \
+             FROM t GROUP BY 1",
+            &["columns: b|m", "2500-01-02T00:00:00+00:00|f:2.0"],
+        ),
+    ];
+    for (rows, sql, want) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+        let db = Database::open(&dsn).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP, v INTEGER)",
+            (),
+        )
+        .unwrap();
+        db.execute(&format!("INSERT INTO t VALUES {}", rows[0]), ())
+            .unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        db.execute(&format!("INSERT INTO t VALUES {}", rows[1]), ())
+            .unwrap();
+        let (got, _) = run(&db, sql);
+        let want = want.iter().map(|row| row.to_string()).collect();
+        assert_eq!(got, Ok(want), "{sql}");
+    }
+
+    // The older volume's bucket error comes before the newer one's overflow
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP, v INTEGER)",
+        "INSERT INTO t VALUES (1, '0000-01-01 00:00:00', 0)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO t VALUES (2, '2500-01-02 10:00:00', 9223372036854775807)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let sql = "SELECT DATE_TRUNC('week', ts), COUNT(v * 2) FROM t GROUP BY 1";
+    let (got, _) = run(&db, sql);
+    let want = "type error: 0000-01-01 00:00:00 UTC truncated to its bucket is out of range";
+    assert!(
+        got.as_ref().is_err_and(|error| error.starts_with(want)),
+        "{got:?}"
+    );
+}

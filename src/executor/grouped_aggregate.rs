@@ -217,6 +217,8 @@ impl Executor {
         // its slot
         let mut groups = Vec::with_capacity(names.len());
         let mut buckets = Vec::new();
+        // Each TIMESTAMP bucket's place and its call compiled
+        let mut timed = Vec::new();
         for GroupName { column, bucket } in names {
             let Some(at) = schema
                 .columns
@@ -232,7 +234,10 @@ impl Executor {
             // A bucket of a column that holds no TIMESTAMP is computed as
             // the same call with its unit a parameter is
             let read = match form {
-                KeyOf::Bucket(bucket, _) if schema.columns[at].data_type == DataType::Timestamp => {
+                KeyOf::Bucket(bucket, expr)
+                    if schema.columns[at].data_type == DataType::Timestamp =>
+                {
+                    timed.push((groups.len(), key_program(&expr, at, schema)));
                     GroupBy {
                         bucket: Some(bucket),
                         ..GroupBy::column(at)
@@ -255,18 +260,16 @@ impl Executor {
         // every pair of several columns, and every value of a computed key,
         // whose calls a group past the LIMIT could fail
         let computed = groups.iter().any(|(_, key)| key.program.is_some());
-        if (groups.len() > 1 || computed) && Self::limit_caps_groups(stmt) {
+        let capped = Self::limit_caps_groups(stmt);
+        if (groups.len() > 1 || computed) && capped {
             return Ok(None);
         }
         // Equal FLOATs may differ, 0.0 and -0.0, and a group shows the one
         // the statement reads first, an order a computed key's own read
         // keeps only by the hash grouping
         let float = |at: usize| schema.columns[at].data_type == DataType::Float;
-        if computed
-            && groups
-                .iter()
-                .any(|(_, key)| key.is_plain() && float(key.column))
-        {
+        let float_key = (groups.iter()).any(|(_, key)| key.is_plain() && float(key.column));
+        if computed && float_key {
             return Ok(None);
         }
         let (aggregations, non_aggregated) = match runs {
@@ -284,12 +287,18 @@ impl Executor {
             agg.expression.is_some() || column.is_none_or(float)
         };
         let ordered = |agg: &SqlAggregateFunction| matches!(agg.name.as_str(), "MIN" | "MAX");
-        if computed
-            && aggregations
-                .iter()
-                .any(|agg| ordered(agg) && may_float(agg))
-        {
+        let float_call = (aggregations.iter()).any(|agg| ordered(agg) && may_float(agg));
+        if computed && float_call {
             return Ok(None);
+        }
+        // A bucket reads a volume whose times are no nanoseconds as a
+        // computed key, by its program: given only where a computed key may
+        // be read, so the same rules hold for it, and its run's errors are
+        // the statement's read's to raise
+        if !capped && !float_key && !float_call {
+            for (at, program) in timed {
+                groups[at].1.program = program;
+            }
         }
         // A bucket's slot name is its alias when the SELECT list gives one
         let column = |name: &str| groups.iter().any(|(group, _)| eq_names(name, group));

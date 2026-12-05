@@ -9394,7 +9394,7 @@ impl Table for SegmentedTable {
             let group_column = match keys {
                 [] => GroupColumn::None,
                 [key] if !keyed(key) => return Ok(Some(None)),
-                [key] if key.program.is_some() => GroupColumn::Many,
+                [key] if key.program.is_some() && key.bucket.is_none() => GroupColumn::Many,
                 &[GroupBy {
                     column,
                     bucket: Some(bucket),
@@ -10796,11 +10796,15 @@ impl<'v> ManyGroups<'v> {
         for (key, radix) in group_by.iter().zip(radices) {
             let (at, bucket) = (key.column, key.bucket);
             // A bucket of words that are no nanoseconds is computed from the
-            // time each value reads as
+            // time each value reads as, where the statement gave the bucket
+            // the program a computed key has
             let far = |phys: &usize| bucket.is_some() && !vol.meta.words_are_nanos(*phys);
             let far = matches!(mapping.sources.get(at), Some(ColSource::Volume(phys)) if far(phys));
-            if key.program.is_some() || far {
-                computed.push((columns.len(), key));
+            match (&key.program, bucket) {
+                (None, _) if far => return Ok(None),
+                (Some(_), None) => computed.push((columns.len(), key)),
+                (Some(_), Some(_)) if far => computed.push((columns.len(), key)),
+                _ => {}
             }
             let slots = match (mapping.sources.get(at), bucket.filter(|_| !far)) {
                 (Some(ColSource::Default(value)), None) => KeySlots::Fixed(value.clone()),
