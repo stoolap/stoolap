@@ -4888,7 +4888,7 @@ impl Table for MVCCTable {
             is_unique,
             index_type,
             beside,
-            &mut |_| Ok(()),
+            &mut IndexJudge::new(&mut |_| Ok(()), false),
         )
     }
 
@@ -5131,7 +5131,7 @@ impl Table for MVCCTable {
             index.add_batch_slice(&entry_refs)?;
         }
         self.check_local_unique(&*index, &col_indices)?;
-        judge(&entries)?;
+        judge.judge(&entries)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::index_filled();
 
@@ -5152,6 +5152,7 @@ impl Table for MVCCTable {
         metric: crate::storage::index::HnswDistanceMetric,
     ) -> Result<()> {
         super::engine::check_index_name(name, IndexType::Hnsw)?;
+        let _hold = self.hold_commits_for_index()?;
         let schema = self.version_store.schema();
         let (col_idx, col) = schema
             .find_column(column)
@@ -5200,10 +5201,10 @@ impl Table for MVCCTable {
 
         // Populate with existing data
         let mut entries: Vec<(i64, Vec<Value>)> = Vec::new();
-        for row_id in self.version_store.get_all_visible_row_ids(self.reader()) {
+        for row_id in self.version_store.get_all_visible_row_ids(NEWEST_COMMITTED) {
             if let Some(version) = self
                 .version_store
-                .get_visible_version(row_id, self.reader())
+                .get_visible_version(row_id, NEWEST_COMMITTED)
                 && !version.is_deleted()
             {
                 let val = version
@@ -5222,6 +5223,8 @@ impl Table for MVCCTable {
             index.add_batch_slice(&entry_refs)?;
         }
         self.check_local_unique(&*index, &[col_idx])?;
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::index_filled();
 
         self.version_store.add_index(name.to_string(), index);
         Ok(())
@@ -5470,7 +5473,9 @@ impl Table for MVCCTable {
         is_unique: bool,
         custom_name: Option<&str>,
     ) -> Result<()> {
-        self.create_btree_index_judged(column_name, is_unique, custom_name, &mut |_| Ok(()))
+        let mut accept = |_: &[(i64, Vec<Value>)]| Ok(());
+        let judge = &mut IndexJudge::new(&mut accept, false);
+        self.create_btree_index_judged(column_name, is_unique, custom_name, judge)
     }
 
     fn create_btree_index_judged(
@@ -5555,7 +5560,7 @@ impl Table for MVCCTable {
             index.add_batch_slice(&entry_refs)?;
         }
         self.check_local_unique(&index, &[col_idx])?;
-        judge(&entries)?;
+        judge.judge(&entries)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::index_filled();
 

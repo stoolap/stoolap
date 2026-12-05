@@ -191,13 +191,91 @@ fn a_sealed_row_an_open_transaction_deletes_still_refuses_a_unique_index() {
     assert_eq!(count(&db, 7), 2);
 }
 
+/// The index stands whether the building transaction commits or not: its
+/// own delete does not take the sealed row out of the judge either
+#[test]
+fn a_sealed_row_the_building_transaction_deletes_still_refuses_its_unique_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = table(Kind::Sealed, dir.path(), "own_delete");
+    db.execute("INSERT INTO q VALUES (2, 7)", ()).unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let mut handle = txn.get_table("q").unwrap();
+    assert_eq!(handle.delete_by_row_ids(&[1]).unwrap(), 1);
+    let created = handle.create_index("uq", &["u"], true);
+    assert!(is_unique_error(&created), "{created:?}");
+    drop(handle);
+    txn.rollback().unwrap();
+    assert_eq!(count(&db, 7), 2);
+    let again = db.execute("INSERT INTO q VALUES (4, 7)", ());
+    assert!(again.is_ok(), "{again:?}");
+}
+
+/// A handle that read the table before a column was renamed builds no
+/// index over the new name: the sealed rows would be judged by the old
+/// schema
+#[test]
+fn a_handle_older_than_a_column_rename_builds_no_unique_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = table(Kind::Sealed, dir.path(), "renamed");
+    db.execute("UPDATE q SET u = 7 WHERE id = 3", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let txn = db.engine().begin_transaction().unwrap();
+    let handle = txn.get_table("q").unwrap();
+    db.execute("ALTER TABLE q RENAME COLUMN u TO v", ())
+        .unwrap();
+    let created = handle.create_index("uq", &["v"], true);
+    assert!(
+        matches!(created, Err(Error::SchemaChanged { .. })),
+        "{created:?}"
+    );
+    drop((handle, txn));
+    let again = db.execute("CREATE UNIQUE INDEX uq ON q(v)", ());
+    assert!(is_unique_error(&again), "{again:?}");
+}
+
+/// The vector of `h` nearest the origin, through the HNSW index on `v`
+fn nearest(db: &Database) -> i64 {
+    let sql = "SELECT id FROM h ORDER BY VEC_DISTANCE_L2(v, '[0, 0]') LIMIT 1";
+    db.query_one(sql, ()).unwrap()
+}
+
+/// `h` with four vectors away from the origin; a test adds row 9 nearest it
+fn vectors(db: &Database) {
+    db.execute("CREATE TABLE h (id INTEGER PRIMARY KEY, v VECTOR(2))", ())
+        .unwrap();
+    for id in 1..=4 {
+        let sql = format!("INSERT INTO h VALUES ({id}, '[{id}, {id}]')");
+        db.execute(&sql, ()).unwrap();
+    }
+}
+
+#[test]
+fn an_hnsw_index_with_options_made_in_a_snapshot_transaction_holds_rows_committed_since() {
+    let db = Database::open("memory://index_build_commits_hnsw_snapshot").unwrap();
+    vectors(&db);
+    let txn = db
+        .engine()
+        .begin_transaction_with_level(IsolationLevel::SnapshotIsolation)
+        .unwrap();
+    let handle = txn.get_table("h").unwrap();
+    db.execute("INSERT INTO h VALUES (9, '[0.5, 0.5]')", ())
+        .unwrap();
+    let metric = stoolap::storage::index::HnswDistanceMetric::L2;
+    handle
+        .create_hnsw_index("hx", "v", false, 16, 64, 64, metric)
+        .unwrap();
+    drop((handle, txn));
+    assert_eq!(nearest(&db), 9);
+}
+
 #[cfg(feature = "test-failpoints")]
 mod windows {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
     use stoolap::test_failpoints::{
-        on_commit_waiting_for_index, on_index_filled, on_index_sealed_keys_read, FailpointGuard,
+        after_side_files_compared, on_commit_waiting_for_index, on_ddl_guard_waiting,
+        on_index_build_waiting, on_index_filled, on_index_sealed_keys_read, FailpointGuard,
     };
 
     enum Commit {
@@ -207,26 +285,26 @@ mod windows {
 
     type Slot<T> = std::rc::Rc<std::cell::Cell<Option<T>>>;
 
-    /// Commits `write` in another session from inside the index build's
-    /// window `arm` opens; whether the commit waited for the index, and
-    /// its result once the build is over
-    fn commit_in_window(
-        db: &Database,
+    /// Runs `work` in another thread from inside the index build's window
+    /// `arm` opens, until it ends or reaches the wait `waits` reports;
+    /// the build's result, whether the work waited, and the work's result
+    /// once the build is over
+    fn in_window(
         arm: fn(Box<dyn FnOnce()>),
-        write: &'static str,
+        waits: fn(Box<dyn FnOnce()>),
+        work: impl FnOnce() -> Result<(), Error> + Send + 'static,
         build: impl FnOnce() -> Result<(), Error>,
     ) -> (Result<(), Error>, bool, Result<(), Error>) {
-        let writer = db.clone();
         let slot: Slot<(bool, mpsc::Receiver<Commit>)> = Default::default();
         let first = std::rc::Rc::clone(&slot);
         arm(Box::new(move || {
             let (sent, commit) = mpsc::channel();
             std::thread::spawn(move || {
                 let waiting = sent.clone();
-                on_commit_waiting_for_index(move || {
+                waits(Box::new(move || {
                     let _ = waiting.send(Commit::Waiting);
-                });
-                let _ = sent.send(Commit::Done(writer.execute(write, ()).map(drop)));
+                }));
+                let _ = sent.send(Commit::Done(work()));
             });
             match commit.recv_timeout(Duration::from_secs(10)).unwrap() {
                 Commit::Waiting => first.set(Some((true, commit))),
@@ -244,6 +322,31 @@ mod windows {
             Commit::Waiting => unreachable!("the commit waits once"),
         };
         (built, waited, committed)
+    }
+
+    /// Commits `write` in another session from inside the window `arm`
+    /// opens; see [`in_window`]
+    fn commit_in_window(
+        db: &Database,
+        arm: fn(Box<dyn FnOnce()>),
+        write: &'static str,
+        build: impl FnOnce() -> Result<(), Error>,
+    ) -> (Result<(), Error>, bool, Result<(), Error>) {
+        let writer = db.clone();
+        let work = move || writer.execute(write, ()).map(drop);
+        in_window(arm, commit_waits, work, build)
+    }
+
+    fn commit_waits(hook: Box<dyn FnOnce()>) {
+        on_commit_waiting_for_index(hook);
+    }
+
+    fn ddl_waits(hook: Box<dyn FnOnce()>) {
+        on_ddl_guard_waiting(hook);
+    }
+
+    fn build_waits(hook: Box<dyn FnOnce()>) {
+        on_index_build_waiting(hook);
     }
 
     fn filled(hook: Box<dyn FnOnce()>) {
@@ -328,20 +431,47 @@ mod windows {
         let dir = tempfile::tempdir().unwrap();
         let db = table(Kind::Sealed, dir.path(), "seal");
         let beside = db.clone();
-        let sealing: Slot<std::thread::JoinHandle<()>> = Default::default();
-        let started = std::rc::Rc::clone(&sealing);
-        on_index_sealed_keys_read(move || {
-            beside.execute("INSERT INTO q VALUES (2, 7)", ()).unwrap();
-            started.set(Some(std::thread::spawn(move || {
-                beside.execute("PRAGMA CHECKPOINT", ()).unwrap();
-            })));
-            // Long enough for the seal to finish when nothing holds it
-            std::thread::sleep(Duration::from_millis(200));
+        let seal = move || {
+            beside.execute("INSERT INTO q VALUES (2, 7)", ())?;
+            beside.execute("PRAGMA CHECKPOINT", ()).map(drop)
+        };
+        let (created, waited, sealed) = in_window(sealed_keys_read, ddl_waits, seal, || {
+            build_unique(&db, Build::Handle)
         });
-        let created = build_unique(&db, Build::Handle);
-        sealing.take().unwrap().join().unwrap();
+        sealed.unwrap();
+        assert!(waited);
         assert!(is_unique_error(&created), "{created:?}");
         assert_eq!(count(&db, 7), 2);
+    }
+
+    /// A volume load publishing after the sealed keys were read would add
+    /// rows neither pass sees: it waits for the build, and then finds the
+    /// unique index standing
+    #[test]
+    fn a_volume_load_while_a_unique_index_reads_the_volumes_waits_for_the_index() {
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = table(Kind::Sealed, dir.path(), "copy");
+        let csv = dir.path().join("rows.csv");
+        // Enough rows past the volume's ids to go to a volume of their own,
+        // one of them holding the sealed row's key
+        let mut text = String::from("id,u\n10,7\n");
+        for id in 11..=65_546 {
+            text.push_str(&format!("{id},{}\n", id + 100));
+        }
+        std::fs::write(&csv, text).unwrap();
+        let beside = db.clone();
+        let copy = move || {
+            let sql = format!("COPY q FROM '{}'", csv.display());
+            beside.execute(&sql, ()).map(drop)
+        };
+        let (created, waited, copied) = in_window(sealed_keys_read, ddl_waits, copy, || {
+            build_unique(&db, Build::Handle)
+        });
+        created.unwrap();
+        assert!(waited);
+        assert!(is_unique_error(&copied), "{copied:?}");
+        assert_eq!(count(&db, 7), 1);
     }
 
     #[test]
@@ -374,25 +504,120 @@ mod windows {
         let _guard = FailpointGuard::new();
         let db = table(Kind::Memory, std::path::Path::new(""), "same_name");
         let beside = db.clone();
-        let second: Slot<std::thread::JoinHandle<Result<(), Error>>> = Default::default();
-        let started = std::rc::Rc::clone(&second);
-        on_index_filled(move || {
-            started.set(Some(std::thread::spawn(move || {
-                let txn = beside.engine().begin_transaction().unwrap();
-                let table = txn.get_table("q").unwrap();
-                table.create_index("ix", &["id"], false)
-            })));
-            // Long enough for the second build to reach the table
-            std::thread::sleep(Duration::from_millis(100));
+        let second = move || {
+            let txn = beside.engine().begin_transaction().unwrap();
+            let table = txn.get_table("q").unwrap();
+            table.create_index("ix", &["id"], false)
+        };
+        let (first, waited, second) = in_window(filled, build_waits, second, || {
+            let txn = db.engine().begin_transaction().unwrap();
+            let table = txn.get_table("q").unwrap();
+            table.create_index("ix", &["u"], false)
         });
-        let txn = db.engine().begin_transaction().unwrap();
-        let table = txn.get_table("q").unwrap();
-        table.create_index("ix", &["u"], false).unwrap();
-        let second = second.take().unwrap().join().unwrap();
+        first.unwrap();
+        assert!(waited);
         assert!(
             matches!(second, Err(Error::IndexAlreadyExists(_))),
             "{second:?}"
         );
         assert_eq!(indexed(&db, 7), vec![1]);
+    }
+
+    #[test]
+    fn a_commit_reaching_a_table_while_an_hnsw_index_with_options_is_filled_is_found_by_it() {
+        let _guard = FailpointGuard::new();
+        let db = Database::open("memory://index_build_commits_hnsw_window").unwrap();
+        vectors(&db);
+        let build = || {
+            let sql = "CREATE INDEX hx ON h(v) USING HNSW WITH (m = 16)";
+            db.execute(sql, ()).map(drop)
+        };
+        let (built, waited, committed) =
+            commit_in_window(&db, filled, "INSERT INTO h VALUES (9, '[0.5, 0.5]')", build);
+        built.unwrap();
+        committed.unwrap();
+        assert!(waited);
+        assert_eq!(nearest(&db), 9);
+    }
+
+    thread_local! {
+        static IN_SETTER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs the armed callback once, then answers its argument
+    #[derive(Default)]
+    struct InSetter;
+
+    impl stoolap::functions::ScalarFunction for InSetter {
+        fn name(&self) -> &str {
+            "INDEX_BUILD_IN_SETTER"
+        }
+        fn info(&self) -> stoolap::functions::FunctionInfo {
+            use stoolap::functions::{
+                FunctionDataType, FunctionInfo, FunctionSignature, FunctionType,
+            };
+            FunctionInfo::new(
+                "INDEX_BUILD_IN_SETTER",
+                FunctionType::Scalar,
+                "runs the armed callback once",
+                FunctionSignature::new(FunctionDataType::Any, vec![FunctionDataType::Any], 1, 1),
+            )
+            .non_deterministic()
+        }
+        fn evaluate(&self, args: &[Value]) -> stoolap::core::Result<Value> {
+            if let Some(run) = IN_SETTER.with(|slot| slot.borrow_mut().take()) {
+                run();
+            }
+            Ok(args[0].clone())
+        }
+        fn clone_box(&self) -> Box<dyn stoolap::functions::ScalarFunction> {
+            Box::new(InSetter)
+        }
+    }
+
+    /// An `UPDATE` setter holds its table's seal fence for reading; a seal
+    /// holding the DDL guard waits for it. An index the setter builds on
+    /// the table gets a write conflict instead of waiting for that guard
+    #[test]
+    fn an_index_built_by_a_setter_while_a_seal_waits_for_it_is_refused_not_left_waiting() {
+        let _guard = FailpointGuard::new();
+        stoolap::functions::registry::global_registry()
+            .register_scalar::<InSetter>()
+            .unwrap();
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let db = table(Kind::Sealed, dir.path(), "setter");
+            db.execute("INSERT INTO q VALUES (4, 9)", ()).unwrap();
+            let beside = db.clone();
+            let created = std::rc::Rc::new(std::cell::Cell::new(None));
+            let slot = std::rc::Rc::clone(&created);
+            let sealing = std::rc::Rc::new(std::cell::Cell::new(None));
+            let started = std::rc::Rc::clone(&sealing);
+            IN_SETTER.with(|setter| {
+                *setter.borrow_mut() = Some(Box::new(move || {
+                    let (held, holding) = mpsc::channel();
+                    let sealer = beside.clone();
+                    started.set(Some(std::thread::spawn(move || {
+                        after_side_files_compared(move || {
+                            let _ = held.send(());
+                        });
+                        sealer.execute("PRAGMA CHECKPOINT", ()).map(drop)
+                    })));
+                    // The seal holds the DDL guard and goes on to the fence
+                    holding.recv_timeout(Duration::from_secs(10)).unwrap();
+                    let txn = beside.engine().begin_transaction().unwrap();
+                    let table = txn.get_table("q").unwrap();
+                    slot.set(Some(table.create_index("ix", &["u"], false)));
+                }))
+            });
+            let updated = db.execute("UPDATE q SET u = INDEX_BUILD_IN_SETTER(u) WHERE id = 4", ());
+            let sealed = sealing.take().unwrap().join().unwrap();
+            let refused = matches!(created.take(), Some(Err(Error::WriteConflict { .. })));
+            let _ = done.send((updated.ok(), refused, sealed.is_ok()));
+        });
+        let finished = finished.recv_timeout(Duration::from_secs(20));
+        assert_eq!(finished, Ok((Some(1), true, true)));
     }
 }

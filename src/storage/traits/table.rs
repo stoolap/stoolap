@@ -43,8 +43,37 @@ impl<T: Table> AsTable for T {
 }
 
 /// What an index build hands the rows it filled the index with, as (row
-/// id, key), before the index is added; an error refuses the index
-pub type IndexJudge<'a> = dyn FnMut(&[(i64, Vec<Value>)]) -> Result<()> + 'a;
+/// id, key), before the index is added; an error refuses the index. Only
+/// the crate builds one or asks it
+pub struct IndexJudge<'a> {
+    check: &'a mut JudgeRows<'a>,
+    /// The table has sealed rows the filled rows are judged against
+    sealed: bool,
+}
+
+type JudgeRows<'a> = dyn FnMut(&[(i64, Vec<Value>)]) -> Result<()> + 'a;
+
+impl<'a> IndexJudge<'a> {
+    pub(crate) fn new(check: &'a mut JudgeRows<'a>, sealed: bool) -> Self {
+        Self { check, sealed }
+    }
+
+    /// Judges the rows the index was filled with
+    pub(crate) fn judge(&mut self, rows: &[(i64, Vec<Value>)]) -> Result<()> {
+        (self.check)(rows)
+    }
+
+    /// For a table that cannot hand over its rows: refused when there are
+    /// sealed rows to judge them against
+    pub(crate) fn without_rows(&self) -> Result<()> {
+        match self.sealed {
+            true => Err(Error::NotSupported(
+                "a unique index over sealed rows on this table".to_string(),
+            )),
+            false => Ok(()),
+        }
+    }
+}
 
 /// The volume key check a segmented table runs inside its hot table's
 /// insert, and what it keeps of the row; only the crate builds one
@@ -1006,7 +1035,9 @@ pub trait Table: Send + Sync + AsTable {
     /// Creates an index as [`Self::create_index_beside`] does, handing
     /// `judge` the rows it was filled with, as (row id, key), before it is
     /// added; an error from `judge` leaves no index behind. A table that
-    /// cannot hand its rows over hands none, and judges before it creates
+    /// cannot hand its rows over is refused one over sealed rows, and
+    /// otherwise creates it as [`Self::create_index`] or
+    /// [`Self::create_index_beside`] does
     fn create_index_judged(
         &self,
         name: &str,
@@ -1016,8 +1047,11 @@ pub trait Table: Send + Sync + AsTable {
         beside: Option<&str>,
         judge: &mut IndexJudge<'_>,
     ) -> Result<()> {
-        judge(&[])?;
-        self.create_index_beside(name, columns, is_unique, index_type, beside)
+        judge.without_rows()?;
+        match (index_type, beside) {
+            (None, None) => self.create_index(name, columns, is_unique),
+            _ => self.create_index_beside(name, columns, is_unique, index_type, beside),
+        }
     }
 
     /// Creates an HNSW index with custom parameters
@@ -1086,7 +1120,7 @@ pub trait Table: Send + Sync + AsTable {
         custom_name: Option<&str>,
         judge: &mut IndexJudge<'_>,
     ) -> Result<()> {
-        judge(&[])?;
+        judge.without_rows()?;
         self.create_btree_index(column_name, is_unique, custom_name)
     }
 

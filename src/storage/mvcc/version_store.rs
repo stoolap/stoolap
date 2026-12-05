@@ -5096,6 +5096,8 @@ impl VersionStore {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::index_build_waiting();
             if cfg!(target_arch = "wasm32")
                 || crate::common::time_compat::Instant::now() >= deadline
             {

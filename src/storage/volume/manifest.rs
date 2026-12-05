@@ -2221,9 +2221,25 @@ impl SegmentManager {
     }
 
     /// The DDL guard an index build holds, so the volumes stay as it read
-    /// them and no seal moves hot rows out from under it
-    pub(crate) fn hold_volumes(&self) -> Option<parking_lot::ReentrantMutexGuard<'_, ()>> {
-        self.ddl.get().map(|ddl| ddl.lock())
+    /// them and no seal moves hot rows out from under it; None when no
+    /// engine handed one over. Err when another thread holds it for `wait`:
+    /// a seal holding it may wait for a read this thread holds
+    pub(crate) fn hold_volumes(
+        &self,
+        wait: std::time::Duration,
+    ) -> std::result::Result<Option<parking_lot::ReentrantMutexGuard<'_, ()>>, ()> {
+        let Some(ddl) = self.ddl.get() else {
+            return Ok(None);
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let held = ddl.try_lock_for(wait);
+        // Single-threaded: a guard held now is held by this thread
+        #[cfg(target_arch = "wasm32")]
+        let held = {
+            let _ = wait;
+            ddl.try_lock()
+        };
+        held.map(Some).ok_or(())
     }
 
     /// Get the table name.

@@ -2546,15 +2546,12 @@ impl SegmentedTable {
         let ts = self.segment_mgr.tombstone_set_arc();
         let mut seen_values: ahash::AHashMap<Vec<Value>, i64> = ahash::AHashMap::new();
 
-        // Build skip set: hot row_ids + pending tombstones for this transaction.
-        // Inside an explicit transaction, uncommitted UPDATEs create pending
-        // local versions that shadow cold rows. has_row_id only sees committed
-        // rows, so we also need pending tombstones to skip rows being modified.
+        // Rows a hot version shadows. The building transaction's own pending
+        // tombstones do not count: the index stands whether it commits or
+        // rolls back, and a rollback brings the sealed row back
         let mut hot_skip: KeySet<i64> =
             KeySet::with_capacity_and_hasher(10_000, Default::default());
         self.hot.collect_hot_row_ids_into(&mut hot_skip);
-        self.segment_mgr
-            .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
 
         for (_, cs) in volumes.iter() {
             let vol = &cs.volume;
@@ -2617,8 +2614,8 @@ impl SegmentedTable {
 
     /// Refuses a unique index whose rows `hot`, as the hot store filled it
     /// with commits held off, hold a key of `sealed`: a sealed row counts
-    /// while no published tombstone, hot version (its own row's among them)
-    /// or pending tombstone of this transaction stands for it now
+    /// while no published tombstone or hot version (its own row's among
+    /// them) stands for it now
     fn judge_hot_against_sealed(
         &self,
         index_name: &str,
@@ -2632,8 +2629,6 @@ impl SegmentedTable {
         let ts = self.segment_mgr.tombstone_set_arc();
         let mut shadowed: KeySet<i64> = KeySet::default();
         self.hot.collect_hot_row_ids_into(&mut shadowed);
-        self.segment_mgr
-            .insert_pending_tombstones_into(self.pending(), &mut shadowed);
         for (_, key) in hot {
             if key.iter().any(Value::is_null) {
                 continue;
@@ -2653,6 +2648,26 @@ impl SegmentedTable {
         Ok(())
     }
 
+    /// The engine's DDL guard for an index build, so the volumes stay as
+    /// the build reads them: a write conflict when it is held elsewhere for
+    /// 2 s, and the schema error when a column changed since this handle
+    /// read its schema
+    fn hold_volumes(&self) -> Result<Option<parking_lot::ReentrantMutexGuard<'_, ()>>> {
+        let held = (self.segment_mgr)
+            .hold_volumes(std::time::Duration::from_secs(2))
+            .map_err(|()| {
+                crate::core::Error::write_conflict(
+                    self.name(),
+                    None,
+                    None,
+                    "another change held the database while an index waited for it",
+                )
+            })?;
+        self.segment_mgr
+            .check_schema_generation(self.schema_generation)?;
+        Ok(held)
+    }
+
     /// Builds a unique index, the volumes held: the sealed rows' keys are
     /// read with commits running, then the hot store fills the index with
     /// commits held off and hands its rows to be judged against them
@@ -2663,15 +2678,16 @@ impl SegmentedTable {
         create: impl FnOnce(&mut IndexJudge<'_>) -> Result<()>,
     ) -> Result<()> {
         if !self.segment_mgr.has_segments() {
-            return create(&mut |_| Ok(()));
+            return create(&mut IndexJudge::new(&mut |_| Ok(()), false));
         }
         let sealed = self.sealed_unique_keys(name, columns)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::index_sealed_keys_read();
-        create(&mut |hot| match &sealed {
+        let mut check = |hot: &[(i64, Vec<Value>)]| match &sealed {
             Some(sealed) => self.judge_hot_against_sealed(name, columns, sealed, hot),
             None => Ok(()),
-        })
+        };
+        create(&mut IndexJudge::new(&mut check, true))
     }
 
     /// An index the hot store created as HNSW, asked for or inferred from a
@@ -8731,7 +8747,7 @@ impl Table for SegmentedTable {
 
     fn create_index(&self, name: &str, columns: &[&str], is_unique: bool) -> Result<()> {
         self.segment_mgr.check_writable()?;
-        let _volumes = self.segment_mgr.hold_volumes();
+        let _volumes = self.hold_volumes()?;
         if is_unique {
             self.create_unique_judged(name, columns, |judge| {
                 (self.hot).create_index_judged(name, columns, is_unique, None, None, judge)
@@ -8761,7 +8777,7 @@ impl Table for SegmentedTable {
         beside: Option<&str>,
     ) -> Result<()> {
         self.segment_mgr.check_writable()?;
-        let _volumes = self.segment_mgr.hold_volumes();
+        let _volumes = self.hold_volumes()?;
         // HNSW unique validation happens during populate_index_from_cold via index.add().
         if is_unique && index_type != Some(IndexType::Hnsw) {
             self.create_unique_judged(name, columns, |judge| {
@@ -8785,6 +8801,7 @@ impl Table for SegmentedTable {
         metric: crate::storage::index::HnswDistanceMetric,
     ) -> Result<()> {
         self.segment_mgr.check_writable()?;
+        let _volumes = self.hold_volumes()?;
         // Delegate to hot store which creates the HNSW with custom params
         self.hot.create_hnsw_index(
             name,
@@ -8821,7 +8838,7 @@ impl Table for SegmentedTable {
         custom_name: Option<&str>,
     ) -> Result<()> {
         self.segment_mgr.check_writable()?;
-        let _volumes = self.segment_mgr.hold_volumes();
+        let _volumes = self.hold_volumes()?;
         if !is_unique {
             return self
                 .hot
@@ -11868,6 +11885,33 @@ mod tests {
 
         assert_eq!(table.row_count(Deadline::NONE).unwrap(), 2);
         assert_eq!(table.segment_count(), 0);
+    }
+
+    /// A hot table that makes indexes by `create_index` alone makes them
+    /// as before with no sealed rows, and is refused a unique one over
+    /// sealed rows it cannot judge its own rows against
+    #[test]
+    fn a_hot_table_with_no_judged_build_makes_its_indexes_as_before() {
+        let schema = test_schema();
+        let table = SegmentedTable::hot_only(Box::new(MockHotTable::new(schema.clone(), vec![])));
+        table.create_index("ix", &["value"], true).unwrap();
+        table.create_btree_index("value", true, None).unwrap();
+        let sealed = vec![(
+            1,
+            Row::from_values(vec![Value::Integer(1), Value::Float(10.0)]),
+        )];
+        let mgr = make_segment_mgr(&schema, &sealed);
+        let table = SegmentedTable::new(Box::new(MockHotTable::new(schema, vec![])), mgr);
+        table.create_index("ix", &["value"], false).unwrap();
+        for made in [
+            table.create_index("ux", &["value"], true),
+            table.create_btree_index("value", true, None),
+        ] {
+            assert!(
+                matches!(made, Err(crate::core::Error::NotSupported(_))),
+                "{made:?}"
+            );
+        }
     }
 
     #[test]
