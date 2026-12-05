@@ -8929,10 +8929,12 @@ impl Table for SegmentedTable {
                             (Some(_), None) => TieCut::Refused,
                             _ => TieCut::Off,
                         };
+                        // Walked forward, a smaller key is passed, not a stop:
+                        // the read from the group's start meets them first
                         passed += take_rows(
                             &mut run,
                             &mut keep,
-                            (slot, vcol, sorted),
+                            (slot, vcol, false),
                             &held_here,
                             &mut cut,
                         )?;
