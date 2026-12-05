@@ -998,3 +998,187 @@ fn a_row_committed_into_the_range_meanwhile_fails_the_copy() {
     assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 1);
     assert_eq!(volume_rows(&db), 0);
 }
+
+#[cfg(feature = "test-failpoints")]
+mod in_setter {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use stoolap::core::Value;
+
+    thread_local! {
+        static IN_SETTER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs the armed callback once, then answers its argument
+    #[derive(Default)]
+    struct InSetter;
+
+    impl stoolap::functions::ScalarFunction for InSetter {
+        fn name(&self) -> &str {
+            "COPY_IN_SETTER"
+        }
+        fn info(&self) -> stoolap::functions::FunctionInfo {
+            use stoolap::functions::{
+                FunctionDataType, FunctionInfo, FunctionSignature, FunctionType,
+            };
+            FunctionInfo::new(
+                "COPY_IN_SETTER",
+                FunctionType::Scalar,
+                "runs the armed callback once",
+                FunctionSignature::new(FunctionDataType::Any, vec![FunctionDataType::Any], 1, 1),
+            )
+            .non_deterministic()
+        }
+        fn evaluate(&self, args: &[Value]) -> stoolap::core::Result<Value> {
+            if let Some(run) = IN_SETTER.with(|slot| slot.borrow_mut().take()) {
+                run();
+            }
+            Ok(args[0].clone())
+        }
+        fn clone_box(&self) -> Box<dyn stoolap::functions::ScalarFunction> {
+            Box::new(InSetter)
+        }
+    }
+
+    /// An `UPDATE` setter holds the table's seal fence for reading; a COPY
+    /// publishing its volumes holds the DDL guard and waits for the fence.
+    /// A table the setter creates waits for the guard: the COPY gives its
+    /// volumes up and loads the rows through the table
+    #[test]
+    fn a_copy_publishing_while_a_setter_waits_for_the_ddl_guard_loads_through_the_table() {
+        let _guard = stoolap::test_failpoints::FailpointGuard::new();
+        let finished = copy_in_setter(|| {});
+        let loaded = Some((true, None, ROWS as usize));
+        assert_eq!(finished, Ok((Some(1), loaded, ROWS + 1)));
+    }
+
+    /// A COPY whose deadline passed while it waited for the fence loads no
+    /// row through the table, though the rows it read left charges unpaid
+    /// that would let some through unread by the clock
+    #[test]
+    fn a_copy_past_its_deadline_at_the_fence_loads_nothing_through_the_table() {
+        let _guard = stoolap::test_failpoints::FailpointGuard::new();
+        let finished = copy_in_setter(stoolap::test_failpoints::pass_deadline_checks_here);
+        let cancelled = Some((true, Some("QueryCancelled".to_string()), 0));
+        assert_eq!(finished, Ok((Some(1), cancelled, 1)));
+    }
+
+    /// A COPY whose deadline passes as it loads through the table stops
+    /// there: each row loaded is charged
+    #[test]
+    fn a_copy_whose_deadline_passes_as_it_loads_through_the_table_stops() {
+        let _guard = stoolap::test_failpoints::FailpointGuard::new();
+        let finished = copy_in_setter(|| {
+            stoolap::test_failpoints::pass_deadline_after_here(
+                stoolap::executor::DeadlineSite::Copy,
+                5,
+            )
+        });
+        let cancelled = Some((true, Some("QueryCancelled".to_string()), 5));
+        assert_eq!(finished, Ok((Some(1), cancelled, 1)));
+    }
+
+    /// Runs a COPY of `ROWS` rows with an hour's deadline from an `UPDATE`
+    /// setter on `t`, runs `at_ddl_guard` on the COPY's thread, whose
+    /// deadline modes stay with it, and creates a table once the COPY
+    /// holds the DDL guard: the rows updated, whether the table was made,
+    /// the COPY's error if any and the rows it loaded through the table,
+    /// and the rows `t` holds after
+    #[allow(clippy::type_complexity)]
+    fn copy_in_setter(
+        at_ddl_guard: fn(),
+    ) -> Result<(Option<i64>, Option<(bool, Option<String>, usize)>, i64), mpsc::RecvTimeoutError>
+    {
+        stoolap::functions::registry::global_registry()
+            .register_scalar::<InSetter>()
+            .unwrap();
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+            let db = open(&dir.path().join("db"));
+            db.execute(TABLE, ()).unwrap();
+            db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+                .unwrap();
+            let beside = db.clone();
+            let results = std::rc::Rc::new(std::cell::Cell::new(None));
+            let slot = std::rc::Rc::clone(&results);
+            IN_SETTER.with(|setter| {
+                *setter.borrow_mut() = Some(Box::new(move || {
+                    let (held, holding) = mpsc::channel();
+                    let loader = beside.clone();
+                    let copy = std::thread::spawn(move || {
+                        stoolap::test_failpoints::after_volume_load_holds_ddl(move || {
+                            at_ddl_guard();
+                            let _ = held.send(());
+                        });
+                        let copied = loader.execute_with_timeout(&copy_sql(&file), (), 3_600_000);
+                        (copied, stoolap::test_failpoints::volume_load_rows_drained())
+                    });
+                    // The COPY holds the DDL guard and goes on to the fence
+                    holding.recv_timeout(Duration::from_secs(30)).unwrap();
+                    let created = beside.execute("CREATE TABLE z (id INTEGER PRIMARY KEY)", ());
+                    let (copied, drained) = copy.join().unwrap();
+                    let error = copied.err().map(|error| match error {
+                        stoolap::Error::QueryCancelled => "QueryCancelled".to_string(),
+                        other => format!("{other:?}"),
+                    });
+                    slot.set(Some((created.is_ok(), error, drained)));
+                }))
+            });
+            let updated = db.execute("UPDATE t SET n = COPY_IN_SETTER(n) WHERE id = -1", ());
+            let rows = scalar(&db, "SELECT COUNT(*) FROM t");
+            let _ = done.send((updated.ok(), results.take(), rows));
+        });
+        finished.recv_timeout(Duration::from_secs(60))
+    }
+
+    /// A checkpoint that gives up a table's seal, its fence held by the
+    /// setter running it, leaves the table's rows to the log: the log is
+    /// synced before the checkpoint returns, in a mode that syncs no commit
+    #[test]
+    fn a_checkpoint_that_gives_up_a_seal_leaves_the_hot_rows_durable() {
+        let _guard = stoolap::test_failpoints::FailpointGuard::new();
+        stoolap::functions::registry::global_registry()
+            .register_scalar::<InSetter>()
+            .unwrap();
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let (db_dir, image) = (dir.path().join("db"), dir.path().join("image"));
+            let db = Database::open(&format!(
+                "file://{}?checkpoint_interval=3600&sync_mode=off&checkpoint_on_close=off",
+                db_dir.display()
+            ))
+            .unwrap();
+            db.execute(TABLE, ()).unwrap();
+            db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+                .unwrap();
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+            // Committed, in no synced file yet
+            db.execute("INSERT INTO t VALUES (7, 14, 'kept')", ())
+                .unwrap();
+            let beside = db.clone();
+            let checkpoint = std::rc::Rc::new(std::cell::Cell::new(None));
+            let slot = std::rc::Rc::clone(&checkpoint);
+            IN_SETTER.with(|setter| {
+                *setter.borrow_mut() = Some(Box::new(move || {
+                    slot.set(Some(beside.execute("PRAGMA CHECKPOINT", ()).is_ok()));
+                    crash_image(&db_dir, &image);
+                }))
+            });
+            let updated = db.execute("UPDATE t SET n = COPY_IN_SETTER(n) WHERE id = 7", ());
+            let reopened = Database::open(&format!(
+                "file://{}?checkpoint_interval=3600",
+                dir.path().join("image").display()
+            ))
+            .unwrap();
+            let kept = scalar(&reopened, "SELECT COUNT(*) FROM t WHERE id = 7");
+            let _ = done.send((updated.ok(), checkpoint.take(), kept));
+        });
+        let finished = finished.recv_timeout(Duration::from_secs(60));
+        assert_eq!(finished, Ok((Some(1), Some(true), 1)));
+    }
+}

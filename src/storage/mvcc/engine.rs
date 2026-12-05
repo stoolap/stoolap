@@ -655,6 +655,10 @@ const MAX_PATH_COMPONENT: usize = 255;
 /// name in its graph file's name
 pub(crate) const HNSW_FILE_NAME_EXTRA: usize = 29;
 
+/// How long a publication holding the DDL guard waits for a table's seal
+/// fence before it gives the table up for now
+pub(crate) const SEAL_FENCE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The bytes `name` takes where it is written, as given or lowercased
 fn name_len(name: &str) -> usize {
     name.len().max(name.to_lowercase().len())
@@ -7654,7 +7658,10 @@ impl MVCCEngine {
         if force {
             self.force_seal_all.store(true, Ordering::Release);
         }
-        let mut seal_result = self.seal_hot_buffers();
+        // Tables whose seal gave up waiting for the fence wait for the next
+        // cycle, not for the second pass below
+        let mut given_up = Vec::new();
+        let mut seal_result = self.seal_hot_buffers(&mut given_up);
         if force {
             self.force_seal_all.store(false, Ordering::Release);
         }
@@ -7672,7 +7679,7 @@ impl MVCCEngine {
         if seal_result.is_ok() && !all_hot_empty && !force {
             // Force-seal the stragglers (small tables below threshold)
             self.force_seal_all.store(true, Ordering::Release);
-            seal_result = self.seal_hot_buffers();
+            seal_result = self.seal_hot_buffers(&mut given_up);
             self.force_seal_all.store(false, Ordering::Release);
         }
 
@@ -7697,6 +7704,9 @@ impl MVCCEngine {
         let copied = if self.may_cut() {
             self.rerecord_ddl_to_wal()?
         } else {
+            // A table left hot, by a seal given up or rows committed since,
+            // is durable by the log alone, which no sync mode has synced yet
+            pm.sync_wal()?;
             None
         };
         #[cfg(feature = "test-failpoints")]
@@ -8398,9 +8408,16 @@ impl MVCCEngine {
     #[cfg(feature = "test-failpoints")]
     pub fn seal_for_test(&self) -> Result<()> {
         self.force_seal_all.store(true, Ordering::Release);
-        let sealed = self.seal_hot_buffers();
+        let sealed = self.seal_hot_buffers(&mut Vec::new());
         self.force_seal_all.store(false, Ordering::Release);
         sealed
+    }
+
+    /// Runs the checkpoint cycle the background thread runs on this thread:
+    /// a seal by the thresholds, then the stragglers
+    #[cfg(feature = "test-failpoints")]
+    pub fn background_checkpoint_for_test(&self) -> Result<()> {
+        self.checkpoint_cycle_inner(false)
     }
 
     /// Runs the compaction a checkpoint runs after its seal, without the
@@ -9784,7 +9801,11 @@ impl MVCCEngine {
     ///
     /// Threshold: 100K rows (first seal) or 10K rows (subsequent seals).
     /// Output is split into target_volume_rows-sized volumes.
-    fn seal_hot_buffers(&self) -> Result<()> {
+    ///
+    /// A table whose fence stayed held past `SEAL_FENCE_WAIT` is added to
+    /// `given_up`, and a table already there is not sealed: the next cycle
+    /// builds its volumes again, not another pass of this one
+    fn seal_hot_buffers(&self, given_up: &mut Vec<Arc<VersionStore>>) -> Result<()> {
         const SEAL_ROW_THRESHOLD: usize = 100_000;
         const SEAL_INCREMENTAL_THRESHOLD: usize = 10_000;
         let hot_max_rows = self.hot_limits.max_rows.load(Ordering::Relaxed);
@@ -9825,7 +9846,9 @@ impl MVCCEngine {
                     // An unavailable table's rows stay hot until it is repaired:
                     // a seal would weigh its tombstones against loaded volumes
                     // only. A read-only table takes no volume
-                    if store.is_cold_restricted() {
+                    if store.is_cold_restricted()
+                        || given_up.iter().any(|gone| Arc::ptr_eq(gone, store))
+                    {
                         return None;
                     }
                     let row_count = store.committed_row_count();
@@ -10147,11 +10170,16 @@ impl MVCCEngine {
                 // A preparation the segments moved past publishes nothing:
                 // the fence is let go before the preparation is, and it is
                 // made again outside the fence; after three rounds the table
-                // waits for the next cycle with its rows still hot
+                // waits for the next cycle with its rows still hot. So does
+                // it when a reader keeps the fence: a setter's statement may
+                // wait for the DDL guard this seal holds, or be on this thread
                 let mut rounds = 0;
                 let mut refused = None;
                 let Some((_seal_guard, outcome, published)) = (loop {
-                    let guard = mgr.acquire_seal_write();
+                    let Some(guard) = mgr.try_seal_write(SEAL_FENCE_WAIT) else {
+                        given_up.push(Arc::clone(&store));
+                        break None;
+                    };
                     // Read after the extraction classified its heads: a snapshot
                     // or view counted since keeps its versions hot
                     let begun_since = self
@@ -10207,11 +10235,17 @@ impl MVCCEngine {
                     }
                 }) else {
                     drop(entries);
+                    // Never registered: their files go with no DDL waiting
+                    drop(ddl);
+                    let sides = (sealed_volumes.first())
+                        .and_then(|(_, path, _)| path.parent())
+                        .map(crate::storage::volume::secondary::SideFiles::in_dir);
                     for (_, path, _) in &sealed_volumes {
                         let _ = std::fs::remove_file(path);
-                        crate::storage::volume::secondary::retire_side_of(path);
+                        if let Some(sides) = &sides {
+                            sides.retire_for(path);
+                        }
                     }
-                    drop(ddl);
                     for side in stale_sides {
                         crate::storage::volume::secondary::discard_side(side);
                     }

@@ -901,10 +901,20 @@ pub fn delete_all_volumes(table_dir: &Path) -> Result<()> {
     // The side files, of every generation, read once; those whose volume
     // is already gone go the same way
     let sides = super::secondary::SideFiles::in_dir(table_dir);
+    #[cfg(any(test, feature = "test-failpoints"))]
+    crate::test_failpoints::volumes_listed_for_delete();
     for path in paths {
-        super::writer::VolumeFile::retire_path(&path).map_err(|e| {
-            crate::core::Error::internal(format!("failed to delete volume {:?}: {}", path, e))
-        })?;
+        match super::writer::VolumeFile::retire_path(&path) {
+            // Gone since the listing, as a seal's unpublished volume goes
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(crate::core::Error::internal(format!(
+                    "failed to delete volume {:?}: {}",
+                    path, e
+                )));
+            }
+            Ok(()) => {}
+        }
     }
     sides.retire_all();
     // Remove the table directory if empty
@@ -1048,6 +1058,41 @@ mod tests {
         assert_eq!(list_volumes(&table_dir).len(), 1);
         delete_all_volumes(&table_dir).unwrap();
         assert_eq!(list_volumes(&table_dir).len(), 0);
+    }
+
+    /// A volume deleted after the removal listed it, as a given-up seal
+    /// deletes its own, is taken as gone: the other volumes and the side
+    /// files go too
+    #[test]
+    fn a_volume_gone_since_the_listing_leaves_no_file_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = SchemaBuilder::new("test")
+            .column("id", DataType::Integer, false, true)
+            .build();
+        for id in 1..=2 {
+            let mut builder = VolumeBuilder::new(&schema);
+            builder.add_row(id, &Row::from_values(vec![Value::Integer(id)]));
+            let vol = builder.finish().unwrap();
+            write_volume_to_disk(dir.path(), "t", id as u64, &vol).unwrap();
+        }
+        let table_dir = dir.path().join("t");
+        let volumes = list_volumes(&table_dir);
+        assert_eq!(volumes.len(), 2);
+        for volume in &volumes {
+            std::fs::write(super::super::secondary::side_path(volume), b"side").unwrap();
+        }
+        let first = volumes[0].clone();
+        crate::test_failpoints::after_volumes_listed_for_delete(move || {
+            std::fs::remove_file(first).unwrap();
+        });
+        delete_all_volumes(&table_dir).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&table_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]

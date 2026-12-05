@@ -3249,6 +3249,55 @@ pub(crate) fn volume_load_publishing() {
 }
 
 thread_local! {
+    static VOLUME_LOAD_DDL_HELD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next volume load holds the DDL guard
+/// to publish, before it takes the table's seal fence: DDL run from the
+/// hook on another thread waits for the guard
+pub fn after_volume_load_holds_ddl(hook: impl FnOnce() + 'static) {
+    VOLUME_LOAD_DDL_HELD_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn volume_load_ddl_held() {
+    let hook = VOLUME_LOAD_DDL_HELD_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    static VOLUMES_LISTED_FOR_DELETE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next removal of a table's volumes has
+/// listed them, before it deletes any
+pub fn after_volumes_listed_for_delete(hook: impl FnOnce() + 'static) {
+    VOLUMES_LISTED_FOR_DELETE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn volumes_listed_for_delete() {
+    let hook = VOLUMES_LISTED_FOR_DELETE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    static VOLUME_LOAD_ROWS_DRAINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The rows volume loads on this thread, refused their publication, loaded
+/// through the table instead
+pub fn volume_load_rows_drained() -> usize {
+    VOLUME_LOAD_ROWS_DRAINED.with(std::cell::Cell::get)
+}
+
+pub(crate) fn volume_load_row_drained() {
+    VOLUME_LOAD_ROWS_DRAINED.with(|c| c.set(c.get() + 1));
+}
+
+thread_local! {
     static DDL_GUARD_WAITING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
@@ -5026,10 +5075,31 @@ const PASSED_AT: usize = 2;
 const PASSED_AFTER: usize = 64;
 const COUNTED_AT: usize = 128;
 
+thread_local! {
+    /// The calling thread's own deadline mode, read before the shared one:
+    /// None, the shared one; Some(None), passed at a check that reads the
+    /// clock alone; Some(Some((site, left))), passed at `site` after
+    /// `left` more charges there, and at every check after them
+    static DEADLINE_HERE: std::cell::Cell<Option<Option<(crate::executor::DeadlineSite, usize)>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Every statement with a deadline finds it passed at its next check or
 /// charge, on any thread, until [`keep_deadlines`]
 pub fn pass_deadlines() {
     DEADLINES_PASSED.store(1, std::sync::atomic::Ordering::Release);
+}
+
+/// A statement with a deadline on this thread alone finds it passed at a
+/// check that reads the clock; charges keep their beat and pass
+pub fn pass_deadline_checks_here() {
+    DEADLINE_HERE.with(|here| here.set(Some(None)));
+}
+
+/// On this thread alone, the first `charges` charges at `site` pass; after
+/// them the deadline is passed at `site` and at every check
+pub fn pass_deadline_after_here(site: crate::executor::DeadlineSite, charges: usize) {
+    DEADLINE_HERE.with(|here| here.set(Some(Some((site, charges)))));
 }
 
 /// Every statement with a deadline finds it passed at its next charge at
@@ -5066,20 +5136,38 @@ pub fn deadline_charges() -> usize {
     DEADLINE_CHARGES.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Deadlines are read from the clock alone again
+/// Deadlines are read from the clock alone again, the calling thread's
+/// own mode cleared too
 pub fn keep_deadlines() {
     DEADLINES_PASSED.store(0, std::sync::atomic::Ordering::Release);
+    DEADLINE_HERE.with(|here| here.set(None));
 }
 
 /// Whether a test passes some deadlines, so a charge reads them at once
 pub(crate) fn deadline_forced() -> bool {
-    DEADLINES_PASSED.load(std::sync::atomic::Ordering::Acquire) != 0
+    match DEADLINE_HERE.with(std::cell::Cell::get) {
+        Some(here) => here.is_some(),
+        None => DEADLINES_PASSED.load(std::sync::atomic::Ordering::Acquire) != 0,
+    }
 }
 
 /// Whether a test has passed the deadline read at `site`, or at a
 /// statement's step for None
 pub(crate) fn deadline_passed_at(site: Option<crate::executor::DeadlineSite>) -> bool {
     use std::sync::atomic::Ordering;
+    if let Some(here) = DEADLINE_HERE.with(std::cell::Cell::get) {
+        return match (here, site) {
+            (None, site) => site.is_none(),
+            (Some((_, left)), None) => left == 0,
+            (Some((at, left)), Some(site)) if at == site => {
+                if left > 0 {
+                    DEADLINE_HERE.with(|here| here.set(Some(Some((at, left - 1)))));
+                }
+                left == 0
+            }
+            (Some(_), Some(_)) => false,
+        };
+    }
     let at = |base: usize| site.map(|site| site as usize + base);
     match DEADLINES_PASSED.load(Ordering::Acquire) {
         0 => false,
