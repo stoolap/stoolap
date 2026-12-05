@@ -10390,10 +10390,10 @@ impl TransactionVersionStore {
             (0..num_indexes).map(|_| Vec::new()).collect();
         let mut remove_batches: Vec<Vec<(i64, Vec<crate::core::Value>)>> =
             (0..num_indexes).map(|_| Vec::new()).collect();
-        // The removals of keys the index never held, by index position and
-        // place in that index's removals: an undo puts back only what the
-        // commit took out
-        let mut unheld: Vec<(usize, usize)> = Vec::new();
+        // The removals of keys the index never held, as runs of places in
+        // each index's removals: an undo puts back only what the commit
+        // took out. Sized at the first one
+        let mut unheld: Vec<Vec<std::ops::Range<usize>>> = Vec::new();
         let mut membership = false;
 
         // Collect index updates for each row
@@ -10483,7 +10483,14 @@ impl TransactionVersionStore {
                     // A hot index held no key of a row with no version before
                     // this transaction: one it wrote, or a volume's
                     if old_row.is_none() && !kept_sealed {
-                        unheld.push((idx, remove_batches[idx].len()));
+                        if unheld.is_empty() {
+                            unheld.resize_with(num_indexes, Vec::new);
+                        }
+                        let place = remove_batches[idx].len();
+                        match unheld[idx].last_mut() {
+                            Some(run) if run.end == place => run.end += 1,
+                            _ => unheld[idx].push(place..place + 1),
+                        }
                     }
                     let values_to_remove: Vec<crate::core::Value> = column_ids
                         .iter()
@@ -10549,16 +10556,19 @@ impl TransactionVersionStore {
         // removals: those but the unheld
         let held_removed: Option<SmallVec<[Option<RemoveList>; 4]>> =
             (!unheld.is_empty()).then(|| {
-                (remove_batches.iter().enumerate())
-                    .map(|(idx, list)| {
-                        let mut skipped = (unheld.iter())
-                            .filter(|(at, _)| *at == idx)
-                            .map(|&(_, place)| place)
-                            .peekable();
-                        let kept: Vec<_> = (list.as_deref()?.iter().enumerate())
-                            .filter(|(place, _)| skipped.next_if_eq(place).is_none())
-                            .map(|(_, removal)| removal.clone())
-                            .collect();
+                (remove_batches.iter().zip(&unheld))
+                    .map(|(list, runs)| {
+                        let list = list.as_ref()?;
+                        if runs.is_empty() {
+                            return Some(Arc::clone(list));
+                        }
+                        let mut kept = Vec::new();
+                        let mut from = 0;
+                        for run in runs {
+                            kept.extend_from_slice(&list[from..run.start]);
+                            from = run.end;
+                        }
+                        kept.extend_from_slice(&list[from..]);
                         (!kept.is_empty()).then(|| Arc::new(kept))
                     })
                     .collect()
