@@ -34,7 +34,7 @@ use super::commit_log::{
 };
 use crate::common::I64Map;
 use crate::core::{Error, IsolationLevel};
-use crate::storage::mvcc::version_store::CommitOf;
+use crate::storage::mvcc::version_store::{CommitOf, ParkedPublication};
 use crate::storage::VisibilityChecker;
 
 /// Invalid transaction ID returned when registry is not accepting new transactions.
@@ -330,6 +330,9 @@ struct TxnTable {
     /// The commit sequences of committed ids the status table holds no slot
     /// for, kept until no live view or base can ask about them
     slotless: I64Map<i64>,
+    /// Publications of stores dropped while their transaction was open,
+    /// settled by its end
+    parked: Vec<(i64, Box<ParkedPublication>)>,
 }
 
 impl TxnTable {
@@ -340,6 +343,7 @@ impl TxnTable {
             views: SmallVec::new(),
             next_view_id: 0,
             slotless: I64Map::new(),
+            parked: Vec::new(),
         }
     }
 
@@ -1017,7 +1021,7 @@ impl TransactionRegistry {
     #[inline]
     pub fn complete_commit(&self, txn_id: i64) {
         let snapshot = self.release_snapshot(txn_id);
-        {
+        let parked = {
             let mut txns = self.transactions.lock();
             if let Some(view) = snapshot {
                 self.remove_view(&mut txns, view);
@@ -1047,8 +1051,12 @@ impl TransactionRegistry {
                 self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             self.advance_base(&txns);
+            !txns.parked.is_empty()
         };
         self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
+        if parked {
+            self.settle_parked(txn_id, false);
+        }
     }
 
     /// Commits a transaction (single-phase). Its sequence is taken in the
@@ -1056,7 +1064,7 @@ impl TransactionRegistry {
     pub fn commit_transaction(&self, txn_id: i64) -> i64 {
         let snapshot = self.release_snapshot(txn_id);
         let commit_seq;
-        {
+        let parked = {
             let mut txns = self.transactions.lock();
             if let Some(view) = snapshot {
                 self.remove_view(&mut txns, view);
@@ -1079,8 +1087,12 @@ impl TransactionRegistry {
             }
             self.commits_in_flight.fetch_sub(1, Ordering::AcqRel);
             self.advance_base(&txns);
-        }
+            !txns.parked.is_empty()
+        };
         self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
+        if parked {
+            self.settle_parked(txn_id, false);
+        }
 
         commit_seq
     }
@@ -1095,12 +1107,13 @@ impl TransactionRegistry {
         // If it's not in the map, it's already committed (or invalid), and we must NOT
         // resurrect it as an aborted transaction.
         let snapshot = self.release_snapshot(txn_id);
-        let should_decrement = {
+        let (should_decrement, parked) = {
             let mut txns = self.transactions.lock();
             if let Some(view) = snapshot {
                 self.remove_view(&mut txns, view);
             }
-            if let Some(state) = txns.get_mut(txn_id) {
+            let parked = !txns.parked.is_empty();
+            let should_decrement = if let Some(state) = txns.get_mut(txn_id) {
                 let was_active = state.is_active_or_committing();
                 let committing =
                     (state.status() == TxnStatus::Committing).then(|| state.commit_seq());
@@ -1116,11 +1129,35 @@ impl TransactionRegistry {
                 was_active
             } else {
                 false
-            }
+            };
+            (should_decrement, parked)
         };
 
         if should_decrement {
             self.active_txn_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        if parked {
+            self.settle_parked(txn_id, true);
+        }
+    }
+
+    /// Settles the publications parked for `txn_id`, which ended: a
+    /// rollback takes them back, a commit lets them go. None is parked for
+    /// it after its end, which `park_publication` refuses
+    #[cold]
+    fn settle_parked(&self, txn_id: i64, rolled_back: bool) {
+        let taken: Vec<_> = {
+            let mut txns = self.transactions.lock();
+            let parked = std::mem::take(&mut txns.parked);
+            let (taken, kept) = parked.into_iter().partition(|(id, _)| *id == txn_id);
+            txns.parked = kept;
+            taken
+        };
+        for (_, publication) in taken {
+            match rolled_back {
+                true => publication.undo(),
+                false => publication.release(),
+            }
         }
     }
 
@@ -1976,6 +2013,23 @@ impl VisibilityChecker for TransactionRegistry {
                 None => WriterState::Ended,
             },
             Some(_) => WriterState::Open,
+        }
+    }
+
+    /// Parked under the lock the transaction's end takes its parked
+    /// publications in, so an end never misses one parked before it
+    fn park_publication(
+        &self,
+        txn_id: i64,
+        parked: Box<ParkedPublication>,
+    ) -> Result<(), Box<ParkedPublication>> {
+        let mut txns = self.transactions.lock();
+        match txns.get(txn_id) {
+            Some(state) if state.is_active_or_committing() => {
+                txns.parked.push((txn_id, parked));
+                Ok(())
+            }
+            _ => Err(parked),
         }
     }
 

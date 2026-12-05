@@ -61,10 +61,45 @@ fn rows_published_before_a_rollback_stay_hidden() {
 }
 
 /// The rolled back row's keys are free again: its primary key, and a key
-/// of a unique index
+/// of a unique index, whether the handle goes before the rollback or after
 #[test]
 fn rows_published_before_a_rollback_leave_their_keys_free() {
-    let db = table("memory://txn_status_published_rollback_keys");
+    for dropped_first in [true, false] {
+        let db = table(&format!(
+            "memory://txn_status_published_rollback_keys_{dropped_first}"
+        ));
+        db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let store = db.engine().get_version_store("t").unwrap();
+        let local = TransactionVersionStore::new(Arc::clone(&store), txn.id());
+        let mut handle = MVCCTable::new(txn.id(), store, local);
+        handle
+            .insert(Row::from(vec![Value::Integer(1), Value::Integer(7)]))
+            .unwrap();
+        handle
+            .txn_versions()
+            .unwrap()
+            .write_store()
+            .commit()
+            .unwrap();
+        if dropped_first {
+            drop(handle);
+            txn.rollback().unwrap();
+        } else {
+            txn.rollback().unwrap();
+            drop(handle);
+        }
+        db.execute("INSERT INTO t VALUES (1, 9)", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (2, 7)", ()).unwrap();
+        assert_eq!(rows(&db), 2, "dropped first: {dropped_first}");
+    }
+}
+
+/// A handle that goes before its transaction commits leaves the
+/// publication to the commit: the row stays, with its keys
+#[test]
+fn rows_published_before_a_commit_stay_after_their_handle_goes() {
+    let db = table("memory://txn_status_published_commit_keys");
     db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
     let mut txn = db.engine().begin_transaction().unwrap();
     let store = db.engine().get_version_store("t").unwrap();
@@ -80,10 +115,41 @@ fn rows_published_before_a_rollback_leave_their_keys_free() {
         .commit()
         .unwrap();
     drop(handle);
+    txn.commit().unwrap();
+    assert_eq!(rows(&db), 1);
+    assert!(db.execute("INSERT INTO t VALUES (1, 9)", ()).is_err());
+    assert!(db.execute("INSERT INTO t VALUES (2, 7)", ()).is_err());
+    assert_eq!(rows(&db), 1);
+}
+
+/// A table dropped before the rollback of a publication parked on it: the
+/// rollback takes nothing back into it, and a table of the same name is
+/// new
+#[test]
+fn a_publication_parked_on_a_dropped_table_rolls_back_quietly() {
+    let db = table("memory://txn_status_published_dropped_table");
+    db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let local = TransactionVersionStore::new(Arc::clone(&store), txn.id());
+    let mut handle = MVCCTable::new(txn.id(), store, local);
+    handle
+        .insert(Row::from(vec![Value::Integer(1), Value::Integer(7)]))
+        .unwrap();
+    handle
+        .txn_versions()
+        .unwrap()
+        .write_store()
+        .commit()
+        .unwrap();
+    drop(handle);
+    db.execute("DROP TABLE t", ()).unwrap();
     txn.rollback().unwrap();
-    db.execute("INSERT INTO t VALUES (1, 9)", ()).unwrap();
-    db.execute("INSERT INTO t VALUES (2, 7)", ()).unwrap();
-    assert_eq!(rows(&db), 2);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER)", ())
+        .unwrap();
+    db.execute("CREATE UNIQUE INDEX t_k ON t (k)", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (1, 7)", ()).unwrap();
+    assert_eq!(rows(&db), 1);
 }
 
 #[test]
