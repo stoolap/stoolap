@@ -829,6 +829,16 @@ mod windows {
         Box::new(move || txn.rollback())
     }
 
+    /// A view over a sealed row by its key: its body is read, taking the
+    /// fence for reading again, before the DDL guard
+    fn sql_view(db: &Database) -> Step {
+        let db = db.clone();
+        Box::new(move || {
+            db.execute("CREATE VIEW v AS SELECT u FROM q WHERE id = 1", ())
+                .map(drop)
+        })
+    }
+
     /// An `UPDATE` setter holds its table's seal fence for reading; a seal
     /// holding the DDL guard waits for it. A schema change the setter makes
     /// waits for that guard: the seal gives the table up, its rows staying
@@ -840,11 +850,12 @@ mod windows {
         stoolap::functions::registry::global_registry()
             .register_scalar::<InSetter>()
             .unwrap();
-        let ddls: [(&str, Ddl); 4] = [
+        let ddls: [(&str, Ddl); 5] = [
             ("handle index", handle_index),
             ("CREATE INDEX", sql_index),
             ("CREATE TABLE", sql_table),
             ("rolled back table", rolled_back_table),
+            ("CREATE VIEW", sql_view),
         ];
         for (what, ddl) in ddls {
             let (updated, changed, sealed, rows) = in_setter_during_seal(ddl)
