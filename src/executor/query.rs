@@ -1030,22 +1030,21 @@ fn appended_merges<'a>(
 /// apart, renamed in place: the column each pair's merged column reads
 /// bare, as the one a bare name reads; the other, when no qualifier names
 /// it, takes a name no reference spells, as only that merged column answers
-/// its name. A table's column an inner merge named bare, which an outer
-/// merge reads through, takes its qualified name back
+/// its name. A column a later merge reads through as its other column
+/// keeps its name: a table's column keeps its qualifier
 fn merged_names(mut named: Vec<String>, merges: &[(usize, usize, usize)]) -> Vec<String> {
-    let mut bared: smallvec::SmallVec<[(usize, String); 2]> = smallvec::SmallVec::new();
-    for &(left, right, read) in merges {
-        let bare = bare_name(&named[read]).to_string();
-        let spelled = std::mem::replace(&mut named[read], bare);
-        if split_qualified(&spelled).is_some() {
-            bared.push((read, spelled));
+    for (i, &(left, right, read)) in merges.iter().enumerate() {
+        let passed = merges[i + 1..]
+            .iter()
+            .any(|&(l, r, later)| later != read && (l == read || r == read));
+        if !passed {
+            // Its name less the qualifier, in place
+            let cut = named[read].len() - bare_name(&named[read]).len();
+            named[read].replace_range(..cut, "");
         }
         for other in [left, right].into_iter().filter(|&at| at != read) {
             if split_qualified(&named[other]).is_none() {
-                named[other] = match bared.iter().position(|(at, _)| *at == other) {
-                    Some(i) => bared.swap_remove(i).1,
-                    None => format!("\u{0}merged#{other}"),
-                };
+                named[other] = format!("\u{0}merged#{other}");
             }
         }
     }
