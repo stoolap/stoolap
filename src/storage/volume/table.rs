@@ -2516,32 +2516,30 @@ impl SegmentedTable {
         &self.segment_mgr
     }
 
-    /// Makes the unique index `name` with `create`, then judges the sealed
-    /// rows against each other and against the hot rows the index holds;
-    /// the index is dropped when they conflict. It stands before they are
-    /// judged: a commit that checked its writes without it has published
+    /// Makes a unique index with `create`, then judges the sealed rows
+    /// against each other and against the hot rows the index `made` finds
+    /// holds; the index is dropped when they conflict. It stands before they
+    /// are judged: a commit that checked its writes without it has published
     /// once the seal fence is free, and a later one rechecks the volumes.
     /// No seal moves rows while they are judged
     fn create_unique_judged(
         &self,
-        name: &str,
         columns: &[&str],
         create: impl FnOnce() -> Result<()>,
+        made: impl FnOnce() -> Option<Arc<dyn Index>>,
     ) -> Result<()> {
         create()?;
         let fence = parking_lot::RwLockWriteGuard::downgrade(self.segment_mgr.acquire_seal_write());
         // A vector index takes the sealed rows in, judged as they enter
-        let judged = match self.hot.get_index(name) {
-            Some(index)
-                if index.index_type() != IndexType::Hnsw && self.segment_mgr.has_segments() =>
-            {
-                self.validate_cold_unique(name, columns, &*index)
-            }
-            _ => Ok(()),
+        let Some(index) = made().filter(|index| {
+            index.index_type() != IndexType::Hnsw && self.segment_mgr.has_segments()
+        }) else {
+            return Ok(());
         };
+        let judged = self.validate_cold_unique(index.name(), columns, &*index);
         drop(fence);
         if judged.is_err() {
-            let _ = self.hot.drop_index(name);
+            let _ = self.hot.drop_index(index.name());
         }
         judged
     }
@@ -8706,7 +8704,7 @@ impl Table for SegmentedTable {
         self.segment_mgr.check_writable()?;
         let create = || self.hot.create_index(name, columns, is_unique);
         if is_unique {
-            self.create_unique_judged(name, columns, create)?;
+            self.create_unique_judged(columns, create, || self.hot.get_index(name))?;
         } else {
             create()?;
         }
@@ -8737,7 +8735,7 @@ impl Table for SegmentedTable {
                 .create_index_beside(name, columns, is_unique, index_type, beside)
         };
         if is_unique {
-            self.create_unique_judged(name, columns, create)?;
+            self.create_unique_judged(columns, create, || self.hot.get_index(name))?;
         } else {
             create()?;
         }
@@ -8798,12 +8796,9 @@ impl Table for SegmentedTable {
         if !is_unique {
             return create();
         }
-        // The name the hot store gives it
-        let name = custom_name.map_or_else(
-            || format!("idx_{}_{}_btree", self.hot.name(), column_name),
-            str::to_string,
-        );
-        self.create_unique_judged(&name, &[column_name], create)
+        // The column held no index before: the one on it now is this one
+        let made = || self.hot.get_index_on_column(column_name);
+        self.create_unique_judged(&[column_name], create, made)
     }
 
     fn has_index_on_column(&self, column_name: &str) -> bool {

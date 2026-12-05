@@ -82,6 +82,20 @@ fn a_hot_row_holding_a_sealed_value_refuses_a_unique_index() {
     }
 }
 
+#[test]
+fn a_unique_btree_index_made_through_the_table_is_judged_the_same() {
+    use stoolap::storage::traits::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed(dir.path());
+    db.execute("INSERT INTO q VALUES (2, 7)", ()).unwrap();
+    let txn = db.engine().begin_transaction().unwrap();
+    let table = txn.get_table("q").unwrap();
+    let created = table.create_btree_index("u", true, None);
+    assert!(is_unique_error(&created), "{created:?}");
+    // The refused index is gone from the column
+    assert!(table.get_index_on_column("u").is_none());
+}
+
 #[cfg(feature = "test-failpoints")]
 mod windows {
     use super::*;
