@@ -71,3 +71,4 @@ mod plain_join_blocks_test;
 mod small_outer_join_test;
 mod small_outer_key_pairs_test;
 mod small_outer_key_types_test;
+mod using_join_chain_test;
