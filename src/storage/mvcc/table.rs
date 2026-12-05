@@ -614,6 +614,16 @@ impl MVCCTable {
                     .to_string(),
             ));
         }
+        // Another transaction's rows published before its commit are in no
+        // committed state the fill reads, and its commit adds them to no index
+        if self.version_store.published_early_by_any() {
+            return Err(Error::write_conflict(
+                self.name(),
+                None,
+                None,
+                "another transaction published rows to the table before its commit",
+            ));
+        }
         Ok(hold)
     }
 

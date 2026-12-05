@@ -348,6 +348,17 @@ struct ParkedList {
     ended: Option<bool>,
 }
 
+impl ParkedList {
+    /// Whether a publication changed the store `store_id`, or a place not
+    /// yet filled may, as one that named no store may publish to any
+    fn publishes_to(&self, store_id: u64) -> bool {
+        (self.places.iter()).any(|(id, place)| {
+            id.is_none_or(|id| id == store_id)
+                && place.as_ref().is_none_or(ParkedPublication::changed)
+        })
+    }
+}
+
 impl TxnTable {
     fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -2119,12 +2130,12 @@ impl VisibilityChecker for TransactionRegistry {
     /// taken before the ask is found, filled or not
     fn published_early(&self, txn_id: i64, store: &VersionStore) -> bool {
         let txns = self.transactions.lock();
-        txns.parked.get(txn_id).is_some_and(|list| {
-            (list.places.iter()).any(|(id, place)| {
-                id.is_none_or(|id| id == store.store_id())
-                    && place.as_ref().is_none_or(ParkedPublication::changed)
-            })
-        })
+        (txns.parked.get(txn_id)).is_some_and(|list| list.publishes_to(store.store_id()))
+    }
+
+    fn published_early_by_any(&self, store: &VersionStore) -> bool {
+        let txns = self.transactions.lock();
+        (txns.parked.values()).any(|list| list.publishes_to(store.store_id()))
     }
 
     /// When the log does not reach `time`, the point that sees what no

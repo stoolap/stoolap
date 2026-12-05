@@ -1034,6 +1034,12 @@ pub trait VisibilityChecker: Send + Sync {
         false
     }
 
+    /// Whether any transaction parked a publication that changed `store`,
+    /// or holds a place not yet filled
+    fn published_early_by_any(&self, _store: &VersionStore) -> bool {
+        false
+    }
+
     /// The point a retention pass takes for `time` (nanoseconds): a version
     /// it sees is older than the retention. None: no history is kept for
     /// AS OF, so every version is older
@@ -5151,6 +5157,13 @@ impl VersionStore {
     pub(crate) fn published_early_by(&self, txn_id: i64) -> bool {
         (self.visibility_checker.as_ref())
             .is_some_and(|checker| checker.published_early(txn_id, self))
+    }
+
+    /// Whether any open transaction published rows here outside its
+    /// commit, or is publishing them; see [`Self::published_early_by`]
+    pub(crate) fn published_early_by_any(&self) -> bool {
+        (self.visibility_checker.as_ref())
+            .is_some_and(|checker| checker.published_early_by_any(self))
     }
 
     /// Admits a GC pass until the guard goes; None once a column change

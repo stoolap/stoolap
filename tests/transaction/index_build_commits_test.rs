@@ -314,6 +314,47 @@ fn a_transaction_that_published_rows_early_builds_no_index_on_their_table() {
     }
 }
 
+/// Rows another open transaction published to the table before its
+/// commit refuse an index, unique or not, as one filled from the committed
+/// rows would miss them once that transaction commits; the build that
+/// follows the commit holds them
+#[test]
+fn rows_another_transaction_published_early_refuse_an_index_until_it_commits() {
+    for kind in KINDS {
+        for build in [
+            Some(Build::Sql),
+            Some(Build::Handle),
+            Some(Build::Btree),
+            None,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let name = format!("other_early_{kind:?}_{build:?}");
+            let db = table(kind, dir.path(), &name);
+            let mut txn = db.engine().begin_transaction().unwrap();
+            let mut raw = raw_handle(&db, txn.id());
+            raw.insert(row(2, 9)).unwrap();
+            (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+            drop(raw);
+            let create = || match build {
+                Some(build) => build_unique(&db, build),
+                None => db.execute("CREATE INDEX uq ON q(u)", ()).map(drop),
+            };
+            let refused = create();
+            assert!(
+                matches!(refused, Err(Error::WriteConflict { .. })),
+                "{kind:?} {build:?}: {refused:?}"
+            );
+            txn.commit().unwrap();
+            create().unwrap();
+            assert_eq!(indexed(&db, 9), [2], "{kind:?} {build:?}");
+            if build.is_some() {
+                let again = db.execute("INSERT INTO q VALUES (5, 9)", ());
+                assert!(is_unique_error(&again), "{kind:?} {build:?}: {again:?}");
+            }
+        }
+    }
+}
+
 /// A raw commit refused before it published anything leaves nothing an
 /// index would miss: the transaction still builds one
 #[test]
