@@ -1033,17 +1033,28 @@ fn appended_merges<'a>(
 /// its name. A column a later merge reads through as its other column
 /// keeps its name: a table's column keeps its qualifier
 fn merged_names(mut named: Vec<String>, merges: &[(usize, usize, usize)]) -> Vec<String> {
-    // Each pair's other column, one bit a column; a merge's pairs read the
-    // columns of the merges under it, so a column read and also another
-    // pair's other column is one a later merge reads through
-    let mut others: smallvec::SmallVec<[u64; 4]> = smallvec::smallvec![0; named.len().div_ceil(64)];
+    if merges.is_empty() {
+        return named;
+    }
+    // Each pair's other column, one bit a column up to the last pair column;
+    // a merge's pairs read the columns of the merges under it, so a column
+    // read and also another pair's other column is one a later merge reads
+    // through. A full join's merged column, past the pairs, is no other
+    let last = merges.iter().map(|&(left, right, _)| left.max(right));
+    let mut others: smallvec::SmallVec<[u64; 4]> =
+        smallvec::smallvec![0; last.max().unwrap_or(0) / 64 + 1];
     for &(left, right, read) in merges {
         for other in [left, right].into_iter().filter(|&at| at != read) {
             others[other / 64] |= 1 << (other % 64);
         }
     }
+    let passed = |at: usize| {
+        others
+            .get(at / 64)
+            .is_some_and(|bits| bits & (1 << (at % 64)) != 0)
+    };
     for &(left, right, read) in merges {
-        if others[read / 64] & (1 << (read % 64)) == 0 {
+        if !passed(read) {
             // Its name less the qualifier, in place
             let cut = named[read].len() - bare_name(&named[read]).len();
             named[read].replace_range(..cut, "");

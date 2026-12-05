@@ -171,6 +171,62 @@ fn a_windowed_join_names_its_merged_columns_without_allocating_for_them() {
     assert!(over.is_empty(), "{}", over.join("\n"));
 }
 
+/// The allocations of a held run of `sql`, the fewest of three, over l and
+/// r of 130 columns each, id and c0 to c128, three rows each
+fn wide_held_run(name: &str, sql: &str) -> usize {
+    let db = Database::open(&format!("memory://grouped_join_names_alloc_wide_{name}")).unwrap();
+    let columns: String = (0..129).map(|i| format!(", c{i} INTEGER")).collect();
+    for table in ["l", "r"] {
+        db.execute(
+            &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY{columns})"),
+            (),
+        )
+        .unwrap();
+        db.execute(
+            &format!("INSERT INTO {table} (id, c0) SELECT g.value, 0 FROM generate_series(1, 3) g"),
+            (),
+        )
+        .unwrap();
+    }
+    let query = db.prepare(sql).unwrap();
+    assert_eq!(query.query(()).unwrap().count(), 3, "{sql}");
+    (0..3)
+        .map(|_| {
+            let before = ALLOCATIONS.with(Cell::get);
+            query.query(()).unwrap().count();
+            ALLOCATIONS.with(Cell::get) - before
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+/// The most allocations a held run of each windowed join below makes over
+/// 260 joined columns, more than the 256 its merged names mark inline:
+/// 1486 and 1128 when the marks spanned every column, 1485 and 1127 with
+/// no marks without a pair and marks up to the last pair column. Lower one
+/// when a change saves one
+const WIDE_NAMES_RUNS: [(&str, usize); 2] = [
+    (
+        "SELECT l.*, r.*, ROW_NUMBER() OVER (), (SELECT 1) FROM l JOIN r ON r.id = l.id",
+        1485,
+    ),
+    (
+        "SELECT l.c0, ROW_NUMBER() OVER (), (SELECT 1) FROM l JOIN r USING (id)",
+        1127,
+    ),
+];
+
+#[test]
+fn a_wide_windowed_join_marks_its_merged_names_without_allocating() {
+    let over: Vec<String> = (WIDE_NAMES_RUNS.into_iter().enumerate())
+        .filter_map(|(i, (sql, most))| {
+            let run = wide_held_run(&i.to_string(), sql);
+            (run > most).then(|| format!("{sql}: a held run allocated {run} times, at most {most}"))
+        })
+        .collect();
+    assert!(over.is_empty(), "{}", over.join("\n"));
+}
+
 /// The most allocations a run of the merged grouped join below makes once
 /// its plan is held: 566 when its family first read the joined rows in
 /// parts, its names held with the plan. Lower it when a change saves one
