@@ -8762,8 +8762,11 @@ impl Table for SegmentedTable {
     ) -> Result<()> {
         self.segment_mgr.check_writable()?;
         let _volumes = self.hold_volumes()?;
-        // A unique HNSW index is judged as the sealed rows are added to it
-        let judged = is_unique && index_type != Some(IndexType::Hnsw);
+        // A unique HNSW index is judged as the sealed rows are added to it.
+        // An HNSW request on more than one column builds a multi-column
+        // index, which is judged here as any other
+        let hnsw = index_type == Some(IndexType::Hnsw) && columns.len() == 1;
+        let judged = is_unique && !hnsw;
         self.create_judged(name, columns, judged, |judge| {
             (self.hot).create_index_judged(name, columns, is_unique, index_type, beside, judge)
         })
