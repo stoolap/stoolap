@@ -3714,6 +3714,7 @@ thread_local! {
         const { std::cell::Cell::new((0, 0)) };
     static COMMIT_FENCE_HOOK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
     static INDEX_SEALED_KEYS_HOOK: HookSlot = RefCell::new(None);
+    static PARKED_UNDO_HOOK: HookSlot = RefCell::new(None);
     static INDEX_FILLED_HOOK: HookSlot = RefCell::new(None);
     static INDEX_SEALED_FILL_HOOK: HookSlot = RefCell::new(None);
     static INDEX_BUILD_WAITING_HOOK: HookSlot = RefCell::new(None);
@@ -3759,6 +3760,16 @@ pub fn on_index_sealed_keys_read(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn index_sealed_keys_read() {
     run_hook(&INDEX_SEALED_KEYS_HOOK);
+}
+
+/// Run once on this thread when a rollback it makes has taken its
+/// publications outside the commit off the registry, before it undoes them
+pub fn before_parked_undo(hook: impl FnOnce() + 'static) {
+    PARKED_UNDO_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn parked_undo() {
+    run_hook(&PARKED_UNDO_HOOK);
 }
 
 /// Run once on this thread when an index it builds is filled from the

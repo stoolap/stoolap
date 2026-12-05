@@ -314,6 +314,47 @@ fn a_transaction_that_published_rows_early_builds_no_index_on_their_table() {
     }
 }
 
+/// Rows another open transaction published to the table before its
+/// commit refuse an index, unique or not, as one filled from the committed
+/// rows would miss them once that transaction commits; the build that
+/// follows the commit holds them
+#[test]
+fn rows_another_transaction_published_early_refuse_an_index_until_it_commits() {
+    for kind in KINDS {
+        for build in [
+            Some(Build::Sql),
+            Some(Build::Handle),
+            Some(Build::Btree),
+            None,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let name = format!("other_early_{kind:?}_{build:?}");
+            let db = table(kind, dir.path(), &name);
+            let mut txn = db.engine().begin_transaction().unwrap();
+            let mut raw = raw_handle(&db, txn.id());
+            raw.insert(row(2, 9)).unwrap();
+            (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+            drop(raw);
+            let create = || match build {
+                Some(build) => build_unique(&db, build),
+                None => db.execute("CREATE INDEX uq ON q(u)", ()).map(drop),
+            };
+            let refused = create();
+            assert!(
+                matches!(refused, Err(Error::WriteConflict { .. })),
+                "{kind:?} {build:?}: {refused:?}"
+            );
+            txn.commit().unwrap();
+            create().unwrap();
+            assert_eq!(indexed(&db, 9), [2], "{kind:?} {build:?}");
+            if build.is_some() {
+                let again = db.execute("INSERT INTO q VALUES (5, 9)", ());
+                assert!(is_unique_error(&again), "{kind:?} {build:?}: {again:?}");
+            }
+        }
+    }
+}
+
 /// A raw commit refused before it published anything leaves nothing an
 /// index would miss: the transaction still builds one
 #[test]
@@ -569,6 +610,93 @@ mod windows {
             stoolap::test_failpoints::forgotten_transactions_kept(),
             kept
         );
+    }
+
+    /// A rollback taking back a row deleted before its commit refuses an
+    /// index until its undo is done: one filled before would miss the row
+    #[test]
+    fn a_rollback_taking_back_an_early_publication_refuses_an_index_until_undone() {
+        let _guard = FailpointGuard::new();
+        let db = table(Kind::Memory, std::path::Path::new(""), "undoing_early");
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut raw = raw_handle(&db, txn.id());
+        raw.delete_by_row_ids(&[1]).unwrap();
+        (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+        drop(raw);
+        let built: Slot<Result<(), Error>> = Default::default();
+        let result = std::rc::Rc::clone(&built);
+        let builder = db.clone();
+        let txn_id = txn.id();
+        stoolap::test_failpoints::before_parked_undo(move || {
+            // Ending the transaction again leaves the rollback's mark
+            builder.engine().registry().abort_transaction(txn_id);
+            let created = builder.execute("CREATE UNIQUE INDEX uq ON q(u)", ());
+            result.set(Some(created.map(drop)));
+        });
+        txn.rollback().unwrap();
+        let built = built.take().expect("the rollback undid a publication");
+        assert!(
+            matches!(built, Err(Error::WriteConflict { .. })),
+            "{built:?}"
+        );
+        db.execute("CREATE UNIQUE INDEX uq ON q(u)", ()).unwrap();
+        assert_eq!(indexed(&db, 7), [1]);
+        let again = db.execute("INSERT INTO q VALUES (5, 7)", ());
+        assert!(is_unique_error(&again), "{again:?}");
+    }
+
+    /// A sealed row another transaction deleted before its commit keeps
+    /// its key in a unique index's judgement: that transaction rolling back
+    /// after the sealed keys are read brings the row back
+    #[test]
+    fn a_sealed_row_an_early_publication_hides_still_refuses_a_unique_index() {
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = table(Kind::Sealed, dir.path(), "early_sealed");
+        db.execute("INSERT INTO q VALUES (2, 7)", ()).unwrap();
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut raw = raw_handle(&db, txn.id());
+        raw.delete_by_row_ids(&[1]).unwrap();
+        (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+        drop(raw);
+        on_index_sealed_keys_read(move || txn.rollback().unwrap());
+        let built = build_unique(&db, Build::Handle);
+        assert!(is_unique_error(&built), "{built:?}");
+        assert_eq!(count(&db, 7), 2);
+    }
+
+    /// A committed transaction's publication to one table refuses no index
+    /// on it while the transaction still parks one to another table
+    #[test]
+    fn a_committed_early_publication_refuses_no_index_while_another_table_parks() {
+        let _guard = FailpointGuard::new();
+        let db = table(Kind::Memory, std::path::Path::new(""), "committed_early");
+        db.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, u INTEGER)", ())
+            .unwrap();
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut raw = raw_handle(&db, txn.id());
+        raw.insert(row(2, 9)).unwrap();
+        (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+        drop(raw);
+        let mut other = {
+            use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+            let store = db.engine().get_version_store("b").unwrap();
+            let local = TransactionVersionStore::new(std::sync::Arc::clone(&store), txn.id());
+            stoolap::storage::mvcc::MVCCTable::new(txn.id(), store, local)
+        };
+        let built: Slot<Result<(), Error>> = Default::default();
+        let result = std::rc::Rc::clone(&built);
+        let builder = db.clone();
+        stoolap::test_failpoints::after_raw_publication_made(move || {
+            txn.commit().unwrap();
+            let created = builder.execute("CREATE INDEX ix ON q(u)", ());
+            result.set(Some(created.map(drop)));
+        });
+        other.insert(row(1, 1)).unwrap();
+        let _ = other.txn_versions().unwrap().write_store().commit();
+        let built = built.take().expect("the publication was made");
+        assert!(built.is_ok(), "{built:?}");
+        assert_eq!(indexed(&db, 9), [2]);
     }
 
     /// A raw publication to one table, still parking, refuses no index
