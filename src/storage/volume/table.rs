@@ -6954,9 +6954,13 @@ impl Table for SegmentedTable {
             let default_val = self.column_default(col_idx);
             let add_default = |sum: &mut SumAccumulator, rows: u64| match &default_val {
                 Value::Integer(v) => {
-                    sum.add_parts(*v as i128 * rows as i128, 0.0, false, false, rows)
+                    let parts = (*v as i128 * rows as i128, 0.0, 0.0);
+                    sum.add_parts(parts, false, false, rows)
                 }
-                Value::Float(v) => sum.add_parts(0, v * rows as f64, true, !v.is_finite(), rows),
+                Value::Float(v) => {
+                    let parts = (0, v * rows as f64, v.abs() * rows as f64);
+                    sum.add_parts(parts, true, !v.is_finite(), rows)
+                }
                 _ => {}
             };
 
@@ -7001,15 +7005,23 @@ impl Table for SegmentedTable {
                             let infinite =
                                 |v: &Value| matches!(v, Value::Float(f) if f.is_infinite());
                             let non_finite = infinite(&stats.min) || infinite(&stats.max);
+                            // Each value is at most the larger of the bounds
+                            let largest =
+                                |v: &Value| v.as_float64().map_or(f64::INFINITY, f64::abs);
+                            let magnitude = match stats.numeric_count {
+                                0 => 0.0,
+                                count => {
+                                    count as f64 * largest(&stats.min).max(largest(&stats.max))
+                                }
+                            };
                             cold.add_parts(
-                                int_part,
-                                float_part,
+                                (int_part, float_part, magnitude),
                                 as_float,
                                 non_finite,
                                 stats.numeric_count,
                             );
                             if nans > 0 {
-                                cold.add_parts(0, f64::NAN, true, true, nans);
+                                cold.add_parts((0, f64::NAN, f64::NAN), true, true, nans);
                             }
                         }
                     } else {

@@ -333,6 +333,13 @@ impl GroupedAggregates {
         &mut self.aggregates[group * calls..][..calls]
     }
 
+    /// Whether every group answers as its rows added in any order would:
+    /// see [`crate::core::SumAccumulator::sums_in_any_order`]
+    pub fn sums_in_any_order(&self) -> bool {
+        let runs = &self.aggregates[..self.groups * self.calls.len()];
+        runs.iter().all(CompiledAggregate::starts_in_order)
+    }
+
     /// Whether merging `other` answers as its rows added in order onto these
     /// would: see [`CompiledAggregate::merges_in_order`]
     pub fn merges_in_order(&self, other: &GroupedAggregates) -> bool {

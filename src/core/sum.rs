@@ -63,6 +63,7 @@ impl SumAccumulator {
     #[inline]
     pub fn add_float_in_run(&mut self, v: f64) {
         self.float += v;
+        self.magnitude += v.abs();
         self.has_float = true;
         self.count += 1;
     }
@@ -90,19 +91,20 @@ impl SumAccumulator {
     }
 
     /// Adds `count` values summed elsewhere: `int` from INTEGER values,
-    /// `float` from FLOAT values, `has_float` when any was FLOAT,
-    /// `non_finite` when any FLOAT was infinite or NaN
+    /// `float` from FLOAT values, whose magnitudes sum to at most
+    /// `magnitude`, `has_float` when any was FLOAT, `non_finite` when any
+    /// FLOAT was infinite or NaN
     #[inline]
     pub fn add_parts(
         &mut self,
-        int: i128,
-        float: f64,
+        (int, float, magnitude): (i128, f64, f64),
         has_float: bool,
         non_finite: bool,
         count: u64,
     ) {
         self.int += int;
         self.float += float;
+        self.magnitude += magnitude;
         self.has_float |= has_float;
         self.non_finite |= non_finite;
         self.count += count;
@@ -111,9 +113,8 @@ impl SumAccumulator {
     /// Adds what another accumulator holds
     #[inline]
     pub fn merge(&mut self, other: &SumAccumulator) {
-        let (int, float) = (other.int, other.float);
-        self.add_parts(int, float, other.has_float, other.non_finite, other.count);
-        self.magnitude += other.magnitude;
+        let parts = (other.int, other.float, other.magnitude);
+        self.add_parts(parts, other.has_float, other.non_finite, other.count);
         self.refused.merge(&other.refused);
     }
 
@@ -135,6 +136,13 @@ impl SumAccumulator {
     #[inline]
     pub fn merges_in_order(&self, other: &SumAccumulator) -> bool {
         !other.has_float || self.float.abs() + other.magnitude < MERGE_LIMIT
+    }
+
+    /// Whether the sum answers as its values added in any order would: a
+    /// storage read may add them in another order than the statement's own
+    #[inline]
+    pub fn sums_in_any_order(&self) -> bool {
+        SumAccumulator::default().merges_in_order(self)
     }
 
     /// The sum: NULL with no value, FLOAT when any value was FLOAT, and

@@ -455,8 +455,10 @@ impl Executor {
         }
         let keys: smallvec::SmallVec<[GroupBy; 4]> = groups.iter().map(|&(_, key)| key).collect();
         match table.compute_grouped_aggregates(&keys, &ops, filter, deadline)? {
-            Some(groups) => groups.into_rows().map(Some),
-            None => Ok(None),
+            // A FLOAT sum the order of its rows may take past the range is
+            // the rows' to add, in the statement's order
+            Some(groups) if groups.sums_in_any_order() => groups.into_rows().map(Some),
+            _ => Ok(None),
         }
     }
 
