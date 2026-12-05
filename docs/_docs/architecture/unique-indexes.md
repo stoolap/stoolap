@@ -100,6 +100,8 @@ Inside an explicit transaction the failed statement is undone and the transactio
 
 `COMMIT` judges the keys once more against the rows other transactions committed meanwhile: the first of two transactions to commit a key keeps it, and the other's `COMMIT` fails and rolls it back.
 
+A key whose row another transaction deletes, or moves to another key, stays that row's until that transaction's commit is decided. A statement that takes the key while the commit is still running fails: with a write conflict, which may be retried, once the commit has published the row's change, and with the constraint error before. Once the commit is done the key is free; if the commit fails, the row keeps it.
+
 ### NULL Handling
 
 Stoolap follows the SQL standard for handling NULL values in unique indexes:

@@ -715,6 +715,10 @@ impl Transaction for MvccTransaction {
                 let commit_seq = self.registry.get_committing_sequence(self.id) as u64;
                 ops.publish_pending_tombstones(self.id, commit_seq);
             }
+            // So do the unique keys its rows gave up, held for them until now
+            if let Some(hold) = &publish {
+                hold.settle_kept_keys();
+            }
 
             // Phase 4: Complete commit - make changes visible in registry
             #[cfg(feature = "test-failpoints")]
