@@ -655,6 +655,10 @@ const MAX_PATH_COMPONENT: usize = 255;
 /// name in its graph file's name
 pub(crate) const HNSW_FILE_NAME_EXTRA: usize = 29;
 
+/// How long a publication holding the DDL guard waits for a table's seal
+/// fence before it gives the table up for now
+pub(crate) const SEAL_FENCE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The bytes `name` takes where it is written, as given or lowercased
 fn name_len(name: &str) -> usize {
     name.len().max(name.to_lowercase().len())
@@ -1324,30 +1328,6 @@ impl DdlShared {
             crate::test_failpoints::ddl_guard_waiting();
         }
         self.serial.lock()
-    }
-
-    /// The DDL guard, waited for up to `wait`; None when another thread
-    /// still holds it
-    fn guard_for(
-        &self,
-        wait: std::time::Duration,
-    ) -> Option<parking_lot::ReentrantMutexGuard<'_, ()>> {
-        #[cfg(feature = "test-failpoints")]
-        {
-            if let Some(guard) = self.serial.try_lock() {
-                return Some(guard);
-            }
-            crate::test_failpoints::ddl_guard_waiting();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let held = self.serial.try_lock_for(wait);
-        // Single-threaded: a guard held now is held by this thread
-        #[cfg(target_arch = "wasm32")]
-        let held = {
-            let _ = wait;
-            self.serial.try_lock()
-        };
-        held
     }
 
     /// An error when `store`'s table has a column of the row identity's
@@ -5710,19 +5690,7 @@ impl MVCCEngine {
     /// Refused too once a close has begun, which waits for no statement after
     pub fn ddl_statement_guard(&self) -> Result<parking_lot::ReentrantMutexGuard<'_, ()>> {
         self.refuse_inside_ddl_statement("a DDL statement")?;
-        let ddl = match crate::storage::volume::manifest::holds_seal_read() {
-            false => self.ddl.guard(),
-            // A seal holding the guard may wait for the fence this thread
-            // holds, as an `UPDATE`'s setter does
-            true => self.ddl.guard_for(std::time::Duration::from_secs(2)).ok_or_else(|| {
-                Error::write_conflict(
-                    "",
-                    None,
-                    None,
-                    "a DDL statement run inside a write waited for another change holding the database",
-                )
-            })?,
-        };
+        let ddl = self.ddl.guard();
         if !self.is_open() {
             return Err(Error::EngineNotOpen);
         }
@@ -10183,11 +10151,15 @@ impl MVCCEngine {
                 // A preparation the segments moved past publishes nothing:
                 // the fence is let go before the preparation is, and it is
                 // made again outside the fence; after three rounds the table
-                // waits for the next cycle with its rows still hot
+                // waits for the next cycle with its rows still hot. So does
+                // it when a reader keeps the fence: a setter's statement may
+                // wait for the DDL guard this seal holds, or be on this thread
                 let mut rounds = 0;
                 let mut refused = None;
                 let Some((_seal_guard, outcome, published)) = (loop {
-                    let guard = mgr.acquire_seal_write();
+                    let Some(guard) = mgr.try_seal_write(SEAL_FENCE_WAIT) else {
+                        break None;
+                    };
                     // Read after the extraction classified its heads: a snapshot
                     // or view counted since keeps its versions hot
                     let begun_since = self

@@ -1907,17 +1907,6 @@ impl StatementSnapshot {
     }
 }
 
-thread_local! {
-    /// How many seal fences this thread holds for reading, any table's
-    static SEAL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Whether this thread holds a seal fence for reading: a seal holding the
-/// DDL guard may wait for it
-pub(crate) fn holds_seal_read() -> bool {
-    SEAL_READS.with(|reads| reads.get() > 0)
-}
-
 /// The read side of the seal fence; a test build counts how deep the
 /// current thread holds it
 pub struct SealRead<'a> {
@@ -1927,7 +1916,6 @@ pub struct SealRead<'a> {
 impl Drop for SealRead<'_> {
     #[inline]
     fn drop(&mut self) {
-        SEAL_READS.with(|reads| reads.set(reads.get() - 1));
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::seal_fence_left();
     }
@@ -4503,7 +4491,6 @@ impl SegmentManager {
     #[inline]
     pub fn acquire_seal_read(&self) -> SealRead<'_> {
         let guard = self.seal_fence.read();
-        SEAL_READS.with(|reads| reads.set(reads.get() + 1));
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::seal_fence_entered();
         SealRead { _guard: guard }
@@ -4513,6 +4500,25 @@ impl SegmentManager {
     #[inline]
     pub fn acquire_seal_write(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
         self.seal_fence.write()
+    }
+
+    /// The exclusive guard, waited for up to `wait`; None when a reader
+    /// still holds the fence. A caller holding the DDL guard waits no
+    /// longer: the reader may be a setter waiting for that guard, or a
+    /// statement on the caller's own thread
+    pub(crate) fn try_seal_write(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<parking_lot::RwLockWriteGuard<'_, ()>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let held = self.seal_fence.try_write_for(wait);
+        // Single-threaded: a reader now is on this thread
+        #[cfg(target_arch = "wasm32")]
+        let held = {
+            let _ = wait;
+            self.seal_fence.try_write()
+        };
+        held
     }
 
     /// Current generation of the segment set. Incremented when a segment is

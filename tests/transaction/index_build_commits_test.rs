@@ -789,54 +789,84 @@ mod windows {
         }
     }
 
-    /// A change a setter makes to the schema
-    type Ddl = fn(&Database) -> Result<(), Error>;
+    /// What a setter runs once a seal holds the DDL guard
+    type Step = Box<dyn FnOnce() -> Result<(), Error>>;
 
-    fn handle_index(db: &Database) -> Result<(), Error> {
-        let txn = db.engine().begin_transaction().unwrap();
-        let table = txn.get_table("q").unwrap();
-        table.create_index("ix", &["u"], false)
+    /// A change a setter makes to the schema: what it does before the seal
+    /// begins, and the step it runs once the seal holds the DDL guard
+    type Ddl = fn(&Database) -> Step;
+
+    fn handle_index(db: &Database) -> Step {
+        let db = db.clone();
+        Box::new(move || {
+            let txn = db.engine().begin_transaction().unwrap();
+            let table = txn.get_table("q").unwrap();
+            table.create_index("ix", &["u"], false)
+        })
     }
 
-    fn sql_index(db: &Database) -> Result<(), Error> {
-        db.execute("CREATE INDEX ix ON q(u)", ()).map(drop)
+    fn sql_index(db: &Database) -> Step {
+        let db = db.clone();
+        Box::new(move || db.execute("CREATE INDEX ix ON q(u)", ()).map(drop))
     }
 
-    fn sql_table(db: &Database) -> Result<(), Error> {
-        db.execute("CREATE TABLE z (id INTEGER PRIMARY KEY)", ())
-            .map(drop)
+    fn sql_table(db: &Database) -> Step {
+        let db = db.clone();
+        Box::new(move || {
+            db.execute("CREATE TABLE z (id INTEGER PRIMARY KEY)", ())
+                .map(drop)
+        })
+    }
+
+    /// A storage transaction that created a table before the seal began
+    /// rolls back: the undo takes the DDL guard, and cannot refuse
+    fn rolled_back_table(db: &Database) -> Step {
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let schema = stoolap::core::SchemaBuilder::new("z")
+            .column("id", stoolap::core::DataType::Integer, false, true)
+            .build();
+        txn.create_table("z", schema).unwrap();
+        Box::new(move || txn.rollback())
     }
 
     /// An `UPDATE` setter holds its table's seal fence for reading; a seal
-    /// holding the DDL guard waits for it. An index the setter builds on
-    /// the table, or a DDL statement it runs, gets a write conflict instead
-    /// of waiting for that guard
+    /// holding the DDL guard waits for it. A schema change the setter makes
+    /// waits for that guard: the seal gives the table up, its rows staying
+    /// hot, and the change goes on. An index built through a table handle
+    /// may instead give up its own bounded wait for the guard first
     #[test]
-    fn a_schema_change_by_a_setter_while_a_seal_waits_for_it_is_refused_not_left_waiting() {
+    fn a_schema_change_by_a_setter_while_a_seal_waits_for_it_is_not_left_waiting() {
         let _guard = FailpointGuard::new();
         stoolap::functions::registry::global_registry()
             .register_scalar::<InSetter>()
             .unwrap();
-        let ddls: [(&str, Ddl); 3] = [
+        let ddls: [(&str, Ddl); 4] = [
             ("handle index", handle_index),
             ("CREATE INDEX", sql_index),
             ("CREATE TABLE", sql_table),
+            ("rolled back table", rolled_back_table),
         ];
         for (what, ddl) in ddls {
-            assert_eq!(
-                in_setter_during_seal(ddl),
-                Ok((Some(1), true, true)),
-                "{what}"
-            );
+            let (updated, changed, sealed, rows) = in_setter_during_seal(ddl)
+                .unwrap_or_else(|_| panic!("{what}: still waiting after 20 s"));
+            assert_eq!((updated, sealed, rows), (Some(1), true, 3), "{what}");
+            match what {
+                "handle index" => assert!(
+                    matches!(changed, Ok(()) | Err(Error::WriteConflict { .. })),
+                    "{what}: {changed:?}"
+                ),
+                _ => assert!(changed.is_ok(), "{what}: {changed:?}"),
+            }
         }
     }
 
     /// Runs `ddl` from an `UPDATE` setter once a seal holds the DDL guard:
-    /// the rows updated, whether `ddl` got a write conflict, and whether
-    /// the seal finished; Err when they did not end within 20 s
+    /// the rows updated, what `ddl` returned, whether the seal finished,
+    /// and the rows `q` holds after; Err when they did not end within 20 s
+    #[allow(clippy::type_complexity)]
     fn in_setter_during_seal(
         ddl: Ddl,
-    ) -> Result<(Option<i64>, bool, bool), mpsc::RecvTimeoutError> {
+    ) -> Result<(Option<i64>, Result<(), Error>, bool, i64), mpsc::RecvTimeoutError> {
         let (done, finished) = mpsc::channel();
         std::thread::spawn(move || {
             let dir = tempfile::tempdir().unwrap();
@@ -849,6 +879,7 @@ mod windows {
             let started = std::rc::Rc::clone(&sealing);
             IN_SETTER.with(|setter| {
                 *setter.borrow_mut() = Some(Box::new(move || {
+                    let step = ddl(&beside);
                     let (held, holding) = mpsc::channel();
                     let sealer = beside.clone();
                     started.set(Some(std::thread::spawn(move || {
@@ -859,14 +890,50 @@ mod windows {
                     })));
                     // The seal holds the DDL guard and goes on to the fence
                     holding.recv_timeout(Duration::from_secs(10)).unwrap();
-                    slot.set(Some(ddl(&beside)));
+                    slot.set(Some(step()));
                 }))
             });
             let updated = db.execute("UPDATE q SET u = INDEX_BUILD_IN_SETTER(u) WHERE id = 4", ());
             let sealed = sealing.take().unwrap().join().unwrap();
-            let refused = matches!(created.take(), Some(Err(Error::WriteConflict { .. })));
-            let _ = done.send((updated.ok(), refused, sealed.is_ok()));
+            let changed = created.take().expect("the setter ran");
+            let rows = db.query_one("SELECT COUNT(*) FROM q", ()).unwrap();
+            let _ = done.send((updated.ok(), changed, sealed.is_ok(), rows));
         });
         finished.recv_timeout(Duration::from_secs(20))
+    }
+
+    /// A checkpoint an `UPDATE` setter runs seals the setter's table, whose
+    /// fence the setter's own thread holds for reading: the seal gives the
+    /// table up instead of waiting for its own thread
+    #[test]
+    fn a_checkpoint_a_setter_runs_does_not_wait_for_its_own_statement() {
+        stoolap::functions::registry::global_registry()
+            .register_scalar::<InSetter>()
+            .unwrap();
+        // The row updated hot in a table with no volume yet, and hot beside
+        // sealed rows
+        for kind in [Kind::Hot, Kind::Sealed] {
+            let (done, finished) = mpsc::channel();
+            std::thread::spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let db = table(kind, dir.path(), "setter_checkpoint");
+                db.execute("INSERT INTO q VALUES (4, 9)", ()).unwrap();
+                let beside = db.clone();
+                let checkpoint = std::rc::Rc::new(std::cell::Cell::new(None));
+                let slot = std::rc::Rc::clone(&checkpoint);
+                IN_SETTER.with(|setter| {
+                    *setter.borrow_mut() = Some(Box::new(move || {
+                        slot.set(Some(beside.execute("PRAGMA CHECKPOINT", ()).is_ok()));
+                    }))
+                });
+                let updated =
+                    db.execute("UPDATE q SET u = INDEX_BUILD_IN_SETTER(u) WHERE id = 4", ());
+                let after = db.execute("PRAGMA CHECKPOINT", ()).is_ok();
+                let rows: i64 = db.query_one("SELECT COUNT(*) FROM q", ()).unwrap();
+                let _ = done.send((updated.ok(), checkpoint.take(), after, rows));
+            });
+            let finished = finished.recv_timeout(Duration::from_secs(20));
+            assert_eq!(finished, Ok((Some(1), Some(true), true, 3)), "{kind:?}");
+        }
     }
 }

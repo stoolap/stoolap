@@ -3249,6 +3249,24 @@ pub(crate) fn volume_load_publishing() {
 }
 
 thread_local! {
+    static VOLUME_LOAD_DDL_HELD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next volume load holds the DDL guard
+/// to publish, before it takes the table's seal fence: DDL run from the
+/// hook on another thread waits for the guard
+pub fn after_volume_load_holds_ddl(hook: impl FnOnce() + 'static) {
+    VOLUME_LOAD_DDL_HELD_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn volume_load_ddl_held() {
+    let hook = VOLUME_LOAD_DDL_HELD_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
     static DDL_GUARD_WAITING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 

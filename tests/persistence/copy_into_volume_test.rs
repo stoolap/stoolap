@@ -998,3 +998,92 @@ fn a_row_committed_into_the_range_meanwhile_fails_the_copy() {
     assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t"), 1);
     assert_eq!(volume_rows(&db), 0);
 }
+
+#[cfg(feature = "test-failpoints")]
+mod in_setter {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use stoolap::core::Value;
+
+    thread_local! {
+        static IN_SETTER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs the armed callback once, then answers its argument
+    #[derive(Default)]
+    struct InSetter;
+
+    impl stoolap::functions::ScalarFunction for InSetter {
+        fn name(&self) -> &str {
+            "COPY_IN_SETTER"
+        }
+        fn info(&self) -> stoolap::functions::FunctionInfo {
+            use stoolap::functions::{
+                FunctionDataType, FunctionInfo, FunctionSignature, FunctionType,
+            };
+            FunctionInfo::new(
+                "COPY_IN_SETTER",
+                FunctionType::Scalar,
+                "runs the armed callback once",
+                FunctionSignature::new(FunctionDataType::Any, vec![FunctionDataType::Any], 1, 1),
+            )
+            .non_deterministic()
+        }
+        fn evaluate(&self, args: &[Value]) -> stoolap::core::Result<Value> {
+            if let Some(run) = IN_SETTER.with(|slot| slot.borrow_mut().take()) {
+                run();
+            }
+            Ok(args[0].clone())
+        }
+        fn clone_box(&self) -> Box<dyn stoolap::functions::ScalarFunction> {
+            Box::new(InSetter)
+        }
+    }
+
+    /// An `UPDATE` setter holds the table's seal fence for reading; a COPY
+    /// publishing its volumes holds the DDL guard and waits for the fence.
+    /// A table the setter creates waits for the guard: the COPY gives its
+    /// volumes up and loads the rows through the table
+    #[test]
+    fn a_copy_publishing_while_a_setter_waits_for_the_ddl_guard_loads_through_the_table() {
+        stoolap::functions::registry::global_registry()
+            .register_scalar::<InSetter>()
+            .unwrap();
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let file = csv(dir.path(), "rows.csv", 1..=ROWS);
+            let db = open(&dir.path().join("db"));
+            db.execute(TABLE, ()).unwrap();
+            db.execute("INSERT INTO t VALUES (-1, 0, 'seed')", ())
+                .unwrap();
+            let beside = db.clone();
+            let results = std::rc::Rc::new(std::cell::Cell::new(None));
+            let slot = std::rc::Rc::clone(&results);
+            IN_SETTER.with(|setter| {
+                *setter.borrow_mut() = Some(Box::new(move || {
+                    let (held, holding) = mpsc::channel();
+                    let loader = beside.clone();
+                    let copy = std::thread::spawn(move || {
+                        stoolap::test_failpoints::after_volume_load_holds_ddl(move || {
+                            let _ = held.send(());
+                        });
+                        loader.execute(&copy_sql(&file), ()).map(drop)
+                    });
+                    // The COPY holds the DDL guard and goes on to the fence
+                    holding.recv_timeout(Duration::from_secs(30)).unwrap();
+                    let created = beside.execute("CREATE TABLE z (id INTEGER PRIMARY KEY)", ());
+                    let copied = copy.join().unwrap();
+                    slot.set(Some((created.is_ok(), copied.is_ok())));
+                }))
+            });
+            let updated = db.execute("UPDATE t SET n = COPY_IN_SETTER(n) WHERE id = -1", ());
+            let rows = scalar(&db, "SELECT COUNT(*) FROM t");
+            let _ = done.send((updated.ok(), results.take(), rows));
+        });
+        let finished = finished.recv_timeout(Duration::from_secs(60));
+        assert_eq!(finished, Ok((Some(1), Some((true, true)), ROWS + 1)));
+    }
+}
