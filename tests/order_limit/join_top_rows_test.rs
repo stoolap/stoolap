@@ -468,3 +468,30 @@ fn a_key_names_a_joined_sides_merged_column() {
         assert_eq!(run(&db, &sql, None), answer.map(Vec::from), "{sql}");
     }
 }
+
+/// Keys over a side's merge that do not compile, as one reading a SELECT
+/// alias, are found so once: the prepared statement run again compiles
+/// nothing, whatever its LIMIT
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn keys_over_a_sides_merge_that_do_not_compile_are_not_compiled_again() {
+    use stoolap::test_failpoints::{one_shot_compiles, program_compiles};
+
+    let db = side_merges("memory://join_top_rows_side_merge_alias");
+    let sql = "SELECT b.k AS winner FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+               ORDER BY b.k DESC, winner + 1 LIMIT $1";
+    let rows = ["winner", "[Some(Integer(2))]", "[Some(Integer(1))]"].map(String::from);
+    for (limit, again) in [(1, false), (2, true), (1, true)] {
+        let before = (program_compiles(), one_shot_compiles());
+        let answer = run(&db, sql, Some(limit));
+        let compiled = (program_compiles() - before.0) - (one_shot_compiles() - before.1);
+        assert_eq!(
+            answer,
+            Ok(rows[..=limit as usize].to_vec()),
+            "LIMIT {limit}"
+        );
+        if again {
+            assert_eq!(compiled, 0, "LIMIT {limit} run again");
+        }
+    }
+}

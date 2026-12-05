@@ -8205,14 +8205,18 @@ impl Executor {
                 .collect()
         };
         match prepared {
-            Some(prepared) => prepared.programs(
-                |held| matches!(held, JoinProgramKey::OrderKeys { columns: held } if held == columns),
-                || JoinProgramKey::OrderKeys {
-                    columns: columns.to_vec(),
-                },
-                compile,
-                read,
-            ),
+            // Keys that do not compile, by their names alone, are held as no
+            // programs, so a run again leaves the rows to the sort unasked
+            Some(prepared) => prepared
+                .programs(
+                    |held| matches!(held, JoinProgramKey::OrderKeys { columns: held } if held == columns),
+                    || JoinProgramKey::OrderKeys {
+                        columns: columns.to_vec(),
+                    },
+                    || Ok(compile().unwrap_or_default()),
+                    |programs| (!programs.is_empty()).then(|| read(programs)),
+                )?
+                .ok_or_else(|| Error::internal("ORDER BY keys the join does not compile")),
             None => compile().map(|programs| read(&programs)),
         }
     }
