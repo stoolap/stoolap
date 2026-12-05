@@ -1003,6 +1003,16 @@ pub trait VisibilityChecker: Send + Sync {
         WriterState::Ended
     }
 
+    /// Keeps `parked` until `txn_id` ends, while it is open; gives it back
+    /// when the transaction ended already
+    fn park_publication(
+        &self,
+        _txn_id: i64,
+        parked: Box<ParkedPublication>,
+    ) -> Result<(), Box<ParkedPublication>> {
+        Err(parked)
+    }
+
     /// The point a retention pass takes for `time` (nanoseconds): a version
     /// it sees is older than the retention. None: no history is kept for
     /// AS OF, so every version is older
@@ -1867,6 +1877,82 @@ enum IndexUndo {
         added: Vec<(i64, Vec<Value>)>,
         removed: Option<RemoveList>,
     },
+}
+
+/// Takes back a commit's index updates, in reverse
+fn undo_index_entries(undo: &[IndexUndo]) {
+    for entry in undo.iter().rev() {
+        match entry {
+            IndexUndo::Row {
+                index,
+                row_id,
+                values,
+                is_add: true,
+            } => {
+                let _ = index.remove(values, *row_id, *row_id);
+            }
+            IndexUndo::Row {
+                index,
+                row_id,
+                values,
+                is_add: false,
+            } => {
+                let _ = index.add(values, *row_id, *row_id);
+            }
+            IndexUndo::Batch {
+                index,
+                added,
+                removed,
+            } => {
+                if !added.is_empty() {
+                    let batch: Vec<(i64, &[Value])> = added
+                        .iter()
+                        .map(|(row_id, values)| (*row_id, values.as_slice()))
+                        .collect();
+                    let _ = index.remove_batch_slice(&batch);
+                }
+                if let Some(removed) = removed.as_ref().filter(|list| !list.is_empty()) {
+                    let batch: Vec<(i64, &[Value])> = removed
+                        .iter()
+                        .map(|(row_id, values)| (*row_id, values.as_slice()))
+                        .collect();
+                    let _ = index.add_batch_slice(&batch);
+                }
+            }
+        }
+    }
+}
+
+/// What a store dropped before its transaction ended had published: the
+/// records its commit kept for an undo. The registry holds them until the
+/// transaction commits, which lets them go, or rolls back, which takes the
+/// publication back
+pub struct ParkedPublication {
+    store: Arc<VersionStore>,
+    txn_id: i64,
+    applied: SmallVec<[Applied; 2]>,
+    index_undo: SmallVec<[IndexUndo; 2]>,
+    removals: Option<Arc<Removals>>,
+}
+
+impl ParkedPublication {
+    /// The transaction rolled back: its index updates in reverse, then its
+    /// versions, as a failed commit's undo takes them back
+    pub(crate) fn undo(self) {
+        undo_index_entries(&self.index_undo);
+        self.release();
+        for entry in self.applied.iter().rev() {
+            self.store.unpublish_version(entry, self.txn_id);
+        }
+    }
+
+    /// The published removals end: after an undo the keys are back, after
+    /// a commit the removals are its own
+    pub(crate) fn release(&self) {
+        if let Some(removals) = &self.removals {
+            self.store.end_removals(removals);
+        }
+    }
 }
 
 /// The batch path's remove list for one index, shared by its undo and the
@@ -9386,46 +9472,7 @@ impl TransactionVersionStore {
     /// Takes back the index updates of this transaction's commit, in reverse
     pub fn undo_index_updates(&self) {
         let undo: SmallVec<[IndexUndo; 2]> = std::mem::take(&mut *self.index_undo.lock());
-        for entry in undo.iter().rev() {
-            match entry {
-                IndexUndo::Row {
-                    index,
-                    row_id,
-                    values,
-                    is_add: true,
-                } => {
-                    let _ = index.remove(values, *row_id, *row_id);
-                }
-                IndexUndo::Row {
-                    index,
-                    row_id,
-                    values,
-                    is_add: false,
-                } => {
-                    let _ = index.add(values, *row_id, *row_id);
-                }
-                IndexUndo::Batch {
-                    index,
-                    added,
-                    removed,
-                } => {
-                    if !added.is_empty() {
-                        let batch: Vec<(i64, &[Value])> = added
-                            .iter()
-                            .map(|(row_id, values)| (*row_id, values.as_slice()))
-                            .collect();
-                        let _ = index.remove_batch_slice(&batch);
-                    }
-                    if let Some(removed) = removed.as_ref().filter(|list| !list.is_empty()) {
-                        let batch: Vec<(i64, &[Value])> = removed
-                            .iter()
-                            .map(|(row_id, values)| (*row_id, values.as_slice()))
-                            .collect();
-                        let _ = index.add_batch_slice(&batch);
-                    }
-                }
-            }
-        }
+        undo_index_entries(&undo);
         // With the entries back, the keys stay readable to older views
         self.end_removals();
     }
@@ -10390,6 +10437,10 @@ impl TransactionVersionStore {
             (0..num_indexes).map(|_| Vec::new()).collect();
         let mut remove_batches: Vec<Vec<(i64, Vec<crate::core::Value>)>> =
             (0..num_indexes).map(|_| Vec::new()).collect();
+        // The removals of keys the index never held, as runs of places in
+        // each index's removals: an undo puts back only what the commit
+        // took out. Sized at the first one
+        let mut unheld: Vec<Vec<std::ops::Range<usize>>> = Vec::new();
         let mut membership = false;
 
         // Collect index updates for each row
@@ -10476,6 +10527,18 @@ impl TransactionVersionStore {
                     // DELETE: collect values to remove from index
                     // Use old_row if available, otherwise fall back to new_row
                     let source_row = old_row.unwrap_or(new_row);
+                    // A hot index held no key of a row with no version before
+                    // this transaction: one it wrote, or a volume's
+                    if old_row.is_none() && !kept_sealed {
+                        if unheld.is_empty() {
+                            unheld.resize_with(num_indexes, Vec::new);
+                        }
+                        let place = remove_batches[idx].len();
+                        match unheld[idx].last_mut() {
+                            Some(run) if run.end == place => run.end += 1,
+                            _ => unheld[idx].push(place..place + 1),
+                        }
+                    }
                     let values_to_remove: Vec<crate::core::Value> = column_ids
                         .iter()
                         .map(|&col_id| {
@@ -10535,6 +10598,31 @@ impl TransactionVersionStore {
         }
         let removed_at = |idx: usize| -> &[(i64, Vec<crate::core::Value>)] {
             remove_batches[idx].as_deref().map_or(&[], Vec::as_slice)
+        };
+        // What an undo puts back in each index, when it is not all the
+        // removals: those but the unheld
+        let held_removed: Option<SmallVec<[Option<RemoveList>; 4]>> =
+            (!unheld.is_empty()).then(|| {
+                (remove_batches.iter().zip(&unheld))
+                    .map(|(list, runs)| {
+                        let list = list.as_ref()?;
+                        if runs.is_empty() {
+                            return Some(Arc::clone(list));
+                        }
+                        let mut kept = Vec::new();
+                        let mut from = 0;
+                        for run in runs {
+                            kept.extend_from_slice(&list[from..run.start]);
+                            from = run.end;
+                        }
+                        kept.extend_from_slice(&list[from..]);
+                        (!kept.is_empty()).then(|| Arc::new(kept))
+                    })
+                    .collect()
+            });
+        let undo_removed = held_removed.as_ref().unwrap_or(&remove_batches);
+        let undone_at = |idx: usize| -> &[(i64, Vec<crate::core::Value>)] {
+            undo_removed[idx].as_deref().map_or(&[], Vec::as_slice)
         };
 
         // PHASE 1: Pre-validate ALL unique indexes before modifying ANY index
@@ -10667,7 +10755,7 @@ impl TransactionVersionStore {
                     // 2. Re-add removals we made to earlier indexes
                     for &rollback_idx in &completed_removals {
                         let rollback_batch: Vec<(i64, &[crate::core::Value])> =
-                            removed_at(rollback_idx)
+                            undone_at(rollback_idx)
                                 .iter()
                                 .map(|(row_id, values)| (*row_id, values.as_slice()))
                                 .collect();
@@ -10689,7 +10777,7 @@ impl TransactionVersionStore {
             undo.push(IndexUndo::Batch {
                 index: Arc::clone(index),
                 added: std::mem::take(&mut add_batches[idx]),
-                removed: remove_batches[idx].clone(),
+                removed: undo_removed[idx].clone(),
             });
         }
 
@@ -10843,7 +10931,11 @@ impl TransactionVersionStore {
                     })
                     .collect();
                 let _ = index.remove(&values_to_remove, row_id, row_id);
-                completed_ops.push((idx, false, values_to_remove));
+                // A hot index held no key of a row with no version before
+                // this transaction: an undo puts back only what it took out
+                if old_row.is_some() || kept_sealed {
+                    completed_ops.push((idx, false, values_to_remove));
+                }
             } else {
                 // INSERT: add values to index
                 let new_values: SmallVec<[Value; 2]> = column_ids
@@ -11079,13 +11171,15 @@ impl TransactionVersionStore {
     fn let_go(&mut self) {
         self.stop_inserting();
         *self.local_indexes.get_mut() = None;
-        // A store dropped with its commit's records still held lets them
-        // go; a commit that became visible let them go already
-        drop(std::mem::take(self.applied.get_mut()));
-        if let Some(removals) = self.removals.get_mut().take() {
+        // Records still held belong to a store that published outside its
+        // transaction's commit, which no commit holds to settle: the
+        // transaction's end does, a rollback taking the publication back.
+        // A commit that became visible let them go already
+        if !self.applied.get_mut().is_empty() || !self.index_undo.get_mut().is_empty() {
+            self.park_publication();
+        } else if let Some(removals) = self.removals.get_mut().take() {
             self.parent_store.end_removals(&removals);
         }
-        self.index_undo.get_mut().clear();
         // Release any row claims still held by this transaction.
         // This is a safety net for cases where drop happens without explicit
         // commit/rollback (e.g., transaction panics, implicit drop on scope exit).
@@ -11102,6 +11196,32 @@ impl TransactionVersionStore {
         }
         if let Some(map) = self.write_set.take() {
             return_write_set_map(map);
+        }
+    }
+}
+
+impl TransactionVersionStore {
+    /// Hands the records of a publication no commit holds to the
+    /// transaction's end; one that ended already settles them here
+    #[cold]
+    fn park_publication(&mut self) {
+        let parked = Box::new(ParkedPublication {
+            store: Arc::clone(&self.parent_store),
+            txn_id: self.txn_id,
+            applied: std::mem::take(self.applied.get_mut()),
+            index_undo: std::mem::take(self.index_undo.get_mut()),
+            removals: self.removals.get_mut().take(),
+        });
+        let checker = self.parent_store.visibility_checker.as_ref();
+        let parked = match checker {
+            Some(checker) => checker.park_publication(self.txn_id, parked),
+            None => Err(parked),
+        };
+        if let Err(parked) = parked {
+            match checker.map(|checker| checker.writer_state(self.txn_id)) {
+                Some(WriterState::RolledBack) => parked.undo(),
+                _ => parked.release(),
+            }
         }
     }
 }
