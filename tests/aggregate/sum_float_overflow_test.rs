@@ -18,6 +18,8 @@
 
 use stoolap::Database;
 
+use crate::oracle;
+
 fn setup(dir: &tempfile::TempDir, sealed: bool) -> Database {
     let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
     let db = Database::open(&dsn).unwrap();
@@ -164,6 +166,95 @@ fn an_overflow_and_an_infinite_value_in_different_runs_answer_as_in_one() {
                 };
                 if !right {
                     wrong.push(format!("sealed {sealed}: {sql}: {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Each table's rows, those sealed into a volume first, then those written
+/// after, one statement each, and row 4 then deleted, so the table reads
+/// its volume's rows: the values pass the FLOAT range when added in the
+/// order of their ids, and not in the order they were written
+const ORDERS: &[(&str, &[&str], &[&str])] = &[
+    (
+        "written",
+        &[],
+        &["(1, 0, 1e308)", "(3, 0, -1e308)", "(2, 0, 1e308)"],
+    ),
+    (
+        "hot_after",
+        &["(2, 0, 1e308)"],
+        &["(1, 0, 1e308)", "(3, 0, -1e308)"],
+    ),
+    (
+        "hot_cancels",
+        &["(1, 0, 8e307)"],
+        &["(2, 0, 1e308)", "(3, 0, -1e308)"],
+    ),
+    (
+        "deleted",
+        &["(2, 0, 1.5e308)", "(4, 0, 1.0)"],
+        &["(1, 0, 4e307)", "(3, 0, -4e307)"],
+    ),
+];
+
+const ORDERED: oracle::Answers = answers!("sum_float_overflow_order");
+
+/// The table's own sums add the values in the order it reads them, and
+/// answer only when no order could take them past the range; a statement
+/// whose rows the table cannot answer for is the reference
+#[test]
+fn a_float_sum_answers_as_the_statement_s_order_of_its_rows() {
+    let mut wrong = Vec::new();
+    for context in ["memory", "file"] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = match context {
+            "memory" => "memory://sum_float_overflow_order".to_string(),
+            _ => format!("file://{}?checkpoint_interval=0", dir.path().display()),
+        };
+        let db = Database::open(&dsn).unwrap();
+        for (table, sealed, _) in ORDERS {
+            db.execute(
+                &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, k INTEGER, v FLOAT)"),
+                (),
+            )
+            .unwrap();
+            for row in *sealed {
+                db.execute(&format!("INSERT INTO {table} VALUES {row}"), ())
+                    .unwrap();
+            }
+        }
+        if context == "file" {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        for (table, _, hot) in ORDERS {
+            for row in *hot {
+                db.execute(&format!("INSERT INTO {table} VALUES {row}"), ())
+                    .unwrap();
+            }
+            db.execute(&format!("DELETE FROM {table} WHERE id = 4"), ())
+                .unwrap();
+        }
+        for (table, _, _) in ORDERS {
+            for sql in [
+                format!("SELECT SUM(v) FROM {table}"),
+                format!("SELECT AVG(v) FROM {table}"),
+                format!("SELECT k, SUM(v) FROM {table} GROUP BY k"),
+                format!("SELECT k, AVG(v) FROM {table} GROUP BY k"),
+            ] {
+                let got = answer(db.query(&sql, ()));
+                let confirm = || {
+                    let twin = match sql.find(" GROUP BY") {
+                        Some(at) => format!("{} WHERE RANDOM() >= 0{}", &sql[..at], &sql[at..]),
+                        None => format!("{sql} WHERE RANDOM() >= 0"),
+                    };
+                    answer(db.query(&twin, ()))
+                };
+                let key = format!("{context}: {sql}");
+                if let Some(error) = oracle::check_confirmed(&ORDERED, &key, &got, confirm) {
+                    wrong.push(error);
                 }
             }
         }

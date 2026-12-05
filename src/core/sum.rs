@@ -63,6 +63,16 @@ impl SumAccumulator {
     #[inline]
     pub fn add_float_in_run(&mut self, v: f64) {
         self.float += v;
+        self.magnitude += v.abs();
+        self.has_float = true;
+        self.count += 1;
+    }
+
+    /// [`Self::add_float_in_run`] for a run whose values' magnitudes the
+    /// caller adds once, through [`Self::add_bounded_parts`]
+    #[inline]
+    pub(crate) fn add_float_in_bounded_run(&mut self, v: f64) {
+        self.float += v;
         self.has_float = true;
         self.count += 1;
     }
@@ -91,7 +101,8 @@ impl SumAccumulator {
 
     /// Adds `count` values summed elsewhere: `int` from INTEGER values,
     /// `float` from FLOAT values, `has_float` when any was FLOAT,
-    /// `non_finite` when any FLOAT was infinite or NaN
+    /// `non_finite` when any FLOAT was infinite or NaN. With no bound on
+    /// the FLOAT values' magnitudes, the sum is not taken to hold in any order
     #[inline]
     pub fn add_parts(
         &mut self,
@@ -101,8 +112,23 @@ impl SumAccumulator {
         non_finite: bool,
         count: u64,
     ) {
+        let magnitude = if has_float { f64::INFINITY } else { 0.0 };
+        self.add_bounded_parts((int, float, magnitude), has_float, non_finite, count);
+    }
+
+    /// [`Self::add_parts`] for FLOAT values whose magnitudes sum to at most
+    /// `magnitude`
+    #[inline]
+    pub(crate) fn add_bounded_parts(
+        &mut self,
+        (int, float, magnitude): (i128, f64, f64),
+        has_float: bool,
+        non_finite: bool,
+        count: u64,
+    ) {
         self.int += int;
         self.float += float;
+        self.magnitude += magnitude;
         self.has_float |= has_float;
         self.non_finite |= non_finite;
         self.count += count;
@@ -111,9 +137,8 @@ impl SumAccumulator {
     /// Adds what another accumulator holds
     #[inline]
     pub fn merge(&mut self, other: &SumAccumulator) {
-        let (int, float) = (other.int, other.float);
-        self.add_parts(int, float, other.has_float, other.non_finite, other.count);
-        self.magnitude += other.magnitude;
+        let parts = (other.int, other.float, other.magnitude);
+        self.add_bounded_parts(parts, other.has_float, other.non_finite, other.count);
         self.refused.merge(&other.refused);
     }
 
@@ -135,6 +160,14 @@ impl SumAccumulator {
     #[inline]
     pub fn merges_in_order(&self, other: &SumAccumulator) -> bool {
         !other.has_float || self.float.abs() + other.magnitude < MERGE_LIMIT
+    }
+
+    /// Whether no order of adding the values takes the sum past the FLOAT
+    /// range, as a storage read may add them in another order than the
+    /// statement's own; a finite sum may still round differently by order
+    #[inline]
+    pub(crate) fn sums_in_any_order(&self) -> bool {
+        SumAccumulator::default().merges_in_order(self)
     }
 
     /// The sum: NULL with no value, FLOAT when any value was FLOAT, and
@@ -244,6 +277,21 @@ mod tests {
     fn a_float_makes_the_sum_float() {
         let acc = of(&[Value::Integer(2), Value::Float(3.0)]);
         assert_eq!(acc.sum().unwrap(), Value::Float(5.0));
+    }
+
+    /// Parts with no bound on their FLOAT magnitudes are not taken to sum
+    /// within the range in any order; INTEGER parts and bounded ones are
+    #[test]
+    fn parts_hold_in_any_order_only_with_a_bound() {
+        let mut acc = SumAccumulator::default();
+        acc.add_parts(3, 0.0, false, false, 1);
+        assert!(acc.sums_in_any_order());
+        assert_eq!(acc.sum().unwrap(), Value::Integer(3));
+        acc.add_bounded_parts((0, 2.0, 2.0), true, false, 1);
+        assert!(acc.sums_in_any_order());
+        acc.add_parts(0, 1.0, true, false, 1);
+        assert!(!acc.sums_in_any_order());
+        assert_eq!(acc.sum().unwrap(), Value::Float(6.0));
     }
 
     fn in_runs(runs: &[&[f64]]) -> SumAccumulator {

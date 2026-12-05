@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::common::deadline::Deadline;
 use crate::common::names::eq_names;
 use crate::common::{CompactArc, CompactVec, SmartString};
-use crate::core::{IndexType, Result, Row, RowVec, Schema, Value};
+use crate::core::{IndexType, Result, Row, RowVec, Schema, SumAccumulator, Value};
 use crate::parser::ast::{Expression, GroupByModifier, SelectStatement};
 use crate::storage::expression::Expression as StorageExpr;
 use crate::storage::mvcc::version_store::{AggregateInput, GroupBy};
@@ -440,12 +440,16 @@ impl Executor {
                     false => Some(table.row_count(deadline)?),
                 }
                 .map(|count| Value::Integer(count as i64)),
+                // A FLOAT sum the order of its values may take past the
+                // range is the rows' to add, in the statement's order
                 ("SUM", Some(idx)) => table
                     .sum_column(idx, deadline)?
+                    .filter(SumAccumulator::sums_in_any_order)
                     .map(|sum| sum.sum())
                     .transpose()?,
                 ("AVG", Some(idx)) => table
                     .avg_column(idx, deadline)?
+                    .filter(SumAccumulator::sums_in_any_order)
                     .map(|sum| sum.avg())
                     .transpose()?,
                 ("MIN", Some(idx)) => table
@@ -502,6 +506,11 @@ impl Executor {
         let Some(groups) = table.compute_grouped_aggregates(&[], &ops, pushed, deadline)? else {
             return Ok(None);
         };
+        // A FLOAT sum the order of its rows may take past the range is the
+        // rows' to add, in the statement's order
+        if !groups.sums_in_any_order() {
+            return Ok(None);
+        }
         // The one group of an aggregation without GROUP BY, there with no rows
         Ok(groups
             .into_rows()?
