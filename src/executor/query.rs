@@ -1033,11 +1033,17 @@ fn appended_merges<'a>(
 /// its name. A column a later merge reads through as its other column
 /// keeps its name: a table's column keeps its qualifier
 fn merged_names(mut named: Vec<String>, merges: &[(usize, usize, usize)]) -> Vec<String> {
-    for (i, &(left, right, read)) in merges.iter().enumerate() {
-        let passed = merges[i + 1..]
-            .iter()
-            .any(|&(l, r, later)| later != read && (l == read || r == read));
-        if !passed {
+    // Each pair's other column, one bit a column; a merge's pairs read the
+    // columns of the merges under it, so a column read and also another
+    // pair's other column is one a later merge reads through
+    let mut others: smallvec::SmallVec<[u64; 4]> = smallvec::smallvec![0; named.len().div_ceil(64)];
+    for &(left, right, read) in merges {
+        for other in [left, right].into_iter().filter(|&at| at != read) {
+            others[other / 64] |= 1 << (other % 64);
+        }
+    }
+    for &(left, right, read) in merges {
+        if others[read / 64] & (1 << (read % 64)) == 0 {
             // Its name less the qualifier, in place
             let cut = named[read].len() - bare_name(&named[read]).len();
             named[read].replace_range(..cut, "");
