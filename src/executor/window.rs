@@ -1937,12 +1937,22 @@ impl Executor {
         if laid_out && group_slots.is_empty() && !base_rows.is_sorted_by_key(|(id, _)| *id) {
             let mut order: Vec<usize> = (0..num_rows).collect();
             order.sort_by_key(|&i| base_rows[i].0);
-            for column in &mut column_data {
-                let mut read = std::mem::take(column);
-                *column = order
-                    .iter()
-                    .map(|&i| std::mem::take(&mut read[i]))
-                    .collect();
+            // Each cycle of the order moved in place: row `k` takes row
+            // `order[k]`'s values, in every column
+            let mut placed = vec![false; num_rows];
+            for start in 0..num_rows {
+                let mut k = start;
+                while !placed[k] {
+                    placed[k] = true;
+                    let from = order[k];
+                    if from == start {
+                        break;
+                    }
+                    for column in &mut column_data {
+                        column.swap(k, from);
+                    }
+                    k = from;
+                }
             }
         }
 
