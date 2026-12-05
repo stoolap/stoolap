@@ -10931,8 +10931,8 @@ impl MVCCEngine {
     /// The rows holding `value` at `column` by the column's own index, or,
     /// `INSTEAD`, a key of the `instead` keys, each taken by its position
     /// when asked, whose index holds fewer ids, the fewest, in the latest
-    /// committed state of one quiet publish epoch, in row id order; None
-    /// when the table has sealed rows and `INSTEAD`, more than
+    /// committed state of one quiet publish epoch, in row id order while the
+    /// table has no sealed rows; None when it has and `INSTEAD`, more than
     /// `cap` rows may hold every key, an index cannot answer or the table
     /// publishes or seals meanwhile
     pub(crate) fn fetch_latest_equal_in<const INSTEAD: bool>(
