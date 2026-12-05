@@ -37,7 +37,7 @@ use crate::core::value::compare_floats;
 use crate::core::{
     DataType, IndexType, Result, Row, RowVec, Schema, SumAccumulator, Value, ValueMap, ValueSet,
 };
-use crate::executor::expression::{ArgumentProgram, ExpressionBatch};
+use crate::executor::expression::{ArgumentProgram, ArgumentRun, ExpressionBatch};
 use crate::functions::aggregate::{CompiledAggregate, GroupedAggregates};
 use crate::storage::expression::{passes, ComputedConditionExpr, Expression};
 use crate::storage::index::id_list::GroupIds;
@@ -9381,7 +9381,8 @@ impl Table for SegmentedTable {
             }
             // A text group column is read by its dictionary ids, an INTEGER
             // or TIMESTAMP one by its integers, a bucket of a TIMESTAMP one
-            // by its integers' buckets; any other is the scan's
+            // by its integers' buckets, a key computed from one of these by
+            // its value's, computed once per value; any other is the scan's
             let group_type = |at: usize| schema.columns.get(at).map(|c| c.data_type);
             let keyed = |key: &GroupBy| match key.bucket {
                 Some(_) => group_type(key.column) == Some(DataType::Timestamp),
@@ -9393,13 +9394,15 @@ impl Table for SegmentedTable {
             let group_column = match keys {
                 [] => GroupColumn::None,
                 [key] if !keyed(key) => return Ok(Some(None)),
+                [key] if key.program.is_some() => GroupColumn::Many,
                 &[GroupBy {
                     column,
                     bucket: Some(bucket),
+                    ..
                 }] => GroupColumn::Bucket(column, bucket),
-                &[GroupBy { column, .. }] => match group_type(column) {
-                    Some(DataType::Text) => GroupColumn::Text(column),
-                    _ => GroupColumn::Integer(column),
+                [GroupBy { column, .. }] => match group_type(*column) {
+                    Some(DataType::Text) => GroupColumn::Text(*column),
+                    _ => GroupColumn::Integer(*column),
                 },
                 many => match many.iter().all(keyed) {
                     true => GroupColumn::Many,
@@ -9430,7 +9433,8 @@ impl Table for SegmentedTable {
             let mut hot_skip: KeySet<i64> =
                 KeySet::with_capacity_and_hasher(hot_rows.len().max(1024), Default::default());
             // Runs the hot rows into `groups`, up to the first whose
-            // expression fails; false when a bucket rejects a row's value
+            // expression fails; false when a bucket rejects a row's value or
+            // a key's program fails on it
             fn feed_hot<C: RowCalls + ?Sized>(
                 groups: &mut GroupedAggregates,
                 keys: &[GroupBy],
@@ -9439,16 +9443,17 @@ impl Table for SegmentedTable {
                 hot_skip: &mut KeySet<i64>,
             ) -> bool {
                 let plain = plain_columns(keys);
-                // Allocated by the first bucketed row only
+                // Allocated by the first bucketed or computed row only
                 let mut bucketed = Vec::new();
+                let mut run = ArgumentRun::default();
                 for (row_id, row) in hot_rows {
                     hot_skip.insert(*row_id);
                     let row = row.as_slice();
                     match &plain {
                         Some(columns) => aggregate_row(groups, columns, aggregates, row),
                         None => {
-                            if !aggregate_bucketed_row(groups, keys, aggregates, row, &mut bucketed)
-                            {
+                            let key = (&mut bucketed, &mut run);
+                            if !aggregate_bucketed_row(groups, keys, aggregates, row, key) {
                                 return false;
                             }
                         }
@@ -9981,6 +9986,9 @@ impl Table for SegmentedTable {
                             let Some(mut fed) = fed else {
                                 return Ok(false);
                             };
+                            if fed.0.failed() {
+                                return Ok(false);
+                            }
                             // A row's expression failed: the statement fails with it
                             if let Some(error) = fed.1.as_mut().and_then(In::take_error) {
                                 part.fail(error);
@@ -10054,21 +10062,29 @@ impl Table for SegmentedTable {
                                 let Some(mut inputs) = In::resolve(vol, mapping, aggregates)? else {
                                     return Ok(None);
                                 };
-                                if let Some(group) = key.group(part, i) {
-                                    inputs.feed_in(part, group, i);
+                                match key.group(part, i) {
+                                    Some(group) => inputs.feed_in(part, group, i),
+                                    None if key.failed() => {
+                                        inputs.finish(part);
+                                        return Ok(Some((key, Some(inputs))));
+                                    }
+                                    None => {}
                                 }
                                 break inputs;
                             },
                         };
                         // A new key past the group cap drops its row; a
-                        // failed row ends the rows before another group is made
+                        // failed row ends the rows before another group is
+                        // made, and a failed key the volume's rows
                         if preds.is_empty() && pairs.is_empty() && computed.is_empty() {
                             for i in positions.filter(|&i| shown.has(i)) {
                                 if inputs.stopped() {
                                     break;
                                 }
-                                if let Some(group) = key.group(part, i) {
-                                    inputs.feed_in(part, group, i);
+                                match key.group(part, i) {
+                                    Some(group) => inputs.feed_in(part, group, i),
+                                    None if key.failed() => break,
+                                    None => {}
                                 }
                             }
                         } else if computed.is_empty() {
@@ -10076,10 +10092,13 @@ impl Table for SegmentedTable {
                                 if inputs.stopped() {
                                     break;
                                 }
-                                if passes(vol, rows, i)?
-                                    && let Some(group) = key.group(part, i)
-                                {
-                                    inputs.feed_in(part, group, i);
+                                if !passes(vol, rows, i)? {
+                                    continue;
+                                }
+                                match key.group(part, i) {
+                                    Some(group) => inputs.feed_in(part, group, i),
+                                    None if key.failed() => break,
+                                    None => {}
                                 }
                             }
                         } else {
@@ -10087,11 +10106,15 @@ impl Table for SegmentedTable {
                                 if inputs.stopped() || part.has_failed() {
                                     break;
                                 }
-                                if passes(vol, rows, i)?
-                                    && computed_pass(vol, computed, i, &mut values, part)?
-                                    && let Some(group) = key.group(part, i)
+                                if !passes(vol, rows, i)?
+                                    || !computed_pass(vol, computed, i, &mut values, part)?
                                 {
-                                    inputs.feed_in(part, group, i);
+                                    continue;
+                                }
+                                match key.group(part, i) {
+                                    Some(group) => inputs.feed_in(part, group, i),
+                                    None if key.failed() => break,
+                                    None => {}
                                 }
                             }
                         }
@@ -10430,7 +10453,6 @@ impl Table for SegmentedTable {
                     }
                 }
             }
-
             // The volumes' first error need not be the oldest volume's
             if failed.load(std::sync::atomic::Ordering::Relaxed) && !computed.is_empty() {
                 return Ok(Some(None));
@@ -10461,6 +10483,12 @@ enum GroupColumn {
 trait GroupOf {
     /// The group of row `i` in `part`; None for a new key past its group cap
     fn group(&mut self, part: &mut GroupedAggregates, i: usize) -> Option<usize>;
+
+    /// Whether a computed key failed on a row, which the statement's own
+    /// path reads to raise its error
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
 /// The one group, of no key or of a value the volume holds for every row
@@ -10710,6 +10738,16 @@ impl KeySlots<'_> {
 /// a key's group is held in an array for a small key space, else a map
 struct ManyGroups<'v> {
     columns: smallvec::SmallVec<[(KeySlots<'v>, u64); 4]>,
+    /// The computed keys, each by its place in `columns`, with the run of
+    /// their programs, and whether one failed, which declines the volume
+    computed: smallvec::SmallVec<[(usize, &'v GroupBy, &'v ArgumentProgram); 1]>,
+    run: ArgumentRun,
+    failed: bool,
+    /// The groups made, whether each row's key is computed, not held, and
+    /// then the last row's key and group
+    made: usize,
+    per_row: bool,
+    last: Option<(smallvec::SmallVec<[Value; 4]>, usize)>,
     /// Each key's group, `u32::MAX` while it has none; empty when sparse
     dense: Vec<u32>,
     sparse: KeyMap<u64, u32>,
@@ -10723,7 +10761,7 @@ impl<'v> ManyGroups<'v> {
         vol: &'v FrozenVolume,
         mapping: &'v super::writer::ColumnMapping,
         schema: &crate::core::Schema,
-        group_by: &[GroupBy],
+        group_by: &'v [GroupBy],
     ) -> std::io::Result<Option<Self>> {
         use super::writer::ColSource;
         // Each column's radix from the volume's metadata, before a column
@@ -10750,7 +10788,12 @@ impl<'v> ManyGroups<'v> {
         }
         let mut columns = smallvec::SmallVec::new();
         let mut stride: u64 = 1;
-        for (&GroupBy { column: at, bucket }, radix) in group_by.iter().zip(radices) {
+        let mut computed = smallvec::SmallVec::new();
+        for (key, radix) in group_by.iter().zip(radices) {
+            let (at, bucket) = (key.column, key.bucket);
+            if let Some(program) = &key.program {
+                computed.push((columns.len(), key, program.as_ref()));
+            }
             let slots = match (mapping.sources.get(at), bucket) {
                 (Some(ColSource::Default(value)), None) => KeySlots::Fixed(value.clone()),
                 (Some(ColSource::Default(value)), Some(bucket)) => {
@@ -10798,34 +10841,107 @@ impl<'v> ManyGroups<'v> {
         };
         Ok(Some(Self {
             columns,
+            computed,
+            run: ArgumentRun::default(),
+            failed: false,
+            made: 0,
+            per_row: false,
+            last: None,
             dense,
             sparse: KeyMap::default(),
         }))
     }
 
-    /// `group` for a key not seen yet in this volume
+    /// `group` for a key not seen yet in this volume: a computed key's
+    /// program runs here, once per value of its column, on a row that is
+    /// shown and passes the WHERE
     #[cold]
     #[inline(never)]
     fn first(&mut self, part: &mut GroupedAggregates, i: usize, key: u64) -> Option<usize> {
-        let values: smallvec::SmallVec<[Value; 4]> = self
+        let group = self.keyed(part, i)?;
+        match self.dense.get_mut(key as usize) {
+            Some(held) => *held = group as u32,
+            None => {
+                self.sparse.insert(key, group as u32);
+            }
+        }
+        // Values that each make no group of their own key each row once
+        // so many are held that holding them costs more than computing
+        self.made = self.made.max(group + 1);
+        if !self.computed.is_empty() && self.sparse.len() >= HELD_VALUES {
+            self.per_row = self.sparse.len() > 4 * self.made;
+            if self.per_row {
+                self.sparse = KeyMap::default();
+            }
+        }
+        Some(group)
+    }
+
+    /// Row `i`'s key, its computed keys computed; None when one is not
+    /// taken, as `GroupBy::computed` says
+    fn key_values(&mut self, i: usize) -> Option<smallvec::SmallVec<[Value; 4]>> {
+        let mut values: smallvec::SmallVec<[Value; 4]> = self
             .columns
             .iter()
             .map(|(slots, _)| slots.value(i))
             .collect();
-        let group = part.group(values.as_slice())? as u32;
-        match self.dense.get_mut(key as usize) {
-            Some(held) => *held = group,
-            None => {
-                self.sparse.insert(key, group);
+        for &(at, key, program) in &self.computed {
+            match key.computed(program, &values[at], &mut self.run) {
+                Some(value) => values[at] = value,
+                None => {
+                    self.failed = true;
+                    return None;
+                }
             }
         }
-        Some(group as usize)
+        Some(values)
+    }
+
+    /// The group of row `i`'s key
+    fn keyed(&mut self, part: &mut GroupedAggregates, i: usize) -> Option<usize> {
+        let values = self.key_values(i)?;
+        part.group(values.as_slice())
+    }
+
+    /// `keyed` for a row whose key is not held: a row whose key is the
+    /// last row's, as a run of rows' keys often are, takes its group
+    fn keyed_row(&mut self, part: &mut GroupedAggregates, i: usize) -> Option<usize> {
+        if let ([(slots, _)], &[(_, key, program)]) = (&self.columns[..], &self.computed[..]) {
+            let Some(value) = key.computed(program, &slots.value(i), &mut self.run) else {
+                self.failed = true;
+                return None;
+            };
+            if let Some((last, group)) = &self.last
+                && last[0] == value
+            {
+                return Some(*group);
+            }
+            let group = part.group(std::slice::from_ref(&value))?;
+            self.last = Some((smallvec::smallvec![value], group));
+            return Some(group);
+        }
+        let values = self.key_values(i)?;
+        if let Some((last, group)) = &self.last
+            && *last == values
+        {
+            return Some(*group);
+        }
+        let group = part.group(values.as_slice())?;
+        self.last = Some((values, group));
+        Some(group)
     }
 }
+
+/// Values of a computed key's columns a volume holds the groups of before
+/// it judges whether to key each row instead
+const HELD_VALUES: usize = 1 << 16;
 
 impl GroupOf for ManyGroups<'_> {
     #[inline(always)]
     fn group(&mut self, part: &mut GroupedAggregates, i: usize) -> Option<usize> {
+        if self.per_row {
+            return self.keyed_row(part, i);
+        }
         let mut key = 0;
         for (slots, stride) in self.columns.iter_mut() {
             key += slots.slot(i) * *stride;
@@ -10838,6 +10954,10 @@ impl GroupOf for ManyGroups<'_> {
             Some(group) => Some(group as usize),
             None => self.first(part, i, key),
         }
+    }
+
+    fn failed(&self) -> bool {
+        self.failed
     }
 }
 

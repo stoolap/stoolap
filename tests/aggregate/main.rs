@@ -38,6 +38,7 @@ mod bug_count_column_nulls_test;
 mod bug_max_no_where_test;
 mod column_pair_filter_test;
 mod computed_condition_filter_test;
+mod computed_group_keys_test;
 mod count_aggregate_test;
 mod count_star_fallback_test;
 mod extension_min_max_test;

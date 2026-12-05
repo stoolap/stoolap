@@ -288,21 +288,20 @@ fn a_bucket_the_table_cannot_read_is_grouped_by_hash() {
     let declined = [
         // A unit the call rejects errs as the call does
         "SELECT DATE_TRUNC('fortnight', ts), COUNT(*) FROM r GROUP BY 1",
-        // A text column, an expression and a qualified column
+        // A text column holding no date errs as the call does, and a
+        // qualified column
         "SELECT DATE_TRUNC('day', d), COUNT(*) FROM r GROUP BY 1",
-        "SELECT TIME_TRUNC('1h', ts), COUNT(*) FROM r GROUP BY TIME_TRUNC('1h', COALESCE(ts, ts))",
         "SELECT DATE_TRUNC('day', r.ts), COUNT(*) FROM r GROUP BY DATE_TRUNC('day', r.ts)",
         // A HAVING naming the column outside its bucket
         "SELECT DATE_TRUNC('day', ts), COUNT(*) FROM r GROUP BY DATE_TRUNC('day', ts) \
          HAVING MAX(ts) > ts",
-        // Another function of the column
-        "SELECT EXTRACT(YEAR FROM ts), COUNT(*) FROM r GROUP BY EXTRACT(YEAR FROM ts)",
     ];
     for sql in declined {
         let (_, taken) = run(&db, sql);
         assert!(!taken.contains(&"storage_grouped"), "{sql}: took {taken:?}");
     }
-    // A unit given as a parameter
+    // A unit given as a parameter is a computed key, which each run binds,
+    // as its literal twin's unit groups in the table
     reset_aggregate_paths();
     let rows = db
         .query(
@@ -312,5 +311,39 @@ fn a_bucket_the_table_cannot_read_is_grouped_by_hash() {
         .unwrap()
         .count();
     assert_eq!(rows, 4);
-    assert!(!aggregate_paths_taken().contains(&"storage_grouped"));
+    assert_eq!(aggregate_paths_taken(), ["storage_grouped"]);
+}
+
+#[test]
+fn a_bucket_of_a_text_column_groups_as_its_parameter_twin() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, d TEXT)",
+        "INSERT INTO s VALUES (1, '2024-01-01 10:00:00'), (2, '2024-01-01 11:00:00'), \
+         (3, '2024-01-02 09:00:00')",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let want = [
+        "columns: DATE_TRUNC('day', d)|COUNT(*)",
+        "2024-01-01T00:00:00+00:00|i:2",
+        "2024-01-02T00:00:00+00:00|i:1",
+    ];
+    let sql = "SELECT DATE_TRUNC('day', d), COUNT(*) FROM s GROUP BY DATE_TRUNC('day', d)";
+    let (got, taken) = run(&db, sql);
+    assert_eq!(got, Ok(want.map(String::from).to_vec()));
+    assert_eq!(taken, ["storage_grouped"]);
+    reset_aggregate_paths();
+    let rows = db
+        .query(
+            "SELECT DATE_TRUNC($1, d), COUNT(*) FROM s GROUP BY DATE_TRUNC($1, d)",
+            ("day",),
+        )
+        .unwrap()
+        .count();
+    assert_eq!(rows, 2);
+    assert_eq!(aggregate_paths_taken(), ["storage_grouped"]);
 }

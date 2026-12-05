@@ -163,8 +163,11 @@ pub(crate) fn call_input(
             &compiled
         }
     };
-    let params = ctx.map(|ctx| ctx.params().to_vec()).unwrap_or_default();
-    let program = Program::bound(CompactArc::clone(&argument.program), &params);
+    let params = ctx.map(|ctx| ctx.params_arc());
+    let program = Program::bound(
+        CompactArc::clone(&argument.program),
+        params.map_or(&[][..], |p| p),
+    );
     Some(AggregateInput::Program(Arc::new(ArgumentProgram::new(
         program,
         argument.columns.clone(),

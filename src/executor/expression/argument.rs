@@ -19,6 +19,8 @@
 use std::sync::Arc;
 
 use super::{ExecuteContext, ExprVM, SharedProgram};
+use crate::api::params::ParamVec;
+use crate::common::CompactArc;
 use crate::core::{Error, Result, Row, Value};
 use crate::functions::aggregate::GroupedAggregates;
 
@@ -32,26 +34,44 @@ pub const ARGUMENT_CHUNK: usize = 2048;
 pub struct ArgumentProgram {
     program: SharedProgram,
     pub columns: Vec<usize>,
-    params: Vec<Value>,
+    params: CompactArc<ParamVec>,
     call: (String, String),
     batched: bool,
 }
 
 impl ArgumentProgram {
+    /// `params` the run's, shared, or none
     pub fn new(
         program: SharedProgram,
         columns: Vec<usize>,
-        params: Vec<Value>,
+        params: Option<&CompactArc<ParamVec>>,
         call: (String, String),
     ) -> Self {
         let batched = ExprVM::runs_batched(&program);
         Self {
             program,
             columns,
-            params,
+            params: CompactArc::clone(params.unwrap_or(&super::bound_program::EMPTY_PARAMS)),
             call,
             batched,
         }
+    }
+
+    /// This program with `params` bound, as a run of its statement with
+    /// those parameters compiles its literal twin
+    pub fn bound_to(&self, params: &CompactArc<ParamVec>) -> Self {
+        let program = super::Program::bound(SharedProgram::clone(&self.program), params);
+        Self::new(
+            program,
+            self.columns.clone(),
+            Some(params),
+            self.call.clone(),
+        )
+    }
+
+    /// Whether a run of this program reads a parameter
+    pub fn reads_params(&self) -> bool {
+        self.program.reads_params()
     }
 }
 

@@ -199,6 +199,20 @@ impl Program {
         self.binding.is_some()
     }
 
+    /// Whether a run reads a parameter: an op loads one or tests a column
+    /// against one
+    pub(crate) fn reads_params(&self) -> bool {
+        self.ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::LoadParam(_)
+                    | Op::CompareColumnParam(..)
+                    | Op::BetweenColumnParams(..)
+                    | Op::InColumnParams(..)
+            )
+        })
+    }
+
     /// `program` bound to `params`, from the program it was bound from when
     /// it was bound before; that program as it is when binding does not
     /// shrink it

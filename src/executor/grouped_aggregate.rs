@@ -25,12 +25,17 @@ use crate::storage::index::id_list::GroupIds;
 use crate::storage::mvcc::version_store::GroupBy;
 use crate::storage::traits::{QueryResult, Table};
 
+use std::sync::Arc;
+
+use crate::common::CompactArc;
+use crate::functions::Volatility;
+
 use super::aggregation::{
-    AggregatePath, AggregateSlots, GroupName, Modifiers, SqlAggregateFunction,
+    AggregatePath, AggregateSlots, GroupName, KeyOf, Modifiers, SqlAggregateFunction,
 };
 use super::context::ExecutionContext;
 use super::expr_key::ExprKey;
-use super::expression::{ExprVM, SubqueryExecutor};
+use super::expression::{ArgumentProgram, ExprVM, SubqueryExecutor};
 use super::planned_aggregate::{AggregatePlan, AggregateRead};
 use super::prepared_select::PreparedCalls;
 use super::query_classification::QueryClassification;
@@ -70,6 +75,43 @@ fn names_outside<'e>(
             });
         }
     }
+}
+
+/// The program of a GROUP BY key `expr` reading only the column at `at` of
+/// `schema`, as the statement's own path compiles it: for a TEXT, INTEGER
+/// or TIMESTAMP column, an expression that answers the same for the same
+/// value, reading no parameter, subquery or transaction; None for any other
+fn key_program(expr: &Expression, at: usize, schema: &Schema) -> Option<Arc<ArgumentProgram>> {
+    use super::expression::{CompileContext, ExprCompiler, Op, Program};
+    let registry = crate::functions::registry::global_registry();
+    let column = &schema.columns[at];
+    let typed = matches!(
+        column.data_type,
+        DataType::Text | DataType::Integer | DataType::Timestamp
+    );
+    // The columns an aggregate's argument may read, by the same rule: no
+    // function an application registered, which may call back into the
+    // database while the table holds its rows
+    let read = super::planned_aggregate::named_columns(expr, &schema.column_names_arc());
+    if !typed
+        || read.as_deref() != Some(&[at])
+        || super::volatility::expression_volatility(expr, registry) != Volatility::Fixed
+    {
+        return None;
+    }
+    let names = [column.name.clone()];
+    let program = ExprCompiler::new(&CompileContext::new(&names, registry))
+        .compile(expr)
+        .ok()?;
+    // A parameter is bound by each run, as an aggregate's argument is
+    let row_only = !program.has_subqueries()
+        && !program
+            .ops()
+            .iter()
+            .any(|op| matches!(op, Op::LoadTransactionId));
+    let program = Program::bound(CompactArc::new(program), &[]);
+    let call = (String::new(), super::utils::expression_to_string(expr));
+    row_only.then(|| Arc::new(ArgumentProgram::new(program, vec![at], None, call)))
 }
 
 impl Executor {
@@ -171,7 +213,8 @@ impl Executor {
         let Some(names) = self.group_columns(stmt)? else {
             return Ok(None);
         };
-        // A plain key is named by its column, a bucket by its slot
+        // A plain key is named by its column, a bucket or a computed key by
+        // its slot
         let mut groups = Vec::with_capacity(names.len());
         let mut buckets = Vec::new();
         for GroupName { column, bucket } in names {
@@ -182,30 +225,75 @@ impl Executor {
             else {
                 return Ok(None);
             };
-            match bucket {
-                None => groups.push((column, GroupBy::column(at))),
-                Some(_) if schema.columns[at].data_type != DataType::Timestamp => {
-                    return Ok(None);
-                }
-                Some((bucket, slot, key)) => {
-                    buckets.push(key);
-                    let key = GroupBy {
-                        column: at,
+            let Some((form, slot, key)) = bucket else {
+                groups.push((column, GroupBy::column(at)));
+                continue;
+            };
+            // A bucket of a column that holds no TIMESTAMP is computed as
+            // the same call with its unit a parameter is
+            let read = match form {
+                KeyOf::Bucket(bucket, _) if schema.columns[at].data_type == DataType::Timestamp => {
+                    GroupBy {
                         bucket: Some(bucket),
-                    };
-                    groups.push((slot, key));
+                        ..GroupBy::column(at)
+                    }
                 }
-            }
+                KeyOf::Bucket(_, expr) | KeyOf::Computed(expr) => {
+                    match key_program(&expr, at, schema) {
+                        Some(program) => GroupBy {
+                            program: Some(program),
+                            ..GroupBy::column(at)
+                        },
+                        None => return Ok(None),
+                    }
+                }
+            };
+            buckets.push(key);
+            groups.push((slot, read));
         }
         // The hash grouping makes no group past the LIMIT; the table makes
-        // every pair of several columns
-        if groups.len() > 1 && Self::limit_caps_groups(stmt) {
+        // every pair of several columns, and every value of a computed key,
+        // whose calls a group past the LIMIT could fail
+        let computed = groups.iter().any(|(_, key)| key.program.is_some());
+        if (groups.len() > 1 || computed) && Self::limit_caps_groups(stmt) {
+            return Ok(None);
+        }
+        // Equal FLOATs may differ, 0.0 and -0.0, and a group shows the one
+        // the statement reads first, an order a computed key's own read
+        // keeps only by the hash grouping
+        let float = |at: usize| schema.columns[at].data_type == DataType::Float;
+        if computed
+            && groups
+                .iter()
+                .any(|(_, key)| key.is_plain() && float(key.column))
+        {
             return Ok(None);
         }
         let (aggregations, non_aggregated) = match runs {
             true => self.parse_aggregations(stmt, Some(ctx))?,
             false => self.parse_aggregation_shape(stmt)?,
         };
+        // Under a computed key MIN, MAX, SUM and AVG read a column that
+        // holds no FLOAT: equal values that differ, 2 and 2.0 or 0.0 and
+        // -0.0, keep the one the statement reads first, and a FLOAT sum may
+        // pass the range in one order of its rows only (#1373), orders the
+        // key keeps only by the hash grouping
+        // The call's column found as the run finds it, whatever qualifier
+        // names it
+        let may_float = |agg: &SqlAggregateFunction| {
+            let name = super::utils::bare_name(&agg.column_lower);
+            let column = schema.columns.iter().position(|c| eq_names(&c.name, name));
+            agg.expression.is_some() || column.is_none_or(float)
+        };
+        let ordered =
+            |agg: &SqlAggregateFunction| matches!(agg.name.as_str(), "MIN" | "MAX" | "SUM" | "AVG");
+        if computed
+            && aggregations
+                .iter()
+                .any(|agg| ordered(agg) && may_float(agg))
+        {
+            return Ok(None);
+        }
         // A bucket's slot name is its alias when the SELECT list gives one
         let column = |name: &str| groups.iter().any(|(group, _)| eq_names(name, group));
         let bucket = |expr: &Expression| buckets.contains(&ExprKey::of(expr));
@@ -349,9 +437,9 @@ impl Executor {
         let mut slot_columns = Vec::with_capacity(groups.len() + aggregations.len());
         // A column's slot is named as the table names it, a bucket's as
         // the projection names its key
-        slot_columns.extend(groups.iter().map(|(name, key)| match key.bucket {
-            None => all_columns[key.column].clone(),
-            Some(_) => name.to_string(),
+        slot_columns.extend(groups.iter().map(|(name, key)| match key.is_plain() {
+            true => all_columns[key.column].clone(),
+            false => name.to_string(),
         }));
         slot_columns.extend(aggregations.iter().map(|agg| agg.get_column_name()));
         // The walk judged its groups by the HAVING as it read them
@@ -396,6 +484,8 @@ impl Executor {
                 GroupBy {
                     column,
                     bucket: None,
+                    program: None,
+                    ..
                 },
             )],
             true,
@@ -414,6 +504,7 @@ impl Executor {
             }));
         }
         let mut ops = Vec::with_capacity(aggregations.len());
+        let computed = groups.iter().any(|(_, key)| key.program.is_some());
         // The column a FIRST or LAST orders by, and its order
         let order_column = |agg: &SqlAggregateFunction| {
             let (name, order) = agg.order_column()?;
@@ -453,13 +544,35 @@ impl Executor {
             };
             ops.push(op);
         }
-        let keys: smallvec::SmallVec<[GroupBy; 4]> = groups.iter().map(|&(_, key)| key).collect();
+        // A fresh copy of each key: a computed key's NULL type is this read's,
+        // and its program reads this run's parameters
+        let params = ctx.map(|ctx| ctx.params_arc());
+        let keys: smallvec::SmallVec<[GroupBy; 4]> = groups
+            .iter()
+            .map(|(_, key)| match (&key.program, params) {
+                (Some(program), Some(params)) if !params.is_empty() && program.reads_params() => {
+                    GroupBy {
+                        program: Some(Arc::new(program.bound_to(params))),
+                        ..key.clone()
+                    }
+                }
+                _ => key.clone(),
+            })
+            .collect();
         let sums = (ops.iter()).any(|(op, _)| matches!(op, AggregateOp::Sum | AggregateOp::Avg));
-        match table.compute_grouped_aggregates(&keys, &ops, filter, deadline)? {
+        let rows = match table.compute_grouped_aggregates(&keys, &ops, filter, deadline)? {
             // A FLOAT sum the order of its rows may take past the range is
             // the rows' to add, in the statement's order
-            Some(groups) if !sums || groups.sums_in_any_order() => groups.into_rows().map(Some),
-            _ => Ok(None),
+            Some(groups) if !sums || groups.sums_in_any_order() => groups.into_rows(),
+            _ => return Ok(None),
+        };
+        match rows {
+            Ok(rows) => Ok(Some(rows)),
+            // Under a computed key the rows are read in the table's order,
+            // and a call's error may be another row's than the one the
+            // statement's own read meets first, so that read decides
+            Err(_) if computed => Ok(None),
+            Err(error) => Err(error),
         }
     }
 

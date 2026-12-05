@@ -473,7 +473,7 @@ const CASES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "memory",
-        "hash_groups",
+        "storage_grouped",
         "SELECT g + 1 AS k, AVG(a), MIN(s) FROM t GROUP BY g + 1 HAVING COUNT(a) > 0",
         "SELECT g + 1 AS k, AVG(a), MIN(s) FROM t WHERE id + 0 = id GROUP BY g + 1 \
          HAVING COUNT(a) > 0",

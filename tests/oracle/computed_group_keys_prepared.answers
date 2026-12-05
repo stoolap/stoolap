@@ -1,0 +1,9 @@
+8	5bb26bef22d302f4	prepared, row 40 not yet written: SELECT a / 10, COUNT(*) FROM g WHERE v > $1 GROUP BY a / 10 $0
+9	c81ff431f755ce07	prepared, row 40 not yet written: SELECT a / 10, COUNT(*), SUM(v) FROM g GROUP BY a / 10
+7	f52bac6ec6d2c4b5	prepared, row 41 not yet written: SELECT a / 10, COUNT(*) FROM g WHERE v > $1 GROUP BY a / 10 $5
+10	ba9e368ee7c48c8f	prepared, row 41 not yet written: SELECT a / 10, COUNT(*), SUM(v) FROM g GROUP BY a / 10
+1	8b744e113253ab63	prepared, row 42 not yet written: SELECT a / 10, COUNT(*) FROM g WHERE v > $1 GROUP BY a / 10 $100
+10	80840afe516bd723	prepared, row 42 not yet written: SELECT a / 10, COUNT(*), SUM(v) FROM g GROUP BY a / 10
+10	a18238ce975fb960	prepared: SELECT a / $1, COUNT(*) FROM g GROUP BY a / $1 $10
+3	d9c219e34e7fb4f1	prepared: SELECT a / $1, COUNT(*) FROM g GROUP BY a / $1 $100
+11	e7ac15e713bbb6d6	transaction: SELECT a / 10, COUNT(*), SUM(v) FROM g GROUP BY a / 10

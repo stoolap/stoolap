@@ -323,11 +323,40 @@ struct GroupingSet {
 }
 
 /// A GROUP BY key a table can read: a column by its lowercase name, its
-/// bucket when the key is a DATE_TRUNC or TIME_TRUNC of it, with the name
-/// and the expression of the bucket's slot
+/// bucket when the key is a DATE_TRUNC or TIME_TRUNC of it, or the
+/// expression over it the key is, with the name and the expression of the
+/// key's slot
 pub(crate) struct GroupName {
     pub(crate) column: String,
-    pub(crate) bucket: Option<(TimeBucket, String, ExprKey)>,
+    pub(crate) bucket: Option<(KeyOf, String, ExprKey)>,
+}
+
+/// What a GROUP BY key reads of its column: a bucket, the expression it is
+/// written as beside it, or an expression that reads no other column
+pub(crate) enum KeyOf {
+    Bucket(TimeBucket, Expression),
+    Computed(Expression),
+}
+
+/// The lowercase column an expression reads when it reads one, unqualified,
+/// and nothing else a table cannot read
+fn sole_column(expr: &Expression) -> Option<String> {
+    fn walk(expr: &Expression, column: &mut Option<String>) -> Option<()> {
+        match expr {
+            Expression::Identifier(id) => match column {
+                Some(held) if *held != *id.value_lower => return None,
+                Some(_) => {}
+                None => *column = Some(id.value_lower.to_string()),
+            },
+            Expression::QualifiedIdentifier(_) => return None,
+            _ => {}
+        }
+        expr.try_for_each_child(&mut |child| walk(child, column).ok_or(()))
+            .ok()
+    }
+    let mut column = None;
+    walk(expr, &mut column)?;
+    column
 }
 
 /// The bucket and the lowercase column of a DATE_TRUNC or TIME_TRUNC of an
@@ -3517,21 +3546,11 @@ impl Executor {
     }
 
     /// The keys of a GROUP BY without a modifier whose items each name one
-    /// column without a qualifier, or a DATE_TRUNC or TIME_TRUNC of one by a
-    /// literal, bound by `parse_group_by` as the shared projection binds
-    /// them; None for any other item
+    /// column without a qualifier, a DATE_TRUNC or TIME_TRUNC of one by a
+    /// literal, or another expression reading one, bound by
+    /// `parse_group_by` as the shared projection binds them; None for any
+    /// other item
     pub(crate) fn group_columns(&self, stmt: &SelectStatement) -> Result<Option<Vec<GroupName>>> {
-        let written = |item: &Expression| {
-            matches!(
-                item,
-                Expression::Identifier(_)
-                    | Expression::FunctionCall(_)
-                    | Expression::IntegerLiteral(_)
-            )
-        };
-        if !stmt.group_by.columns.iter().all(written) {
-            return Ok(None);
-        }
         let items = self.parse_group_by(stmt, &[])?;
         let plain = |column: String| GroupName {
             column,
@@ -3554,9 +3573,13 @@ impl Executor {
                     },
                 ) => Some(plain(id.value_lower.to_string())),
                 (_, GroupByItem::Expression { expr, display_name }) => {
-                    bucket_of(expr).map(|(bucket, column)| GroupName {
+                    let (key, column) = match bucket_of(expr) {
+                        Some((bucket, column)) => (KeyOf::Bucket(bucket, expr.clone()), column),
+                        None => (KeyOf::Computed(expr.clone()), sole_column(expr)?),
+                    };
+                    Some(GroupName {
                         column,
-                        bucket: Some((bucket, display_name.clone(), ExprKey::of(expr))),
+                        bucket: Some((key, display_name.clone(), ExprKey::of(expr))),
                     })
                 }
                 _ => None,

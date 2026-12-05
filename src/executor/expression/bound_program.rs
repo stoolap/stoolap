@@ -23,7 +23,7 @@ use super::program::{Program, SharedProgram};
 use super::vm::{ExecuteContext, SubqueryExecutor};
 
 /// The parameters of a program no context gave any, shared by every one
-static EMPTY_PARAMS: std::sync::LazyLock<CompactArc<ParamVec>> =
+pub(crate) static EMPTY_PARAMS: std::sync::LazyLock<CompactArc<ParamVec>> =
     std::sync::LazyLock::new(|| CompactArc::new(ParamVec::new()));
 
 /// A program, the parameters it was bound to and the transaction it reads
