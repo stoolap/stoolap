@@ -86,21 +86,14 @@ impl Ids {
     }
 
     /// As [`IdList::copy_past_into`]
-    pub fn copy_past_into(
-        &self,
-        after: Option<i64>,
-        ascending: bool,
-        max: usize,
-        out: &mut Vec<i64>,
-    ) {
+    pub fn copy_past_into(&self, after: Option<i64>, max: usize, out: &mut Vec<i64>) {
         match self {
             Ids::One(id) => {
-                let past = after.is_none_or(|a| if ascending { *id > a } else { *id < a });
-                if past && max > 0 {
+                if after.is_none_or(|a| *id > a) && max > 0 {
                     out.push(*id);
                 }
             }
-            Ids::Many(list) => list.copy_past_into(after, ascending, max, out),
+            Ids::Many(list) => list.copy_past_into(after, max, out),
         }
     }
 

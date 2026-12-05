@@ -42,4 +42,5 @@ mod sealed_top_k_nulls_test;
 mod sealed_top_k_side_test;
 mod sort_order_rule_test;
 mod top_k_added_column_test;
+mod top_k_tie_order_test;
 mod values_sort_key_test;

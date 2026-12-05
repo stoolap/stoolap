@@ -819,15 +819,17 @@ impl QueryResult for OrderedResult {
     }
 }
 
-/// A row in the top-N heap, ordered by the sort's compare
+/// A row in the top-N heap, ordered by the sort's compare, then by the
+/// order it was pushed in
 struct HeapRow<F: Fn(&Row, &Row) -> std::cmp::Ordering> {
     row: Row,
+    pushed: u64,
     compare: std::sync::Arc<F>,
 }
 
 impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> PartialEq for HeapRow<F> {
     fn eq(&self, other: &Self) -> bool {
-        (self.compare)(&self.row, &other.row) == std::cmp::Ordering::Equal
+        self.cmp(other) == std::cmp::Ordering::Equal
     }
 }
 
@@ -841,8 +843,9 @@ impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> PartialOrd for HeapRow<F> {
 
 impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> Ord for HeapRow<F> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // The worst row kept is the heap's top, the one a better row replaces
-        (self.compare)(&self.row, &other.row)
+        // The worst row kept is the heap's top, the one a better row
+        // replaces: of rows that compare equal, the last pushed
+        (self.compare)(&self.row, &other.row).then(self.pushed.cmp(&other.pushed))
     }
 }
 
@@ -928,12 +931,13 @@ impl OrderLimitPath {
 
 /// The first `limit + offset` rows by `compare` of the rows pushed, in a
 /// bounded max-heap: a row only replaces a worse one, so of rows that
-/// compare equal the first pushed are kept
+/// compare equal the first pushed are kept, and come out in that order
 pub(crate) struct TopN<F: Fn(&Row, &Row) -> std::cmp::Ordering> {
     heap: std::collections::BinaryHeap<HeapRow<F>>,
     compare: std::sync::Arc<F>,
     capacity: usize,
     offset: usize,
+    pushed: u64,
 }
 
 impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> TopN<F> {
@@ -945,6 +949,7 @@ impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> TopN<F> {
             compare: std::sync::Arc::new(compare),
             capacity,
             offset,
+            pushed: 0,
         }
     }
 
@@ -961,9 +966,11 @@ impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> TopN<F> {
     /// Offers `row`; gives back the row the heap does not keep, `row` or
     /// the one it replaced, so its storage can serve the next row
     pub(crate) fn push(&mut self, row: Row) -> Option<Row> {
+        self.pushed += 1;
         if self.heap.len() < self.capacity {
             self.heap.push(HeapRow {
                 row,
+                pushed: self.pushed,
                 compare: std::sync::Arc::clone(&self.compare),
             });
             return None;
@@ -971,6 +978,7 @@ impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> TopN<F> {
         match self.heap.peek_mut() {
             // Replaced in place: one sift-down on drop
             Some(mut worst) if (self.compare)(&row, &worst.row) == std::cmp::Ordering::Less => {
+                worst.pushed = self.pushed;
                 Some(std::mem::replace(&mut worst.row, row))
             }
             _ => Some(row),
@@ -979,9 +987,8 @@ impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> TopN<F> {
 
     /// The rows kept past the offset, in order
     pub(crate) fn into_rows(self) -> Vec<Row> {
-        let compare = self.compare;
-        let mut rows: Vec<Row> = self.heap.into_iter().map(|hr| hr.row).collect();
-        rows.sort_unstable_by(|a, b| compare(a, b));
+        let sorted = self.heap.into_sorted_vec();
+        let mut rows: Vec<Row> = sorted.into_iter().map(|hr| hr.row).collect();
         if self.offset >= rows.len() {
             rows.clear();
         } else {

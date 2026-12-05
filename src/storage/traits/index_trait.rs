@@ -194,7 +194,8 @@ pub trait Index: Send + Sync {
 
     /// Visits the row ids whose key starts with `prefix`, in the order of the
     /// key column right after the prefix, within `lower` and `upper` (value,
-    /// inclusive) on that column, ascending or descending. `visit` gets the
+    /// inclusive) on that column, ascending or descending, the ids of one key
+    /// in ascending order either way. `visit` gets the
     /// row id and that column's value in the key and returns false to stop.
     /// Returns false when the index cannot walk in that order.
     fn walk_prefix_ordered(

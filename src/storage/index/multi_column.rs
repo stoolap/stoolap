@@ -1067,19 +1067,34 @@ impl Index for MultiColumnIndex {
                 return true;
             }
         }
-        let range = order.range((start, end));
         if ascending {
-            for (value, row_id) in range {
+            for (value, row_id) in order.range((start, end)) {
                 if !visit(*row_id, value) {
                     break;
                 }
             }
-        } else {
-            for (value, row_id) in range.rev() {
+            return true;
+        }
+        // Keys from the highest, the ids of one key from the oldest
+        let mut range = order.range((start.clone(), end)).rev().peekable();
+        while let Some((value, row_id)) = range.next() {
+            if range.peek().is_none_or(|(next, _)| next != value) {
                 if !visit(*row_id, value) {
                     break;
                 }
+                continue;
             }
+            let run = (
+                Bound::Included((value.clone(), i64::MIN)),
+                Bound::Included((value.clone(), *row_id)),
+            );
+            for (value, row_id) in order.range(run) {
+                if !visit(*row_id, value) {
+                    return true;
+                }
+            }
+            let below = Bound::Excluded((value.clone(), i64::MIN));
+            range = order.range((start.clone(), below)).rev().peekable();
         }
         true
     }

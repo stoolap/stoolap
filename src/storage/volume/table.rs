@@ -524,24 +524,16 @@ impl Ranked {
 }
 
 /// Which of two `(key, row id)` rows a top-k keeps first: by the ORDER BY
-/// rule, ties by row id (the newest first on DESC, the oldest on ASC)
+/// rule, ties by row id, the oldest first in either order, as the sort of
+/// every row keeps them
 fn rank_order(
     ascending: bool,
     nulls_first: bool,
     (key, row_id): (&Value, i64),
     (other_key, other_id): (&Value, i64),
 ) -> std::cmp::Ordering {
-    let order = crate::core::value::compare_order_key(
-        Some(key),
-        Some(other_key),
-        ascending,
-        Some(nulls_first),
-    );
-    if ascending {
-        order.then(row_id.cmp(&other_id))
-    } else {
-        order.then(other_id.cmp(&row_id))
-    }
+    crate::core::value::compare_order_key(Some(key), Some(other_key), ascending, Some(nulls_first))
+        .then(row_id.cmp(&other_id))
 }
 
 impl PartialEq for Ranked {
@@ -589,8 +581,52 @@ fn walk_costs_more(
     walk > read as f64
 }
 
-/// The best `k` rows seen so far by one column, ties broken by row id
-/// (the newest row first on DESC, the oldest first on ASC).
+/// How a top-k walk of one volume meets the rows tying the worst key of a
+/// full heap
+enum TieCut {
+    /// Each row is offered
+    Off,
+    /// A reverse walk of a sorted volume stops at the first such row and
+    /// names its position, so the run of that key is read from its start,
+    /// the oldest rows first
+    Mark(Option<usize>),
+    /// A forward walk of that run, its ids ascending, stops at the first row
+    /// the heap refuses: each row after it is newer
+    Refused,
+}
+
+/// The first row of `range` whose key in the sorted column `vcol` is `key`
+/// or above, by binary search; None when the column holds no raw key to
+/// search by
+fn sorted_run_start(
+    vol: &FrozenVolume,
+    vcol: usize,
+    key: &Value,
+    (start, end): (usize, usize),
+) -> Result<Option<usize>> {
+    let target = match (key, vol.columns.data_type(vcol)) {
+        (Value::Integer(i), DataType::Integer) => *i,
+        (Value::Timestamp(ts), DataType::Timestamp) => {
+            match crate::core::value::timestamp_code(ts) {
+                Some(code) => code,
+                None => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    };
+    let store = match vol.columns.should_use_group_cache() {
+        true => vol.columns.compressed_store(),
+        false => None,
+    };
+    let first = match store {
+        Some(store) => store.binary_search_ge(vcol, target, &vol.meta.row_groups)?,
+        None => Some(vol.columns.get(vcol)?.binary_search_ge(target)),
+    };
+    Ok(first.map(|first| first.clamp(start, end)))
+}
+
+/// The best `k` rows seen so far by one column, ties broken by row id,
+/// the oldest row first.
 struct TopK {
     k: usize,
     col: usize,
@@ -8673,7 +8709,8 @@ impl Table for SegmentedTable {
             let take_rows = |scanner: &mut VolumeScanner,
                              keep: &mut TopK,
                              (slot, vcol, sorted): (usize, usize, bool),
-                             held: &[i64]|
+                             held: &[i64],
+                             cut: &mut TieCut|
              -> Result<usize> {
                 if let Some(worst) = keep.worst_key() {
                     if sorted {
@@ -8689,13 +8726,23 @@ impl Table for SegmentedTable {
                     crate::test_failpoints::top_k_cold_row_built();
                     // Taken only when kept, so a passed row leaves its buffer
                     let row_id = scanner.current_row_id();
-                    let Some(key) = scanner
-                        .row()
-                        .get(col_idx)
-                        .filter(|key| keep.admits(key, row_id))
-                    else {
+                    let Some(key) = scanner.row().get(col_idx) else {
                         continue;
                     };
+                    if let TieCut::Mark(at) = cut
+                        && keep.worst_key() == Some(key)
+                    {
+                        // The run's read offers this row
+                        *at = Some(scanner.position());
+                        found -= 1;
+                        break;
+                    }
+                    if !keep.admits(key, row_id) {
+                        if matches!(cut, TieCut::Refused) {
+                            break;
+                        }
+                        continue;
+                    }
                     if sealed_copies_checked && self.hot.has_row_id(row_id)? {
                         continue;
                     }
@@ -8808,7 +8855,14 @@ impl Table for SegmentedTable {
                                     None,
                                 )?;
                                 keep.held_from(slot, &mut held_here);
-                                take_rows(&mut scanner, keep, (slot, vcol, sorted), &held_here)?;
+                                let cut = &mut TieCut::Off;
+                                take_rows(
+                                    &mut scanner,
+                                    keep,
+                                    (slot, vcol, sorted),
+                                    &held_here,
+                                    cut,
+                                )?;
                                 Ok(scanner.side_walked())
                             },
                         )?;
@@ -8840,17 +8894,60 @@ impl Table for SegmentedTable {
                     crate::test_failpoints::top_k_group_scanned();
                     let mut scanner =
                         open_scanner(vol, cs, &mapping, (start, end), (None, None), walk_order)?;
-                    let passed =
-                        take_rows(&mut scanner, &mut keep, (slot, vcol, sorted), &held_here)?;
+                    let mut cut = match (sorted, ascending) {
+                        (true, false) => TieCut::Mark(None),
+                        _ => TieCut::Off,
+                    };
+                    let mut passed = take_rows(
+                        &mut scanner,
+                        &mut keep,
+                        (slot, vcol, sorted),
+                        &held_here,
+                        &mut cut,
+                    )?;
+                    // A reverse walk stopped at a row tying the worst key:
+                    // the key's run up to it is read from its first row, or
+                    // the rest of the group from its start when no search
+                    // finds the run
+                    let mut run_from = None;
+                    if let TieCut::Mark(Some(at)) = cut {
+                        let worst = keep.worst_key().cloned();
+                        let found_run = match &worst {
+                            Some(worst) => sorted_run_start(vol, vcol, worst, (start, at))?,
+                            None => None,
+                        };
+                        let from = found_run.unwrap_or(start);
+                        let mut run = open_scanner(
+                            vol,
+                            cs,
+                            &mapping,
+                            (from, at + 1),
+                            (None, None),
+                            Some(true),
+                        )?;
+                        let mut cut = match (found_run, vol.row_order()) {
+                            (Some(_), None) => TieCut::Refused,
+                            _ => TieCut::Off,
+                        };
+                        passed += take_rows(
+                            &mut run,
+                            &mut keep,
+                            (slot, vcol, sorted),
+                            &held_here,
+                            &mut cut,
+                        )?;
+                        run_from = Some(from);
+                    }
                     if switchable && found < wanted {
                         found += passed;
                         // A walk its stop key ended passed the rows before
                         // it; a group the zone maps rule out, none
-                        walked += match (scanner.stopped_at(), walk_order) {
-                            (Some(at), Some(false)) => end.saturating_sub(at + 1),
-                            (Some(at), _) => at.saturating_sub(start),
-                            (None, _) if scanner.skips_group_of(start) => 0,
-                            (None, _) => end - start,
+                        walked += match (run_from, scanner.stopped_at(), walk_order) {
+                            (Some(from), ..) => end - from,
+                            (None, Some(at), Some(false)) => end.saturating_sub(at + 1),
+                            (None, Some(at), _) => at.saturating_sub(start),
+                            (None, None, _) if scanner.skips_group_of(start) => 0,
+                            (None, None, _) => end - start,
                         };
                         if found >= wanted || walked < judged_at {
                             continue;
@@ -9039,7 +9136,13 @@ impl Table for SegmentedTable {
                         (walk.map(|walk| *walk), positions),
                         None,
                     )?;
-                    take_rows(&mut scanner, &mut keep, (slot, vcol, false), &held)?;
+                    take_rows(
+                        &mut scanner,
+                        &mut keep,
+                        (slot, vcol, false),
+                        &held,
+                        &mut TieCut::Off,
+                    )?;
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::top_k_volume_index_read();
                 }
@@ -11869,13 +11972,14 @@ mod tests {
         );
     }
 
-    /// The offers' row ids as the full sort orders them: key, then row id
+    /// The offers' row ids as the full sort orders them: key, then the
+    /// oldest row id, in either order
     fn best_first(ascending: bool, offers: &[(i64, i64)]) -> Vec<(i64, i64)> {
         let mut sorted = offers.to_vec();
-        sorted.sort_unstable();
-        if !ascending {
-            sorted.reverse();
-        }
+        sorted.sort_unstable_by(|a, b| match ascending {
+            true => a.0.cmp(&b.0).then(a.1.cmp(&b.1)),
+            false => b.0.cmp(&a.0).then(a.1.cmp(&b.1)),
+        });
         sorted
     }
 

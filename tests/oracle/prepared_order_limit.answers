@@ -1,7 +1,7 @@
 6	d1a7e8afff6dcd06	hot: SELECT * FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY b DESC, id LIMIT 6
 6	455b8ff9e109fba1	hot: SELECT id FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY a, id LIMIT 6
 3	9dcbfa17f67bf767	hot: SELECT id FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY c * 2, id LIMIT $1
-8	c502282f6b31239a	hot: SELECT id, UPPER(b) AS bx FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY bx, c DESC LIMIT 8
+8	6288801c08cd442e	hot: SELECT id, UPPER(b) AS bx FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY bx, c DESC LIMIT 8
 6	fd47a4b73b575c39	hot: SELECT id, a + 1 AS a1 FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY a, id LIMIT 6
 8	efd80570099d2838	hot: SELECT id, a + 1 AS a1 FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY a1 DESC, id LIMIT 8
 0	cbf29ce484222325	hot: SELECT id, a + 1 AS a1 FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY a1, id OFFSET 390
@@ -25,7 +25,7 @@
 6	d1a7e8afff6dcd06	sealed with hot updates: SELECT * FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY b DESC, id LIMIT 6
 6	455b8ff9e109fba1	sealed with hot updates: SELECT id FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY a, id LIMIT 6
 3	9dcbfa17f67bf767	sealed with hot updates: SELECT id FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY c * 2, id LIMIT $1
-8	c502282f6b31239a	sealed with hot updates: SELECT id, UPPER(b) AS bx FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY bx, c DESC LIMIT 8
+8	6288801c08cd442e	sealed with hot updates: SELECT id, UPPER(b) AS bx FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY bx, c DESC LIMIT 8
 6	fd47a4b73b575c39	sealed with hot updates: SELECT id, a + 1 AS a1 FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY a, id LIMIT 6
 8	efd80570099d2838	sealed with hot updates: SELECT id, a + 1 AS a1 FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY a1 DESC, id LIMIT 8
 0	cbf29ce484222325	sealed with hot updates: SELECT id, a + 1 AS a1 FROM t WHERE c > (SELECT v FROM u WHERE u.id = 1) ORDER BY a1, id OFFSET 390
