@@ -53,6 +53,7 @@ mod group_by_key_rule_test;
 mod group_by_order_test;
 mod group_by_resize_test;
 mod group_by_rule_test;
+mod group_error_order_test;
 mod group_key_projection_test;
 mod grouped_computed_order_keys_test;
 mod grouped_index_join_having_test;
