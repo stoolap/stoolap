@@ -232,3 +232,31 @@ fn a_join_keeping_its_top_rows_answers_as_the_whole_sort() {
         wrong.join("\n")
     );
 }
+
+/// A key failing beside a SELECT name no joined column answers, or after
+/// the statement's deadline passed, raises the error the sort over every
+/// row raises: the missing name, the cancellation
+#[test]
+fn a_failing_key_comes_after_a_missing_name_and_the_deadline() {
+    let db = Database::open("memory://join_top_rows_errors").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO t VALUES (1, 'bad')",
+        "INSERT INTO u VALUES (1, 5)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let missing = "SELECT t.missing FROM t JOIN u ON u.id = t.id ORDER BY CAST(t.s AS INTEGER)";
+    let late = "SELECT t.id FROM t JOIN u ON u.id = t.id \
+                ORDER BY SLEEP(0.3), CAST(t.s AS INTEGER)";
+    db.execute("PRAGMA QUERY_TIMEOUT = 100", ()).unwrap();
+    for (sql, error) in [
+        (missing, "column 't.missing' not found"),
+        (late, "query cancelled"),
+    ] {
+        for sql in [sql.to_string(), format!("{sql} LIMIT 1")] {
+            assert_eq!(run(&db, &sql, None), Err(error.to_string()), "{sql}");
+        }
+    }
+}

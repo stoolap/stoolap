@@ -5356,7 +5356,13 @@ impl Executor {
                         // An ORDER BY the join answers under a LIMIT or OFFSET
                         // keeps only the rows its top-N holds as they are made
                         let conditioned = cross_row_filter.is_some() || op.filters_pairs();
-                        let bounds = Self::join_top_bounds(stmt, classification, ctx, conditioned);
+                        let bounds = Self::join_top_bounds(
+                            stmt,
+                            classification,
+                            ctx,
+                            &all_columns,
+                            conditioned,
+                        );
                         let top = bounds.and_then(|bounds| {
                             let mut keep = |programs: &[SharedProgram]| -> Result<RowVec> {
                                 op.open()?;
@@ -8169,17 +8175,20 @@ impl Executor {
     }
 
     /// The LIMIT and OFFSET under which a join keeps only the rows its
-    /// top-N holds as it makes them. The rows it lets go are gone, so a key
-    /// that fails cannot hand them to the standard path as a sort over every
-    /// row does; there the SELECT list and keys run row by row after every
-    /// row's conditions. A failing key is the statement's error only where
-    /// nothing else can fail first: no SELECT item, no condition on the
-    /// joined rows (`conditioned` tells), so a key that may fail beside them
-    /// leaves the rows to that sort
+    /// top-N holds as it makes them, from the joined rows' `columns`. A LIMIT
+    /// bounds them; with an OFFSET alone every row would be kept. The rows
+    /// it lets go are gone, so a key that fails cannot hand them to the
+    /// standard path as a sort over every row does; there the SELECT list
+    /// and keys run row by row after every row's conditions. A failing key
+    /// is the statement's error only where nothing else can fail first: no
+    /// SELECT item, including a name no joined column answers, no condition
+    /// on the joined rows (`conditioned` tells), so a key that may fail
+    /// beside them leaves the rows to that sort
     fn join_top_bounds(
         stmt: &SelectStatement,
         classification: &QueryClassification,
         ctx: &ExecutionContext,
+        columns: &[String],
         conditioned: bool,
     ) -> Option<(usize, usize)> {
         if !Self::join_sorts_rows(stmt, classification) {
@@ -8187,13 +8196,25 @@ impl Executor {
         }
         // An error here is the standard path's, after the rows
         let counts = row_counts(stmt, ctx).ok()?;
-        let (limit, offset) = (counts.limit.unwrap_or(usize::MAX), counts.offset);
-        if offset == 0 && limit == usize::MAX {
-            return None;
-        }
+        let limit = counts.limit?;
         let keys_fail = (stmt.order_by.iter()).any(|ob| !cannot_fail_value(&ob.expression));
-        let others_fail = conditioned || stmt.columns.iter().any(|item| !cannot_fail_value(item));
-        (!(keys_fail && others_fail)).then_some((limit, offset))
+        let others_fail = || {
+            if conditioned || stmt.columns.iter().any(|item| !cannot_fail_value(item)) {
+                return true;
+            }
+            let names = CompileContext::new(columns, global_registry());
+            stmt.columns.iter().any(|item| {
+                let value = match item {
+                    Expression::Aliased(aliased) => &aliased.expression,
+                    item => item,
+                };
+                !matches!(
+                    names.reference(value),
+                    None | Some(super::expression::Reference::Column(_))
+                )
+            })
+        };
+        (!(keys_fail && others_fail())).then_some((limit, counts.offset))
     }
 
     /// The rows of the opened join `next` writes that the statement's top-N
@@ -8240,7 +8261,10 @@ impl Executor {
             keys.clear();
             let exec = super::aggregation::slot_context(&row, ctx);
             for program in programs {
-                keys.push(vm.execute(program, &exec)?);
+                // A deadline the keys outlasted comes before their error, as
+                // after a sort over every row
+                let key = vm.execute(program, &exec);
+                keys.push(key.map_err(|e| ctx.check_deadline().err().unwrap_or(e))?);
             }
             let slot = free.last().copied().unwrap_or(held.len());
             keys.push(Value::Integer(slot as i64));

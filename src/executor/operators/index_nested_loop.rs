@@ -1067,6 +1067,7 @@ fn combine_into(
             let outer_slice = outer.as_slice();
             let inner_slice = inner.as_slice();
 
+            values.reserve(proj.columns.len());
             for col_source in &proj.columns {
                 match col_source {
                     ColumnSource::Outer(idx) => {
@@ -1086,6 +1087,7 @@ fn combine_into(
             } else {
                 (outer, inner)
             };
+            values.reserve(left.len() + right.len());
             values.extend_clone(left.as_slice());
             values.extend_clone(right.as_slice());
         }

@@ -108,3 +108,34 @@ fn a_join_order_by_limit_keeps_keys_for_its_top_rows() {
         );
     }
 }
+
+#[cfg(not(feature = "test-filedb"))]
+#[test]
+fn a_kept_joined_row_takes_its_storage_once() {
+    let db = Database::open("memory://join_order_limit_alloc_width").unwrap();
+    db.execute(
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, c1 INTEGER, c2 INTEGER, c3 INTEGER, \
+         c4 INTEGER, c5 INTEGER, c6 INTEGER, c7 INTEGER, c8 INTEGER)",
+        (),
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO w SELECT value, value % 7, 0, 0, 0, 0, 0, 0, 0 \
+         FROM generate_series(1, 2000)",
+        (),
+    )
+    .unwrap();
+    let sql = |limit: usize| {
+        format!("SELECT * FROM w a JOIN w b ON a.id = b.id ORDER BY a.c1, a.id LIMIT {limit}")
+    };
+    let (few, few_allocs) = allocations(&db, &sql(200));
+    let (many, many_allocs) = allocations(&db, &sql(400));
+    assert_eq!((few.len(), many.len()), (200, 400));
+    // Each further row kept takes its storage once, sized for both sides,
+    // and is returned once; growing it side by side costs one more each
+    let more_rows = 400 - 200;
+    assert!(
+        many_allocs <= few_allocs + 2 * more_rows + more_rows / 4,
+        "{many_allocs} allocations keeping 400 rows, {few_allocs} keeping 200"
+    );
+}
