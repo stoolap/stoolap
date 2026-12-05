@@ -623,9 +623,9 @@ impl OrderedResult {
             return Err(err);
         }
 
-        // Sort rows (comparing only the Row part, ignoring IDs)
+        // Sort rows, a tie kept in the order the rows came
         deadline.charge(DeadlineSite::Sort, rows.len())?;
-        rows.sort_unstable_by(|(_, a), (_, b)| compare(a, b));
+        rows.sort_by(|(_, a), (_, b)| compare(a, b));
         // A sort runs to its end; a deadline it outlasted fails it after
         deadline.check()?;
 
@@ -692,7 +692,7 @@ impl OrderedResult {
         }
 
         // Fallback to comparison sort (use sort_unstable_by for better performance)
-        rows.sort_unstable_by(|(_, a), (_, b)| fallback_compare(a, b));
+        rows.sort_by(|(_, a), (_, b)| fallback_compare(a, b));
         deadline.check()?;
 
         Ok(Self {
@@ -819,11 +819,11 @@ impl QueryResult for OrderedResult {
     }
 }
 
-/// A row in the top-N heap, ordered by the sort's compare, then by the
-/// order it was pushed in
+/// A row in the top-N heap, ordered by the sort's compare, then by its tie:
+/// its row id, or the order it was pushed in
 struct HeapRow<F: Fn(&Row, &Row) -> std::cmp::Ordering> {
     row: Row,
-    pushed: u64,
+    tie: i64,
     compare: std::sync::Arc<F>,
 }
 
@@ -844,8 +844,8 @@ impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> PartialOrd for HeapRow<F> {
 impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> Ord for HeapRow<F> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         // The worst row kept is the heap's top, the one a better row
-        // replaces: of rows that compare equal, the last pushed
-        (self.compare)(&self.row, &other.row).then(self.pushed.cmp(&other.pushed))
+        // replaces: of rows that compare equal, the one of the highest tie
+        (self.compare)(&self.row, &other.row).then(self.tie.cmp(&other.tie))
     }
 }
 
@@ -931,13 +931,15 @@ impl OrderLimitPath {
 
 /// The first `limit + offset` rows by `compare` of the rows pushed, in a
 /// bounded max-heap: a row only replaces a worse one, so of rows that
-/// compare equal the first pushed are kept, and come out in that order
+/// compare equal those of the lowest ties are kept, and come out in that
+/// order. A row pushed by [`Self::push`] ties by the order it was pushed
+/// in; one pushed by [`Self::push_at`], by the tie it is given
 pub(crate) struct TopN<F: Fn(&Row, &Row) -> std::cmp::Ordering> {
     heap: std::collections::BinaryHeap<HeapRow<F>>,
     compare: std::sync::Arc<F>,
     capacity: usize,
     offset: usize,
-    pushed: u64,
+    pushed: i64,
 }
 
 impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> TopN<F> {
@@ -956,29 +958,43 @@ impl<F: Fn(&Row, &Row) -> std::cmp::Ordering> TopN<F> {
     /// Whether `push` would keep `row`
     #[inline]
     pub(crate) fn admits(&self, row: &Row) -> bool {
+        self.admits_at(row, self.pushed.saturating_add(1))
+    }
+
+    /// Whether `push_at` would keep `row` of `tie`
+    #[inline]
+    pub(crate) fn admits_at(&self, row: &Row, tie: i64) -> bool {
         self.heap.len() < self.capacity
-            || self
-                .heap
-                .peek()
-                .is_some_and(|worst| (self.compare)(row, &worst.row) == std::cmp::Ordering::Less)
+            || self.heap.peek().is_some_and(|worst| {
+                (self.compare)(row, &worst.row).then(tie.cmp(&worst.tie))
+                    == std::cmp::Ordering::Less
+            })
     }
 
     /// Offers `row`; gives back the row the heap does not keep, `row` or
     /// the one it replaced, so its storage can serve the next row
     pub(crate) fn push(&mut self, row: Row) -> Option<Row> {
         self.pushed += 1;
+        self.push_at(row, self.pushed)
+    }
+
+    /// [`Self::push`] for a row that ties by `tie`, its row id
+    pub(crate) fn push_at(&mut self, row: Row, tie: i64) -> Option<Row> {
         if self.heap.len() < self.capacity {
             self.heap.push(HeapRow {
                 row,
-                pushed: self.pushed,
+                tie,
                 compare: std::sync::Arc::clone(&self.compare),
             });
             return None;
         }
         match self.heap.peek_mut() {
             // Replaced in place: one sift-down on drop
-            Some(mut worst) if (self.compare)(&row, &worst.row) == std::cmp::Ordering::Less => {
-                worst.pushed = self.pushed;
+            Some(mut worst)
+                if (self.compare)(&row, &worst.row).then(tie.cmp(&worst.tie))
+                    == std::cmp::Ordering::Less =>
+            {
+                worst.tie = tie;
                 Some(std::mem::replace(&mut worst.row, row))
             }
             _ => Some(row),

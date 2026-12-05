@@ -2569,27 +2569,25 @@ impl Executor {
                 } else {
                     None
                 };
-                if let Some(k) = top_k {
-                    indices.select_nth_unstable_by(k - 1, |&a_idx, &b_idx| {
-                        Self::compare_by_sort_keys_impl(
-                            &sort_keys[a_idx],
-                            &sort_keys[b_idx],
-                            &stmt.order_by,
-                            num_order_cols,
-                        )
-                    });
-                    indices.truncate(k);
-                }
-
-                // Use sort_unstable_by for ~10-20% speedup (stability not needed for ORDER BY)
-                indices.sort_unstable_by(|&a_idx, &b_idx| {
+                // A tie keeps the order the rows came in: the indices'
+                // until a selection moves them, then by their value
+                let by_keys = |&a_idx: &usize, &b_idx: &usize| {
                     Self::compare_by_sort_keys_impl(
                         &sort_keys[a_idx],
                         &sort_keys[b_idx],
                         &stmt.order_by,
                         num_order_cols,
                     )
-                });
+                };
+                let tied = |a: &usize, b: &usize| by_keys(a, b).then(a.cmp(b));
+                match top_k {
+                    Some(k) => {
+                        indices.select_nth_unstable_by(k - 1, tied);
+                        indices.truncate(k);
+                        indices.sort_unstable_by(tied);
+                    }
+                    None => indices.sort_by(by_keys),
+                }
                 // A sort runs to its end; a deadline it outlasted fails it after
                 ctx.check_deadline()?;
 

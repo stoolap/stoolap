@@ -12,16 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Rows whose ORDER BY keys tie come in row id order, the oldest first, in
-//! either direction: an ORDER BY with a LIMIT answers the first rows of the
-//! same ORDER BY without one, whether the rows are hot or sealed
+//! Rows of one table whose ORDER BY keys tie come in row id order, in
+//! either direction, whatever path sorts them: a LIMIT answers the first
+//! rows of the same ORDER BY without one, whether the rows are hot, sealed,
+//! moved by a later version or a transaction's own
 
 use stoolap::Database;
 
-/// `s(id, w, u)` over ids 1..=2000, `w` NULL on every third id and else
-/// `id % 2`, `u` = `id % 7`, with an index on `w` and one on `u`: in
-/// memory, hot in a file database, sealed in one, or sealed with the ids
-/// from 1801 hot
+use crate::oracle;
+
+/// Each statement's ids, recorded when the same ORDER BY with the row id
+/// written as its last key gave the same
+const RECORDED: oracle::Answers = answers!("top_k_tie_order");
+
+/// The sorted volume's answers, recorded as `RECORDED`'s
+#[cfg(feature = "test-failpoints")]
+const SORTED: oracle::Answers = answers!("top_k_tie_order_sorted");
+
+/// The states the rows are read in
+const STATES: [&str; 6] = [
+    "memory",
+    "hot",
+    "sealed",
+    "sealed and hot",
+    "moved",
+    "transaction",
+];
+
+/// `s(id, w, u, x)` keyed by `id`, and `n(v, w, u, x)` without a key, whose
+/// row ids are given in the order its rows are inserted. Row `v` of
+/// 1..=2000 has `w` NULL when `v % 3 = 0` and else `v % 2`, `u = v % 7` and
+/// `x = v % 5`; `s` takes them from the highest `id` down, so its row ids
+/// run against the order they came in. Each has an index on `w` and one on
+/// `u`; `s` one on `(u, w)` and one on `(w, u, x)` too. In memory, hot in
+/// a file database, sealed, sealed with the rows from 1801 hot, sealed with
+/// a later version of every 50th row, or sealed and hot with a transaction
+/// writing some rows again, read through it
 fn table(state: &str, dir: &std::path::Path) -> Database {
     let dsn = match state {
         "memory" => format!("memory://top_k_tie_order_{}", dir.display()),
@@ -31,63 +57,186 @@ fn table(state: &str, dir: &std::path::Path) -> Database {
         ),
     };
     let db = Database::open(&dsn).unwrap();
-    db.execute(
-        "CREATE TABLE s (id INTEGER PRIMARY KEY, w INTEGER, u INTEGER)",
-        (),
-    )
-    .unwrap();
-    db.execute("CREATE INDEX sw ON s(w)", ()).unwrap();
-    db.execute("CREATE INDEX su ON s(u)", ()).unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, w INTEGER, u INTEGER, x INTEGER)",
+        "CREATE INDEX sw ON s(w)",
+        "CREATE INDEX su ON s(u)",
+        "CREATE INDEX suw ON s(u, w)",
+        "CREATE INDEX swux ON s(w, u, x)",
+        "CREATE TABLE n (v INTEGER, w INTEGER, u INTEGER, x INTEGER)",
+        "CREATE INDEX nw ON n(w)",
+        "CREATE INDEX nu ON n(u)",
+        "CREATE VIEW sv AS SELECT id, w FROM s",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
     let insert = |from: i64, to: i64| {
-        let sql = "INSERT INTO s SELECT value, \
-                   CASE WHEN value % 3 = 0 THEN NULL ELSE value % 2 END, value % 7 \
-                   FROM generate_series($1, $2)";
-        db.execute(sql, (from, to)).unwrap();
+        let row =
+            |v: &str| format!("CASE WHEN {v} % 3 = 0 THEN NULL ELSE {v} % 2 END, {v} % 7, {v} % 5");
+        let down = "($2 + $1 - value)";
+        let into_s = format!(
+            "INSERT INTO s SELECT {down}, {} FROM generate_series($1, $2)",
+            row(down)
+        );
+        db.execute(&into_s, (from, to)).unwrap();
+        let into_n = format!(
+            "INSERT INTO n SELECT value, {} FROM generate_series($1, $2)",
+            row("value")
+        );
+        db.execute(&into_n, (from, to)).unwrap();
     };
     match state {
-        "sealed" => {
+        "memory" | "hot" => insert(1, 2000),
+        "sealed" | "moved" => {
             insert(1, 2000);
             db.execute("PRAGMA CHECKPOINT", ()).unwrap();
         }
-        "sealed and hot" => {
+        _ => {
             insert(1, 1800);
             db.execute("PRAGMA CHECKPOINT", ()).unwrap();
             insert(1801, 2000);
         }
-        _ => insert(1, 2000),
+    }
+    if state == "moved" {
+        db.execute("UPDATE s SET x = x WHERE id % 50 = 1", ())
+            .unwrap();
+        db.execute("UPDATE n SET x = x WHERE u = 1 AND x = 1", ())
+            .unwrap();
     }
     db
 }
 
-fn ids(db: &Database, sql: &str) -> Vec<i64> {
-    db.query(sql, ())
-        .unwrap()
-        .map(|row| row.unwrap().get::<i64>(0).unwrap())
+/// The ids of `sql`'s rows, or its error
+fn ids(run: &mut dyn FnMut(&str) -> stoolap::Result<stoolap::Rows>, sql: &str) -> Vec<String> {
+    run(sql)
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .map(|row| row.unwrap().get::<i64>(0).unwrap().to_string())
         .collect()
 }
 
-#[test]
-fn tied_keys_come_oldest_first_whether_the_rows_are_hot_or_sealed() {
-    let orders = [
-        ("w", "w + 0, id"),
-        ("w DESC", "w + 0 DESC, id"),
-        ("w NULLS LAST", "w + 0 NULLS LAST, id"),
-        ("w DESC NULLS LAST", "w + 0 DESC NULLS LAST, id"),
-    ];
-    for state in ["memory", "hot", "sealed", "sealed and hot"] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = table(state, dir.path());
-        for filter in ["", "WHERE u = 3 ", "WHERE w >= 0 "] {
-            for (order, twin) in orders {
-                for limit in [3, 700] {
-                    let sql = format!("SELECT id FROM s {filter}ORDER BY {order} LIMIT {limit}");
-                    let expected =
-                        format!("SELECT id FROM s {filter}ORDER BY {twin} LIMIT {limit}");
-                    assert_eq!(ids(&db, &sql), ids(&db, &expected), "{state}: {sql}");
+/// Checks every statement over `state`'s rows: its answer against the one
+/// recorded, and each LIMIT's against the first rows of its ORDER BY
+/// without one
+fn check_state(state: &str, statements: &[(String, String)], wrong: &mut Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = table(state, dir.path());
+    let mut tx = (state == "transaction").then(|| {
+        let mut tx = db.begin().unwrap();
+        for sql in [
+            "UPDATE s SET x = x WHERE id % 40 = 3",
+            "DELETE FROM s WHERE id = 7",
+            "INSERT INTO s VALUES (2001, 1, 3, 0), (0, 1, 3, 0)",
+            "UPDATE n SET x = x WHERE u = 3 AND x = 2",
+        ] {
+            tx.execute(sql, ()).unwrap();
+        }
+        tx
+    });
+    let mut run = |sql: &str| match tx.as_mut() {
+        Some(tx) => tx.query(sql, ()),
+        None => db.query(sql, ()),
+    };
+    let mut whole: Option<Vec<String>> = None;
+    for (sql, twin) in statements {
+        let given = ids(&mut run, sql);
+        let key = format!("{state}: {sql}");
+        let confirm = || Ok(ids(&mut run, twin));
+        if let Some(why) = oracle::check_confirmed(&RECORDED, &key, &Ok(given.clone()), confirm) {
+            wrong.push(why);
+        }
+        // Each ORDER BY comes first without a LIMIT, then with each one; a
+        // subquery's LIMIT is checked by its recorded answer alone
+        match sql.rsplit_once(" LIMIT ") {
+            Some((_, inner)) if inner.contains(')') => {}
+            None => whole = Some(given),
+            Some((_, limit)) => {
+                let (limit, offset) = match limit.split_once(" OFFSET ") {
+                    Some((limit, offset)) => (limit, offset.parse().unwrap()),
+                    None => (limit, 0usize),
+                };
+                let limit: usize = limit.parse().unwrap();
+                let all = whole.as_ref().expect("the ORDER BY without a LIMIT first");
+                let first: Vec<String> = all.iter().skip(offset).take(limit).cloned().collect();
+                if given != first {
+                    wrong.push(format!("{key}: not the first rows of its ORDER BY"));
                 }
             }
         }
     }
+}
+
+/// Each ORDER BY of `w` under each filter, without a LIMIT and then with
+/// each one, the column `id` of its rows, beside its twin ordered by
+/// `w + 0` and then by `rowid`
+fn statements(table: &str, (id, rowid): (&str, &str), filters: &[&str]) -> Vec<(String, String)> {
+    let orders = [
+        ("w", "w + 0"),
+        ("w DESC", "w + 0 DESC"),
+        ("w NULLS LAST", "w + 0 NULLS LAST"),
+        ("w DESC NULLS LAST", "w + 0 DESC NULLS LAST"),
+        ("w, u", "w + 0, u + 0"),
+        ("w DESC, u DESC", "w + 0 DESC, u + 0 DESC"),
+        // A key the rows do not hold, computed for the sort
+        ("w + 0 DESC", "w + 0 DESC"),
+    ];
+    let mut all = Vec::new();
+    for filter in filters {
+        for (order, twin) in orders {
+            for limit in ["", " LIMIT 3", " LIMIT 700", " LIMIT 4 OFFSET 690"] {
+                all.push((
+                    format!("SELECT {id} FROM {table} {filter}ORDER BY {order}{limit}"),
+                    format!("SELECT {id} FROM {table} {filter}ORDER BY {twin}, {rowid}{limit}"),
+                ));
+            }
+        }
+    }
+    all
+}
+
+#[test]
+fn tied_keys_come_in_row_id_order_whether_the_rows_are_hot_or_sealed() {
+    let filters = ["", "WHERE u = 3 ", "WHERE w >= 0 "];
+    let mut all = statements("s", ("id", "id"), &filters);
+    all.extend(statements("n", ("v", "_rowid_"), &filters));
+    // A subquery's ORDER BY with a LIMIT keeps the rows its own sort would
+    for order in ["w", "w DESC", "w DESC NULLS LAST"] {
+        for limit in ["LIMIT 3", "LIMIT 5 OFFSET 690"] {
+            let block = |order: &str| {
+                format!(
+                    "SELECT id FROM s WHERE id IN \
+                     (SELECT id FROM s WHERE u = 3 ORDER BY {order} {limit}) ORDER BY id"
+                )
+            };
+            all.push((
+                block(order),
+                block(&format!("{}, id", order.replace('w', "w + 0"))),
+            ));
+        }
+    }
+    let mut wrong = Vec::new();
+    for state in STATES {
+        check_state(state, &all, &mut wrong);
+    }
+    // Rows a window step or a view hands the sort keep the order they come
+    // in, here the row ids': cut by a LIMIT or not
+    let sources = [
+        "SELECT id, ROW_NUMBER() OVER () AS r FROM s ORDER BY w + 0 DESC",
+        "SELECT id FROM sv ORDER BY w DESC",
+    ];
+    let mut handed = Vec::new();
+    for sql in sources {
+        for limit in ["", " LIMIT 3", " LIMIT 4 OFFSET 690"] {
+            let twin = format!("{}, id{limit}", sql.replace("w DESC", "w + 0 DESC"));
+            handed.push((format!("{sql}{limit}"), twin.replace("+ 0 + 0", "+ 0")));
+        }
+    }
+    check_state("memory", &handed, &mut wrong);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
 
 /// A sealed volume sorted on `k`, four runs of 5,000 rows: a DESC top-k
@@ -111,38 +260,29 @@ fn a_sorted_volume_reads_the_tied_run_from_its_oldest_row() {
     )
     .unwrap();
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let mut run = |sql: &str| db.query(sql, ());
+    let mut wrong = Vec::new();
     for filter in ["", "WHERE id % 3 = 0 "] {
         for limit in ["3", "5003", "4 OFFSET 4998"] {
             let sql = format!("SELECT id FROM v {filter}ORDER BY k DESC LIMIT {limit}");
             let twin = format!("SELECT id FROM v {filter}ORDER BY k + 0 DESC, id LIMIT {limit}");
             let before = top_k_cold_rows();
-            let got = ids(&db, &sql);
+            let given = ids(&mut run, &sql);
             let built = top_k_cold_rows() - before;
-            assert_eq!(got, ids(&db, &twin), "{sql}");
+            let confirm = || Ok(ids(&mut |s| db.query(s, ()), &twin));
+            let key = format!("sorted volume: {sql}");
+            if let Some(why) = oracle::check_confirmed(&SORTED, &key, &Ok(given), confirm) {
+                wrong.push(why);
+            }
             if limit == "3" {
                 assert!(built <= 16, "{sql}: built {built} sealed rows");
             }
         }
     }
-}
-
-#[test]
-fn tied_keys_of_an_index_prefix_walk_come_oldest_first() {
-    for state in ["memory", "hot", "sealed", "sealed and hot"] {
-        let dir = tempfile::tempdir().unwrap();
-        let db = table(state, dir.path());
-        db.execute("CREATE INDEX suw ON s(u, w)", ()).unwrap();
-        for (order, twin) in [
-            ("w DESC", "w + 0 DESC, id"),
-            ("w DESC NULLS LAST", "w + 0 DESC NULLS LAST, id"),
-            ("w", "w + 0, id"),
-        ] {
-            for limit in [3, 200] {
-                let sql = format!("SELECT id FROM s WHERE u = 3 ORDER BY {order} LIMIT {limit}");
-                let expected =
-                    format!("SELECT id FROM s WHERE u = 3 ORDER BY {twin} LIMIT {limit}");
-                assert_eq!(ids(&db, &sql), ids(&db, &expected), "{state}: {sql}");
-            }
-        }
-    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }

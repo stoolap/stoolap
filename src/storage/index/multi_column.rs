@@ -122,7 +122,9 @@ impl KeyOrder<'_> {
     }
 
     /// Every row of the keys that start with `prefix`, below `upper`: they
-    /// tie on the ordered columns, so they are read in key order
+    /// tie on the ordered columns, so they are read by row id. A key of the
+    /// ordered columns alone holds its ids in that order; keys with columns
+    /// past them hold theirs apart, read together
     fn rows(
         &self,
         prefix: &[Value],
@@ -130,22 +132,25 @@ impl KeyOrder<'_> {
         visit: &mut dyn FnMut(i64, &[Value]) -> bool,
     ) -> bool {
         let start = CompositeKey(prefix.to_vec());
-        let range = self.keys.range((
-            Bound::Included(&start),
-            upper.map_or(Bound::Unbounded, Bound::Excluded),
-        ));
-        let mut emit =
-            |(key, rows): (&CompositeKey, &IdList)| rows.iter().all(|id| visit(id, &key.0));
-        if self.ascending {
-            range
-                .take_while(|(key, _)| key.0.starts_with(prefix))
-                .all(&mut emit)
-        } else {
-            range
-                .rev()
-                .take_while(|(key, _)| key.0.starts_with(prefix))
-                .all(&mut emit)
+        let mut range = self
+            .keys
+            .range((
+                Bound::Included(&start),
+                upper.map_or(Bound::Unbounded, Bound::Excluded),
+            ))
+            .take_while(|(key, _)| key.0.starts_with(prefix));
+        let Some((first, rows)) = range.next() else {
+            return true;
+        };
+        if first.0.len() == prefix.len() {
+            return rows.iter().all(|id| visit(id, &first.0));
         }
+        let mut tied: Vec<(i64, &[Value])> = rows.iter().map(|id| (id, &first.0[..])).collect();
+        for (key, rows) in range {
+            tied.extend(rows.iter().map(|id| (id, &key.0[..])));
+        }
+        tied.sort_unstable_by_key(|&(id, _)| id);
+        tied.into_iter().all(|(id, key)| visit(id, key))
     }
 
     /// The keys starting with `prefix` whose next column is NULL when
