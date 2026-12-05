@@ -9598,7 +9598,8 @@ impl TransactionVersionStore {
             if new_key && read_version.is_some() {
                 self.parent_store.check_new_keys(&[row_id], self.txn_id)?;
             }
-            self.note_layout(timestamp)?;
+            // Bound once the row is written, so a refused claim binds nothing
+            let seen = self.layout_to_bind()?;
             let mut rv = version(data);
 
             if needs_write_set_entry {
@@ -9612,7 +9613,10 @@ impl TransactionVersionStore {
                 {
                     let fresh = self.fresh.get_or_insert_with(FreshRows::default);
                     match fresh.insert(row_id, rv) {
-                        None => return Ok(()),
+                        None => {
+                            self.bind_layout(seen, timestamp);
+                            return Ok(());
+                        }
                         Some(back) => rv = back,
                     }
                 }
@@ -9631,6 +9635,7 @@ impl TransactionVersionStore {
                     },
                 );
             }
+            self.bind_layout(seen, timestamp);
             if !is_delete {
                 self.note_key_change(row_id, &rv.data);
             }
@@ -9692,7 +9697,8 @@ impl TransactionVersionStore {
 
         // One write order for the call (RowVersion::new would read the clock)
         let timestamp = next_write_order();
-        self.note_layout(timestamp)?;
+        // Bound once the row is written, so a refused claim binds nothing
+        let seen = self.layout_to_bind()?;
 
         // Create the new row version with pre-computed timestamp
         let mut rv = RowVersion::new_with_timestamp(self.txn_id, data, timestamp);
@@ -9739,6 +9745,7 @@ impl TransactionVersionStore {
             }
             self.ensure_local_versions().insert(row_id, smallvec![rv]);
         }
+        self.bind_layout(seen, timestamp);
         Ok(())
     }
 
@@ -9857,7 +9864,9 @@ impl TransactionVersionStore {
         }
         // Get timestamp once for all rows in the batch
         let timestamp = next_write_order();
-        self.note_layout(timestamp)?;
+        // Bound at the first row written, so a claim refused before it
+        // binds nothing
+        let mut seen = Some(self.layout_to_bind()?);
 
         for (row_id, data) in rows {
             self.local_written(row_id);
@@ -9895,6 +9904,9 @@ impl TransactionVersionStore {
                 }
             }
 
+            if let Some(seen) = seen.take() {
+                self.bind_layout(seen, timestamp);
+            }
             // Create deleted row version with pre-computed timestamp
             let mut rv = RowVersion::new_with_timestamp(self.txn_id, data, timestamp);
             rv.deleted_at_txn_id = self.txn_id;
@@ -9924,7 +9936,9 @@ impl TransactionVersionStore {
         }
         // Get timestamp once for all rows in the batch
         let timestamp = next_write_order();
-        self.note_layout(timestamp)?;
+        // Bound at the first row written, so a claim refused before it
+        // binds nothing
+        let mut seen = Some(self.layout_to_bind()?);
 
         for (row_id, data, original_version) in rows {
             self.local_written(row_id);
@@ -9936,6 +9950,9 @@ impl TransactionVersionStore {
             // Check if already in local versions (already processed in this transaction)
             if let Some(versions) = self.ensure_local_versions().get_mut(row_id) {
                 versions.push(rv);
+                if let Some(seen) = seen.take() {
+                    self.bind_layout(seen, timestamp);
+                }
                 continue;
             }
 
@@ -9956,6 +9973,9 @@ impl TransactionVersionStore {
                         shared: false,
                     },
                 );
+            }
+            if let Some(seen) = seen.take() {
+                self.bind_layout(seen, timestamp);
             }
 
             // Insert deleted version for this row

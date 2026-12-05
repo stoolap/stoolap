@@ -21,7 +21,7 @@ use std::sync::Arc;
 use stoolap::core::{Operator, Row, Value};
 use stoolap::executor::Deadline;
 use stoolap::storage::expression::{AndExpr, ComparisonExpr, Expression};
-use stoolap::storage::traits::{ScanAccess, Table};
+use stoolap::storage::traits::{ScanAccess, Table, Transaction};
 use stoolap::{Database, Executor};
 
 /// The refused writer's write of row 1: by id, of several ids that meet
@@ -79,39 +79,50 @@ fn write(table: &mut dyn Table, write: Write) -> stoolap::Result<i32> {
     table.delete(access, Some(condition.as_ref()), Deadline::NONE)
 }
 
+/// Table `t` with rows 1 and 2, hot or sealed, and a transaction holding
+/// row 1 by an update to v = 1
+fn held_row(
+    sealed: bool,
+    name: &str,
+) -> (tempfile::TempDir, Database, Executor, Box<dyn Transaction>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = match sealed {
+        true => Database::open(&format!("file://{}", dir.path().display())),
+        false => Database::open(&format!("memory://{name}")),
+    }
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO t VALUES (1, 0), (2, 0)",
+        "CREATE INDEX tv ON t (v)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    if sealed {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    let executor = Executor::new(Arc::clone(db.engine()));
+    let holder = executor.begin_transaction().unwrap();
+    let mut held = holder.get_table("t").unwrap();
+    held.update_by_row_ids(&[1], &mut |_, row| {
+        let mut values = row.into_values();
+        values[1] = Value::Integer(1);
+        Ok((Row::from(values), true))
+    })
+    .unwrap();
+    drop(held);
+    (dir, db, executor, holder)
+}
+
 #[test]
 fn a_refused_claim_is_refused_again_while_its_holder_is_open() {
     let mut wrong = Vec::new();
     for sealed in [false, true] {
         for (refused, holder_commits) in WRITES.into_iter().flat_map(|w| [(w, true), (w, false)]) {
-            let dir = tempfile::tempdir().unwrap();
-            let db = match sealed {
-                true => Database::open(&format!("file://{}", dir.path().display())),
-                false => Database::open(&format!(
-                    "memory://refused_claim_again_{refused:?}_{holder_commits}"
-                )),
-            }
-            .unwrap();
-            for sql in [
-                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
-                "INSERT INTO t VALUES (1, 0), (2, 0)",
-                "CREATE INDEX tv ON t (v)",
-            ] {
-                db.execute(sql, ()).unwrap();
-            }
-            if sealed {
-                db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-            }
-            let executor = Executor::new(Arc::clone(db.engine()));
-            let mut holder = executor.begin_transaction().unwrap();
-            let mut held = holder.get_table("t").unwrap();
-            held.update_by_row_ids(&[1], &mut |_, row| {
-                let mut values = row.into_values();
-                values[1] = Value::Integer(1);
-                Ok((Row::from(values), true))
-            })
-            .unwrap();
-            drop(held);
+            let (_dir, db, executor, mut holder) = held_row(
+                sealed,
+                &format!("refused_claim_again_{refused:?}_{holder_commits}"),
+            );
 
             let mut writer = executor.begin_transaction().unwrap();
             let mut table = writer.get_table("t").unwrap();
@@ -151,6 +162,42 @@ fn a_refused_claim_is_refused_again_while_its_holder_is_open() {
             };
             if kept.is_some_and(|kept| row_2.as_ref().ok() != Some(&kept)) {
                 wrong.push(format!("{what}: row 2 counts {row_2:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A refused write binds the transaction to the table's layout only when it
+/// wrote a row before the refusal: a table opened after a column is added
+/// is refused for rows held in the old layout, and opens otherwise
+#[test]
+fn a_refused_claim_binds_the_layout_only_of_rows_written() {
+    let mut wrong = Vec::new();
+    for sealed in [false, true] {
+        for refused in WRITES {
+            let (_dir, db, executor, mut holder) =
+                held_row(sealed, &format!("refused_claim_layout_{refused:?}"));
+            let writer = executor.begin_transaction().unwrap();
+            let mut table = writer.get_table("t").unwrap();
+            let what = format!("sealed {sealed} {refused:?}");
+            match write(table.as_mut(), refused) {
+                Err(e) if e.kind() == "write_conflict" => {}
+                other => wrong.push(format!("{what}: write {other:?}")),
+            }
+            // Row 2 gone from the writer's view is a row it wrote
+            let wrote = table.row_count(Deadline::NONE).unwrap() == 1;
+            drop(table);
+            holder.rollback().unwrap();
+            db.execute("ALTER TABLE t ADD COLUMN w INTEGER", ())
+                .unwrap();
+            match (writer.get_table("t"), wrote) {
+                (Ok(_), false) => {}
+                (Err(e), true) if e.kind() == "schema_changed" => {}
+                (other, _) => wrong.push(format!(
+                    "{what}: wrote {wrote}, table opens as {:?}",
+                    other.map(|_| ())
+                )),
             }
         }
     }
