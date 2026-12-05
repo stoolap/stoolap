@@ -1507,6 +1507,12 @@ fn check_view_reads_now(statement: &Statement) -> Result<()> {
     }
 }
 
+/// Whether `id` is the alias of a SELECT item of `stmt`
+fn select_alias(stmt: &SelectStatement, id: &Identifier) -> bool {
+    (stmt.columns.iter())
+        .any(|item| matches!(item, Expression::Aliased(a) if a.alias.value_lower == id.value_lower))
+}
+
 /// A SELECT item without its aliases
 fn unaliased_item(mut expr: &Expression) -> &Expression {
     while let Expression::Aliased(aliased) = expr {
@@ -5371,7 +5377,7 @@ impl Executor {
                             stmt,
                             classification,
                             ctx,
-                            &all_columns,
+                            (&all_columns, blocks.as_deref()),
                             conditioned,
                         );
                         let top = bounds.and_then(|bounds| {
@@ -8179,10 +8185,11 @@ impl Executor {
                 Some(_) => CompileContext::bound(registry),
                 None => CompileContext::new(columns, registry),
             };
+            let alias = |id: &Identifier| select_alias(stmt, id);
             stmt.order_by
                 .iter()
                 .map(|ob| {
-                    let bound = scoped.map(|held| held.bind_joined(&ob.expression));
+                    let bound = scoped.map(|held| held.bind_joined(&ob.expression, &alias));
                     let key = bound.transpose()?;
                     ExprCompiler::new(&compile_ctx)
                         .compile(key.as_ref().unwrap_or(&ob.expression))
@@ -8219,7 +8226,7 @@ impl Executor {
         stmt: &SelectStatement,
         classification: &QueryClassification,
         ctx: &ExecutionContext,
-        columns: &[String],
+        (columns, held): (&[String], Option<&JoinBlocks>),
         conditioned: bool,
     ) -> Option<(usize, usize)> {
         if !Self::join_sorts_rows(stmt, classification) {
@@ -8241,6 +8248,18 @@ impl Executor {
         let registry = global_registry();
         if keys().any(|key| expression_volatility(key, registry) == Volatility::PerCall) {
             return None;
+        }
+        // Over a side's merge the keys read apart from the columns' names,
+        // the items' names are bound by the joined scope the keys are
+        if let Some(held) = held.filter(|held| held.sides_merge_apart()) {
+            let alias = |id: &Identifier| select_alias(stmt, id);
+            let mut items = stmt
+                .columns
+                .iter()
+                .map(|item| held.bind_joined(item, &|_| false));
+            let mut keys = keys().map(|key| held.bind_joined(key, &alias));
+            return (items.all(|item| item.is_ok()) && keys.all(|key| key.is_ok()))
+                .then_some(bounds);
         }
         let names = CompileContext::new(columns, registry);
         let mut every = stmt.columns.iter().chain(keys());

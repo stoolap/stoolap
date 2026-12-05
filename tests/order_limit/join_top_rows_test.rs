@@ -430,8 +430,26 @@ fn a_key_names_a_joined_sides_merged_column() {
         let answer = Ok(vec!["x".to_string(), "[Some(Integer(0))]".to_string()]);
         assert_eq!(run(&db, &sql, None), answer, "{sql}");
     }
-    // c has no k: the missing name comes before a key's error
-    let sql = "SELECT c.k FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
-               ORDER BY CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER)";
-    same_under_limit(&db, sql, Err("column 'c.k' not found".into()));
+    // c has no k, nor n beside a later source's n: the missing name comes
+    // before a key's error
+    for sql in [
+        "SELECT c.k FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+         ORDER BY CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER)",
+        "SELECT c.n FROM a RIGHT JOIN b USING (k) CROSS JOIN (SELECT 0 AS n) \
+         JOIN c ON c.id = b.y ORDER BY CAST(CASE WHEN k = 1 THEN 'bad' ELSE '0' END AS INTEGER)",
+    ] {
+        let missing = sql.split_whitespace().nth(1).unwrap_or_default();
+        same_under_limit(&db, sql, Err(format!("column '{missing}' not found")));
+    }
+    // An alias a key reads only where the compiler folds it away keeps the
+    // top rows, so the item failing on the row they leave out does not run
+    for key in ["winner IN ()", "FALSE"] {
+        let sql = format!(
+            "SELECT b.k AS winner, CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER) AS v \
+             FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+             ORDER BY {key}, b.k DESC LIMIT 1"
+        );
+        let answer = Ok(["winner, v", "[Some(Integer(2)), Some(Integer(0))]"].map(String::from));
+        assert_eq!(run(&db, &sql, None), answer.map(Vec::from), "{sql}");
+    }
 }

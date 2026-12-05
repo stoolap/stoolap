@@ -11353,11 +11353,17 @@ impl JoinBlocks {
     }
 
     /// `expr` with each name bound to its column of the joined row by the
-    /// joined scope, a merged pair's bare name to the column its merge reads;
-    /// an error for a name the scope does not answer
-    pub(crate) fn bind_joined(&self, expr: &Expression) -> Result<Expression> {
+    /// joined scope, a merged pair's bare name to the column its merge reads.
+    /// A bare name the scope does not answer that `alias` takes stays, for
+    /// the compiler to fold or refuse; any other such name is an error
+    pub(crate) fn bind_joined(
+        &self,
+        expr: &Expression,
+        alias: &dyn Fn(&Identifier) -> bool,
+    ) -> Result<Expression> {
         let scopes = [&self.scope];
-        bind_own(&Chain { scopes: &scopes }, expr, &|_| false)
+        let chain = Chain { scopes: &scopes };
+        bind_own(&chain, expr, &|id| alias(id) && chain.bare(id).is_err())
     }
 
     /// Every pair the joined row merges, the join's own and its sides',
