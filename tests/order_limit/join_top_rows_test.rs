@@ -18,6 +18,11 @@
 //! ones a sort over every joined row gives, recorded only when the
 //! standard path's answer agrees
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use stoolap::core::Value;
+use stoolap::functions::scalar::SleepFunction;
+use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
 use stoolap::Database;
 
 use crate::oracle;
@@ -233,12 +238,9 @@ fn a_join_keeping_its_top_rows_answers_as_the_whole_sort() {
     );
 }
 
-/// A key failing beside a SELECT name no joined column answers, or after
-/// the statement's deadline passed, raises the error the sort over every
-/// row raises: the missing name, the cancellation
-#[test]
-fn a_failing_key_comes_after_a_missing_name_and_the_deadline() {
-    let db = Database::open("memory://join_top_rows_errors").unwrap();
+/// A database whose one joined row's `t.s` reads as no INTEGER
+fn bad_row(dsn: &str) -> Database {
+    let db = Database::open(dsn).unwrap();
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)",
         "CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER)",
@@ -247,16 +249,98 @@ fn a_failing_key_comes_after_a_missing_name_and_the_deadline() {
     ] {
         db.execute(sql, ()).unwrap();
     }
-    let missing = "SELECT t.missing FROM t JOIN u ON u.id = t.id ORDER BY CAST(t.s AS INTEGER)";
-    let late = "SELECT t.id FROM t JOIN u ON u.id = t.id \
-                ORDER BY SLEEP(0.3), CAST(t.s AS INTEGER)";
-    db.execute("PRAGMA QUERY_TIMEOUT = 100", ()).unwrap();
-    for (sql, error) in [
-        (missing, "column 't.missing' not found"),
-        (late, "query cancelled"),
+    db
+}
+
+/// The answer of `sql`, and of it under `LIMIT 1`, the same
+fn same_under_limit(db: &Database, sql: &str, answer: Result<Vec<String>, String>) {
+    for sql in [sql.to_string(), format!("{sql} LIMIT 1")] {
+        assert_eq!(run(db, &sql, None), answer, "{sql}");
+    }
+}
+
+/// A key failing beside a name no joined column answers, in a SELECT item
+/// or in a key that never reads it, raises the missing name, as the sort
+/// over every row checks every name first
+#[test]
+fn a_failing_key_comes_after_a_missing_name() {
+    let db = bad_row("memory://join_top_rows_missing_name");
+    for sql in [
+        "SELECT t.missing FROM t JOIN u ON u.id = t.id ORDER BY CAST(t.s AS INTEGER)",
+        "SELECT t.id FROM t JOIN u ON u.id = t.id \
+         ORDER BY t.missing IN (), CAST(t.s AS INTEGER)",
     ] {
-        for sql in [sql.to_string(), format!("{sql} LIMIT 1")] {
-            assert_eq!(run(&db, &sql, None), Err(error.to_string()), "{sql}");
+        same_under_limit(&db, sql, Err("column 't.missing' not found".into()));
+    }
+}
+
+/// A key failing after the statement's deadline passed raises the
+/// cancellation, as the sort over every row checks the deadline after it
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_failing_key_comes_after_the_deadline() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{
+        count_deadline_charges, deadline_charges, keep_deadlines, pass_deadline_after,
+    };
+
+    let db = bad_row("memory://join_top_rows_deadline");
+    db.execute("PRAGMA QUERY_TIMEOUT = 60000", ()).unwrap();
+    let sql = "SELECT t.id FROM t JOIN u ON u.id = t.id ORDER BY CAST(t.s AS INTEGER)";
+    for sql in [sql.to_string(), format!("{sql} LIMIT 1")] {
+        // Every probe the statement makes passes; the deadline is found
+        // passed after them
+        count_deadline_charges(DeadlineSite::IndexProbe);
+        let _ = run(&db, &sql, None);
+        pass_deadline_after(DeadlineSite::IndexProbe, deadline_charges());
+        let answer = run(&db, &sql, None);
+        keep_deadlines();
+        assert_eq!(answer, Err("query cancelled".into()), "{sql}");
+    }
+}
+
+static DRAWS: AtomicI64 = AtomicI64::new(0);
+
+/// TEXT that reads as no INTEGER at its first call of a statement, then as 7
+#[derive(Default)]
+struct FirstBad;
+
+impl ScalarFunction for FirstBad {
+    fn name(&self) -> &str {
+        "JOIN_TOP_FIRST_BAD"
+    }
+
+    fn info(&self) -> FunctionInfo {
+        FunctionInfo {
+            name: "JOIN_TOP_FIRST_BAD".into(),
+            ..SleepFunction.info()
         }
+    }
+
+    fn evaluate(&self, _args: &[Value]) -> stoolap::core::Result<Value> {
+        let text = match DRAWS.fetch_add(1, Ordering::Relaxed) {
+            0 => "bad",
+            _ => "7",
+        };
+        Ok(Value::text(text))
+    }
+
+    fn clone_box(&self) -> Box<dyn ScalarFunction> {
+        Box::new(Self)
+    }
+}
+
+/// A failing key drawing per call is drawn again by the sort over every
+/// row, which then gives its row
+#[test]
+fn a_key_drawing_per_call_is_drawn_again_after_its_error() {
+    let _ = global_registry().register_scalar::<FirstBad>();
+    let db = bad_row("memory://join_top_rows_per_call");
+    let sql = "SELECT t.id FROM t JOIN u ON u.id = t.id \
+               ORDER BY CAST(JOIN_TOP_FIRST_BAD() AS INTEGER)";
+    for sql in [sql.to_string(), format!("{sql} LIMIT 1")] {
+        DRAWS.store(0, Ordering::Relaxed);
+        let answer = Ok(vec!["id".to_string(), "[Some(Integer(1))]".to_string()]);
+        assert_eq!(run(&db, &sql, None), answer, "{sql}");
     }
 }

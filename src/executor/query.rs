@@ -516,6 +516,17 @@ fn cannot_fail_value(expr: &Expression) -> bool {
     }
 }
 
+/// Whether every name in `expr`, at any depth the statement's name check
+/// reaches, reads a column of `names`
+fn names_bound(names: &CompileContext<'_>, expr: &Expression) -> bool {
+    match names.reference(expr) {
+        Some(reference) => matches!(reference, super::expression::Reference::Column(_)),
+        None => expr
+            .try_for_each_child(&mut |child| names_bound(names, child).then_some(()).ok_or(()))
+            .is_ok(),
+    }
+}
+
 /// The values a NATURAL or USING join adds to each joined row: per full join
 /// pair (left, right) its left value unless NULL, else its right one, then
 /// the value at each place in `appended`
@@ -8181,9 +8192,10 @@ impl Executor {
     /// standard path as a sort over every row does; there the SELECT list
     /// and keys run row by row after every row's conditions. A failing key
     /// is the statement's error only where nothing else can fail first: no
-    /// SELECT item, including a name no joined column answers, no condition
-    /// on the joined rows (`conditioned` tells), so a key that may fail
-    /// beside them leaves the rows to that sort
+    /// SELECT item, no name of an item or key that no joined column answers,
+    /// no condition on the joined rows (`conditioned` tells), so a key that
+    /// may fail beside them, or that draws per call, leaves the rows to that
+    /// sort
     fn join_top_bounds(
         stmt: &SelectStatement,
         classification: &QueryClassification,
@@ -8197,24 +8209,25 @@ impl Executor {
         // An error here is the standard path's, after the rows
         let counts = row_counts(stmt, ctx).ok()?;
         let limit = counts.limit?;
-        let keys_fail = (stmt.order_by.iter()).any(|ob| !cannot_fail_value(&ob.expression));
-        let others_fail = || {
-            if conditioned || stmt.columns.iter().any(|item| !cannot_fail_value(item)) {
-                return true;
-            }
-            let names = CompileContext::new(columns, global_registry());
-            stmt.columns.iter().any(|item| {
-                let value = match item {
-                    Expression::Aliased(aliased) => &aliased.expression,
-                    item => item,
-                };
-                !matches!(
-                    names.reference(value),
-                    None | Some(super::expression::Reference::Column(_))
-                )
-            })
-        };
-        (!(keys_fail && others_fail())).then_some((limit, counts.offset))
+        let bounds = (limit, counts.offset);
+        let keys = || stmt.order_by.iter().map(|ob| &ob.expression);
+        if keys().all(cannot_fail_value) {
+            return Some(bounds);
+        }
+        if conditioned || !stmt.columns.iter().all(cannot_fail_value) {
+            return None;
+        }
+        // A key drawing per call is drawn again by the sort over every row
+        // after its error, which may then give rows
+        let registry = global_registry();
+        if keys().any(|key| expression_volatility(key, registry) == Volatility::PerCall) {
+            return None;
+        }
+        let names = CompileContext::new(columns, registry);
+        let mut every = stmt.columns.iter().chain(keys());
+        every
+            .all(|expr| names_bound(&names, expr))
+            .then_some(bounds)
     }
 
     /// The rows of the opened join `next` writes that the statement's top-N
