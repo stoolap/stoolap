@@ -343,41 +343,82 @@ fn a_key_drawing_per_call_is_drawn_again_after_its_error() {
         let answer = Ok(vec!["id".to_string(), "[Some(Integer(1))]".to_string()]);
         assert_eq!(run(&db, &sql, None), answer, "{sql}");
     }
+    // The same over a joined side's merged columns
+    let db = side_merges("memory://join_top_rows_per_call_merged");
+    let sql = "SELECT b.k FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+               ORDER BY CAST(JOIN_TOP_FIRST_BAD() AS INTEGER), b.k";
+    let all = ["k", "[Some(Integer(1))]", "[Some(Integer(2))]"].map(String::from);
+    for (sql, rows) in [(sql.to_string(), 3), (format!("{sql} LIMIT 1"), 2)] {
+        DRAWS.store(0, Ordering::Relaxed);
+        assert_eq!(run(&db, &sql, None), Ok(all[..rows].to_vec()), "{sql}");
+    }
 }
 
-/// A key naming bare the merged column of a joined side's RIGHT or FULL
-/// JOIN USING reads the merged value, not the left side's NULL: the rows
-/// are in the merged order, and a key failing only on the left side's NULL
-/// fails neither the whole sort nor the top rows
-#[test]
-fn a_key_names_a_joined_sides_merged_column() {
-    let db = Database::open("memory://join_top_rows_side_merge").unwrap();
+/// Tables `a`, `b`, `c` and `d` where `a RIGHT JOIN b USING (k)` has a row
+/// with no `a` row (b.k = 1), and a RIGHT JOIN of `d` after it one with no
+/// `b` row (d.k = 3); `c` joins every row
+fn side_merges(dsn: &str) -> Database {
+    let db = Database::open(dsn).unwrap();
     for sql in [
         "CREATE TABLE a (k INTEGER PRIMARY KEY, x INTEGER)",
         "CREATE TABLE b (k INTEGER PRIMARY KEY, y INTEGER)",
         "CREATE TABLE c (id INTEGER PRIMARY KEY, z INTEGER)",
+        "CREATE TABLE d (k INTEGER PRIMARY KEY, link_id INTEGER)",
         "INSERT INTO a VALUES (2, 0)",
         "INSERT INTO b VALUES (1, 1), (2, 1)",
         "INSERT INTO c VALUES (1, 7)",
+        "INSERT INTO d VALUES (2, 1), (3, 1)",
     ] {
         db.execute(sql, ()).unwrap();
     }
+    db
+}
+
+/// A key naming bare the merged column of a joined side's RIGHT or FULL
+/// JOIN USING reads the merged value, not the left side's NULL, and one
+/// naming a table's column reads that table's: the rows are in that order,
+/// a key failing only on the left side's NULL fails neither the whole sort
+/// nor the top rows, and a SELECT item failing only on a row the top rows
+/// leave out does not fail them
+#[test]
+fn a_key_names_a_joined_sides_merged_column() {
+    let db = side_merges("memory://join_top_rows_side_merge");
     let row = |k: i64| format!("[Some(Integer({k}))]");
+    let mut cases = Vec::new();
     for join in ["RIGHT", "FULL"] {
-        // Row b.k = 1 has no a row: its merged k is 1, a.k is NULL
         let from = format!("FROM a {join} JOIN b USING (k) JOIN c ON c.id = b.y");
         let ordered = format!("SELECT b.k {from} ORDER BY k + 0 DESC NULLS FIRST");
         let failing = format!(
             "SELECT b.k {from} ORDER BY CAST(COALESCE(CAST(k AS TEXT), 'bad') AS INTEGER) DESC"
         );
-        for (sql, rows) in [
+        cases.extend([
             (ordered.clone(), vec![row(2), row(1)]),
             (ordered + " LIMIT 1", vec![row(2)]),
             (failing.clone(), vec![row(2), row(1)]),
             (failing + " LIMIT 1", vec![row(2)]),
-        ] {
-            let answer = Ok([vec!["k".to_string()], rows].concat());
-            assert_eq!(run(&db, &sql, None), answer, "{sql}");
-        }
+        ]);
     }
+    // b.k is NULL where d.k = 3; the bare k after both joins is d.k
+    let chained = "SELECT d.k FROM a RIGHT JOIN b USING (k) RIGHT JOIN d USING (k) \
+                   JOIN c ON c.id = d.link_id ORDER BY";
+    for (key, rows) in [
+        ("b.k NULLS FIRST", vec![row(3), row(2)]),
+        ("k + 0 DESC", vec![row(3), row(2)]),
+    ] {
+        let sql = format!("{chained} {key}");
+        cases.extend([
+            (sql.clone(), rows.clone()),
+            (sql + " LIMIT 1", rows[..1].to_vec()),
+        ]);
+    }
+    for (sql, rows) in cases {
+        let answer = Ok([vec!["k".to_string()], rows].concat());
+        assert_eq!(run(&db, &sql, None), answer, "{sql}");
+    }
+    // The row b.k = 1 reads a.x NULL, which the item fails on
+    let sql = "SELECT CAST(COALESCE(CAST(a.x AS TEXT), 'bad') AS INTEGER) AS v \
+               FROM a RIGHT JOIN b USING (k) JOIN c ON c.id = b.y \
+               ORDER BY a.x NULLS LAST LIMIT 1";
+    let answer = Ok(vec!["v".to_string(), "[Some(Integer(0))]".to_string()]);
+    assert_eq!(run(&db, sql, None), answer, "{sql}");
 }
