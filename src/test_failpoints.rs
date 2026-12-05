@@ -3381,6 +3381,7 @@ thread_local! {
     static TOP_K_COLD_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_SIDE_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TOP_K_INDEX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SEAL_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOT_TOP_K_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static KEPT_MEMBER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -4202,6 +4203,15 @@ pub fn top_k_groups() -> usize {
 
 pub(crate) fn top_k_group_scanned() {
     TOP_K_GROUPS.with(|n| n.set(n.get() + 1));
+}
+
+/// Sealed top-k reads this thread left for the WHERE's index read, so far
+pub fn top_k_index_reads() -> usize {
+    TOP_K_INDEX_READS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn top_k_index_read() {
+    TOP_K_INDEX_READS.with(|n| n.set(n.get() + 1));
 }
 
 thread_local! {

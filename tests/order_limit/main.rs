@@ -37,6 +37,7 @@ mod order_limit_test;
 mod ordered_limited_scan_test;
 mod outer_order_key_test;
 mod range_top_k_test;
+mod rare_filter_top_k_test;
 mod sealed_top_k_nulls_test;
 mod sealed_top_k_side_test;
 mod sort_order_rule_test;
