@@ -226,6 +226,10 @@ struct VolumeReach {
     positions: Option<Vec<usize>>,
 }
 
+/// A volume's reach with the range its zone maps, blooms and sorted columns
+/// leave before any index is asked, None when they rule the volume out
+type PrunedReach = (Option<(usize, usize)>, Option<VolumeReach>);
+
 impl VolumeReach {
     /// Calls `each` with every position the reach names: its positions, its
     /// opened `walk`'s, or those of `range` when it has neither
@@ -4927,27 +4931,39 @@ impl SegmentedTable {
         cs: &super::manifest::ColdSegment,
         asks: &ReachAsks<'_>,
     ) -> Result<Option<VolumeReach>> {
+        Ok(self.volume_reach_pruned(cs, asks)?.1)
+    }
+
+    /// `volume_reach`, with the range the zone maps, blooms and sorted
+    /// columns leave before any index is asked, None when they rule the
+    /// volume out
+    fn volume_reach_pruned(
+        &self,
+        cs: &super::manifest::ColdSegment,
+        asks: &ReachAsks<'_>,
+    ) -> Result<PrunedReach> {
         let vol = &cs.volume;
         let comparisons = asks.comparisons;
         let (should_skip, start, end) =
             Self::prune_volume(vol, &cs.mapping, comparisons, &asks.bloom_hashes)?;
         if should_skip {
-            return Ok(None);
+            return Ok((None, None));
         }
+        let pruned = Some((start, end));
         let reach = |walk, positions| VolumeReach {
             start,
             end,
             walk,
             positions,
         };
-        Ok(match self.unique_decision(cs, &asks.unique_keys) {
+        let reach = match self.unique_decision(cs, &asks.unique_keys) {
             UniqueDecision::Empty => None,
             UniqueDecision::Positions(positions) => Some(reach(None, Some(positions))),
             UniqueDecision::Pass => {
                 let (start, end) =
                     Self::narrow_to_equalities(vol, &cs.mapping, comparisons, start, end)?;
                 if start >= end {
-                    return Ok(None);
+                    return Ok((pruned, None));
                 }
                 let narrowed = |walk| VolumeReach {
                     start,
@@ -4965,7 +4981,8 @@ impl SegmentedTable {
                     }
                 }
             }
-        })
+        };
+        Ok((pruned, reach))
     }
 
     /// The rows of `vol`, `cs`'s volume as it is read, that `reach` reads
@@ -8444,9 +8461,11 @@ impl Table for SegmentedTable {
                         && self.hot.has_index_on_column(column)
                 });
             // What the volumes' own read of the WHERE would read of each
-            // volume and its cost, taken once the walk reaches its budget
+            // volume in bound order, the range its zone maps, blooms and
+            // sorted columns leave and its cost, taken a volume at a time
+            // while the walk left costs more than the volumes priced
             let mut asks: Option<ReachAsks<'_>> = None;
-            let mut reaches = Vec::new();
+            let mut priced: Vec<(usize, PrunedReach)> = Vec::new();
             let (mut walked, mut found) = (0usize, 0usize);
             // Judged at the budget and again each time the rows walked
             // double, so the judgments cost the walk a share of its rows
@@ -8755,24 +8774,16 @@ impl Table for SegmentedTable {
                             .filter(|group| !scanner.skips_group_of(group.0))
                             .map(|group| group.1 - group.0)
                             .sum();
-                        for &(ahead, vcol, bound) in &ordered[at + 1..] {
-                            if !can_improve(bound) {
-                                break;
-                            }
-                            let cs = &volumes[ahead].1;
+                        // The rows of the groups the walk would open in a
+                        // volume ahead's `range`, less those the zone maps
+                        // rule out
+                        let rows_in = |i: usize, vcol: usize, range: (usize, usize)| {
+                            let cs = &volumes[i].1;
                             let vol = &cs.volume;
-                            // By the zone maps alone, an upper bound on the
-                            // walk's: its blooms and its sorted columns'
-                            // search can read the volume's file
                             let column = |name: &str| cs.mapping.volume_column(vol, name);
-                            if zone_rules_out(vol, &vol.meta.zone_maps, &comparisons, column) {
-                                continue;
-                            }
                             let group_bounds = bounded && !nan_first(vol, vcol);
                             let shift = vol.meta.group_shift();
-                            let rows = (0, vol.meta.row_count);
-                            left += keep
-                                .walk_groups(vol, vcol, (group_bounds, null_free), rows)
+                            keep.walk_groups(vol, vcol, (group_bounds, null_free), range)
                                 .into_iter()
                                 .take_while(|&(.., bound)| can_improve(bound))
                                 .filter(|&(start, ..)| {
@@ -8781,27 +8792,63 @@ impl Table for SegmentedTable {
                                     })
                                 })
                                 .map(|(start, end, _)| end - start)
-                                .sum::<usize>();
-                        }
-                        // A walk with less left than any read costs reads
-                        // nothing more of the volumes
-                        if !walk_costs_more((found, wanted), (walked, left), 0) {
-                            continue;
-                        }
-                        // Each volume as the WHERE's own read would take it:
-                        // the rows a side file or a unique index finds, or
-                        // the range it scans. A volume the heap's cut rules
-                        // out is never read, as the walk never reads it
-                        if asks.is_none() {
-                            let priced = asks.insert(self.reach_asks(&comparisons)?);
-                            for &(at, _, bound) in &ordered {
-                                if !can_improve(bound) {
-                                    break;
+                                .sum::<usize>()
+                        };
+                        // A volume priced already counts the range its
+                        // zone maps, blooms and sorted columns leave, as
+                        // the walk's own read; one not priced yet, by its
+                        // zone maps alone, an upper bound read from no file
+                        let mut ahead: Vec<usize> = Vec::new();
+                        for (pos, &(i, vcol, bound)) in ordered.iter().enumerate().skip(at + 1) {
+                            if !can_improve(bound) {
+                                break;
+                            }
+                            let range = match priced.get(pos) {
+                                Some(&(_, (range, _))) => range,
+                                None => {
+                                    let cs = &volumes[i].1;
+                                    let vol = &cs.volume;
+                                    let column = |name: &str| cs.mapping.volume_column(vol, name);
+                                    (!zone_rules_out(
+                                        vol,
+                                        &vol.meta.zone_maps,
+                                        &comparisons,
+                                        column,
+                                    ))
+                                    .then_some((0, vol.meta.row_count))
                                 }
-                                let Some(reach) = self.volume_reach(&volumes[at].1, priced)? else {
-                                    continue;
-                                };
-                                let cost = match (&reach.positions, &reach.walk) {
+                            };
+                            ahead.push(range.map_or(0, |range| rows_in(i, vcol, range)));
+                        }
+                        left += ahead.iter().sum::<usize>();
+                        let mut read: usize = (priced.iter().zip(&ordered))
+                            .take_while(|(_, volume)| can_improve(volume.2))
+                            .map(|(&(cost, _), _)| cost)
+                            .sum();
+                        // Each volume in bound order as the WHERE's own read
+                        // would take it, while the walk left costs more than
+                        // those priced: the rows a side file or a unique
+                        // index finds, or the range it scans. A volume the
+                        // heap's cut rules out is never read, as the walk
+                        // never reads it
+                        while walk_costs_more((found, wanted), (walked, left), read) {
+                            let pos = priced.len();
+                            let Some(&(i, vcol, _)) =
+                                ordered.get(pos).filter(|volume| can_improve(volume.2))
+                            else {
+                                by_index = true;
+                                break 'walk;
+                            };
+                            let asks = match &mut asks {
+                                Some(asks) => &*asks,
+                                slot @ None => &*slot.insert(self.reach_asks(&comparisons)?),
+                            };
+                            // Before the volume's bloom and side file, which
+                            // may be read from its file
+                            deadline.check()?;
+                            let (range, reach) = self.volume_reach_pruned(&volumes[i].1, asks)?;
+                            let cost = reach.as_ref().map_or(0, |reach| {
+                                match (&reach.positions, &reach.walk) {
                                     (Some(positions), _) => {
                                         TOP_K_WALK_ROWS_PER_READ * positions.len()
                                     }
@@ -8809,18 +8856,17 @@ impl Table for SegmentedTable {
                                         TOP_K_WALK_ROWS_PER_READ * walk.candidates() as usize
                                     }
                                     (None, None) => reach.end - reach.start,
-                                };
-                                reaches.push((at, bound, cost, reach));
+                                }
+                            });
+                            read += cost;
+                            if let Some(rows) =
+                                pos.checked_sub(at + 1).and_then(|n| ahead.get_mut(n))
+                            {
+                                let narrowed = range.map_or(0, |range| rows_in(i, vcol, range));
+                                left = left - *rows + narrowed;
+                                *rows = narrowed;
                             }
-                        }
-                        let read: usize = reaches
-                            .iter()
-                            .take_while(|reach| can_improve(reach.1))
-                            .map(|reach| reach.2)
-                            .sum();
-                        if walk_costs_more((found, wanted), (walked, left), read) {
-                            by_index = true;
-                            break 'walk;
+                            priced.push((cost, (range, reach)));
                         }
                     }
                 }
@@ -8834,10 +8880,13 @@ impl Table for SegmentedTable {
                 crate::test_failpoints::top_k_index_read();
                 let mut held: Vec<i64> = keep.row_ids().collect();
                 held.sort_unstable();
-                for (at, bound, _, reach) in reaches {
+                for ((_, (_, reach)), &(at, _, bound)) in priced.into_iter().zip(&ordered) {
                     if bound.is_some_and(|bound| keep.cannot_improve(bound)) {
                         break;
                     }
+                    let Some(reach) = reach else {
+                        continue;
+                    };
                     let (seg_id, cs) = &volumes[at];
                     let loaded;
                     let vol: &Arc<FrozenVolume> = if cs.volume.is_cold() {

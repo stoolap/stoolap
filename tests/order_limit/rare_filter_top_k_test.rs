@@ -338,9 +338,23 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
             false,
         ),
         (
+            "the first volume walked whole and the second's sorted v narrowing it \
+             to one row: once priced, one row is left to walk",
+            &[
+                "CREATE INDEX su ON s(u)",
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value = 40000 THEN 1 ELSE 2 + value % 997 END \
+                 FROM generate_series(1, 65536)",
+                "PRAGMA CHECKPOINT",
+                "INSERT INTO s SELECT value, value, 1 FROM generate_series(65537, 196608)",
+                "PRAGMA CHECKPOINT",
+            ],
+            "SELECT id, v FROM s WHERE u = 1 AND v <= 65537 ORDER BY v LIMIT 10",
+            true,
+        ),
+        (
             "an INTEGER hash index, the first volume walked whole and the second's \
-             sorted v narrowing its read to one row: the walk left, by the zone \
-             maps, is the one group holding v <= 65537, less than the read",
+             sorted v narrowing it to one row: the read scans the first volume again",
             &[
                 "CREATE INDEX su ON s(u) USING HASH",
                 "INSERT INTO s SELECT value, value, \
@@ -619,4 +633,110 @@ fn a_volume_the_heaps_cut_rules_out_is_neither_priced_nor_read() {
     assert!(error.is_none(), "{error:?}");
     assert!(took, "{sql} kept its walk");
     assert_eq!(named, 3, "{sql}: candidates named, the third volume's none");
+}
+
+/// `sql` on a file database reopened so its volumes' blooms are in their
+/// files, after `setup`
+fn reopened(dir: &tempfile::TempDir, setup: &[&str]) -> Database {
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in setup {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
+    Database::open(&dsn).unwrap()
+}
+
+#[test]
+fn pricing_stops_once_the_volumes_priced_cost_more_than_the_walk_left() {
+    // An INTEGER hash index, which no side file holds: the first volume's
+    // read scans it whole, 65,536 rows, more than the 32,768 the walk
+    // judges left after one match in it. The second volume's first row is
+    // the other match, and the third's zone holds the key, its v beyond
+    // both: neither the walk nor the pricing reads the third's bloom
+    let dir = tempfile::tempdir().unwrap();
+    let db = reopened(
+        &dir,
+        &[
+            "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+            "CREATE INDEX sv ON s(v)",
+            "CREATE INDEX su ON s(u) USING HASH",
+            "INSERT INTO s SELECT value, value, \
+             CASE WHEN value = 30000 THEN 500 ELSE value % 499 END \
+             FROM generate_series(1, 65536)",
+            "PRAGMA CHECKPOINT",
+            "INSERT INTO s SELECT value, value, \
+             CASE WHEN value = 65537 THEN 500 ELSE value % 499 END \
+             FROM generate_series(65537, 131072)",
+            "PRAGMA CHECKPOINT",
+            "INSERT INTO s SELECT value, value, value % 1000 \
+             FROM generate_series(131073, 196608)",
+            "PRAGMA CHECKPOINT",
+        ],
+    );
+    let sql = "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 2";
+    let (blooms, reads) = (bloom_filter_reads(), top_k_index_reads());
+    let given = answer(db.query(sql, ()));
+    let blooms = bloom_filter_reads() - blooms;
+    let took = top_k_index_reads() > reads;
+    let error = oracle::check_confirmed(&STOPPED, &format!("{sql} [priced]"), &given, || {
+        answer(db.query(
+            "SELECT id, v FROM s WHERE u = 500 ORDER BY v + 0, id LIMIT 2",
+            (),
+        ))
+    });
+    assert!(error.is_none(), "{error:?}");
+    assert!(!took, "{sql} left for the index read");
+    assert_eq!(
+        blooms, 2,
+        "{sql}: blooms read, the first two volumes' alone"
+    );
+}
+
+#[test]
+fn a_deadline_passing_while_the_walk_is_judged_reads_no_volume_for_it() {
+    use std::time::Duration;
+    use stoolap::test_failpoints::after_top_k_walk_judged;
+    // Four volumes, each with 13 matches spread along it, fewer than the
+    // LIMIT: past the first volume the walk prices the others, whose side
+    // files name their candidates
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+        "CREATE INDEX sv ON s(v)",
+        "CREATE INDEX su ON s(u)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    for at in 0..4 {
+        let (first, last) = (at * 65536 + 1, at * 65536 + 65536);
+        db.execute(
+            &format!(
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value % 5000 = 0 THEN 500 ELSE 1000 + value % 997 END \
+                 FROM generate_series({first}, {last})"
+            ),
+            (),
+        )
+        .unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    let sql = "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 100";
+    let named = side_decisions().0;
+    // The clock alone passes the deadline as the walk judges what is left
+    after_top_k_walk_judged(|| std::thread::sleep(Duration::from_millis(1500)));
+    let found = db
+        .query_with_timeout(sql, (), 1000)
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>());
+    assert!(found.is_err(), "the read ran past its deadline");
+    assert_eq!(
+        side_decisions().0 - named,
+        0,
+        "a side file was read after the deadline passed"
+    );
 }

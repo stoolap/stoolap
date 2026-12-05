@@ -4341,6 +4341,20 @@ pub fn top_k_walk_judgments() -> usize {
 
 pub(crate) fn top_k_walk_judged() {
     TOP_K_WALK_JUDGMENTS.with(|n| n.set(n.get() + 1));
+    let hook = TOP_K_WALK_JUDGED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    static TOP_K_WALK_JUDGED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next sealed top-k walk judges what it
+/// has left, before it reads any volume's file for the judgment
+pub fn after_top_k_walk_judged(hook: impl FnOnce() + 'static) {
+    TOP_K_WALK_JUDGED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
 thread_local! {
