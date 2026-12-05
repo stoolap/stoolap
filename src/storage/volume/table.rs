@@ -2516,32 +2516,57 @@ impl SegmentedTable {
         &self.segment_mgr
     }
 
-    /// Makes a unique index with `create`, then judges the sealed rows
-    /// against each other and against the hot rows the index `made` finds
-    /// holds; the index is dropped when they conflict. It stands before they
-    /// are judged: a commit that checked its writes without it has published
-    /// once the seal fence is free, and a later one rechecks the volumes.
-    /// No seal moves rows while they are judged
+    /// Makes a unique index with `create`, which hands it built to the judge
+    /// given before it stands: the sealed rows are judged against each other
+    /// and against the hot rows the built index holds. The seal fence is held
+    /// for writing from before the build until the index stands, with no
+    /// commit publishing: every commit that checked its writes without the
+    /// index is visible to the build, and a later one finds the index moved
+    /// and rechecks the volumes. No seal moves rows meanwhile
     fn create_unique_judged(
         &self,
         columns: &[&str],
-        create: impl FnOnce() -> Result<()>,
-        made: impl FnOnce() -> Option<Arc<dyn Index>>,
+        create: impl FnOnce(&mut dyn FnMut(&dyn Index) -> Result<()>) -> Result<()>,
     ) -> Result<()> {
-        create()?;
-        let fence = parking_lot::RwLockWriteGuard::downgrade(self.segment_mgr.acquire_seal_write());
-        // A vector index takes the sealed rows in, judged as they enter
-        let Some(index) = made().filter(|index| {
-            index.index_type() != IndexType::Hnsw && self.segment_mgr.has_segments()
-        }) else {
-            return Ok(());
-        };
-        let judged = self.validate_cold_unique(index.name(), columns, &*index);
-        drop(fence);
-        if judged.is_err() {
-            let _ = self.hot.drop_index(index.name());
+        let _fence = self.seal_write_quiet()?;
+        create(&mut |index| {
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::unique_index_judging();
+            // A vector index takes the sealed rows in, judged as they enter
+            if index.index_type() == IndexType::Hnsw || !self.segment_mgr.has_segments() {
+                return Ok(());
+            }
+            self.validate_cold_unique(index.name(), columns, index)
+        })
+    }
+
+    /// The seal fence held for writing while no commit is publishing on the
+    /// table; a commit counts from before it takes the fence until its
+    /// versions are visible. A write conflict when that does not come within
+    /// the wait, as when this thread holds the fence's read side itself
+    fn seal_write_quiet(&self) -> Result<parking_lot::RwLockWriteGuard<'_, ()>> {
+        use crate::common::time_compat::Instant;
+        const QUIET_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+        let deadline = Instant::now() + QUIET_WAIT;
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if let Some(fence) = self.segment_mgr.try_seal_write_for(wait)
+                && self.hot.publish_epoch_if_quiet().is_some()
+            {
+                return Ok(fence);
+            }
+            // Single-threaded: a publication still running never finishes
+            if cfg!(target_arch = "wasm32") || Instant::now() >= deadline {
+                return Err(crate::core::Error::write_conflict(
+                    self.name(),
+                    None,
+                    None,
+                    "the table kept committing while a unique index waited for it",
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(std::time::Duration::from_micros(200));
         }
-        judged
     }
 
     /// Validate that cold segment data has no duplicate values for a unique
@@ -2627,9 +2652,8 @@ impl SegmentedTable {
                 if values.iter().any(|v| v.is_null()) {
                     continue;
                 }
-                // The index holds a commit's rows once it published them, even
-                // before the commit is decided; a hot row is never the sealed
-                // row it shadows, as those are skipped above
+                // A hot row is never the sealed row it shadows, as those are
+                // skipped above
                 let in_hot = hot.get_row_ids_equal(&values).first().copied();
                 if let Some(existing_rid) = in_hot.or_else(|| seen_values.get(&values).copied()) {
                     return Err(crate::core::Error::UniqueConstraint {
@@ -8702,11 +8726,13 @@ impl Table for SegmentedTable {
 
     fn create_index(&self, name: &str, columns: &[&str], is_unique: bool) -> Result<()> {
         self.segment_mgr.check_writable()?;
-        let create = || self.hot.create_index(name, columns, is_unique);
         if is_unique {
-            self.create_unique_judged(columns, create, || self.hot.get_index(name))?;
+            self.create_unique_judged(columns, |judge| {
+                self.hot
+                    .create_index_judged(name, columns, true, None, None, judge)
+            })?;
         } else {
-            create()?;
+            self.hot.create_index(name, columns, false)?;
         }
         self.populate_if_hnsw(name, columns)
     }
@@ -8730,14 +8756,14 @@ impl Table for SegmentedTable {
         beside: Option<&str>,
     ) -> Result<()> {
         self.segment_mgr.check_writable()?;
-        let create = || {
-            self.hot
-                .create_index_beside(name, columns, is_unique, index_type, beside)
-        };
         if is_unique {
-            self.create_unique_judged(columns, create, || self.hot.get_index(name))?;
+            self.create_unique_judged(columns, |judge| {
+                self.hot
+                    .create_index_judged(name, columns, true, index_type, beside, judge)
+            })?;
         } else {
-            create()?;
+            self.hot
+                .create_index_beside(name, columns, false, index_type, beside)?;
         }
         self.populate_if_hnsw(name, columns)
     }
@@ -8789,16 +8815,13 @@ impl Table for SegmentedTable {
         custom_name: Option<&str>,
     ) -> Result<()> {
         self.segment_mgr.check_writable()?;
-        let create = || {
-            self.hot
-                .create_btree_index(column_name, is_unique, custom_name)
-        };
         if !is_unique {
-            return create();
+            return self.hot.create_btree_index(column_name, false, custom_name);
         }
-        // The column held no index before: the one on it now is this one
-        let made = || self.hot.get_index_on_column(column_name);
-        self.create_unique_judged(&[column_name], create, made)
+        self.create_unique_judged(&[column_name], |judge| {
+            self.hot
+                .create_btree_index_judged(column_name, true, custom_name, judge)
+        })
     }
 
     fn has_index_on_column(&self, column_name: &str) -> bool {

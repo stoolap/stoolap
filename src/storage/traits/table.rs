@@ -999,6 +999,22 @@ pub trait Table: Send + Sync + AsTable {
         Err(Error::NotSupported("create_index_beside".to_string()))
     }
 
+    /// Creates an index as [`Self::create_index_beside`] does, handing it
+    /// built to `judge` before it stands; an error from `judge` leaves no
+    /// index behind
+    fn create_index_judged(
+        &self,
+        name: &str,
+        columns: &[&str],
+        is_unique: bool,
+        index_type: Option<IndexType>,
+        beside: Option<&str>,
+        judge: &mut dyn FnMut(&dyn Index) -> Result<()>,
+    ) -> Result<()> {
+        let _ = (name, columns, is_unique, index_type, beside, judge);
+        Err(Error::NotSupported("create_index_judged".to_string()))
+    }
+
     /// Creates an HNSW index with custom parameters
     ///
     /// # Arguments
@@ -1055,6 +1071,19 @@ pub trait Table: Send + Sync + AsTable {
         is_unique: bool,
         custom_name: Option<&str>,
     ) -> Result<()>;
+
+    /// Creates a btree index as [`Self::create_btree_index`] does, handing
+    /// it built to `judge` before it stands
+    fn create_btree_index_judged(
+        &self,
+        column_name: &str,
+        is_unique: bool,
+        custom_name: Option<&str>,
+        judge: &mut dyn FnMut(&dyn Index) -> Result<()>,
+    ) -> Result<()> {
+        let _ = (column_name, is_unique, custom_name, judge);
+        Err(Error::NotSupported("create_btree_index_judged".to_string()))
+    }
 
     /// Checks if an index exists on a specific column
     ///

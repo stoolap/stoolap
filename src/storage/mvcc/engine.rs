@@ -11725,8 +11725,6 @@ impl EngineOperations {
                 && (recorded.is_some() || !mgr.has_segments())
                 && !txn_store.indexes_moved(version_store)
             {
-                #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::commit_fence_decided();
                 return Ok((None, guard));
             }
         }
@@ -11760,8 +11758,6 @@ impl EngineOperations {
                 let _fence = mgr.acquire_seal_read();
                 mgr.seal_generation()
             };
-            // The unique indexes the round judges, read before the round
-            let indexes = version_store.unique_generation();
             let snapshot = mgr.statement_snapshot();
             let found = self.recheck_keys(txn_id, txn_store, version_store, mgr, &snapshot, keys);
             // Residency only, under the segment lock's own owner and cold
@@ -11780,7 +11776,7 @@ impl EngineOperations {
                 drop(guard);
                 return Err(mgr.schema_changed());
             }
-            if mgr.seal_generation() == settled && version_store.unique_generation() == indexes {
+            if mgr.seal_generation() == settled {
                 found?;
                 return Ok((Some(read), guard));
             }
@@ -11998,7 +11994,7 @@ impl TransactionEngineOperations for EngineOperations {
                     let unique_at = version_store.unique_generation();
                     let store = TransactionVersionStore::new(Arc::clone(&version_store), txn_id);
                     let new_store =
-                        Arc::new(TxnTableStore::admitted_at(store, (layout, unique_at)));
+                        Arc::new(TxnTableStore::admitted_with(store, layout, unique_at));
                     // Built in place first: a store borrowed before it moves is copied
                     if self.tracks_keys(txn_id) {
                         new_store.write_store().track_keys();

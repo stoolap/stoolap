@@ -8806,15 +8806,24 @@ pub struct TxnTableStore {
 
 impl TxnTableStore {
     pub fn new(store: TransactionVersionStore) -> Self {
-        let unique_at = store.parent_store.unique_generation();
-        Self::admitted_at(store, (0, unique_at))
+        Self::admitted_at(store, 0)
     }
 
     /// A store whose first handle reads under `layout`, admitted before any
-    /// other handle of the transaction can reach the store, opened when the
-    /// parent's unique index generation was `unique_at`: read before the
-    /// store is made, as reading the store's parent first copies the store
-    pub fn admitted_at(store: TransactionVersionStore, (layout, unique_at): (u64, u64)) -> Self {
+    /// other handle of the transaction can reach the store
+    pub fn admitted_at(store: TransactionVersionStore, layout: u64) -> Self {
+        let unique_at = store.parent_store.unique_generation();
+        Self::admitted_with(store, layout, unique_at)
+    }
+
+    /// `admitted_at`, opened when the parent's unique index generation was
+    /// `unique_at`: read before the store is made, as reading the store's
+    /// parent first copies the store
+    pub(crate) fn admitted_with(
+        store: TransactionVersionStore,
+        layout: u64,
+        unique_at: u64,
+    ) -> Self {
         Self {
             parent: store.parent_store.store_id,
             unique_at,

@@ -4855,6 +4855,25 @@ impl Table for MVCCTable {
         index_type: Option<IndexType>,
         beside: Option<&str>,
     ) -> Result<()> {
+        self.create_index_judged(
+            name,
+            columns,
+            is_unique,
+            index_type,
+            beside,
+            &mut |_| Ok(()),
+        )
+    }
+
+    fn create_index_judged(
+        &self,
+        name: &str,
+        columns: &[&str],
+        is_unique: bool,
+        index_type: Option<IndexType>,
+        beside: Option<&str>,
+        judge: &mut dyn FnMut(&dyn Index) -> Result<()>,
+    ) -> Result<()> {
         if columns.is_empty() {
             return Err(Error::internal("index must have at least one column"));
         }
@@ -5084,6 +5103,7 @@ impl Table for MVCCTable {
             index.add_batch_slice(&entry_refs)?;
         }
         self.check_local_unique(&*index, &col_indices)?;
+        judge(&*index)?;
 
         // Add to version store
         self.version_store.add_index(name.to_string(), index);
@@ -5420,6 +5440,16 @@ impl Table for MVCCTable {
         is_unique: bool,
         custom_name: Option<&str>,
     ) -> Result<()> {
+        self.create_btree_index_judged(column_name, is_unique, custom_name, &mut |_| Ok(()))
+    }
+
+    fn create_btree_index_judged(
+        &self,
+        column_name: &str,
+        is_unique: bool,
+        custom_name: Option<&str>,
+        judge: &mut dyn FnMut(&dyn Index) -> Result<()>,
+    ) -> Result<()> {
         // Find the column
         let schema = self.version_store.schema();
         let (col_idx, col) = schema
@@ -5494,6 +5524,7 @@ impl Table for MVCCTable {
             index.add_batch_slice(&entry_refs)?;
         }
         self.check_local_unique(&index, &[col_idx])?;
+        judge(&index)?;
 
         // Add to version store
         self.version_store.add_index(index_name, Arc::new(index));

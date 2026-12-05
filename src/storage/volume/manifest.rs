@@ -4466,6 +4466,22 @@ impl SegmentManager {
         self.seal_fence.write()
     }
 
+    /// The exclusive guard, or None when the fence is not free within
+    /// `wait`; at once on a single-threaded target, where a held fence is
+    /// never let go
+    pub(crate) fn try_seal_write_for(
+        &self,
+        wait: std::time::Duration,
+    ) -> Option<parking_lot::RwLockWriteGuard<'_, ()>> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = wait;
+            self.seal_fence.try_write()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.seal_fence.try_write_for(wait)
+    }
+
     /// Current generation of the segment set. Incremented when a segment is
     /// registered and when the set is cleared, so a reader that took it before
     /// sees every change that can take a row away.

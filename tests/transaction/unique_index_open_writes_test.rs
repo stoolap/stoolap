@@ -96,70 +96,181 @@ fn a_unique_btree_index_made_through_the_table_is_judged_the_same() {
     assert!(table.get_index_on_column("u").is_none());
 }
 
+thread_local! {
+    static IN_SETTER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the armed callback once, then answers its argument
+#[derive(Default)]
+struct InSetter;
+
+impl stoolap::functions::ScalarFunction for InSetter {
+    fn name(&self) -> &str {
+        "UNIQUE_INDEX_IN_SETTER"
+    }
+    fn info(&self) -> stoolap::functions::FunctionInfo {
+        use stoolap::functions::{FunctionDataType, FunctionInfo, FunctionSignature, FunctionType};
+        FunctionInfo::new(
+            "UNIQUE_INDEX_IN_SETTER",
+            FunctionType::Scalar,
+            "runs the armed callback once",
+            FunctionSignature::new(FunctionDataType::Any, vec![FunctionDataType::Any], 1, 1),
+        )
+        .non_deterministic()
+    }
+    fn evaluate(
+        &self,
+        args: &[stoolap::core::Value],
+    ) -> stoolap::core::Result<stoolap::core::Value> {
+        if let Some(run) = IN_SETTER.with(|slot| slot.borrow_mut().take()) {
+            run();
+        }
+        Ok(args[0].clone())
+    }
+    fn clone_box(&self) -> Box<dyn stoolap::functions::ScalarFunction> {
+        Box::new(InSetter)
+    }
+}
+
+#[test]
+fn a_unique_index_made_by_a_setter_of_the_same_table_is_refused_not_left_waiting_on_itself() {
+    use std::time::Duration;
+    stoolap::functions::registry::global_registry()
+        .register_scalar::<InSetter>()
+        .unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let db = sealed(dir.path());
+        db.execute("INSERT INTO q VALUES (4, 9)", ()).unwrap();
+        let beside = db.clone();
+        let created = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = std::rc::Rc::clone(&created);
+        IN_SETTER.with(|setter| {
+            *setter.borrow_mut() = Some(Box::new(move || {
+                *slot.borrow_mut() = Some(beside.execute("CREATE UNIQUE INDEX uq ON q(u)", ()));
+            }))
+        });
+        let updated = db.execute(
+            "UPDATE q SET u = UNIQUE_INDEX_IN_SETTER(u) WHERE id = 4",
+            (),
+        );
+        let created = created.borrow_mut().take();
+        let refused = matches!(created, Some(Err(Error::WriteConflict { .. })));
+        let _ = done.send((updated.ok(), refused));
+    });
+    // The setter holds the table's seal fence for reading, which the index
+    // waits for until its deadline
+    let finished = finished.recv_timeout(Duration::from_secs(10));
+    assert_eq!(finished, Ok((Some(1), true)));
+}
+
 #[cfg(feature = "test-failpoints")]
 mod windows {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
-    use stoolap::test_failpoints::{after_commit_fence_decided, on_cold_recheck, FailpointGuard};
+    use stoolap::test_failpoints::{
+        before_commit_marker, on_commit_fence, on_unique_index_judging, FailpointGuard,
+    };
 
-    /// Runs `CREATE UNIQUE INDEX uq ON q(u)` on another thread; its result
-    /// comes on the channel
-    fn create_beside(db: &Database) -> mpsc::Receiver<Result<(), Error>> {
-        let db = db.clone();
-        let (done, created) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = done.send(db.execute("CREATE UNIQUE INDEX uq ON q(u)", ()).map(drop));
-        });
-        created
+    /// What `answer` gives within half a second, with the channel for an
+    /// answer that comes later. The answer is judged whenever it comes:
+    /// one that waits for the index to stand is as right as one that does not
+    type Early<T> = std::rc::Rc<std::cell::Cell<Option<(Option<T>, mpsc::Receiver<T>)>>>;
+
+    fn early<T>(slot: &Early<T>, answer: mpsc::Receiver<T>) {
+        let given = answer.recv_timeout(Duration::from_millis(500)).ok();
+        slot.set(Some((given, answer)));
+    }
+
+    fn answer<T>(slot: &Early<T>) -> T {
+        let (given, answer) = slot.take().expect("the index was judged");
+        given.unwrap_or_else(|| answer.recv_timeout(Duration::from_secs(10)).unwrap())
     }
 
     #[test]
-    fn a_unique_index_made_during_the_commits_recheck_round_is_judged_by_the_next_round() {
+    fn a_commit_reaching_its_fence_while_the_index_is_built_is_judged_by_it() {
         let _guard = FailpointGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(dir.path());
         let mut txn = db.begin().unwrap();
         txn.execute("INSERT INTO q VALUES (2, 7)", ()).unwrap();
-        // A volume sealed since the insert sends the commit to its rounds
-        db.execute("INSERT INTO q VALUES (5, 50)", ()).unwrap();
-        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-        let beside = db.clone();
-        on_cold_recheck(move || {
-            let created = create_beside(&beside).recv_timeout(Duration::from_secs(10));
-            assert!(matches!(created, Ok(Ok(()))), "{created:?}");
+        let (go, start) = mpsc::channel::<()>();
+        let (at_fence, reached) = mpsc::channel();
+        let (done, committed) = mpsc::channel();
+        std::thread::spawn(move || {
+            on_commit_fence(move || {
+                let _ = at_fence.send(());
+            });
+            start.recv().unwrap();
+            let _ = done.send(txn.commit());
         });
-        let committed = txn.commit();
+        let slot: Early<_> = Default::default();
+        let judging = std::rc::Rc::clone(&slot);
+        on_unique_index_judging(move || {
+            go.send(()).unwrap();
+            // The commit is about to take its fence
+            reached.recv_timeout(Duration::from_secs(10)).unwrap();
+            early(&judging, committed);
+        });
+        db.execute("CREATE UNIQUE INDEX uq ON q(u)", ()).unwrap();
+        let committed = answer(&slot);
         assert!(is_unique_error(&committed), "{committed:?}");
         assert_eq!(sevens(&db), 1);
     }
 
     #[test]
-    fn a_unique_index_waits_for_a_commit_that_decided_before_it_stood() {
+    fn a_unique_index_waits_for_a_commit_published_and_not_yet_visible() {
         let _guard = FailpointGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(dir.path());
         let mut txn = db.begin().unwrap();
         txn.execute("INSERT INTO q VALUES (2, 7)", ()).unwrap();
         let beside = db.clone();
-        let created = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let slot = std::rc::Rc::clone(&created);
-        after_commit_fence_decided(move || {
-            let receiver = create_beside(&beside);
-            // Time for the index to stand and judge the rows, were it not
-            // to wait for this commit
-            std::thread::sleep(Duration::from_millis(300));
-            *slot.borrow_mut() = Some(receiver);
+        let slot: Early<_> = Default::default();
+        let published = std::rc::Rc::clone(&slot);
+        before_commit_marker(move || {
+            let (done, created) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(beside.execute("CREATE UNIQUE INDEX uq ON q(u)", ()));
+            });
+            early(&published, created);
         });
         txn.commit().unwrap();
-        let receiver = created.borrow_mut().take().expect("the commit decided");
-        let created = receiver.recv_timeout(Duration::from_secs(10));
-        assert!(
-            matches!(&created, Ok(result) if is_unique_error(result)),
-            "{created:?}"
-        );
+        let created = answer(&slot);
+        assert!(is_unique_error(&created), "{created:?}");
         assert_eq!(sevens(&db), 2);
-        let again = db.execute("INSERT INTO q VALUES (6, 7)", ());
-        assert!(again.is_ok(), "the refused index stayed: {again:?}");
+    }
+
+    #[test]
+    fn a_read_while_a_unique_index_is_judged_finds_every_row() {
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = sealed(dir.path());
+        db.execute("INSERT INTO q VALUES (2, 7)", ()).unwrap();
+        // Prepared before the index stands, in another session
+        let reader = db.clone();
+        let select = reader.prepare("SELECT id FROM q WHERE u = $1").unwrap();
+        let slot: Early<_> = Default::default();
+        let judging = std::rc::Rc::clone(&slot);
+        on_unique_index_judging(move || {
+            let (done, ids) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _session = reader;
+                let mut ids: Vec<i64> = select
+                    .query((7,))
+                    .unwrap()
+                    .map(|row| row.unwrap().get(0).unwrap())
+                    .collect();
+                ids.sort_unstable();
+                let _ = done.send(ids);
+            });
+            early(&judging, ids);
+        });
+        let created = db.execute("CREATE UNIQUE INDEX uq ON q(u)", ());
+        assert!(is_unique_error(&created), "{created:?}");
+        assert_eq!(answer(&slot), vec![1, 2]);
     }
 }
