@@ -594,8 +594,14 @@ impl CopySink {
             CopySink::Volumes(load) => {
                 match engine.publish_volume_load(load, &|| ctx.check_deadline())? {
                     None => Ok(true),
+                    // Loaded through the table, charged as the rows were
+                    // read: a deadline passed meanwhile stops it at once
                     Some(load) => {
-                        load.drain(&mut |row| table.insert_discard(row).map(drop))?;
+                        let deadline = ctx.deadline_of_call();
+                        load.drain(&mut |row| {
+                            deadline.charge(DeadlineSite::Copy, 1)?;
+                            table.insert_discard(row).map(drop)
+                        })?;
                         Ok(false)
                     }
                 }

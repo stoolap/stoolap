@@ -7701,6 +7701,9 @@ impl MVCCEngine {
         let copied = if self.may_cut() {
             self.rerecord_ddl_to_wal()?
         } else {
+            // A table left hot, by a seal given up or rows committed since,
+            // is durable by the log alone, which no sync mode has synced yet
+            pm.sync_wal()?;
             None
         };
         #[cfg(feature = "test-failpoints")]
@@ -10215,11 +10218,17 @@ impl MVCCEngine {
                     }
                 }) else {
                     drop(entries);
+                    // Never registered: their files go with no DDL waiting
+                    drop(ddl);
+                    let sides = (sealed_volumes.first())
+                        .and_then(|(_, path, _)| path.parent())
+                        .map(crate::storage::volume::secondary::SideFiles::in_dir);
                     for (_, path, _) in &sealed_volumes {
                         let _ = std::fs::remove_file(path);
-                        crate::storage::volume::secondary::retire_side_of(path);
+                        if let Some(sides) = &sides {
+                            sides.retire_for(path);
+                        }
                     }
-                    drop(ddl);
                     for side in stale_sides {
                         crate::storage::volume::secondary::discard_side(side);
                     }

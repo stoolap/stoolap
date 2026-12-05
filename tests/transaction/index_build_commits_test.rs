@@ -918,6 +918,7 @@ mod windows {
     /// table up instead of waiting for its own thread
     #[test]
     fn a_checkpoint_a_setter_runs_does_not_wait_for_its_own_statement() {
+        let _guard = FailpointGuard::new();
         stoolap::functions::registry::global_registry()
             .register_scalar::<InSetter>()
             .unwrap();

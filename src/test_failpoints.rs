@@ -3267,6 +3267,20 @@ pub(crate) fn volume_load_ddl_held() {
 }
 
 thread_local! {
+    static VOLUME_LOAD_ROWS_DRAINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The rows volume loads on this thread, refused their publication, loaded
+/// through the table instead
+pub fn volume_load_rows_drained() -> usize {
+    VOLUME_LOAD_ROWS_DRAINED.with(std::cell::Cell::get)
+}
+
+pub(crate) fn volume_load_row_drained() {
+    VOLUME_LOAD_ROWS_DRAINED.with(|c| c.set(c.get() + 1));
+}
+
+thread_local! {
     static DDL_GUARD_WAITING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 

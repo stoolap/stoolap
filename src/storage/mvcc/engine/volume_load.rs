@@ -119,6 +119,8 @@ impl VolumeLoad {
         for (volume, _, _) in &self.written {
             for at in 0..volume.meta.row_count {
                 insert(volume.get_row(at)?)?;
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::volume_load_row_drained();
             }
         }
         Ok(())
