@@ -68,6 +68,7 @@ mod merged_join_output_blocks_test;
 mod merged_using_kind_test;
 mod nested_join_outer_scope_test;
 mod plain_join_blocks_test;
+mod right_join_using_chain_test;
 mod small_outer_join_test;
 mod small_outer_key_pairs_test;
 mod small_outer_key_types_test;

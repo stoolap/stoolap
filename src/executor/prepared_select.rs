@@ -8675,7 +8675,13 @@ impl PreparedProjection {
             .zip(&star_columns)
             .zip(&item_rewritten)
         {
-            outputs.push(match (star.or(*index), rewritten) {
+            // A column item reads the column the scope binds its name to, as
+            // an expression's names are bound, not the one its name finds
+            let index = index.map(|index| match chain.resolve(unaliased(expr)) {
+                Ok(Some((0, at))) => at,
+                _ => index,
+            });
+            outputs.push(match (star.or(index), rewritten) {
                 (Some(index), _) => Output::Column(index),
                 (None, Some(_)) => Output::Block(Computed::new(compile(expr, *rewritten)?)),
                 (None, None) => Output::Program(Computed::new(compile(expr, None)?)),
