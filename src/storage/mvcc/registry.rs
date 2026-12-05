@@ -1474,6 +1474,21 @@ impl TransactionRegistry {
             .unwrap_or(0)
     }
 
+    /// The transaction whose commit took `commit_seq` and is not yet
+    /// visible, if one is
+    pub fn committing_at(&self, commit_seq: i64) -> Option<i64> {
+        if self.commits_in_flight.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let txns = self.transactions.lock();
+        if !txns.committing.contains(&commit_seq) {
+            return None;
+        }
+        (txns.iter())
+            .find(|(_, state)| state.commit_seq() == commit_seq)
+            .map(|(id, _)| id)
+    }
+
     /// Gets the current sequence number.
     pub fn get_current_sequence(&self) -> i64 {
         self.next_sequence.load(Ordering::Acquire)
@@ -2115,6 +2130,10 @@ impl VisibilityChecker for TransactionRegistry {
             Some(&seq) => CommitOf::Committed(seq),
             None => CommitOf::Unknown,
         }
+    }
+
+    fn committing_at(&self, commit_seq: i64) -> Option<i64> {
+        TransactionRegistry::committing_at(self, commit_seq)
     }
 
     fn writer_state(&self, txn_id: i64) -> crate::storage::mvcc::version_store::WriterState {

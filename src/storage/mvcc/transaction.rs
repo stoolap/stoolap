@@ -720,6 +720,11 @@ impl Transaction for MvccTransaction {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::commit_becoming_visible();
             self.registry.complete_commit(self.id);
+            // The unique keys its rows gave up, held for them until their
+            // change is visible: no view sees the key free and the row too
+            if let Some(hold) = &publish {
+                hold.settle_kept_keys();
+            }
             if let (Some(ops), Some(hold)) = (&self.engine_operations, &publish) {
                 // Nothing of the commit will be taken back now
                 hold.release_publication();

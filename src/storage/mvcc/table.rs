@@ -3904,6 +3904,10 @@ impl Table for MVCCTable {
         }
     }
 
+    fn committing_at(&self, commit_seq: u64) -> Option<i64> {
+        self.version_store.committing_at(commit_seq)
+    }
+
     fn layout_token(&self) -> LayoutToken {
         self.version_store.token_for(self.layout)
     }

@@ -42,6 +42,42 @@ pub use hnsw::{
 pub use multi_column::{CompositeKey, MultiColumnIndex};
 pub use pk::PkIndex;
 
+/// The entries a replace takes out, which a unique index's check of the
+/// keys it puts in does not count as holders: a key one row gives up and
+/// another takes in the same replace passes between them
+pub(crate) struct GivenUp<'a> {
+    removed: &'a [(i64, &'a [crate::core::Value])],
+    /// Built at the first holder asked about: most replaces meet none
+    by_row: Option<GivenUpKeys<'a>>,
+}
+
+type GivenUpKeys<'a> = ahash::AHashMap<i64, smallvec::SmallVec<[&'a [crate::core::Value]; 1]>>;
+
+impl<'a> GivenUp<'a> {
+    pub(crate) fn new(removed: &'a [(i64, &'a [crate::core::Value])]) -> Self {
+        Self {
+            removed,
+            by_row: None,
+        }
+    }
+
+    /// Whether the replace takes `row_id`'s entry for `key` out
+    pub(crate) fn gives_up(&mut self, row_id: i64, key: &[crate::core::Value]) -> bool {
+        if self.removed.is_empty() {
+            return false;
+        }
+        let removed = self.removed;
+        let by_row = self.by_row.get_or_insert_with(|| {
+            let mut by_row = GivenUpKeys::with_capacity(removed.len());
+            for &(row_id, key) in removed {
+                by_row.entry(row_id).or_default().push(key);
+            }
+            by_row
+        });
+        by_row.get(&row_id).is_some_and(|keys| keys.contains(&key))
+    }
+}
+
 /// Calls `copy` for each found entry in the members' order, skipping one an
 /// earlier member found: members an index reads as one key find the same
 /// entry, named by the pair's first field (its address under the read lock)
@@ -185,5 +221,136 @@ mod seal_removal_tests {
             vec![id],
             "works after"
         );
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+    use crate::core::{DataType, Value};
+    use crate::storage::traits::Index;
+
+    /// Unique indexes of each kind on `k`; the multi-column one on `(k, b)`
+    fn unique_indexes() -> Vec<(&'static str, Box<dyn Index>)> {
+        let cols = || (vec!["k".to_string()], vec![1], vec![DataType::Integer]);
+        let (hn, hi, ht) = cols();
+        let (bn, bi, bt) = cols();
+        vec![
+            (
+                "btree",
+                Box::new(BTreeIndex::new(
+                    "u".into(),
+                    "t".into(),
+                    1,
+                    "k".into(),
+                    DataType::Integer,
+                    true,
+                )),
+            ),
+            (
+                "hash",
+                Box::new(HashIndex::new("u".into(), "t".into(), hn, hi, ht, true, 0)),
+            ),
+            (
+                "bitmap",
+                Box::new(BitmapIndex::new("u".into(), "t".into(), bn, bi, bt, true)),
+            ),
+            (
+                "multi_column",
+                Box::new(MultiColumnIndex::new(
+                    "u".into(),
+                    "t".into(),
+                    vec!["k".into(), "b".into()],
+                    vec![1, 2],
+                    vec![DataType::Integer, DataType::Integer],
+                    true,
+                    0,
+                )),
+            ),
+        ]
+    }
+
+    /// Key `k` of the index `name`: the multi-column one's with `b = 0`
+    fn key(name: &str, k: i64) -> Vec<Value> {
+        match name {
+            "multi_column" => vec![Value::Integer(k), Value::Integer(0)],
+            _ => vec![Value::Integer(k)],
+        }
+    }
+
+    fn holders(index: &dyn Index, key: &[Value]) -> Vec<i64> {
+        let mut ids: Vec<i64> = index.get_row_ids_equal(key).iter().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn a_key_passes_from_one_row_to_another_in_one_replace() {
+        for (name, index) in unique_indexes() {
+            let (seven, eight) = (key(name, 7), key(name, 8));
+            index.add(&seven, 1, 1).unwrap();
+            index.add(&eight, 2, 2).unwrap();
+            // Row 1's key to row 4, row 2's to row 1
+            index
+                .replace_batch_slice(&[(1, &seven), (2, &eight)], &[(4, &seven), (1, &eight)])
+                .unwrap();
+            assert_eq!(holders(&*index, &seven), [4], "{name}");
+            assert_eq!(holders(&*index, &eight), [1], "{name}");
+            // And back, as an undo puts it
+            index
+                .replace_batch_slice(&[(4, &seven), (1, &eight)], &[(1, &seven), (2, &eight)])
+                .unwrap();
+            assert_eq!(holders(&*index, &seven), [1], "{name}");
+            assert_eq!(holders(&*index, &eight), [2], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_replace_refused_changes_nothing() {
+        for (name, index) in unique_indexes() {
+            let (seven, eight, nine) = (key(name, 7), key(name, 8), key(name, 9));
+            index.add(&seven, 1, 1).unwrap();
+            index.add(&eight, 2, 2).unwrap();
+            index.add(&nine, 3, 3).unwrap();
+            // Row 2 gives up 8, not 7, which row 1 holds
+            let refused = index.replace_batch_slice(&[(2, &eight)], &[(4, &seven)]);
+            assert!(refused.is_err(), "{name}");
+            // Two rows take 9, which row 3 gives up
+            let refused = index.replace_batch_slice(&[(3, &nine)], &[(4, &nine), (5, &nine)]);
+            assert!(refused.is_err(), "{name}");
+            assert_eq!(holders(&*index, &seven), [1], "{name}");
+            assert_eq!(holders(&*index, &eight), [2], "{name}");
+            assert_eq!(holders(&*index, &nine), [3], "{name}");
+        }
+    }
+
+    /// A unique key kept for a row while the row's new key is in too goes
+    /// with the new key taken in again: a prefix both share keeps the row
+    #[test]
+    fn a_row_whose_key_moves_within_a_prefix_stays_in_the_prefix() {
+        let (_, index) = unique_indexes().pop().unwrap();
+        let old = [Value::Integer(7), Value::Integer(10)];
+        let new = [Value::Integer(7), Value::Integer(20)];
+        index.add(&old, 1, 1).unwrap();
+        index
+            .add(&[Value::Integer(8), Value::Integer(1)], 2, 2)
+            .unwrap();
+        let prefix = [Value::Integer(7)];
+        // Built by the first read of the prefix
+        assert_eq!(holders(&*index, &prefix), [1]);
+        index.add(&new, 1, 1).unwrap();
+        index
+            .replace_batch_slice(&[(1, &old)], &[(1, &new)])
+            .unwrap();
+        assert_eq!(holders(&*index, &prefix), [1]);
+        assert_eq!(holders(&*index, &old), Vec::<i64>::new());
+        assert_eq!(holders(&*index, &new), [1]);
+        // The way back: the new key out, the kept one in again
+        index.add(&old, 1, 1).unwrap();
+        index
+            .replace_batch_slice(&[(1, &new)], &[(1, &old)])
+            .unwrap();
+        assert_eq!(holders(&*index, &prefix), [1]);
+        assert_eq!(holders(&*index, &old), [1]);
     }
 }

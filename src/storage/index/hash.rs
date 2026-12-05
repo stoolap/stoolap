@@ -170,6 +170,7 @@ impl HashIndex {
         row_id: i64,
         hash: u64,
         hash_to_values: &HashedMap<Vec<(Vec<CompactArc<Value>>, IdList)>>,
+        given_up: &mut super::GivenUp<'_>,
     ) -> Result<()> {
         if !self.is_unique {
             return Ok(());
@@ -187,7 +188,10 @@ impl HashIndex {
                 // Compare CompactArc<Value> contents with input values using optimized helper
                 if Self::values_match(stored_values, values) && !row_ids.is_empty() {
                     // Check if any row_id is different (would be a duplicate)
-                    if row_ids.iter().any(|id| id != row_id) {
+                    if row_ids
+                        .iter()
+                        .any(|id| id != row_id && !given_up.gives_up(id, values))
+                    {
                         return Err(Error::unique_constraint(
                             &self.name,
                             self.column_names.join(", "),
@@ -198,6 +202,119 @@ impl HashIndex {
             }
         }
         Ok(())
+    }
+
+    /// Refuses the entries if a unique key among them is held by a row
+    /// other than its own that `given_up` does not take out, or is put in
+    /// twice; called under the write lock
+    #[allow(clippy::type_complexity)]
+    fn check_added(
+        &self,
+        hash_to_values: &HashedMap<Vec<(Vec<CompactArc<Value>>, IdList)>>,
+        entries: &[(i64, &[Value])],
+        given_up: &mut super::GivenUp<'_>,
+    ) -> Result<()> {
+        // For unique indexes: pre-check all entries before modifying
+        // This detects both existing duplicates AND intra-batch duplicates
+        if self.is_unique {
+            let num_cols = self.column_ids.len();
+            // Track actual values seen in this batch for intra-batch duplicate detection
+            // Use AHashMap<&[Value], i64> to properly handle hash collisions with different values
+            // (using hash as key would lose track of entries when collisions occur)
+            let mut batch_values: ahash::AHashMap<&[Value], i64> =
+                ahash::AHashMap::with_capacity(entries.len());
+
+            for &(row_id, values) in entries {
+                if values.len() != num_cols {
+                    return Err(Error::internal(format!(
+                        "expected {} values, got {}",
+                        num_cols,
+                        values.len()
+                    )));
+                }
+
+                // Skip NULL values (don't violate uniqueness)
+                if values.iter().any(|v| v.is_null()) {
+                    continue;
+                }
+
+                let hash = hash_values(values);
+
+                // Check against existing index entries
+                self.check_unique_constraint(values, row_id, hash, hash_to_values, given_up)?;
+
+                // Check against other entries in this batch using actual values as key
+                if let Some(&existing_row_id) = batch_values.get(values)
+                    && existing_row_id != row_id
+                {
+                    return Err(Error::unique_constraint(
+                        &self.name,
+                        self.column_names.join(", "),
+                        values.to_vec(),
+                    ));
+                }
+                batch_values.insert(values, row_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts in the entries [`Self::check_added`] accepted
+    #[allow(clippy::type_complexity)]
+    fn insert_locked(
+        hash_to_values: &mut HashedMap<Vec<(Vec<CompactArc<Value>>, IdList)>>,
+        entries: &[(i64, &[Value])],
+        num_cols: usize,
+    ) {
+        for &(row_id, values) in entries {
+            if values.len() != num_cols {
+                continue; // Already validated above for unique indexes
+            }
+
+            let hash = hash_values(values);
+
+            // Add to hash_to_values
+            let val_entries = hash_to_values.entry(hash).or_default();
+            let mut found = false;
+            for (stored_values, row_ids) in val_entries.iter_mut() {
+                if Self::values_match(stored_values, values) {
+                    row_ids.insert(row_id);
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                let arc_values: Vec<CompactArc<Value>> =
+                    values.iter().map(|v| CompactArc::new(v.clone())).collect();
+                let mut row_ids = IdList::new();
+                row_ids.insert(row_id);
+                val_entries.push((arc_values, row_ids));
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn remove_locked(
+        hash_to_values: &mut HashedMap<Vec<(Vec<CompactArc<Value>>, IdList)>>,
+        entries: &[(i64, &[Value])],
+    ) {
+        for &(row_id, values) in entries {
+            let hash = hash_values(values);
+
+            // Remove from hash_to_values
+            if let Some(val_entries) = hash_to_values.get_mut(&hash) {
+                for (stored_values, row_ids) in val_entries.iter_mut() {
+                    if Self::values_match(stored_values, values) {
+                        row_ids.remove(row_id);
+                        break;
+                    }
+                }
+                val_entries.retain(|(_, row_ids)| !row_ids.is_empty());
+                if val_entries.is_empty() {
+                    hash_to_values.remove(&hash);
+                }
+            }
+        }
     }
 
     /// Helper to compare stored CompactArc<Value> with input &[Value]
@@ -254,7 +371,13 @@ impl Index for HashIndex {
         let mut hash_to_values = self.hash_to_values.write();
 
         // Check uniqueness constraint
-        self.check_unique_constraint(values, row_id, hash, &hash_to_values)?;
+        self.check_unique_constraint(
+            values,
+            row_id,
+            hash,
+            &hash_to_values,
+            &mut super::GivenUp::new(&[]),
+        )?;
 
         // Add to hash_to_values for collision handling
         // Use CompactArc<Value> via arena for memory efficiency
@@ -328,75 +451,8 @@ impl Index for HashIndex {
         // Reserve capacity to reduce reallocations
         hash_to_values.reserve(entries.len());
 
-        // For unique indexes: pre-check all entries before modifying
-        // This detects both existing duplicates AND intra-batch duplicates
-        if self.is_unique {
-            // Track actual values seen in this batch for intra-batch duplicate detection
-            // Use AHashMap<&[Value], i64> to properly handle hash collisions with different values
-            // (using hash as key would lose track of entries when collisions occur)
-            let mut batch_values: ahash::AHashMap<&[Value], i64> =
-                ahash::AHashMap::with_capacity(entries.len());
-
-            for &(row_id, values) in entries {
-                if values.len() != num_cols {
-                    return Err(Error::internal(format!(
-                        "expected {} values, got {}",
-                        num_cols,
-                        values.len()
-                    )));
-                }
-
-                // Skip NULL values (don't violate uniqueness)
-                if values.iter().any(|v| v.is_null()) {
-                    continue;
-                }
-
-                let hash = hash_values(values);
-
-                // Check against existing index entries
-                self.check_unique_constraint(values, row_id, hash, &hash_to_values)?;
-
-                // Check against other entries in this batch using actual values as key
-                if let Some(&existing_row_id) = batch_values.get(values)
-                    && existing_row_id != row_id
-                {
-                    return Err(Error::unique_constraint(
-                        &self.name,
-                        self.column_names.join(", "),
-                        values.to_vec(),
-                    ));
-                }
-                batch_values.insert(values, row_id);
-            }
-        }
-
-        // All uniqueness checks passed - now add all entries
-        for &(row_id, values) in entries {
-            if values.len() != num_cols {
-                continue; // Already validated above for unique indexes
-            }
-
-            let hash = hash_values(values);
-
-            // Add to hash_to_values
-            let val_entries = hash_to_values.entry(hash).or_default();
-            let mut found = false;
-            for (stored_values, row_ids) in val_entries.iter_mut() {
-                if Self::values_match(stored_values, values) {
-                    row_ids.insert(row_id);
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                let arc_values: Vec<CompactArc<Value>> =
-                    values.iter().map(|v| CompactArc::new(v.clone())).collect();
-                let mut row_ids = IdList::new();
-                row_ids.insert(row_id);
-                val_entries.push((arc_values, row_ids));
-            }
-        }
-
+        self.check_added(&hash_to_values, entries, &mut super::GivenUp::new(&[]))?;
+        Self::insert_locked(&mut hash_to_values, entries, num_cols);
         Ok(())
     }
 
@@ -413,26 +469,22 @@ impl Index for HashIndex {
         }
 
         // Acquire the write lock ONCE for entire batch
-        let mut hash_to_values = self.hash_to_values.write();
+        Self::remove_locked(&mut self.hash_to_values.write(), entries);
+        Ok(())
+    }
 
-        for &(row_id, values) in entries {
-            let hash = hash_values(values);
-
-            // Remove from hash_to_values
-            if let Some(val_entries) = hash_to_values.get_mut(&hash) {
-                for (stored_values, row_ids) in val_entries.iter_mut() {
-                    if Self::values_match(stored_values, values) {
-                        row_ids.remove(row_id);
-                        break;
-                    }
-                }
-                val_entries.retain(|(_, row_ids)| !row_ids.is_empty());
-                if val_entries.is_empty() {
-                    hash_to_values.remove(&hash);
-                }
-            }
+    fn replace_batch_slice(
+        &self,
+        removed: &[(i64, &[Value])],
+        added: &[(i64, &[Value])],
+    ) -> Result<()> {
+        if self.closed.load(AtomicOrdering::Acquire) {
+            return Err(Error::IndexClosed);
         }
-
+        let mut hash_to_values = self.hash_to_values.write();
+        self.check_added(&hash_to_values, added, &mut super::GivenUp::new(removed))?;
+        Self::remove_locked(&mut hash_to_values, removed);
+        Self::insert_locked(&mut hash_to_values, added, self.column_ids.len());
         Ok(())
     }
 

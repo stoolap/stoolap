@@ -282,8 +282,10 @@ pub struct MultiColumnData {
     /// Writers touch it last, after the sorted keys a build reads, and a
     /// build holds its write lock from that read to the insert, so a row is
     /// either in the group when it is built or added to it afterwards.
-    walk_orders: RwLock<KeyMap<CompositeKey, BTreeSet<(Value, i64)>>>,
+    walk_orders: RwLock<WalkOrders>,
 }
+
+type WalkOrders = KeyMap<CompositeKey, BTreeSet<(Value, i64)>>;
 
 impl std::ops::Deref for MultiColumnIndex {
     type Target = MultiColumnData;
@@ -360,7 +362,10 @@ impl MultiColumnIndex {
 
     /// Enter `row_id` into the built order of every prefix group of `values`
     fn order_insert(&self, values: &[Value], row_id: i64) {
-        let mut orders = self.walk_orders.write();
+        Self::order_insert_in(&mut self.walk_orders.write(), values, row_id);
+    }
+
+    fn order_insert_in(orders: &mut WalkOrders, values: &[Value], row_id: i64) {
         let mut prefix = CompositeKey(Vec::with_capacity(values.len()));
         for prefix_len in 1..values.len() {
             prefix.0.push(values[prefix_len - 1].clone());
@@ -371,7 +376,10 @@ impl MultiColumnIndex {
     }
 
     fn order_remove(&self, values: &[Value], row_id: i64) {
-        let mut orders = self.walk_orders.write();
+        Self::order_remove_in(&mut self.walk_orders.write(), values, row_id);
+    }
+
+    fn order_remove_in(orders: &mut WalkOrders, values: &[Value], row_id: i64) {
         let mut prefix = CompositeKey(Vec::with_capacity(values.len()));
         for prefix_len in 1..values.len() {
             prefix.0.push(values[prefix_len - 1].clone());
@@ -561,6 +569,60 @@ impl MultiColumnIndex {
         scratch.0.extend_from_slice(key);
     }
 
+    /// Refuses the entries if a unique key among them is held by a row
+    /// other than its own that `given_up` does not take out, or is put in
+    /// twice; called under the write lock of `value_to_rows`
+    fn check_added(
+        &self,
+        value_to_rows: &KeyMap<CompositeKey, IdList>,
+        entries: &[(i64, &[Value])],
+        given_up: &mut super::GivenUp<'_>,
+    ) -> Result<()> {
+        // Pre-check unique constraints if this is a unique index
+        if self.is_unique {
+            // Build a set of keys in this batch for intra-batch duplicate detection
+            let mut batch_keys: KeyMap<CompositeKey, i64> =
+                KeyMap::with_capacity_and_hasher(entries.len(), Default::default());
+
+            for &(row_id, values) in entries {
+                // Skip if any value is NULL (NULL doesn't violate uniqueness)
+                let has_null = values.iter().any(|v| v.is_null());
+                if has_null {
+                    continue;
+                }
+
+                let key = CompositeKey(values.to_vec());
+
+                // Check intra-batch duplicates
+                if let Some(&existing_row_id) = batch_keys.get(&key)
+                    && existing_row_id != row_id
+                {
+                    return Err(Error::unique_constraint(
+                        &self.name,
+                        self.column_names.join(", "),
+                        values.to_vec(),
+                    ));
+                }
+
+                // Check against existing index
+                if let Some(existing_rows) = value_to_rows.get(&key)
+                    && existing_rows
+                        .iter()
+                        .any(|id| id != row_id && !given_up.gives_up(id, values))
+                {
+                    return Err(Error::unique_constraint(
+                        &self.name,
+                        self.column_names.join(", "),
+                        values.to_vec(),
+                    ));
+                }
+
+                batch_keys.insert(key, row_id);
+            }
+        }
+        Ok(())
+    }
+
     /// Check uniqueness constraint (must be called while holding write lock on value_to_rows)
     fn check_unique_constraint_locked(
         &self,
@@ -742,47 +804,7 @@ impl Index for MultiColumnIndex {
         // Check if BTree needs update
         let btree_needs_update = self.btree_built.load(AtomicOrdering::Acquire);
 
-        // Pre-check unique constraints if this is a unique index
-        if self.is_unique {
-            // Build a set of keys in this batch for intra-batch duplicate detection
-            let mut batch_keys: KeyMap<CompositeKey, i64> =
-                KeyMap::with_capacity_and_hasher(entries.len(), Default::default());
-
-            for &(row_id, values) in entries {
-                // Skip if any value is NULL (NULL doesn't violate uniqueness)
-                let has_null = values.iter().any(|v| v.is_null());
-                if has_null {
-                    continue;
-                }
-
-                let key = CompositeKey(values.to_vec());
-
-                // Check intra-batch duplicates
-                if let Some(&existing_row_id) = batch_keys.get(&key)
-                    && existing_row_id != row_id
-                {
-                    return Err(Error::unique_constraint(
-                        &self.name,
-                        self.column_names.join(", "),
-                        values.to_vec(),
-                    ));
-                }
-
-                // Check against existing index
-                if let Some(existing_rows) = value_to_rows.get(&key)
-                    && !existing_rows.is_empty()
-                    && !existing_rows.contains(row_id)
-                {
-                    return Err(Error::unique_constraint(
-                        &self.name,
-                        self.column_names.join(", "),
-                        values.to_vec(),
-                    ));
-                }
-
-                batch_keys.insert(key, row_id);
-            }
-        }
+        self.check_added(&value_to_rows, entries, &mut super::GivenUp::new(&[]))?;
 
         // Now add all entries
         for &(row_id, values) in entries {
@@ -834,6 +856,98 @@ impl Index for MultiColumnIndex {
 
     fn remove_batch_slice(&self, entries: &[(i64, &[Value])]) -> Result<()> {
         self.remove_entries(entries)
+    }
+
+    /// Each part of the index takes the entries out and in under its own
+    /// lock: a row whose key moves within a prefix stays in the prefix
+    fn replace_batch_slice(
+        &self,
+        removed: &[(i64, &[Value])],
+        added: &[(i64, &[Value])],
+    ) -> Result<()> {
+        // Only one of the two: nothing passes between rows
+        if added.is_empty() {
+            return self.remove_entries(removed);
+        }
+        if removed.is_empty() {
+            return self.add_batch_slice(added);
+        }
+        if self.closed.load(AtomicOrdering::Acquire) {
+            return Err(Error::IndexClosed);
+        }
+        let num_cols = self.column_ids.len();
+        if let Some(&(_, values)) = added.iter().find(|(_, values)| values.len() != num_cols) {
+            return Err(Error::internal(format!(
+                "expected {} values, got {}",
+                num_cols,
+                values.len()
+            )));
+        }
+        let removed: Vec<(i64, &[Value])> = (removed.iter().copied())
+            .filter(|(_, values)| values.len() == num_cols)
+            .collect();
+        let mut scratch = CompositeKey(Vec::with_capacity(num_cols));
+        // One hashed part, its keys `key_len` long: `removed` out, then
+        // `added` in
+        let swap_keyed =
+            |map: &mut KeyMap<CompositeKey, IdList>, key_len: usize, scratch: &mut CompositeKey| {
+                for &(row_id, values) in &removed {
+                    Self::fill_key(scratch, &values[..key_len]);
+                    if let Some(rows) = map.get_mut(&*scratch) {
+                        rows.remove(row_id);
+                        if rows.is_empty() {
+                            map.remove(&*scratch);
+                        }
+                    }
+                }
+                for &(row_id, values) in added {
+                    let key = CompositeKey(values[..key_len].to_vec());
+                    map.entry(key).or_default().insert(row_id);
+                }
+            };
+
+        let mut value_to_rows = self.value_to_rows.write();
+        self.check_added(&value_to_rows, added, &mut super::GivenUp::new(&removed))?;
+        swap_keyed(&mut value_to_rows, num_cols, &mut scratch);
+        drop(value_to_rows);
+
+        if self.btree_built.load(AtomicOrdering::Acquire) {
+            let mut sorted_values = self.sorted_values.write();
+            for &(row_id, values) in &removed {
+                Self::fill_key(&mut scratch, values);
+                if let Some(rows) = sorted_values.get_mut(&scratch) {
+                    rows.remove(row_id);
+                    if rows.is_empty() {
+                        sorted_values.remove(&scratch);
+                    }
+                }
+            }
+            for &(row_id, values) in added {
+                let key = CompositeKey(values.to_vec());
+                sorted_values.entry(key).or_default().insert(row_id);
+            }
+        }
+
+        for prefix_len in 1..num_cols {
+            if self.prefix_built[prefix_len - 1].load(AtomicOrdering::Acquire) {
+                swap_keyed(
+                    &mut self.prefix_indexes[prefix_len - 1].write(),
+                    prefix_len,
+                    &mut scratch,
+                );
+            }
+        }
+
+        if self.orders_built() {
+            let mut orders = self.walk_orders.write();
+            for &(row_id, values) in &removed {
+                Self::order_remove_in(&mut orders, values, row_id);
+            }
+            for &(row_id, values) in added {
+                Self::order_insert_in(&mut orders, values, row_id);
+            }
+        }
+        Ok(())
     }
 
     fn column_ids(&self) -> &[i32] {

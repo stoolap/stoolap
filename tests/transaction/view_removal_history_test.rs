@@ -403,16 +403,19 @@ fn large_json_keys_count_against_the_kept_history() {
     );
 }
 
+/// The key a failing commit took out of `x_g` before its unique key `u`
+/// was refused; `u`'s own key stays in its index until the commit is decided
 #[test]
 fn a_commit_failing_on_a_unique_key_keeps_its_removed_key_readable_across_the_rollback() {
     let db = memory("rollback_index");
     db.execute(
-        "CREATE TABLE x (id INTEGER PRIMARY KEY, u INTEGER NOT NULL)",
+        "CREATE TABLE x (id INTEGER PRIMARY KEY, u INTEGER NOT NULL, g INTEGER)",
         (),
     )
     .unwrap();
     db.execute("CREATE UNIQUE INDEX x_u ON x (u)", ()).unwrap();
-    db.execute("INSERT INTO x VALUES (1, 10), (2, 20)", ())
+    db.execute("CREATE INDEX x_g ON x (g)", ()).unwrap();
+    db.execute("INSERT INTO x VALUES (1, 10, 1), (2, 20, 1)", ())
         .unwrap();
     let (ready_tx, ready) = mpsc::channel();
     let (commit_tx, commit) = mpsc::channel::<()>();
@@ -423,7 +426,8 @@ fn a_commit_failing_on_a_unique_key_keeps_its_removed_key_readable_across_the_ro
         let other = db.clone();
         std::thread::spawn(move || {
             let mut b = other.begin().unwrap();
-            b.execute("UPDATE x SET u = 30 WHERE id = 2", ()).unwrap();
+            b.execute("UPDATE x SET u = 30, g = 5 WHERE id = 2", ())
+                .unwrap();
             ready_tx.send(()).unwrap();
             commit.recv_timeout(WAIT).unwrap();
             fp::after_commit_index_removed(move || {
@@ -445,9 +449,9 @@ fn a_commit_failing_on_a_unique_key_keeps_its_removed_key_readable_across_the_ro
             assert!(done.recv_timeout(WAIT).unwrap(), "the commit failed");
         });
     });
-    let seen = ids(&db, "SELECT id FROM x WHERE u IN (20)");
+    let seen = ids(&db, "SELECT id FROM x WHERE g IN (1)");
     writer.join().unwrap();
-    assert_eq!(seen, [2], "the row the view sees under its key");
+    assert_eq!(seen, [1, 2], "the rows the view sees under their key");
 }
 
 #[test]

@@ -240,6 +240,21 @@ pub(crate) fn row_changed_unseen(table: &str, row_id: i64) -> Error {
     )
 }
 
+/// The write conflict with `writer`, whose commit deleted the sealed row
+/// `row_id` of `table` and is not yet visible: the row holds its keys until
+/// it is
+#[cold]
+pub(crate) fn cold_holder_conflict(table: &str, row_id: i64, writer: i64) -> Error {
+    Error::write_conflict(
+        table,
+        Some(row_id),
+        Some(writer),
+        format!(
+            "row {row_id} of table '{table}' has uncommitted changes from transaction {writer}"
+        ),
+    )
+}
+
 /// `Table::count_equal_candidates` by reading each row and checking its key
 pub(crate) fn count_equal_by_reading<T: Table + ?Sized>(
     table: &T,
@@ -434,6 +449,13 @@ pub trait Table: Send + Sync + AsTable {
     ) -> bool {
         let _ = (row_id, columns, values);
         !deleted()
+    }
+
+    /// The transaction whose commit took `commit_seq` and is not yet
+    /// visible: a volume row its tombstone names still holds its keys
+    fn committing_at(&self, commit_seq: u64) -> Option<i64> {
+        let _ = commit_seq;
+        None
     }
 
     /// The table instance and row layout this handle's schema describes:
