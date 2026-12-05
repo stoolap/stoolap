@@ -8418,11 +8418,14 @@ impl Table for SegmentedTable {
                 }
             }
             ordered.sort_by(|a, b| keep.bound_order(a.2, b.2));
-            // The sealed rows the walk has not reached yet
+            // The sealed rows the walk has not reached yet, less those of
+            // the volumes ahead it will pass unread, which `passed_ahead`
+            // names once the walk reaches its budget
             let mut unreached: usize = ordered
                 .iter()
                 .map(|&(i, ..)| volumes[i].1.volume.meta.row_count)
                 .sum();
+            let mut passed_ahead: Option<Vec<bool>> = None;
 
             let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
             #[cfg(any(test, feature = "test-failpoints"))]
@@ -8556,12 +8559,14 @@ impl Table for SegmentedTable {
 
             // Whether the walk left for the volumes' own read of the WHERE
             let mut by_index = false;
-            'walk: for (i, vcol, bound) in ordered {
+            'walk: for (at, &(i, vcol, bound)) in ordered.iter().enumerate() {
                 if bound.is_some_and(|bound| keep.cannot_improve(bound)) {
                     break;
                 }
                 let (seg_id, cs) = &volumes[i];
-                unreached -= cs.volume.meta.row_count;
+                if !passed_ahead.as_ref().is_some_and(|passed| passed[i]) {
+                    unreached -= cs.volume.meta.row_count;
+                }
                 let (should_skip, mut narrow_start, mut narrow_end) =
                     Self::prune_volume(&cs.volume, &cs.mapping, &comparisons, &bloom_hashes)?;
                 if should_skip {
@@ -8691,6 +8696,31 @@ impl Table for SegmentedTable {
                         if walked < TOP_K_WALK_BUDGET {
                             continue;
                         }
+                        // The volumes ahead whose zone maps or blooms rule
+                        // the WHERE out, which the walk passes unread
+                        if passed_ahead.is_none() {
+                            let passed = passed_ahead.insert(vec![false; volumes.len()]);
+                            for &(ahead, ..) in &ordered[at + 1..] {
+                                let cs = &volumes[ahead].1;
+                                if Self::prune_volume(
+                                    &cs.volume,
+                                    &cs.mapping,
+                                    &comparisons,
+                                    &bloom_hashes,
+                                )?
+                                .0
+                                {
+                                    passed[ahead] = true;
+                                    unreached -= cs.volume.meta.row_count;
+                                }
+                            }
+                        }
+                        let left = unreached + unreached_here;
+                        // A walk with less left than any read costs reads
+                        // nothing more of the volumes
+                        if !walk_costs_more((found, wanted), (walked, left), 0) {
+                            continue;
+                        }
                         // Each volume as the WHERE's own read would take it:
                         // the rows a side file or a unique index finds, or
                         // the range it scans
@@ -8712,7 +8742,6 @@ impl Table for SegmentedTable {
                                 reaches.push((at, reach));
                             }
                         }
-                        let left = unreached + unreached_here;
                         if walk_costs_more((found, wanted), (walked, left), read) {
                             by_index = true;
                             break 'walk;

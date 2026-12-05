@@ -21,7 +21,7 @@
 
 #![cfg(feature = "test-failpoints")]
 
-use stoolap::test_failpoints::top_k_index_reads;
+use stoolap::test_failpoints::{side_decisions, top_k_index_reads};
 use stoolap::{Database, Rows};
 
 use crate::oracle;
@@ -180,9 +180,20 @@ fn check(
 
 #[test]
 fn a_rare_filter_far_along_the_order_reads_its_rows_by_its_index() {
-    let memory = Database::open("memory://rare_filter_top_k").unwrap();
-    setup(&memory);
     let dir = tempfile::tempdir().unwrap();
+    // A memory DSN opens a file database with a background checkpoint
+    // under test-filedb, which could seal the 100,000 rows mid-test
+    #[cfg(not(feature = "test-filedb"))]
+    let memory = Database::open("memory://rare_filter_top_k").unwrap();
+    #[cfg(feature = "test-filedb")]
+    let memory_dir = tempfile::tempdir().unwrap();
+    #[cfg(feature = "test-filedb")]
+    let memory = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        memory_dir.path().display()
+    ))
+    .unwrap();
+    setup(&memory);
     let sealed = Database::open(&format!(
         "file://{}?checkpoint_interval=0",
         dir.path().display()
@@ -257,21 +268,23 @@ fn a_rare_filter_far_along_the_order_reads_its_rows_by_its_index() {
 #[test]
 fn a_walk_counts_only_the_work_it_did_and_has_left() {
     // (what the walk meets, s's setup after its CREATE TABLE, the
-    // statement): s holds sealed rows in v's order, v = id; none of these
+    // statement, whether a side file decides a volume's read for its
+    // price): s holds sealed rows in v's order, v = id; none of these
     // walks leaves for the index read
-    let shapes: &[(&str, &[&str], &str)] = &[
+    let shapes: &[(&str, &[&str], &str, bool)] = &[
         (
             "a hot row holds the best v: the first row group's walk stops at its \
              second row, past the hot row's key",
             &[
                 "CREATE INDEX su ON s(u)",
                 "INSERT INTO s SELECT value, value, \
-                 CASE WHEN value % 2 = 0 THEN 1 ELSE 2 + value % 97 END \
+                 CASE WHEN value % 1000 = 2 THEN 1 ELSE 2 + value % 97 END \
                  FROM generate_series(1, 200000)",
                 "PRAGMA CHECKPOINT",
                 "INSERT INTO s VALUES (200001, 1, 1)",
             ],
             "SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 1",
+            false,
         ),
         (
             "the zone maps rule out the first row group, passed without a row read",
@@ -283,6 +296,7 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
                 "PRAGMA CHECKPOINT",
             ],
             "SELECT id, v FROM s WHERE u = 7 ORDER BY v LIMIT 1",
+            false,
         ),
         (
             "one row group, walked whole: no row is left to walk",
@@ -293,6 +307,33 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
                 "PRAGMA CHECKPOINT",
             ],
             "SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 20000 OFFSET 8190",
+            false,
+        ),
+        (
+            "one row group, walked whole with every match found: no side file is read",
+            &[
+                "CREATE INDEX su ON s(u)",
+                "INSERT INTO s SELECT value, value, value % 997 \
+                 FROM generate_series(1, 65536)",
+                "PRAGMA CHECKPOINT",
+            ],
+            "SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 100",
+            false,
+        ),
+        (
+            "an INTEGER hash index, the first volume walked whole and the second's \
+             zone maps ruling it out: no row is left to walk",
+            &[
+                "CREATE INDEX su ON s(u) USING HASH",
+                "INSERT INTO s SELECT value, value, \
+                 CASE WHEN value = 40000 THEN 1 ELSE 2 + value % 997 END \
+                 FROM generate_series(1, 65536)",
+                "PRAGMA CHECKPOINT",
+                "INSERT INTO s SELECT value, value, 0 FROM generate_series(65537, 196608)",
+                "PRAGMA CHECKPOINT",
+            ],
+            "SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 10",
+            false,
         ),
         (
             "an INTEGER hash index, which no side file holds: the volumes' read \
@@ -306,6 +347,7 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
                 "PRAGMA CHECKPOINT",
             ],
             "SELECT id, v FROM s WHERE u = 500 ORDER BY v LIMIT 1",
+            false,
         ),
         (
             "a key the side file holds for more than the volumes' read takes by it: \
@@ -318,6 +360,7 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
                 "PRAGMA CHECKPOINT",
             ],
             "SELECT id, v FROM s WHERE u = 1 ORDER BY v LIMIT 1",
+            true,
         ),
         (
             "the zone maps rule out the first three of four row groups and the last \
@@ -331,9 +374,10 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
                 "PRAGMA CHECKPOINT",
             ],
             "SELECT id, v FROM s WHERE u = 7 ORDER BY v LIMIT 1 OFFSET 9999",
+            false,
         ),
     ];
-    for &(meets, setup, sql) in shapes {
+    for &(meets, setup, sql, priced) in shapes {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&format!(
             "file://{}?checkpoint_interval=0",
@@ -351,9 +395,10 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
         }
         let run = |sql: &str| answer(db.query(sql, ()));
         let twin = sql.replace("ORDER BY v", "ORDER BY v + 0, id");
-        let before = top_k_index_reads();
+        let (before, decided) = (top_k_index_reads(), side_decisions());
         let given = run(sql);
         let took = top_k_index_reads() > before;
+        let decided = side_decisions() != decided;
         let key = format!(
             "{sql} [{}]",
             &meets[..meets.find(':').unwrap_or(meets.len())]
@@ -361,5 +406,6 @@ fn a_walk_counts_only_the_work_it_did_and_has_left() {
         let error = oracle::check_confirmed(&STOPPED, &key, &given, || run(&twin));
         assert!(error.is_none(), "{meets}: {error:?}");
         assert!(!took, "{meets}: {sql} left for the index read");
+        assert_eq!(decided, priced, "{meets}: {sql} side file decisions");
     }
 }
