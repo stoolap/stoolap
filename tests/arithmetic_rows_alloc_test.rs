@@ -144,7 +144,8 @@ fn arithmetic_that_fails_stops_within_its_first_chunk() {
         {
             // A failing table grouping leaves its groups to the scan, which
             // raises the error of the first failing row in the rows' order:
-            // it reads the healthy rows before it
+            // it reads the healthy rows before it, which
+            // `a_failing_grouping_after_healthy_rows_...` bounds instead
             if n == 0 && few_rows.1 > 0 {
                 continue;
             }
@@ -161,6 +162,27 @@ fn arithmetic_that_fails_stops_within_its_first_chunk() {
             );
         }
     }
+}
+
+/// A failing grouping whose healthy rows come before its failing ones in
+/// the rows' order leaves its groups to the scan, which reads those rows
+/// first: it allocates what the scan alone allocates over the same rows,
+/// and what the table allocated before its stop, the same for few rows
+/// as for many
+#[test]
+fn a_failing_grouping_after_healthy_rows_allocates_the_scan_s_read_beside_its_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "SELECT g, SUM(k * 2), SUM(v * 2) FROM t GROUP BY g";
+    // The same statement on the scan alone
+    let scan = "SELECT g, SUM(k * 2), SUM(v * 2) FROM t WHERE RANDOM() >= 0 GROUP BY g";
+    let mut beside = Vec::new();
+    for (n, rows) in [(2, (1, 100)), (3, (1, 800))] {
+        let table = failing_allocations(n, rows, sql, Some(dir.path()));
+        let alone = failing_allocations(n + 10, rows, scan, Some(dir.path()));
+        beside.push(table.checked_sub(alone));
+    }
+    assert!(beside[0].is_some(), "{beside:?}");
+    assert_eq!(beside[0], beside[1], "{sql}: allocations beside the scan's");
 }
 
 #[test]
