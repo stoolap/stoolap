@@ -198,9 +198,18 @@ fn render(value: &Value) -> String {
 /// The column names and the rows in the order given, or the error, and
 /// the paths that answered
 fn run(db: &Database, sql: &str) -> (Result<Vec<String>, String>, Vec<&'static str>) {
+    run_with(db, sql, ())
+}
+
+/// `run` with `params`
+fn run_with(
+    db: &Database,
+    sql: &str,
+    params: impl stoolap::Params,
+) -> (Result<Vec<String>, String>, Vec<&'static str>) {
     reset_aggregate_paths();
     let answer = db
-        .query(sql, ())
+        .query(sql, params)
         .map_err(|e| e.to_string())
         .and_then(|rows| {
             let mut out = vec![format!("columns: {}", rows.columns().join("|"))];
@@ -336,14 +345,45 @@ fn a_bucket_of_a_text_column_groups_as_its_parameter_twin() {
     let (got, taken) = run(&db, sql);
     assert_eq!(got, Ok(want.map(String::from).to_vec()));
     assert_eq!(taken, ["storage_grouped"]);
-    reset_aggregate_paths();
-    let rows = db
-        .query(
-            "SELECT DATE_TRUNC($1, d), COUNT(*) FROM s GROUP BY DATE_TRUNC($1, d)",
-            ("day",),
-        )
-        .unwrap()
-        .count();
-    assert_eq!(rows, 2);
-    assert_eq!(aggregate_paths_taken(), ["storage_grouped"]);
+    let sql = "SELECT DATE_TRUNC($1, d), COUNT(*) FROM s GROUP BY DATE_TRUNC($1, d)";
+    let (got, taken) = run_with(&db, sql, ("day",));
+    let want = [
+        "columns: DATE_TRUNC($1, d)|COUNT(*)",
+        "2024-01-01T00:00:00+00:00|i:2",
+        "2024-01-02T00:00:00+00:00|i:1",
+    ];
+    assert_eq!(got, Ok(want.map(String::from).to_vec()));
+    assert_eq!(taken, ["storage_grouped"]);
+}
+
+#[test]
+fn a_bucket_of_a_volume_of_far_times_groups_as_its_parameter_twin() {
+    // A volume whose times pass 2254 holds them as microseconds
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE f (id INTEGER PRIMARY KEY, ts TIMESTAMP)",
+        "INSERT INTO f VALUES (1, '2500-01-02 12:00:00'), (2, '2500-01-02 13:00:00'), \
+         (3, '2024-05-01 10:00:00'), (4, NULL)",
+        "PRAGMA CHECKPOINT",
+        "INSERT INTO f VALUES (5, '2500-01-02 01:00:00')",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let rows = [
+        "2024-05-01T00:00:00+00:00|i:1",
+        "2500-01-02T00:00:00+00:00|i:3",
+        "NULL|i:1",
+    ];
+    let sql = "SELECT DATE_TRUNC('day', ts) AS b, COUNT(*) FROM f GROUP BY 1";
+    let (got, taken) = run(&db, sql);
+    let want = std::iter::once("columns: b|COUNT(*)").chain(rows);
+    assert_eq!(got, Ok(want.map(String::from).collect()));
+    assert_eq!(taken, ["storage_grouped"]);
+    let sql = "SELECT DATE_TRUNC($1, ts) AS b, COUNT(*) FROM f GROUP BY 1";
+    let (got, taken) = run_with(&db, sql, ("day",));
+    let want = std::iter::once("columns: b|COUNT(*)").chain(rows);
+    assert_eq!(got, Ok(want.map(String::from).collect()));
+    assert_eq!(taken, ["storage_grouped"]);
 }

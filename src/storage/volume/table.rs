@@ -10377,11 +10377,15 @@ impl Table for SegmentedTable {
                             }
                         }
                         GroupColumn::Bucket(at, bucket) => match mapping.sources.get(at) {
-                            // A bucket is cut on nanoseconds, which a far word is not
+                            // A bucket is cut on nanoseconds, which a far word
+                            // is not: each value is read as its time
                             Some(super::writer::ColSource::Volume(phys))
                                 if !vol.meta.words_are_nanos(*phys) =>
                             {
-                                false
+                                match ManyGroups::of(vol, mapping, &schema, keys)? {
+                                    Some(key) => scan_as(expressions, calls, rows, key, &mut part)?,
+                                    None => false,
+                                }
                             }
                             Some(super::writer::ColSource::Volume(phys)) => {
                                 let key = BucketGroups::new(vol.columns.get(*phys)?, bucket);
@@ -10740,7 +10744,7 @@ struct ManyGroups<'v> {
     columns: smallvec::SmallVec<[(KeySlots<'v>, u64); 4]>,
     /// The computed keys, each by its place in `columns`, with the run of
     /// their programs, and whether one failed, which declines the volume
-    computed: smallvec::SmallVec<[(usize, &'v GroupBy, &'v ArgumentProgram); 1]>,
+    computed: smallvec::SmallVec<[(usize, &'v GroupBy); 1]>,
     run: ArgumentRun,
     failed: bool,
     /// The groups made, whether each row's key is computed, not held, and
@@ -10791,19 +10795,20 @@ impl<'v> ManyGroups<'v> {
         let mut computed = smallvec::SmallVec::new();
         for (key, radix) in group_by.iter().zip(radices) {
             let (at, bucket) = (key.column, key.bucket);
-            if let Some(program) = &key.program {
-                computed.push((columns.len(), key, program.as_ref()));
+            // A bucket of words that are no nanoseconds is computed from the
+            // time each value reads as
+            let far = |phys: &usize| bucket.is_some() && !vol.meta.words_are_nanos(*phys);
+            let far = matches!(mapping.sources.get(at), Some(ColSource::Volume(phys)) if far(phys));
+            if key.program.is_some() || far {
+                computed.push((columns.len(), key));
             }
-            let slots = match (mapping.sources.get(at), bucket) {
+            let slots = match (mapping.sources.get(at), bucket.filter(|_| !far)) {
                 (Some(ColSource::Default(value)), None) => KeySlots::Fixed(value.clone()),
                 (Some(ColSource::Default(value)), Some(bucket)) => {
                     match GroupBy::bucketed(bucket, value) {
                         Some(value) => KeySlots::Fixed(value),
                         None => return Ok(None),
                     }
-                }
-                (Some(ColSource::Volume(phys)), Some(_)) if !vol.meta.words_are_nanos(*phys) => {
-                    return Ok(None);
                 }
                 (Some(ColSource::Volume(phys)), Some(bucket)) => KeySlots::Bucket {
                     column: vol.columns.get(*phys)?,
@@ -10885,8 +10890,8 @@ impl<'v> ManyGroups<'v> {
             .iter()
             .map(|(slots, _)| slots.value(i))
             .collect();
-        for &(at, key, program) in &self.computed {
-            match key.computed(program, &values[at], &mut self.run) {
+        for &(at, key) in &self.computed {
+            match key.key_of(&values[at], &mut self.run) {
                 Some(value) => values[at] = value,
                 None => {
                     self.failed = true;
@@ -10906,8 +10911,8 @@ impl<'v> ManyGroups<'v> {
     /// `keyed` for a row whose key is not held: a row whose key is the
     /// last row's, as a run of rows' keys often are, takes its group
     fn keyed_row(&mut self, part: &mut GroupedAggregates, i: usize) -> Option<usize> {
-        if let ([(slots, _)], &[(_, key, program)]) = (&self.columns[..], &self.computed[..]) {
-            let Some(value) = key.computed(program, &slots.value(i), &mut self.run) else {
+        if let ([(slots, _)], &[(_, key)]) = (&self.columns[..], &self.computed[..]) {
+            let Some(value) = key.key_of(&slots.value(i), &mut self.run) else {
                 self.failed = true;
                 return None;
             };

@@ -703,20 +703,20 @@ fn a_computed_key_beside_a_value_whose_equals_may_differ_is_grouped_by_hash() {
         assert_eq!(got, Ok(want.map(String::from).to_vec()), "{sql}");
     }
     // The plan names no grouping the table declines for every row it holds,
-    // and does name it for a sum the table may group
+    // and does name it for a MIN the table may group
     let plan = |sql: &str| {
         let rows = db.query(&format!("EXPLAIN {sql}"), ()).unwrap();
         let lines = rows.map(|row| row.unwrap().get::<String>(0).unwrap());
         lines.collect::<Vec<_>>().join("\n")
     };
-    let float = plan("SELECT k + 0, SUM(f) FROM w GROUP BY k + 0");
+    let float = plan("SELECT k + 0, MIN(f) FROM w GROUP BY k + 0");
     assert!(!float.contains("StorageGrouped"), "{float}");
-    let integer = plan("SELECT k + 0, SUM(id) FROM w GROUP BY k + 0");
+    let integer = plan("SELECT k + 0, MIN(id) FROM w GROUP BY k + 0");
     assert!(integer.contains("StorageGrouped"), "{integer}");
     // A qualified column is the one its bare name finds
-    let float = plan("SELECT k + 0, SUM(a.f) FROM w AS a GROUP BY k + 0");
+    let float = plan("SELECT k + 0, MIN(a.f) FROM w AS a GROUP BY k + 0");
     assert!(!float.contains("StorageGrouped"), "{float}");
-    let sql = "SELECT k + 0, SUM(a.id) FROM w AS a GROUP BY k + 0";
+    let sql = "SELECT k + 0, MIN(a.id) FROM w AS a GROUP BY k + 0";
     let integer = plan(sql);
     assert!(integer.contains("StorageGrouped"), "{integer}");
     let (_, taken) = run(&db, sql);
@@ -852,11 +852,16 @@ fn a_where_value_that_fails_is_raised_by_the_rows_it_reads() {
     // A bound that does not fail is the table's
     db.execute("INSERT INTO u VALUES (2, 1)", ()).unwrap();
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    let sql = "SELECT id + 1, COUNT(*) FROM u WHERE id < (100 + 1) AND a < id GROUP BY id + 1";
-    let (got, taken) = run(&db, sql);
-    let rows = ["columns: id + 1|COUNT(*)", "i:3|i:1"];
-    assert_eq!(got, Ok(rows.map(String::from).to_vec()));
-    assert_eq!(taken, ["storage_grouped"]);
+    // and so is arithmetic on each row's values
+    for sql in [
+        "SELECT id + 1, COUNT(*) FROM u WHERE id < (100 + 1) AND a < id GROUP BY id + 1",
+        "SELECT id + 1, COUNT(*) FROM u WHERE a * 2 > 0 GROUP BY id + 1",
+    ] {
+        let (got, taken) = run(&db, sql);
+        let rows = ["columns: id + 1|COUNT(*)", "i:3|i:1"];
+        assert_eq!(got, Ok(rows.map(String::from).to_vec()), "{sql}");
+        assert_eq!(taken, ["storage_grouped"], "{sql}");
+    }
     // With no row to read, no row raises it
     db.execute("DELETE FROM u", ()).unwrap();
     let sql = "SELECT id + 1, COUNT(*) FROM u WHERE id < (9223372036854775807 + 1) GROUP BY id + 1";

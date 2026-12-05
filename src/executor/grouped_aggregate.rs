@@ -273,20 +273,17 @@ impl Executor {
             true => self.parse_aggregations(stmt, Some(ctx))?,
             false => self.parse_aggregation_shape(stmt)?,
         };
-        // Under a computed key MIN, MAX, SUM and AVG read a column that
-        // holds no FLOAT: equal values that differ, 2 and 2.0 or 0.0 and
-        // -0.0, keep the one the statement reads first, and a FLOAT sum may
-        // pass the range in one order of its rows only (#1373), orders the
-        // key keeps only by the hash grouping
-        // The call's column found as the run finds it, whatever qualifier
-        // names it
+        // Under a computed key MIN and MAX read a column that holds no
+        // FLOAT: equal values that differ, 2 and 2.0 or 0.0 and -0.0, keep
+        // the one the statement reads first, an order the key keeps only by
+        // the hash grouping. The call's column is found as the run finds
+        // it, whatever qualifier names it
         let may_float = |agg: &SqlAggregateFunction| {
             let name = super::utils::bare_name(&agg.column_lower);
             let column = schema.columns.iter().position(|c| eq_names(&c.name, name));
             agg.expression.is_some() || column.is_none_or(float)
         };
-        let ordered =
-            |agg: &SqlAggregateFunction| matches!(agg.name.as_str(), "MIN" | "MAX" | "SUM" | "AVG");
+        let ordered = |agg: &SqlAggregateFunction| matches!(agg.name.as_str(), "MIN" | "MAX");
         if computed
             && aggregations
                 .iter()
