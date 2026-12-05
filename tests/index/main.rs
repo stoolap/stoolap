@@ -32,6 +32,7 @@ mod in_equality_candidates_test;
 mod index_count_test;
 mod index_created_in_transaction_test;
 mod index_fewest_rows_test;
+mod index_get_sealed_test;
 mod index_get_test;
 mod index_join_rule_test;
 mod index_name_case_test;

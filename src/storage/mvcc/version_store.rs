@@ -9598,7 +9598,8 @@ impl TransactionVersionStore {
             if new_key && read_version.is_some() {
                 self.parent_store.check_new_keys(&[row_id], self.txn_id)?;
             }
-            self.note_layout(timestamp)?;
+            // Bound once the row is written, so a refused claim binds nothing
+            let seen = self.layout_to_bind()?;
             let mut rv = version(data);
 
             if needs_write_set_entry {
@@ -9612,11 +9613,19 @@ impl TransactionVersionStore {
                 {
                     let fresh = self.fresh.get_or_insert_with(FreshRows::default);
                     match fresh.insert(row_id, rv) {
-                        None => return Ok(()),
+                        None => {
+                            self.bind_layout(seen, timestamp);
+                            return Ok(());
+                        }
                         Some(back) => rv = back,
                     }
                 }
 
+                // An existing row is claimed before its entry: a refused
+                // claim leaves no entry to skip the claim at the next write
+                if row_exists {
+                    self.parent_store.try_claim_row(row_id, self.txn_id)?;
+                }
                 self.ensure_write_set().insert(
                     row_id,
                     WriteSetEntry {
@@ -9625,12 +9634,8 @@ impl TransactionVersionStore {
                         shared: false,
                     },
                 );
-
-                // For existing rows, try to claim them
-                if row_exists {
-                    self.parent_store.try_claim_row(row_id, self.txn_id)?;
-                }
             }
+            self.bind_layout(seen, timestamp);
             if !is_delete {
                 self.note_key_change(row_id, &rv.data);
             }
@@ -9692,7 +9697,8 @@ impl TransactionVersionStore {
 
         // One write order for the call (RowVersion::new would read the clock)
         let timestamp = next_write_order();
-        self.note_layout(timestamp)?;
+        // Bound once the row is written, so a refused claim binds nothing
+        let seen = self.layout_to_bind()?;
 
         // Create the new row version with pre-computed timestamp
         let mut rv = RowVersion::new_with_timestamp(self.txn_id, data, timestamp);
@@ -9723,6 +9729,8 @@ impl TransactionVersionStore {
                 .is_none_or(|ws| !ws.contains_key(row_id));
 
             if needs_write_set_entry {
+                // Claimed before its entry, which a refused claim leaves out
+                self.parent_store.try_claim_row(row_id, self.txn_id)?;
                 self.ensure_write_set().insert(
                     row_id,
                     WriteSetEntry {
@@ -9731,15 +9739,13 @@ impl TransactionVersionStore {
                         shared: false,
                     },
                 );
-
-                // Claim the row for update
-                self.parent_store.try_claim_row(row_id, self.txn_id)?;
             }
             if !is_delete {
                 self.note_key_change(row_id, &rv.data);
             }
             self.ensure_local_versions().insert(row_id, smallvec![rv]);
         }
+        self.bind_layout(seen, timestamp);
         Ok(())
     }
 
@@ -9858,7 +9864,9 @@ impl TransactionVersionStore {
         }
         // Get timestamp once for all rows in the batch
         let timestamp = next_write_order();
-        self.note_layout(timestamp)?;
+        // Bound at the first row written, so a claim refused before it
+        // binds nothing
+        let mut seen = Some(self.layout_to_bind()?);
 
         for (row_id, data) in rows {
             self.local_written(row_id);
@@ -9880,8 +9888,11 @@ impl TransactionVersionStore {
                     let read_version = self
                         .parent_store
                         .get_visible_version(row_id, self.txn_id.into());
-                    let row_exists = read_version.is_some();
-
+                    // An existing row is claimed before its entry, which a
+                    // refused claim leaves out
+                    if read_version.is_some() {
+                        self.parent_store.try_claim_row(row_id, self.txn_id)?;
+                    }
                     self.ensure_write_set().insert(
                         row_id,
                         WriteSetEntry {
@@ -9890,14 +9901,12 @@ impl TransactionVersionStore {
                             shared: false,
                         },
                     );
-
-                    // For existing rows, try to claim them
-                    if row_exists {
-                        self.parent_store.try_claim_row(row_id, self.txn_id)?;
-                    }
                 }
             }
 
+            if let Some(seen) = seen.take() {
+                self.bind_layout(seen, timestamp);
+            }
             // Create deleted row version with pre-computed timestamp
             let mut rv = RowVersion::new_with_timestamp(self.txn_id, data, timestamp);
             rv.deleted_at_txn_id = self.txn_id;
@@ -9927,7 +9936,9 @@ impl TransactionVersionStore {
         }
         // Get timestamp once for all rows in the batch
         let timestamp = next_write_order();
-        self.note_layout(timestamp)?;
+        // Bound at the first row written, so a claim refused before it
+        // binds nothing
+        let mut seen = Some(self.layout_to_bind()?);
 
         for (row_id, data, original_version) in rows {
             self.local_written(row_id);
@@ -9939,6 +9950,9 @@ impl TransactionVersionStore {
             // Check if already in local versions (already processed in this transaction)
             if let Some(versions) = self.ensure_local_versions().get_mut(row_id) {
                 versions.push(rv);
+                if let Some(seen) = seen.take() {
+                    self.bind_layout(seen, timestamp);
+                }
                 continue;
             }
 
@@ -9949,6 +9963,8 @@ impl TransactionVersionStore {
                 .is_none_or(|ws| !ws.contains_key(row_id));
 
             if needs_write_set_entry {
+                // Claimed before its entry, which a refused claim leaves out
+                self.parent_store.try_claim_row(row_id, self.txn_id)?;
                 self.ensure_write_set().insert(
                     row_id,
                     WriteSetEntry {
@@ -9957,9 +9973,9 @@ impl TransactionVersionStore {
                         shared: false,
                     },
                 );
-
-                // Claim the row for delete
-                self.parent_store.try_claim_row(row_id, self.txn_id)?;
+            }
+            if let Some(seen) = seen.take() {
+                self.bind_layout(seen, timestamp);
             }
 
             // Insert deleted version for this row

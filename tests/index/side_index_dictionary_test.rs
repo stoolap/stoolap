@@ -214,6 +214,8 @@ fn check_collected(db: &Database, phase: &str) {
 #[test]
 fn a_walk_skips_the_dictionary_after_the_seal_and_after_a_reopen() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // The plan's walk, not the key read a single equality takes
+    stoolap::test_failpoints::plan_without_key_reads();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     create(&db);

@@ -459,7 +459,7 @@ impl Executor {
                 .fetch_unique_row(plan, params, in_txn, view)
                 .transpose()?,
             KeyReadBy::Index => self
-                .fetch_index_rows(plan, params, in_txn, view)
+                .fetch_index_rows(plan, params, (in_txn, ctx), view)
                 .transpose()?,
         };
         match by {
@@ -511,13 +511,13 @@ impl Executor {
     /// index of the fewest ids among its key and the keys it may read
     /// instead, read as the latest committed state; None outside an
     /// autocommit read committed statement without a view, or when the index
-    /// or the read declines
+    /// or the read declines. A sealed row is read under `ctx`'s deadline
     #[inline(never)]
     fn fetch_index_rows(
         &self,
         plan: &KeyRead,
         params: &[Value],
-        in_txn: bool,
+        (in_txn, ctx): (bool, Option<&ExecutionContext>),
         view: Option<&StatementView>,
     ) -> Result<Option<KeyRows>> {
         if in_txn
@@ -532,6 +532,11 @@ impl Executor {
         let Some(store) = plan.store.upgrade().filter(|store| !store.is_closed()) else {
             return Ok(None);
         };
+        // Taken only by a sealed read, so the hot one passes no deadline
+        let sealed_read = || {
+            let deadline = ctx.map_or(Deadline::NONE, ExecutionContext::deadline_of_call);
+            (plan.needed.as_deref(), deadline)
+        };
         let rows = match plan.instead.is_empty() {
             true => self.engine.fetch_latest_equal_in::<false>(
                 &plan.table,
@@ -540,6 +545,7 @@ impl Executor {
                 (0, &|_| None),
                 INDEX_GET_ROWS,
                 plan.token,
+                &sealed_read,
             )?,
             false => self.fetch_rows_by_fewest(plan, params, &store, &value)?,
         };
@@ -572,6 +578,7 @@ impl Executor {
             (plan.instead.len(), &key_at),
             INDEX_GET_ROWS,
             plan.token,
+            &|| (None, Deadline::NONE),
         )
     }
 

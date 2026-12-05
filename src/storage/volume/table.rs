@@ -4542,12 +4542,37 @@ impl SegmentedTable {
         };
         let bloom =
             [stored_as_asked.then(|| super::column::ColumnBloomFilter::hash_value_static(key))];
-        let start = out.len();
+        let keys = match text {
+            Some(split) => KeyRange::Bytes {
+                lower: &scratch.key.bytes()[..split],
+                upper: Some(&scratch.key.bytes()[split..]),
+                capability: Capability::Equality,
+            },
+            None => KeyRange::I64(low, high),
+        };
+        // A volume no side file stands for leaves the probe unanswered
+        // before any volume's pages are read
+        scratch.pruned.clear();
         for (_, cs) in view.volumes() {
+            // Before the volume's bloom filter, which may be read from its
+            // file: the clock is read each time, as a read takes long
+            scratch.deadline.check()?;
             let (skip, _, _) = Self::prune_volume(&cs.volume, &cs.mapping, &comparisons, &bloom)?;
-            if skip {
+            if !skip
+                && (cs.side_for(def, keys.capability()).is_none()
+                    || Self::range_misses_nan(cs, def, &keys))
+            {
+                READS.count(&READS.ineligible, 1);
+                return Ok(None);
+            }
+            scratch.pruned.push(skip);
+        }
+        let start = out.len();
+        for (at, (_, cs)) in view.volumes().enumerate() {
+            if scratch.pruned.get(at).copied().unwrap_or(true) {
                 continue;
             }
+            scratch.deadline.check()?;
             // The reader is built on the space the caller keeps, so the pages
             // are admitted beside what that space does not hold yet
             let left = max - (out.len() - start);
@@ -4555,19 +4580,13 @@ impl SegmentedTable {
             let window = left.min(super::secondary::SIDE_WINDOW);
             let reserve = super::secondary::reader_bytes(window)
                 .saturating_sub(scratch.reader.reserved_bytes());
-            let keys = match text {
-                Some(split) => KeyRange::Bytes {
-                    lower: &scratch.key.bytes()[..split],
-                    upper: Some(&scratch.key.bytes()[split..]),
-                    capability: Capability::Equality,
-                },
-                None => KeyRange::I64(low, high),
-            };
             let side = match self.side_admits(cs, def, keys, reserve, true)? {
                 SideAdmission::Empty => continue,
                 SideAdmission::Scan => return Ok(None),
                 SideAdmission::Probe(side) => side,
             };
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::equality_probe_reader_taken();
             let mut reader = match side.reader_in(def.identity, window, &mut scratch.reader) {
                 Ok(reader) => reader,
                 Err(error) if is_refused(&error) => {
@@ -4615,6 +4634,9 @@ impl SegmentedTable {
                 served += window.len() as u64;
             }
             READS.count(&READS.rows, served);
+            if let Some(named) = scratch.side_ids.as_mut() {
+                named.extend_from_slice(&out[out.len() - served as usize..]);
+            }
             reader.release_into(&mut scratch.reader);
         }
         Ok(Some(CappedEqual::Copied))
@@ -5836,14 +5858,15 @@ impl SegmentedTable {
         Ok(())
     }
 
-    /// The sealed rows of `row_ids` that `filter` keeps, added to `buffer`;
-    /// the ids no volume holds go to `hot_ids`, `cached` keeps the reader of
-    /// the last volume read. The hot check of each id charges `deadline`
+    /// The sealed rows of `row_ids` that `filter` keeps, each read with the
+    /// columns `needed` marks, added to `buffer`; the ids no volume holds go
+    /// to `hot_ids`, `cached` keeps the reader of the last volume read. The
+    /// hot check of each id charges `deadline`
     #[inline(always)]
     fn sealed_rows_into(
         &self,
         row_ids: &[i64],
-        (filter, fallible, deadline): (&dyn Expression, bool, Deadline),
+        (filter, fallible, deadline, needed): (&dyn Expression, bool, Deadline, Option<&[bool]>),
         lookup: &SegmentLookup,
         buffer: &mut RowVec,
         (hot_ids, cached): (
@@ -5868,7 +5891,7 @@ impl SegmentedTable {
                         .as_mut()
                         .map(|(reader, mapping)| (reader, &*mapping))
                         .expect("reader just set");
-                    let row = reader.row(idx, mapping)?;
+                    let row = reader.row_needed(idx, None, mapping, needed)?;
                     if passes(filter, fallible, &row)? {
                         buffer.push((row_id, row));
                     }
@@ -5882,19 +5905,20 @@ impl SegmentedTable {
     }
 
     /// One round of `fetch_rows_by_ids_into` across seals: the rows of
-    /// `row_ids`, sealed then hot, that `read.0` keeps, added to `buffer`;
-    /// `TIMED` charges `deadline` a run of ids at a time
+    /// `row_ids`, sealed then hot, that `read.0` keeps, a sealed one read
+    /// with the columns `read.2` marks, added to `buffer`; `TIMED` charges
+    /// `deadline` a run of ids at a time
     #[inline(always)]
     fn fetch_round<const TIMED: bool>(
         &self,
         row_ids: &[i64],
-        read: (&dyn Expression, bool),
+        read: (&dyn Expression, bool, Option<&[bool]>),
         buffer: &mut RowVec,
         deadline: Deadline,
     ) -> Result<()> {
         let mut hot_ids = Vec::new();
         let mut cached = None;
-        let sealed = (read.0, read.1, deadline);
+        let sealed = (read.0, read.1, deadline, read.2);
         let lookup = self.segment_lookup();
         if TIMED {
             for ids in row_ids.chunks(CHARGE_BEAT) {
@@ -5922,11 +5946,42 @@ impl SegmentedTable {
     fn fetch_round_timed(
         &self,
         row_ids: &[i64],
-        read: (&dyn Expression, bool),
+        read: (&dyn Expression, bool, Option<&[bool]>),
         buffer: &mut RowVec,
         deadline: Deadline,
     ) -> Result<()> {
         self.fetch_round::<true>(row_ids, read, buffer, deadline)
+    }
+
+    /// `fetch_rows_by_ids_into`, a sealed row read with only the columns
+    /// `needed` marks, the others typed NULLs; every column without a mask
+    pub(crate) fn fetch_rows_needed_into(
+        &self,
+        row_ids: &[i64],
+        (filter, needed): (&dyn Expression, Option<&[bool]>),
+        buffer: &mut RowVec,
+        deadline: Deadline,
+    ) -> Result<()> {
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::note_read("seg.fetch_rows_by_ids_into");
+        // Taken before the hot-only attempt, so a refused one's rows go too
+        let start = buffer.len();
+        if let Some(result) =
+            self.unsealed(|hot| hot.fetch_rows_by_ids_into(row_ids, filter, buffer, deadline))
+        {
+            return result;
+        }
+
+        let read = (filter, filter.can_fail(), needed);
+        // An id decided hot before a seal and read after it finds nothing,
+        // so the read is settled: a seal landing across it starts it over
+        self.settled_across_seals(|| {
+            buffer.truncate(start);
+            match deadline.is_none() {
+                true => self.fetch_round::<false>(row_ids, read, buffer, deadline),
+                false => self.fetch_round_timed(row_ids, read, buffer, deadline),
+            }
+        })
     }
 
     fn find_segment_row(&self, row_id: i64, deadline: Deadline) -> Result<Option<SegmentRow>> {
@@ -6578,26 +6633,7 @@ impl Table for SegmentedTable {
         buffer: &mut RowVec,
         deadline: Deadline,
     ) -> Result<()> {
-        #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.fetch_rows_by_ids_into");
-        // Taken before the hot-only attempt, so a refused one's rows go too
-        let start = buffer.len();
-        if let Some(result) =
-            self.unsealed(|hot| hot.fetch_rows_by_ids_into(row_ids, filter, buffer, deadline))
-        {
-            return result;
-        }
-
-        let read = (filter, filter.can_fail());
-        // An id decided hot before a seal and read after it finds nothing,
-        // so the read is settled: a seal landing across it starts it over
-        self.settled_across_seals(|| {
-            buffer.truncate(start);
-            match deadline.is_none() {
-                true => self.fetch_round::<false>(row_ids, read, buffer, deadline),
-                false => self.fetch_round_timed(row_ids, read, buffer, deadline),
-            }
-        })
+        self.fetch_rows_needed_into(row_ids, (filter, None), buffer, deadline)
     }
 
     // =========================================================================

@@ -12,6 +12,8 @@ not (
   | test(=executor::expression::program::tests::binding_a_list_ten_times_longer_takes_about_ten_times_longer)
   | test(=statement_timeout_test::every_measured_shape_stops_near_its_timeout)
   | test(=close_wakes_cleanup_test::closing_a_database_does_not_wait_for_the_background_step)
+  | test(=index_get_sealed_test::windows::a_deadline_passing_while_a_side_file_is_read_ends_the_read_before_the_next)
+  | test(=index_get_sealed_test::windows::a_deadline_passing_while_a_bloom_filter_is_read_ends_the_read_before_the_next)
   | binary(=concurrency_history_test)
   | (binary(=seal_compaction) & test(/^volume_concurrency_test::/))
 )
@@ -30,5 +32,7 @@ test(=storage::mvcc::version_store::tests::test_unique_constraint_performance_bu
 | test(=executor::expression::program::tests::binding_a_list_ten_times_longer_takes_about_ten_times_longer)
 | test(=statement_timeout_test::every_measured_shape_stops_near_its_timeout)
 | test(=close_wakes_cleanup_test::closing_a_database_does_not_wait_for_the_background_step)
+| test(=index_get_sealed_test::windows::a_deadline_passing_while_a_side_file_is_read_ends_the_read_before_the_next)
+| test(=index_get_sealed_test::windows::a_deadline_passing_while_a_bloom_filter_is_read_ends_the_read_before_the_next)
 """
 threads-required = "num-test-threads"
