@@ -563,16 +563,16 @@ const TOP_K_WALK_BUDGET: usize = 65_536;
 /// of one row an index read finds and builds whole
 const TOP_K_WALK_ROWS_PER_READ: f64 = 8.0;
 
-/// Whether a walk that passed `walked` of `rows` and holds `held` of the
-/// `needed` rows it keeps is past its budget, with more left to walk than
-/// reading every row its WHERE passes costs: both judged by the share of
-/// rows passed that the WHERE kept
-fn walk_costs_more(held: usize, needed: usize, walked: usize, rows: usize) -> bool {
+/// Whether a walk that passed `walked` of `rows` sealed rows and found
+/// `found` of the `needed` its WHERE passes is past its budget, with more
+/// left to walk than reading every row its WHERE passes costs: both judged
+/// by the share of rows passed that the WHERE kept
+fn walk_costs_more(found: usize, needed: usize, walked: usize, rows: usize) -> bool {
     if walked < TOP_K_WALK_BUDGET {
         return false;
     }
-    let share = (held as f64 + 1.0) / walked as f64;
-    let walk = needed.saturating_sub(held) as f64 / share;
+    let share = (found as f64 + 1.0) / walked as f64;
+    let walk = needed.saturating_sub(found) as f64 / share;
     let read = share * rows as f64;
     walk > TOP_K_WALK_ROWS_PER_READ * read
 }
@@ -602,14 +602,6 @@ impl TopK {
             filling: Vec::with_capacity(k.saturating_add(1).min(4096)),
             worst: 0,
             heap: std::collections::BinaryHeap::new(),
-        }
-    }
-
-    /// The rows held
-    fn held(&self) -> usize {
-        match self.heap.is_empty() {
-            true => self.filling.len(),
-            false => self.heap.len(),
         }
     }
 
@@ -8306,7 +8298,7 @@ impl Table for SegmentedTable {
         let bounded = self.bounds_order(Some(col_idx));
 
         let mut by_index = false;
-        let walked = self.newest_across_seals(|generation| {
+        let answer = self.newest_across_seals(|generation| {
             by_index = false;
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::merged_read_began();
@@ -8350,9 +8342,11 @@ impl Table for SegmentedTable {
                 return Ok(Some(None));
             }
             // A WHERE that keeps few rows has the walk pass most of the table
-            // before it holds `needed`. When an equality reads another
-            // indexed column and the WHERE cannot fail, the statement's own
-            // read of that index answers once the walk costs more than it
+            // before it finds `needed` sealed rows, past which no row it
+            // reads can be kept. When an equality reads another indexed
+            // column and the WHERE cannot fail, the statement's own read of
+            // that index answers once the walk costs more than it. Both are
+            // judged over the sealed rows alone, the hot ones read either way
             let switchable = !walked_only
                 && where_expr.is_some_and(|w| !w.can_fail())
                 && comparisons.iter().any(|&(column, op, value)| {
@@ -8361,8 +8355,8 @@ impl Table for SegmentedTable {
                         && !eq_names(column, column_name)
                         && self.hot.has_index_on_column(column)
                 });
-            let mut rows_known = hot_rows.len();
-            let mut walked = 0usize;
+            let mut sealed_rows = 0usize;
+            let (mut walked, mut found) = (0usize, 0usize);
             let wanted = needed;
             let mut hot_skip: KeySet<i64> =
                 KeySet::with_capacity_and_hasher(hot_rows.len(), Default::default());
@@ -8395,7 +8389,7 @@ impl Table for SegmentedTable {
                 Vec::with_capacity(volumes.len());
             for (i, (_, cs)) in volumes.iter().enumerate() {
                 let vol = &cs.volume;
-                rows_known += vol.meta.row_count;
+                sealed_rows += vol.meta.row_count;
                 // Through the mapping, so a renamed column's bounds and stop
                 // key come from the column the schema means
                 let Some(vcol) = cs.mapping.volume_column(vol, &col_lower) else {
@@ -8487,7 +8481,7 @@ impl Table for SegmentedTable {
                              keep: &mut TopK,
                              (slot, vcol, sorted): (usize, usize, bool),
                              held: &[i64]|
-             -> Result<()> {
+             -> Result<usize> {
                 if let Some(worst) = keep.worst_key() {
                     if sorted {
                         scanner.set_stop_key(vcol, worst, ascending);
@@ -8495,7 +8489,9 @@ impl Table for SegmentedTable {
                         scanner.set_skip_key(vcol, worst, ascending);
                     }
                 }
+                let mut found = 0usize;
                 while scanner.next() {
+                    found += 1;
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::top_k_cold_row_built();
                     // Taken only when kept, so a passed row leaves its buffer
@@ -8531,7 +8527,7 @@ impl Table for SegmentedTable {
                 }
                 match scanner.err() {
                     Some(e) => Err(e.clone()),
-                    None => Ok(()),
+                    None => Ok(found),
                 }
             };
 
@@ -8646,10 +8642,12 @@ impl Table for SegmentedTable {
                     crate::test_failpoints::top_k_group_scanned();
                     let mut scanner =
                         open_scanner(vol, cs, &mapping, (start, end), None, walk_order)?;
-                    take_rows(&mut scanner, &mut keep, (slot, vcol, sorted), &held_here)?;
-                    if switchable && keep.held() < wanted {
+                    let passed =
+                        take_rows(&mut scanner, &mut keep, (slot, vcol, sorted), &held_here)?;
+                    if switchable && found < wanted {
+                        found += passed;
                         walked += end - start;
-                        if walk_costs_more(keep.held(), wanted, walked, rows_known) {
+                        if walk_costs_more(found, wanted, walked, sealed_rows) {
                             by_index = true;
                             return Ok(Some(None));
                         }
@@ -8677,7 +8675,7 @@ impl Table for SegmentedTable {
             Ok(Some(Some(rows)))
         })?;
         let (true, Some(where_expr)) = (by_index, where_expr) else {
-            return Ok(walked);
+            return Ok(answer);
         };
         let Some(plan) = self.index_plan(where_expr) else {
             return Ok(None);
