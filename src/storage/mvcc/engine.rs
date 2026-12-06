@@ -42,6 +42,7 @@ use crate::storage::mvcc::{
     TransactionEngineOperations, TransactionRegistry, TransactionVersionStore, TxnTableStore,
     VersionStore, INVALID_TRANSACTION_ID,
 };
+use crate::storage::traits::table::cold_holder_conflict;
 use crate::storage::traits::transaction::TableUse;
 use crate::storage::traits::{Engine, Index, NewIndex, Table, Transaction};
 use crate::storage::volume::manifest::Pending;
@@ -355,6 +356,7 @@ fn check_statement_keys(
     txn_id: i64,
     txn_store: &TxnTableStore,
     mgr: Option<&crate::storage::volume::manifest::SegmentManager>,
+    registry: &TransactionRegistry,
 ) -> Result<()> {
     // Read before the layout: a column change after it fails the volume read
     let generation = mgr.map(|mgr| mgr.schema_generation());
@@ -430,9 +432,23 @@ fn check_statement_keys(
                 })
                 .collect();
             let found: SmallVec<[&Value; 4]> = coerced.iter().collect();
-            let holder = mgr.find_row_id_by_values_in(&snapshot, &columns, &found, &defaults)?;
+            let holder =
+                mgr.find_key_holder_in(&snapshot, &columns, &found, &defaults, &|seq| {
+                    registry.committing_at(seq as i64).is_some()
+                })?;
             if let Some(holder) = holder.filter(|&holder| holder != *row_id) {
-                sealed.push((position, holder));
+                // A row a commit not yet visible deleted holds the key until
+                // it is: its writer is the key's holder
+                match snapshot.tombstones.get(&holder) {
+                    Some(&seq) => match registry.committing_at(seq as i64) {
+                        Some(writer) => {
+                            return Err(cold_holder_conflict(&mgr.table_name(), holder, writer));
+                        }
+                        // Visible since: the key is free
+                        None => continue,
+                    },
+                    None => sealed.push((position, holder)),
+                }
             }
         }
         Ok(())
@@ -11892,12 +11908,26 @@ impl EngineOperations {
                 continue;
             }
             let values: smallvec::SmallVec<[&crate::core::Value; 4]> = coerced.iter().collect();
-            let found = mgr.find_row_id_by_values_in(snapshot, col_indices, &values, defaults)?;
+            let found =
+                mgr.find_key_holder_in(snapshot, col_indices, &values, defaults, &|seq| {
+                    self.registry.committing_at(seq as i64).is_some()
+                })?;
             drop(values);
             if let Some(cold_rid) = found
                 && (!check.update || cold_rid != check.row_id)
                 && !mgr.is_pending_tombstone(Pending::of(txn_id), cold_rid)
             {
+                // A row a commit not yet visible deleted holds the key until
+                // it is: its writer is the key's holder
+                if let Some(&seq) = snapshot.tombstones.get(&cold_rid) {
+                    match self.registry.committing_at(seq as i64) {
+                        Some(writer) => {
+                            return Err(cold_holder_conflict(&mgr.table_name(), cold_rid, writer));
+                        }
+                        // Visible since: the key is free
+                        None => continue,
+                    }
+                }
                 return Err(crate::core::Error::UniqueConstraint {
                     index: unique_index_name(version_store, col_indices)
                         .unwrap_or_else(|| col_names.join("_")),
@@ -12940,7 +12970,7 @@ impl TransactionEngineOperations for EngineOperations {
         drop(cache);
         for (name, txn_store) in &touched {
             let mgr = self.segment_managers.read().get(name.as_str()).cloned();
-            check_statement_keys(txn_id, txn_store, mgr.as_deref())?;
+            check_statement_keys(txn_id, txn_store, mgr.as_deref(), &self.registry)?;
         }
         Ok(())
     }

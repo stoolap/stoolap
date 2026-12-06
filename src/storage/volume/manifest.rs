@@ -2532,6 +2532,20 @@ impl SegmentManager {
         values: &[&Value],
         column_defaults: &[Value],
     ) -> crate::core::Result<Option<i64>> {
+        self.find_key_holder_in(snap, col_indices, values, column_defaults, &|_| false)
+    }
+
+    /// [`Self::find_row_id_by_values_in`], a row whose tombstone's commit
+    /// sequence `held` accepts found as if it had none: its commit is not
+    /// yet visible, and the row still holds its key
+    pub fn find_key_holder_in(
+        &self,
+        snap: &StatementSnapshot,
+        col_indices: &[usize],
+        values: &[&Value],
+        column_defaults: &[Value],
+        held: &dyn Fn(u64) -> bool,
+    ) -> crate::core::Result<Option<i64>> {
         self.find_row_id_by_values_impl(
             &snap.seg_ids_newest_first,
             &snap.segs,
@@ -2540,6 +2554,7 @@ impl SegmentManager {
             values,
             column_defaults,
             Some(snap as &dyn CapturedVolumes),
+            held,
         )
     }
 
@@ -2958,6 +2973,28 @@ impl SegmentManager {
         values: &[&Value],
         column_defaults: &[Value],
     ) -> crate::core::Result<Option<i64>> {
+        self.find_key_holder_with_snapshot(
+            snapshot,
+            loads,
+            col_indices,
+            values,
+            column_defaults,
+            &|_| false,
+        )
+    }
+
+    /// [`Self::find_row_id_by_values_with_snapshot`], a row whose
+    /// tombstone's commit sequence `held` accepts found as if it had none:
+    /// its commit is not yet visible, and the row still holds its key
+    pub fn find_key_holder_with_snapshot(
+        &self,
+        snapshot: &ColdSnapshot,
+        loads: Option<&ColdLoads>,
+        col_indices: &[usize],
+        values: &[&Value],
+        column_defaults: &[Value],
+        held: &dyn Fn(u64) -> bool,
+    ) -> crate::core::Result<Option<i64>> {
         self.find_row_id_by_values_impl(
             &snapshot.seg_ids,
             &snapshot.segs,
@@ -2966,6 +3003,7 @@ impl SegmentManager {
             values,
             column_defaults,
             loads.map(|loads| loads as &dyn CapturedVolumes),
+            held,
         )
     }
 
@@ -2981,7 +3019,10 @@ impl SegmentManager {
         values: &[&Value],
         column_defaults: &[Value],
         stmt: Option<&dyn CapturedVolumes>,
+        held: &dyn Fn(u64) -> bool,
     ) -> crate::core::Result<Option<i64>> {
+        // A tombstone frees its row's key once its commit is visible
+        let deleted = |rid: i64| ts.get(&rid).is_some_and(|&seq| !held(seq));
         if col_indices.is_empty() || col_indices.len() != values.len() {
             return Ok(None);
         }
@@ -3092,7 +3133,7 @@ impl SegmentManager {
                 // Common path: no schema evolution, pass values directly (zero alloc)
                 vol.unique_lookup_all(&vol_col_indices, values, |row_idx| {
                     let rid = row_ids.at(row_idx as usize);
-                    if cold.is_dead(row_idx as usize) || ts.contains_key(&rid) {
+                    if cold.is_dead(row_idx as usize) || deleted(rid) {
                         false
                     } else if seen.insert(rid) {
                         vol_result = Some(rid);
@@ -3112,7 +3153,7 @@ impl SegmentManager {
                     .map(|(i, &vi)| (i, vi))
                     .collect();
                 for (i, rid) in row_ids.iter().enumerate() {
-                    if cold.is_dead(i) || ts.contains_key(&rid) || !seen.insert(rid) {
+                    if cold.is_dead(i) || deleted(rid) || !seen.insert(rid) {
                         continue;
                     }
                     let mut matches = true;

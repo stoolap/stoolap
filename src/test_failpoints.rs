@@ -3093,6 +3093,8 @@ thread_local! {
     static REMOVAL_HISTORY_READS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     static REMOVAL_HISTORY_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_INDEX_REMOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COMMIT_INDEX_ADDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static RESTORE_ADD_REFUSED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next index probe under a view has the
@@ -3113,6 +3115,28 @@ pub fn after_commit_index_removed(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn commit_index_removed() {
     run_hook(&COMMIT_INDEX_REMOVED_HOOK);
+}
+
+/// Run once on this thread when its next single-row commit has added an
+/// inserted row's key to an index other than the primary key and has not
+/// yet checked it
+pub fn after_commit_index_added(hook: impl FnOnce() + 'static) {
+    COMMIT_INDEX_ADDED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn commit_index_added() {
+    run_hook(&COMMIT_INDEX_ADDED_HOOK);
+}
+
+/// Run once on this thread when a failed commit's next put-back of a key
+/// it published as removed is refused by another commit's entry, before it
+/// waits for that entry to go
+pub fn after_restore_add_refused(hook: impl FnOnce() + 'static) {
+    RESTORE_ADD_REFUSED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn restore_add_refused() {
+    run_hook(&RESTORE_ADD_REFUSED_HOOK);
 }
 
 pub(crate) fn removal_history_read(outcome: usize) {
