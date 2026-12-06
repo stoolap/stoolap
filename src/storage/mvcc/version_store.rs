@@ -2184,8 +2184,11 @@ impl Removals {
                 match keys {
                     RemovedKeys::Row(_, key) => place(0, key),
                     RemovedKeys::Batch(batch, unheld) => {
+                        // The runs are in order: one walk passes them
+                        let mut runs = unheld.iter().peekable();
                         for (position, (_, key)) in batch.iter().enumerate() {
-                            if is_held(unheld, position) {
+                            while runs.next_if(|run| run.end <= position).is_some() {}
+                            if !runs.peek().is_some_and(|run| run.contains(&position)) {
                                 place(position, key);
                             }
                         }
@@ -11180,7 +11183,14 @@ impl TransactionVersionStore {
                             .iter()
                             .map(|(row_id, values)| (*row_id, values.as_slice()))
                             .collect();
-                        let _ = indexes[rollback_idx].0.remove_batch_slice(&rollback_batch);
+                        let index = &indexes[rollback_idx].0;
+                        // A batch an index refused part way may lack some
+                        // entries: each of the others still goes
+                        if index.remove_batch_slice(&rollback_batch).is_err() {
+                            for &(row_id, values) in &rollback_batch {
+                                let _ = index.remove(values, row_id, row_id);
+                            }
+                        }
                     }
 
                     // 2. Re-add removals we made to earlier indexes
@@ -11449,6 +11459,9 @@ impl TransactionVersionStore {
                 }
                 old
             }
+            // A hot index held no key of a row with no version before this
+            // transaction: one it wrote, or a volume's
+            (None, true) if !(sealed && kept_sealed) => return None,
             (old, true) => old.unwrap_or(new_row),
             (None, false) => return None,
         };
@@ -12149,8 +12162,9 @@ mod tests {
     }
 
     /// A unique index of its own kind that adds a batch one entry at a time,
-    /// as the trait's default does, and fails its second add
-    struct RefusingIndex(crate::storage::index::BTreeIndex, AtomicUsize);
+    /// in order or, with `.2`, from its end, fails its second add, and
+    /// refuses to remove an entry it does not hold
+    struct RefusingIndex(crate::storage::index::BTreeIndex, AtomicUsize, bool);
 
     impl Index for RefusingIndex {
         fn name(&self) -> &str {
@@ -12162,7 +12176,18 @@ mod tests {
             }
             self.0.add(values, row_id, ref_id)
         }
+        fn add_batch_slice(&self, entries: &[(i64, &[Value])]) -> Result<(), Error> {
+            let mut add = |&(row_id, values): &(i64, &[Value])| self.add(values, row_id, row_id);
+            if self.2 {
+                entries.iter().rev().try_for_each(&mut add)
+            } else {
+                entries.iter().try_for_each(&mut add)
+            }
+        }
         fn remove(&self, values: &[Value], row_id: i64, ref_id: i64) -> Result<(), Error> {
+            if !self.0.get_row_ids_equal(values).contains(&row_id) {
+                return Err(Error::internal("not held"));
+            }
             self.0.remove(values, row_id, ref_id)
         }
         fn column_ids(&self) -> &[i32] {
@@ -12213,38 +12238,44 @@ mod tests {
     fn a_batch_an_index_refuses_part_way_leaves_none_of_its_entries() {
         use crate::core::DataType;
 
-        let schema = crate::core::SchemaBuilder::new("refused")
-            .column("id", DataType::Integer, false, true)
-            .column("v", DataType::Integer, true, false)
-            .build();
-        let store = Arc::new(VersionStore::with_visibility_checker(
-            "refused".to_string(),
-            schema,
-            Arc::new(ReadCommittedChecker),
-        ));
-        let index = Arc::new(RefusingIndex(
-            crate::storage::index::BTreeIndex::new(
-                "v_refusing".to_string(),
+        for from_end in [false, true] {
+            let schema = crate::core::SchemaBuilder::new("refused")
+                .column("id", DataType::Integer, false, true)
+                .column("v", DataType::Integer, true, false)
+                .build();
+            let store = Arc::new(VersionStore::with_visibility_checker(
                 "refused".to_string(),
-                1,
-                "v".to_string(),
-                DataType::Integer,
-                true,
-            ),
-            AtomicUsize::new(0),
-        ));
-        store.add_index(
-            "v_refusing".to_string(),
-            Arc::clone(&index) as Arc<dyn Index>,
-        );
-        let mut txn = TransactionVersionStore::new(Arc::clone(&store), 1);
-        for (id, v) in [(1i64, 10i64), (2, 20)] {
-            txn.put(id, Row::from(vec![Value::from(id), Value::from(v)]), false)
-                .unwrap();
-        }
-        assert!(txn.commit().is_err());
-        for v in [10i64, 20] {
-            assert!(index.find(&[Value::from(v)]).unwrap().is_empty(), "{v}");
+                schema,
+                Arc::new(ReadCommittedChecker),
+            ));
+            let index = Arc::new(RefusingIndex(
+                crate::storage::index::BTreeIndex::new(
+                    "v_refusing".to_string(),
+                    "refused".to_string(),
+                    1,
+                    "v".to_string(),
+                    DataType::Integer,
+                    true,
+                ),
+                AtomicUsize::new(0),
+                from_end,
+            ));
+            store.add_index(
+                "v_refusing".to_string(),
+                Arc::clone(&index) as Arc<dyn Index>,
+            );
+            let mut txn = TransactionVersionStore::new(Arc::clone(&store), 1);
+            for (id, v) in [(1i64, 10i64), (2, 20)] {
+                txn.put(id, Row::from(vec![Value::from(id), Value::from(v)]), false)
+                    .unwrap();
+            }
+            assert!(txn.commit().is_err());
+            for v in [10i64, 20] {
+                assert!(
+                    index.find(&[Value::from(v)]).unwrap().is_empty(),
+                    "from the end: {from_end}, {v}"
+                );
+            }
         }
     }
 

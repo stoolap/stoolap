@@ -484,10 +484,19 @@ fn a_check_straddling_a_failing_commits_put_back_reads_the_index_again() {
                 // The writer finds 70 out of the index and stops before it
                 // reads the removals
                 *written.borrow_mut() = Some(std::thread::spawn(move || {
-                    stoolap::test_failpoints::after_unique_index_found(move || {
+                    let stop = move || {
                         found.send(()).unwrap();
                         wait_go.recv().unwrap();
-                    });
+                    };
+                    // On its own the statement looks the primary key up
+                    // first: the stop is at `q_u`
+                    if in_transaction {
+                        stoolap::test_failpoints::after_unique_index_found(stop);
+                    } else {
+                        stoolap::test_failpoints::after_unique_index_found(move || {
+                            stoolap::test_failpoints::after_unique_index_found(stop)
+                        });
+                    }
                     let sql = "INSERT INTO q VALUES (4, 70)";
                     if in_transaction {
                         let mut tx = other.begin().unwrap();
@@ -509,6 +518,47 @@ fn a_check_straddling_a_failing_commits_put_back_reads_the_index_again() {
             "in a transaction: {in_transaction}: {wrote:?}"
         );
     }
+}
+
+/// A commit whose only row it inserted and deleted again gives up no key:
+/// another row takes it while that commit runs
+#[test]
+fn a_row_a_commit_inserted_and_deleted_holds_no_key_while_it_runs() {
+    let _guard = FailpointGuard::new();
+    let db = table("memory://unique_pending_never_held");
+    let mut tx = db.begin().unwrap();
+    tx.execute("INSERT INTO q VALUES (5, 70)", ()).unwrap();
+    tx.execute("DELETE FROM q WHERE id = 5", ()).unwrap();
+    let tried: Rc<RefCell<Option<Result<(), Error>>>> = Default::default();
+    let (sent, inserted) = std::sync::mpsc::channel();
+    {
+        let (tried, other) = (Rc::clone(&tried), db.clone());
+        stoolap::test_failpoints::after_indexes_published(move || {
+            std::thread::spawn(move || {
+                sent.send(other.execute("INSERT INTO q VALUES (6, 70)", ()).map(drop))
+            });
+            // A writer that waits for this commit, as for a row's holder,
+            // has no answer while it runs
+            let answer = inserted.recv_timeout(std::time::Duration::from_secs(5));
+            *tried.borrow_mut() = answer.ok();
+        });
+    }
+    tx.commit().unwrap();
+    let tried = tried.borrow_mut().take();
+    assert!(matches!(tried, Some(Ok(()))), "{tried:?}");
+    let ids = |sql: &str| -> Vec<i64> {
+        db.query(sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        (
+            ids("SELECT id FROM q WHERE u = 70 ORDER BY id"),
+            ids("SELECT id FROM q WHERE u + 0 = 70 ORDER BY id"),
+        ),
+        (vec![6], vec![6])
+    );
 }
 
 /// A key the commit gives up and takes again for another row moves with

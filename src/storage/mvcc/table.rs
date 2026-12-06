@@ -2262,17 +2262,26 @@ impl MVCCTable {
             if values.iter().any(|v| v.is_null()) {
                 continue;
             }
-            let mut entries = index.find(&values)?;
-            #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::unique_index_found();
-            // A commit not yet visible took the key out: its row holds it
-            if let Some(row_id) = self.version_store.removed_key_holder(&**index, &values, 0) {
-                entries.push(crate::core::IndexEntry {
-                    row_id,
-                    ref_id: row_id,
-                });
-            }
-            if let Some(row_id) = taken(&entries, column_ids, &values) {
+            // A failed commit that ends its removals between the two reads
+            // has put the key back: read again
+            let holder = loop {
+                let ended = self.version_store.removals_ended();
+                let mut entries = index.find(&values)?;
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::unique_index_found();
+                // A commit not yet visible took the key out: its row holds it
+                if let Some(row_id) = self.version_store.removed_key_holder(&**index, &values, 0) {
+                    entries.push(crate::core::IndexEntry {
+                        row_id,
+                        ref_id: row_id,
+                    });
+                }
+                let holder = taken(&entries, column_ids, &values);
+                if holder.is_some() || self.version_store.removals_ended() == ended {
+                    break holder;
+                }
+            };
+            if let Some(row_id) = holder {
                 let key = Some((&**index, values.as_slice()));
                 if let Some(conflict) = self.local_store()?.read().open_holder(row_id, key) {
                     return Err(conflict);
