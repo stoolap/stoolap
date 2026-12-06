@@ -358,6 +358,68 @@ fn a_key_taken_while_free_is_refused_at_commit_while_another_commit_takes_it_out
     );
 }
 
+/// A commit that added a key while a failing commit took it out, and checks
+/// it only after that commit put the key back, is refused by its row: one
+/// row's undo and a batch's
+#[test]
+fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
+    let _guard = FailpointGuard::new();
+    for (case, giving_up) in ["DELETE FROM q WHERE id = 3", "DELETE FROM q"]
+        .into_iter()
+        .enumerate()
+    {
+        let db = table(&format!("memory://unique_pending_put_back_{case}"));
+        failing_table(&db);
+        let mut taker = db.begin().unwrap();
+        taker.execute("INSERT INTO q VALUES (2, 70)", ()).unwrap();
+        db.execute("UPDATE q SET u = 70 WHERE id = 3", ()).unwrap();
+        let mut tx = db.begin().unwrap();
+        tx.execute(giving_up, ()).unwrap();
+        tx.execute("INSERT INTO r VALUES (1, 5)", ()).unwrap();
+        db.execute("INSERT INTO r VALUES (2, 5)", ()).unwrap();
+        let (added, wait_added) = std::sync::mpsc::channel();
+        let (go, wait_go) = std::sync::mpsc::channel::<()>();
+        let committed = Rc::new(RefCell::new(None));
+        {
+            let committed = Rc::clone(&committed);
+            stoolap::test_failpoints::after_indexes_published(move || {
+                // The taker adds 70 while row 3 has it out, and checks it
+                // once the failing commit has put it back and ended its
+                // removals
+                *committed.borrow_mut() = Some(std::thread::spawn(move || {
+                    stoolap::test_failpoints::after_commit_index_added(move || {
+                        added.send(()).unwrap();
+                        wait_go.recv().unwrap();
+                    });
+                    taker.commit()
+                }));
+                wait_added.recv().unwrap();
+            });
+        }
+        assert!(tx.commit().is_err(), "{giving_up}");
+        go.send(()).unwrap();
+        let taken = committed.borrow_mut().take().unwrap().join().unwrap();
+        assert!(
+            matches!(taken, Err(Error::UniqueConstraint { row_id: 3, .. })),
+            "{giving_up}: {taken:?}"
+        );
+        let ids = |sql: &str| -> Vec<i64> {
+            db.query(sql, ())
+                .unwrap()
+                .map(|row| row.unwrap().get::<i64>(0).unwrap())
+                .collect()
+        };
+        assert_eq!(
+            (
+                ids("SELECT id FROM q WHERE u = 70 ORDER BY id"),
+                ids("SELECT id FROM q WHERE u + 0 = 70 ORDER BY id"),
+            ),
+            (vec![3], vec![3]),
+            "{giving_up}"
+        );
+    }
+}
+
 /// A key the commit gives up and takes again for another row moves with
 /// the commit
 #[test]

@@ -3093,6 +3093,7 @@ thread_local! {
     static REMOVAL_HISTORY_READS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     static REMOVAL_HISTORY_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_INDEX_REMOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COMMIT_INDEX_ADDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next index probe under a view has the
@@ -3113,6 +3114,17 @@ pub fn after_commit_index_removed(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn commit_index_removed() {
     run_hook(&COMMIT_INDEX_REMOVED_HOOK);
+}
+
+/// Run once on this thread when its next single-row commit has added an
+/// inserted row's key to an index other than the primary key and has not
+/// yet checked it
+pub fn after_commit_index_added(hook: impl FnOnce() + 'static) {
+    COMMIT_INDEX_ADDED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn commit_index_added() {
+    run_hook(&COMMIT_INDEX_ADDED_HOOK);
 }
 
 pub(crate) fn removal_history_read(outcome: usize) {
