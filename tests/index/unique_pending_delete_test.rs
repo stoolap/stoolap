@@ -367,25 +367,15 @@ fn a_key_taken_while_free_is_refused_at_commit_while_another_commit_takes_it_out
     );
 }
 
-/// Where the failing commit's thread lets the stopped taker check its key:
-/// after the commit, or at a stop of the commit's undo
-type Resume = Option<fn(Box<dyn FnOnce()>)>;
-
-/// A commit that added a key while a failing commit took it out is refused
-/// by its row, whether it checks the key after that commit put the key back
-/// and ended its removals, while those end, or after the put-back was first
-/// refused by the taker's entry: one row's undo and a batch's
+/// A commit that added a key while a failing commit took it out, stopped
+/// before its check, holds up that commit's put-back of the key until the
+/// check refuses it and takes its entry out: the row gets the key back,
+/// after one row's undo and after a batch's
 #[test]
 fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
     let _guard = FailpointGuard::new();
-    let resumes: [Resume; 3] = [
-        None,
-        Some(stoolap::test_failpoints::while_removals_end),
-        Some(stoolap::test_failpoints::after_restore_add_refused),
-    ];
-    let giving_up = ["DELETE FROM q WHERE id = 3", "DELETE FROM q"];
-    for (case, (resume, giving_up)) in (resumes.iter())
-        .flat_map(|resume| giving_up.iter().map(move |sql| (*resume, *sql)))
+    for (case, giving_up) in ["DELETE FROM q WHERE id = 3", "DELETE FROM q"]
+        .into_iter()
         .enumerate()
     {
         let db = table(&format!("memory://unique_pending_put_back_{case}"));
@@ -414,26 +404,21 @@ fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
                 wait_added.recv().unwrap();
             });
         }
+        // The put-back, refused by the taker's entry, lets the taker check
         let taken = Rc::new(RefCell::new(None));
-        let check = {
+        {
             let (committed, taken) = (Rc::clone(&committed), Rc::clone(&taken));
-            move || {
+            stoolap::test_failpoints::after_restore_add_refused(move || {
                 go.send(()).unwrap();
                 let handle = committed.borrow_mut().take().unwrap();
                 *taken.borrow_mut() = Some(handle.join().unwrap());
-            }
-        };
-        if let Some(at) = resume {
-            at(Box::new(check));
-            assert!(tx.commit().is_err(), "{giving_up}");
-        } else {
-            assert!(tx.commit().is_err(), "{giving_up}");
-            check();
+            });
         }
+        assert!(tx.commit().is_err(), "{giving_up}");
         let taken = taken.borrow_mut().take();
         assert!(
             matches!(taken, Some(Err(Error::UniqueConstraint { row_id: 3, .. }))),
-            "{case} {giving_up}: {taken:?}"
+            "{giving_up}: {taken:?}"
         );
         let ids = |sql: &str| -> Vec<i64> {
             db.query(sql, ())
@@ -447,6 +432,17 @@ fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
                 ids("SELECT id FROM q WHERE u + 0 = 70 ORDER BY id"),
             ),
             (vec![3], vec![3]),
+            "{giving_up}"
+        );
+        // The index and the rows agree on 70 once row 3 lets it go
+        db.execute("DELETE FROM q WHERE id = 3", ()).unwrap();
+        db.execute("INSERT INTO q VALUES (4, 70)", ()).unwrap();
+        assert_eq!(
+            (
+                ids("SELECT id FROM q WHERE u = 70 ORDER BY id"),
+                ids("SELECT id FROM q WHERE u + 0 = 70 ORDER BY id"),
+            ),
+            (vec![4], vec![4]),
             "{giving_up}"
         );
     }
