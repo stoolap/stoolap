@@ -1932,8 +1932,8 @@ impl PublishHold {
         }
     }
 
-    /// The commit is visible: nothing of it will be taken back, so the
-    /// unique keys its rows gave up and what each store kept for the undo go
+    /// The commit is visible: nothing of it will be taken back, so what
+    /// each store kept for the undo goes
     pub fn release_publication(&self) {
         for store in &self.stores {
             store.read().release_applied();
@@ -1941,18 +1941,9 @@ impl PublishHold {
     }
 }
 
-/// One index call a single-row commit has made: index position, what it
-/// did, and the key it was made with
-type CompletedIndexOp = (usize, IndexOp, SmallVec<[Value; 2]>);
-
-/// What a single-row commit did with a key of an index
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IndexOp {
-    Added,
-    Removed,
-    /// Left in a unique index until the commit is decided
-    Kept,
-}
+/// One index call a single-row commit has made: index position, whether it
+/// was an add, and the key it was made with
+type CompletedIndexOp = (usize, bool, SmallVec<[Value; 2]>);
 
 /// The index entries a commit added and removed for one index, kept until
 /// the commit is visible or undone. The single-row form carries the key
@@ -1964,44 +1955,28 @@ enum IndexUndo {
         values: SmallVec<[Value; 2]>,
         is_add: bool,
     },
-    /// A unique key the row gives up, left in the index until the commit
-    /// is decided: its marker written, the key goes; undone, it stays
-    Kept {
-        index: Arc<dyn Index>,
-        row_id: i64,
-        values: SmallVec<[Value; 2]>,
-    },
     Batch {
         index: Arc<dyn Index>,
         added: Vec<(i64, Vec<Value>)>,
         removed: Option<RemoveList>,
-        /// The places in `removed` the commit took nothing out at, as runs
-        /// in order: keys the index never held, and, marked, unique keys
-        /// left in it until the commit is decided, as [`IndexUndo::Kept`]
-        /// leaves one. The undo puts back only what the commit took out
-        unheld: UntakenRuns,
+        /// The places in `removed` of keys the index never held, as runs:
+        /// the undo puts back only what the commit took out
+        unheld: Vec<std::ops::Range<usize>>,
     },
 }
 
-/// Runs of places in a remove list, each marked when its keys are kept
-type UntakenRuns = Vec<(std::ops::Range<usize>, bool)>;
-
-/// The removals in `list` but the places of the runs in `untaken` that
-/// `skips` says of their mark, runs in order
+/// The removals in `list` but the places in `unheld`, runs in order
 fn held_removals<'a>(
     list: &'a [(i64, Vec<Value>)],
-    untaken: &[(std::ops::Range<usize>, bool)],
-    skips: impl Fn(bool) -> bool,
+    unheld: &[std::ops::Range<usize>],
 ) -> Vec<(i64, &'a [Value])> {
-    let skipped = || {
-        (untaken.iter())
-            .filter(|(_, kept)| skips(*kept))
-            .map(|(run, _)| run.clone())
-    };
-    let skipped_len: usize = skipped().map(|run| run.len()).sum();
-    let mut held = Vec::with_capacity(list.len() - skipped_len);
+    let unheld_len: usize = unheld.iter().map(|run| run.len()).sum();
+    let mut held = Vec::with_capacity(list.len() - unheld_len);
     let mut from = 0;
-    for run in skipped().chain(std::iter::once(list.len()..list.len())) {
+    for run in unheld
+        .iter()
+        .chain(std::iter::once(&(list.len()..list.len())))
+    {
         held.extend(
             (list[from..run.start].iter()).map(|(row_id, values)| (*row_id, values.as_slice())),
         );
@@ -2020,16 +1995,7 @@ fn undo_index_entries(undo: &[IndexUndo]) {
                 values,
                 is_add: true,
             } => {
-                // The key the row kept goes back in with the new one out,
-                // in one change: a multi-column index's prefix keeps the row
-                match kept_key(undo, index, *row_id) {
-                    Some(kept) => {
-                        let _ = index.replace_batch_slice(&[(*row_id, values)], &[(*row_id, kept)]);
-                    }
-                    None => {
-                        let _ = index.remove(values, *row_id, *row_id);
-                    }
-                }
+                let _ = index.remove(values, *row_id, *row_id);
             }
             IndexUndo::Row {
                 index,
@@ -2039,126 +2005,28 @@ fn undo_index_entries(undo: &[IndexUndo]) {
             } => {
                 let _ = index.add(values, *row_id, *row_id);
             }
-            IndexUndo::Kept { .. } => {}
             IndexUndo::Batch {
                 index,
                 added,
                 removed,
                 unheld,
             } => {
-                let added: Vec<(i64, &[Value])> = added
-                    .iter()
-                    .map(|(row_id, values)| (*row_id, values.as_slice()))
-                    .collect();
-                // What the commit took out and the keys it kept go back in
-                // as its keys come out, in one change: a key passed from
-                // one row to another passes back with no gap
-                let back = removed
-                    .as_ref()
-                    .map(|removed| held_removals(removed, unheld, |kept| !kept))
-                    .unwrap_or_default();
-                if !added.is_empty() || !back.is_empty() {
-                    let _ = index.replace_batch_slice(&added, &back);
-                }
-            }
-        }
-    }
-}
-
-/// The key a single-row commit kept in `index` for `row_id`
-fn kept_key<'a>(undo: &'a [IndexUndo], index: &Arc<dyn Index>, row_id: i64) -> Option<&'a [Value]> {
-    undo.iter().find_map(|entry| match entry {
-        IndexUndo::Kept {
-            index: kept_in,
-            row_id: kept_for,
-            values,
-        } if *kept_for == row_id && Arc::ptr_eq(kept_in, index) => Some(values.as_slice()),
-        _ => None,
-    })
-}
-
-/// The key a single-row commit added to `index` for `row_id`
-fn added_key<'a>(
-    undo: &'a [IndexUndo],
-    index: &Arc<dyn Index>,
-    row_id: i64,
-) -> Option<&'a [Value]> {
-    undo.iter().find_map(|entry| match entry {
-        IndexUndo::Row {
-            index: added_to,
-            row_id: added_for,
-            values,
-            is_add: true,
-        } if *added_for == row_id && Arc::ptr_eq(added_to, index) => Some(values.as_slice()),
-        _ => None,
-    })
-}
-
-/// Takes out of their indexes the unique keys a commit left there until
-/// it was decided. A multi-column index takes each row's new key in again
-/// in the same change, so a prefix the old and new keys share keeps it
-fn settle_kept_entries(undo: &[IndexUndo]) {
-    for entry in undo {
-        match entry {
-            IndexUndo::Kept {
-                index,
-                row_id,
-                values,
-            } => {
-                let current = (index.column_ids().len() > 1)
-                    .then(|| added_key(undo, index, *row_id))
-                    .flatten();
-                match current {
-                    Some(current) => {
-                        let _ =
-                            index.replace_batch_slice(&[(*row_id, values)], &[(*row_id, current)]);
-                    }
-                    None => {
-                        let _ = index.remove(values, *row_id, *row_id);
-                    }
-                }
-            }
-            IndexUndo::Batch {
-                index,
-                added,
-                removed: Some(removed),
-                unheld,
-            } if unheld.iter().any(|&(_, kept)| kept) => {
-                let kept_runs = || unheld.iter().filter(|&&(_, kept)| kept);
-                let mut gone: Vec<(i64, &[Value])> =
-                    Vec::with_capacity(kept_runs().map(|(run, _)| run.len()).sum());
-                for (run, _) in kept_runs() {
-                    gone.extend(
-                        (removed[run.clone()].iter())
-                            .map(|(row_id, values)| (*row_id, values.as_slice())),
-                    );
-                }
-                if index.column_ids().len() > 1 && !added.is_empty() {
-                    let rows: crate::common::I64Set =
-                        gone.iter().map(|&(row_id, _)| row_id).collect();
-                    let current: Vec<(i64, &[Value])> = (added.iter())
-                        .filter(|(row_id, _)| rows.contains(*row_id))
+                if !added.is_empty() {
+                    let batch: Vec<(i64, &[Value])> = added
+                        .iter()
                         .map(|(row_id, values)| (*row_id, values.as_slice()))
                         .collect();
-                    let _ = index.replace_batch_slice(&gone, &current);
-                } else {
-                    let _ = index.remove_batch_slice(&gone);
+                    let _ = index.remove_batch_slice(&batch);
+                }
+                if let Some(removed) = removed.as_ref() {
+                    let batch = held_removals(removed, unheld);
+                    if !batch.is_empty() {
+                        let _ = index.add_batch_slice(&batch);
+                    }
                 }
             }
-            _ => {}
         }
     }
-}
-
-/// Whether a commit leaves the keys its rows give up in `index` until it
-/// is decided: a unique index's beside the primary key, so another
-/// transaction meets the deleting commit as the key's holder meanwhile
-fn keeps_given_up_keys(index: &dyn Index) -> bool {
-    index.is_unique()
-        && !matches!(
-            index.index_type(),
-            crate::core::IndexType::PrimaryKey | crate::core::IndexType::Hnsw
-        )
 }
 
 /// What a store dropped before its transaction ended had published: the
@@ -2221,6 +2089,21 @@ pub struct Removals {
     entries: usize,
     bytes: usize,
     lists: SmallVec<[(u64, RemovedKeys); 2]>,
+    /// The places of the keys by their index and hash, built by the first
+    /// unique check that looks a key up in a record past `HASHED_REMOVALS`
+    by_key: std::sync::OnceLock<RemovalsByKey>,
+}
+
+/// Each removed key's place, its list and its position there, by the
+/// key's index and the key's hash
+type RemovalsByKey = ahash::AHashMap<(u64, u64), SmallVec<[(u32, u32); 1]>>;
+
+/// Removals past which a key check hashes the record once, not scan it
+const HASHED_REMOVALS: usize = 64;
+
+/// The hash a removed key is found by in `RemovalsByKey`
+fn removed_key_hash(key: &[Value]) -> u64 {
+    ahash::RandomState::with_seeds(1, 2, 3, 4).hash_one(key)
 }
 
 enum RemovedKeys {
@@ -2260,7 +2143,50 @@ impl Removals {
             entries: 0,
             bytes: std::mem::size_of::<Self>(),
             lists: SmallVec::new(),
+            by_key: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The row the commit took `key` of the index `identity` from, if it did
+    fn row_of_key(&self, identity: u64, key: &[Value]) -> Option<i64> {
+        let at = |list: usize, position: usize| -> (i64, &[Value]) {
+            match &self.lists[list].1 {
+                RemovedKeys::Row(row_id, key) => (*row_id, key),
+                RemovedKeys::Batch(batch) => (batch[position].0, &batch[position].1),
+            }
+        };
+        if self.entries <= HASHED_REMOVALS {
+            let mut found = None;
+            self.each_matching(identity, &|removed| removed == key, &mut |row_id| {
+                found.get_or_insert(row_id);
+            });
+            return found;
+        }
+        let by_key = self.by_key.get_or_init(|| {
+            let mut by_key = RemovalsByKey::default();
+            for (list, (identity, keys)) in self.lists.iter().enumerate() {
+                let mut place = |position: usize, key: &[Value]| {
+                    (by_key
+                        .entry((*identity, removed_key_hash(key)))
+                        .or_default())
+                    .push((list as u32, position as u32));
+                };
+                match keys {
+                    RemovedKeys::Row(_, key) => place(0, key),
+                    RemovedKeys::Batch(batch) => {
+                        for (position, (_, key)) in batch.iter().enumerate() {
+                            place(position, key);
+                        }
+                    }
+                }
+            }
+            by_key
+        });
+        let places = by_key.get(&(identity, removed_key_hash(key)))?;
+        places.iter().find_map(|&(list, position)| {
+            let (row_id, removed) = at(list as usize, position as usize);
+            (removed == key).then_some(row_id)
+        })
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -2437,10 +2363,6 @@ pub struct VersionStore {
     upsert_mutex: Arc<parking_lot::Mutex<()>>,
     /// Commits between their index updates and their versions being visible
     publishing: AtomicUsize,
-    /// Commits holding in a unique index keys their rows gave up, from their
-    /// index updates until the keys are out: the indexes then hold keys no
-    /// view sees, and no read answers from them alone
-    keeping_keys: AtomicUsize,
     /// Raised while an index is filled and added: a commit that would begin
     /// publishing waits for it to fall; see `hold_commits_for_index`
     index_build: AtomicBool,
@@ -2460,6 +2382,9 @@ pub struct VersionStore {
     removal_seq: AtomicI64,
     /// The entries commits took out of the hot indexes, for older views
     removal_history: RwLock<RemovalHistory>,
+    /// The commits among `removal_history`'s publishing ones: a unique check
+    /// with none in flight looks no key up there
+    removals_in_flight: AtomicUsize,
     /// The same for a commit that adds or removes a row, or moves a sealed
     /// one hot: a view at or above it counts the rows as the store does
     membership_seq: AtomicI64,
@@ -2666,7 +2591,6 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             publishing: AtomicUsize::new(0),
-            keeping_keys: AtomicUsize::new(0),
             index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
             newest_commit_seq: AtomicI64::new(0),
@@ -2674,6 +2598,7 @@ impl VersionStore {
             index_removal_seq: AtomicI64::new(0),
             removal_seq: AtomicI64::new(0),
             removal_history: RwLock::new(RemovalHistory::default()),
+            removals_in_flight: AtomicUsize::new(0),
             membership_seq: AtomicI64::new(0),
             index_epoch: AtomicU64::new(0),
             unique_beside_key: AtomicBool::new(false),
@@ -2718,7 +2643,6 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             publishing: AtomicUsize::new(0),
-            keeping_keys: AtomicUsize::new(0),
             index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
             newest_commit_seq: AtomicI64::new(0),
@@ -2726,6 +2650,7 @@ impl VersionStore {
             index_removal_seq: AtomicI64::new(0),
             removal_seq: AtomicI64::new(0),
             removal_history: RwLock::new(RemovalHistory::default()),
+            removals_in_flight: AtomicUsize::new(0),
             membership_seq: AtomicI64::new(0),
             index_epoch: AtomicU64::new(0),
             unique_beside_key: AtomicBool::new(false),
@@ -5432,9 +5357,6 @@ impl VersionStore {
     /// wholesale change running, and every commit that changed an entry
     /// visible to it. A probe answers when the same token holds after it
     pub fn index_token(&self, view: &StatementView) -> Option<u64> {
-        if self.keeping_keys.load(Ordering::SeqCst) != 0 {
-            return None;
-        }
         self.token(&self.index_seq, view)
     }
 
@@ -5449,10 +5371,40 @@ impl VersionStore {
     /// keys it takes out
     pub(crate) fn publish_removals(&self, removals: &Arc<Removals>) {
         self.removal_seq.fetch_max(removals.seq, Ordering::SeqCst);
-        self.removal_history
-            .write()
-            .publishing
-            .push(Arc::clone(removals));
+        let mut history = self.removal_history.write();
+        history.publishing.push(Arc::clone(removals));
+        self.removals_in_flight.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The row a commit other than the one at `own_seq` took the key
+    /// `values` of the unique `index` from, while that commit is not yet
+    /// visible or undone: the row holds the key until then, and a check
+    /// judges it as one the index names
+    #[inline]
+    pub(crate) fn removed_key_holder(
+        &self,
+        index: &dyn Index,
+        values: &[Value],
+        own_seq: i64,
+    ) -> Option<i64> {
+        if self.removals_in_flight.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        self.removed_key_holder_in_flight(index, values, own_seq)
+    }
+
+    #[cold]
+    fn removed_key_holder_in_flight(
+        &self,
+        index: &dyn Index,
+        values: &[Value],
+        own_seq: i64,
+    ) -> Option<i64> {
+        let identity = self.history_identity(index)?;
+        let history = self.removal_history.read();
+        (history.publishing.iter())
+            .filter(|removals| removals.seq != own_seq)
+            .find_map(|removals| removals.row_of_key(identity, values))
     }
 
     /// Moves a commit's removals, once it is visible or undone with its
@@ -5470,6 +5422,7 @@ impl VersionStore {
                 return;
             };
             let held = history.publishing.swap_remove(at);
+            self.removals_in_flight.fetch_sub(1, Ordering::SeqCst);
             let stamp = self
                 .visibility_checker
                 .as_ref()
@@ -9006,10 +8959,6 @@ pub struct TransactionVersionStore {
     write_set: Option<I64Map<WriteSetEntry>>,
     /// Index updates applied by commit, until the commit is visible or undone
     index_undo: Mutex<SmallVec<[IndexUndo; 2]>>,
-    /// The commit left in `index_undo` unique keys its rows gave up
-    keeps_keys: AtomicBool,
-    /// The rows such a commit claimed, held until those keys are out
-    held_claims: Mutex<SmallVec<[i64; 1]>>,
     /// The keys the commit published before taking them out of the indexes,
     /// until it is visible or undone
     removals: Mutex<Option<Arc<Removals>>>,
@@ -9347,8 +9296,6 @@ impl TransactionVersionStore {
             txn_id,
             write_set: None,
             index_undo: Mutex::new(SmallVec::new()),
-            keeps_keys: AtomicBool::new(false),
-            held_claims: Mutex::new(SmallVec::new()),
             removals: Mutex::new(None),
             commit_seq: AtomicI64::new(0),
             applied: Mutex::new(SmallVec::new()),
@@ -9692,6 +9639,14 @@ impl TransactionVersionStore {
                         return Ok(Some(entry.row_id));
                     }
                 }
+                // A commit not yet visible took the key out: its row holds it
+                let seq = self.commit_seq.load(Ordering::Relaxed);
+                if let Some(row_id) = self.parent_store.removed_key_holder(index, values, seq)
+                    && row_id != except
+                    && holds(row_id)
+                {
+                    return Ok(Some(row_id));
+                }
             }
         }
         Ok(None)
@@ -9796,58 +9751,9 @@ impl TransactionVersionStore {
     /// the store describes the rows that stayed visible
     /// Lets go of what the commit kept for its undo, once it is visible
     pub fn release_applied(&self) {
-        self.settle_kept_keys();
         drop(std::mem::take(&mut *self.applied.lock()));
         self.end_removals();
         self.index_undo.lock().clear();
-    }
-
-    /// Takes out the unique keys the commit left in their indexes, once
-    /// its change is visible and nothing of it will be taken back
-    fn settle_kept_keys(&self) {
-        if self.keeps_keys.load(Ordering::Relaxed) {
-            settle_kept_entries(&self.index_undo.lock());
-            self.end_kept_keys();
-            // The rows' claims, held so no writer gave a row a key the
-            // settle then took out, go with the keys
-            self.release_held_claims();
-        }
-    }
-
-    /// Lets go of the claims a commit that kept keys held past its writes
-    fn release_held_claims(&self) {
-        let mut row_ids = std::mem::take(&mut *self.held_claims.lock());
-        match row_ids.as_slice() {
-            [] => {}
-            [row_id] => self.parent_store.release_row_claim(*row_id, self.txn_id),
-            _ => {
-                // Sorted for a deterministic locking order
-                row_ids.sort_unstable();
-                self.parent_store
-                    .release_row_claims_batch(&row_ids, self.txn_id);
-            }
-        }
-    }
-
-    /// Notes that the commit keeps given-up keys in `index_undo`
-    fn keep_keys(&self) {
-        // Only the committing thread writes the note
-        if !self.keeps_keys.load(Ordering::Relaxed) {
-            self.keeps_keys.store(true, Ordering::Relaxed);
-            self.parent_store
-                .keeping_keys
-                .fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    /// Ends the note of [`Self::keep_keys`]
-    fn end_kept_keys(&self) {
-        if self.keeps_keys.load(Ordering::Relaxed) {
-            self.keeps_keys.store(false, Ordering::Relaxed);
-            self.parent_store
-                .keeping_keys
-                .fetch_sub(1, Ordering::SeqCst);
-        }
     }
 
     /// The sequence the commit of this transaction publishes under, given
@@ -9864,7 +9770,6 @@ impl TransactionVersionStore {
         }
         // The rows the transaction claimed are free for the next writer now,
         // not when the last handle to this store is dropped
-        self.release_held_claims();
         self.release_all_claims();
     }
 
@@ -9872,8 +9777,6 @@ impl TransactionVersionStore {
     pub fn undo_index_updates(&self) {
         let undo: SmallVec<[IndexUndo; 2]> = std::mem::take(&mut *self.index_undo.lock());
         undo_index_entries(&undo);
-        // The keys it kept are its rows' still
-        self.end_kept_keys();
         // With the entries back, the keys stay readable to older views
         self.end_removals();
     }
@@ -10831,11 +10734,7 @@ impl TransactionVersionStore {
         // Must drain the entire write_set — external claims from track_external_claim()
         // have no corresponding local_versions entry.
         if let Some(write_set) = self.write_set.as_mut() {
-            if self.keeps_keys.load(Ordering::Relaxed) {
-                // A commit that keeps unique keys holds its claims until the
-                // keys go: see settle_kept_keys
-                (self.held_claims.get_mut()).extend(write_set.drain().map(|(row_id, _)| row_id));
-            } else if write_set.len() == 1 {
+            if write_set.len() == 1 {
                 // Single-claim fast path: avoid Vec allocation
                 if let Some((row_id, _)) = write_set.drain().next() {
                     self.parent_store.release_row_claim(row_id, self.txn_id);
@@ -10906,7 +10805,7 @@ impl TransactionVersionStore {
         // The removals of keys the index never held, as runs of places in
         // each index's removals: an undo puts back only what the commit
         // took out. Sized at the first one
-        let mut unheld: Vec<UntakenRuns> = Vec::new();
+        let mut unheld: Vec<Vec<std::ops::Range<usize>>> = Vec::new();
         let mut membership = false;
 
         // Collect index updates for each row
@@ -11001,8 +10900,8 @@ impl TransactionVersionStore {
                         }
                         let place = remove_batches[idx].len();
                         match unheld[idx].last_mut() {
-                            Some((run, _)) if run.end == place => run.end += 1,
-                            _ => unheld[idx].push((place..place + 1, false)),
+                            Some(run) if run.end == place => run.end += 1,
+                            _ => unheld[idx].push(place..place + 1),
                         }
                     }
                     let values_to_remove: Vec<crate::core::Value> = column_ids
@@ -11065,59 +10964,6 @@ impl TransactionVersionStore {
         let removed_at = |idx: usize| -> &[(i64, Vec<crate::core::Value>)] {
             remove_batches[idx].as_deref().map_or(&[], Vec::as_slice)
         };
-        // The unique keys the rows give up that no row of the commit takes
-        // again, left in their indexes until its marker; a commit outside a
-        // transaction's has none. A key taken again is held by its new row
-        let mut keeps_any = false;
-        if self.commit_seq.load(Ordering::Relaxed) != 0 {
-            for (idx, (index, _)) in indexes.iter().enumerate() {
-                let removed = removed_at(idx);
-                if removed.is_empty() || !keeps_given_up_keys(&**index) {
-                    continue;
-                }
-                let taken: Option<ahash::AHashSet<&[crate::core::Value]>> =
-                    (!add_batches[idx].is_empty()).then(|| {
-                        (add_batches[idx].iter())
-                            .map(|(_, key)| key.as_slice())
-                            .collect()
-                    });
-                let never_held = unheld.get(idx).map_or(&[][..], Vec::as_slice);
-                if taken.is_none() && never_held.is_empty() {
-                    // Every key the rows give up is kept
-                    if unheld.is_empty() {
-                        unheld.resize_with(num_indexes, Vec::new);
-                    }
-                    unheld[idx] = vec![(0..removed.len(), true)];
-                    keeps_any = true;
-                    continue;
-                }
-                let mut never_held_at = never_held.iter().peekable();
-                // The runs never held and, marked, those kept, in order
-                let mut runs = UntakenRuns::new();
-                let mut kept_here = false;
-                for (place, (_, key)) in removed.iter().enumerate() {
-                    while never_held_at.next_if(|(run, _)| run.end <= place).is_some() {}
-                    let kept = match never_held_at.peek() {
-                        Some((run, _)) if run.contains(&place) => false,
-                        _ if taken.as_ref().is_some_and(|t| t.contains(key.as_slice())) => continue,
-                        _ => true,
-                    };
-                    kept_here |= kept;
-                    match runs.last_mut() {
-                        Some((run, mark)) if run.end == place && *mark == kept => run.end += 1,
-                        _ => runs.push((place..place + 1, kept)),
-                    }
-                }
-                if !kept_here {
-                    continue;
-                }
-                if unheld.is_empty() {
-                    unheld.resize_with(num_indexes, Vec::new);
-                }
-                unheld[idx] = runs;
-                keeps_any = true;
-            }
-        }
 
         // PHASE 1: Pre-validate ALL unique indexes before modifying ANY index
         // This prevents index pollution when a later index fails
@@ -11209,41 +11055,60 @@ impl TransactionVersionStore {
         // Track modifications for rollback if a later index fails (race condition protection)
         // Between Phase 1 validation and Phase 2 modification, another transaction could commit,
         // causing a unique constraint violation that wasn't detected in Phase 1.
-        let added_at = |idx: usize| -> Vec<(i64, &[crate::core::Value])> {
-            (add_batches[idx].iter())
-                .map(|(row_id, values)| (*row_id, values.as_slice()))
-                .collect()
-        };
-        let mut completed: Vec<usize> = Vec::new();
+        let mut completed_removals: Vec<usize> = Vec::new();
+        let mut completed_additions: Vec<usize> = Vec::new();
 
         for (idx, (index, _)) in indexes.iter().enumerate() {
-            // The old entries out and the new in, in one change, so a key
-            // passed from one row to another is never free between; the
-            // kept keys stay
-            let untaken = unheld.get(idx).map_or(&[][..], Vec::as_slice);
-            let removing = held_removals(removed_at(idx), untaken, |kept| kept);
-            if removing.is_empty() && add_batches[idx].is_empty() {
-                continue;
-            }
-            if let Err(e) = index.replace_batch_slice(&removing, &added_at(idx)) {
-                // ROLLBACK: A later index failed - undo all previous modifications
-                // This prevents index corruption where indexes point to uncommitted rows.
-                // Each earlier index gets back what the commit took out
-                // and the keys it kept as its additions go, in one change
-                for &rollback_idx in &completed {
-                    let back = held_removals(
-                        removed_at(rollback_idx),
-                        unheld.get(rollback_idx).map_or(&[], Vec::as_slice),
-                        |kept| !kept,
-                    );
-                    // Ignore errors as we're in error recovery
-                    let _ = indexes[rollback_idx]
-                        .0
-                        .replace_batch_slice(&added_at(rollback_idx), &back);
+            // Remove old entries first (for UPDATE correctness)
+            if !removed_at(idx).is_empty() {
+                let batch: Vec<(i64, &[crate::core::Value])> = removed_at(idx)
+                    .iter()
+                    .map(|(row_id, values)| (*row_id, values.as_slice()))
+                    .collect();
+                // Note: remove_batch_slice can fail (e.g., I/O error), but typically succeeds
+                if index.remove_batch_slice(&batch).is_ok() {
+                    completed_removals.push(idx);
                 }
-                return Err(e);
             }
-            completed.push(idx);
+
+            // Add new entries
+            if !add_batches[idx].is_empty() {
+                let batch: Vec<(i64, &[crate::core::Value])> = add_batches[idx]
+                    .iter()
+                    .map(|(row_id, values)| (*row_id, values.as_slice()))
+                    .collect();
+
+                let added = index.add_batch_slice(&batch).and_then(|()| {
+                    completed_additions.push(idx);
+                    self.check_removed_keys(&**index, batch.iter().map(|&(_, key)| key))
+                });
+                if let Err(e) = added {
+                    // ROLLBACK: A later index failed - undo all previous modifications
+                    // This prevents index corruption where indexes point to uncommitted rows
+
+                    // 1. Remove additions we made to earlier indexes
+                    for &rollback_idx in &completed_additions {
+                        let rollback_batch: Vec<(i64, &[crate::core::Value])> = add_batches
+                            [rollback_idx]
+                            .iter()
+                            .map(|(row_id, values)| (*row_id, values.as_slice()))
+                            .collect();
+                        let _ = indexes[rollback_idx].0.remove_batch_slice(&rollback_batch);
+                    }
+
+                    // 2. Re-add removals we made to earlier indexes
+                    for &rollback_idx in &completed_removals {
+                        let rollback_batch = held_removals(
+                            removed_at(rollback_idx),
+                            unheld.get(rollback_idx).map_or(&[], Vec::as_slice),
+                        );
+                        // Rollback additions - ignore errors as we're in error recovery
+                        let _ = indexes[rollback_idx].0.add_batch_slice(&rollback_batch);
+                    }
+
+                    return Err(e);
+                }
+            }
         }
 
         let mut undo = self.index_undo.lock();
@@ -11257,9 +11122,6 @@ impl TransactionVersionStore {
                 removed: remove_batches[idx].clone(),
                 unheld: unheld.get_mut(idx).map(std::mem::take).unwrap_or_default(),
             });
-        }
-        if keeps_any {
-            self.keep_keys();
         }
 
         Ok(())
@@ -11326,13 +11188,8 @@ impl TransactionVersionStore {
         }
 
         // Every index call made so far, with the key it was made with, for
-        // rollback on error and for the undo log on success; and the unique
-        // keys the row gives up, left in their indexes until the commit's
-        // marker. A commit outside a transaction's leaves none
+        // rollback on error and for the undo log on success
         let mut completed_ops: SmallVec<[CompletedIndexOp; 4]> = SmallVec::new();
-        let keeps = |index: &dyn Index| {
-            self.commit_seq.load(Ordering::Relaxed) != 0 && keeps_given_up_keys(index)
-        };
 
         for (idx, index) in indexes.iter().enumerate() {
             let column_ids = index.column_ids();
@@ -11391,20 +11248,22 @@ impl TransactionVersionStore {
                 // Remove old, add new; the removal is in completed_ops,
                 // so a failed add re-adds it through the rollback
                 self.parent_store.note_index_change();
-                if keeps(&**index) {
-                    completed_ops.push((idx, IndexOp::Kept, old_values));
-                } else {
-                    let _ = index.remove(&old_values, row_id, row_id);
-                    #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::commit_index_removed();
-                    completed_ops.push((idx, IndexOp::Removed, old_values));
-                }
+                let _ = index.remove(&old_values, row_id, row_id);
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::commit_index_removed();
+                completed_ops.push((idx, false, old_values));
 
                 if let Err(e) = index.add(&new_values, row_id, row_id) {
                     self.rollback_single_row_ops(&completed_ops, indexes, row_id);
                     return Err(e);
                 }
-                completed_ops.push((idx, IndexOp::Added, new_values));
+                completed_ops.push((idx, true, new_values));
+                if let Err(e) = self
+                    .check_removed_keys(&**index, [&completed_ops[completed_ops.len() - 1].2[..]])
+                {
+                    self.rollback_single_row_ops(&completed_ops, indexes, row_id);
+                    return Err(e);
+                }
                 continue;
             }
 
@@ -11420,15 +11279,11 @@ impl TransactionVersionStore {
                             .unwrap_or(Value::Null(DataType::Null))
                     })
                     .collect();
-                if old_row.is_some() && keeps(&**index) {
-                    completed_ops.push((idx, IndexOp::Kept, values_to_remove));
-                    continue;
-                }
                 let _ = index.remove(&values_to_remove, row_id, row_id);
                 // A hot index held no key of a row with no version before
                 // this transaction: an undo puts back only what it took out
                 if old_row.is_some() || kept_sealed {
-                    completed_ops.push((idx, IndexOp::Removed, values_to_remove));
+                    completed_ops.push((idx, false, values_to_remove));
                 }
             } else {
                 // INSERT: add values to index
@@ -11446,28 +11301,23 @@ impl TransactionVersionStore {
                     self.rollback_single_row_ops(&completed_ops, indexes, row_id);
                     return Err(e);
                 }
-                completed_ops.push((idx, IndexOp::Added, new_values));
+                completed_ops.push((idx, true, new_values));
+                if let Err(e) = self
+                    .check_removed_keys(&**index, [&completed_ops[completed_ops.len() - 1].2[..]])
+                {
+                    self.rollback_single_row_ops(&completed_ops, indexes, row_id);
+                    return Err(e);
+                }
             }
         }
 
         let mut undo = self.index_undo.lock();
-        for (idx, op, values) in completed_ops {
-            let index = Arc::clone(&indexes[idx]);
-            undo.push(match op {
-                IndexOp::Kept => {
-                    self.keep_keys();
-                    IndexUndo::Kept {
-                        index,
-                        row_id,
-                        values,
-                    }
-                }
-                _ => IndexUndo::Row {
-                    index,
-                    row_id,
-                    values,
-                    is_add: op == IndexOp::Added,
-                },
+        for (idx, is_add, values) in completed_ops {
+            undo.push(IndexUndo::Row {
+                index: Arc::clone(&indexes[idx]),
+                row_id,
+                values,
+                is_add,
             });
         }
 
@@ -11522,6 +11372,52 @@ impl TransactionVersionStore {
         )
     }
 
+    /// Refuses the keys a commit added to the unique `index` when another
+    /// commit, not yet visible, took one of them out: its row holds the key
+    /// until then. Asked after the add, so a removal the add's own check
+    /// missed was published before it
+    #[inline]
+    fn check_removed_keys<'k>(
+        &self,
+        index: &dyn Index,
+        keys: impl IntoIterator<Item = &'k [Value]>,
+    ) -> Result<(), Error> {
+        match self.parent_store.removals_in_flight.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            in_flight => self.check_removed_keys_in_flight(index, keys, in_flight),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_removed_keys_in_flight<'k>(
+        &self,
+        index: &dyn Index,
+        keys: impl IntoIterator<Item = &'k [Value]>,
+        in_flight: usize,
+    ) -> Result<(), Error> {
+        if !index.is_unique()
+            || matches!(
+                index.index_type(),
+                crate::core::IndexType::PrimaryKey | crate::core::IndexType::Hnsw
+            )
+            // The commit's own removals only
+            || (in_flight == 1 && self.removals.lock().is_some())
+        {
+            return Ok(());
+        }
+        let seq = self.commit_seq.load(Ordering::Relaxed);
+        for key in keys {
+            if key.iter().any(Value::is_null) {
+                continue;
+            }
+            if let Some(holder) = self.parent_store.removed_key_holder(index, key, seq) {
+                return Err(unique_error(index, key, holder));
+            }
+        }
+        Ok(())
+    }
+
     /// Rollback helper for single-row operations
     #[inline]
     fn rollback_single_row_ops(
@@ -11530,31 +11426,12 @@ impl TransactionVersionStore {
         indexes: &[Arc<dyn Index>],
         row_id: i64,
     ) {
-        for (idx, op, values) in completed_ops.iter().rev() {
+        for (idx, is_add, values) in completed_ops.iter().rev() {
             let index = &indexes[*idx];
-            match op {
-                IndexOp::Added => {
-                    // The key the row kept goes back in with the new one
-                    // out, in one change: a multi-column index's prefix
-                    // keeps the row
-                    let kept = completed_ops.iter().find_map(|(at, op, kept)| {
-                        (at == idx && *op == IndexOp::Kept).then_some(kept.as_slice())
-                    });
-                    match kept {
-                        Some(kept) => {
-                            let _ =
-                                index.replace_batch_slice(&[(row_id, values)], &[(row_id, kept)]);
-                        }
-                        None => {
-                            let _ = index.remove(values, row_id, row_id);
-                        }
-                    }
-                }
-                IndexOp::Removed => {
-                    let _ = index.add(values, row_id, row_id);
-                }
-                // Never taken out
-                IndexOp::Kept => {}
+            if *is_add {
+                let _ = index.remove(values, row_id, row_id);
+            } else {
+                let _ = index.add(values, row_id, row_id);
             }
         }
     }
@@ -11709,9 +11586,6 @@ impl TransactionVersionStore {
         // commit/rollback (e.g., transaction panics, implicit drop on scope exit).
         // Without this, claims in uncommitted_writes would leak permanently,
         // blocking future UPDATE/DELETE on those rows.
-        if !self.held_claims.get_mut().is_empty() {
-            self.release_held_claims();
-        }
         self.release_all_claims();
 
         // Return maps to the pool for reuse by future transactions.
@@ -11913,6 +11787,34 @@ mod tests {
             (1, 0),
             "the stamp is read under the lock that orders the ended records"
         );
+    }
+
+    /// A record past the hashed size finds a key's row by the hash as a
+    /// small one finds it by a scan, in its own index only
+    #[test]
+    fn a_removed_key_is_found_by_its_index_in_small_and_hashed_records() {
+        for rows in [3i64, HASHED_REMOVALS as i64 * 4] {
+            let mut removals = Removals::new(5);
+            let list: Vec<(i64, Vec<Value>)> = (1..=rows)
+                .map(|row_id| (row_id, vec![Value::from(row_id * 10)]))
+                .collect();
+            removals.push_batch(7, Arc::new(list));
+            removals.push_row(8, 99, smallvec::smallvec![Value::from(20)]);
+            for (identity, key, row) in [
+                (7, 20, Some(2)),
+                (7, rows * 10, Some(rows)),
+                (8, 20, Some(99)),
+                (8, 30, None),
+                (7, 25, None),
+                (9, 20, None),
+            ] {
+                assert_eq!(
+                    removals.row_of_key(identity, &[Value::from(key)]),
+                    row,
+                    "{rows} rows, index {identity}, key {key}"
+                );
+            }
+        }
     }
 
     #[test]

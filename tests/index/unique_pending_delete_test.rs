@@ -22,8 +22,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use stoolap::test_failpoints::{
-    after_commit_visible, before_commit_marker, before_commit_visible, fail_wal_syncs_under,
-    FailpointGuard,
+    before_commit_marker, before_commit_visible, fail_wal_syncs_under, FailpointGuard,
 };
 use stoolap::{Database, Error};
 
@@ -76,7 +75,9 @@ fn at_visible(hook: Box<dyn FnOnce()>) {
 }
 
 /// What another transaction's INSERT of `(2, 7)` gave, run on its own
-/// thread while the commit on this one waits at `at`; `then` runs after it
+/// thread while the commit on this one waits at `at`, on its own and then
+/// inside a transaction, which judges the key as the statement ends: the
+/// first that was not refused, else the last; `then` runs after it
 fn insert_beside(
     db: &Database,
     at: Stop,
@@ -86,24 +87,41 @@ fn insert_beside(
     let slot = Rc::clone(&tried);
     let other = db.clone();
     at(Box::new(move || {
-        let inserted =
-            std::thread::spawn(move || other.execute("INSERT INTO q VALUES (2, 7)", ()).map(drop))
-                .join()
-                .unwrap();
+        let inserted = std::thread::spawn(move || {
+            let sql = "INSERT INTO q VALUES (2, 7)";
+            let alone = other.execute(sql, ()).map(drop);
+            if !is_refusal(&alone) {
+                return alone;
+            }
+            let mut tx = other.begin().unwrap();
+            let in_transaction = tx.execute(sql, ()).map(drop);
+            tx.rollback().unwrap();
+            in_transaction
+        })
+        .join()
+        .unwrap();
         *slot.borrow_mut() = Some(inserted);
         then();
     }));
     tried
 }
 
-/// The INSERT beside the commit was refused, the commit named its holder
-fn refused(tried: &Rc<RefCell<Option<Result<(), Error>>>>) -> Result<(), String> {
-    match tried.borrow_mut().take() {
-        Some(Err(Error::WriteConflict {
+/// A write conflict on row 1 that names its holder
+fn is_refusal(got: &Result<(), Error>) -> bool {
+    matches!(
+        got,
+        Err(Error::WriteConflict {
             row_id: Some(1),
             holder: Some(_),
             ..
-        })) => Ok(()),
+        })
+    )
+}
+
+/// The INSERT beside the commit was refused, the commit named its holder
+fn refused(tried: &Rc<RefCell<Option<Result<(), Error>>>>) -> Result<(), String> {
+    match tried.borrow_mut().take() {
+        Some(got) if is_refusal(&got) => Ok(()),
         other => Err(format!("the INSERT beside the commit gave {other:?}")),
     }
 }
@@ -132,94 +150,6 @@ fn a_key_a_deleting_commit_gives_up_is_held_until_its_change_is_visible() {
             }
             db.close().unwrap();
         }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
-/// What `sql` gave and what `read` saw on another thread, run while the
-/// commit on this one is visible and still holds the keys its rows gave up
-type Seen = Rc<RefCell<Option<(Result<(), Error>, Vec<i64>)>>>;
-
-fn beside_visible(db: &Database, sql: &'static str, read: fn(&Database) -> Vec<i64>) -> Seen {
-    let seen: Seen = Default::default();
-    let (slot, other) = (Rc::clone(&seen), db.clone());
-    after_commit_visible(move || {
-        let got = std::thread::spawn(move || {
-            let got = other.execute(sql, ()).map(drop);
-            (got, read(&other))
-        })
-        .join()
-        .unwrap();
-        *slot.borrow_mut() = Some(got);
-    });
-    seen
-}
-
-/// A row whose commit gave up its key holds the row until the key is out
-/// of the index: a writer giving the row that key again meanwhile would
-/// lose it to the commit's removal
-#[test]
-fn a_row_is_not_given_back_its_key_while_its_commit_takes_the_key_out() {
-    let _guard = FailpointGuard::new();
-    let mut wrong = Vec::new();
-    for (statement, again) in [
-        ("DELETE FROM q WHERE id = 1", "INSERT INTO q VALUES (1, 7)"),
-        (
-            "UPDATE q SET u = 8 WHERE id = 1",
-            "UPDATE q SET u = 7 WHERE id = 1",
-        ),
-        ("DELETE FROM q", "INSERT INTO q VALUES (1, 7)"),
-        (
-            "UPDATE q SET u = u + 100",
-            "UPDATE q SET u = 7 WHERE id = 1",
-        ),
-    ] {
-        let db = table("memory://unique_pending_given_back");
-        let seen = beside_visible(&db, again, |_| Vec::new());
-        db.execute(statement, ()).unwrap();
-        let got = seen.borrow_mut().take().map(|(got, _)| got);
-        if !matches!(
-            got,
-            Some(Err(Error::WriteConflict {
-                row_id: Some(1),
-                ..
-            }))
-        ) || holders(&db) != (vec![], vec![])
-        {
-            wrong.push(format!("{statement}: {got:?}, {:?}", holders(&db)));
-        }
-        // The keys out, the row takes its key again
-        db.execute(again, ()).unwrap();
-        if holders(&db) != (vec![1], vec![1]) {
-            wrong.push(format!("{statement}, again: {:?}", holders(&db)));
-        }
-        db.close().unwrap();
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
-/// A read that answers from an index alone does not while a visible
-/// commit still holds there the keys its rows gave up
-#[test]
-fn an_index_read_does_not_count_a_key_a_visible_commit_still_holds() {
-    let _guard = FailpointGuard::new();
-    let mut wrong = Vec::new();
-    for statement in GIVING_UP {
-        let db = table("memory://unique_pending_index_read");
-        let seen = beside_visible(&db, "SELECT 1", |db| {
-            [
-                "SELECT COUNT(DISTINCT u) FROM q",
-                "SELECT COUNT(DISTINCT u + 0) FROM q",
-            ]
-            .map(|sql| db.query_one::<i64, _>(sql, ()).unwrap())
-            .to_vec()
-        });
-        db.execute(statement, ()).unwrap();
-        let counts = seen.borrow_mut().take().map(|(_, counts)| counts);
-        if !counts.as_ref().is_some_and(|c| c[0] == c[1]) {
-            wrong.push(format!("{statement}: {counts:?}"));
-        }
-        db.close().unwrap();
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
@@ -379,6 +309,52 @@ fn a_commit_failing_on_another_table_keeps_the_key_its_row_held() {
     assert!(
         matches!(again, Err(Error::UniqueConstraint { .. })),
         "{again:?}"
+    );
+}
+
+/// A transaction that took a key while it was free does not commit it
+/// while another commit, not yet visible, takes the key out of a row that
+/// held it since: that row keeps the key if the other commit fails
+#[test]
+fn a_key_taken_while_free_is_refused_at_commit_while_another_commit_takes_it_out() {
+    let _guard = FailpointGuard::new();
+    let db = table("memory://unique_pending_commit_check");
+    failing_table(&db);
+    let mut taker = db.begin().unwrap();
+    taker.execute("INSERT INTO q VALUES (2, 70)", ()).unwrap();
+    // Row 3 takes 70 after the taker's statement, then a failing commit
+    // takes it out
+    db.execute("UPDATE q SET u = 70 WHERE id = 3", ()).unwrap();
+    let mut tx = db.begin().unwrap();
+    tx.execute("DELETE FROM q WHERE id = 3", ()).unwrap();
+    tx.execute("INSERT INTO r VALUES (1, 5)", ()).unwrap();
+    db.execute("INSERT INTO r VALUES (2, 5)", ()).unwrap();
+    let tried: Rc<RefCell<Option<Result<(), Error>>>> = Default::default();
+    {
+        let tried = Rc::clone(&tried);
+        stoolap::test_failpoints::after_indexes_published(move || {
+            let committed = std::thread::spawn(move || taker.commit()).join().unwrap();
+            *tried.borrow_mut() = Some(committed);
+        });
+    }
+    assert!(tx.commit().is_err());
+    let tried = tried.borrow_mut().take();
+    assert!(
+        matches!(tried, Some(Err(Error::UniqueConstraint { row_id: 3, .. }))),
+        "{tried:?}"
+    );
+    let ids = |sql: &str| -> Vec<i64> {
+        db.query(sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        (
+            ids("SELECT id FROM q WHERE u = 70 ORDER BY id"),
+            ids("SELECT id FROM q WHERE u + 0 = 70 ORDER BY id"),
+        ),
+        (vec![3], vec![3])
     );
 }
 

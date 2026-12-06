@@ -405,23 +405,6 @@ pub(crate) fn commit_becoming_visible() {
 }
 
 thread_local! {
-    static COMMIT_SETTLING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-}
-
-/// Run once on this thread when its next commit is visible, before it lets
-/// go of what it held for its undo
-pub fn after_commit_visible(hook: impl FnOnce() + 'static) {
-    COMMIT_SETTLING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-}
-
-pub(crate) fn commit_settling() {
-    let hook = COMMIT_SETTLING_HOOK.with(|slot| slot.borrow_mut().take());
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-thread_local! {
     static WAL_SYNC_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 

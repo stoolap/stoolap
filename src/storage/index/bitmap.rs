@@ -235,116 +235,6 @@ impl BitmapIndex {
 
         Ok(())
     }
-
-    /// Refuses the entries if a unique key among them is held by a row
-    /// other than its own that `given_up` does not take out, or is put in
-    /// twice; called under the write lock
-    fn check_added(
-        &self,
-        bitmaps: &AHashMap<CompactArc<Value>, RoaringTreemap>,
-        entries: &[(i64, &[Value])],
-        given_up: &mut super::GivenUp<'_>,
-    ) -> Result<()> {
-        // PRE-CHECK PHASE: Validate all unique constraints BEFORE modifying anything
-        // This prevents partial batch execution on failure
-        if self.is_unique {
-            let num_cols = self.column_ids.len();
-            // Track keys seen in this batch for intra-batch duplicate detection
-            let mut batch_keys: AHashMap<CompactArc<Value>, i64> =
-                AHashMap::with_capacity(entries.len());
-
-            for &(row_id, values) in entries {
-                if values.len() != num_cols {
-                    continue;
-                }
-
-                // NULL values don't violate uniqueness
-                if values.iter().any(|v| v.is_null()) {
-                    continue;
-                }
-
-                let row_id_u64 = bit_of(row_id);
-                let arc_key = self.value_to_arc_key(values);
-
-                // Check intra-batch duplicates
-                if let Some(&existing_row_id) = batch_keys.get(&arc_key)
-                    && existing_row_id != row_id
-                {
-                    return Err(Error::unique_constraint(
-                        &self.name,
-                        self.column_names.join(", "),
-                        values.to_vec(),
-                    ));
-                }
-
-                // Check against existing index
-                if let Some(bitmap) = bitmaps.get(&arc_key)
-                    && bitmap
-                        .iter()
-                        .any(|bit| bit != row_id_u64 && !given_up.gives_up(row_of(bit), values))
-                {
-                    return Err(Error::unique_constraint(
-                        &self.name,
-                        self.column_names.join(", "),
-                        values.to_vec(),
-                    ));
-                }
-
-                batch_keys.insert(arc_key, row_id);
-            }
-        }
-        Ok(())
-    }
-
-    /// Puts in the entries [`Self::check_added`] accepted
-    fn insert_locked(
-        &self,
-        bitmaps: &mut AHashMap<CompactArc<Value>, RoaringTreemap>,
-        entries: &[(i64, &[Value])],
-    ) {
-        let num_cols = self.column_ids.len();
-        for &(row_id, values) in entries {
-            let row_id_u64 = bit_of(row_id);
-
-            if values.len() != num_cols {
-                continue;
-            }
-
-            let arc_key = self.value_to_arc_key(values);
-            match bitmaps.get_mut(&arc_key) {
-                Some(bitmap) => {
-                    bitmap.insert(row_id_u64);
-                }
-                None => {
-                    let mut bitmap = RoaringTreemap::new();
-                    bitmap.insert(row_id_u64);
-                    bitmaps.insert(arc_key, bitmap);
-                    self.distinct_count.fetch_add(1, AtomicOrdering::Relaxed);
-                }
-            }
-        }
-    }
-
-    fn remove_locked(
-        &self,
-        bitmaps: &mut AHashMap<CompactArc<Value>, RoaringTreemap>,
-        entries: &[(i64, &[Value])],
-    ) {
-        for &(row_id, values) in entries {
-            let row_id_u64 = bit_of(row_id);
-
-            let key = Self::lookup_key(values);
-
-            // Remove from bitmap
-            if let Some(bitmap) = bitmaps.get_mut(&*key) {
-                bitmap.remove(row_id_u64);
-                if bitmap.is_empty() {
-                    bitmaps.remove(&*key);
-                    self.distinct_count.fetch_sub(1, AtomicOrdering::Relaxed);
-                }
-            }
-        }
-    }
 }
 
 impl Index for BitmapIndex {
@@ -448,10 +338,84 @@ impl Index for BitmapIndex {
             return Err(Error::IndexClosed);
         }
 
+        let num_cols = self.column_ids.len();
+
         // Acquire the write lock ONCE for entire batch
         let mut bitmaps = self.bitmaps.write();
-        self.check_added(&bitmaps, entries, &mut super::GivenUp::new(&[]))?;
-        self.insert_locked(&mut bitmaps, entries);
+
+        // PRE-CHECK PHASE: Validate all unique constraints BEFORE modifying anything
+        // This prevents partial batch execution on failure
+        if self.is_unique {
+            // Track keys seen in this batch for intra-batch duplicate detection
+            let mut batch_keys: AHashMap<CompactArc<Value>, i64> =
+                AHashMap::with_capacity(entries.len());
+
+            for &(row_id, values) in entries {
+                if values.len() != num_cols {
+                    continue;
+                }
+
+                // NULL values don't violate uniqueness
+                if values.iter().any(|v| v.is_null()) {
+                    continue;
+                }
+
+                let row_id_u64 = bit_of(row_id);
+                let arc_key = self.value_to_arc_key(values);
+
+                // Check intra-batch duplicates
+                if let Some(&existing_row_id) = batch_keys.get(&arc_key)
+                    && existing_row_id != row_id
+                {
+                    return Err(Error::unique_constraint(
+                        &self.name,
+                        self.column_names.join(", "),
+                        values.to_vec(),
+                    ));
+                }
+
+                // Check against existing index
+                if let Some(bitmap) = bitmaps.get(&arc_key) {
+                    let existing_count = if bitmap.contains(row_id_u64) {
+                        bitmap.len() - 1
+                    } else {
+                        bitmap.len()
+                    };
+                    if existing_count > 0 {
+                        return Err(Error::unique_constraint(
+                            &self.name,
+                            self.column_names.join(", "),
+                            values.to_vec(),
+                        ));
+                    }
+                }
+
+                batch_keys.insert(arc_key, row_id);
+            }
+        }
+
+        // MODIFICATION PHASE: All constraints checked, now safe to modify
+        for &(row_id, values) in entries {
+            let row_id_u64 = bit_of(row_id);
+
+            if values.len() != num_cols {
+                continue;
+            }
+
+            let arc_key = self.value_to_arc_key(values);
+            match bitmaps.get_mut(&arc_key) {
+                Some(bitmap) => {
+                    bitmap.insert(row_id_u64);
+                }
+                None => {
+                    let mut bitmap = RoaringTreemap::new();
+                    bitmap.insert(row_id_u64);
+                    bitmaps.insert(arc_key, bitmap);
+                    self.distinct_count.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -466,22 +430,23 @@ impl Index for BitmapIndex {
         }
 
         // Acquire the write lock ONCE for entire batch
-        self.remove_locked(&mut self.bitmaps.write(), entries);
-        Ok(())
-    }
-
-    fn replace_batch_slice(
-        &self,
-        removed: &[(i64, &[Value])],
-        added: &[(i64, &[Value])],
-    ) -> Result<()> {
-        if self.closed.load(AtomicOrdering::Acquire) {
-            return Err(Error::IndexClosed);
-        }
         let mut bitmaps = self.bitmaps.write();
-        self.check_added(&bitmaps, added, &mut super::GivenUp::new(removed))?;
-        self.remove_locked(&mut bitmaps, removed);
-        self.insert_locked(&mut bitmaps, added);
+
+        for &(row_id, values) in entries {
+            let row_id_u64 = bit_of(row_id);
+
+            let key = Self::lookup_key(values);
+
+            // Remove from bitmap
+            if let Some(bitmap) = bitmaps.get_mut(&*key) {
+                bitmap.remove(row_id_u64);
+                if bitmap.is_empty() {
+                    bitmaps.remove(&*key);
+                    self.distinct_count.fetch_sub(1, AtomicOrdering::Relaxed);
+                }
+            }
+        }
+
         Ok(())
     }
 
