@@ -488,23 +488,20 @@ fn a_check_straddling_a_failing_commits_put_back_reads_the_index_again() {
                         found.send(()).unwrap();
                         wait_go.recv().unwrap();
                     };
-                    // On its own the statement looks the primary key up
-                    // first: the stop is at `q_u`
+                    // The insert looks the primary key up first: the stop is
+                    // at `q_u`. Inside a transaction an update of row 1 is
+                    // checked at the statement's end
                     if in_transaction {
                         stoolap::test_failpoints::after_unique_index_found(stop);
+                        let mut tx = other.begin().unwrap();
+                        let wrote = tx.execute("UPDATE q SET u = 70 WHERE id = 1", ()).map(drop);
+                        tx.rollback().unwrap();
+                        wrote
                     } else {
                         stoolap::test_failpoints::after_unique_index_found(move || {
                             stoolap::test_failpoints::after_unique_index_found(stop)
                         });
-                    }
-                    let sql = "INSERT INTO q VALUES (4, 70)";
-                    if in_transaction {
-                        let mut tx = other.begin().unwrap();
-                        let wrote = tx.execute(sql, ()).map(drop);
-                        tx.rollback().unwrap();
-                        wrote
-                    } else {
-                        other.execute(sql, ()).map(drop)
+                        other.execute("INSERT INTO q VALUES (4, 70)", ()).map(drop)
                     }
                 }));
                 wait_found.recv().unwrap();

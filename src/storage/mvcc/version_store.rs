@@ -2075,6 +2075,10 @@ type RemoveList = Arc<Vec<(i64, Vec<Value>)>>;
 /// Bytes of ended removals a store keeps for older views
 const REMOVAL_HISTORY_BYTES: usize = 1 << 20;
 
+/// How long a failed commit's put-back waits for an entry holding its key
+/// to leave
+const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Removed entries an index probe under a view reads back at most; past
 /// it the probe declines and the statement scans
 const REMOVAL_PROBE_CAP: usize = 256;
@@ -5479,7 +5483,8 @@ impl VersionStore {
     /// `row_id`. A commit that added the key since, while the published
     /// `removals` were in flight, meets them at the check that follows its
     /// add and takes its entry out: the put-back waits for that, and the
-    /// removals end only after it
+    /// removals end only after it. An entry no commit takes out (an index
+    /// that failed to remove it) ends the wait after [`RESTORE_WAIT`]
     pub(crate) fn restore_removed_key(
         &self,
         index: &dyn Index,
@@ -5488,6 +5493,7 @@ impl VersionStore {
         removals: Option<&Removals>,
     ) {
         let mut waits = None;
+        let mut deadline = None;
         loop {
             match index.add(values, row_id, row_id) {
                 Err(Error::UniqueConstraint { .. }) => {}
@@ -5502,6 +5508,10 @@ impl VersionStore {
                     })
             });
             if !waits || index.get_row_ids_equal(values).contains(&row_id) {
+                return;
+            }
+            let now = crate::common::time_compat::Instant::now();
+            if now >= *deadline.get_or_insert(now + RESTORE_WAIT) {
                 return;
             }
             #[cfg(feature = "test-failpoints")]
@@ -12277,6 +12287,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A put-back refused by an entry no commit takes out (an index that
+    /// failed to remove it) gives up instead of waiting for it
+    #[test]
+    fn a_put_back_refused_by_an_entry_left_behind_gives_up() {
+        use crate::core::DataType;
+
+        let schema = crate::core::SchemaBuilder::new("left")
+            .column("id", DataType::Integer, false, true)
+            .column("v", DataType::Integer, true, false)
+            .build();
+        let store = VersionStore::with_visibility_checker(
+            "left".to_string(),
+            schema,
+            Arc::new(ReadCommittedChecker),
+        );
+        let index: Arc<dyn Index> = Arc::new(crate::storage::index::BTreeIndex::new(
+            "v_left".to_string(),
+            "left".to_string(),
+            1,
+            "v".to_string(),
+            DataType::Integer,
+            true,
+        ));
+        store.add_index("v_left".to_string(), Arc::clone(&index));
+        store.set_index_identity("v_left", 7);
+        let key = [Value::from(70)];
+        index.add(&key, 4, 4).unwrap();
+        let mut removals = Removals::new(5);
+        removals.push_row(7, 3, smallvec::smallvec![Value::from(70)]);
+        let started = std::time::Instant::now();
+        store.restore_removed_key(&*index, &key, 3, Some(&removals));
+        assert!(started.elapsed() >= RESTORE_WAIT);
+        assert_eq!(index.get_row_ids_equal(&key).as_slice(), [4]);
     }
 
     /// A commit that applied its versions and then failed its marker takes
