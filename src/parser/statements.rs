@@ -814,6 +814,14 @@ impl Parser<'_> {
                 }
             }
 
+            if let Some(repeated) = super::scope::repeated_from_name(&left, &right) {
+                self.add_error(format!(
+                    "table or alias '{}' is named more than once in FROM",
+                    repeated.value
+                ));
+                return None;
+            }
+
             left = Expression::JoinSource(Box::new(JoinTableSource {
                 token,
                 left: Box::new(left),

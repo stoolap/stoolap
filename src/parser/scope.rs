@@ -458,6 +458,39 @@ pub(crate) fn from_shows(source: &Expression, name: &str) -> bool {
     shows
 }
 
+/// The first name `right`, a join's right side, shows that its left side
+/// shows too: one query level names each of its FROM entries once
+pub(crate) fn repeated_from_name<'a>(
+    left: &Expression,
+    right: &'a Expression,
+) -> Option<&'a Identifier> {
+    match right {
+        Expression::JoinSource(j) => {
+            repeated_from_name(left, &j.left).or_else(|| repeated_from_name(left, &j.right))
+        }
+        entry => shown_name(entry).filter(|shown| shows_name(left, &shown.value_lower)),
+    }
+}
+
+/// Whether a FROM tree shows `name`, lowercased, as one of its entries
+fn shows_name(source: &Expression, name: &str) -> bool {
+    match source {
+        Expression::JoinSource(j) => shows_name(&j.left, name) || shows_name(&j.right, name),
+        entry => shown_name(entry).is_some_and(|shown| shown.value_lower == name),
+    }
+}
+
+/// The name a FROM entry shows, as written: its alias, else its own name
+fn shown_name(entry: &Expression) -> Option<&Identifier> {
+    match entry {
+        Expression::TableSource(t) => Some(t.alias.as_ref().unwrap_or(&t.name)),
+        Expression::FunctionTableSource(f) => Some(f.alias.as_ref().unwrap_or(&f.function)),
+        Expression::SubquerySource(s) => s.alias.as_ref(),
+        Expression::ValuesSource(v) => v.alias.as_ref(),
+        _ => None,
+    }
+}
+
 /// Each name a FROM tree shows, lowercased, with the table name its alias hides
 fn visit_from_names<'a>(source: &'a Expression, visit: &mut dyn FnMut(&'a str, Option<&'a str>)) {
     let (name, alias) = match source {
