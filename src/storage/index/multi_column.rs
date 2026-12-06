@@ -940,11 +940,16 @@ impl Index for MultiColumnIndex {
 
         if self.orders_built() {
             let mut orders = self.walk_orders.write();
-            for &(row_id, values) in &removed {
-                Self::order_remove_in(&mut orders, values, row_id);
-            }
-            for &(row_id, values) in added {
-                Self::order_insert_in(&mut orders, values, row_id);
+            // As an add batch this large does
+            if removed.len().max(added.len()) >= Self::WALK_ORDER_BATCH_DROP {
+                orders.clear();
+            } else {
+                for &(row_id, values) in &removed {
+                    Self::order_remove_in(&mut orders, values, row_id);
+                }
+                for &(row_id, values) in added {
+                    Self::order_insert_in(&mut orders, values, row_id);
+                }
             }
         }
         Ok(())

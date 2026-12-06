@@ -2437,6 +2437,10 @@ pub struct VersionStore {
     upsert_mutex: Arc<parking_lot::Mutex<()>>,
     /// Commits between their index updates and their versions being visible
     publishing: AtomicUsize,
+    /// Commits holding in a unique index keys their rows gave up, from their
+    /// index updates until the keys are out: the indexes then hold keys no
+    /// view sees, and no read answers from them alone
+    keeping_keys: AtomicUsize,
     /// Raised while an index is filled and added: a commit that would begin
     /// publishing waits for it to fall; see `hold_commits_for_index`
     index_build: AtomicBool,
@@ -2662,6 +2666,7 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             publishing: AtomicUsize::new(0),
+            keeping_keys: AtomicUsize::new(0),
             index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
             newest_commit_seq: AtomicI64::new(0),
@@ -2713,6 +2718,7 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             publishing: AtomicUsize::new(0),
+            keeping_keys: AtomicUsize::new(0),
             index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
             newest_commit_seq: AtomicI64::new(0),
@@ -5426,6 +5432,9 @@ impl VersionStore {
     /// wholesale change running, and every commit that changed an entry
     /// visible to it. A probe answers when the same token holds after it
     pub fn index_token(&self, view: &StatementView) -> Option<u64> {
+        if self.keeping_keys.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
         self.token(&self.index_seq, view)
     }
 
@@ -8999,6 +9008,8 @@ pub struct TransactionVersionStore {
     index_undo: Mutex<SmallVec<[IndexUndo; 2]>>,
     /// The commit left in `index_undo` unique keys its rows gave up
     keeps_keys: AtomicBool,
+    /// The rows such a commit claimed, held until those keys are out
+    held_claims: Mutex<SmallVec<[i64; 1]>>,
     /// The keys the commit published before taking them out of the indexes,
     /// until it is visible or undone
     removals: Mutex<Option<Arc<Removals>>>,
@@ -9337,6 +9348,7 @@ impl TransactionVersionStore {
             write_set: None,
             index_undo: Mutex::new(SmallVec::new()),
             keeps_keys: AtomicBool::new(false),
+            held_claims: Mutex::new(SmallVec::new()),
             removals: Mutex::new(None),
             commit_seq: AtomicI64::new(0),
             applied: Mutex::new(SmallVec::new()),
@@ -9793,20 +9805,49 @@ impl TransactionVersionStore {
     /// Takes out the unique keys the commit left in their indexes, once
     /// its change is visible and nothing of it will be taken back
     fn settle_kept_keys(&self) {
-        if self.end_kept_keys() {
+        if self.keeps_keys.load(Ordering::Relaxed) {
             settle_kept_entries(&self.index_undo.lock());
+            self.end_kept_keys();
+            // The rows' claims, held so no writer gave a row a key the
+            // settle then took out, go with the keys
+            self.release_held_claims();
+        }
+    }
+
+    /// Lets go of the claims a commit that kept keys held past its writes
+    fn release_held_claims(&self) {
+        let mut row_ids = std::mem::take(&mut *self.held_claims.lock());
+        match row_ids.as_slice() {
+            [] => {}
+            [row_id] => self.parent_store.release_row_claim(*row_id, self.txn_id),
+            _ => {
+                // Sorted for a deterministic locking order
+                row_ids.sort_unstable();
+                self.parent_store
+                    .release_row_claims_batch(&row_ids, self.txn_id);
+            }
         }
     }
 
     /// Notes that the commit keeps given-up keys in `index_undo`
     fn keep_keys(&self) {
         // Only the committing thread writes the note
-        self.keeps_keys.store(true, Ordering::Relaxed);
+        if !self.keeps_keys.load(Ordering::Relaxed) {
+            self.keeps_keys.store(true, Ordering::Relaxed);
+            self.parent_store
+                .keeping_keys
+                .fetch_add(1, Ordering::SeqCst);
+        }
     }
 
-    /// Ends the note of [`Self::keep_keys`]; whether there was one
-    fn end_kept_keys(&self) -> bool {
-        self.keeps_keys.swap(false, Ordering::Relaxed)
+    /// Ends the note of [`Self::keep_keys`]
+    fn end_kept_keys(&self) {
+        if self.keeps_keys.load(Ordering::Relaxed) {
+            self.keeps_keys.store(false, Ordering::Relaxed);
+            self.parent_store
+                .keeping_keys
+                .fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// The sequence the commit of this transaction publishes under, given
@@ -9823,6 +9864,7 @@ impl TransactionVersionStore {
         }
         // The rows the transaction claimed are free for the next writer now,
         // not when the last handle to this store is dropped
+        self.release_held_claims();
         self.release_all_claims();
     }
 
@@ -10789,7 +10831,11 @@ impl TransactionVersionStore {
         // Must drain the entire write_set — external claims from track_external_claim()
         // have no corresponding local_versions entry.
         if let Some(write_set) = self.write_set.as_mut() {
-            if write_set.len() == 1 {
+            if self.keeps_keys.load(Ordering::Relaxed) {
+                // A commit that keeps unique keys holds its claims until the
+                // keys go: see settle_kept_keys
+                (self.held_claims.get_mut()).extend(write_set.drain().map(|(row_id, _)| row_id));
+            } else if write_set.len() == 1 {
                 // Single-claim fast path: avoid Vec allocation
                 if let Some((row_id, _)) = write_set.drain().next() {
                     self.parent_store.release_row_claim(row_id, self.txn_id);
@@ -11488,7 +11534,21 @@ impl TransactionVersionStore {
             let index = &indexes[*idx];
             match op {
                 IndexOp::Added => {
-                    let _ = index.remove(values, row_id, row_id);
+                    // The key the row kept goes back in with the new one
+                    // out, in one change: a multi-column index's prefix
+                    // keeps the row
+                    let kept = completed_ops.iter().find_map(|(at, op, kept)| {
+                        (at == idx && *op == IndexOp::Kept).then_some(kept.as_slice())
+                    });
+                    match kept {
+                        Some(kept) => {
+                            let _ =
+                                index.replace_batch_slice(&[(row_id, values)], &[(row_id, kept)]);
+                        }
+                        None => {
+                            let _ = index.remove(values, row_id, row_id);
+                        }
+                    }
                 }
                 IndexOp::Removed => {
                     let _ = index.add(values, row_id, row_id);
@@ -11649,6 +11709,9 @@ impl TransactionVersionStore {
         // commit/rollback (e.g., transaction panics, implicit drop on scope exit).
         // Without this, claims in uncommitted_writes would leak permanently,
         // blocking future UPDATE/DELETE on those rows.
+        if !self.held_claims.get_mut().is_empty() {
+            self.release_held_claims();
+        }
         self.release_all_claims();
 
         // Return maps to the pool for reuse by future transactions.

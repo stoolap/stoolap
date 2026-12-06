@@ -111,14 +111,18 @@ pub trait Index: Send + Sync {
         Ok(())
     }
 
-    /// Takes the entries `removed` out and puts `added` in, or changes
-    /// nothing and gives the error. A unique index refuses a key of
-    /// `added` held by a row other than its own, except where `removed`
-    /// takes that row's key out.
+    /// Takes the entries `removed` out and puts `added` in. A unique index
+    /// refuses a key of `added` held by a row other than its own, except
+    /// where `removed` takes that row's key out.
     ///
-    /// A unique index makes both one change, so no other call sees a key
-    /// passed from one row to another as free. This default takes the
-    /// entries out first and puts them back if the add fails
+    /// The B-tree, hash, bitmap and multi-column indexes make both one
+    /// change, so no other call sees a key passed from one row to another
+    /// as free, and on an error change nothing. This default takes the
+    /// entries out first and, if the add fails, puts `removed` back: it
+    /// changes nothing only when `add_batch_slice` takes all its entries or
+    /// none and every entry of `removed` was in the index. The commit calls
+    /// it on the primary key index, whose add cannot fail, and on HNSW
+    /// indexes, whose unique keys it checked before
     fn replace_batch_slice(
         &self,
         removed: &[(i64, &[Value])],

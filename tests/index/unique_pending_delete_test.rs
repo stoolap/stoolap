@@ -22,7 +22,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use stoolap::test_failpoints::{
-    before_commit_marker, before_commit_visible, fail_wal_syncs_under, FailpointGuard,
+    after_commit_visible, before_commit_marker, before_commit_visible, fail_wal_syncs_under,
+    FailpointGuard,
 };
 use stoolap::{Database, Error};
 
@@ -131,6 +132,94 @@ fn a_key_a_deleting_commit_gives_up_is_held_until_its_change_is_visible() {
             }
             db.close().unwrap();
         }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What `sql` gave and what `read` saw on another thread, run while the
+/// commit on this one is visible and still holds the keys its rows gave up
+type Seen = Rc<RefCell<Option<(Result<(), Error>, Vec<i64>)>>>;
+
+fn beside_visible(db: &Database, sql: &'static str, read: fn(&Database) -> Vec<i64>) -> Seen {
+    let seen: Seen = Default::default();
+    let (slot, other) = (Rc::clone(&seen), db.clone());
+    after_commit_visible(move || {
+        let got = std::thread::spawn(move || {
+            let got = other.execute(sql, ()).map(drop);
+            (got, read(&other))
+        })
+        .join()
+        .unwrap();
+        *slot.borrow_mut() = Some(got);
+    });
+    seen
+}
+
+/// A row whose commit gave up its key holds the row until the key is out
+/// of the index: a writer giving the row that key again meanwhile would
+/// lose it to the commit's removal
+#[test]
+fn a_row_is_not_given_back_its_key_while_its_commit_takes_the_key_out() {
+    let _guard = FailpointGuard::new();
+    let mut wrong = Vec::new();
+    for (statement, again) in [
+        ("DELETE FROM q WHERE id = 1", "INSERT INTO q VALUES (1, 7)"),
+        (
+            "UPDATE q SET u = 8 WHERE id = 1",
+            "UPDATE q SET u = 7 WHERE id = 1",
+        ),
+        ("DELETE FROM q", "INSERT INTO q VALUES (1, 7)"),
+        (
+            "UPDATE q SET u = u + 100",
+            "UPDATE q SET u = 7 WHERE id = 1",
+        ),
+    ] {
+        let db = table("memory://unique_pending_given_back");
+        let seen = beside_visible(&db, again, |_| Vec::new());
+        db.execute(statement, ()).unwrap();
+        let got = seen.borrow_mut().take().map(|(got, _)| got);
+        if !matches!(
+            got,
+            Some(Err(Error::WriteConflict {
+                row_id: Some(1),
+                ..
+            }))
+        ) || holders(&db) != (vec![], vec![])
+        {
+            wrong.push(format!("{statement}: {got:?}, {:?}", holders(&db)));
+        }
+        // The keys out, the row takes its key again
+        db.execute(again, ()).unwrap();
+        if holders(&db) != (vec![1], vec![1]) {
+            wrong.push(format!("{statement}, again: {:?}", holders(&db)));
+        }
+        db.close().unwrap();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A read that answers from an index alone does not while a visible
+/// commit still holds there the keys its rows gave up
+#[test]
+fn an_index_read_does_not_count_a_key_a_visible_commit_still_holds() {
+    let _guard = FailpointGuard::new();
+    let mut wrong = Vec::new();
+    for statement in GIVING_UP {
+        let db = table("memory://unique_pending_index_read");
+        let seen = beside_visible(&db, "SELECT 1", |db| {
+            [
+                "SELECT COUNT(DISTINCT u) FROM q",
+                "SELECT COUNT(DISTINCT u + 0) FROM q",
+            ]
+            .map(|sql| db.query_one::<i64, _>(sql, ()).unwrap())
+            .to_vec()
+        });
+        db.execute(statement, ()).unwrap();
+        let counts = seen.borrow_mut().take().map(|(_, counts)| counts);
+        if !counts.as_ref().is_some_and(|c| c[0] == c[1]) {
+            wrong.push(format!("{statement}: {counts:?}"));
+        }
+        db.close().unwrap();
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
@@ -355,14 +444,16 @@ fn a_key_a_failing_commit_moved_to_another_row_comes_back() {
     );
 }
 
-/// `c(id, a, b)` with `(a, b)` unique, holding `(1, 7, 10)`, `(2, 7, 11)`
-/// and `(3, 8, 1)`, its index's prefix `a` built by a read
+/// `c(id, a, b, d)` with `(a, b)` unique and then `d`, holding
+/// `(1, 7, 10)`, `(2, 7, 11)` and `(3, 8, 1)` with no `d`, the prefix `a`
+/// of `c_ab` built by a read
 fn composite(dsn: &str) -> Database {
     let db = Database::open(dsn).unwrap();
     for sql in [
-        "CREATE TABLE c (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL)",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL, d INTEGER)",
         "CREATE UNIQUE INDEX c_ab ON c (a, b)",
-        "INSERT INTO c VALUES (1, 7, 10), (2, 7, 11), (3, 8, 1)",
+        "CREATE UNIQUE INDEX c_d ON c (d)",
+        "INSERT INTO c (id, a, b) VALUES (1, 7, 10), (2, 7, 11), (3, 8, 1)",
     ] {
         db.execute(sql, ()).unwrap();
     }
@@ -417,6 +508,22 @@ fn a_row_whose_composite_key_moves_within_its_prefix_stays_in_the_prefix() {
         assert!(tx.commit().is_err());
         if sevens(&db) != (vec![1, 2], vec![1, 2]) {
             wrong.push(format!("failed, {statement}: {:?}", sevens(&db)));
+        }
+        db.close().unwrap();
+    }
+    // The commit fails on a later index of the same table, `c_d`, once it
+    // moved the row's key in `c_ab`
+    for statement in [
+        "UPDATE c SET b = 20, d = 5 WHERE id = 1",
+        "UPDATE c SET b = b + 100, d = id + 4 WHERE a = 7",
+    ] {
+        let db = composite("memory://unique_pending_composite");
+        let mut tx = db.begin().unwrap();
+        tx.execute(statement, ()).unwrap();
+        db.execute("INSERT INTO c VALUES (9, 9, 9, 5)", ()).unwrap();
+        assert!(tx.commit().is_err());
+        if sevens(&db) != (vec![1, 2], vec![1, 2]) {
+            wrong.push(format!("failed on c_d, {statement}: {:?}", sevens(&db)));
         }
         db.close().unwrap();
     }

@@ -2932,7 +2932,7 @@ impl SegmentedTable {
             .iter()
             .map(|&ci| Self::schema_column_default(hot.schema(), ci))
             .collect();
-        let rid = match segment_mgr.find_row_id_by_values_with_snapshot(
+        let rid = match segment_mgr.find_key_holder_with_snapshot(
             snapshot,
             loads,
             col_indices,

@@ -2964,10 +2964,29 @@ impl SegmentManager {
     /// and lives on the immutable FrozenVolume. Zero invalidation cost.
     /// Find row by values using a pre-captured snapshot (no lock acquisition).
     /// With `loads`, a cold candidate is read through the owner `snapshot`
-    /// captured and kept in `loads`; without, through the live map. A row
-    /// whose tombstone's commit sequence `held` accepts is found as if it
-    /// had none
+    /// captured and kept in `loads`; without, through the live map
     pub fn find_row_id_by_values_with_snapshot(
+        &self,
+        snapshot: &ColdSnapshot,
+        loads: Option<&ColdLoads>,
+        col_indices: &[usize],
+        values: &[&Value],
+        column_defaults: &[Value],
+    ) -> crate::core::Result<Option<i64>> {
+        self.find_key_holder_with_snapshot(
+            snapshot,
+            loads,
+            col_indices,
+            values,
+            column_defaults,
+            &|_| false,
+        )
+    }
+
+    /// [`Self::find_row_id_by_values_with_snapshot`], a row whose
+    /// tombstone's commit sequence `held` accepts found as if it had none:
+    /// its commit is not yet visible, and the row still holds its key
+    pub fn find_key_holder_with_snapshot(
         &self,
         snapshot: &ColdSnapshot,
         loads: Option<&ColdLoads>,

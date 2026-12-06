@@ -11260,7 +11260,6 @@ impl MVCCEngine {
                     &[column],
                     &[value],
                     std::slice::from_ref(&default),
-                    &|_| false,
                 );
                 mgr.publish_loaded(loads.take());
                 found?
