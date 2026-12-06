@@ -374,9 +374,19 @@ fn a_key_taken_while_free_is_refused_at_commit_while_another_commit_takes_it_out
 #[test]
 fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
     let _guard = FailpointGuard::new();
-    for (case, giving_up) in ["DELETE FROM q WHERE id = 3", "DELETE FROM q"]
-        .into_iter()
-        .enumerate()
+    for (case, giving_up) in [
+        &["DELETE FROM q WHERE id = 3"][..],
+        &["DELETE FROM q"],
+        // A row the transaction gave 70 and deleted again, named under
+        // 70 beside row 3 by the batch
+        &[
+            "DELETE FROM q WHERE id = 3",
+            "INSERT INTO q VALUES (0, 70)",
+            "DELETE FROM q WHERE id = 0",
+        ],
+    ]
+    .into_iter()
+    .enumerate()
     {
         let db = table(&format!("memory://unique_pending_put_back_{case}"));
         failing_table(&db);
@@ -384,7 +394,9 @@ fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
         taker.execute("INSERT INTO q VALUES (2, 70)", ()).unwrap();
         db.execute("UPDATE q SET u = 70 WHERE id = 3", ()).unwrap();
         let mut tx = db.begin().unwrap();
-        tx.execute(giving_up, ()).unwrap();
+        for sql in giving_up {
+            tx.execute(sql, ()).unwrap();
+        }
         tx.execute("INSERT INTO r VALUES (1, 5)", ()).unwrap();
         db.execute("INSERT INTO r VALUES (2, 5)", ()).unwrap();
         let (added, wait_added) = std::sync::mpsc::channel();
@@ -414,11 +426,11 @@ fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
                 *taken.borrow_mut() = Some(handle.join().unwrap());
             });
         }
-        assert!(tx.commit().is_err(), "{giving_up}");
+        assert!(tx.commit().is_err(), "{giving_up:?}");
         let taken = taken.borrow_mut().take();
         assert!(
             matches!(taken, Some(Err(Error::UniqueConstraint { row_id: 3, .. }))),
-            "{giving_up}: {taken:?}"
+            "{giving_up:?}: {taken:?}"
         );
         let ids = |sql: &str| -> Vec<i64> {
             db.query(sql, ())
@@ -432,7 +444,7 @@ fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
                 ids("SELECT id FROM q WHERE u + 0 = 70 ORDER BY id"),
             ),
             (vec![3], vec![3]),
-            "{giving_up}"
+            "{giving_up:?}"
         );
         // The index and the rows agree on 70 once row 3 lets it go
         db.execute("DELETE FROM q WHERE id = 3", ()).unwrap();
@@ -443,7 +455,58 @@ fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
                 ids("SELECT id FROM q WHERE u + 0 = 70 ORDER BY id"),
             ),
             (vec![4], vec![4]),
-            "{giving_up}"
+            "{giving_up:?}"
+        );
+    }
+}
+
+/// A statement that read the index while a failing commit had a key out,
+/// and reads that commit's removals only after it put the key back and
+/// ended them, reads the index again and is refused by the row: on its own
+/// and inside a transaction
+#[test]
+fn a_check_straddling_a_failing_commits_put_back_reads_the_index_again() {
+    let _guard = FailpointGuard::new();
+    for (case, in_transaction) in [false, true].into_iter().enumerate() {
+        let db = table(&format!("memory://unique_pending_straddle_{case}"));
+        failing_table(&db);
+        db.execute("UPDATE q SET u = 70 WHERE id = 3", ()).unwrap();
+        let mut tx = db.begin().unwrap();
+        tx.execute("DELETE FROM q WHERE id = 3", ()).unwrap();
+        tx.execute("INSERT INTO r VALUES (1, 5)", ()).unwrap();
+        db.execute("INSERT INTO r VALUES (2, 5)", ()).unwrap();
+        let (found, wait_found) = std::sync::mpsc::channel();
+        let (go, wait_go) = std::sync::mpsc::channel::<()>();
+        let written = Rc::new(RefCell::new(None));
+        {
+            let (written, other) = (Rc::clone(&written), db.clone());
+            stoolap::test_failpoints::after_indexes_published(move || {
+                // The writer finds 70 out of the index and stops before it
+                // reads the removals
+                *written.borrow_mut() = Some(std::thread::spawn(move || {
+                    stoolap::test_failpoints::after_unique_index_found(move || {
+                        found.send(()).unwrap();
+                        wait_go.recv().unwrap();
+                    });
+                    let sql = "INSERT INTO q VALUES (4, 70)";
+                    if in_transaction {
+                        let mut tx = other.begin().unwrap();
+                        let wrote = tx.execute(sql, ()).map(drop);
+                        tx.rollback().unwrap();
+                        wrote
+                    } else {
+                        other.execute(sql, ()).map(drop)
+                    }
+                }));
+                wait_found.recv().unwrap();
+            });
+        }
+        assert!(tx.commit().is_err());
+        go.send(()).unwrap();
+        let wrote = written.borrow_mut().take().unwrap().join().unwrap();
+        assert!(
+            matches!(wrote, Err(Error::UniqueConstraint { row_id: 3, .. })),
+            "in a transaction: {in_transaction}: {wrote:?}"
         );
     }
 }
