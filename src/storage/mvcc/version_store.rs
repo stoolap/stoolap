@@ -5424,8 +5424,6 @@ impl VersionStore {
                 return;
             };
             let held = history.publishing.swap_remove(at);
-            self.removals_in_flight.fetch_sub(1, Ordering::SeqCst);
-            self.removals_ended.fetch_add(1, Ordering::SeqCst);
             let stamp = self
                 .visibility_checker
                 .as_ref()
@@ -5443,6 +5441,12 @@ impl VersionStore {
                 dropped.push(oldest);
             }
         }
+        // Counted ended before it leaves the flight: a commit's check that
+        // finds none in flight finds the end counted and reads the index
+        self.removals_ended.fetch_add(1, Ordering::SeqCst);
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::removals_ending();
+        self.removals_in_flight.fetch_sub(1, Ordering::SeqCst);
         // The keys go outside the lock
         drop(dropped);
     }
@@ -5463,13 +5467,18 @@ impl VersionStore {
                 self.history_identity(index)
                     .is_some_and(|identity| removals.row_of_key(identity, values) == Some(row_id))
             });
-            let taken: SmallVec<[i64; 2]> = (index.get_row_ids_equal(values).into_iter())
-                .filter(|&taker| taker != row_id)
-                .collect();
-            if !published || taken.is_empty() {
+            if !published {
                 return;
             }
-            for taker in taken {
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::restore_add_refused();
+            let holders = index.get_row_ids_equal(values);
+            if holders.contains(&row_id) {
+                return;
+            }
+            // None left: the commit that held the key took its entry out
+            // since, and the add goes again
+            for taker in holders {
                 let _ = index.remove(values, taker, taker);
             }
         }

@@ -133,12 +133,21 @@ fn a_key_a_deleting_commit_gives_up_is_held_until_its_change_is_visible() {
     let _guard = FailpointGuard::new();
     let mut wrong = Vec::new();
     for (stop, at) in [("marker", at_marker as Stop), ("visible", at_visible)] {
-        for statement in GIVING_UP {
+        for (statement, keys) in GIVING_UP.into_iter().zip([1, 2, 0, 2]) {
             let db = table("memory://unique_pending_delete");
             let tried = insert_beside(&db, at, || {});
             db.execute(statement, ()).unwrap();
             if let Err(why) = refused(&tried) {
                 wrong.push(format!("{stop}, {statement}: {why}"));
+            }
+            // The distinct keys the change leaves, by the column and by an
+            // expression no index answers
+            let counted = ["COUNT(DISTINCT u)", "COUNT(DISTINCT u + 0)"].map(|count| {
+                db.query_one::<i64, _>(&format!("SELECT {count} FROM q"), ())
+                    .unwrap()
+            });
+            if counted != [keys, keys] {
+                wrong.push(format!("{stop}, {statement}: distinct keys {counted:?}"));
             }
             // Decided, the key is free
             let after = db.execute("INSERT INTO q VALUES (2, 7)", ());
@@ -358,14 +367,25 @@ fn a_key_taken_while_free_is_refused_at_commit_while_another_commit_takes_it_out
     );
 }
 
-/// A commit that added a key while a failing commit took it out, and checks
-/// it only after that commit put the key back, is refused by its row: one
-/// row's undo and a batch's
+/// Where the failing commit's thread lets the stopped taker check its key:
+/// after the commit, or at a stop of the commit's undo
+type Resume = Option<fn(Box<dyn FnOnce()>)>;
+
+/// A commit that added a key while a failing commit took it out is refused
+/// by its row, whether it checks the key after that commit put the key back
+/// and ended its removals, while those end, or after the put-back was first
+/// refused by the taker's entry: one row's undo and a batch's
 #[test]
 fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
     let _guard = FailpointGuard::new();
-    for (case, giving_up) in ["DELETE FROM q WHERE id = 3", "DELETE FROM q"]
-        .into_iter()
+    let resumes: [Resume; 3] = [
+        None,
+        Some(stoolap::test_failpoints::while_removals_end),
+        Some(stoolap::test_failpoints::after_restore_add_refused),
+    ];
+    let giving_up = ["DELETE FROM q WHERE id = 3", "DELETE FROM q"];
+    for (case, (resume, giving_up)) in (resumes.iter())
+        .flat_map(|resume| giving_up.iter().map(move |sql| (*resume, *sql)))
         .enumerate()
     {
         let db = table(&format!("memory://unique_pending_put_back_{case}"));
@@ -383,9 +403,7 @@ fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
         {
             let committed = Rc::clone(&committed);
             stoolap::test_failpoints::after_indexes_published(move || {
-                // The taker adds 70 while row 3 has it out, and checks it
-                // once the failing commit has put it back and ended its
-                // removals
+                // The taker adds 70 while row 3 has it out, and stops
                 *committed.borrow_mut() = Some(std::thread::spawn(move || {
                     stoolap::test_failpoints::after_commit_index_added(move || {
                         added.send(()).unwrap();
@@ -396,12 +414,26 @@ fn a_key_added_while_a_failing_commit_took_it_out_goes_back_to_its_row() {
                 wait_added.recv().unwrap();
             });
         }
-        assert!(tx.commit().is_err(), "{giving_up}");
-        go.send(()).unwrap();
-        let taken = committed.borrow_mut().take().unwrap().join().unwrap();
+        let taken = Rc::new(RefCell::new(None));
+        let check = {
+            let (committed, taken) = (Rc::clone(&committed), Rc::clone(&taken));
+            move || {
+                go.send(()).unwrap();
+                let handle = committed.borrow_mut().take().unwrap();
+                *taken.borrow_mut() = Some(handle.join().unwrap());
+            }
+        };
+        if let Some(at) = resume {
+            at(Box::new(check));
+            assert!(tx.commit().is_err(), "{giving_up}");
+        } else {
+            assert!(tx.commit().is_err(), "{giving_up}");
+            check();
+        }
+        let taken = taken.borrow_mut().take();
         assert!(
-            matches!(taken, Err(Error::UniqueConstraint { row_id: 3, .. })),
-            "{giving_up}: {taken:?}"
+            matches!(taken, Some(Err(Error::UniqueConstraint { row_id: 3, .. }))),
+            "{case} {giving_up}: {taken:?}"
         );
         let ids = |sql: &str| -> Vec<i64> {
             db.query(sql, ())
