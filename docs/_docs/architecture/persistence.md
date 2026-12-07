@@ -144,7 +144,7 @@ No separate deduplication step is needed.
 When a cold row is deleted or updated, a versioned tombstone is recorded as a `(row_id, commit_seq)` pair:
 
 - **Per-transaction pending**: Tracked on the segment manager, applied at commit with the transaction's commit sequence
-- **Committed tombstones**: Stored in the manifest (V8 format, with a CRC-32C; V6 and V7 manifests still read), persisted atomically
+- **Committed tombstones**: Stored in the manifest (version 9, with a CRC-32C; versions 6 to 8 still read), persisted atomically
 - **Snapshot isolation**: A snapshot transaction sees a tombstone only when its commit was complete as the snapshot began, the same commits whose hot rows it sees. Other tombstones are invisible, so the original cold row remains visible to the older snapshot. Auto-commit transactions see all tombstones.
 - **Cleared after compaction**: Rows are physically removed from the merged volume
 - **Cleared after seal**: When sealed row_ids overlap with existing tombstones, those tombstones are removed (the new volume is authoritative)

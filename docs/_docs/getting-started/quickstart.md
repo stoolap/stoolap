@@ -56,31 +56,18 @@ Without `-q`, the CLI prints how long it took to open the database, `Query execu
 
 ### Agent mode
 
-`--agent`, or the environment variable `STOOLAP_AGENT=1`, writes output for a program to read: JSON Lines on standard output and nothing else there. It is never turned on by detecting a pipe or another tool; `--no-agent` turns it off whatever the variable says. In agent mode the CLI never prompts: it reads `-e`, `-f` or standard input as a script. `stoolap --agent --help` prints a short guide to agent mode in place of the general help, for an agent to read before its first run.
+`--agent`, or the environment variable `STOOLAP_AGENT=1`, writes output for a program to read, such as an AI coding agent or a test script: one JSON line per statement on standard output and nothing else there. `stoolap --agent --help` prints a short guide to it. [CLI Agent Mode]({% link _docs/getting-started/agent-mode.md %}) describes every line, comparing answers by their hash, measuring with `--repeat`, scenarios in their own databases and the `.schema` and `.stats` commands.
 
 ```bash
 stoolap --agent -e "SELECT 1 AS a; SELECT nope"
 ```
 
 ```
-{"stoolap":"0.5.1","commit":"91f751ec...","build":"release","features":["parallel","jemalloc"],"dsn":"memory://"}
-{"stmt":1,"line":1,"ok":true,"columns":["a"],"types":["INTEGER"],"rows":[[1]],"row_count":1}
+{"stoolap":"0.5.2","commit":"...","build":"release","features":["parallel","jemalloc"],"dsn":"memory://"}
+{"stmt":1,"line":1,"ok":true,"columns":["a"],"types":["INTEGER"],"rows":[[1]],"row_count":1,"hash":"ff4ea0efc5072510","order":"unordered"}
 {"stmt":2,"line":1,"ok":false,"error":{"kind":"column_not_found","message":"column 'nope' not found"}}
 {"done":true,"statements":2,"failed":1,"first_failed":2,"open_transaction":false}
 ```
-
-- The first line names the version, the commit, whether the build is a debug or a release build, its features and the connection string.
-- Each statement gives one line, in input order, with its number and the line of the input it starts on. A statement without rows gives `"rows_affected"`, the rows it wrote: an INSERT with ON CONFLICT DO UPDATE counts the rows it inserted or updated, DO NOTHING leaves the skipped ones out. EXPLAIN gives its plan as `"plan"`, an array of its lines, and a query gives `"columns"`, `"types"`, `"rows"` and `"row_count"`, the number of rows it produced.
-- Values are JSON: NULL is `null`, a JSON value is written as itself, a VECTOR as an array, a TIMESTAMP as an RFC 3339 string, and a FLOAT's NaN and infinities as the strings `"NaN"`, `"Infinity"` and `"-Infinity"`. `"types"` gives each column's type over every row the statement produced, `null` when they hold only NULL. A column whose values have more than one type is `"MIXED"`, and only its values are written with their type, `{"t":"TEXT","v":"x"}`.
-- The first 40 rows are shown (`-l N`, `-l 0` for all); when rows were left out the line adds `"shown"` and `"truncated":true`. A text or JSON value longer than 1,000 characters is cut, and the line adds `"cells_truncated":true`; `--full` keeps them whole. The limit is applied to the rows the statement produced: it does not change the statement. `--no-rows` leaves `"rows"` out of every result, keeping `"types"`, `"row_count"`, `"hash"` and the times, for a run that measures or compares and has no use for the values.
-- `"hash"` is a 64-bit hash of every row the statement produced, the ones the limit left out included, over the values and their types, so `1` and `'1'`, or NULL and `'NULL'`, differ. It is the same in every build: two builds, or two runs, that give a statement the same hash gave it the same answer. A statement with an ORDER BY outside every parenthesis has `"order":"ordered"` and a hash that follows the rows' order; any other has `"order":"unordered"` and a hash the order of its rows does not change.
-- A line `-- @case <name>` between statements starts a case: the statements after it, up to the next case, run in a new in-memory database of their own, and their lines carry `"case":"<name>"`. The statements before the first case run in the `-d` database. One process can so run many scenarios that each need a fresh database; the summary adds `"cases"`, each with its statements, its failed ones and whether it left a transaction open. `--on-error stop` skips the rest of the case only.
-- A failed statement gives `"ok":false` and an `"error"` with its `"kind"`, one word per kind of engine error, such as `parse`, `column_not_found`, `unique_constraint` or `query_cancelled`, and its `"message"`; a parse error adds the `"line"` and `"column"` of the input it is at, and a statement the timeout cancelled adds `"timeout_ms"`, the connection's timeout at that point, and a `"hint"` naming `-t`. A PARAMS list that is not a list of values fails with kind `params`.
-- The last line sums up the run: the statements, the failed ones, the first that failed, and whether a transaction was still open at the end, which the close rolls back.
-- A failed statement does not stop the run; `--on-error stop` stops at the first, and the summary counts the statements it skipped. The exit status is 1 when a statement failed. A reader that stops reading, as `| head` does, ends the run with status 1 and nothing on standard error.
-- Every statement has a timeout of 30 seconds unless `-t` or the connection string gives one. `--timing` adds `"elapsed_us"`, the engine's time for each statement: parsing, planning, executing and producing every row, the ones the limit leaves out included. It does not hold the time spent writing the line, which is measured apart and taken out. Without `--timing` the output holds no times. Every time is in microseconds to the nanosecond, such as `7.625`.
-- With `--repeat N` a result adds `"repeat":{"runs":N,"warmup":M,"first_us":..,"min_us":..,"p50_us":..,"p90_us":..,"max_us":..}`, and `"failed"` with the message when a later run failed and stopped the repeats; the line stays `"ok":true` with its rows, and the statement counts as failed in the summary, its case and `--on-error stop`. With `--timing`, `"elapsed_us"` is the first run's time, the same as `"first_us"`. A statement `--repeat` runs once says why: `"repeat":{"runs":1,"skipped":"not_read_only"}`, or `"explain"`.
-- A line starting with a dot between statements is a command of the CLI, written as a statement's line with `"command"`: `.schema` gives every table with its CREATE TABLE, its indexes and its row count, and the views; `.schema <table>` gives one table; `.stats` gives `PRAGMA MEMORY_STATS`, `VOLUME_STATS` and `INDEX_STATS` as rows of objects. An unknown command fails with kind `unknown_command`.
 
 ## Creating a Table
 

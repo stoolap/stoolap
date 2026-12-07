@@ -11,7 +11,6 @@ This page consolidates all known limitations across Stoolap. Each limitation is 
 
 ## JSON
 
-- **No modification functions**: JSON_SET, JSON_INSERT, JSON_REPLACE, and JSON_REMOVE are not yet supported. JSON values can be read and queried but not modified in place.
 - **No path query functions**: JSON_CONTAINS and JSON_CONTAINS_PATH are not yet available.
 - **No JSON property indexing**: Indexes cannot be created on values within JSON documents.
 
@@ -56,7 +55,6 @@ See [ALTER TABLE]({{ '/docs/sql-features/alter-table/' | relative_url }}) for fu
 ## Upsert (ON CONFLICT / ON DUPLICATE KEY)
 
 - **No MySQL VALUES() syntax**: Stoolap uses `EXCLUDED.column` (PostgreSQL-style) instead of MySQL's `VALUES(column)` to reference incoming insert values.
-- **No WHERE on conflict action**: PostgreSQL's `ON CONFLICT ... DO UPDATE SET ... WHERE ...` conditional update is not yet supported.
 
 See [Upsert]({{ '/docs/sql-features/on-duplicate-key-update/' | relative_url }}) for full upsert documentation.
 
@@ -79,7 +77,6 @@ See [WebAssembly]({{ '/docs/drivers/wasm/' | relative_url }}) for WASM usage.
 - **WAL growth under continuous writes**: WAL truncation requires all hot buffers to be empty. Under continuous writes, new rows may arrive between the seal pass and the truncation check. The checkpoint cycle force-seals small tables below the normal threshold, but truly continuous writes can delay truncation until a quiet period or clean close.
 - **Snapshot transactions limit seal throughput**: Active snapshot isolation transactions use cutoff-filtered seal: only rows of commits every open snapshot sees are sealed. Rows of other commits remain in the hot buffer. Under long-running snapshots with high write throughput, the hot buffer grows proportionally to the writes since the snapshot started. Compaction similarly filters: only volumes and tombstones of commits every open snapshot sees are physically applied.
 
-- **Multi-column DISTINCT on large tables**: `SELECT DISTINCT col1, col2 FROM t` on tables with cold volumes does not use dictionary extraction and falls through to a full row scan. Single-column DISTINCT uses dictionary metadata.
 - **Window functions + LIMIT on large tables**: Window functions materialize all rows before LIMIT is applied. `ROW_NUMBER() OVER (...) LIMIT 10` on a large table processes every row. Workaround: use PARTITION BY to enable the streaming window path.
 
 See [Persistence]({{ '/docs/architecture/persistence/' | relative_url }}) for full details.

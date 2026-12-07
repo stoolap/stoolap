@@ -563,7 +563,7 @@ fn write_error(
 
 /// A result's hash, stable from build to build: every row's values and
 /// their types, summed for a result in no order, folded in order for one
-/// with an ORDER BY, so two builds with the same hash gave the same answer
+/// with an ORDER BY, so two builds with the same hash gave the same rows
 #[derive(Default)]
 struct ResultHash {
     acc: u64,
