@@ -3,6 +3,7 @@ layout: doc
 title: MariaDB Storage Engine
 category: Drivers
 order: 13
+icon: mariadb
 ---
 
 # MariaDB Storage Engine
