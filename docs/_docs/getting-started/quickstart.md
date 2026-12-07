@@ -63,7 +63,7 @@ stoolap --agent -e "SELECT 1 AS a; SELECT nope"
 ```
 
 ```
-{"stoolap":"0.5.1","commit":"91f751ec...","build":"release","features":["parallel","jemalloc"],"dsn":"memory://"}
+{"stoolap":"0.5.2","commit":"91f751ec...","build":"release","features":["parallel","jemalloc"],"dsn":"memory://"}
 {"stmt":1,"line":1,"ok":true,"columns":["a"],"types":["INTEGER"],"rows":[[1]],"row_count":1}
 {"stmt":2,"line":1,"ok":false,"error":{"kind":"column_not_found","message":"column 'nope' not found"}}
 {"done":true,"statements":2,"failed":1,"first_failed":2,"open_transaction":false}

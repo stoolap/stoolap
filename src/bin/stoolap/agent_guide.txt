@@ -6,7 +6,7 @@ RUN
   stoolap --agent -d file:///path/to/db -f script.sql    (default -d memory://)
 
 OUTPUT (standard output holds nothing else)
-  {"stoolap":"0.5.1","commit":"...","build":"release","features":[...],"dsn":"memory://"}
+  {"stoolap":"0.5.2","commit":"...","build":"release","features":[...],"dsn":"memory://"}
   {"stmt":1,"line":1,"ok":true,"columns":["a"],"types":["INTEGER"],"rows":[[1]],"row_count":1,"hash":"ff4ea0efc5072510","order":"unordered"}
   {"stmt":2,"line":1,"ok":false,"error":{"kind":"column_not_found","message":"column 'nope' not found"}}
   {"done":true,"statements":2,"failed":1,"first_failed":2,"open_transaction":false}
