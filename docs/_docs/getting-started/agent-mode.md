@@ -107,15 +107,16 @@ The last line gives the statements, the failed ones, the first that failed, and 
 
 ## Comparing answers
 
-`"hash"` is a 64-bit hash of every row a statement produced, those the limit left out included, over the values and their types, so `1` and `'1'`, or NULL and `'NULL'`, differ. It is defined by the CLI, not by a hasher of the build, so it is the same in every build: two builds, or two runs, that give a statement the same hash gave it the same answer.
+`"hash"` is a 64-bit hash of every row a statement produced, those the limit left out included, over the values and their types, so `1` and `'1'`, or NULL and `'NULL'`, differ. It is defined by the CLI, not by a hasher of the build, so it is the same in every build: two builds, or two runs, that give a statement the same hash gave it the same rows.
 
 A statement with an ORDER BY outside every parenthesis has `"order":"ordered"`, and its hash follows the order of its rows. Any other statement has `"order":"unordered"`, and the order of its rows does not change its hash, since that order is not defined.
 
-To check that a change keeps every answer, run one script on both builds and compare the hashes:
+The hash covers the rows only: `SELECT 1 AS a` and `SELECT 1 AS b` have the same hash, and a write has none. To check that a change keeps every answer, run one script on both builds and compare the hash with the rest of each statement's answer, its column names and types, its row count, the rows a write changed, and its error:
 
 ```bash
-diff <(./old/stoolap --agent --no-rows -f queries.sql | jq -c '{stmt, hash, error}') \
-     <(./new/stoolap --agent --no-rows -f queries.sql | jq -c '{stmt, hash, error}')
+keep='{stmt, ok, columns, types, order, row_count, rows_affected, hash, error}'
+diff <(./old/stoolap --agent --no-rows -f queries.sql | jq -c "$keep") \
+     <(./new/stoolap --agent --no-rows -f queries.sql | jq -c "$keep")
 ```
 
 ## Measuring
