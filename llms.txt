@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `db.query_as::<T, _>(sql, params)` maps rows into a type that implements `FromRow`; `db.query_one::<T, _>` reads a single value.
 - Persistent databases take a DSN: `file://./mydb?sync_mode=normal&compression=on&checkpoint_interval=60`. `sync_mode` is `none`, `normal` (default, fsync every second) or `full` (fsync every write).
 
-CLI: `stoolap` (REPL), `stoolap -e "SELECT version()"`, `stoolap --db "file://./mydb"`. A program or an agent runs `stoolap --agent`: one JSON line per statement on standard output; `stoolap --agent --help` explains it.
+CLI: `stoolap` (REPL), `stoolap -e "SELECT version()"`, `stoolap --db "file://./mydb"`. A program or an agent runs `stoolap --agent`: one JSON line per statement on standard output; `stoolap --agent --help` explains it, and https://stoolap.io/docs/getting-started/agent-mode/ describes every line, comparing answers by hash and measuring with `--repeat`.
 
 ## Vector and semantic search
 

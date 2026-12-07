@@ -175,7 +175,7 @@ A line starting with a dot between statements is a command of the CLI. It gives 
 - An unknown command fails with kind `unknown_command`.
 
 ```
-{"stmt":4,"line":4,"ok":true,"command":".schema","tables":[{"table":"orders","create":"CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT NOT NULL, total FLOAT)","indexes":[{"table_name":"orders","index_name":"idx_customer","column_name":"customer","index_type":"BTREE","is_unique":false,"options":""}],"row_count":3}]}
+{"stmt":4,"line":4,"ok":true,"command":".schema","tables":[{"table":"orders","create":"CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT NOT NULL, total FLOAT)","indexes":[{"table_name":"orders","index_name":"idx_customer","column_name":"customer","index_type":"BTREE","is_unique":false,"options":""}],"row_count":3}],"views":[]}
 ```
 
 ## Parameters
