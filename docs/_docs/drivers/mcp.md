@@ -14,15 +14,15 @@ It works with any MCP client that speaks stdio: Claude Desktop, Claude Code, Cur
 
 The server provides 16 tools, 2 resources and 1 prompt. On connection it sends built-in instructions, so the assistant writes correct Stoolap SQL from the first query. Every tool carries MCP annotations (`readOnlyHint`, `destructiveHint`), so a client can approve the read-only ones automatically.
 
-This page describes `@stoolap/mcp` 0.5.1, which runs the Stoolap 0.5.1 engine through [`@stoolap/node`](https://github.com/stoolap/stoolap-node) 0.5.1. Server 0.4.x has a read-only bypass (see [Upgrading from 0.4](#upgrading-from-04)); use 0.5.0 or later if you rely on `--read-only`. Features marked (0.5.2) come with the next release.
+This page describes `@stoolap/mcp` 0.5.2, which runs the Stoolap 0.5.2 engine through [`@stoolap/node`](https://github.com/stoolap/stoolap-node) 0.5.2. Server 0.4.x has a read-only bypass (see [Upgrading from 0.4](#upgrading-from-04)); use 0.5.0 or later if you rely on `--read-only`.
 
 ## Installation
 
 The server is published as `@stoolap/mcp` on npm and in the [MCP Registry](https://registry.modelcontextprotocol.io/) as `io.github.stoolap/mcp`. No manual installation is needed when using `npx`.
 
 Requirements:
-- Node.js 20 or later; 22 or later from 0.5.2
-- `@stoolap/node` 0.5, installed automatically, with prebuilt engine libraries for Linux (x64, arm64), macOS (x64, arm64) and Windows (x64). Its small N-API addon needs a C compiler at install time.
+- Node.js 22 or later
+- `@stoolap/node` 0.5.2, installed automatically, with prebuilt engine libraries for Linux (x64, arm64), macOS (x64, arm64) and Windows (x64). Its small N-API addon needs a C compiler at install time.
 
 The first `npx` run compiles that addon, which can take a while. A client with a short startup timeout may report a failed connection on that first run. Retry once the install has finished, or install the package globally first:
 
@@ -53,9 +53,7 @@ On macOS the Claude Desktop file is `~/Library/Application Support/Claude/claude
 }
 ```
 
-Leave out `--path` for an in-memory database that disappears when the server stops.
-
-From 0.5.2, leaving out `--path` starts the server with no database: the assistant opens one with `open_database`, under the working directory or the `--allow-root` directories, or opens `memory://` for one that disappears when it closes. Claude Desktop starts servers in `/`, so give it `--allow-root` for the directories it may use:
+Leave out `--path` to start the server with no database: the assistant opens one with `open_database`, under the working directory or the `--allow-root` directories, or opens `memory://` for one that disappears when it closes. Claude Desktop starts servers in `/`, so give it `--allow-root` for the directories it may use:
 
 ```json
 {
@@ -98,8 +96,8 @@ The server talks over stdio, so the container must run with `-i`.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--path <path>` | `:memory:`; none from 0.5.2 | Database path or DSN to open at start. Engine options go in the query string, e.g. `./mydata?sync_mode=full&checkpoint_interval=30`. See the [Connection String Reference]({{ '/docs/getting-started/connection-strings/' | relative_url }}). From 0.5.2, without it no database is open until `open_database`. |
-| `--allow-root <dir>` (0.5.2) | see text | Where `open_database` may open a file database; repeatable. Without it: the `--path` database, or, with no `--path` either, the working directory, unless that is the home directory or above it. `memory://` is always allowed. |
+| `--path <path>` | none | Database path or DSN to open at start. Engine options go in the query string, e.g. `./mydata?sync_mode=full&checkpoint_interval=30`. See the [Connection String Reference]({{ '/docs/getting-started/connection-strings/' | relative_url }}). Without it no database is open until `open_database`. |
+| `--allow-root <dir>` | see text | Where `open_database` may open a file database; repeatable. Without it: the `--path` database, or, with no `--path` either, the working directory, unless that is the home directory or above it. `memory://` is always allowed. |
 | `--read-only` | off | Refuse every statement that writes data, schema or engine settings. |
 | `--max-rows <n>` | `1000` | The most rows one call returns. Longer results come back cut, with `truncated: true`. A call can ask for fewer with `max_rows`, never for more. `0` removes the limit. |
 | `--query-timeout <ms>` | `30000` | Stop any statement that runs longer, with the error `query cancelled`. `0` turns it off. Without the flag, a `query_timeout` in the DSN is used instead of the default. |
@@ -107,7 +105,7 @@ The server talks over stdio, so the container must run with `-i`.
 
 ## Tools
 
-### Database (2 tools, 0.5.2)
+### Database (2 tools)
 
 | Tool | Description |
 |------|-------------|
@@ -142,7 +140,7 @@ Columns keep their order and duplicate names (`SELECT a.id, b.id`), and an empty
 | `rollback_transaction` | Rolls it back. |
 | `savepoint` | `create`, `rollback_to` or `release` a named savepoint. |
 
-While a transaction is open, `query`, `execute` and `execute_batch` run inside it and see its uncommitted rows. There is one transaction at a time, on the server's single connection.
+While a transaction is open, `query`, `execute` and `execute_batch` run inside it and see its uncommitted rows. There is one transaction at a time, on the server's single connection. A statement that fails is undone and leaves the transaction open; a COMMIT that fails has rolled the transaction back, and the server then shows none open.
 
 ### Schema (2 tools)
 
@@ -160,7 +158,7 @@ Both leave out the `_sys_table_stats` and `_sys_column_stats` tables in which AN
 | `pragma` | Reads or changes an engine setting, reads a report, or runs a maintenance action (see below). |
 | `verify` | Reads every column volume of a file database, checks each block's checksum, and reports each segment as `ok`, `damaged`, `unreadable` or `failed`. It changes nothing. |
 | `list_functions` | Every built-in SQL function with its signature and semantics, by category. |
-| `version` | Engine and server versions, the open database (`path`, `read_only`, `opened_at`) or `null` (0.5.2), the read-only flag, row limit and query timeout in effect, and the isolation level of the open transaction (`null` when none is open). |
+| `version` | Engine and server versions, the open database (`path`, `read_only`, `opened_at`) or `null`, the read-only flag, row limit and query timeout in effect, and the isolation level of the open transaction (`null` when none is open). |
 
 `pragma` accepts these names:
 
@@ -201,12 +199,12 @@ params: [1, "Alice", 30]
 params: {"id": 1, "name": "Alice"}
 ```
 
-Parameter values are strings, numbers, booleans or null. JSON and VECTOR values are passed as text.
+Parameter values are strings, numbers, booleans or null. JSON and VECTOR values are passed as text. Pass exactly as many positional values as the statement takes (`statement takes 1 parameters but 2 were given`), and use one style per statement: `$n` and `?` together are a parse error.
 
 Two limits come from the Node.js driver, and the instructions tell the assistant about both:
 
 - INTEGER parameters travel as JavaScript numbers, which are exact only up to 2^53. A larger parameter is refused with a hint to pass it as a string, which the engine converts exactly. A result value of magnitude 2^53 or more comes back as a JSON string holding its exact digits.
-- TIMESTAMP values come back as ISO 8601 strings to the millisecond. `CAST(ts AS TEXT)` gives all nine digits.
+- TIMESTAMP values come back as ISO 8601 strings to the millisecond, except a time outside 1677-09-21 to 2262-04-11, which comes back as RFC 3339 text with all its digits (`1453-05-29T10:00:00.123456+00:00`). `CAST(ts AS TEXT)` gives all digits.
 
 ## Usage Examples
 
@@ -266,7 +264,7 @@ COPY users (name, email) FROM '/data/users.csv' WITH (FORMAT CSV, HEADER true)
 
 ### Transactions
 
-Open a transaction with `begin_transaction`; `query` and `execute` then run inside it:
+Open a transaction with `begin_transaction`; `query` and `execute` then run inside it. Here `orders` is `CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, amount FLOAT)`:
 
 ```
 1. begin_transaction(isolation: "snapshot")
@@ -275,7 +273,7 @@ Open a transaction with `begin_transaction`; `query` and `execute` then run insi
 4. commit_transaction()
 ```
 
-Use savepoints for a partial rollback:
+Use savepoints for a partial rollback, here on `CREATE TABLE log (id INTEGER PRIMARY KEY, msg TEXT)`:
 
 ```
 1. begin_transaction()
@@ -302,7 +300,7 @@ CREATE TABLE docs (
 CREATE INDEX idx_emb ON docs(embedding) USING HNSW WITH (metric = 'cosine')
 ```
 
-Query nearest neighbors with `query`. The distance function must match the index metric:
+Query nearest neighbors with `query`, writing the query vector out in full (`...` stands for its other 382 numbers). The distance function must match the index metric:
 
 ```sql
 SELECT id, title, VEC_DISTANCE_COSINE(embedding, '[0.1, 0.2, ...]') AS dist
@@ -333,10 +331,16 @@ Call `verify` on a file database to check every block of its column volumes.
 - **Isolation.** `begin_transaction` always names its level, so a `SET isolation_level` run earlier cannot change what it opens.
 - **Limits.** The row limit keeps one call from returning millions of rows, and the query timeout keeps it from running forever. A cancelled statement changes nothing and the connection stays usable. The driver's row cursor still opens its result on the main thread ([stoolap-node#12](https://github.com/stoolap/stoolap-node/issues/12)), so the server reads the whole result off the main thread before cutting it; the timeout bounds that work.
 - **One call at a time.** Clients may send requests concurrently; the server runs them one after another, so statements of one transaction never interleave.
-- **Where databases open (0.5.2).** `open_database` opens a file database only under an allowed root (see `--allow-root`), checked on the real path after `..` and symlinks are resolved; for a new database, on its nearest existing parent. A symlink swapped in between that check and the open is not caught, so give roots no other user can write to. `read_only` can only narrow `--read-only`, never widen it.
+- **Where databases open.** `open_database` opens a file database only under an allowed root (see `--allow-root`), checked on the real path after `..` and symlinks are resolved; for a new database, on its nearest existing parent. A symlink swapped in between that check and the open is not caught, so give roots no other user can write to. `read_only` can only narrow `--read-only`, never widen it.
 - **COPY ... FROM reads files on the host** with the server process's permissions, so an assistant can load any file the process can read. Run with `--read-only` when that is not acceptable.
 - **Names and values.** Table names are quoted, savepoint names must be plain identifiers, and pragma names and values are checked before they reach SQL.
 - **Clean shutdown.** When the client disconnects or the process gets SIGINT, SIGTERM or SIGHUP, an open transaction is rolled back and the database is closed cleanly.
+
+## Upgrading to 0.5.2
+
+- Engine 0.5.2 moves a database's files to a new layout at its first open, and 0.5.1 or earlier cannot open it afterwards (`unsupported manifest version 9`). Copy the database directory first if you may need to go back, and do not run the `--reset-volumes --restore` that 0.5.1's error suggests on it: that removes its data.
+- A database that 0.5.1 wrote with a TIMESTAMP holding digits below a microsecond outside 1680 to 2254 does not open in 0.5.2; the error names the table, column and row. Round that time to the microsecond with 0.5.1, then upgrade.
+- Several statements that gave NULL or ignored a value now fail: arithmetic or SUM/AVG over TEXT or BOOLEAN, a CAST the value cannot be read as, a double-quoted word no column carries, an extra positional parameter, an unknown PRAGMA or SET name, one table named twice in FROM. The engine's [release notes](https://github.com/stoolap/stoolap/releases/tag/v0.5.2) list every change.
 
 ## Upgrading from 0.4
 

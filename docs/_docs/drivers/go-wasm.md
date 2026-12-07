@@ -29,7 +29,7 @@ The two drivers expose the same API: positional and named parameters, prepared s
 ## Requirements
 
 - Go 1.25+
-- A `stoolap.wasm` built from Stoolap 0.5.0 or newer. `NewEngine` reports which export an older binary lacks.
+- A `stoolap.wasm` built from Stoolap 0.5.2; the bundled one is 0.5.2. `NewEngine` reports which export an older binary lacks.
 
 ## Installation
 
@@ -37,7 +37,7 @@ The two drivers expose the same API: positional and named parameters, prepared s
 go get github.com/stoolap/stoolap-go/wasm
 ```
 
-A prebuilt `stoolap.wasm` (5 MB) is included in the module and available on the [releases page](https://github.com/stoolap/stoolap-go/releases).
+A prebuilt `stoolap.wasm` (11 MB) is included in the module and available on the [releases page](https://github.com/stoolap/stoolap-go/releases).
 
 ## Quick Start
 
@@ -64,18 +64,17 @@ func main() {
     db, _ := engine.OpenMemory(ctx)
     defer db.Close()
 
-    db.Exec(ctx, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")
-    db.Exec(ctx, "INSERT INTO users VALUES (1, 'Alice', 30), (2, 'Bob', 25)")
+    db.Exec(ctx, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+    db.Exec(ctx, "INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob')")
 
-    rows, _ := db.Query(ctx, "SELECT id, name, age FROM users ORDER BY id")
+    rows, _ := db.Query(ctx, "SELECT id, name FROM users ORDER BY id")
     defer rows.Close()
 
     for rows.Next() {
         var id int64
         var name string
-        var age int64
-        rows.Scan(&id, &name, &age)
-        fmt.Printf("id=%d name=%s age=%d\n", id, name, age)
+        rows.Scan(&id, &name)
+        fmt.Printf("id=%d name=%s\n", id, name)
     }
 }
 ```
@@ -131,7 +130,7 @@ See [Connection String Reference]({{ '/docs/getting-started/connection-strings/'
 
 ## Parameters
 
-Positional parameters are `$1`, `$2`, etc. or `?`. Named parameters are `:name`; a name may be used more than once in a statement. A statement uses one style or the other, and every parameter it names must be supplied.
+Positional parameters are `$1`, `$2`, etc. or `?`. Named parameters are `:name`; a name may be used more than once in a statement. A statement uses one style or the other, and every parameter it names must be supplied. A positional list longer than the statement's placeholders is an error.
 
 ```go
 // Direct API, positional
@@ -149,7 +148,7 @@ db.ExecContext(ctx, "INSERT INTO users VALUES ($1, $2)", 1, "Alice")
 rows, _ := db.QueryContext(ctx, "SELECT * FROM users WHERE id = :id", sql.Named("id", 1))
 ```
 
-Parameter values may be `nil`, `int64`, `int`, `int32`, `float64`, `float32`, `bool`, `string`, `[]byte` (VECTOR or BLOB) and `time.Time`. A nil `[]byte` binds as NULL; an empty `[]byte{}` or an empty string binds as an empty value. There is no size limit on a parameter: the WASM arena grows to fit it.
+Parameter values may be `nil`, `int64`, `int`, `int32`, `float64`, `float32`, `bool`, `string`, `[]byte` (a VECTOR as packed little-endian f32) and `time.Time`. A nil `[]byte` binds as NULL; an empty `[]byte{}` or an empty string binds as an empty value. A `time.Time` binds as nanoseconds since the epoch when an int64 holds it (1677-09-21 to 2262-04-11) and as RFC 3339 text otherwise, which the engine reads into a TIMESTAMP of years 0000 to 9999; a year beyond that is an error. There is no size limit on a parameter: the WASM arena grows to fit it.
 
 ## Transactions
 
@@ -173,7 +172,7 @@ tx.Exec(ctx, "DELETE FROM users")
 tx.Rollback() // changes discarded
 ```
 
-`Commit` and `Rollback` consume the transaction; using it afterwards returns an error.
+`Commit` and `Rollback` consume the transaction; using it afterwards returns an error. A refused `Commit` has already rolled the transaction back and returns the engine's message; `Rollback` after it does nothing. A write that meets another transaction's uncommitted change fails at once with a message beginning `write conflict:` instead of waiting for that transaction to end. Errors from the WASM driver are plain `error` values carrying the engine's message.
 
 ## Prepared Statements
 
@@ -218,7 +217,7 @@ if err := rows.Err(); err != nil {
 }
 ```
 
-`Scan` accepts `*int64`, `*float64`, `*string`, `*bool`, `*time.Time`, `*[]byte`, the `sql.Null*` types and `*any`. The destination count must match the column count. Scanning a non-text column into a string gives the engine's own text form, the same as `CAST(x AS TEXT)`. A TEXT column in a recognised timestamp form scans into `time.Time`; anything else into `time.Time` is an error.
+`Scan` accepts `*int64`, `*float64`, `*string`, `*bool`, `*time.Time`, `*[]byte`, the `sql.Null*` types and `*any`. The destination count must match the column count. Scanning a non-text column into a string gives the engine's own text form, the same as `CAST(x AS TEXT)`. A TEXT column in a recognised timestamp form scans into `time.Time`; anything else into `time.Time` is an error. A TIMESTAMP value outside the int64 nanosecond range (1677-09-21 to 2262-04-11) arrives from the engine as its RFC 3339 text: `Scan` into `time.Time` or `sql.NullTime` and `rows.Timestamp(i)` parse it, while `Scan` into `any`, `FetchAll`, `QueryAll` and the `database/sql` driver hand over the text, because the result carries no column types to tell such a cell from a TEXT column.
 
 Typed accessors read the current row without a `Scan`: `rows.IsNull(i)`, `rows.Int64(i)`, `rows.Float64(i)`, `rows.Bool(i)` and `rows.Timestamp(i)`. They convert between numeric types the way the engine does.
 
@@ -266,9 +265,6 @@ db.Exec(ctx, "VACUUM")
 
 // Backup: create a full .bin snapshot for disaster recovery
 db.Exec(ctx, "PRAGMA snapshot")
-
-// Statistics: update optimizer cost estimates
-db.Exec(ctx, "ANALYZE my_table")
 ```
 
 **Important**: `PRAGMA checkpoint` is the most critical command for file-based WASM databases. Without it, data stays in the hot buffer (high memory) and the WAL grows indefinitely. Call it periodically (e.g., every 60 seconds or after bulk writes).
@@ -287,7 +283,11 @@ For production file-based workloads with automatic background maintenance, use t
 | BOOLEAN | `bool` | `sql.NullBool` |
 | TIMESTAMP | `time.Time` | `sql.NullTime` |
 | JSON | `string` | `sql.NullString` |
-| VECTOR/BLOB | `[]byte` | `[]byte` (nil for NULL) |
+| VECTOR | `[]byte` (packed little-endian f32) | `[]byte` (nil for NULL) |
+
+## Upgrading to 0.5.2
+
+A database the 0.5.2 engine has opened does not open with 0.5.1 or earlier: copy the directory first if you may need to go back. A row with a timestamp outside 1680 to 2254 that has digits below a microsecond stops the open; give it a time the engine stores, with the release that wrote it, then upgrade. Several statements that answered NULL now fail: a CAST its target cannot read, arithmetic or SUM and AVG over text, a double-quoted word that names no column, an unknown PRAGMA or SET, and a positional parameter list longer than the statement's placeholders. `KEY` is a reserved word; write a column of that name as `"key"`.
 
 ## Thread Safety
 
@@ -310,7 +310,7 @@ rustup target add wasm32-wasip1
 cd stoolap
 cargo build --profile max --target wasm32-wasip1 --features ffi --no-default-features
 
-# Optimize (31 MB -> 5 MB)
+# Optimize (14 MB -> 11 MB)
 wasm-opt -Oz target/wasm32-wasip1/max/stoolap.wasm -o stoolap.wasm
 ```
 

@@ -22,9 +22,15 @@ Or add it to your `Gemfile`:
 gem "stoolap"
 ```
 
-Requires Ruby `>= 3.3` and a stable [Rust toolchain](https://rustup.rs) at install time. The native extension is compiled from source on your machine via rake-compiler + rb-sys.
+Requires Ruby `>= 3.3` and a stable [Rust toolchain](https://rustup.rs), 1.89 or newer, at install time. The native extension is compiled from source on your machine via rake-compiler + rb-sys.
 
-The Stoolap engine is compiled into the extension, so no separate library is needed. Driver 0.5.1 ships the Stoolap 0.5.1 engine.
+The Stoolap engine is compiled into the extension, so no separate library is needed. Driver 0.5.2 ships the Stoolap 0.5.2 engine.
+
+### Upgrading to 0.5.2
+
+- A database that 0.5.2 has opened does not open in 0.5.1 or earlier. Copy the database directory before the upgrade if you may need to go back.
+- These raise `Stoolap::Error`: too many positional parameters, a CAST that cannot convert, arithmetic or SUM/AVG on text, an unknown PRAGMA or SET, and a FROM that names a table twice. A double-quoted word is always a name (write text in single quotes), and `KEY` is a reserved word.
+- A TIMESTAMP holds years 0000 to 9999; digits below a microsecond are stored only from 1680-01-01 to 2254-01-01, and a `Time` with them outside that range raises.
 
 ## Quick Start
 
@@ -131,17 +137,17 @@ Pass configuration as query parameters in the path:
 
 ```ruby
 # Maximum durability (fsync on every WAL write)
-Stoolap::Database.open("./mydata?sync=full")
+Stoolap::Database.open("./ledger?sync=full")
 
 # High throughput (no fsync, larger buffers)
-Stoolap::Database.open("./mydata?sync=none&wal_buffer_size=131072")
+Stoolap::Database.open("./events?sync=none&wal_buffer_size=131072")
 
 # Custom checkpoint interval with compression
-Stoolap::Database.open("./mydata?checkpoint_interval=60&compression=on")
+Stoolap::Database.open("./archive?checkpoint_interval=60&compression=on")
 
 # Multiple options
 Stoolap::Database.open(
-  "./mydata?sync=full&checkpoint_interval=120&compact_threshold=8&wal_max_size=134217728"
+  "./orders?sync=full&checkpoint_interval=120&compact_threshold=8&wal_max_size=134217728"
 )
 ```
 
@@ -359,7 +365,7 @@ db.query("SELECT * FROM users WHERE id = :id", { "$id" => 1 })
 Rules for parameter values:
 
 - A named placeholder without a value in the Hash raises `Stoolap::Error` (`named parameter :id has no value`). Keys that the SQL does not use are ignored.
-- A positional Array shorter than the number of placeholders raises `Stoolap::Error`.
+- A positional Array must hold exactly one value per `$n` placeholder; too few and too many both raise `Stoolap::Error`.
 - A Hash needs `:name` placeholders in the SQL; pass an Array for `$1, $2, ...`.
 - `:name` inside a string literal is plain text, not a placeholder.
 
@@ -387,6 +393,22 @@ rescue Stoolap::Error => e
 end
 ```
 
+`Stoolap::Error#kind` gives the engine's error kind as a Symbol, such as `:write_conflict`, `:not_null_constraint`, `:unique_constraint`, `:primary_key_constraint`, `:parse`, `:invalid_argument` or `:table_read_only` (`nil` for errors the driver raises itself). `#retryable?` is true when running the work again may succeed: a write conflict, an aborted transaction, a schema or view that changed underneath it. A write that meets another transaction's uncommitted change to the same row fails at once with a write conflict; it does not wait.
+
+```ruby
+attempts = 0
+begin
+  db.transaction do |tx|
+    tx.execute("UPDATE users SET name = $1 WHERE id = $2", ["Alice", 1])
+  end
+rescue Stoolap::Error => e
+  retry if e.retryable? && (attempts += 1) < 3
+  raise
+end
+```
+
+A COMMIT the engine refuses, for example on a constraint checked at commit, raises the engine's error and ends the transaction. `Database#transaction` and `Transaction#with_rollback` pass that error on as it is.
+
 Invalid parameter types raise `TypeError`:
 
 ```ruby
@@ -406,7 +428,7 @@ end
 | `String` | `TEXT` | UTF-8, returned as UTF-8-encoded `String` |
 | `true` / `false` | `BOOLEAN` | |
 | `nil` | `NULL` | Any column type |
-| `Time` | `TIMESTAMP` | Nanosecond precision; timezone-aware converted to UTC, naive treated as UTC |
+| `Time` | `TIMESTAMP` | Years 0000 to 9999; nanoseconds from 1680 to 2254, microseconds outside (a `Time` with digits below a microsecond outside that range raises); converted to UTC |
 | `Symbol` | `TEXT` | Converted to its string name |
 | `Hash` | `JSON` | Serialized via `JSON.dump` (requires `require "json"`) |
 | `Array` | `JSON` | Serialized via `JSON.dump` |
@@ -416,9 +438,9 @@ Any other type passed as a parameter raises `TypeError`.
 
 Query results map back the same way, with these differences:
 
-- `TIMESTAMP` columns come back as UTC `Time` objects with nanosecond precision.
+- `TIMESTAMP` columns come back as UTC `Time` objects with the precision stored.
 - `JSON` columns come back as their JSON text in a `String`; call `JSON.parse` to get a `Hash` or `Array`.
-- `VECTOR` columns come back as `Array<Float>`.
+- `VECTOR` columns come back as `Array<Float>`; the elements are stored as 32-bit floats.
 - Result Hash keys are frozen `String`s. When two columns share a name, the last one wins; alias them to keep both.
 
 ## Vector Similarity Search
@@ -459,7 +481,7 @@ SQL
 
 # Read vectors back as Array<Float>
 row = db.query_one("SELECT embedding FROM documents WHERE id = 1")
-row["embedding"]  # => [0.1, 0.2, 0.3]
+row["embedding"]  # => [0.10000000149011612, 0.20000000298023224, 0.30000001192092896] (32-bit floats)
 ```
 
 ### Vector class
@@ -509,7 +531,7 @@ Stoolap is a full-featured embedded SQL database:
 - **Aggregations**: `GROUP BY`, `HAVING`, `ROLLUP`, `CUBE`, `GROUPING SETS`.
 - **Vector similarity search** with HNSW indexes over `l2`, `cosine`, `ip`.
 - **Indexes**: B-tree, hash, bitmap (auto-selected), HNSW, multi-column composite.
-- **131 built-in functions**: string, math, date/time, JSON, vector, aggregate.
+- **Built-in functions**: string (including `REGEXP_REPLACE`), math, date/time, JSON (including `JSON_SET`, `JSON_INSERT`, `JSON_REPLACE`, `JSON_REMOVE` and the table function `JSON_EACH`), vector, aggregate.
 - **Immutable volume storage** with columnar format, zone maps, bloom filters, LZ4 compression.
 - **WAL + checkpoint cycles** for crash recovery.
 - **Aggregation pushdown** to cold volume statistics (`COUNT`, `SUM`, `MIN`, `MAX`).
@@ -518,7 +540,7 @@ Stoolap is a full-featured embedded SQL database:
 ## Building from Source
 
 Requires:
-- [Rust](https://rustup.rs) (stable)
+- [Rust](https://rustup.rs) (stable, 1.89 or newer)
 - Ruby `>= 3.3`
 - A C toolchain for the Ruby header files
 
