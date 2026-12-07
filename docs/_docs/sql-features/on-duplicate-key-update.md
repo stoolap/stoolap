@@ -21,6 +21,13 @@ ON CONFLICT (conflict_column1, ...) DO UPDATE SET
     column1 = EXCLUDED.column1,
     column2 = expression;
 
+-- Update only the conflicting rows the WHERE keeps
+INSERT INTO table_name (column1, column2, ...)
+VALUES (value1, value2, ...)
+ON CONFLICT (conflict_column1, ...) DO UPDATE SET
+    column1 = EXCLUDED.column1
+WHERE condition;
+
 -- Skip duplicates silently
 INSERT INTO table_name (column1, column2, ...)
 VALUES (value1, value2, ...)
@@ -221,6 +228,8 @@ ON DUPLICATE KEY UPDATE val = EXCLUDED.val;
 4. **EXCLUDED pseudo-table**: Use `EXCLUDED.column` to reference incoming insert values. Without EXCLUDED, column names in the SET clause refer to the existing row in the target table.
 
 5. **Conflict target**: The column list in ON CONFLICT (...) is optional for DO NOTHING. For DO UPDATE SET, it documents which constraint you expect to conflict on.
+
+   A `WHERE` after `DO UPDATE SET` reads the existing row by its column names and the proposed one through `EXCLUDED`. A conflicting row for which it is FALSE or NULL keeps its values, and the statement neither counts it among the rows affected nor returns it by `RETURNING`: `INSERT INTO t VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE EXCLUDED.v > t.v` changes row 1 only when 5 is greater than its `v`. `ON DUPLICATE KEY UPDATE` takes no `WHERE`.
 
 6. **One row met more than once**: The rows of one statement are applied in order, each against the table as the earlier rows left it, so a later row may conflict with a row an earlier one inserted or updated. `ON DUPLICATE KEY UPDATE` updates that row again: `INSERT INTO t VALUES (1, 'a'), (1, 'b') ON DUPLICATE KEY UPDATE v = 'b'` leaves `v = 'b'`. `ON CONFLICT (...) DO UPDATE` refuses it: `INSERT INTO t VALUES (1, 'a'), (1, 'b') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v` fails with `ON CONFLICT DO UPDATE cannot affect a row a second time in one statement` and writes nothing. `ON CONFLICT DO NOTHING` skips the later row. Subqueries in the statement still read the tables as the statement found them (see [Subqueries in ON CONFLICT]({% link _docs/sql-features/subqueries.md %}#subqueries-in-on-conflict)).
 
