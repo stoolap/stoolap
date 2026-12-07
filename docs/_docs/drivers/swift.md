@@ -16,13 +16,15 @@ High-performance Swift driver for Stoolap. Calls the Rust engine directly throug
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/stoolap/stoolap-swift.git", from: "0.5.1")
+    .package(url: "https://github.com/stoolap/stoolap-swift.git", from: "0.5.2")
 ]
 ```
 
 The package links `StoolapC.xcframework`, the engine's C API built as a static library for macOS and iOS, which Swift Package Manager downloads from the [release](https://github.com/stoolap/stoolap-swift/releases). No Rust toolchain is needed.
 
-Driver 0.5.1 is built on Stoolap engine 0.5.1. Requires macOS 12+ or iOS 15+. To build the engine from source instead, see [Building from Source](#building-from-source).
+Driver 0.5.2 is built on Stoolap engine 0.5.2. Requires macOS 12+ or iOS 15+. To build the engine from source instead, see [Building from Source](#building-from-source).
+
+A database directory that 0.5.2 has opened does not open in 0.5.1 or earlier, so copy it before an upgrade if you may need to go back.
 
 ## Quick Start
 
@@ -85,7 +87,7 @@ See [Connection Strings]({{ '/docs/getting-started/connection-strings/' | relati
 | `prepare(sql)` | `PreparedStatement` | Create a prepared statement |
 | `begin()` | `Transaction` | Begin a transaction |
 | `withTransaction(_:)` | Generic | Auto-commit/rollback closure |
-| `Database.version` | `String` | Engine version, e.g. `"0.5.1"` |
+| `Database.version` | `String` | Engine version, e.g. `"0.5.2"` |
 
 `exec` parses the whole script before it runs anything: a syntax error anywhere runs none of it. After a runtime error, the statements before the failing one stay applied.
 
@@ -258,16 +260,19 @@ let stmt = try await db.prepare("SELECT * FROM users WHERE id = $1")
 
 ## Parameters
 
-Parameters are positional (`$1`, `$2`, ...) and passed as `[Value]`. Every parameter the statement uses needs a value: a missing one is an error, not `NULL`.
+Parameters are positional (`$1`, `$2`, ...) and passed as `[Value]`. A statement takes exactly as many values as it has slots: a missing value is an error, not `NULL`, and so is an extra one.
 
 ```swift
 // Throws: $2 has no value
 _ = try db.query("SELECT * FROM users WHERE id = $1 AND name = $2", [.integer(1)])
+
+// Throws: statement takes 1 parameters but 2 were given
+_ = try db.query("SELECT * FROM users WHERE id = $1", [.integer(1), .integer(2)])
 ```
 
 ## Error Handling
 
-All methods throw `StoolapError` on failure:
+All methods throw `StoolapError` on failure. `message` is the engine's message, `kind` says what failed and `isRetryable` whether the same work may succeed if run again:
 
 ```swift
 do {
@@ -275,7 +280,26 @@ do {
     try db.execute("INSERT INTO users VALUES ($1, $2, $3)",
                    [.integer(1), .text("Alice"), .null])
 } catch let error as StoolapError {
-    print("Database error: \(error.message)")
+    print("Database error: \(error.message)")  // primary key constraint failed with 1 already exists in this table
+    print(error.kind)                          // primaryKeyConstraint
+    print(error.isRetryable)                   // false
+}
+```
+
+The C API reports an error as a message only, so `kind` is read from it. Its cases are `.writeConflict`, `.transactionAborted`, `.schemaChanged`, `.viewOvertaken`, `.tableReadOnly`, `.notNullConstraint`, `.primaryKeyConstraint`, `.uniqueConstraint`, `.checkConstraintViolation`, `.tableCheckViolation`, `.foreignKeyViolation`, and `.other` for any other error. Each case's `rawValue` is the engine's name for it, such as `write_conflict`.
+
+`isRetryable` is true for the first four. A write that another open transaction's write is in the way of fails at once with `.writeConflict`; it does not wait. Roll back and run the whole transaction again from a new `begin()`, and do the same when a COMMIT fails with a retryable error. A COMMIT refused because another transaction committed the same key first fails with `.primaryKeyConstraint`, which is not retryable, and the transaction's writes are not applied.
+
+```swift
+for attempt in 1 ... 3 {
+    do {
+        _ = try db.withTransaction { tx in
+            try tx.execute("UPDATE users SET name = $1 WHERE id = $2", [.text("Ann"), .integer(1)])
+        }
+        break
+    } catch let error as StoolapError where error.isRetryable && attempt < 3 {
+        continue
+    }
 }
 ```
 
@@ -288,12 +312,26 @@ do {
 | `.text(String)` | `TEXT` | UTF-8 encoded |
 | `.boolean(Bool)` | `BOOLEAN` | |
 | `.null` | `NULL` | Any type |
-| `.timestamp(Date)` | `TIMESTAMP` | Stored in nanoseconds; `Date` holds about 0.1 µs at current dates, years 1677-2262 |
+| `.timestamp(Date)` | `TIMESTAMP` | Years 0000-9999, UTC; see [Timestamps](#timestamps) |
 | `.json(String)` | `JSON` | Pre-serialized JSON string |
 | `.blob(Data)` | `VECTOR` | Packed little-endian f32 bytes (length a multiple of 4); reads back as `.vector` |
 | `.vector([Float])` | `VECTOR` | Packed f32 for similarity search |
 
-Values read back as the same case they were written with, except `.blob`, which reads back as `.vector`. A `.json` parameter that is not valid JSON is an error. A `.timestamp` outside 1677-2262, or a `.blob` whose length is not a multiple of 4, throws before the statement runs.
+Values read back as the same case they were written with, except `.blob`, which reads back as `.vector`, and a `.timestamp` outside 1677-09-21 to 2262-04-11, which reads back as `.text`. A `.json` parameter that is not valid JSON is an error. A `.timestamp` before year 0000 or after 9999, or a `.blob` whose length is not a multiple of 4, throws before the statement runs.
+
+### Timestamps
+
+A TIMESTAMP holds a time from year 0000 to 9999 in the proleptic Gregorian calendar, in UTC. A table stores nanoseconds from 1680-01-01 to 2254-01-01 and microseconds outside that span, so a `.timestamp` bound outside it is rounded to the microsecond. A `Date` holds about 0.1 µs at current dates and less further from 2001; a time read back stays within its own second.
+
+The engine's C API carries a TIMESTAMP as an `Int64` of nanoseconds since 1970, which reaches from 1677-09-21 to 2262-04-11. A `.timestamp` outside that span binds as its RFC 3339 text, which a TIMESTAMP column stores and compares as a time. Such a time comes back as a TEXT cell holding its RFC 3339 text, and the driver cannot tell that cell from a TEXT column, so it reads as `.text`:
+
+```swift
+try db.exec("CREATE TABLE events (id INTEGER PRIMARY KEY, at TIMESTAMP)")
+let fall = Date(timeIntervalSince1970: -16_302_088_800)  // 1453-05-29 10:00:00 UTC
+try db.execute("INSERT INTO events VALUES ($1, $2)", [.integer(1), .timestamp(fall)])
+let at = try db.queryOne("SELECT at FROM events WHERE id = 1")?[0]
+// .text("1453-05-29T10:00:00+00:00")
+```
 
 ## Vector Search
 

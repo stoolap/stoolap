@@ -21,10 +21,10 @@ dotnet add package Stoolap
 Or in your project file:
 
 ```xml
-<PackageReference Include="Stoolap" Version="0.5.0" />
+<PackageReference Include="Stoolap" Version="0.5.2" />
 ```
 
-Driver 0.5.0 is built on Stoolap engine 0.5.0. The package ships the native library for every supported platform under `runtimes/<rid>/native/`. Requires **.NET 8 SDK or newer**. To build from source instead, see [Building from Source](#building-from-source).
+Driver 0.5.2 is built on Stoolap engine 0.5.2. The package ships the native library for every supported platform under `runtimes/<rid>/native/`. Requires **.NET 8 SDK or newer**. To build from source instead, see [Building from Source](#building-from-source).
 
 ## Native Library Loading
 
@@ -140,9 +140,9 @@ db.Query("SELECT * FROM t WHERE id = ? AND name = ?", 1, "hello");
 
 Parameters are marshalled with zero heap allocations in the driver layer: a stack-allocated `Span<StoolapValue>` holds the FFI-ready values, and a stack-allocated 1 KiB `byte*` scratch buffer receives UTF-8 payloads for short string/blob parameters. Only oversized payloads fall back to `Marshal.AllocHGlobal`, which is freed at the end of the call.
 
-Every placeholder needs a value: a missing one is an error, and so is mixing positional (`?`, `$1`) and named (`:name`) placeholders in one statement.
+A statement takes exactly as many values as it has positional placeholders: a missing or an extra value is an error, and so is mixing positional (`?`, `$1`) and named (`:name`) placeholders in one statement.
 
-Supported parameter types: `null` / `DBNull`, `bool`, `sbyte`/`byte`/`short`/`ushort`/`int`/`uint`/`long`/`ulong`, `float`/`double`/`decimal`, `string`, `DateTime`/`DateTimeOffset` (as `TIMESTAMP` with nanosecond precision), `byte[]` / `ReadOnlyMemory<byte>` (as a `VECTOR` payload of packed little-endian `float32` values; any other length is an error, since Stoolap has no byte BLOB type), `float[]` (as `VECTOR`), `Guid` (as `TEXT`).
+Supported parameter types: `null` / `DBNull`, `bool`, `sbyte`/`byte`/`short`/`ushort`/`int`/`uint`/`long`/`ulong`, `float`/`double`/`decimal`, `string`, `DateTime`/`DateTimeOffset` (as `TIMESTAMP`, see [Timestamps](#timestamps)), `byte[]` / `ReadOnlyMemory<byte>` (as a `VECTOR` payload of packed little-endian `float32` values; any other length is an error, since Stoolap has no byte BLOB type), `float[]` (as `VECTOR`), `Guid` (as `TEXT`).
 
 ## Prepared Statements
 
@@ -233,7 +233,8 @@ A transaction keeps its database's native handle alive until it commits, rolls b
 A single `Database` instance owns one query executor and is intended to be used from a single thread at a time. For parallel workloads, call `Clone()` once per worker thread:
 
 ```csharp
-using var main = Database.Open("file:///var/data/mydb");
+using var main = Database.Open("file://./mydb");
+main.Execute("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)");
 
 void Worker()
 {
@@ -267,7 +268,7 @@ A full `System.Data.Common` implementation lives in the `Stoolap.Ado` namespace.
 ```csharp
 using Stoolap.Ado;
 
-using var conn = new StoolapConnection("Data Source=file:///var/data/mydb");
+using var conn = new StoolapConnection("Data Source=memory://");
 conn.Open();
 
 using var cmd = conn.CreateCommand();
@@ -327,6 +328,12 @@ All standard accessors are implemented: `GetInt32`, `GetInt64`, `GetString`, `Ge
 using var conn = new StoolapConnection("Data Source=memory://test");
 conn.Open();
 
+using (var create = conn.CreateCommand())
+{
+    create.CommandText = "CREATE TABLE accounts (id INTEGER PRIMARY KEY, balance INTEGER)";
+    create.ExecuteNonQuery();
+}
+
 using var tx = conn.BeginTransaction();
 using (var cmd = conn.CreateCommand())
 {
@@ -375,7 +382,7 @@ The provider has no native async I/O: the async methods are the `System.Data.Com
 | `double`, `float`, `decimal` | `FLOAT` | `double` |
 | `string` | `TEXT` | `string` |
 | `bool` | `BOOLEAN` | `bool` |
-| `DateTime`, `DateTimeOffset` | `TIMESTAMP` (nanos UTC) | `DateTime` (UTC) |
+| `DateTime`, `DateTimeOffset` | `TIMESTAMP` (nanos UTC, see [Timestamps](#timestamps)) | `DateTime` (UTC) |
 | `string` (JSON) | `JSON` | `string` |
 | `byte[]`, `ReadOnlyMemory<byte>` (packed little-endian f32, length a multiple of 4) | `VECTOR` | `float[]` |
 | `float[]` | `VECTOR` | `float[]` |
@@ -384,7 +391,16 @@ The provider has no native async I/O: the async methods are the `System.Data.Com
 | `enum` | `INTEGER` (underlying value) | `long` |
 | `char` | `TEXT` | `string` |
 
-Any other parameter type throws `NotSupportedException` rather than being stored in some string form. `ulong` values above `long.MaxValue` throw `OverflowException`, and `DateTime` values outside 1677-09-21 to 2262-04-11 (the range of an i64 nanosecond `TIMESTAMP`) throw `ArgumentOutOfRangeException`.
+Any other parameter type throws `NotSupportedException` rather than being stored in some string form. `ulong` values above `long.MaxValue` throw `OverflowException`.
+
+### Timestamps
+
+The engine stores a `TIMESTAMP` from year 0000 to 9999, but the C API carries one as i64 nanoseconds, which cover only 1677-09-21 to 2262-04-11. Outside that window:
+
+- A `DateTime` parameter is bound as RFC 3339 text (`0001-01-01T00:00:00Z`), which the engine reads into a `TIMESTAMP` column, a comparison with one and `CAST(? AS TIMESTAMP)`. The engine stores digits below a microsecond only from 1680 to 2254 and refuses a far time that has them.
+- A stored value comes back as a TEXT cell holding its RFC 3339 text (`0001-01-01T00:00:00+00:00`). `GetValue`, `Query()` and the ADO.NET `GetValue` return that `string`, and the ADO.NET reader's `GetFieldType` reports `string` when such a value is the first one it sees. `GetDateTime` (on `Rows` and on the ADO.NET reader) parses it into a UTC `DateTime`. A year 0000, which `DateTime` cannot hold, and text that is not a timestamp throw `InvalidCastException`.
+
+A `DateTime` counts 100 ns ticks, so the last two digits of a nanosecond time are dropped on read, always toward the earlier time: `2253-12-31 23:59:59.999999999` reads as `23:59:59.9999999`, never as the next second.
 
 Aggregate results (`SUM`, `AVG` over integer columns) may be returned as `long` or `double` depending on the planner's promotion rules. Use `Convert.ToInt64` / `Convert.ToDouble` when reading aggregate output.
 
@@ -395,13 +411,13 @@ The driver is built around six performance principles:
 1. **Source-generated P/Invoke.** Every native entry point uses `[LibraryImport]`, which generates marshalling stubs at compile time instead of at JIT time. No per-call IL stubs, full AOT compatibility.
 2. **UTF-8 end to end.** Stoolap is UTF-8 throughout, and `StringMarshalling.Utf8` skips the UTF-16 round trip a plain `DllImport` would force.
 3. **Zero-allocation parameter binding.** `Span<StoolapValue>` via `stackalloc` holds FFI values on the stack, and a 1 KiB `byte*` scratch buffer receives short UTF-8 payloads. `[SkipLocalsInit]` on the hot path avoids zeroing the scratch buffer. The driver itself allocates **zero bytes per call**; all per-call heap traffic is at the caller (the `params object?[]` array, value-type boxes, and string interpolations).
-4. **One-call read path.** `Query()` on `Database`, `Transaction` and `PreparedStatement` issues one P/Invoke call: `stoolap_query_params_all` / `stoolap_stmt_query_all` run the statement and pack the whole result into a buffer owned by the handle, so there is no rows handle to open, no second call to fetch, and nothing to free. The buffer is decoded in one pass over a `ReadOnlySpan<byte>`. A prepared point lookup costs about a quarter less than the v0.4 open-fetch-close sequence.
+4. **One-call read path.** `Query()` on `Database`, `Transaction` and `PreparedStatement` issues one P/Invoke call: `stoolap_query_params_all` / `stoolap_stmt_query_all` run the statement and pack the whole result into a buffer owned by the handle, so there is no rows handle to open, no second call to fetch, and nothing to free. The buffer is decoded in one pass over a `ReadOnlySpan<byte>`. A prepared point lookup costs about a quarter less than opening a rows handle, fetching from it and closing it.
 5. **Cached column headers.** Each connection and prepared statement remembers the last result header and reuses its decoded column names when the next result has the same bytes.
 6. **`SafeHandle` everywhere.** Every opaque pointer (`StoolapDB*`, `StoolapStmt*`, `StoolapRows*`, `StoolapTx*`) is wrapped in a `SafeHandle` subclass, so handles are freed on every exception path and during AppDomain teardown without leaking.
 
 ### Running the Benchmark
 
-The driver ships with `benchmark/Stoolap.Benchmark.csproj`, which runs a fixed set of operations against both Stoolap and Microsoft.Data.Sqlite on the same in-memory dataset. Run it yourself:
+The driver ships with `benchmark/Stoolap.Benchmark.csproj`, which runs a fixed set of operations on an in-memory dataset. Run it yourself:
 
 ```bash
 dotnet run --project benchmark/Stoolap.Benchmark.csproj -c Release
@@ -428,6 +444,17 @@ catch (StoolapException ex)
 ```
 
 Inside the ADO.NET layer, the same exception propagates through `DbCommand.ExecuteNonQuery` / `ExecuteReader` calls and can be caught directly as a `StoolapException` or as its base `Exception`.
+
+`StatusCode` is always `1` (`STOOLAP_ERROR`) for an engine error: the C API gives the message text and no error kind, so the message is the only way to tell errors apart. In engine 0.5.2:
+
+- A write that meets another transaction's write fails with a message that starts `write conflict:`. It may be retried, as may `transaction aborted` and messages that end `retry the statement`.
+- A `Commit()` the engine refuses has already rolled the transaction back; a later `Rollback()` or `Dispose()` does nothing.
+- A NULL in a NOT NULL column fails with `not null constraint failed for column <name>`.
+- A write to a table an open left read-only fails with `table '<name>' is read-only: <reason>`.
+
+## Upgrading to 0.5.2
+
+The 0.5.2 package ships engine 0.5.2. A database directory that engine 0.5.2 has opened does not open with engine 0.5.1 or earlier, so copy it before the upgrade if you may need to go back. Engine 0.5.2 refuses several statements that engine 0.5.1 answered with NULL or ran while ignoring a word: a double-quoted word is always a name; arithmetic, CAST and SUM/AVG refuse values they cannot convert; an unknown PRAGMA or SET is an error; a statement takes exactly as many positional parameters as it has placeholders; and `KEY` is reserved. See the [engine release notes](https://github.com/stoolap/stoolap/releases/tag/v0.5.2) for the full list. In this driver, a `DateTime` outside 1677-09-21 to 2262-04-11 is stored as described in [Timestamps](#timestamps), and the engine returns such a value as RFC 3339 text.
 
 ## Architecture
 
@@ -466,7 +493,7 @@ Inside the ADO.NET layer, the same exception propagates through `DbCommand.Execu
 
 ## Testing
 
-The repository ships with a full xUnit suite across thirteen test files, covering both target frameworks (`net8.0` and `net9.0`):
+The repository ships with a full xUnit suite across fourteen test files, covering both target frameworks (`net8.0` and `net9.0`):
 
 - `SmokeTests.cs`. Open/close, execute, query, streaming, prepared statements, transactions, clone, NULL parameters.
 - `ParameterBinderTests.cs`. Scratch-buffer fast path, HGlobal slow path, boundary cases, all primitive types, stackalloc capacity transitions.
@@ -475,10 +502,11 @@ The repository ships with a full xUnit suite across thirteen test files, coverin
 - `CommandAndParameterTests.cs`. Command lifecycle, parameter collection, named parameter rewriting, scalar/non-query execution, positional fallback, missing-parameter errors.
 - `DataReaderTests.cs`. `FieldCount`, `GetName`/`GetOrdinal`, numeric getters, `GetValues`, `IsDBNull`, `NextResult`, empty result, `GetFieldType`, indexers.
 - `SqlFeatureTests.cs`. Aggregates, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`/`OFFSET`, `INNER`/`LEFT JOIN`, `DISTINCT`, `IN`, `LIKE`, CTEs, subqueries, `CASE`, `DROP TABLE`.
-- `ErrorHandlingTests.cs`. Invalid SQL, missing tables, duplicate tables, disposed objects, transaction-after-end, null arguments.
+- `ErrorHandlingTests.cs`. Invalid SQL, missing tables, duplicate tables, disposed objects, transaction-after-end, null arguments, write conflict, refused commit and NOT NULL messages.
 - `TypeRoundTripTests.cs`. Every Stoolap type through both the binary and streaming read paths, including 100 K-byte strings, Unicode payloads, timestamps, vectors, JSON, and NULL.
 - `AdoTests.cs`. ADO.NET connection lifecycle, reader streaming, transaction rollback.
 - `FastPathTests.cs`. One-call queries on every handle, the column header cache across schema changes, transaction reads of uncommitted writes, a transaction outliving its `Database`, engine error messages, streaming every value type.
+- `TimestampRangeTests.cs`. `TIMESTAMP` years 0001 to 9999 through every bind and read path, and nanosecond edges that do not carry into the next second.
 - `AdoContractTests.cs`. Dapper mapping with NULL-first rows, column type look-ahead, connection close and `CloseConnection`, `RecordsAffected`, ordinal and NULL errors, `GetFieldValue`, `GetSchemaTable`, parameter type rules.
 - `RegressionTests.cs`. Driver-contract regressions: `HasRows` accuracy on empty results, `GetFieldType` schema stability before `Read()`, transaction-foreign-connection rejection, transactional `ExecuteReader` streaming behavior.
 
@@ -515,7 +543,7 @@ The build script resolves the stoolap source in this order:
 
 1. `$STOOLAP_ROOT` if set and points at a Cargo project.
 2. `../stoolap` (a sibling checkout next to this repo).
-3. Auto-clones `github.com/stoolap/stoolap` at the version pinned in `STOOLAP_ENGINE_REF` (default `v0.5.0`) into `build/.stoolap-engine/`. The clone is gitignored and reused on subsequent runs.
+3. Auto-clones `github.com/stoolap/stoolap` at the version pinned in `STOOLAP_ENGINE_REF` (default `v0.5.2`) into `build/.stoolap-engine/`. The clone is gitignored and reused on subsequent runs.
 
 It then runs `cargo build --release --features ffi`, detects the host OS/arch, and drops the resulting binary into `runtimes/<rid>/native/`, the standard NuGet convention. This is the same layout the published package uses to ship per-platform binaries.
 

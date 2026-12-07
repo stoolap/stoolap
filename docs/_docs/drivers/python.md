@@ -112,12 +112,15 @@ Pass configuration as query parameters in the path:
 ```python
 # Maximum durability (fsync on every WAL write)
 db = Database.open('./mydata?sync=full')
+db.close()  # one process holds a database at a time; close before reopening
 
 # High throughput (no fsync, larger buffers)
 db = Database.open('./mydata?sync=none&wal_buffer_size=131072')
+db.close()
 
 # Custom checkpoint interval with compression
 db = Database.open('./mydata?checkpoint_interval=60&compression=on')
+db.close()
 
 # Multiple options
 db = Database.open(
@@ -375,7 +378,7 @@ db.query('SELECT * FROM users WHERE id = :id', {'@id': 1})
 db.query('SELECT * FROM users WHERE id = :id', {'$id': 1})
 ```
 
-Every parameter the statement reads must have a value. A named parameter missing from the dict, or a positional list shorter than the statement needs, raises `StoolapError`:
+Every parameter the statement reads must have a value, and a positional list holds exactly as many values as the statement has `$n` slots. A named parameter missing from the dict, or a positional list of the wrong length, raises `StoolapError` with kind `invalid_argument`:
 
 ```python
 db.query('SELECT * FROM users WHERE id = :id', {})
@@ -383,30 +386,45 @@ db.query('SELECT * FROM users WHERE id = :id', {})
 
 db.query('SELECT * FROM users WHERE id = $1', [])
 # StoolapError: invalid argument: Query requires 1 parameters but only 0 provided
+
+db.query('SELECT * FROM users WHERE id = $1', [1, 2])
+# StoolapError: invalid argument: statement takes 1 parameters but 2 were given
 ```
 
-Keys the statement does not read are ignored.
+Named keys the statement does not read are ignored.
 
 ## Error Handling
 
-All methods raise `StoolapError` on errors (invalid SQL, constraint violations, etc.):
+All methods raise `StoolapError` on errors (invalid SQL, constraint violations, etc.). `StoolapError` inherits from `RuntimeError`; `str(e)` is the engine's message, and two attributes let a program branch without parsing it:
+
+- `kind`: the engine's stable name for the error, such as `not_null_constraint`, `primary_key_constraint`, `unique_constraint`, `check_constraint_violation`, `write_conflict`, `parse`, `table_or_view_not_found` or `invalid_argument`. Errors raised by the driver itself have kind `driver`.
+- `retryable`: `True` when running the same statement again may succeed, as after a write conflict with another transaction.
 
 ```python
 from stoolap import Database, StoolapError
 
 try:
-    db.execute('INSERT INTO users VALUES ($1, $2)', [1, None])  # NOT NULL violation
+    db.execute('INSERT INTO users VALUES ($1, $2, $3)', [1, None, None])  # NOT NULL violation
 except StoolapError as e:
-    print(f'Database error: {e}')
+    print(f'Database error: {e} (kind={e.kind})')
+    # Database error: not null constraint failed for column name (kind=not_null_constraint)
 
 # Invalid SQL raises at prepare time
 try:
     db.prepare('INVALID SQL HERE')
 except StoolapError as e:
-    print(f'Parse error: {e}')
+    print(f'Parse error: {e}')  # e.kind == 'parse'
+
+try:
+    db.execute('UPDATE users SET name = $1 WHERE id = $2', ['Alicia', 1])
+except StoolapError as e:
+    if e.retryable:  # another transaction has an uncommitted write on the row
+        ...
+    else:
+        raise
 ```
 
-`StoolapError` inherits from `RuntimeError`.
+A write that another transaction's uncommitted write is in the way of fails at once with kind `write_conflict`; it does not wait for that transaction. A commit over a primary key that another transaction committed first fails with kind `primary_key_constraint`, and the transaction's changes are discarded.
 
 ## Type Mapping
 
@@ -417,14 +435,21 @@ except StoolapError as e:
 | `str` | `TEXT` | UTF-8 encoded |
 | `bool` | `BOOLEAN` | Checked before `int` (bool is a subclass of int in Python) |
 | `None` | `NULL` | Any type |
-| `datetime.datetime` | `TIMESTAMP` | Timezone-aware converted to UTC; naive treated as UTC |
+| `datetime.datetime` | `TIMESTAMP` | Timezone-aware converted to UTC; naive treated as UTC; microsecond precision, years 1 to 9999 (see below) |
 | `dict` | `JSON` | Serialized via `json.dumps()` |
 | `list` | `JSON` | Serialized via `json.dumps()` |
+| `Vector` | `VECTOR(N)` | `list[float]` on output |
+
+A `TIMESTAMP` is returned as a timezone-aware UTC `datetime`. The engine stores years 0000 to 9999, with digits below a microsecond only from 1680-01-01 to 2254-01-01; Python's `datetime` holds microseconds and years 1 to 9999, so a stored nanosecond value is truncated to the microsecond (never rounded into the next second), a bound `datetime` carries microseconds, and a year 0000 value comes back as an ISO 8601 string such as `'0000-01-01T00:00:00Z'`. A `str` bound to a `TIMESTAMP` column is parsed by the engine and stored as a timestamp.
+
+## Upgrading
+
+stoolap-python 0.5.2 runs on Stoolap 0.5.2. A database directory opened by 0.5.2 does not open in 0.5.1 or earlier. Copy the directory before upgrading if you may need to go back. In-memory databases are not affected. The engine also answers some SQL differently than 0.5.1; the list is in the [Stoolap 0.5.2 release notes](https://github.com/stoolap/stoolap/releases/tag/v0.5.2) under "Changes to check before upgrading".
 
 ## Building from Source
 
 Requires:
-- [Rust](https://rustup.rs) (stable)
+- [Rust](https://rustup.rs) 1.89 or newer
 - [Python](https://python.org) >= 3.9
 - [maturin](https://www.maturin.rs) (`pip install maturin`)
 

@@ -18,7 +18,7 @@ For a pure Go driver with no shared library dependency, see [Go WASM Driver]({{ 
 ## Requirements
 
 - Go 1.25+
-- Stoolap 0.5.0 or later (`libstoolap` built with the `ffi` feature)
+- Stoolap 0.5.2 (`libstoolap` built with the `ffi` feature); the bundled libraries are 0.5.2
 - `CGO_ENABLED=0` works (no C compiler needed)
 - `CGO_ENABLED=1` also works (if linked with other CGO code)
 
@@ -176,7 +176,7 @@ db.ExecContext(ctx, "INSERT INTO users VALUES (:id, :name, :age)",
     sql.Named("id", 1), sql.Named("name", "Alice"), sql.Named("age", 30))
 ```
 
-Every parameter the statement reads must have a value; a missing one is an error before any row is read or written. A name in the argument list that the statement does not use is ignored.
+Every parameter the statement reads must have a value; a missing one is an error before any row is read or written. A positional list longer than the statement's placeholders is an error too. A name in the argument list that the statement does not use is ignored.
 
 ## Reading Results
 
@@ -251,13 +251,15 @@ if err != nil {
     panic(err)
 }
 
-tx.ExecParams(ctx, "INSERT INTO users VALUES ($1, $2)",
-    []any{int64(1), "Alice"})
+tx.ExecParams(ctx, "INSERT INTO users VALUES ($1, $2, $3)",
+    []any{int64(1), "Alice", int64(30)})
 
 if err := tx.Commit(); err != nil {
     panic(err)
 }
 ```
+
+A refused `Commit` has already rolled the transaction back and consumed it; start a new one. A write that meets another transaction's uncommitted change fails at once with a write conflict instead of waiting for that transaction to end.
 
 ### Snapshot Isolation
 
@@ -288,14 +290,14 @@ With `database/sql`, a statement prepared on a `*sql.Tx` runs inside that transa
 Parse once, execute many times:
 
 ```go
-stmt, err := db.Prepare(ctx, "INSERT INTO users VALUES ($1, $2)")
+stmt, err := db.Prepare(ctx, "INSERT INTO users VALUES ($1, $2, $3)")
 if err != nil {
     panic(err)
 }
 defer stmt.Close()
 
 for i := int64(1); i <= 1000; i++ {
-    stmt.ExecContext(ctx, []any{i, "User"})
+    stmt.ExecContext(ctx, []any{i, "User", int64(30)})
 }
 ```
 
@@ -456,7 +458,9 @@ The `database/sql` driver handles this automatically. Each connection in the poo
 | BOOLEAN | `bool` | `bool`, `sql.NullBool` |
 | TIMESTAMP | `time.Time` | `time.Time`, `sql.NullTime` |
 | JSON | `string` | `string`, `sql.NullString` |
-| VECTOR/BLOB | `[]byte` | `[]byte` (nil for NULL) |
+| VECTOR | `[]byte` (packed little-endian f32) | `[]byte` (nil for NULL) |
+
+A `time.Time` binds as nanoseconds since the epoch when an int64 holds it (1677-09-21 to 2262-04-11) and as RFC 3339 text otherwise, which the engine reads into a TIMESTAMP of years 0000 to 9999; a year beyond that is an error. A TIMESTAMP column value outside the nanosecond range arrives from the engine as its RFC 3339 text: `Rows.Timestamp`, `Scan` into `time.Time` and `sql.NullTime` parse it, while `Scan` into `any`, `FetchAll`, `QueryAll` and the `database/sql` driver hand over the text, because the result carries no column types to tell such a cell from a TEXT column. The engine keeps nanoseconds for years 1680 to 2254 and microseconds outside that range.
 
 Every column can also be scanned into `string` or `any`. Scanning into a `string` gives the engine's text form, the same as `CAST(x AS TEXT)`, except that a float whose shortest representation ends in an exact decimal tie may round its last digit differently. Scanning TEXT into `time.Time` accepts RFC 3339 with Z or an offset, ISO and SQL style with an optional fraction, a bare date, and `YYYY/MM/DD HH:MM:SS`; text in another form is a Scan error.
 
@@ -496,6 +500,27 @@ if errors.As(err, &stErr) && stErr.IsConstraintViolation() {
 | `ErrForeignKeyViolation` | Foreign key violation |
 | `ErrTableNotFound` | Table does not exist |
 | `ErrTableExists` | Table already exists |
+| `ErrColumnNotFound` | Column does not exist |
+| `ErrParse` | SQL text could not be parsed |
+| `ErrWriteConflict` | Another transaction's write was in the way; retryable |
+| `ErrTransactionAborted` | The engine aborted the transaction; retryable |
+| `ErrTableReadOnly` | The open left the table read-only |
+| `ErrQueryCancelled` | The statement hit `query_timeout` |
+| `ErrDatabaseLocked` | Another process holds the database |
+
+Use `IsRetryable()` to tell a failure worth running again (a write conflict with another transaction, an aborted transaction, a statement overtaken by a schema change) from a real one:
+
+```go
+if errors.As(err, &stErr) && stErr.IsRetryable() {
+    // start a new transaction and run it again
+}
+```
+
+The C API hands over only the error message, so the codes are read from the text the engine writes.
+
+## Upgrading to 0.5.2
+
+A database the 0.5.2 engine has opened does not open with 0.5.1 or earlier: copy the directory first if you may need to go back. A row with a timestamp outside 1680 to 2254 that has digits below a microsecond stops the open; give it a time the engine stores, with the release that wrote it, then upgrade. Several statements that answered NULL now fail: a CAST its target cannot read, arithmetic or SUM and AVG over text, a double-quoted word that names no column, an unknown PRAGMA or SET, and a positional parameter list longer than the statement's placeholders. `KEY` is a reserved word; write a column of that name as `"key"`.
 
 ## Thread Safety
 

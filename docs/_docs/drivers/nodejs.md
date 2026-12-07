@@ -26,6 +26,10 @@ A C compiler is required to build the thin N-API addon on install (compiled auto
 - **Linux**: `sudo apt-get install build-essential` (or equivalent)
 - **Windows**: [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with "Desktop development with C++"
 
+### Upgrading to 0.5.2
+
+Driver 0.5.2 ships engine 0.5.2. A file database that 0.5.2 has opened does not open in 0.5.1 or earlier (its manifest is version 9), so copy the database directory before the upgrade if you may need to go back. Engine 0.5.2 refuses several statements with an error: a positional parameter the statement has no slot for, a double-quoted word that is not a column name, arithmetic or `SUM` on text, a `CAST` that cannot convert, an unknown `PRAGMA`. `KEY` is a reserved word; write a column of that name as `"key"`. The engine's release notes list every change: https://github.com/stoolap/stoolap/releases/tag/v0.5.2
+
 ## Quick Start
 
 ```js
@@ -183,7 +187,8 @@ Controls the durability vs. performance trade-off:
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `sync` | `normal` | Sync mode: `none`, `normal`, or `full` |
+| `sync_mode` (or `sync`) | `normal` | Sync mode: `none`, `normal`, or `full` |
+| `query_timeout` | `0` | Milliseconds a statement may run before the engine cancels it with an error (`0` = no limit) |
 | `checkpoint_interval` | `60` | Seconds between automatic checkpoint cycles |
 | `compact_threshold` | `4` | Sub-target volumes per table before merging |
 | `keep_snapshots` | `3` | Backup snapshots to retain per table |
@@ -200,6 +205,12 @@ Controls the durability vs. performance trade-off:
 | `target_volume_rows` | `1048576` | Target rows per cold volume (min 65536) |
 | `hot_max_rows` | `262144` | Committed hot rows per table that trigger an early seal (`0` = off) |
 | `hot_max_bytes` | `0` | Hot row bytes per table above which commits wait for a seal (`0` = off) |
+| `cleanup` | `on` | Background removal of old row versions and finished transactions |
+| `cleanup_interval` | `60` | Seconds between cleanup passes |
+| `deleted_row_retention` | `300` | Seconds a deleted row version is kept before cleanup removes it |
+| `transaction_retention` | `3600` | Seconds a finished transaction's record is kept |
+
+Unknown parameter names are ignored.
 
 ## Cloning
 
@@ -256,7 +267,7 @@ console.log(cursor.columns); // ['id', 'id']
 for (const [aId, bId] of cursor) { /* ... */ }
 ```
 
-`iterate` and `iterateRaw` run the query's start on the calling thread. A plain scan starts at once, but a query that works before its first row, such as an ORDER BY, a GROUP BY or a join build, blocks the event loop for that long. `iterateAsync` and `iterateRawAsync` (0.5.2) start the query on the threadpool and resolve to the same cursor; on a `PreparedStatement` or a `Transaction` they join its queue of async calls, so a commit queued after the open still closes the cursor.
+`iterate` and `iterateRaw` run the query's start on the calling thread. A plain scan starts at once, but a query that works before its first row, such as an ORDER BY, a GROUP BY or a join build, blocks the event loop for that long. `iterateAsync` and `iterateRawAsync` start the query on the threadpool and resolve to the same cursor; on a `PreparedStatement` or a `Transaction` they join its queue of async calls, so a commit queued after the open still closes the cursor.
 
 ```js
 const cursor = await db.iterateRawAsync('SELECT v, COUNT(*) FROM t GROUP BY v ORDER BY v');
@@ -303,10 +314,10 @@ All methods mirror `Database` but without the `sql` parameter (it's bound at pre
 | `query(params?)` | `querySync(params?)` | Query rows as objects |
 | `queryOne(params?)` | `queryOneSync(params?)` | Query single row |
 | `queryRaw(params?)` | `queryRawSync(params?)` | Query in columnar format |
-| `iterate(params?)` | — | Cursor over rows, `for await` or `for...of` |
-| `iterateRaw(params?)` | — | Cursor over rows as arrays, with `columns` |
-| `iterateAsync(params?)` | — | Cursor opened on the threadpool |
-| `iterateRawAsync(params?)` | — | Raw cursor opened on the threadpool |
+| `iterate(params?)` | | Cursor over rows, `for await` or `for...of` |
+| `iterateRaw(params?)` | | Cursor over rows as arrays, with `columns` |
+| `iterateAsync(params?)` | | Cursor opened on the threadpool |
+| `iterateRawAsync(params?)` | | Raw cursor opened on the threadpool |
 | | `executeBatchSync(paramsArray)` | Execute with multiple param sets |
 | | `finalize()` | Release the prepared statement |
 
@@ -397,10 +408,10 @@ try {
 | `query(sql, params?)` | `querySync(sql, params?)` | Query rows as objects |
 | `queryOne(sql, params?)` | `queryOneSync(sql, params?)` | Query single row |
 | `queryRaw(sql, params?)` | `queryRawSync(sql, params?)` | Query in columnar format |
-| `iterate(sql, params?)` | — | Cursor over rows, closed by commit/rollback |
-| `iterateRaw(sql, params?)` | — | Cursor over rows as arrays, with `columns` |
-| `iterateAsync(sql, params?)` | — | Cursor opened on the threadpool |
-| `iterateRawAsync(sql, params?)` | — | Raw cursor opened on the threadpool |
+| `iterate(sql, params?)` | | Cursor over rows, closed by commit/rollback |
+| `iterateRaw(sql, params?)` | | Cursor over rows as arrays, with `columns` |
+| `iterateAsync(sql, params?)` | | Cursor opened on the threadpool |
+| `iterateRawAsync(sql, params?)` | | Raw cursor opened on the threadpool |
 | `commit()` | `commitSync()` | Commit the transaction |
 | `rollback()` | `rollbackSync()` | Rollback the transaction |
 | | `executeBatchSync(sql, paramsArray)` | Execute with multiple param sets |
@@ -435,7 +446,7 @@ db.querySync(
 );
 ```
 
-A `:name` inside a string literal is left alone, a name used twice is bound once, keys the SQL does not mention are ignored, and a name the object lacks is an error, as is a positional value that is missing. Synchronous ad hoc statements pass named parameters to the engine as they are; a prepared statement, and the asynchronous ad hoc methods, resolve `:name` placeholders in the driver and bind by position, which is the engine's fastest path.
+A `:name` inside a string literal is left alone, a name used twice is bound once, keys the SQL does not mention are ignored, and a name the object lacks is an error. A positional array must hold exactly as many values as the statement has slots: too few and too many are both errors (`statement takes 1 parameters but 2 were given`). Synchronous ad hoc statements pass named parameters to the engine as they are; a prepared statement, and the asynchronous ad hoc methods, resolve `:name` placeholders in the driver and bind by position, which is the engine's fastest path.
 
 ## Error Handling
 
@@ -444,7 +455,7 @@ All methods throw on errors (invalid SQL, constraint violations, etc.):
 ```js
 // Async
 try {
-  await db.execute('INSERT INTO users VALUES ($1, $2)', [1, null]); // NOT NULL violation
+  await db.execute('INSERT INTO users (id, name) VALUES ($1, $2)', [1, null]); // NOT NULL violation
 } catch (err) {
   console.error(err.message);
 }
@@ -464,6 +475,8 @@ try {
 }
 ```
 
+Errors are plain `Error` objects carrying the engine's message; the C API gives the driver no error code, so the message is all there is to branch on. Two messages matter for concurrent writers. A statement that meets a row another open transaction has changed fails at once with a message beginning `write conflict:`; the transaction stays open and can be rolled back and retried. A `commit()` the engine refuses (a primary key or unique check that another commit won, for example) has already rolled the transaction back: the `Transaction` is closed and a new one has to be begun.
+
 ## Type Mapping
 
 | JavaScript | Stoolap | Notes |
@@ -474,10 +487,12 @@ try {
 | `boolean` | `BOOLEAN` | |
 | `null` / `undefined` | `NULL` | |
 | `BigInt` | `INTEGER` | Exact over the full 64-bit range |
-| `Date` | `TIMESTAMP` | Milliseconds; the engine's microseconds are floored |
+| `Date` | `TIMESTAMP` | Milliseconds; the engine's microseconds and nanoseconds are floored. See the note below for years before 1677 or after 2262 |
 | `Float32Array` | `VECTOR(N)` | Returned as `Float32Array` |
 | `Buffer` | `TEXT` (UTF-8) | |
 | `Object` / `Array` | `JSON` (stringified) | |
+
+The engine stores a `TIMESTAMP` from year 0000 to 9999, but its C API carries a timestamp as nanoseconds in a 64-bit integer, which reaches only from 1677-09-21 to 2262-04-11. A `Date` outside that range is bound as ISO 8601 text (`1500-06-15T12:00:00.123Z`), which the engine reads into a `TIMESTAMP` column and in `CAST($1 AS TIMESTAMP)`. A stored timestamp outside that range comes back as a `string` holding its RFC 3339 text (`1500-06-15T12:00:00.123456+00:00`), not as a `Date`: the result carries no column type, so the driver cannot tell such a cell from a `TEXT` value. Check `instanceof Date` when a column may hold such times. Inside the range a `Date` holds the millisecond; `2253-12-31 23:59:59.999999999` reads as `2253-12-31T23:59:59.999Z`, never rounded up into the next second.
 
 ## Vector Support
 

@@ -18,17 +18,19 @@ The driver is published to Maven Central. The JAR bundles the native library for
 <dependency>
     <groupId>io.stoolap</groupId>
     <artifactId>stoolap-java</artifactId>
-    <version>0.5.1</version>
+    <version>0.5.2</version>
 </dependency>
 ```
 
 Gradle:
 
 ```groovy
-implementation 'io.stoolap:stoolap-java:0.5.1'
+implementation 'io.stoolap:stoolap-java:0.5.2'
 ```
 
 Driver 0.5.x runs the Stoolap 0.5 engine. It opens a database written by 0.4.x and moves its files forward on their own; see the [migration guide]({{ '/docs/development/migration-v042-to-v050/' | relative_url }}) before upgrading.
+
+Driver 0.5.2 runs engine 0.5.2. A database it has opened does not open in driver 0.5.1 or earlier, so copy the database directory before the upgrade if you may need to go back. A stored `TIMESTAMP` with digits below a microsecond outside 1680-01-01 to 2254-01-01, which 0.5.1 could store, stops the open; the error names the table, the column and a row to fix with 0.5.1. Read the engine's [0.5.2 release notes](https://github.com/stoolap/stoolap/releases/tag/v0.5.2) before upgrading.
 
 Requires **Java 17+** (tested on Java 17, 21, 25). Supported platforms: macOS (aarch64/x86_64), Linux (x86_64/aarch64), Windows (x86_64).
 
@@ -42,7 +44,7 @@ The driver searches for `libstoolap_jni.{dylib,so,dll}` in this order:
 
 ```bash
 export STOOLAP_LIB=/path/to/stoolap-java/jni/target/release/libstoolap_jni.dylib
-java -cp stoolap-java-0.5.1.jar:your-app.jar your.Main
+java -cp stoolap-java-0.5.2.jar:your-app.jar your.Main
 ```
 
 ## Quick Start
@@ -66,7 +68,7 @@ try (StoolapDB db = StoolapDB.openInMemory()) {
         1L, "Alice", "alice@example.com"
     );
 
-    // Query rows — result contains column names and row data
+    // Query rows: the result holds column names and row data
     BulkDecoder.Result users = db.query("SELECT * FROM users ORDER BY id");
     for (Object[] row : users.rows()) {
         long id = (Long) row[0];
@@ -84,10 +86,10 @@ try (StoolapDB db = StoolapDB.openInMemory()) {
 StoolapDB db = StoolapDB.openInMemory();
 
 // In-memory via DSN
-StoolapDB db = StoolapDB.open("memory://");
+StoolapDB viaDsn = StoolapDB.open("memory://");
 
 // File-based (data persists across restarts)
-StoolapDB db = StoolapDB.open("file:///absolute/path/to/db");
+StoolapDB onDisk = StoolapDB.open("file:///absolute/path/to/db");
 ```
 
 ## Core API Methods
@@ -159,20 +161,22 @@ Pass configuration as query parameters in the DSN:
 
 ```java
 // Maximum durability (fsync on every WAL write)
-StoolapDB db = StoolapDB.open("file:///tmp/mydata?sync_mode=full");
+String dsn = "file:///tmp/mydata?sync_mode=full";
 
 // Custom checkpoint interval with compression
-StoolapDB db = StoolapDB.open(
-    "file:///tmp/mydata?checkpoint_interval=60&wal_compression=on&volume_compression=on"
-);
+dsn = "file:///tmp/mydata?checkpoint_interval=60&wal_compression=on&volume_compression=on";
 
 // Multiple options
-StoolapDB db = StoolapDB.open(
-    "file:///tmp/mydata?sync_mode=full&checkpoint_interval=120&compact_threshold=8"
-);
+dsn = "file:///tmp/mydata?sync_mode=full&checkpoint_interval=120&compact_threshold=8";
+
+try (StoolapDB db = StoolapDB.open(dsn)) {
+    // ...
+}
 ```
 
-All configuration options from the core engine are supported (see the [Python driver](python#persistence) for the full table — the same keys work here).
+Opening the same DSN again while it is open returns another handle on the same engine. The same path with different options is a second engine, and its open fails while the first is open (the files are locked); use `cloneHandle()` for more handles.
+
+All configuration options from the core engine are supported (see the [Python driver](python#persistence) for the full table; the same keys work here).
 
 ## Prepared Statements
 
@@ -246,8 +250,8 @@ try (StoolapTx tx = db.begin(true /* snapshot */)) {
 | `execute(stmt, params...)` / `execute(stmt, Map)` | `long` | Execute a prepared statement within the transaction |
 | `query(stmt, params...)` / `query(stmt, Map)` | `BulkDecoder.Result` | Query a prepared statement within the transaction |
 | `cursor(sql, params...)` / `cursor(stmt, params...)` | `StoolapCursor` | Query within the transaction, in chunks |
-| `commit()` | `void` | Commit; a failed commit leaves the transaction active so it can be rolled back |
-| `rollback()` | `void` | Rollback the transaction |
+| `commit()` | `void` | Commit; a commit the engine refuses has rolled the transaction back, so the transaction has ended either way |
+| `rollback()` | `void` | Rollback the transaction; does nothing once it has ended |
 | `close()` | `void` | Auto-rollback if not committed |
 
 ## Multi-Threaded Use
@@ -346,6 +350,7 @@ try (Connection conn = DriverManager.getConnection("jdbc:stoolap:memory://")) {
 
 ```java
 try (Connection conn = DriverManager.getConnection("jdbc:stoolap:memory://")) {
+    conn.createStatement().execute("CREATE TABLE t (id INTEGER, name TEXT)");
     conn.setAutoCommit(false);
     try (Statement stmt = conn.createStatement()) {
         stmt.executeUpdate("INSERT INTO t VALUES (1, 'a')");
@@ -362,7 +367,7 @@ try (Connection conn = DriverManager.getConnection("jdbc:stoolap:memory://")) {
 }
 ```
 
-With auto-commit off, DML runs in a transaction that begins with the first statement. A Stoolap transaction accepts only DML and savepoints, so DDL commits the open transaction and runs on its own, as in MySQL and Oracle. `SHOW`, `DESCRIBE`, `EXPLAIN` and every `DatabaseMetaData` lookup run outside the transaction and leave it open. The SQL statements `BEGIN` and `COMMIT` commit the open transaction and `ROLLBACK` rolls it back.
+With auto-commit off, DML runs in a transaction that begins with the first statement. A Stoolap transaction accepts only DML and savepoints, so DDL commits the open transaction and runs on its own. `SHOW`, `DESCRIBE`, `EXPLAIN` and every `DatabaseMetaData` lookup run outside the transaction and leave it open. The SQL statements `BEGIN` and `COMMIT` commit the open transaction and `ROLLBACK` rolls it back. A `commit()` the engine refuses ends the transaction, the connection keeps its auto-commit mode, and a later `rollback()` does nothing.
 
 `setTransactionIsolation` takes `TRANSACTION_READ_COMMITTED` (the default) or `TRANSACTION_REPEATABLE_READ`, which runs each transaction on a snapshot; `SERIALIZABLE` is refused.
 
@@ -371,6 +376,8 @@ With auto-commit off, DML runs in a transaction that begins with the first state
 `RETURN_GENERATED_KEYS` adds a `RETURNING` clause for the target table's primary key, and the column-name and column-index forms return those columns:
 
 ```java
+conn.createStatement().execute(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY AUTO_INCREMENT, name TEXT)");
 try (PreparedStatement ps = conn.prepareStatement(
         "INSERT INTO users (name) VALUES (?)", Statement.RETURN_GENERATED_KEYS)) {
     ps.setString(1, "Alice");
@@ -416,7 +423,7 @@ try (HikariDataSource ds = new HikariDataSource(config);
 | `float[]` | `VECTOR(n)` | `float[]` |
 | `null` | `NULL` | `null` |
 
-A `TIMESTAMP` holds 1677-09-21 to 2262-04-11 UTC, and a value outside that range is refused. A `java.sql.Timestamp` binds as its instant, so it reads back unchanged in any JVM time zone. `java.sql.Date` and `java.sql.Time` bind as `yyyy-MM-dd` and `HH:mm:ss` text, which a `TIMESTAMP` column reads as UTC, and JDBC `getDate` and `getTime` read a timestamp's UTC date and time, so they round-trip too. Stoolap has no BLOB type: a `byte[]` parameter is refused, and JDBC `setBytes` throws `SQLFeatureNotSupportedException`. Any other object binds as its `toString()` text.
+A `TIMESTAMP` holds years 0000 to 9999 UTC, with digits below a microsecond only from 1680-01-01 to 2254-01-01 and microseconds outside; a value outside the range, or with digits below a microsecond outside those dates, is refused with a type error (SQLSTATE `22000`). A `java.sql.Timestamp` binds as its instant, so it reads back unchanged in any JVM time zone. A `java.sql.Timestamp` before 1582-10-15 prints in the Julian calendar, as `java.sql` defines it, but holds the same instant; read it with `getObject(i, Instant.class)` or `LocalDateTime.class` to see its proleptic Gregorian date. `java.sql.Date` and `java.sql.Time` bind as `yyyy-MM-dd` and `HH:mm:ss` text, which a `TIMESTAMP` column reads as UTC, and JDBC `getDate` and `getTime` read a timestamp's UTC date and time, so they round-trip too. Stoolap has no BLOB type: a `byte[]` parameter is refused, and JDBC `setBytes` throws `SQLFeatureNotSupportedException`. Any other object binds as its `toString()` text.
 
 Aggregate results (`SUM`, `AVG`, `MIN`, `MAX` over integer columns) may be returned as `Double` depending on the engine's promotion rules. Use `((Number) value).longValue()` when reading aggregate output.
 
@@ -439,7 +446,7 @@ try (StoolapStmt byName = db.prepare("SELECT id FROM users WHERE name = :name"))
 }
 ```
 
-A leading `:`, `@` or `$` on a key is ignored. A placeholder without a value raises `StoolapException`.
+A leading `:`, `@` or `$` on a key is ignored. A placeholder without a value raises `StoolapException`. A statement takes exactly as many positional parameters as it uses: one more or one fewer raises `StoolapException` with SQLSTATE `22023`.
 
 Params are encoded to a compact binary format on the Java side by `ParamEncoder` and decoded in Rust without any JNI reflection, keeping the per-call overhead minimal. Rust refuses a parameter buffer that is truncated, holds text that is not UTF-8, or carries an unknown type.
 
@@ -460,7 +467,7 @@ try (StoolapDB db = StoolapDB.openInMemory()) {
 }
 ```
 
-JDBC code catches `SQLException` the normal way. Errors carry the SQLState of the engine error: `23505` for a unique or primary key violation, `23502` NOT NULL, `23503` foreign key, `40001` a write conflict worth retrying, `42P01` an unknown table, `42601` a syntax error. Using a closed database, statement or transaction raises an exception rather than crashing the JVM.
+JDBC code catches `SQLException` the normal way. Errors carry the SQLState of the engine error: `23505` for a unique or primary key violation, `23502` NOT NULL, `23503` foreign key, `40001` a write conflict worth retrying, `40000` an aborted transaction, `25006` a write to a read-only table, `42P01` an unknown table, `42601` a syntax error. In JDBC an error of class `40` is a `SQLTransactionRollbackException`. A write that meets a row another transaction has changed and not committed fails at once with `40001`; the refused statement leaves its transaction open, so it can run again once the other transaction ends. A `COMMIT` refused by a write conflict has rolled the transaction back, so run the whole transaction again. Using a closed database, statement or transaction raises an exception rather than crashing the JVM.
 
 ## Architecture
 
@@ -497,7 +504,7 @@ Query results are encoded once in Rust and transferred to Java as a single `byte
 
 Requires:
 
-- [Rust](https://rustup.rs) (stable)
+- [Rust](https://rustup.rs) 1.89 or later
 - [Java 17+](https://adoptium.net) (Java 21 LTS or later recommended)
 - [Maven 3.9+](https://maven.apache.org)
 
@@ -513,7 +520,7 @@ export STOOLAP_LIB=$(pwd)/jni/target/release/libstoolap_jni.dylib  # or .so / .d
 mvn verify
 ```
 
-Run the full benchmark against SQLite JDBC:
+Run the full benchmark:
 
 ```bash
 java -Djava.library.path=jni/target/release \

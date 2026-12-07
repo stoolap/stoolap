@@ -17,8 +17,8 @@ High-performance PHP driver for Stoolap. Built as a native PHP extension (C) for
 Download a package matching your PHP version and platform from [GitHub Releases](https://github.com/stoolap/stoolap-php/releases). Packages are built for PHP 8.1 to 8.6 on `linux-x86_64` and `darwin-arm64`. Each archive contains both the PHP extension and the stoolap library.
 
 ```bash
-tar xzf stoolap-v0.5.1-php8.4-linux-x86_64.tar.gz
-cd stoolap-v0.5.1-php8.4-linux-x86_64
+tar xzf stoolap-v0.5.2-php8.4-linux-x86_64.tar.gz
+cd stoolap-v0.5.2-php8.4-linux-x86_64
 
 # Install the shared library
 sudo cp libstoolap.so /usr/local/lib/
@@ -30,7 +30,7 @@ sudo cp stoolap.so $(php-config --extension-dir)/
 
 ### Using PIE
 
-Requires the stoolap shared library (`libstoolap.so` / `libstoolap.dylib`) installed on your system. Driver 0.5.1 needs the Stoolap 0.5.1 library.
+Requires the stoolap shared library (`libstoolap.so` / `libstoolap.dylib`) installed on your system. Driver 0.5.2 needs the Stoolap 0.5.2 library.
 
 ```bash
 pie install stoolap/stoolap-php
@@ -313,7 +313,7 @@ $db->query(
 Rules for parameter values:
 
 - A named placeholder without a value in the array throws `StoolapException`. Keys that the SQL does not use are ignored.
-- A positional list shorter than the number of placeholders throws `StoolapException`.
+- A positional list must have exactly one value per placeholder; a list shorter or longer throws `StoolapException`.
 - An associative array needs `:name` placeholders in the SQL; pass a sequential array for `$1, $2, ...`.
 - `:name` inside a string literal is plain text, not a placeholder.
 
@@ -325,11 +325,13 @@ All methods throw `Stoolap\StoolapException` (extends `\RuntimeException`) on er
 use Stoolap\StoolapException;
 
 try {
-    $db->execute('INSERT INTO users VALUES ($1, $2)', [1, null]); // NOT NULL violation
+    $db->execute('INSERT INTO users (id, name) VALUES ($1, $2)', [1, null]); // NOT NULL violation
 } catch (StoolapException $e) {
-    echo $e->getMessage();
+    echo $e->getMessage(); // not null constraint failed for column name
 }
 ```
+
+The exception carries the engine's message unchanged. The Stoolap C library gives no error code, so the message is the only way to tell errors apart. A write that meets another open transaction's write fails at once with a message that starts with `write conflict:`, which is worth retrying. A `commit()` that fails has already rolled the transaction back, so the `Transaction` object is closed after it throws.
 
 ## Type Mapping
 
@@ -341,12 +343,18 @@ try {
 | `bool` | `BOOLEAN` | |
 | `null` | `NULL` | |
 | `array` / `object` | `JSON` | Auto-encoded/decoded |
-| `DateTimeInterface` | `TIMESTAMP` | Converted to nanoseconds |
+| `DateTimeInterface` | `TIMESTAMP` | Converted to nanoseconds; outside 1677-09-21 to 2262-04-11 sent as UTC text with microseconds |
+
+A `DateTimeInterface` holds microseconds, so a bound time keeps six fraction digits. A TIMESTAMP column stores years 0000 to 9999; a time outside 1677-09-21 to 2262-04-11 has no 64-bit count of nanoseconds, so the driver binds it as text, which the column and `CAST($1 AS TIMESTAMP)` read.
 
 Query results map back the same way, with two exceptions:
 
-- `TIMESTAMP` columns come back as UTC strings in RFC 3339 format with nanoseconds, for example `'2024-01-02T03:04:05.123456000Z'`.
+- `TIMESTAMP` columns come back as UTC strings in RFC 3339 format with nanoseconds, for example `'2024-01-02T03:04:05.123456000Z'`. A time outside 1677-09-21 to 2262-04-11 comes back as the engine's RFC 3339 text for it, for example `'0001-01-01T00:00:00+00:00'`, because the engine hands such a value over as text.
 - `BLOB` columns come back as binary `string` values.
+
+## Upgrading from 0.5.1
+
+Driver 0.5.2 runs the Stoolap 0.5.2 engine. A database that 0.5.2 has opened does not open in 0.5.1 or earlier, so copy the database directory before you upgrade if you may need to go back. Several statements that 0.5.1 answered now fail: a positional parameter too many, a CAST or arithmetic on a value that is not a number, a double-quoted word that names no column (write text in single quotes), an unknown PRAGMA or SET, a FROM that names a table twice, and `KEY` as a bare column name. The [Stoolap 0.5.2 release notes](https://github.com/stoolap/stoolap/releases/tag/v0.5.2) list every change.
 
 ## PHP-FPM / Web Server Support
 
@@ -405,7 +413,7 @@ When not set, daemon mode is auto-detected from the SAPI name (fpm, cgi, apache)
 Requires:
 - [PHP](https://www.php.net) >= 8.1 with development headers (`php-dev` / `php-devel`)
 - C compiler (gcc, clang, or MSVC)
-- The Stoolap 0.5.1 shared library (`libstoolap.dylib` / `libstoolap.so` / `stoolap.dll`), either from [Stoolap releases](https://github.com/stoolap/stoolap/releases) or built from source
+- The Stoolap 0.5.2 shared library (`libstoolap.dylib` / `libstoolap.so` / `stoolap.dll`), either from [Stoolap releases](https://github.com/stoolap/stoolap/releases) or built from source
 
 ```bash
 git clone https://github.com/stoolap/stoolap-php.git
