@@ -111,7 +111,7 @@ The last line gives the statements, the failed ones, the first that failed, and 
 
 A statement with an ORDER BY outside every parenthesis has `"order":"ordered"`, and its hash follows the order of its rows. Any other statement has `"order":"unordered"`, and the order of its rows does not change its hash, since that order is not defined.
 
-The hash covers the rows only: `SELECT 1 AS a` and `SELECT 1 AS b` have the same hash, and a write has none. To check that a change keeps every answer, run one script on both builds and compare the hash with the rest of each statement's answer, its column names and types, its row count, the rows a write changed, and its error:
+The hash covers the rows only: `SELECT 1 AS a` and `SELECT 1 AS b` have the same hash, and a write has none. To check that a change keeps the answers of a script's queries and writes, run it on both builds and compare the hash with the rest of each statement's answer, its column names and types, its row count, the rows a write changed, and its error. The lines of EXPLAIN (`"plan"`) and of the dot commands such as `.schema` are left out; compare those fields by name when you need them:
 
 ```bash
 keep='{stmt, ok, columns, types, order, row_count, rows_affected, hash, error}'
