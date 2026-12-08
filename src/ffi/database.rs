@@ -56,7 +56,7 @@ pub unsafe extern "C" fn stoolap_open(dsn: *const c_char, out_db: *mut *mut Stoo
         *out_db = std::ptr::null_mut();
 
         if dsn.is_null() {
-            error::set_global_error("DSN string is NULL");
+            error::set_global_error(error::invalid_argument("DSN string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -64,7 +64,10 @@ pub unsafe extern "C" fn stoolap_open(dsn: *const c_char, out_db: *mut *mut Stoo
             let dsn_str = match CStr::from_ptr(dsn).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    error::set_global_error(&format!("invalid UTF-8 in DSN: {}", e));
+                    error::set_global_error(error::invalid_argument(&format!(
+                        "invalid UTF-8 in DSN: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -80,14 +83,14 @@ pub unsafe extern "C" fn stoolap_open(dsn: *const c_char, out_db: *mut *mut Stoo
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    error::set_global_error(&e.to_string());
+                    error::set_global_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            error::set_global_error("panic during stoolap_open");
+            error::set_global_panic("stoolap_open");
             STOOLAP_ERROR
         })
     }
@@ -120,14 +123,14 @@ pub unsafe extern "C" fn stoolap_open_in_memory(out_db: *mut *mut StoolapDB) -> 
                         STOOLAP_OK
                     }
                     Err(e) => {
-                        error::set_global_error(&e.to_string());
+                        error::set_global_error(&e);
                         STOOLAP_ERROR
                     }
                 }
             }));
 
         result.unwrap_or_else(|_| {
-            error::set_global_error("panic during stoolap_open_in_memory");
+            error::set_global_panic("stoolap_open_in_memory");
             STOOLAP_ERROR
         })
     }
@@ -181,7 +184,7 @@ pub unsafe extern "C" fn stoolap_clone(db: *const StoolapDB, out_db: *mut *mut S
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
         if out_db.is_null() {
-            error::set_global_error("out_db pointer is NULL");
+            error::set_global_error(error::invalid_argument("out_db pointer is NULL"));
             return STOOLAP_ERROR;
         }
         *out_db = std::ptr::null_mut();
@@ -189,7 +192,7 @@ pub unsafe extern "C" fn stoolap_clone(db: *const StoolapDB, out_db: *mut *mut S
         let handle = match db.as_ref() {
             Some(h) => h,
             None => {
-                error::set_global_error("db handle is NULL");
+                error::set_global_error(error::invalid_argument("db handle is NULL"));
                 return STOOLAP_ERROR;
             }
         };
@@ -206,7 +209,7 @@ pub unsafe extern "C" fn stoolap_clone(db: *const StoolapDB, out_db: *mut *mut S
         }));
 
         result.unwrap_or_else(|_| {
-            error::set_global_error("panic during stoolap_clone");
+            error::set_global_panic("stoolap_clone");
             STOOLAP_ERROR
         })
     }
@@ -233,6 +236,50 @@ pub unsafe extern "C" fn stoolap_errmsg(db: *const StoolapDB) -> *const c_char {
     }
 }
 
+/// Get the kind of the last error for a database handle: the stable
+/// snake_case name the Rust API's `Error::kind()` gives, such as
+/// `"write_conflict"` or `"unique_constraint"`.
+///
+/// Returns `""` if no error. If `db` is NULL, returns the kind of the last
+/// global error (from `stoolap_open`, `stoolap_tx_commit` and
+/// `stoolap_tx_rollback` failures).
+///
+/// The returned pointer is valid until the next API call on this handle.
+///
+/// # Safety
+///
+/// `db` must be a valid `StoolapDB` pointer or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stoolap_errkind(db: *const StoolapDB) -> *const c_char {
+    // SAFETY: the caller upholds the contract in this function's `# Safety` section.
+    unsafe {
+        match db.as_ref() {
+            Some(handle) => error::kind_ptr(&handle.last_error),
+            None => error::global_kind_ptr(),
+        }
+    }
+}
+
+/// Whether the statement that failed with the last error for a database
+/// handle may succeed when run again (the Rust API's `Error::is_retryable()`):
+/// 1 if so, 0 if not or if there is no error. After a failed commit that is
+/// the whole transaction, from a new begin. If `db` is NULL, answers for the
+/// last global error.
+///
+/// # Safety
+///
+/// `db` must be a valid `StoolapDB` pointer or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stoolap_errretryable(db: *const StoolapDB) -> i32 {
+    // SAFETY: the caller upholds the contract in this function's `# Safety` section.
+    unsafe {
+        match db.as_ref() {
+            Some(handle) => error::retryable(&handle.last_error),
+            None => error::global_retryable(),
+        }
+    }
+}
+
 /// Execute a SQL statement without parameters.
 ///
 /// # Safety
@@ -255,7 +302,7 @@ pub unsafe extern "C" fn stoolap_exec(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -263,7 +310,10 @@ pub unsafe extern "C" fn stoolap_exec(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -276,14 +326,14 @@ pub unsafe extern "C" fn stoolap_exec(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_exec");
+            handle.set_panic("stoolap_exec");
             STOOLAP_ERROR
         })
     }
@@ -347,7 +397,7 @@ pub unsafe extern "C" fn stoolap_exec_params_counts(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -355,7 +405,10 @@ pub unsafe extern "C" fn stoolap_exec_params_counts(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -373,14 +426,14 @@ pub unsafe extern "C" fn stoolap_exec_params_counts(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_exec_params");
+            handle.set_panic("stoolap_exec_params");
             STOOLAP_ERROR
         })
     }
@@ -433,7 +486,7 @@ pub unsafe extern "C" fn stoolap_query_params(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -441,7 +494,10 @@ pub unsafe extern "C" fn stoolap_query_params(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -453,14 +509,14 @@ pub unsafe extern "C" fn stoolap_query_params(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_query_params");
+            handle.set_panic("stoolap_query_params");
             STOOLAP_ERROR
         })
     }
@@ -508,7 +564,7 @@ pub unsafe extern "C" fn stoolap_query_params_all(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -516,7 +572,10 @@ pub unsafe extern "C" fn stoolap_query_params_all(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -534,14 +593,14 @@ pub unsafe extern "C" fn stoolap_query_params_all(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_query_params_all");
+            handle.set_panic("stoolap_query_params_all");
             STOOLAP_ERROR
         })
     }
@@ -572,7 +631,7 @@ pub unsafe extern "C" fn stoolap_exec_named(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -580,7 +639,10 @@ pub unsafe extern "C" fn stoolap_exec_named(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -598,14 +660,14 @@ pub unsafe extern "C" fn stoolap_exec_named(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_exec_named");
+            handle.set_panic("stoolap_exec_named");
             STOOLAP_ERROR
         })
     }
@@ -641,7 +703,7 @@ pub unsafe extern "C" fn stoolap_query_named(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -649,7 +711,10 @@ pub unsafe extern "C" fn stoolap_query_named(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -665,14 +730,14 @@ pub unsafe extern "C" fn stoolap_query_named(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_query_named");
+            handle.set_panic("stoolap_query_named");
             STOOLAP_ERROR
         })
     }
@@ -712,7 +777,7 @@ pub unsafe extern "C" fn stoolap_query_named_all(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -720,7 +785,10 @@ pub unsafe extern "C" fn stoolap_query_named_all(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -742,14 +810,14 @@ pub unsafe extern "C" fn stoolap_query_named_all(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_query_named_all");
+            handle.set_panic("stoolap_query_named_all");
             STOOLAP_ERROR
         })
     }

@@ -24,6 +24,8 @@ use crate::api::transaction::Transaction;
 use crate::api::{Database, Rows, Statement};
 use crate::common::CompactArc;
 
+use super::error::LastError;
+
 /// FFI-safe tagged union for passing parameter values across the C boundary.
 #[repr(C)]
 pub struct StoolapValue {
@@ -85,7 +87,7 @@ pub struct StoolapNamedParam {
 /// Opaque handle wrapping a [`Database`] connection.
 pub struct StoolapDB {
     pub(crate) db: Database,
-    pub(crate) last_error: Option<CString>,
+    pub(crate) last_error: Option<LastError>,
     /// Buffer behind `stoolap_query_params_all()`, reused across calls
     pub(crate) packed: Vec<u8>,
 }
@@ -96,7 +98,7 @@ pub(crate) type CachedColumns = (CompactArc<Vec<String>>, Arc<Vec<CString>>);
 /// Opaque handle wrapping a [`Statement`].
 pub struct StoolapStmt {
     pub(crate) stmt: Statement,
-    pub(crate) last_error: Option<CString>,
+    pub(crate) last_error: Option<LastError>,
     /// Pre-computed CString for `stoolap_stmt_sql()`.
     pub(crate) sql_cstr: CString,
     /// Cached column name CStrings (computed on first query, reused thereafter),
@@ -112,14 +114,14 @@ pub struct StoolapStmt {
 /// Opaque handle wrapping a [`Transaction`].
 pub struct StoolapTx {
     pub(crate) tx: Option<Transaction>,
-    pub(crate) last_error: Option<CString>,
+    pub(crate) last_error: Option<LastError>,
 }
 
 /// Opaque handle wrapping a [`Rows`] result set.
 pub struct StoolapRows {
     pub(crate) rows: Option<Rows>,
     pub(crate) has_row: bool,
-    pub(crate) last_error: Option<CString>,
+    pub(crate) last_error: Option<LastError>,
     /// Column names of the result, kept after the rows are consumed
     pub(crate) columns: CompactArc<Vec<String>>,
     /// Column names as CStrings, built on the first `stoolap_rows_column_name()`
@@ -138,44 +140,44 @@ pub struct StoolapRows {
 }
 
 impl StoolapDB {
-    pub(crate) fn set_error(&mut self, msg: &str) {
-        let sanitized = msg.replace('\0', "\\0");
-        self.last_error = CString::new(sanitized).ok();
+    pub(crate) fn set_error(&mut self, error: impl Into<LastError>) {
+        self.last_error = Some(error.into());
+    }
+
+    pub(crate) fn set_panic(&mut self, call: &str) {
+        self.set_error(super::error::panicked(call));
     }
 
     pub(crate) fn error_ptr(&self) -> *const c_char {
-        match &self.last_error {
-            Some(cs) => cs.as_ptr(),
-            None => super::error::empty_cstr(),
-        }
+        super::error::message_ptr(&self.last_error)
     }
 }
 
 impl StoolapStmt {
-    pub(crate) fn set_error(&mut self, msg: &str) {
-        let sanitized = msg.replace('\0', "\\0");
-        self.last_error = CString::new(sanitized).ok();
+    pub(crate) fn set_error(&mut self, error: impl Into<LastError>) {
+        self.last_error = Some(error.into());
+    }
+
+    pub(crate) fn set_panic(&mut self, call: &str) {
+        self.set_error(super::error::panicked(call));
     }
 
     pub(crate) fn error_ptr(&self) -> *const c_char {
-        match &self.last_error {
-            Some(cs) => cs.as_ptr(),
-            None => super::error::empty_cstr(),
-        }
+        super::error::message_ptr(&self.last_error)
     }
 }
 
 impl StoolapTx {
-    pub(crate) fn set_error(&mut self, msg: &str) {
-        let sanitized = msg.replace('\0', "\\0");
-        self.last_error = CString::new(sanitized).ok();
+    pub(crate) fn set_error(&mut self, error: impl Into<LastError>) {
+        self.last_error = Some(error.into());
+    }
+
+    pub(crate) fn set_panic(&mut self, call: &str) {
+        self.set_error(super::error::panicked(call));
     }
 
     pub(crate) fn error_ptr(&self) -> *const c_char {
-        match &self.last_error {
-            Some(cs) => cs.as_ptr(),
-            None => super::error::empty_cstr(),
-        }
+        super::error::message_ptr(&self.last_error)
     }
 }
 
@@ -210,15 +212,15 @@ impl StoolapRows {
         })
     }
 
-    pub(crate) fn set_error(&mut self, msg: &str) {
-        let sanitized = msg.replace('\0', "\\0");
-        self.last_error = CString::new(sanitized).ok();
+    pub(crate) fn set_error(&mut self, error: impl Into<LastError>) {
+        self.last_error = Some(error.into());
+    }
+
+    pub(crate) fn set_panic(&mut self, call: &str) {
+        self.set_error(super::error::panicked(call));
     }
 
     pub(crate) fn error_ptr(&self) -> *const c_char {
-        match &self.last_error {
-            Some(cs) => cs.as_ptr(),
-            None => super::error::empty_cstr(),
-        }
+        super::error::message_ptr(&self.last_error)
     }
 }

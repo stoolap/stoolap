@@ -215,6 +215,31 @@ int32_t stoolap_close(StoolapDB* db);
  */
 const char* stoolap_errmsg(const StoolapDB* db);
 
+/**
+ * Get the kind of the last error for a database handle: one stable
+ * snake_case word, the name the Rust API's Error::kind() gives, such as
+ * "write_conflict", "unique_constraint", "parse" or "invalid_argument".
+ * Branch on it instead of on the message text, which may be reworded.
+ *
+ * @param db  Database handle, or NULL for the last global error
+ *            (from stoolap_open, stoolap_tx_commit and stoolap_tx_rollback
+ *            failures).
+ * @return Pointer valid until the next API call on this handle.
+ *         Returns "" if no error. Must NOT be freed.
+ */
+const char* stoolap_errkind(const StoolapDB* db);
+
+/**
+ * Whether the statement that failed with the last error may succeed when
+ * run again (the Rust API's Error::is_retryable()): another transaction's
+ * write was in the way, or the transaction's view was overtaken. After a
+ * failed commit, run the whole transaction again from a new begin.
+ *
+ * @param db  Database handle, or NULL for the last global error.
+ * @return 1 if retryable, 0 if not or if there is no error.
+ */
+int32_t stoolap_errretryable(const StoolapDB* db);
+
 /* =========================================================================
  * Execute (DDL/DML)
  * ========================================================================= */
@@ -412,6 +437,12 @@ void stoolap_stmt_finalize(StoolapStmt* stmt);
 /** Get the last error message for a statement handle. */
 const char* stoolap_stmt_errmsg(const StoolapStmt* stmt);
 
+/** Get the kind of the last error for a statement handle (see stoolap_errkind). */
+const char* stoolap_stmt_errkind(const StoolapStmt* stmt);
+
+/** Whether the last error for a statement handle is retryable (see stoolap_errretryable). */
+int32_t stoolap_stmt_errretryable(const StoolapStmt* stmt);
+
 /* =========================================================================
  * Transactions
  * ========================================================================= */
@@ -565,6 +596,8 @@ int32_t stoolap_tx_stmt_query_named(
 /**
  * Commit a transaction.
  * The tx handle is consumed (freed) regardless of success or failure.
+ * On failure, read the error with stoolap_errmsg(NULL), stoolap_errkind(NULL)
+ * and stoolap_errretryable(NULL).
  */
 int32_t stoolap_tx_commit(StoolapTx* tx);
 
@@ -576,6 +609,19 @@ int32_t stoolap_tx_rollback(StoolapTx* tx);
 
 /** Get the last error message for a transaction handle. */
 const char* stoolap_tx_errmsg(const StoolapTx* tx);
+
+/**
+ * Get the kind of the last error for a transaction handle (see
+ * stoolap_errkind). With NULL, the kind of the last global error, where a
+ * failed stoolap_tx_commit or stoolap_tx_rollback leaves its error.
+ */
+const char* stoolap_tx_errkind(const StoolapTx* tx);
+
+/**
+ * Whether the last error for a transaction handle is retryable (see
+ * stoolap_errretryable). With NULL, answers for the last global error.
+ */
+int32_t stoolap_tx_errretryable(const StoolapTx* tx);
 
 /* =========================================================================
  * Result set iteration
@@ -665,6 +711,12 @@ void stoolap_rows_close(StoolapRows* rows);
 
 /** Get the last error message for a rows handle. */
 const char* stoolap_rows_errmsg(const StoolapRows* rows);
+
+/** Get the kind of the last error for a rows handle (see stoolap_errkind). */
+const char* stoolap_rows_errkind(const StoolapRows* rows);
+
+/** Whether the last error for a rows handle is retryable (see stoolap_errretryable). */
+int32_t stoolap_rows_errretryable(const StoolapRows* rows);
 
 /* =========================================================================
  * Bulk fetch
