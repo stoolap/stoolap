@@ -644,7 +644,9 @@ If no error has occurred, all `*_errmsg()` functions return an empty string (`""
 
 Branch on the kind of an error, not on its message: messages may be reworded between releases, kinds do not change. Each `*_errmsg()` function has two siblings that take the same handle (NULL included):
 
-- `*_errkind()` returns the kind as one snake_case word, the same name the Rust API's `Error::kind()` and the CLI's agent mode give: for example `write_conflict`, `unique_constraint`, `primary_key_constraint`, `not_null_constraint`, `parse`, `table_or_view_not_found`, `query_cancelled`. A bad argument the C API refuses itself (a NULL pointer, invalid UTF-8, `max_rows` below 1) is `invalid_argument`; a call on a transaction already ended is `transaction_ended`. With no error it returns `""`.
+- `*_errkind()` returns the kind as one snake_case word, the same name the Rust API's `Error::kind()` and the CLI's agent mode give: for example `write_conflict`, `unique_constraint`, `primary_key_constraint`, `not_null_constraint`, `parse`, `table_or_view_not_found`, `query_cancelled`. A bad argument the C API refuses itself (a NULL pointer, invalid UTF-8, `max_rows` below 1) is `invalid_argument`; a call on a transaction already ended is `transaction_ended`; a panic the C API caught is `internal`. With no error it returns `""`.
+
+A panic is caught, and reported as `internal`, only on targets that unwind. On `wasm32-wasip1` a panic aborts: the module traps in the call, which never returns a code, and no `*_errmsg()` records it. The host sees the trap, not an error message.
 - `*_errretryable()` returns 1 when the statement that failed may succeed if run again (another transaction's write was in the way, or the transaction's view was overtaken), 0 otherwise. When a failed `stoolap_tx_commit()` gives 1, run the whole transaction again from a new begin. Do not run it again on any other commit failure: with `wal_outcome_unknown` the log write failed and could not be cut back, so the transaction's outcome is unknown and the next open may still replay it.
 
 ```c
