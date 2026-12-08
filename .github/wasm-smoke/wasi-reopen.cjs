@@ -56,6 +56,17 @@ function call(what, f) {
   return rc;
 }
 
+function close(db) {
+  if (call("close", () => api.stoolap_close(db)) !== 0) process.exit(1);
+}
+
+// Every side index file under the database directory
+function sideFiles(dir) {
+  return fs
+    .readdirSync(dir, { recursive: true })
+    .filter((name) => name.endsWith(".sidx"));
+}
+
 const out = api.__wbindgen_malloc(8, 8);
 
 function open() {
@@ -78,11 +89,18 @@ let db = open();
 exec(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
 exec(db, "INSERT INTO t VALUES (1, 1)");
 exec(db, "ANALYZE t");
-call("close", () => api.stoolap_close(db));
+close(db);
+
+// A build that fails with an I/O error is given up without a panic, so
+// the side file is what shows the build ran
+if (sideFiles(hostDir).length === 0) {
+  console.error("closing the database wrote no side index file");
+  process.exit(1);
+}
 
 db = open();
 const affected = exec(db, "UPDATE t SET v = 2 WHERE id = 1");
-call("close", () => api.stoolap_close(db));
+close(db);
 fs.rmSync(hostDir, { recursive: true, force: true });
 
 if (affected !== 1n) {
