@@ -358,10 +358,9 @@ pub unsafe extern "C" fn stoolap_rows_column_timestamp_wide(
     unsafe {
         let time = rows
             .as_ref()
-            .and_then(|handle| get_current_value(handle, index))
-            .and_then(|val| val.as_timestamp());
+            .and_then(|handle| get_current_value(handle, index));
         match time {
-            Some(ts) if !out_seconds.is_null() && !out_nanos.is_null() => {
+            Some(Value::Timestamp(ts)) if !out_seconds.is_null() && !out_nanos.is_null() => {
                 *out_seconds = ts.timestamp();
                 *out_nanos = ts.timestamp_subsec_nanos() as i32;
                 STOOLAP_OK

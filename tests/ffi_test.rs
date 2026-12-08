@@ -4643,6 +4643,28 @@ fn test_a_timestamp_past_the_nanosecond_range_reads_as_a_wide_cell() {
 }
 
 #[test]
+fn test_the_wide_timestamp_getter_refuses_a_cell_that_is_not_a_timestamp() {
+    unsafe {
+        let mut db: *mut StoolapDB = std::ptr::null_mut();
+        assert_eq!(stoolap_open_in_memory(&mut db), STOOLAP_OK);
+        let sql = cstr("SELECT 1, '2024-01-15 10:30:00', NULL, 1.5, TRUE");
+        let mut rows: *mut StoolapRows = std::ptr::null_mut();
+        assert_eq!(stoolap_query(db, sql.as_ptr(), &mut rows), STOOLAP_OK);
+        assert_eq!(stoolap_rows_next(rows), STOOLAP_ROW);
+        for (i, cell) in ["INTEGER", "TEXT", "NULL", "FLOAT", "BOOLEAN"]
+            .iter()
+            .enumerate()
+        {
+            let (mut secs, mut nanos) = (-1_i64, -1_i32);
+            let rc = stoolap_rows_column_timestamp_wide(rows, i as i32, &mut secs, &mut nanos);
+            assert_eq!((rc, secs, nanos), (STOOLAP_ERROR, -1, -1), "{cell} cell");
+        }
+        stoolap_rows_close(rows);
+        stoolap_close(db);
+    }
+}
+
+#[test]
 fn test_a_wide_timestamp_parameter_passes_any_time_in_years_0000_to_9999() {
     unsafe {
         let mut db: *mut StoolapDB = std::ptr::null_mut();

@@ -473,6 +473,7 @@ typedef struct StoolapValue {
         struct { const char*    ptr; int64_t len; } text;
         struct { const uint8_t* ptr; int64_t len; } blob;
         int64_t  timestamp_nanos;
+        struct { int64_t seconds; int32_t nanos; } timestamp_wide;
     } v;
 } StoolapValue;
 ```
