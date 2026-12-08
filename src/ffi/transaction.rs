@@ -39,8 +39,11 @@ use super::{
 pub unsafe extern "C" fn stoolap_begin(db: *mut StoolapDB, out_tx: *mut *mut StoolapTx) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        super::error::clear_global_error();
         if out_tx.is_null() {
-            super::error::set_global_error("out_tx pointer is NULL");
+            super::error::set_global_error(super::error::invalid_argument(
+                "out_tx pointer is NULL",
+            ));
             return STOOLAP_ERROR;
         }
         *out_tx = std::ptr::null_mut();
@@ -48,7 +51,7 @@ pub unsafe extern "C" fn stoolap_begin(db: *mut StoolapDB, out_tx: *mut *mut Sto
         let handle = match db.as_mut() {
             Some(h) => h,
             None => {
-                super::error::set_global_error("db handle is NULL");
+                super::error::set_global_error(super::error::invalid_argument("db handle is NULL"));
                 return STOOLAP_ERROR;
             }
         };
@@ -64,13 +67,13 @@ pub unsafe extern "C" fn stoolap_begin(db: *mut StoolapDB, out_tx: *mut *mut Sto
                 STOOLAP_OK
             }
             Err(e) => {
-                handle.set_error(&e.to_string());
+                handle.set_error(&e);
                 STOOLAP_ERROR
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_begin");
+            handle.set_panic("stoolap_begin");
             STOOLAP_ERROR
         })
     }
@@ -91,8 +94,11 @@ pub unsafe extern "C" fn stoolap_begin_with_isolation(
 ) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        super::error::clear_global_error();
         if out_tx.is_null() {
-            super::error::set_global_error("out_tx pointer is NULL");
+            super::error::set_global_error(super::error::invalid_argument(
+                "out_tx pointer is NULL",
+            ));
             return STOOLAP_ERROR;
         }
         *out_tx = std::ptr::null_mut();
@@ -100,7 +106,7 @@ pub unsafe extern "C" fn stoolap_begin_with_isolation(
         let handle = match db.as_mut() {
             Some(h) => h,
             None => {
-                super::error::set_global_error("db handle is NULL");
+                super::error::set_global_error(super::error::invalid_argument("db handle is NULL"));
                 return STOOLAP_ERROR;
             }
         };
@@ -110,7 +116,7 @@ pub unsafe extern "C" fn stoolap_begin_with_isolation(
             STOOLAP_ISOLATION_READ_COMMITTED => IsolationLevel::ReadCommitted,
             STOOLAP_ISOLATION_SNAPSHOT => IsolationLevel::SnapshotIsolation,
             _ => {
-                handle.set_error("invalid isolation level");
+                handle.set_error(super::error::invalid_argument("invalid isolation level"));
                 return STOOLAP_ERROR;
             }
         };
@@ -126,14 +132,14 @@ pub unsafe extern "C" fn stoolap_begin_with_isolation(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_begin_with_isolation");
+            handle.set_panic("stoolap_begin_with_isolation");
             STOOLAP_ERROR
         })
     }
@@ -214,7 +220,7 @@ pub unsafe extern "C" fn stoolap_tx_exec_params_counts(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(super::error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -222,7 +228,7 @@ pub unsafe extern "C" fn stoolap_tx_exec_params_counts(
             let inner_tx = match &mut handle.tx {
                 Some(t) => t,
                 None => {
-                    handle.set_error("transaction already ended");
+                    handle.set_error(super::error::transaction_ended());
                     return STOOLAP_ERROR;
                 }
             };
@@ -230,7 +236,10 @@ pub unsafe extern "C" fn stoolap_tx_exec_params_counts(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(super::error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -248,14 +257,14 @@ pub unsafe extern "C" fn stoolap_tx_exec_params_counts(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_tx_exec_params");
+            handle.set_panic("stoolap_tx_exec_params");
             STOOLAP_ERROR
         })
     }
@@ -308,7 +317,7 @@ pub unsafe extern "C" fn stoolap_tx_query_params(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(super::error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -316,7 +325,7 @@ pub unsafe extern "C" fn stoolap_tx_query_params(
             let inner_tx = match &mut handle.tx {
                 Some(t) => t,
                 None => {
-                    handle.set_error("transaction already ended");
+                    handle.set_error(super::error::transaction_ended());
                     return STOOLAP_ERROR;
                 }
             };
@@ -324,7 +333,10 @@ pub unsafe extern "C" fn stoolap_tx_query_params(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(super::error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -336,14 +348,14 @@ pub unsafe extern "C" fn stoolap_tx_query_params(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_tx_query_params");
+            handle.set_panic("stoolap_tx_query_params");
             STOOLAP_ERROR
         })
     }
@@ -359,7 +371,9 @@ pub unsafe extern "C" fn stoolap_tx_query_params(
 pub unsafe extern "C" fn stoolap_tx_commit(tx: *mut StoolapTx) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        super::error::clear_global_error();
         if tx.is_null() {
+            super::error::set_global_error(super::error::invalid_argument("tx handle is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -371,12 +385,12 @@ pub unsafe extern "C" fn stoolap_tx_commit(tx: *mut StoolapTx) -> i32 {
                     Ok(()) => STOOLAP_OK,
                     Err(e) => {
                         // Transaction is consumed regardless; log the error globally
-                        super::error::set_global_error(&e.to_string());
+                        super::error::set_global_error(&e);
                         STOOLAP_ERROR
                     }
                 },
                 None => {
-                    super::error::set_global_error("transaction already ended");
+                    super::error::set_global_error(super::error::transaction_ended());
                     STOOLAP_ERROR
                 }
             };
@@ -386,7 +400,10 @@ pub unsafe extern "C" fn stoolap_tx_commit(tx: *mut StoolapTx) -> i32 {
             rc
         }));
 
-        result.unwrap_or(STOOLAP_ERROR)
+        result.unwrap_or_else(|_| {
+            super::error::set_global_panic("stoolap_tx_commit");
+            STOOLAP_ERROR
+        })
     }
 }
 
@@ -400,7 +417,9 @@ pub unsafe extern "C" fn stoolap_tx_commit(tx: *mut StoolapTx) -> i32 {
 pub unsafe extern "C" fn stoolap_tx_rollback(tx: *mut StoolapTx) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        super::error::clear_global_error();
         if tx.is_null() {
+            super::error::set_global_error(super::error::invalid_argument("tx handle is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -411,12 +430,12 @@ pub unsafe extern "C" fn stoolap_tx_rollback(tx: *mut StoolapTx) -> i32 {
                 Some(mut inner_tx) => match inner_tx.rollback() {
                     Ok(()) => STOOLAP_OK,
                     Err(e) => {
-                        super::error::set_global_error(&e.to_string());
+                        super::error::set_global_error(&e);
                         STOOLAP_ERROR
                     }
                 },
                 None => {
-                    super::error::set_global_error("transaction already ended");
+                    super::error::set_global_error(super::error::transaction_ended());
                     STOOLAP_ERROR
                 }
             };
@@ -426,7 +445,10 @@ pub unsafe extern "C" fn stoolap_tx_rollback(tx: *mut StoolapTx) -> i32 {
             rc
         }));
 
-        result.unwrap_or(STOOLAP_ERROR)
+        result.unwrap_or_else(|_| {
+            super::error::set_global_panic("stoolap_tx_rollback");
+            STOOLAP_ERROR
+        })
     }
 }
 
@@ -460,7 +482,7 @@ pub unsafe extern "C" fn stoolap_tx_stmt_exec(
         let stmt_handle = match stmt.as_ref() {
             Some(h) => h,
             None => {
-                handle.set_error("statement handle is NULL");
+                handle.set_error(super::error::invalid_argument("statement handle is NULL"));
                 return STOOLAP_ERROR;
             }
         };
@@ -469,7 +491,7 @@ pub unsafe extern "C" fn stoolap_tx_stmt_exec(
             let inner_tx = match &mut handle.tx {
                 Some(t) => t,
                 None => {
-                    handle.set_error("transaction already ended");
+                    handle.set_error(super::error::transaction_ended());
                     return STOOLAP_ERROR;
                 }
             };
@@ -483,14 +505,14 @@ pub unsafe extern "C" fn stoolap_tx_stmt_exec(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_tx_stmt_exec");
+            handle.set_panic("stoolap_tx_stmt_exec");
             STOOLAP_ERROR
         })
     }
@@ -530,7 +552,7 @@ pub unsafe extern "C" fn stoolap_tx_stmt_query(
         let stmt_handle = match stmt.as_ref() {
             Some(h) => h,
             None => {
-                handle.set_error("statement handle is NULL");
+                handle.set_error(super::error::invalid_argument("statement handle is NULL"));
                 return STOOLAP_ERROR;
             }
         };
@@ -539,7 +561,7 @@ pub unsafe extern "C" fn stoolap_tx_stmt_query(
             let inner_tx = match &mut handle.tx {
                 Some(t) => t,
                 None => {
-                    handle.set_error("transaction already ended");
+                    handle.set_error(super::error::transaction_ended());
                     return STOOLAP_ERROR;
                 }
             };
@@ -551,14 +573,14 @@ pub unsafe extern "C" fn stoolap_tx_stmt_query(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_tx_stmt_query");
+            handle.set_panic("stoolap_tx_stmt_query");
             STOOLAP_ERROR
         })
     }
@@ -589,7 +611,7 @@ pub unsafe extern "C" fn stoolap_tx_exec_named(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(super::error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -597,7 +619,7 @@ pub unsafe extern "C" fn stoolap_tx_exec_named(
             let inner_tx = match &mut handle.tx {
                 Some(t) => t,
                 None => {
-                    handle.set_error("transaction already ended");
+                    handle.set_error(super::error::transaction_ended());
                     return STOOLAP_ERROR;
                 }
             };
@@ -605,7 +627,10 @@ pub unsafe extern "C" fn stoolap_tx_exec_named(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(super::error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -619,14 +644,14 @@ pub unsafe extern "C" fn stoolap_tx_exec_named(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_tx_exec_named");
+            handle.set_panic("stoolap_tx_exec_named");
             STOOLAP_ERROR
         })
     }
@@ -662,7 +687,7 @@ pub unsafe extern "C" fn stoolap_tx_query_named(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(super::error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -670,7 +695,7 @@ pub unsafe extern "C" fn stoolap_tx_query_named(
             let inner_tx = match &mut handle.tx {
                 Some(t) => t,
                 None => {
-                    handle.set_error("transaction already ended");
+                    handle.set_error(super::error::transaction_ended());
                     return STOOLAP_ERROR;
                 }
             };
@@ -678,7 +703,10 @@ pub unsafe extern "C" fn stoolap_tx_query_named(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(super::error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -690,14 +718,14 @@ pub unsafe extern "C" fn stoolap_tx_query_named(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_tx_query_named");
+            handle.set_panic("stoolap_tx_query_named");
             STOOLAP_ERROR
         })
     }
@@ -730,7 +758,7 @@ pub unsafe extern "C" fn stoolap_tx_stmt_exec_named(
         let stmt_handle = match stmt.as_ref() {
             Some(h) => h,
             None => {
-                handle.set_error("statement handle is NULL");
+                handle.set_error(super::error::invalid_argument("statement handle is NULL"));
                 return STOOLAP_ERROR;
             }
         };
@@ -739,7 +767,7 @@ pub unsafe extern "C" fn stoolap_tx_stmt_exec_named(
             let inner_tx = match &mut handle.tx {
                 Some(t) => t,
                 None => {
-                    handle.set_error("transaction already ended");
+                    handle.set_error(super::error::transaction_ended());
                     return STOOLAP_ERROR;
                 }
             };
@@ -753,14 +781,14 @@ pub unsafe extern "C" fn stoolap_tx_stmt_exec_named(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_tx_stmt_exec_named");
+            handle.set_panic("stoolap_tx_stmt_exec_named");
             STOOLAP_ERROR
         })
     }
@@ -798,7 +826,7 @@ pub unsafe extern "C" fn stoolap_tx_stmt_query_named(
         let stmt_handle = match stmt.as_ref() {
             Some(h) => h,
             None => {
-                handle.set_error("statement handle is NULL");
+                handle.set_error(super::error::invalid_argument("statement handle is NULL"));
                 return STOOLAP_ERROR;
             }
         };
@@ -807,7 +835,7 @@ pub unsafe extern "C" fn stoolap_tx_stmt_query_named(
             let inner_tx = match &mut handle.tx {
                 Some(t) => t,
                 None => {
-                    handle.set_error("transaction already ended");
+                    handle.set_error(super::error::transaction_ended());
                     return STOOLAP_ERROR;
                 }
             };
@@ -819,14 +847,14 @@ pub unsafe extern "C" fn stoolap_tx_stmt_query_named(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_tx_stmt_query_named");
+            handle.set_panic("stoolap_tx_stmt_query_named");
             STOOLAP_ERROR
         })
     }
@@ -844,6 +872,43 @@ pub unsafe extern "C" fn stoolap_tx_errmsg(tx: *const StoolapTx) -> *const c_cha
         match tx.as_ref() {
             Some(handle) => handle.error_ptr(),
             None => super::error::global_error_ptr(),
+        }
+    }
+}
+
+/// Get the kind of the last error for a transaction handle, as
+/// `stoolap_errkind()` gives it. Returns `""` if no error. If `tx` is NULL,
+/// returns the kind of the last global error, where a failed
+/// `stoolap_tx_commit` or `stoolap_tx_rollback` leaves its error.
+///
+/// # Safety
+///
+/// `tx` must be a valid `StoolapTx` pointer or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stoolap_tx_errkind(tx: *const StoolapTx) -> *const c_char {
+    // SAFETY: the caller upholds the contract in this function's `# Safety` section.
+    unsafe {
+        match tx.as_ref() {
+            Some(handle) => super::error::kind_ptr(&handle.last_error),
+            None => super::error::global_kind_ptr(),
+        }
+    }
+}
+
+/// Whether the last error for a transaction handle is retryable, as
+/// `stoolap_errretryable()` answers it. If `tx` is NULL, answers for the
+/// last global error.
+///
+/// # Safety
+///
+/// `tx` must be a valid `StoolapTx` pointer or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stoolap_tx_errretryable(tx: *const StoolapTx) -> i32 {
+    // SAFETY: the caller upholds the contract in this function's `# Safety` section.
+    unsafe {
+        match tx.as_ref() {
+            Some(handle) => super::error::retryable(&handle.last_error),
+            None => super::error::global_retryable(),
         }
     }
 }

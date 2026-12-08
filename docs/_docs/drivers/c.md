@@ -229,7 +229,7 @@ Metadata (available before first `stoolap_rows_next()`):
 | `stoolap_rows_column_text()` | Next `stoolap_rows_next()` call |
 | `stoolap_rows_column_blob()` | Next `stoolap_rows_next()` call |
 | `stoolap_rows_column_name()` | `stoolap_rows_close()` |
-| `stoolap_errmsg()` | Next API call on the same handle |
+| `stoolap_errmsg()`, `stoolap_errkind()` | Next API call on the same handle |
 | `stoolap_stmt_sql()` | `stoolap_stmt_finalize()` |
 | `stoolap_version()` | Forever (static) |
 
@@ -314,7 +314,7 @@ if (stoolap_stmt_exec_batch(db, stmt, params, 2, 3, &total) != STOOLAP_OK) {
 stoolap_stmt_finalize(stmt);
 ```
 
-On success, all rows are committed atomically. On any error, the entire batch is rolled back and the error is available via `stoolap_errmsg(db)`.
+On success, all rows are committed atomically. On an error before the commit, the entire batch is rolled back. The error is available via `stoolap_errmsg(db)` and `stoolap_errkind(db)`. If the commit itself fails with `wal_outcome_unknown`, the batch's outcome is unknown and the next open may still replay it, so do not run the batch again; see [Error Kinds and Retrying](#error-kinds-and-retrying).
 
 The `total_affected` pointer may be NULL if you do not need the count. When `row_count` is 0, the function returns `STOOLAP_OK` immediately without opening a transaction. A negative `params_per_row`, or a NULL `params` with a positive `params_per_row`, returns `STOOLAP_ERROR` before anything runs.
 
@@ -332,6 +332,8 @@ The `total_affected` pointer may be NULL if you do not need the count. When `row
 | `stoolap_stmt_sql(stmt)` | `const char*` | Get the SQL text |
 | `stoolap_stmt_finalize(stmt)` | `void` | Destroy the statement (NULL-safe) |
 | `stoolap_stmt_errmsg(stmt)` | `const char*` | Last error message |
+| `stoolap_stmt_errkind(stmt)` | `const char*` | Kind of the last error |
+| `stoolap_stmt_errretryable(stmt)` | `int32_t` | 1 if the last error is retryable |
 
 ## Transactions
 
@@ -455,8 +457,10 @@ stoolap_stmt_finalize(lookup);
 | `stoolap_tx_commit(tx)` | `int32_t` | Commit and free handle |
 | `stoolap_tx_rollback(tx)` | `int32_t` | Rollback and free handle |
 | `stoolap_tx_errmsg(tx)` | `const char*` | Last error message |
+| `stoolap_tx_errkind(tx)` | `const char*` | Kind of the last error |
+| `stoolap_tx_errretryable(tx)` | `int32_t` | 1 if the last error is retryable |
 
-**Important**: After `stoolap_tx_commit()` or `stoolap_tx_rollback()`, the `tx` pointer is invalid regardless of the return code. On commit/rollback failure, retrieve the error with `stoolap_errmsg(NULL)` (the global thread-local error).
+**Important**: After `stoolap_tx_commit()` or `stoolap_tx_rollback()`, the `tx` pointer is invalid regardless of the return code. On commit/rollback failure, retrieve the error with `stoolap_errmsg(NULL)`, `stoolap_errkind(NULL)` and `stoolap_errretryable(NULL)` (the global thread-local error). Every call that reports into this thread-local error (`stoolap_open*`, `stoolap_clone`, `stoolap_begin*`, `stoolap_tx_commit`, `stoolap_tx_rollback`, `stoolap_stmt_exec_batch`) clears it when it starts, so it never holds an earlier call's error.
 
 ## Parameters (StoolapValue)
 
@@ -636,6 +640,33 @@ if (stoolap_open("bad://dsn", &db) != STOOLAP_OK) {
 
 If no error has occurred, all `*_errmsg()` functions return an empty string (`""`), never NULL.
 
+### Error Kinds and Retrying
+
+Branch on the kind of an error, not on its message: messages may be reworded between releases, kinds do not change. Each `*_errmsg()` function has two siblings that take the same handle (NULL included):
+
+- `*_errkind()` returns the kind as one snake_case word, the same name the Rust API's `Error::kind()` and the CLI's agent mode give: for example `write_conflict`, `unique_constraint`, `primary_key_constraint`, `not_null_constraint`, `parse`, `table_or_view_not_found`, `query_cancelled`. A bad argument the C API refuses itself (a NULL pointer, invalid UTF-8, `max_rows` below 1) is `invalid_argument`; a call on a transaction already ended is `transaction_ended`. With no error it returns `""`.
+- `*_errretryable()` returns 1 when the statement that failed may succeed if run again (another transaction's write was in the way, or the transaction's view was overtaken), 0 otherwise. When a failed `stoolap_tx_commit()` gives 1, run the whole transaction again from a new begin. Do not run it again on any other commit failure: with `wal_outcome_unknown` the log write failed and could not be cut back, so the transaction's outcome is unknown and the next open may still replay it.
+
+```c
+for (int attempt = 0; attempt < 5; attempt++) {
+    StoolapTx* tx = NULL;
+    if (stoolap_begin(db, &tx) != STOOLAP_OK) break;
+    if (stoolap_tx_exec(tx, "UPDATE accounts SET balance = balance - 10 WHERE id = 1", NULL) != STOOLAP_OK) {
+        int retry = stoolap_tx_errretryable(tx);
+        fprintf(stderr, "%s: %s\n", stoolap_tx_errkind(tx), stoolap_tx_errmsg(tx));
+        stoolap_tx_rollback(tx);
+        if (retry) continue;
+        break;
+    }
+    if (stoolap_tx_commit(tx) == STOOLAP_OK) break;
+    /* The handle is gone: the commit's error is in the global slot */
+    if (!stoolap_errretryable(NULL)) {
+        fprintf(stderr, "%s: %s\n", stoolap_errkind(NULL), stoolap_errmsg(NULL));
+        break;
+    }
+}
+```
+
 ## Thread Safety
 
 A single `StoolapDB` handle must not be used from multiple threads simultaneously. For multi-threaded use, clone the handle with `stoolap_clone()`. Each clone shares the underlying engine (data, indexes, transactions) but has its own executor and error state.
@@ -814,6 +845,8 @@ stoolap_tx_commit(tx);
 | `stoolap_clone(db, &out_db)` | `int32_t` | Clone handle for multi-threaded use |
 | `stoolap_close(db)` | `int32_t` | Close and free (NULL-safe) |
 | `stoolap_errmsg(db)` | `const char*` | Last error (pass NULL for global error) |
+| `stoolap_errkind(db)` | `const char*` | Kind of the last error (pass NULL for global error) |
+| `stoolap_errretryable(db)` | `int32_t` | 1 if the last error is retryable (pass NULL for global error) |
 
 ### Execute (DDL/DML)
 
@@ -846,6 +879,8 @@ stoolap_tx_commit(tx);
 | `stoolap_stmt_sql(stmt)` | `const char*` | Get SQL text (valid until finalize) |
 | `stoolap_stmt_finalize(stmt)` | `void` | Destroy statement (NULL-safe) |
 | `stoolap_stmt_errmsg(stmt)` | `const char*` | Last error message |
+| `stoolap_stmt_errkind(stmt)` | `const char*` | Kind of the last error |
+| `stoolap_stmt_errretryable(stmt)` | `int32_t` | 1 if the last error is retryable |
 
 ### Transactions
 
@@ -867,6 +902,8 @@ stoolap_tx_commit(tx);
 | `stoolap_tx_commit(tx)` | `int32_t` | Commit and free handle |
 | `stoolap_tx_rollback(tx)` | `int32_t` | Rollback and free handle |
 | `stoolap_tx_errmsg(tx)` | `const char*` | Last error message |
+| `stoolap_tx_errkind(tx)` | `const char*` | Kind of the last error |
+| `stoolap_tx_errretryable(tx)` | `int32_t` | 1 if the last error is retryable |
 
 ### Result Set
 
@@ -887,6 +924,8 @@ stoolap_tx_commit(tx);
 | `stoolap_rows_affected(rows)` | `int64_t` | Rows affected (for DML results) |
 | `stoolap_rows_close(rows)` | `void` | Close and free (NULL-safe, must always be called) |
 | `stoolap_rows_errmsg(rows)` | `const char*` | Last error message |
+| `stoolap_rows_errkind(rows)` | `const char*` | Kind of the last error |
+| `stoolap_rows_errretryable(rows)` | `int32_t` | 1 if the last error is retryable |
 
 ### Bulk Fetch
 

@@ -4819,3 +4819,211 @@ fn test_packed_results_refuse_a_column_name_past_its_length_field() {
         stoolap_close(db);
     }
 }
+
+// =========================================================================
+// Error kinds and the retryable flag
+// =========================================================================
+
+unsafe fn exec_ok(db: *mut StoolapDB, sql: &str) {
+    unsafe {
+        let sql = cstr(sql);
+        let rc = stoolap_exec(db, sql.as_ptr(), std::ptr::null_mut());
+        assert_eq!(rc, STOOLAP_OK, "{}", read_cstr(stoolap_errmsg(db)));
+    }
+}
+
+#[test]
+fn an_error_carries_its_kind_and_retryable_flag_on_the_database_handle() {
+    unsafe {
+        let mut db: *mut StoolapDB = std::ptr::null_mut();
+        stoolap_open_in_memory(&mut db);
+        assert_eq!(read_cstr(stoolap_errkind(db)), "");
+        assert_eq!(stoolap_errretryable(db), 0);
+
+        exec_ok(
+            db,
+            "CREATE TABLE ek (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+        );
+        exec_ok(db, "INSERT INTO ek VALUES (1, 1)");
+
+        for (sql, kind) in [
+            ("INSERT INTO ek VALUES (1, 2)", "primary_key_constraint"),
+            ("INSERT INTO ek VALUES (2, NULL)", "not_null_constraint"),
+            ("SELEC 1", "parse"),
+            ("SELECT * FROM nope", "table_or_view_not_found"),
+        ] {
+            let sql_c = cstr(sql);
+            let rc = stoolap_exec(db, sql_c.as_ptr(), std::ptr::null_mut());
+            assert_eq!(rc, STOOLAP_ERROR, "{sql}");
+            assert_eq!(read_cstr(stoolap_errkind(db)), kind, "{sql}");
+            assert_eq!(stoolap_errretryable(db), 0, "{sql}");
+            assert!(!read_cstr(stoolap_errmsg(db)).is_empty(), "{sql}");
+        }
+
+        // A NULL argument the C API refuses itself keeps its message
+        let rc = stoolap_exec(db, std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(rc, STOOLAP_ERROR);
+        assert_eq!(read_cstr(stoolap_errkind(db)), "invalid_argument");
+        assert_eq!(read_cstr(stoolap_errmsg(db)), "SQL string is NULL");
+
+        // A call that succeeds clears the kind with the message
+        exec_ok(db, "INSERT INTO ek VALUES (2, 2)");
+        assert_eq!(read_cstr(stoolap_errkind(db)), "");
+        assert_eq!(read_cstr(stoolap_errmsg(db)), "");
+
+        stoolap_close(db);
+    }
+}
+
+#[test]
+fn a_write_conflict_is_retryable_on_the_transaction_and_after_a_refused_commit() {
+    unsafe {
+        let dsn = cstr("memory://ffi_errkind_write_conflict");
+        let mut db: *mut StoolapDB = std::ptr::null_mut();
+        assert_eq!(stoolap_open(dsn.as_ptr(), &mut db), STOOLAP_OK);
+        exec_ok(db, "CREATE TABLE wc (id INTEGER PRIMARY KEY, v INTEGER)");
+        exec_ok(db, "INSERT INTO wc VALUES (1, 0)");
+
+        // A write meeting another transaction's uncommitted change
+        let mut holder: *mut StoolapTx = std::ptr::null_mut();
+        assert_eq!(stoolap_begin(db, &mut holder), STOOLAP_OK);
+        let update = cstr("UPDATE wc SET v = 1 WHERE id = 1");
+        assert_eq!(
+            stoolap_tx_exec(holder, update.as_ptr(), std::ptr::null_mut()),
+            STOOLAP_OK
+        );
+        let mut other: *mut StoolapTx = std::ptr::null_mut();
+        assert_eq!(stoolap_begin(db, &mut other), STOOLAP_OK);
+        let update = cstr("UPDATE wc SET v = 2 WHERE id = 1");
+        assert_eq!(
+            stoolap_tx_exec(other, update.as_ptr(), std::ptr::null_mut()),
+            STOOLAP_ERROR
+        );
+        assert_eq!(read_cstr(stoolap_tx_errkind(other)), "write_conflict");
+        assert_eq!(stoolap_tx_errretryable(other), 1);
+        assert_eq!(stoolap_tx_rollback(other), STOOLAP_OK);
+        assert_eq!(stoolap_tx_rollback(holder), STOOLAP_OK);
+
+        // A snapshot commit over a row committed since it began: the handle
+        // is gone, so the error is in the thread's slot
+        let mut first: *mut StoolapTx = std::ptr::null_mut();
+        let mut second: *mut StoolapTx = std::ptr::null_mut();
+        for tx in [&mut first, &mut second] {
+            assert_eq!(
+                stoolap_begin_with_isolation(db, STOOLAP_ISOLATION_SNAPSHOT, tx),
+                STOOLAP_OK
+            );
+            let read = cstr("SELECT v FROM wc WHERE id = 1");
+            let mut rows: *mut StoolapRows = std::ptr::null_mut();
+            assert_eq!(stoolap_tx_query(*tx, read.as_ptr(), &mut rows), STOOLAP_OK);
+            stoolap_rows_next(rows);
+            stoolap_rows_close(rows);
+        }
+        let update = cstr("UPDATE wc SET v = 900 WHERE id = 1");
+        assert_eq!(
+            stoolap_tx_exec(first, update.as_ptr(), std::ptr::null_mut()),
+            STOOLAP_OK
+        );
+        assert_eq!(stoolap_tx_commit(first), STOOLAP_OK);
+        let update = cstr("UPDATE wc SET v = 800 WHERE id = 1");
+        assert_eq!(
+            stoolap_tx_exec(second, update.as_ptr(), std::ptr::null_mut()),
+            STOOLAP_OK
+        );
+        assert_eq!(stoolap_tx_commit(second), STOOLAP_ERROR);
+        assert_eq!(
+            read_cstr(stoolap_errkind(std::ptr::null())),
+            "write_conflict"
+        );
+        assert_eq!(
+            read_cstr(stoolap_tx_errkind(std::ptr::null())),
+            "write_conflict"
+        );
+        assert_eq!(stoolap_errretryable(std::ptr::null()), 1);
+        assert_eq!(stoolap_tx_errretryable(std::ptr::null()), 1);
+
+        // A NULL commit fails with its own error, never the earlier conflict,
+        // so a retry loop reading the slot does not spin
+        assert_eq!(stoolap_tx_commit(std::ptr::null_mut()), STOOLAP_ERROR);
+        assert_eq!(
+            read_cstr(stoolap_tx_errkind(std::ptr::null())),
+            "invalid_argument"
+        );
+        assert_eq!(stoolap_tx_errretryable(std::ptr::null()), 0);
+
+        // A call that succeeds leaves the slot empty
+        let mut tx: *mut StoolapTx = std::ptr::null_mut();
+        assert_eq!(stoolap_begin(db, &mut tx), STOOLAP_OK);
+        assert_eq!(stoolap_tx_commit(tx), STOOLAP_OK);
+        assert_eq!(read_cstr(stoolap_tx_errkind(std::ptr::null())), "");
+        assert_eq!(read_cstr(stoolap_tx_errmsg(std::ptr::null())), "");
+
+        // The next global error replaces it, with its own kind
+        let mut none: *mut StoolapDB = std::ptr::null_mut();
+        assert_eq!(stoolap_open(std::ptr::null(), &mut none), STOOLAP_ERROR);
+        assert_eq!(
+            read_cstr(stoolap_errkind(std::ptr::null())),
+            "invalid_argument"
+        );
+        assert_eq!(stoolap_errretryable(std::ptr::null()), 0);
+
+        stoolap_close(db);
+    }
+}
+
+#[test]
+fn statement_and_rows_handles_carry_their_error_kind() {
+    unsafe {
+        let mut db: *mut StoolapDB = std::ptr::null_mut();
+        stoolap_open_in_memory(&mut db);
+        exec_ok(
+            db,
+            "CREATE TABLE sk (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)",
+        );
+
+        let sql = cstr("INSERT INTO sk VALUES ($1, $2)");
+        let mut stmt: *mut StoolapStmt = std::ptr::null_mut();
+        assert_eq!(stoolap_prepare(db, sql.as_ptr(), &mut stmt), STOOLAP_OK);
+        assert_eq!(read_cstr(stoolap_stmt_errkind(stmt)), "");
+        let params = [
+            StoolapValue {
+                value_type: STOOLAP_TYPE_INTEGER,
+                _padding: 0,
+                v: StoolapValueData { integer: 1 },
+            },
+            StoolapValue {
+                value_type: STOOLAP_TYPE_NULL,
+                _padding: 0,
+                v: StoolapValueData { integer: 0 },
+            },
+        ];
+        let rc = stoolap_stmt_exec(stmt, params.as_ptr(), 2, std::ptr::null_mut());
+        assert_eq!(rc, STOOLAP_ERROR);
+        assert_eq!(read_cstr(stoolap_stmt_errkind(stmt)), "not_null_constraint");
+        assert_eq!(stoolap_stmt_errretryable(stmt), 0);
+        stoolap_stmt_finalize(stmt);
+
+        let sql = cstr("SELECT id FROM sk");
+        let mut rows: *mut StoolapRows = std::ptr::null_mut();
+        assert_eq!(stoolap_query(db, sql.as_ptr(), &mut rows), STOOLAP_OK);
+        assert_eq!(read_cstr(stoolap_rows_errkind(rows)), "");
+        let mut buf: *const u8 = std::ptr::null();
+        let mut len: i64 = 0;
+        let mut count: i32 = 0;
+        let rc = stoolap_rows_fetch_chunk(rows, 0, &mut buf, &mut len, &mut count);
+        assert_eq!(rc, STOOLAP_ERROR);
+        assert_eq!(read_cstr(stoolap_rows_errkind(rows)), "invalid_argument");
+        assert_eq!(
+            read_cstr(stoolap_rows_errmsg(rows)),
+            "max_rows must be positive"
+        );
+        assert_eq!(stoolap_rows_errretryable(rows), 0);
+        stoolap_rows_close(rows);
+
+        // NULL statement and rows handles have no error
+        assert_eq!(read_cstr(stoolap_stmt_errkind(std::ptr::null())), "");
+        assert_eq!(read_cstr(stoolap_rows_errkind(std::ptr::null())), "");
+
+        stoolap_close(db);
+    }
+}

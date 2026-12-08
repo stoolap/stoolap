@@ -58,7 +58,7 @@ pub unsafe extern "C" fn stoolap_prepare(
         handle.last_error = None;
 
         if sql.is_null() {
-            handle.set_error("SQL string is NULL");
+            handle.set_error(super::error::invalid_argument("SQL string is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -66,7 +66,10 @@ pub unsafe extern "C" fn stoolap_prepare(
             let sql_str = match CStr::from_ptr(sql).to_str() {
                 Ok(s) => s,
                 Err(e) => {
-                    handle.set_error(&format!("invalid UTF-8 in SQL: {}", e));
+                    handle.set_error(super::error::invalid_argument(&format!(
+                        "invalid UTF-8 in SQL: {}",
+                        e
+                    )));
                     return STOOLAP_ERROR;
                 }
             };
@@ -87,14 +90,14 @@ pub unsafe extern "C" fn stoolap_prepare(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_prepare");
+            handle.set_panic("stoolap_prepare");
             STOOLAP_ERROR
         })
     }
@@ -166,14 +169,14 @@ pub unsafe extern "C" fn stoolap_stmt_exec_counts(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_stmt_exec");
+            handle.set_panic("stoolap_stmt_exec");
             STOOLAP_ERROR
         })
     }
@@ -206,10 +209,11 @@ pub unsafe extern "C" fn stoolap_stmt_exec_batch(
 ) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        super::error::clear_global_error();
         let db_handle = match db.as_mut() {
             Some(h) => h,
             None => {
-                super::error::set_global_error("db handle is NULL");
+                super::error::set_global_error(super::error::invalid_argument("db handle is NULL"));
                 return STOOLAP_ERROR;
             }
         };
@@ -218,7 +222,7 @@ pub unsafe extern "C" fn stoolap_stmt_exec_batch(
         let stmt_handle = match stmt.as_ref() {
             Some(h) => h,
             None => {
-                db_handle.set_error("statement handle is NULL");
+                db_handle.set_error(super::error::invalid_argument("statement handle is NULL"));
                 return STOOLAP_ERROR;
             }
         };
@@ -230,7 +234,9 @@ pub unsafe extern "C" fn stoolap_stmt_exec_batch(
             return STOOLAP_OK;
         }
         if params_per_row < 0 || (params_per_row > 0 && params.is_null()) {
-            db_handle.set_error("params must hold row_count * params_per_row values");
+            db_handle.set_error(super::error::invalid_argument(
+                "params must hold row_count * params_per_row values",
+            ));
             return STOOLAP_ERROR;
         }
 
@@ -238,7 +244,7 @@ pub unsafe extern "C" fn stoolap_stmt_exec_batch(
             let mut tx = match db_handle.db.begin() {
                 Ok(t) => t,
                 Err(e) => {
-                    db_handle.set_error(&e.to_string());
+                    db_handle.set_error(&e);
                     return STOOLAP_ERROR;
                 }
             };
@@ -257,7 +263,7 @@ pub unsafe extern "C" fn stoolap_stmt_exec_batch(
                     Ok(affected) => total += affected,
                     Err(e) => {
                         let _ = tx.rollback();
-                        db_handle.set_error(&e.to_string());
+                        db_handle.set_error(&e);
                         return STOOLAP_ERROR;
                     }
                 }
@@ -271,14 +277,14 @@ pub unsafe extern "C" fn stoolap_stmt_exec_batch(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    db_handle.set_error(&e.to_string());
+                    db_handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            db_handle.set_error("panic during stoolap_stmt_exec_batch");
+            db_handle.set_panic("stoolap_stmt_exec_batch");
             STOOLAP_ERROR
         })
     }
@@ -318,14 +324,14 @@ pub unsafe extern "C" fn stoolap_stmt_query(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_stmt_query");
+            handle.set_panic("stoolap_stmt_query");
             STOOLAP_ERROR
         })
     }
@@ -366,14 +372,14 @@ pub unsafe extern "C" fn stoolap_stmt_query_named(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_stmt_query_named");
+            handle.set_panic("stoolap_stmt_query_named");
             STOOLAP_ERROR
         })
     }
@@ -411,14 +417,14 @@ pub unsafe extern "C" fn stoolap_stmt_exec_named(
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_stmt_exec_named");
+            handle.set_panic("stoolap_stmt_exec_named");
             STOOLAP_ERROR
         })
     }
@@ -471,7 +477,7 @@ impl StoolapStmt {
                     STOOLAP_OK
                 }
                 Err(e) => {
-                    self.set_error(&e.to_string());
+                    self.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
@@ -565,7 +571,7 @@ pub unsafe extern "C" fn stoolap_stmt_query_all(
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_stmt_query_all");
+            handle.set_panic("stoolap_stmt_query_all");
             STOOLAP_ERROR
         })
     }
@@ -616,7 +622,7 @@ pub unsafe extern "C" fn stoolap_stmt_query_named_all(
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_stmt_query_named_all");
+            handle.set_panic("stoolap_stmt_query_named_all");
             STOOLAP_ERROR
         })
     }
@@ -671,6 +677,40 @@ pub unsafe extern "C" fn stoolap_stmt_errmsg(stmt: *const StoolapStmt) -> *const
         match stmt.as_ref() {
             Some(handle) => handle.error_ptr(),
             None => super::error::empty_cstr(),
+        }
+    }
+}
+
+/// Get the kind of the last error for a statement handle, as
+/// `stoolap_errkind()` gives it. Returns `""` if no error.
+///
+/// # Safety
+///
+/// `stmt` must be a valid `StoolapStmt` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stoolap_stmt_errkind(stmt: *const StoolapStmt) -> *const c_char {
+    // SAFETY: the caller upholds the contract in this function's `# Safety` section.
+    unsafe {
+        match stmt.as_ref() {
+            Some(handle) => super::error::kind_ptr(&handle.last_error),
+            None => super::error::empty_cstr(),
+        }
+    }
+}
+
+/// Whether the last error for a statement handle is retryable, as
+/// `stoolap_errretryable()` answers it.
+///
+/// # Safety
+///
+/// `stmt` must be a valid `StoolapStmt` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stoolap_stmt_errretryable(stmt: *const StoolapStmt) -> i32 {
+    // SAFETY: the caller upholds the contract in this function's `# Safety` section.
+    unsafe {
+        match stmt.as_ref() {
+            Some(handle) => super::error::retryable(&handle.last_error),
+            None => 0,
         }
     }
 }

@@ -59,7 +59,7 @@ pub unsafe extern "C" fn stoolap_rows_next(rows: *mut StoolapRows) -> i32 {
                 handle.has_row = false;
                 // Check for runtime filter errors (e.g., invalid parameterized REGEXP)
                 if let Some(err) = rows_inner.error() {
-                    handle.set_error(&err.to_string());
+                    handle.set_error(&err);
                     return STOOLAP_ERROR;
                 }
                 STOOLAP_DONE
@@ -67,7 +67,7 @@ pub unsafe extern "C" fn stoolap_rows_next(rows: *mut StoolapRows) -> i32 {
         }));
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_rows_next");
+            handle.set_panic("stoolap_rows_next");
             STOOLAP_ERROR
         })
     }
@@ -666,7 +666,7 @@ pub unsafe extern "C" fn stoolap_rows_fetch_all(
                 None => Ok(0),
             });
             if let Err(e) = packed {
-                handle.set_error(&e.to_string());
+                handle.set_error(&e);
                 return STOOLAP_ERROR;
             }
 
@@ -687,7 +687,7 @@ pub unsafe extern "C" fn stoolap_rows_fetch_all(
         handle.has_row = false;
 
         result.unwrap_or_else(|_| {
-            handle.set_error("panic during stoolap_rows_fetch_all");
+            handle.set_panic("stoolap_rows_fetch_all");
             STOOLAP_ERROR
         })
     }
@@ -727,7 +727,7 @@ pub unsafe extern "C" fn stoolap_rows_fetch_chunk(
             None => return STOOLAP_ERROR,
         };
         if max_rows <= 0 {
-            handle.set_error("max_rows must be positive");
+            handle.set_error(super::error::invalid_argument("max_rows must be positive"));
             return STOOLAP_ERROR;
         }
 
@@ -754,7 +754,7 @@ pub unsafe extern "C" fn stoolap_rows_fetch_chunk(
                 }
                 Err(e) => {
                     handle.rows = None;
-                    handle.set_error(&e.to_string());
+                    handle.set_error(&e);
                     STOOLAP_ERROR
                 }
             }
@@ -762,7 +762,7 @@ pub unsafe extern "C" fn stoolap_rows_fetch_chunk(
 
         result.unwrap_or_else(|_| {
             handle.rows = None;
-            handle.set_error("panic during stoolap_rows_fetch_chunk");
+            handle.set_panic("stoolap_rows_fetch_chunk");
             STOOLAP_ERROR
         })
     }
@@ -817,6 +817,40 @@ pub unsafe extern "C" fn stoolap_rows_errmsg(rows: *const StoolapRows) -> *const
         match rows.as_ref() {
             Some(handle) => handle.error_ptr(),
             None => super::error::empty_cstr(),
+        }
+    }
+}
+
+/// Get the kind of the last error for a rows handle, as `stoolap_errkind()`
+/// gives it. Returns `""` if no error.
+///
+/// # Safety
+///
+/// `rows` must be a valid `StoolapRows` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stoolap_rows_errkind(rows: *const StoolapRows) -> *const c_char {
+    // SAFETY: the caller upholds the contract in this function's `# Safety` section.
+    unsafe {
+        match rows.as_ref() {
+            Some(handle) => super::error::kind_ptr(&handle.last_error),
+            None => super::error::empty_cstr(),
+        }
+    }
+}
+
+/// Whether the last error for a rows handle is retryable, as
+/// `stoolap_errretryable()` answers it.
+///
+/// # Safety
+///
+/// `rows` must be a valid `StoolapRows` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stoolap_rows_errretryable(rows: *const StoolapRows) -> i32 {
+    // SAFETY: the caller upholds the contract in this function's `# Safety` section.
+    unsafe {
+        match rows.as_ref() {
+            Some(handle) => super::error::retryable(&handle.last_error),
+            None => 0,
         }
     }
 }
