@@ -22,6 +22,7 @@ use super::types::{StoolapNamedParam, StoolapValue};
 use super::{
     STOOLAP_TYPE_BLOB, STOOLAP_TYPE_BOOLEAN, STOOLAP_TYPE_FLOAT, STOOLAP_TYPE_INTEGER,
     STOOLAP_TYPE_JSON, STOOLAP_TYPE_NULL, STOOLAP_TYPE_TEXT, STOOLAP_TYPE_TIMESTAMP,
+    STOOLAP_TYPE_TIMESTAMP_WIDE,
 };
 
 /// Convert a C `StoolapValue` to a Rust `Value`. Text that is not UTF-8
@@ -64,6 +65,23 @@ pub(crate) unsafe fn ffi_value_to_rust(v: &StoolapValue) -> Result<Value> {
                 match chrono::DateTime::from_timestamp(secs, nsecs) {
                     Some(dt) => Value::Timestamp(dt),
                     None => Value::null_unknown(),
+                }
+            }
+            STOOLAP_TYPE_TIMESTAMP_WIDE => {
+                let wide = v.v.timestamp_wide;
+                let time = u32::try_from(wide.nanos)
+                    .ok()
+                    .filter(|nanos| *nanos < 1_000_000_000)
+                    .and_then(|nanos| chrono::DateTime::from_timestamp(wide.seconds, nanos))
+                    .filter(crate::core::value::timestamp_computable);
+                match time {
+                    Some(dt) => Value::Timestamp(dt),
+                    None => {
+                        return Err(Error::invalid_argument(
+                            "timestamp parameter is not a time: its nanoseconds must be 0 to \
+                             999999999 and its seconds a time in years 0000 to 9999",
+                        ))
+                    }
                 }
             }
             STOOLAP_TYPE_JSON => {

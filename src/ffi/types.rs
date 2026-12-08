@@ -42,6 +42,16 @@ pub union StoolapValueData {
     pub text: StoolapTextData,
     pub blob: StoolapBlobData,
     pub timestamp_nanos: i64,
+    pub timestamp_wide: StoolapTimestampWide,
+}
+
+/// Seconds since the Unix epoch (UTC) and the nanoseconds past that second,
+/// 0 to 999,999,999.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct StoolapTimestampWide {
+    pub seconds: i64,
+    pub nanos: i32,
 }
 
 /// Text pointer + length (not necessarily null-terminated on input).

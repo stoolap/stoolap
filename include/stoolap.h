@@ -79,6 +79,9 @@ typedef struct StoolapRows   StoolapRows;
 #define STOOLAP_TYPE_TIMESTAMP  5
 #define STOOLAP_TYPE_JSON       6
 #define STOOLAP_TYPE_BLOB       7
+/** A TIMESTAMP as seconds and nanoseconds since the epoch: any time as a
+ *  parameter, and the cell of a time an int64 of nanoseconds cannot hold. */
+#define STOOLAP_TYPE_TIMESTAMP_WIDE 8
 
 /* =========================================================================
  * Isolation levels
@@ -104,6 +107,9 @@ typedef struct StoolapValue {
         struct { const uint8_t* ptr; int64_t len; } blob;  /**< STOOLAP_TYPE_BLOB: packed f32, len must be multiple of 4 */
         /** Nanoseconds since Unix epoch (UTC). */
         int64_t  timestamp_nanos;
+        /** STOOLAP_TYPE_TIMESTAMP_WIDE: seconds since Unix epoch (UTC) and the
+         *  nanoseconds past that second, 0 to 999999999. */
+        struct { int64_t seconds; int32_t nanos; } timestamp_wide;
     } v;
 } StoolapValue;
 
@@ -623,9 +629,17 @@ int32_t stoolap_rows_column_bool(const StoolapRows* rows, int32_t index);
 /**
  * Get a timestamp as nanoseconds since Unix epoch (UTC). Returns 0 if NULL.
  * A timestamp before 1677-09-21 or after 2262-04-11 has no such int64: its
- * cell is TEXT holding its RFC 3339 text, and this returns 0.
+ * cell is STOOLAP_TYPE_TIMESTAMP_WIDE, and this returns 0.
  */
 int64_t stoolap_rows_column_timestamp(const StoolapRows* rows, int32_t index);
+
+/**
+ * Get any timestamp as seconds since Unix epoch (UTC) and the nanoseconds
+ * past that second (0 to 999999999). Returns STOOLAP_OK, or STOOLAP_ERROR
+ * with nothing written if the cell is NULL or not a timestamp.
+ */
+int32_t stoolap_rows_column_timestamp_wide(const StoolapRows* rows, int32_t index,
+                                           int64_t* out_seconds, int32_t* out_nanos);
 
 /**
  * Get a VECTOR column as packed little-endian f32 bytes.
@@ -671,10 +685,11 @@ const char* stoolap_rows_errmsg(const StoolapRows* rows);
  *       FLOAT(2):     f64 LE (8 bytes)
  *       TEXT(3):      len:u32 LE + bytes
  *       BOOLEAN(4):   u8 (0 or 1)
- *       TIMESTAMP(5): i64 LE (8 bytes, nanos since epoch); one outside
- *                     1677-09-21 to 2262-04-11 is TEXT(3), its RFC 3339 text
+ *       TIMESTAMP(5): i64 LE (8 bytes, nanos since epoch)
  *       JSON(6):      len:u32 LE + bytes
  *       BLOB(7):      len:u32 LE + bytes (packed f32 for vectors)
+ *       TIMESTAMP_WIDE(8): seconds:i64 LE + nanos:u32 LE (12 bytes), a
+ *                     timestamp outside 1677-09-21 to 2262-04-11
  *   ]
  *
  * On success, *out_buf receives a heap-allocated buffer and *out_len its
