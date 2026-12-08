@@ -381,7 +381,10 @@ int32_t stoolap_stmt_exec_counts(
  * @param params_per_row Number of parameters per row.
  * @param row_count      Number of rows to execute.
  * @param total_affected On success, receives the total rows affected.
- * @return STOOLAP_OK on success. On error the transaction is rolled back.
+ * @return STOOLAP_OK on success. On an error before the commit the
+ *         transaction is rolled back. If the commit fails with
+ *         "wal_outcome_unknown" the outcome is unknown and the next open
+ *         may still replay it: do not run the batch again.
  */
 int32_t stoolap_stmt_exec_batch(
     StoolapDB* db,

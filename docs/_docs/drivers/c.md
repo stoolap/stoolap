@@ -314,7 +314,7 @@ if (stoolap_stmt_exec_batch(db, stmt, params, 2, 3, &total) != STOOLAP_OK) {
 stoolap_stmt_finalize(stmt);
 ```
 
-On success, all rows are committed atomically. On any error, the entire batch is rolled back and the error is available via `stoolap_errmsg(db)`.
+On success, all rows are committed atomically. On an error before the commit, the entire batch is rolled back. The error is available via `stoolap_errmsg(db)` and `stoolap_errkind(db)`. If the commit itself fails with `wal_outcome_unknown`, the batch's outcome is unknown and the next open may still replay it, so do not run the batch again; see [Error Kinds and Retrying](#error-kinds-and-retrying).
 
 The `total_affected` pointer may be NULL if you do not need the count. When `row_count` is 0, the function returns `STOOLAP_OK` immediately without opening a transaction. A negative `params_per_row`, or a NULL `params` with a positive `params_per_row`, returns `STOOLAP_ERROR` before anything runs.
 
