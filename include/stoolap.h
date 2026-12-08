@@ -232,8 +232,10 @@ const char* stoolap_errkind(const StoolapDB* db);
 /**
  * Whether the statement that failed with the last error may succeed when
  * run again (the Rust API's Error::is_retryable()): another transaction's
- * write was in the way, or the transaction's view was overtaken. After a
- * failed commit, run the whole transaction again from a new begin.
+ * write was in the way, or the transaction's view was overtaken. When a
+ * failed commit gives 1, run the whole transaction again from a new begin.
+ * Never on a commit failure that gives 0: after "wal_outcome_unknown" the
+ * transaction's outcome is unknown and the next open may still replay it.
  *
  * @param db  Database handle, or NULL for the last global error.
  * @return 1 if retryable, 0 if not or if there is no error.
