@@ -50,7 +50,9 @@ pub extern "C" fn stoolap_version() -> *const c_char {
 pub unsafe extern "C" fn stoolap_open(dsn: *const c_char, out_db: *mut *mut StoolapDB) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        error::clear_global_error();
         if out_db.is_null() {
+            error::set_global_error(error::invalid_argument("out_db pointer is NULL"));
             return STOOLAP_ERROR;
         }
         *out_db = std::ptr::null_mut();
@@ -105,7 +107,9 @@ pub unsafe extern "C" fn stoolap_open(dsn: *const c_char, out_db: *mut *mut Stoo
 pub unsafe extern "C" fn stoolap_open_in_memory(out_db: *mut *mut StoolapDB) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        error::clear_global_error();
         if out_db.is_null() {
+            error::set_global_error(error::invalid_argument("out_db pointer is NULL"));
             return STOOLAP_ERROR;
         }
         *out_db = std::ptr::null_mut();
@@ -183,6 +187,7 @@ pub unsafe extern "C" fn stoolap_close(db: *mut StoolapDB) -> i32 {
 pub unsafe extern "C" fn stoolap_clone(db: *const StoolapDB, out_db: *mut *mut StoolapDB) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        error::clear_global_error();
         if out_db.is_null() {
             error::set_global_error(error::invalid_argument("out_db pointer is NULL"));
             return STOOLAP_ERROR;

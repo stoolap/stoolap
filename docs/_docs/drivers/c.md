@@ -460,7 +460,7 @@ stoolap_stmt_finalize(lookup);
 | `stoolap_tx_errkind(tx)` | `const char*` | Kind of the last error |
 | `stoolap_tx_errretryable(tx)` | `int32_t` | 1 if the last error is retryable |
 
-**Important**: After `stoolap_tx_commit()` or `stoolap_tx_rollback()`, the `tx` pointer is invalid regardless of the return code. On commit/rollback failure, retrieve the error with `stoolap_errmsg(NULL)`, `stoolap_errkind(NULL)` and `stoolap_errretryable(NULL)` (the global thread-local error).
+**Important**: After `stoolap_tx_commit()` or `stoolap_tx_rollback()`, the `tx` pointer is invalid regardless of the return code. On commit/rollback failure, retrieve the error with `stoolap_errmsg(NULL)`, `stoolap_errkind(NULL)` and `stoolap_errretryable(NULL)` (the global thread-local error). Every call that reports into this thread-local error (`stoolap_open*`, `stoolap_clone`, `stoolap_begin*`, `stoolap_tx_commit`, `stoolap_tx_rollback`, `stoolap_stmt_exec_batch`) clears it when it starts, so it never holds an earlier call's error.
 
 ## Parameters (StoolapValue)
 

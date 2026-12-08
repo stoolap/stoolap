@@ -4942,6 +4942,22 @@ fn a_write_conflict_is_retryable_on_the_transaction_and_after_a_refused_commit()
         assert_eq!(stoolap_errretryable(std::ptr::null()), 1);
         assert_eq!(stoolap_tx_errretryable(std::ptr::null()), 1);
 
+        // A NULL commit fails with its own error, never the earlier conflict,
+        // so a retry loop reading the slot does not spin
+        assert_eq!(stoolap_tx_commit(std::ptr::null_mut()), STOOLAP_ERROR);
+        assert_eq!(
+            read_cstr(stoolap_tx_errkind(std::ptr::null())),
+            "invalid_argument"
+        );
+        assert_eq!(stoolap_tx_errretryable(std::ptr::null()), 0);
+
+        // A call that succeeds leaves the slot empty
+        let mut tx: *mut StoolapTx = std::ptr::null_mut();
+        assert_eq!(stoolap_begin(db, &mut tx), STOOLAP_OK);
+        assert_eq!(stoolap_tx_commit(tx), STOOLAP_OK);
+        assert_eq!(read_cstr(stoolap_tx_errkind(std::ptr::null())), "");
+        assert_eq!(read_cstr(stoolap_tx_errmsg(std::ptr::null())), "");
+
         // The next global error replaces it, with its own kind
         let mut none: *mut StoolapDB = std::ptr::null_mut();
         assert_eq!(stoolap_open(std::ptr::null(), &mut none), STOOLAP_ERROR);

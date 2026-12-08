@@ -209,6 +209,7 @@ pub unsafe extern "C" fn stoolap_stmt_exec_batch(
 ) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        super::error::clear_global_error();
         let db_handle = match db.as_mut() {
             Some(h) => h,
             None => {

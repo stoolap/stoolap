@@ -107,6 +107,14 @@ pub(crate) fn set_global_error(error: impl Into<LastError>) {
     });
 }
 
+/// Called on entry by every call that reports its failure in the thread
+/// slot, so the slot never answers with an earlier call's error
+pub(crate) fn clear_global_error() {
+    THREAD_ERROR.with(|cell| {
+        cell.borrow_mut().take();
+    });
+}
+
 pub(crate) fn set_global_panic(call: &str) {
     set_global_error(panicked(call));
 }

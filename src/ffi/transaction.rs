@@ -39,6 +39,7 @@ use super::{
 pub unsafe extern "C" fn stoolap_begin(db: *mut StoolapDB, out_tx: *mut *mut StoolapTx) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        super::error::clear_global_error();
         if out_tx.is_null() {
             super::error::set_global_error(super::error::invalid_argument(
                 "out_tx pointer is NULL",
@@ -93,6 +94,7 @@ pub unsafe extern "C" fn stoolap_begin_with_isolation(
 ) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        super::error::clear_global_error();
         if out_tx.is_null() {
             super::error::set_global_error(super::error::invalid_argument(
                 "out_tx pointer is NULL",
@@ -369,7 +371,9 @@ pub unsafe extern "C" fn stoolap_tx_query_params(
 pub unsafe extern "C" fn stoolap_tx_commit(tx: *mut StoolapTx) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        super::error::clear_global_error();
         if tx.is_null() {
+            super::error::set_global_error(super::error::invalid_argument("tx handle is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -396,7 +400,10 @@ pub unsafe extern "C" fn stoolap_tx_commit(tx: *mut StoolapTx) -> i32 {
             rc
         }));
 
-        result.unwrap_or(STOOLAP_ERROR)
+        result.unwrap_or_else(|_| {
+            super::error::set_global_panic("stoolap_tx_commit");
+            STOOLAP_ERROR
+        })
     }
 }
 
@@ -410,7 +417,9 @@ pub unsafe extern "C" fn stoolap_tx_commit(tx: *mut StoolapTx) -> i32 {
 pub unsafe extern "C" fn stoolap_tx_rollback(tx: *mut StoolapTx) -> i32 {
     // SAFETY: the caller upholds the contract in this function's `# Safety` section.
     unsafe {
+        super::error::clear_global_error();
         if tx.is_null() {
+            super::error::set_global_error(super::error::invalid_argument("tx handle is NULL"));
             return STOOLAP_ERROR;
         }
 
@@ -436,7 +445,10 @@ pub unsafe extern "C" fn stoolap_tx_rollback(tx: *mut StoolapTx) -> i32 {
             rc
         }));
 
-        result.unwrap_or(STOOLAP_ERROR)
+        result.unwrap_or_else(|_| {
+            super::error::set_global_panic("stoolap_tx_rollback");
+            STOOLAP_ERROR
+        })
     }
 }
 
