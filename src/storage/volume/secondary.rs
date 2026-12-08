@@ -3061,13 +3061,13 @@ impl Drop for Charge<'_> {
 }
 
 /// A build's own directory beside its target, `<name>.build-<pid>-<generation>`
-/// (`<name>.build-<generation>` on WASI),
-/// created by the build and refused if it already exists, so that every
-/// file in it is the build's: the temporary output and the runs. On a
-/// failure the directory goes with everything in it; on success the
-/// output is renamed out of it and the empty directory is removed. Nothing
-/// outside it is ever touched, and a relative target without a parent
-/// builds beside itself in the current directory.
+/// (`<name>.build-<generation>` on WASI), created by the build and refused
+/// if it already exists, so that every file in it is the build's: the
+/// temporary output and the runs. On a failure the directory goes with
+/// everything in it; on success the output is renamed out of it and the
+/// empty directory is removed. Nothing outside it is ever touched, and a
+/// relative target without a parent builds beside itself in the current
+/// directory.
 struct TempFiles {
     build_dir: PathBuf,
     keep: bool,
