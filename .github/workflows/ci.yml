@@ -92,6 +92,11 @@ jobs:
     - name: Check the C API for wasm32-wasip1
       run: cargo check --lib --target wasm32-wasip1 --no-default-features --features ffi
 
+    - name: Reopen a file database through the WASI C API
+      run: |
+        cargo build --lib --target wasm32-wasip1 --no-default-features --features ffi
+        node .github/wasm-smoke/wasi-reopen.cjs target/wasm32-wasip1/debug/stoolap.wasm
+
     # std time, threads and sleeps compile on wasm32-unknown-unknown and panic when called
     - name: Refuse APIs that panic in the browser
       env:

@@ -3060,13 +3060,14 @@ impl Drop for Charge<'_> {
     }
 }
 
-/// A build's own directory beside its target, `<name>.build-<pid>-<generation>`,
-/// created by the build and refused if it already exists, so that every
-/// file in it is the build's: the temporary output and the runs. On a
-/// failure the directory goes with everything in it; on success the
-/// output is renamed out of it and the empty directory is removed. Nothing
-/// outside it is ever touched, and a relative target without a parent
-/// builds beside itself in the current directory.
+/// A build's own directory beside its target, `<name>.build-<pid>-<generation>`
+/// (`<name>.build-<generation>` on WASI), created by the build and refused
+/// if it already exists, so that every file in it is the build's: the
+/// temporary output and the runs. On a failure the directory goes with
+/// everything in it; on success the output is renamed out of it and the
+/// empty directory is removed. Nothing outside it is ever touched, and a
+/// relative target without a parent builds beside itself in the current
+/// directory.
 struct TempFiles {
     build_dir: PathBuf,
     keep: bool,
@@ -3082,10 +3083,15 @@ impl TempFiles {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| invalid("side file path has no name"))?;
+        // std::process::id() panics on WASI, where the clock-based generation
+        // alone names the directory: an instance has no second process
+        #[cfg(not(target_os = "wasi"))]
         let build_dir = dir.join(format!(
             "{name}.build-{}-{generation:x}",
             std::process::id()
         ));
+        #[cfg(target_os = "wasi")]
+        let build_dir = dir.join(format!("{name}.build-{generation:x}"));
         std::fs::create_dir(&build_dir)?;
         Ok(Self {
             build_dir,

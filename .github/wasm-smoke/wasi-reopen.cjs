@@ -1,0 +1,109 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Opens a file database through the wasm32-wasip1 C API, runs ANALYZE (which
+// gives the database a secondary index, so closing it builds a side file),
+// closes it and opens it again. A Rust panic surfaces as a wasm trap, which
+// fails the run.
+// Usage: node wasi-reopen.cjs <stoolap.wasm>
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { WASI } = require("node:wasi");
+
+const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), "stoolap-wasi-"));
+const wasi = new WASI({ version: "preview1", preopens: { "/data": hostDir } });
+const wasm = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const instance = new WebAssembly.Instance(wasm, wasi.getImportObject());
+wasi.initialize(instance);
+const api = instance.exports;
+
+function cstr(s) {
+  const bytes = Buffer.from(s + "\0");
+  const ptr = api.__wbindgen_malloc(bytes.length, 1);
+  new Uint8Array(api.memory.buffer).set(bytes, ptr);
+  return ptr;
+}
+
+function readCstr(ptr) {
+  const mem = new Uint8Array(api.memory.buffer);
+  let end = ptr;
+  while (mem[end]) end++;
+  return Buffer.from(mem.subarray(ptr, end)).toString();
+}
+
+function call(what, f) {
+  let rc;
+  try {
+    rc = f();
+  } catch (e) {
+    console.error(`TRAP  ${what}\n      ${e}`);
+    process.exit(1);
+  }
+  console.log(`${rc === 0 ? "ok  " : "FAIL"}  ${what}`);
+  return rc;
+}
+
+function close(db) {
+  if (call("close", () => api.stoolap_close(db)) !== 0) process.exit(1);
+}
+
+// Every side index file under the database directory
+function sideFiles(dir) {
+  return fs
+    .readdirSync(dir, { recursive: true })
+    .filter((name) => name.endsWith(".sidx"));
+}
+
+const out = api.__wbindgen_malloc(8, 8);
+
+function open() {
+  if (call("open", () => api.stoolap_open(cstr("file:///data/db"), out)) !== 0) {
+    console.error(`      ${readCstr(api.stoolap_errmsg(0))}`);
+    process.exit(1);
+  }
+  return new DataView(api.memory.buffer).getUint32(out, true);
+}
+
+function exec(db, sql) {
+  if (call(sql, () => api.stoolap_exec(db, cstr(sql), out)) !== 0) {
+    console.error(`      ${readCstr(api.stoolap_errmsg(db))}`);
+    process.exit(1);
+  }
+  return new DataView(api.memory.buffer).getBigInt64(out, true);
+}
+
+let db = open();
+exec(db, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+exec(db, "INSERT INTO t VALUES (1, 1)");
+exec(db, "ANALYZE t");
+close(db);
+
+// A build that fails with an I/O error is given up without a panic, so
+// the side file is what shows the build ran
+if (sideFiles(hostDir).length === 0) {
+  console.error("closing the database wrote no side index file");
+  process.exit(1);
+}
+
+db = open();
+const affected = exec(db, "UPDATE t SET v = 2 WHERE id = 1");
+close(db);
+fs.rmSync(hostDir, { recursive: true, force: true });
+
+if (affected !== 1n) {
+  console.error(`the reopened database updated ${affected} rows, 1 expected`);
+  process.exit(1);
+}
