@@ -285,6 +285,154 @@ impl WalkVolume<'_> {
             (None, None) => self.range.1 - self.range.0,
         }
     }
+
+    /// Visits every position the reach names, charging it to `deadline` at
+    /// `site`. Text equalities narrow a plain range by row group, without
+    /// reading filter blocks of a group `shows` finds entirely hidden; when
+    /// `settled`, a row `shows` hid stays hidden and is not a candidate.
+    fn each_candidate(
+        &self,
+        walk: Option<super::secondary::SideWalk>,
+        texts: &[(&str, crate::core::Operator, &Value)],
+        (deadline, site): (Deadline, DeadlineSite),
+        (shows, settled): (&mut dyn FnMut(usize) -> Result<bool>, bool),
+        visit: &mut dyn FnMut(usize, &mut super::writer::RowReader) -> Result<()>,
+    ) -> Result<()> {
+        let vol = &self.vol;
+        let mut reader = super::writer::RowReader::new(Arc::clone(vol));
+        let mut charged_visits = 0;
+        let mut each = |i, charged_end, reader: &mut super::writer::RowReader| {
+            if i >= charged_end {
+                deadline.charge(site, 1)?;
+            } else if !deadline.is_none() {
+                charged_visits += 1;
+                if charged_visits == CHARGE_BEAT {
+                    deadline.check()?;
+                    charged_visits = 0;
+                }
+            }
+            visit(i, reader)
+        };
+        if self.reach.positions.is_some()
+            || walk.is_some()
+            || SegmentedTable::range_beats_side(vol, self.range.0, self.range.1)
+        {
+            return self
+                .reach
+                .each_position(walk, self.range, &mut |i| each(i, 0, &mut reader));
+        }
+        let store = if vol.columns.should_use_group_cache() {
+            vol.columns.compressed_store()
+        } else {
+            None
+        };
+        // Through the mapping: the volume may hold a dropped or renamed
+        // column under this name
+        let Some(filters) =
+            super::scanner::dictionary_asks(vol, store, texts, (deadline, site), |name| {
+                self.cs.mapping.volume_column(vol, name)
+            })?
+        else {
+            return Ok(());
+        };
+        if filters.is_empty() {
+            return self
+                .reach
+                .each_position(None, self.range, &mut |i| each(i, 0, &mut reader));
+        }
+        let shift = vol.meta.group_shift();
+        let mut reads = super::writer::ScanReads::default();
+        let mut candidates = Vec::new();
+        let (mut lo, end) = self.range;
+        while lo < end {
+            let group_idx = lo >> shift;
+            let hi = ((group_idx + 1) << shift).min(end);
+            // The group's filter blocks are read only for a row it shows
+            let mut shown = false;
+            let mut charged_end = lo;
+            for from in (lo..hi).step_by(CHARGE_BEAT) {
+                let to = (from + CHARGE_BEAT).min(hi);
+                charged_end = to;
+                for i in from..to {
+                    #[cfg(feature = "test-failpoints")]
+                    crate::test_failpoints::write_group_visibility_probed();
+                    if shows(i)? {
+                        charged_end = i + 1;
+                        shown = true;
+                        break;
+                    }
+                }
+                let count = charged_end - from;
+                deadline.charge(site, count)?;
+                if count < CHARGE_BEAT {
+                    deadline.check()?;
+                }
+                if shown {
+                    break;
+                }
+            }
+            if !shown {
+                lo = hi;
+                continue;
+            }
+            let group_start = group_idx << shift;
+            // The probe ended at the first row the group shows
+            let from = if settled { charged_end - 1 } else { lo };
+            let (decided, blocks) = super::scanner::dictionary_group_candidates(
+                store,
+                &filters,
+                (group_start, group_idx, from, hi),
+                &mut reads,
+                |col_idx, idx| Ok((vol.columns.get(col_idx)?, idx)),
+                &mut candidates,
+            )?;
+            if !decided || !candidates.is_empty() {
+                for (col, block) in blocks {
+                    reader.pin_group_column(col, group_start, block);
+                }
+            }
+            if decided {
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::write_group_narrowed(candidates.len());
+                // Charge only unprobed rows that `each` will not visit.
+                let first_uncharged = candidates.partition_point(|&i| i < charged_end);
+                let skipped = hi - charged_end - (candidates.len() - first_uncharged);
+                if skipped != 0 {
+                    deadline.charge(site, skipped)?;
+                }
+                candidates
+                    .iter()
+                    .try_for_each(|&i| each(i, charged_end, &mut reader))?;
+            } else {
+                (lo..hi).try_for_each(|i| each(i, charged_end, &mut reader))?;
+            }
+            lo = hi;
+        }
+        Ok(())
+    }
+}
+
+/// The comparisons of the conditions `where_expr` asks before the first that
+/// can fail, None when none can: a row a dictionary leaves out by them is
+/// one the filter ends at before any error is raised
+fn before_any_failure<'a>(
+    where_expr: Option<&'a dyn Expression>,
+    comparisons: &[(&str, crate::core::Operator, &Value)],
+) -> Option<Vec<(&'a str, crate::core::Operator, &'a Value)>> {
+    let expr = where_expr.filter(|expr| expr.can_fail())?;
+    if !comparisons
+        .iter()
+        .any(|&(_, op, value)| super::scanner::dictionary_text_key(op, value).is_some())
+    {
+        return Some(Vec::new());
+    }
+    Some(expr.get_and_operands().map_or_else(Vec::new, |children| {
+        children
+            .iter()
+            .take_while(|child| !child.can_fail())
+            .flat_map(|child| child.collect_comparisons())
+            .collect()
+    }))
 }
 
 #[cold]
@@ -3421,20 +3569,22 @@ impl SegmentedTable {
         let mut left = reaches.iter().map(WalkVolume::candidates).sum();
         let mut decides = self.hot_decides(left);
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
+        let leading = before_any_failure(where_expr, asks.comparisons);
+        let texts = leading.as_deref().unwrap_or(asks.comparisons);
         for reached in &reaches {
             let walk = self.open_walk(reached, &mut left, &mut decides)?;
             let WalkVolume {
-                seg_id,
-                cs,
-                vol,
-                reach,
-                range,
+                seg_id, cs, vol, ..
             } = reached;
             let mapping = cs.mapping.clone();
-            let mut reader = super::writer::RowReader::new(Arc::clone(vol));
             let row_ids = vol.row_ids()?;
-            reach.each_position(walk, *range, &mut |i| {
-                deadline.charge(DeadlineSite::StorageUpdate, 1)?;
+            let site = (deadline, DeadlineSite::StorageUpdate);
+            let shows = &mut |i| {
+                self.shows_cold_row_by(cs, (i, row_ids.at(i)), &tombstones_arc, &decides, cut)
+            };
+            // Asked row by row, a hot version may leave while the walk runs
+            let settled = matches!(decides, HotDecides::Gathered(_));
+            reached.each_candidate(walk, texts, site, (shows, settled), &mut |i, reader| {
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &tombstones_arc, &decides, cut)?
                     || prep.visited.contains_key(&row_id)
@@ -5373,7 +5523,6 @@ impl SegmentedTable {
 
                 let mut start = start;
 
-                let mut dict_filters: Vec<(usize, u32)> = Vec::new();
                 let store = vol.columns.compressed_store();
                 // A side walk names the rows, so the dictionary is not searched
                 let searched = if walk.is_some() {
@@ -5381,30 +5530,19 @@ impl SegmentedTable {
                 } else {
                     &comparisons[..]
                 };
-                for &(col_name, op, value) in searched {
-                    if op != crate::core::Operator::Eq {
-                        continue;
-                    }
-                    // Through the mapping: the volume may hold a dropped or
-                    // renamed column under this name
-                    if let Some(col_idx) = cs.mapping.volume_column(vol, col_name)
-                        && let Value::Text(s) = value
-                    {
-                        #[cfg(feature = "test-failpoints")]
-                        crate::test_failpoints::dictionary_searched();
-                        let dict_id = if let Some(st) = store {
-                            st.dict_lookup(col_idx, s.as_str())
-                        } else {
-                            vol.columns.get(col_idx)?.dict_lookup(s.as_str())
-                        };
-                        if let Some(id) = dict_id {
-                            dict_filters.push((col_idx, id));
-                        } else {
-                            start = end;
-                            break;
-                        }
-                    }
-                }
+                // Through the mapping: the volume may hold a dropped or
+                // renamed column under this name
+                let dict_filters = super::scanner::dictionary_asks(
+                    vol,
+                    store,
+                    searched,
+                    (deadline, DeadlineSite::StorageRead),
+                    |name| cs.mapping.volume_column(vol, name),
+                )?
+                .unwrap_or_else(|| {
+                    start = end;
+                    Vec::new()
+                });
 
                 if start >= end {
                     return Ok(None);
@@ -5818,23 +5956,22 @@ impl SegmentedTable {
         // Reused for every row: the buffer is allocated once
         let mut reusable_row = Row::with_capacity(schema.columns.len());
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
+        let leading = before_any_failure(where_expr, asks.comparisons);
+        let texts = leading.as_deref().unwrap_or(asks.comparisons);
         for reached in &reaches {
             let walk = self.open_walk(reached, &mut left, &mut decides)?;
             let WalkVolume {
-                seg_id,
-                cs,
-                vol,
-                reach,
-                range,
+                seg_id, cs, vol, ..
             } = reached;
             let mapping = &cs.mapping;
-            // One reader for the volume's filtered and deleted rows: it
-            // decodes the row groups they fall in, never a column whole, and
-            // its pins keep them across the rows
-            let mut reader = super::writer::RowReader::new(Arc::clone(vol));
             let row_ids = vol.row_ids()?;
-            reach.each_position(walk, *range, &mut |i| {
-                deadline.charge(DeadlineSite::StorageDelete, 1)?;
+            let site = (deadline, DeadlineSite::StorageDelete);
+            let shows = &mut |i| {
+                self.shows_cold_row_by(cs, (i, row_ids.at(i)), &snap.tombstones, &decides, cut)
+            };
+            // Asked row by row, a hot version may leave while the walk runs
+            let settled = matches!(decides, HotDecides::Gathered(_));
+            reached.each_candidate(walk, texts, site, (shows, settled), &mut |i, reader| {
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &snap.tombstones, &decides, cut)?
                     || (!prep.prepared.is_empty() && prep.prepared.contains(&row_id))

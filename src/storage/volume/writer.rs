@@ -593,6 +593,8 @@ impl ColumnDict {
             let Some((dict, start, end)) = self.text.lock().take() else {
                 return Arc::from(Vec::new());
             };
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::dictionary_built();
             let mut from = dict.start_of(start);
             dict.ends[start..end]
                 .iter()
@@ -605,11 +607,36 @@ impl ColumnDict {
         })
     }
 
+    /// Runs `search` over each entry's text, read from the file's text
+    /// while the entries are not built, so a search builds none
+    fn search_texts<S: SearchTexts>(&self, search: S) -> S::Out {
+        if self.built.get().is_none() {
+            let held = self.text.lock().clone();
+            if let Some((dict, start, end)) = held {
+                let mut from = dict.start_of(start);
+                return search.over(dict.ends[start..end].iter().map(|&to| {
+                    let entry = &dict.text.as_bytes()[from..to as usize];
+                    from = to as usize;
+                    #[cfg(feature = "test-failpoints")]
+                    crate::test_failpoints::dictionary_text_visited();
+                    entry
+                }));
+            }
+        }
+        search.over(self.entries().iter().map(|entry| entry.as_bytes()))
+    }
+
     fn built_size(&self) -> usize {
         self.built
             .get()
             .map_or(0, |built| built.iter().map(|s| s.len() + 24).sum())
     }
+}
+
+/// A search over the bytes of a dictionary's entry texts, in entry order
+pub(crate) trait SearchTexts {
+    type Out;
+    fn over<'t>(self, texts: impl Iterator<Item = &'t [u8]>) -> Self::Out;
 }
 
 /// Bytes of the store's dictionaries: each column's built strings, and the
@@ -748,6 +775,10 @@ impl CompressedBlockStore {
         let key_group = u32::try_from(group_idx).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "group index out of range")
         })?;
+        #[cfg(feature = "test-failpoints")]
+        if crate::test_failpoints::group_decode_fails(col_idx, group_idx) {
+            return Err(std::io::Error::other("damaged group block"));
+        }
         super::group_cache::DECODED_GROUPS.get_or_decode((self.id, key_col, key_group), || {
             if let Some(column) = self.row_id_group(col_idx, group_idx) {
                 return column;
@@ -1621,16 +1652,30 @@ impl CompressedBlockStore {
     /// Look up a string in a Dictionary column's shared dictionary.
     /// Returns the dict_id without decompressing any column blocks.
     pub fn dict_lookup(&self, col_idx: usize, value: &str) -> Option<u32> {
+        super::column::dictionary_position(self.dictionary_entries(col_idx)?, value)
+            .map(|pos| pos as u32)
+    }
+
+    pub(crate) fn dictionary_entries(&self, col_idx: usize) -> Option<&[SmartString]> {
         if self.col_type_tags[col_idx] != COL_DICTIONARY {
             return None;
         }
         let dict = self.col_dicts.iter().find(|(ci, _)| *ci == col_idx)?;
-        for (i, s) in dict.1.entries().iter().enumerate() {
-            if s.as_str() == value {
-                return Some(i as u32);
-            }
+        Some(dict.1.entries())
+    }
+
+    /// Runs `search` over the entry texts of dictionary column `col_idx`,
+    /// building no entries; None when the column is no dictionary
+    pub(crate) fn search_dictionary<S: SearchTexts>(
+        &self,
+        col_idx: usize,
+        search: S,
+    ) -> Option<S::Out> {
+        if self.col_type_tags[col_idx] != COL_DICTIONARY {
+            return None;
         }
-        None
+        let dict = self.col_dicts.iter().find(|(ci, _)| *ci == col_idx)?;
+        Some(dict.1.search_texts(search))
     }
 
     /// Binary search on a sorted column using row-group zone maps.
@@ -4216,6 +4261,10 @@ impl RowReader {
 
     pub fn volume(&self) -> &Arc<FrozenVolume> {
         &self.volume
+    }
+
+    pub(crate) fn pin_group_column(&mut self, col: usize, start: usize, data: Arc<ColumnData>) {
+        self.pinned[col] = Some((data, start));
     }
 
     /// The cell of `col_idx` at `row_idx`, whose row id is `row_id` when the

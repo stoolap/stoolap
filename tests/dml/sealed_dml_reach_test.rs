@@ -562,3 +562,746 @@ fn a_later_refused_side_walk_decides_over_the_volumes_left() {
         assert_eq!(gathered, 0, "{sql} counted a walked volume's rows again");
     }
 }
+
+/// Reopened, a sealed volume over several row groups is narrowed by the
+/// dictionary of each text equality, so an UPDATE or DELETE of one row
+/// through a composite index builds that row alone, in whichever group it
+/// lies
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_write_by_text_keys_builds_only_the_rows_their_dictionaries_match() {
+    use stoolap::test_failpoints::{
+        cold_delete_rows_walked, cold_update_rows_walked, dictionary_searches_here,
+        write_groups_narrowed,
+    };
+    // Past two row groups of 65,536 rows
+    const ROWS: i64 = 140_000;
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?checkpoint_interval=0&sync_mode=none",
+        dir.path().display()
+    );
+    {
+        let db = Database::open(&dsn).unwrap();
+        for table in ["t", "u"] {
+            let unique = if table == "t" { "UNIQUE " } else { "" };
+            for sql in [
+                format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, a TEXT, b TEXT, v INTEGER)"),
+                format!("CREATE {unique}INDEX {table}_ab ON {table} (a, b)"),
+                format!(
+                    "INSERT INTO {table} SELECT value, 's' || (value % 10), 'c' || value, value \
+                     FROM generate_series(1, {ROWS})"
+                ),
+            ] {
+                db.execute(&sql, ()).unwrap();
+            }
+        }
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        db.close().unwrap();
+    }
+    let db = Database::open(&dsn).unwrap();
+    let mut wrong = Vec::new();
+    for table in ["t", "u"] {
+        // One row in each group
+        for id in [7_i64, 100_003, 131_075] {
+            let keys = format!("a = 's{}' AND b = 'c{id}'", id % 10);
+            let before = cold_update_rows_walked();
+            let sql = format!("UPDATE {table} SET v = -v WHERE {keys}");
+            assert_eq!(db.execute(&sql, ()).unwrap(), 1, "{sql}");
+            let walked = cold_update_rows_walked() - before;
+            if walked != 1 {
+                wrong.push(format!("{sql}: {walked} sealed rows built, not 1"));
+            }
+        }
+        let changed: Vec<i64> = db
+            .query(
+                &format!("SELECT id FROM {table} WHERE v < 0 ORDER BY id"),
+                (),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect();
+        assert_eq!(changed, [7, 100_003, 131_075], "{table}: the rows changed");
+        let before = cold_delete_rows_walked();
+        let sql = format!("DELETE FROM {table} WHERE a = 's9' AND b = 'c139999'");
+        assert_eq!(db.execute(&sql, ()).unwrap(), 1, "{sql}");
+        let walked = cold_delete_rows_walked() - before;
+        if walked != 1 {
+            wrong.push(format!("{sql}: {walked} sealed rows asked, not 1"));
+        }
+        let left: i64 = db
+            .query_one(&format!("SELECT COUNT(*) FROM {table}"), ())
+            .unwrap();
+        assert_eq!(left, ROWS - 1, "{table}: one row deleted");
+        let (updated, deleted) = (cold_update_rows_walked(), cold_delete_rows_walked());
+        // Both keys are in the dictionaries, no row holds the pair
+        let mut keys = vec!["a = 's1' AND b = 'c5'".to_string()];
+        // A key every bloom lets through and no dictionary holds: the
+        // dictionary leaves the volume out, as only a search can tell
+        let missing = (0..20_000).find(|k| {
+            let searches = dictionary_searches_here();
+            let sql = format!("UPDATE {table} SET v = 0 WHERE a = 's1' AND b = 'c5x{k}'");
+            assert_eq!(db.execute(&sql, ()).unwrap(), 0, "{sql}");
+            dictionary_searches_here() - searches >= 2
+        });
+        match missing {
+            Some(missing) => keys.push(format!("a = 's1' AND b = 'c5x{missing}'")),
+            None => wrong.push(format!("{table}: no write searched a dictionary")),
+        }
+        for keys in &keys {
+            for sql in [
+                format!("UPDATE {table} SET v = 0 WHERE {keys}"),
+                format!("DELETE FROM {table} WHERE {keys}"),
+            ] {
+                assert_eq!(db.execute(&sql, ()).unwrap(), 0, "{sql}");
+            }
+        }
+        let built = (
+            cold_update_rows_walked() - updated,
+            cold_delete_rows_walked() - deleted,
+        );
+        if built != (0, 0) {
+            wrong.push(format!(
+                "{table}: {built:?} rows no dictionary matched built"
+            ));
+        }
+        // A key range from the middle of the first group to the middle of
+        // the second: each group narrowed from its own first row, at the
+        // rows' places in the volume
+        let range = "id BETWEEN 60001 AND 70000";
+        let expected = |r: i64| {
+            (60_001..=70_000)
+                .filter(|id| id % 10 == r)
+                .collect::<Vec<i64>>()
+        };
+        let (walked, groups) = (cold_update_rows_walked(), write_groups_narrowed());
+        let sql = format!("UPDATE {table} SET v = v + {ROWS} WHERE a = 's3' AND {range}");
+        assert_eq!(db.execute(&sql, ()).unwrap(), 1000, "{sql}");
+        let seen = (
+            cold_update_rows_walked() - walked,
+            write_groups_narrowed() - groups,
+        );
+        if seen != (1000, 2) {
+            wrong.push(format!(
+                "{sql}: (rows built, groups narrowed) {seen:?}, not (1000, 2)"
+            ));
+        }
+        let changed: Vec<i64> = db
+            .query(
+                &format!("SELECT id FROM {table} WHERE v > {ROWS} ORDER BY id"),
+                (),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect();
+        assert_eq!(changed, expected(3), "{table}: the range's rows changed");
+        let (walked, groups) = (cold_delete_rows_walked(), write_groups_narrowed());
+        let sql = format!("DELETE FROM {table} WHERE a = 's7' AND {range}");
+        assert_eq!(db.execute(&sql, ()).unwrap(), 1000, "{sql}");
+        let seen = (
+            cold_delete_rows_walked() - walked,
+            write_groups_narrowed() - groups,
+        );
+        if seen != (1000, 2) {
+            wrong.push(format!(
+                "{sql}: (rows asked, groups narrowed) {seen:?}, not (1000, 2)"
+            ));
+        }
+        let gone: Vec<i64> = db
+            .query(
+                &format!(
+                    "SELECT value FROM generate_series(1, {ROWS}) \
+                     WHERE value <> 139999 AND value NOT IN (SELECT id FROM {table}) ORDER BY value"
+                ),
+                (),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect();
+        assert_eq!(gone, expected(7), "{table}: the range's rows deleted");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_two_row_pk_range_skips_the_text_dictionary() {
+    use stoolap::test_failpoints::dictionary_searches_here;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE narrow (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+        "INSERT INTO narrow SELECT value, 'tag' || value, 0 FROM generate_series(1, 70000)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "UPDATE narrow SET v = 1 WHERE id BETWEEN 69998 AND 69999 AND tag = 'tag69999'",
+        "DELETE FROM narrow WHERE id BETWEEN 69998 AND 69999 AND tag = 'tag69998'",
+    ] {
+        let before = dictionary_searches_here();
+        assert_eq!(db.execute(sql, ()).unwrap(), 1);
+        assert_eq!(dictionary_searches_here() - before, 0, "{sql}");
+    }
+    let mut rows = db
+        .query(
+            "SELECT id, v FROM narrow WHERE id BETWEEN 69998 AND 69999",
+            (),
+        )
+        .unwrap();
+    let row = rows.next().unwrap().unwrap();
+    assert_eq!(
+        (row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap()),
+        (69999, 1)
+    );
+    assert!(rows.next().is_none());
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_sealed_write_reuses_the_text_blocks_without_a_group_cache() {
+    use stoolap::test_failpoints::{take_group_column_decodes, FailpointGuard};
+
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE pins (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+        "INSERT INTO pins SELECT value, CASE value % 65536 WHEN 1 THEN 'hit' WHEN 2 THEN 'zap' ELSE 'miss' END, 0 \
+         FROM generate_series(1, 70000)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    let budget: i64 = db.query_one("PRAGMA GROUP_CACHE_MB", ()).unwrap();
+    db.execute("PRAGMA GROUP_CACHE_MB = 0", ()).unwrap();
+    let mut actual = Vec::new();
+    for sql in [
+        "UPDATE pins SET v = 1 WHERE tag = 'hit'",
+        "DELETE FROM pins WHERE tag = 'zap'",
+    ] {
+        take_group_column_decodes();
+        let changed = db.execute(sql, ());
+        let decoded = take_group_column_decodes()
+            .into_iter()
+            .filter_map(|(col, group)| (col == 1).then_some(group))
+            .collect::<Vec<_>>();
+        actual.push((changed, decoded));
+    }
+    db.execute(&format!("PRAGMA GROUP_CACHE_MB = {budget}"), ())
+        .unwrap();
+    for (changed, decoded) in actual {
+        assert_eq!(changed.unwrap(), 2);
+        assert_eq!(decoded, [0, 1]);
+    }
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT COUNT(*) FROM pins WHERE v = 1", ())
+            .unwrap(),
+        2
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_timed_dictionary_miss_stops_before_the_next_volume() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{
+        dictionary_searches_here, keep_deadlines, pass_deadline_after_here, FailpointGuard,
+    };
+
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?checkpoint_interval=0&compact_threshold=1000",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE timed (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+        (),
+    )
+    .unwrap();
+    for offset in [0, 10_000] {
+        let sql = format!(
+            "INSERT INTO timed SELECT value + {offset}, 'tag' || value, 0 FROM generate_series(1, 10000)"
+        );
+        db.execute(&sql, ()).unwrap();
+        db.engine().seal_for_test().unwrap();
+    }
+
+    for evict in [false, true] {
+        if evict {
+            assert_eq!(db.engine().cold_volumes_for_test("timed"), (2, 2));
+        }
+        let missing = (0..20_000)
+            .find(|suffix| {
+                let sql = format!("UPDATE timed SET v = 1 WHERE tag = 'tag5x{suffix}'");
+                let before = dictionary_searches_here();
+                assert_eq!(db.execute(&sql, ()).unwrap(), 0);
+                dictionary_searches_here() - before == 2
+            })
+            .unwrap_or_else(|| panic!("evict={evict}: no missing key passed both blooms"));
+        for (sql, site) in [
+            (
+                format!("UPDATE timed SET v = 1 WHERE tag = 'tag5x{missing}'"),
+                DeadlineSite::StorageUpdate,
+            ),
+            (
+                format!("DELETE FROM timed WHERE tag = 'tag5x{missing}'"),
+                DeadlineSite::StorageDelete,
+            ),
+        ] {
+            let before = dictionary_searches_here();
+            pass_deadline_after_here(site, 1);
+            let result = db.execute_with_timeout(&sql, (), 3_600_000);
+            keep_deadlines();
+            assert!(
+                matches!(result, Err(stoolap::Error::QueryCancelled)),
+                "evict={evict}: {sql}: {result:?}"
+            );
+            assert_eq!(
+                dictionary_searches_here() - before,
+                1,
+                "evict={evict}: {sql}"
+            );
+        }
+        assert_eq!(
+            db.query_one::<i64, _>("SELECT COUNT(*) FROM timed WHERE v = 0", ())
+                .unwrap(),
+            20_000
+        );
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The first timed search of a just opened volume file's dictionary reads
+/// its text and is cancelled before any of its entries are built
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_timed_miss_in_an_unread_dictionary_builds_no_entries() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{
+        dictionaries_built_here, dictionary_searches_here, dictionary_texts_visited_here,
+        keep_deadlines, pass_deadline_after_here, FailpointGuard,
+    };
+
+    let _guard = FailpointGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let dsn = |name: &str| {
+        format!(
+            "file://{}?checkpoint_interval=0",
+            root.path().join(name).display()
+        )
+    };
+    let db = Database::open(&dsn("base")).unwrap();
+    for sql in [
+        "CREATE TABLE unread (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+        "INSERT INTO unread SELECT value, 'tag' || value, 0 FROM generate_series(1, 10000)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
+
+    // A key the bloom lets through to the dictionary, found on a copy
+    copy_dir(&root.path().join("base"), &root.path().join("probe"));
+    let db = Database::open(&dsn("probe")).unwrap();
+    let missing = (0..20_000)
+        .find(|suffix| {
+            let sql = format!("UPDATE unread SET v = 1 WHERE tag = 'tag5x{suffix}'");
+            let before = dictionary_searches_here();
+            assert_eq!(db.execute(&sql, ()).unwrap(), 0);
+            dictionary_searches_here() - before == 1
+        })
+        .expect("no missing key passed the bloom");
+    db.close().unwrap();
+
+    let mut visits = Vec::new();
+    for (name, timed, hit, site) in [
+        (
+            "update",
+            format!("UPDATE unread SET v = 1 WHERE tag = 'tag5x{missing}'"),
+            "UPDATE unread SET v = 1 WHERE tag = 'tag5'",
+            DeadlineSite::StorageUpdate,
+        ),
+        (
+            "delete",
+            format!("DELETE FROM unread WHERE tag = 'tag5x{missing}'"),
+            "DELETE FROM unread WHERE tag = 'tag5'",
+            DeadlineSite::StorageDelete,
+        ),
+    ] {
+        copy_dir(&root.path().join("base"), &root.path().join(name));
+        let db = Database::open(&dsn(name)).unwrap();
+        let (searched, built) = (dictionary_searches_here(), dictionaries_built_here());
+        let visited = dictionary_texts_visited_here();
+        pass_deadline_after_here(site, 1);
+        let result = db.execute_with_timeout(&timed, (), 3_600_000);
+        visits.push((name, dictionary_texts_visited_here() - visited));
+        keep_deadlines();
+        assert!(
+            matches!(result, Err(stoolap::Error::QueryCancelled)),
+            "{timed}: {result:?}"
+        );
+        assert_eq!(dictionary_searches_here() - searched, 1, "{timed}");
+        assert_eq!(dictionaries_built_here() - built, 0, "{timed}");
+        assert_eq!(
+            db.query_one::<i64, _>("SELECT COUNT(*) FROM unread WHERE v = 0", ())
+                .unwrap(),
+            10_000,
+            "{timed}"
+        );
+        assert_eq!(db.execute(&timed, ()).unwrap(), 0, "{timed}");
+        assert_eq!(db.execute(hit, ()).unwrap(), 1, "{hit}");
+        db.close().unwrap();
+    }
+    assert!(
+        visits.iter().all(|&(_, count)| (1..=8192).contains(&count)),
+        "raw dictionary visits before cancellation: {visits:?}"
+    );
+}
+
+/// A row group whose rows a write sees none of is passed over before its
+/// filter blocks are read, so a damaged one fails no write; a group with a
+/// row it sees still reads them and fails on the damage
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_write_by_text_keys_reads_no_block_of_a_group_it_sees_no_row_of() {
+    use stoolap::test_failpoints::{fail_group_decode, FailpointGuard};
+    let _guard = FailpointGuard::new();
+    // Column b of the volume (id, a, b, v)
+    const B: usize = 2;
+    let mut wrong = Vec::new();
+    let expect = |wrong: &mut Vec<String>, db: &Database, sqls: &[&str], damaged, case| {
+        for sql in sqls {
+            match db.execute(sql, ()) {
+                Err(e) if damaged && e.to_string().contains("damaged group block") => {}
+                Ok(1) if !damaged => {}
+                other => wrong.push(format!("{case}: {sql} gave {other:?}")),
+            }
+        }
+    };
+    for hide in [
+        "DELETE FROM t WHERE id <= 65536",
+        "UPDATE t SET v = -v WHERE id <= 65536",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "file://{}?checkpoint_interval=0&sync_mode=none",
+            dir.path().display()
+        );
+        {
+            let db = Database::open(&dsn).unwrap();
+            for sql in [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, v INTEGER)",
+                "INSERT INTO t SELECT value, 's' || (value % 10), 'c' || value, value \
+                 FROM generate_series(1, 70000)",
+                "PRAGMA CHECKPOINT",
+            ] {
+                db.execute(sql, ()).unwrap();
+            }
+            db.close().unwrap();
+        }
+        let db = Database::open(&dsn).unwrap();
+        db.execute(hide, ()).unwrap();
+        // The second group holds rows the write sees: its damage fails it
+        fail_group_decode(Some((B, 1)));
+        let writes = [
+            "UPDATE t SET v = 0 WHERE a = 's3' AND b = 'c69993'",
+            "DELETE FROM t WHERE a = 's7' AND b = 'c69997'",
+        ];
+        expect(
+            &mut wrong,
+            &db,
+            &writes,
+            true,
+            format!("{hide}, group 1 damaged"),
+        );
+        // The first group's rows are all hidden: its block is never read
+        fail_group_decode(Some((B, 0)));
+        expect(
+            &mut wrong,
+            &db,
+            &writes,
+            false,
+            format!("{hide}, group 0 damaged"),
+        );
+        fail_group_decode(None);
+        let left: Vec<(i64, i64)> = db
+            .query(
+                "SELECT id, v FROM t WHERE id IN (69993, 69997, 69999) ORDER BY id",
+                (),
+            )
+            .unwrap()
+            .map(|row| {
+                let row = row.unwrap();
+                (row.get(0).unwrap(), row.get(1).unwrap())
+            })
+            .collect();
+        if left != [(69_993, 0), (69_999, 69_999)] {
+            wrong.push(format!("{hide}: rows left {left:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_timed_write_checks_visibility_in_beats_before_decoding_the_filter() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{
+        fail_group_decode, keep_deadlines, pass_deadline_after_here, write_group_visibility_probes,
+        FailpointGuard,
+    };
+
+    let _guard = FailpointGuard::new();
+    let mut wrong = Vec::new();
+    for (rows, hidden, charges, probes) in [
+        (70_000, 65_536, 1, 4096),
+        (70_000, 65_535, 1, 4096),
+        (3000, 2999, 2, 3000),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+        let db = Database::open(&dsn).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+            (),
+        )
+        .unwrap();
+        db.execute(
+            &format!("INSERT INTO t SELECT value, 'hit', 0 FROM generate_series(1, {rows})"),
+            (),
+        )
+        .unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        db.close().unwrap();
+        let db = Database::open(&dsn).unwrap();
+        assert_eq!(
+            db.execute("DELETE FROM t WHERE id <= $1", (hidden,))
+                .unwrap(),
+            hidden
+        );
+        fail_group_decode(Some((1, 0)));
+        for (site, sql) in [
+            (
+                DeadlineSite::StorageUpdate,
+                "UPDATE t SET v = 1 WHERE tag = 'hit'",
+            ),
+            (
+                DeadlineSite::StorageDelete,
+                "DELETE FROM t WHERE tag = 'hit'",
+            ),
+        ] {
+            let before = write_group_visibility_probes();
+            pass_deadline_after_here(site, charges);
+            let result = db.execute_with_timeout(sql, (), 60_000);
+            keep_deadlines();
+            let actual = write_group_visibility_probes() - before;
+            if !matches!(result, Err(stoolap::Error::QueryCancelled)) || actual != probes {
+                wrong.push(format!(
+                    "{sql}, {hidden}/{rows} hidden: {result:?}, {actual} probes, expected {probes}"
+                ));
+            }
+        }
+        fail_group_decode(None);
+        assert_eq!(
+            db.query_one::<i64, _>("SELECT COUNT(*) FROM t WHERE v = 0", ())
+                .unwrap(),
+            rows - hidden,
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_write_does_not_list_rows_it_found_hidden_as_candidates() {
+    use stoolap::test_failpoints::{write_group_candidates, FailpointGuard};
+
+    let _guard = FailpointGuard::new();
+    let mut wrong = Vec::new();
+    for (sql, left) in [
+        ("UPDATE t SET v = 1 WHERE tag = 'hit'", vec![(65_536, 1)]),
+        ("DELETE FROM t WHERE tag = 'hit'", vec![]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+        let db = Database::open(&dsn).unwrap();
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+            "INSERT INTO t SELECT value, 'hit', 0 FROM generate_series(1, 65536)",
+            "PRAGMA CHECKPOINT",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        db.close().unwrap();
+        let db = Database::open(&dsn).unwrap();
+        // One row group, every row but its last hidden by a tombstone
+        assert_eq!(
+            db.execute("DELETE FROM t WHERE id < 65536", ()).unwrap(),
+            65_535
+        );
+        let before = write_group_candidates();
+        let affected = db.execute(sql, ()).unwrap();
+        let candidates = write_group_candidates() - before;
+        let rows: Vec<(i64, i64)> = db
+            .query("SELECT id, v FROM t ORDER BY id", ())
+            .unwrap()
+            .map(|row| {
+                let row = row.unwrap();
+                (row.get(0).unwrap(), row.get(1).unwrap())
+            })
+            .collect();
+        if (affected, candidates, &rows) != (1, 1, &left) {
+            wrong.push(format!(
+                "{sql}: {affected} affected, {candidates} candidates, rows {rows:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_fallible_numeric_filter_does_not_recollect_comparisons() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use stoolap::common::KeyMap;
+    use stoolap::core::{Operator, Row, Schema, Value};
+    use stoolap::executor::Deadline;
+    use stoolap::functions::scalar::AbsFunction;
+    use stoolap::storage::expression::{
+        AndExpr, ComparisonExpr, Expression, FunctionArg, FunctionExpr,
+    };
+    use stoolap::storage::traits::{Engine, ScanAccess};
+
+    #[derive(Clone, Debug)]
+    struct CountedComparison(ComparisonExpr, Arc<AtomicUsize>);
+
+    impl Expression for CountedComparison {
+        fn evaluate(&self, row: &Row) -> stoolap::Result<bool> {
+            self.0.evaluate(row)
+        }
+
+        fn evaluate_fast(&self, row: &Row) -> bool {
+            self.0.evaluate_fast(row)
+        }
+
+        fn with_aliases(&self, aliases: &KeyMap<String, String>) -> Box<dyn Expression> {
+            self.0.with_aliases(aliases)
+        }
+
+        fn prepare_for_schema(&mut self, schema: &Schema) {
+            self.0.prepare_for_schema(schema);
+        }
+
+        fn is_prepared(&self) -> bool {
+            self.0.is_prepared()
+        }
+
+        fn collect_column_indices(&self, out: &mut Vec<usize>) -> bool {
+            self.0.collect_column_indices(out)
+        }
+
+        fn collect_comparisons(&self) -> Vec<(&str, Operator, &Value)> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.collect_comparisons()
+        }
+
+        fn clone_box(&self) -> Box<dyn Expression> {
+            Box::new(self.clone())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER)",
+        "INSERT INTO t VALUES (1, -1, 0), (2, 1, 0)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let mut counts = Vec::new();
+    for update in [true, false] {
+        let mut tx = db.engine().begin_transaction().unwrap();
+        let mut table = tx.get_table("t").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut filter = AndExpr::new(vec![
+            Box::new(CountedComparison(
+                ComparisonExpr::new("x", Operator::Gte, Value::Integer(0)),
+                Arc::clone(&calls),
+            )),
+            Box::new(FunctionExpr::new(
+                Arc::new(AbsFunction),
+                vec![FunctionArg::Column("y".to_string())],
+                Operator::Gte,
+                Value::Integer(0),
+            )),
+        ]);
+        filter.prepare_for_schema(table.schema());
+        let affected = if update {
+            table.update(
+                ScanAccess::Seq,
+                Some(&filter),
+                &mut |_, mut row| {
+                    row.set(2, Value::Integer(1))?;
+                    Ok((row, true))
+                },
+                Deadline::NONE,
+            )
+        } else {
+            table.delete(ScanAccess::Seq, Some(&filter), Deadline::NONE)
+        };
+        assert_eq!(affected.unwrap(), 1, "update={update}");
+        counts.push(calls.load(Ordering::Relaxed));
+        let mut rows: Vec<_> = table
+            .collect_all_rows(None)
+            .unwrap()
+            .iter()
+            .map(|(id, row)| (*id, row[2].as_int64().unwrap()))
+            .collect();
+        rows.sort_unstable();
+        let expected: &[(i64, i64)] = if update { &[(1, 0), (2, 1)] } else { &[(1, 0)] };
+        assert_eq!(rows, expected, "update={update}");
+        drop(table);
+        tx.rollback().unwrap();
+    }
+    assert_eq!(
+        counts,
+        [1, 1],
+        "comparison collections for UPDATE and DELETE"
+    );
+}

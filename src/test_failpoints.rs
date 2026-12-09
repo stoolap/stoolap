@@ -1253,6 +1253,60 @@ thread_local! {
     static WRITE_HOT_ID_GATHERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COLUMNS_DECODED_WHOLE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LOCAL_ROWS_ADDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DICTIONARY_SEARCHES_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WRITE_GROUPS_NARROWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WRITE_GROUP_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WRITE_GROUP_VISIBILITY_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DICTIONARIES_BUILT_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DICTIONARY_TEXTS_VISITED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Raw dictionary entries read by searches on this thread
+pub fn dictionary_texts_visited_here() -> usize {
+    DICTIONARY_TEXTS_VISITED_HERE.with(std::cell::Cell::get)
+}
+
+pub(crate) fn dictionary_text_visited() {
+    DICTIONARY_TEXTS_VISITED_HERE.with(|c| c.set(c.get() + 1));
+}
+
+/// Dictionaries this thread built from a volume file's text
+pub fn dictionaries_built_here() -> usize {
+    DICTIONARIES_BUILT_HERE.with(std::cell::Cell::get)
+}
+
+pub(crate) fn dictionary_built() {
+    DICTIONARIES_BUILT_HERE.with(|c| c.set(c.get() + 1));
+}
+
+/// Dictionary lookups the filters built on this thread made
+pub fn dictionary_searches_here() -> usize {
+    DICTIONARY_SEARCHES_HERE.with(std::cell::Cell::get)
+}
+
+/// Row groups of a plain range an UPDATE's or a DELETE's sealed walk on
+/// this thread narrowed through the dictionaries
+pub fn write_groups_narrowed() -> usize {
+    WRITE_GROUPS_NARROWED.with(std::cell::Cell::get)
+}
+
+/// Positions the dictionaries named in the row groups those walks narrowed
+pub fn write_group_candidates() -> usize {
+    WRITE_GROUP_CANDIDATES.with(std::cell::Cell::get)
+}
+
+pub(crate) fn write_group_narrowed(candidates: usize) {
+    WRITE_GROUPS_NARROWED.with(|c| c.set(c.get() + 1));
+    WRITE_GROUP_CANDIDATES.with(|c| c.set(c.get() + candidates));
+}
+
+/// Rows checked on this thread for visibility before decoding a write's filter blocks
+pub fn write_group_visibility_probes() -> usize {
+    WRITE_GROUP_VISIBILITY_PROBES.with(std::cell::Cell::get)
+}
+
+pub(crate) fn write_group_visibility_probed() {
+    WRITE_GROUP_VISIBILITY_PROBES.with(|c| c.set(c.get() + 1));
 }
 
 /// The transaction's own rows indexed reads on this thread added to what
@@ -4369,6 +4423,7 @@ pub fn dictionary_searches() -> usize {
 
 pub(crate) fn dictionary_searched() {
     DICTIONARY_SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DICTIONARY_SEARCHES_HERE.with(|c| c.set(c.get() + 1));
 }
 
 /// Process-wide: the most bytes a TEXT probe's key buffer held
@@ -4790,6 +4845,21 @@ pub(crate) fn group_column_decoded(col: usize, group: usize) {
 }
 
 thread_local! {
+    static FAILING_GROUP_DECODE: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Makes a read of the (column, row group) block `at` fail on this thread,
+/// decoded or cached, as a damaged block does; None ends it
+pub fn fail_group_decode(at: Option<(usize, usize)>) {
+    FAILING_GROUP_DECODE.with(|f| f.set(at));
+}
+
+pub(crate) fn group_decode_fails(col: usize, group: usize) -> bool {
+    FAILING_GROUP_DECODE.with(|f| f.get() == Some((col, group)))
+}
+
+thread_local! {
     static SMALL_OUTER_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static JOIN_SIDE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static JOIN_ORDERS_DECIDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -5045,6 +5115,7 @@ pub fn reset_all() {
     BLOOM_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
     EQUALITY_READER_HOOK.with(|slot| *slot.borrow_mut() = None);
     KEY_READS_OFF.with(|off| off.set(false));
+    fail_group_decode(None);
     WAL_LISTING_FAILS_FOR.with(|slot| *slot.borrow_mut() = None);
     CATALOG_COPIES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     CATALOG_COPIES_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);

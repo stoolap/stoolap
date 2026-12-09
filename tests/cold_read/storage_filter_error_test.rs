@@ -267,6 +267,101 @@ fn a_filter_error_is_the_statements_as_of_a_transaction() {
     }
 }
 
+/// A sealed UPDATE or DELETE through the storage API leaves out by a text
+/// key's dictionary only the rows its AND ends at before a condition that
+/// can fail: one asked first still fails on a row the key would not match
+#[test]
+fn a_condition_that_can_fail_before_a_text_key_fails_a_sealed_write() {
+    use std::sync::Arc;
+    use stoolap::core::{Operator, Value};
+    use stoolap::functions::scalar::AbsFunction;
+    use stoolap::storage::expression::{
+        AndExpr, ComparisonExpr, Expression, FunctionArg, FunctionExpr,
+    };
+    use stoolap::storage::traits::{Engine, ScanAccess};
+    let abs = || -> Box<dyn Expression> {
+        Box::new(FunctionExpr::new(
+            Arc::new(AbsFunction),
+            vec![FunctionArg::Column("x".to_string())],
+            Operator::Gte,
+            Value::Integer(0),
+        ))
+    };
+    let yes = || -> Box<dyn Expression> {
+        Box::new(ComparisonExpr::new("tag", Operator::Eq, Value::text("yes")))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}", dir.path().display());
+    {
+        let db = Database::open(&dsn).unwrap();
+        for sql in [
+            "CREATE TABLE e (id INTEGER PRIMARY KEY, x INTEGER, tag TEXT)",
+            "INSERT INTO e VALUES (1, -9223372036854775808, 'no'), (2, 0, 'yes')",
+            "PRAGMA CHECKPOINT",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        db.close().unwrap();
+    }
+    let db = Database::open(&dsn).unwrap();
+    let mut wrong = Vec::new();
+    for (update, failing_first) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut tx = db.engine().begin_transaction().unwrap();
+        let mut table = tx.get_table("e").unwrap();
+        let mut filter = AndExpr::new(if failing_first {
+            vec![abs(), yes()]
+        } else {
+            vec![yes(), abs()]
+        });
+        filter.prepare_for_schema(table.schema());
+        let none = stoolap::executor::Deadline::NONE;
+        let got = if update {
+            table.update(
+                ScanAccess::Seq,
+                Some(&filter),
+                &mut |_, mut row| {
+                    row.set(2, Value::text("set"))?;
+                    Ok((row, true))
+                },
+                none,
+            )
+        } else {
+            table.delete(ScanAccess::Seq, Some(&filter), none)
+        };
+        // What the transaction sees before it rolls back
+        let mut seen: Vec<(Value, Value)> = table
+            .collect_all_rows(None)
+            .unwrap()
+            .iter()
+            .map(|(_, row)| (row.get(0).unwrap().clone(), row.get(2).unwrap().clone()))
+            .collect();
+        seen.sort_by_key(|(id, _)| id.as_int64());
+        drop(table);
+        tx.rollback().unwrap();
+        let row = |id, tag| (Value::Integer(id), Value::text(tag));
+        let ok = match &got {
+            Err(e) => {
+                failing_first
+                    && e.to_string().contains("Integer overflow in ABS")
+                    && seen == [row(1, "no"), row(2, "yes")]
+            }
+            Ok(1) if !failing_first => match update {
+                true => seen == [row(1, "no"), row(2, "set")],
+                false => seen == [row(1, "no")],
+            },
+            Ok(_) => false,
+        };
+        if !ok {
+            wrong.push(format!(
+                "update {update}, failing first {failing_first}: {got:?}, saw {seen:?}"
+            ));
+        }
+    }
+    let rows: i64 = db.query_one("SELECT COUNT(*) FROM e", ()).unwrap();
+    assert_eq!(rows, 2, "no row is deleted");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_row_a_cold_round_judged_is_not_asked_again_after_it_moves_hot() {
