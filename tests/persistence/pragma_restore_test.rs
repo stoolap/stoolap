@@ -691,6 +691,8 @@ fn open_counter_table(dsn: &str, rows: i64, deleted: &str) -> Database {
 
 #[test]
 fn a_restore_keeps_the_counter_past_deleted_top_ids() {
+    #[cfg(feature = "test-failpoints")]
+    let _failpoints = stoolap::test_failpoints::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}/counter", dir.path().display());
     let db = open_counter_table(&dsn, 7, "id IN (3, 4, 5, 7)");
@@ -707,6 +709,8 @@ fn a_restore_keeps_the_counter_past_deleted_top_ids() {
 
 #[test]
 fn a_restore_of_an_emptied_table_keeps_its_counter() {
+    #[cfg(feature = "test-failpoints")]
+    let _failpoints = stoolap::test_failpoints::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}/counter_empty", dir.path().display());
     let db = open_counter_table(&dsn, 3, "true");
@@ -718,15 +722,17 @@ fn a_restore_of_an_emptied_table_keeps_its_counter() {
 
 #[test]
 fn a_restore_after_a_checkpoint_keeps_gaps_and_the_next_id() {
+    #[cfg(feature = "test-failpoints")]
+    let _failpoints = stoolap::test_failpoints::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}/counter_gaps", dir.path().display());
-    let db = open_counter_table(&dsn, 1000, "id IN (3, 10)");
+    let db = open_counter_table(&dsn, 1000, "id IN (3, 10, 1000)");
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     db.execute("PRAGMA SNAPSHOT", ()).unwrap();
     db.execute("PRAGMA RESTORE", ()).unwrap();
-    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM t"), 998);
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM t"), 997);
     assert_eq!(
-        query_i64(&db, "SELECT COUNT(*) FROM t WHERE id IN (3, 10)"),
+        query_i64(&db, "SELECT COUNT(*) FROM t WHERE id IN (3, 10, 1000)"),
         0
     );
     assert_eq!(insert_next(&db, "after-restore"), 1001);
@@ -734,6 +740,8 @@ fn a_restore_after_a_checkpoint_keeps_gaps_and_the_next_id() {
 
 #[test]
 fn a_restore_of_a_snapshot_without_a_counter_starts_after_the_rows() {
+    #[cfg(feature = "test-failpoints")]
+    let _failpoints = stoolap::test_failpoints::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}/counter_old", dir.path().display());
     let db = open_counter_table(&dsn, 7, "id IN (3, 4, 5, 7)");
@@ -793,13 +801,23 @@ fn a_restore_skips_an_id_given_out_between_the_cutoff_and_the_counter_read() {
     let writer = db.clone();
     let (done, written) = std::sync::mpsc::channel();
     stoolap::test_failpoints::after_snapshot_cutoff_taken(move || {
-        let insert = std::thread::spawn(move || insert_next(&writer, "in-window"));
-        let _ = done.send(insert.join().unwrap());
+        let (sent, inserted) = std::sync::mpsc::channel();
+        let insert = std::thread::spawn(move || {
+            let _ = sent.send(insert_next(&writer, "in-window"));
+        });
+        // The snapshot holds its locks here: a writer stuck on one gives up
+        // the wait instead of hanging the snapshot
+        let id = inserted.recv_timeout(std::time::Duration::from_secs(5));
+        if id.is_ok() {
+            insert.join().unwrap();
+        }
+        let _ = done.send(id);
     });
     db.execute("PRAGMA SNAPSHOT", ()).unwrap();
     let in_window = written
-        .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("the insert in the window committed");
+        .recv()
+        .expect("the snapshot ran its hook")
+        .expect("the insert in the window committed within 5 s");
     assert_eq!(in_window, 8);
     assert_eq!(insert_next(&db, "after-snapshot"), 9);
     db.execute("PRAGMA RESTORE", ()).unwrap();
