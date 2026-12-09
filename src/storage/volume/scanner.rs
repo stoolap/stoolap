@@ -25,6 +25,7 @@
 
 use std::sync::Arc;
 
+use super::writer::SearchTexts;
 use crate::common::deadline::{Deadline, DeadlineSite, CHARGE_BEAT};
 use crate::common::smart_string::cmp_bytes;
 use crate::common::SmartString;
@@ -173,12 +174,20 @@ pub(crate) fn dictionary_asks<'c>(
         {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::dictionary_searched();
-            let entries = if let Some(st) = store {
-                st.dictionary_entries(col_idx)
-            } else {
-                volume.columns.get(col_idx)?.dictionary_entries()
+            let search = DictionaryId {
+                value: s.as_str(),
+                deadline,
+                site,
             };
-            let dict_id = dictionary_id(entries.unwrap_or_default(), s.as_str(), deadline, site)?;
+            let dict_id = match store {
+                Some(st) => st.search_dictionary(col_idx, search),
+                None => volume
+                    .columns
+                    .get(col_idx)?
+                    .dictionary_entries()
+                    .map(|entries| search.over(entries.iter().map(|entry| entry.as_bytes()))),
+            }
+            .unwrap_or_else(|| search.over(std::iter::empty()))?;
             match dict_id {
                 Some(id) => filters.push((col_idx, id)),
                 None => return Ok(None),
@@ -188,25 +197,46 @@ pub(crate) fn dictionary_asks<'c>(
     Ok(Some(filters))
 }
 
-fn dictionary_id(
-    entries: &[SmartString],
-    value: &str,
+/// The position of `value` among a dictionary's entry texts, charging
+/// the entries passed over to the deadline
+#[derive(Clone, Copy)]
+struct DictionaryId<'v> {
+    value: &'v str,
     deadline: Deadline,
     site: DeadlineSite,
-) -> Result<Option<u32>> {
-    use super::column::dictionary_position;
-    if deadline.is_none() {
-        return Ok(dictionary_position(entries, value).map(|pos| pos as u32));
-    }
-    for (chunk, entries) in entries.chunks(CHARGE_BEAT).enumerate() {
-        let pos = dictionary_position(entries, value);
-        deadline.charge(site, pos.map_or(entries.len(), |pos| pos + 1))?;
-        if let Some(pos) = pos {
-            return Ok(Some((chunk * CHARGE_BEAT + pos) as u32));
+}
+
+impl SearchTexts for DictionaryId<'_> {
+    type Out = Result<Option<u32>>;
+
+    fn over<'t>(self, mut texts: impl Iterator<Item = &'t [u8]>) -> Self::Out {
+        let Self {
+            value,
+            deadline,
+            site,
+        } = self;
+        let value = value.as_bytes();
+        if deadline.is_none() {
+            return Ok(texts.position(|entry| entry == value).map(|pos| pos as u32));
         }
+        let (mut seen, mut charged) = (0, 0);
+        for entry in texts {
+            seen += 1;
+            if entry == value {
+                deadline.charge(site, seen - charged)?;
+                return Ok(Some(seen as u32 - 1));
+            }
+            if seen - charged == CHARGE_BEAT {
+                deadline.charge(site, CHARGE_BEAT)?;
+                charged = seen;
+            }
+        }
+        if seen > charged {
+            deadline.charge(site, seen - charged)?;
+        }
+        deadline.check()?;
+        Ok(None)
     }
-    deadline.check()?;
-    Ok(None)
 }
 
 /// Sets `candidates` to the rows in `[lo, hi)` of the group starting at

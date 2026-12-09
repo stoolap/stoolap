@@ -1255,6 +1255,16 @@ thread_local! {
     static LOCAL_ROWS_ADDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DICTIONARY_SEARCHES_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITE_GROUPS_NARROWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DICTIONARIES_BUILT_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Dictionaries this thread built from a volume file's text
+pub fn dictionaries_built_here() -> usize {
+    DICTIONARIES_BUILT_HERE.with(std::cell::Cell::get)
+}
+
+pub(crate) fn dictionary_built() {
+    DICTIONARIES_BUILT_HERE.with(|c| c.set(c.get() + 1));
 }
 
 /// Dictionary lookups the filters built on this thread made

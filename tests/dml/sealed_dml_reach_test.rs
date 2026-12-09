@@ -881,6 +881,99 @@ fn a_timed_dictionary_miss_stops_before_the_next_volume() {
     }
 }
 
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The first timed search of a just opened volume file's dictionary reads
+/// its text and is cancelled before any of its entries are built
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_timed_miss_in_an_unread_dictionary_builds_no_entries() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{
+        dictionaries_built_here, dictionary_searches_here, keep_deadlines,
+        pass_deadline_after_here, FailpointGuard,
+    };
+
+    let _guard = FailpointGuard::new();
+    let root = tempfile::tempdir().unwrap();
+    let dsn = |name: &str| {
+        format!(
+            "file://{}?checkpoint_interval=0",
+            root.path().join(name).display()
+        )
+    };
+    let db = Database::open(&dsn("base")).unwrap();
+    for sql in [
+        "CREATE TABLE unread (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+        "INSERT INTO unread SELECT value, 'tag' || value, 0 FROM generate_series(1, 10000)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
+
+    // A key the bloom lets through to the dictionary, found on a copy
+    copy_dir(&root.path().join("base"), &root.path().join("probe"));
+    let db = Database::open(&dsn("probe")).unwrap();
+    let missing = (0..20_000)
+        .find(|suffix| {
+            let sql = format!("UPDATE unread SET v = 1 WHERE tag = 'tag5x{suffix}'");
+            let before = dictionary_searches_here();
+            assert_eq!(db.execute(&sql, ()).unwrap(), 0);
+            dictionary_searches_here() - before == 1
+        })
+        .expect("no missing key passed the bloom");
+    db.close().unwrap();
+
+    for (name, timed, hit, site) in [
+        (
+            "update",
+            format!("UPDATE unread SET v = 1 WHERE tag = 'tag5x{missing}'"),
+            "UPDATE unread SET v = 1 WHERE tag = 'tag5'",
+            DeadlineSite::StorageUpdate,
+        ),
+        (
+            "delete",
+            format!("DELETE FROM unread WHERE tag = 'tag5x{missing}'"),
+            "DELETE FROM unread WHERE tag = 'tag5'",
+            DeadlineSite::StorageDelete,
+        ),
+    ] {
+        copy_dir(&root.path().join("base"), &root.path().join(name));
+        let db = Database::open(&dsn(name)).unwrap();
+        let (searched, built) = (dictionary_searches_here(), dictionaries_built_here());
+        pass_deadline_after_here(site, 1);
+        let result = db.execute_with_timeout(&timed, (), 3_600_000);
+        keep_deadlines();
+        assert!(
+            matches!(result, Err(stoolap::Error::QueryCancelled)),
+            "{timed}: {result:?}"
+        );
+        assert_eq!(dictionary_searches_here() - searched, 1, "{timed}");
+        assert_eq!(dictionaries_built_here() - built, 0, "{timed}");
+        assert_eq!(
+            db.query_one::<i64, _>("SELECT COUNT(*) FROM unread WHERE v = 0", ())
+                .unwrap(),
+            10_000,
+            "{timed}"
+        );
+        assert_eq!(db.execute(&timed, ()).unwrap(), 0, "{timed}");
+        assert_eq!(db.execute(hit, ()).unwrap(), 1, "{hit}");
+        db.close().unwrap();
+    }
+}
+
 /// A row group whose rows a write sees none of is passed over before its
 /// filter blocks are read, so a damaged one fails no write; a group with a
 /// row it sees still reads them and fails on the damage

@@ -593,6 +593,8 @@ impl ColumnDict {
             let Some((dict, start, end)) = self.text.lock().take() else {
                 return Arc::from(Vec::new());
             };
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::dictionary_built();
             let mut from = dict.start_of(start);
             dict.ends[start..end]
                 .iter()
@@ -605,11 +607,34 @@ impl ColumnDict {
         })
     }
 
+    /// Runs `search` over each entry's text, read from the file's text
+    /// while the entries are not built, so a search builds none
+    fn search_texts<S: SearchTexts>(&self, search: S) -> S::Out {
+        if self.built.get().is_none() {
+            let held = self.text.lock().clone();
+            if let Some((dict, start, end)) = held {
+                let mut from = dict.start_of(start);
+                return search.over(dict.ends[start..end].iter().map(|&to| {
+                    let entry = &dict.text.as_bytes()[from..to as usize];
+                    from = to as usize;
+                    entry
+                }));
+            }
+        }
+        search.over(self.entries().iter().map(|entry| entry.as_bytes()))
+    }
+
     fn built_size(&self) -> usize {
         self.built
             .get()
             .map_or(0, |built| built.iter().map(|s| s.len() + 24).sum())
     }
+}
+
+/// A search over the bytes of a dictionary's entry texts, in entry order
+pub(crate) trait SearchTexts {
+    type Out;
+    fn over<'t>(self, texts: impl Iterator<Item = &'t [u8]>) -> Self::Out;
 }
 
 /// Bytes of the store's dictionaries: each column's built strings, and the
@@ -1635,6 +1660,20 @@ impl CompressedBlockStore {
         }
         let dict = self.col_dicts.iter().find(|(ci, _)| *ci == col_idx)?;
         Some(dict.1.entries())
+    }
+
+    /// Runs `search` over the entry texts of dictionary column `col_idx`,
+    /// building no entries; None when the column is no dictionary
+    pub(crate) fn search_dictionary<S: SearchTexts>(
+        &self,
+        col_idx: usize,
+        search: S,
+    ) -> Option<S::Out> {
+        if self.col_type_tags[col_idx] != COL_DICTIONARY {
+            return None;
+        }
+        let dict = self.col_dicts.iter().find(|(ci, _)| *ci == col_idx)?;
+        Some(dict.1.search_texts(search))
     }
 
     /// Binary search on a sorted column using row-group zone maps.
