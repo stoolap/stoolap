@@ -782,3 +782,32 @@ fn a_restore_past_16_mib_keeps_the_counter_past_a_deleted_top_id() {
     assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM t"), 99_999);
     assert_eq!(insert_next(&db, "after-restore"), 100_001);
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_restore_skips_an_id_given_out_between_the_cutoff_and_the_counter_read() {
+    let _failpoints = stoolap::test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}/counter_window", dir.path().display());
+    let db = open_counter_table(&dsn, 7, "id = 7");
+    let writer = db.clone();
+    let (done, written) = std::sync::mpsc::channel();
+    stoolap::test_failpoints::after_snapshot_cutoff_taken(move || {
+        let insert = std::thread::spawn(move || insert_next(&writer, "in-window"));
+        let _ = done.send(insert.join().unwrap());
+    });
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    let in_window = written
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the insert in the window committed");
+    assert_eq!(in_window, 8);
+    assert_eq!(insert_next(&db, "after-snapshot"), 9);
+    db.execute("PRAGMA RESTORE", ()).unwrap();
+
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM t WHERE id >= 7"),
+        0,
+        "a row the cutoff left out came back"
+    );
+    assert_eq!(insert_next(&db, "after-restore"), 9);
+}

@@ -334,7 +334,7 @@ The restore operation:
 4. **Clears** all current data (hot buffer, cold volumes, in-memory state)
 5. **Loads** snapshot data for each table
 6. **Recreates** indexes and views from DDL metadata
-7. **Restores** each table's auto-increment counter to its value at the snapshot, never below the largest restored id, so ids of rows deleted before the snapshot are not given out again (a snapshot an older build wrote carries no counter: the next id follows the largest restored id)
+7. **Restores** each table's auto-increment counter to its value at the snapshot, never below the largest restored id, so ids of rows deleted before the snapshot are not given out again. An insert that commits while the snapshot is being taken but is not in it can leave its id skipped after the restore; an id is never given out twice. A snapshot an older build wrote carries no counter: the next id follows the largest restored id
 8. **Re-records** DDL to WAL for crash safety
 9. **Checkpoints** the restored data into volumes for immediate durability
 
