@@ -814,9 +814,10 @@ fn a_sealed_write_reuses_the_text_blocks_without_a_group_cache() {
 fn a_timed_dictionary_miss_stops_before_the_next_volume() {
     use stoolap::executor::DeadlineSite;
     use stoolap::test_failpoints::{
-        dictionary_searches_here, keep_deadlines, pass_deadline_after_here,
+        dictionary_searches_here, keep_deadlines, pass_deadline_after_here, FailpointGuard,
     };
 
+    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!(
         "file://{}?checkpoint_interval=0&compact_threshold=1000",
