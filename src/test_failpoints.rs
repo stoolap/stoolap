@@ -1255,6 +1255,7 @@ thread_local! {
     static LOCAL_ROWS_ADDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DICTIONARY_SEARCHES_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITE_GROUPS_NARROWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WRITE_GROUP_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITE_GROUP_VISIBILITY_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DICTIONARIES_BUILT_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -1279,8 +1280,14 @@ pub fn write_groups_narrowed() -> usize {
     WRITE_GROUPS_NARROWED.with(std::cell::Cell::get)
 }
 
-pub(crate) fn write_group_narrowed() {
+/// Positions the dictionaries named in the row groups those walks narrowed
+pub fn write_group_candidates() -> usize {
+    WRITE_GROUP_CANDIDATES.with(std::cell::Cell::get)
+}
+
+pub(crate) fn write_group_narrowed(candidates: usize) {
     WRITE_GROUPS_NARROWED.with(|c| c.set(c.get() + 1));
+    WRITE_GROUP_CANDIDATES.with(|c| c.set(c.get() + candidates));
 }
 
 /// Rows checked on this thread for visibility before decoding a write's filter blocks

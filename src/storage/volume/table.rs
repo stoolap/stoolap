@@ -288,13 +288,14 @@ impl WalkVolume<'_> {
 
     /// Visits every position the reach names, charging it to `deadline` at
     /// `site`. Text equalities narrow a plain range by row group, without
-    /// reading filter blocks of a group `shows` finds entirely hidden.
+    /// reading filter blocks of a group `shows` finds entirely hidden; when
+    /// `settled`, a row `shows` hid stays hidden and is not a candidate.
     fn each_candidate(
         &self,
         walk: Option<super::secondary::SideWalk>,
         texts: &[(&str, crate::core::Operator, &Value)],
         (deadline, site): (Deadline, DeadlineSite),
-        shows: &mut dyn FnMut(usize) -> Result<bool>,
+        (shows, settled): (&mut dyn FnMut(usize) -> Result<bool>, bool),
         visit: &mut dyn FnMut(usize, &mut super::writer::RowReader) -> Result<()>,
     ) -> Result<()> {
         let vol = &self.vol;
@@ -375,10 +376,12 @@ impl WalkVolume<'_> {
                 continue;
             }
             let group_start = group_idx << shift;
+            // The probe ended at the first row the group shows
+            let from = if settled { charged_end - 1 } else { lo };
             let (decided, blocks) = super::scanner::dictionary_group_candidates(
                 store,
                 &filters,
-                (group_start, group_idx, lo, hi),
+                (group_start, group_idx, from, hi),
                 &mut reads,
                 |col_idx, idx| Ok((vol.columns.get(col_idx)?, idx)),
                 &mut candidates,
@@ -390,7 +393,7 @@ impl WalkVolume<'_> {
             }
             if decided {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::write_group_narrowed();
+                crate::test_failpoints::write_group_narrowed(candidates.len());
                 // Charge only unprobed rows that `each` will not visit.
                 let first_uncharged = candidates.partition_point(|&i| i < charged_end);
                 let skipped = hi - charged_end - (candidates.len() - first_uncharged);
@@ -3583,7 +3586,9 @@ impl SegmentedTable {
             let shows = &mut |i| {
                 self.shows_cold_row_by(cs, (i, row_ids.at(i)), &tombstones_arc, &decides, cut)
             };
-            reached.each_candidate(walk, texts, site, shows, &mut |i, reader| {
+            // Asked row by row, a hot version may leave while the walk runs
+            let settled = matches!(decides, HotDecides::Gathered(_));
+            reached.each_candidate(walk, texts, site, (shows, settled), &mut |i, reader| {
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &tombstones_arc, &decides, cut)?
                     || prep.visited.contains_key(&row_id)
@@ -5968,7 +5973,9 @@ impl SegmentedTable {
             let shows = &mut |i| {
                 self.shows_cold_row_by(cs, (i, row_ids.at(i)), &snap.tombstones, &decides, cut)
             };
-            reached.each_candidate(walk, texts, site, shows, &mut |i, reader| {
+            // Asked row by row, a hot version may leave while the walk runs
+            let settled = matches!(decides, HotDecides::Gathered(_));
+            reached.each_candidate(walk, texts, site, (shows, settled), &mut |i, reader| {
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &snap.tombstones, &decides, cut)?
                     || (!prep.prepared.is_empty() && prep.prepared.contains(&row_id))

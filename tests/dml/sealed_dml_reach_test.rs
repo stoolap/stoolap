@@ -1129,6 +1129,54 @@ fn a_timed_write_checks_visibility_in_beats_before_decoding_the_filter() {
 
 #[cfg(feature = "test-failpoints")]
 #[test]
+fn a_write_does_not_list_rows_it_found_hidden_as_candidates() {
+    use stoolap::test_failpoints::{write_group_candidates, FailpointGuard};
+
+    let _guard = FailpointGuard::new();
+    let mut wrong = Vec::new();
+    for (sql, left) in [
+        ("UPDATE t SET v = 1 WHERE tag = 'hit'", vec![(65_536, 1)]),
+        ("DELETE FROM t WHERE tag = 'hit'", vec![]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+        let db = Database::open(&dsn).unwrap();
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+            "INSERT INTO t SELECT value, 'hit', 0 FROM generate_series(1, 65536)",
+            "PRAGMA CHECKPOINT",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        db.close().unwrap();
+        let db = Database::open(&dsn).unwrap();
+        // One row group, every row but its last hidden by a tombstone
+        assert_eq!(
+            db.execute("DELETE FROM t WHERE id < 65536", ()).unwrap(),
+            65_535
+        );
+        let before = write_group_candidates();
+        let affected = db.execute(sql, ()).unwrap();
+        let candidates = write_group_candidates() - before;
+        let rows: Vec<(i64, i64)> = db
+            .query("SELECT id, v FROM t ORDER BY id", ())
+            .unwrap()
+            .map(|row| {
+                let row = row.unwrap();
+                (row.get(0).unwrap(), row.get(1).unwrap())
+            })
+            .collect();
+        if (affected, candidates, &rows) != (1, 1, &left) {
+            wrong.push(format!(
+                "{sql}: {affected} affected, {candidates} candidates, rows {rows:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
 fn a_fallible_numeric_filter_does_not_recollect_comparisons() {
     use stoolap::test_failpoints::take_read_paths;
 
