@@ -286,28 +286,39 @@ impl WalkVolume<'_> {
         }
     }
 
-    /// Calls `each` with every position the reach names. A plain range is
-    /// narrowed a row group at a time by the text equalities of `texts`
-    /// through the volume's dictionaries, as a scan narrows it, past a group
-    /// `shows` shows no row of; the rows passed over are charged to
-    /// `deadline` at `site`
+    /// Visits every position the reach names, charging it to `deadline` at
+    /// `site`. Text equalities narrow a plain range by row group, without
+    /// reading filter blocks of a group `shows` finds entirely hidden.
     fn each_candidate(
         &self,
         walk: Option<super::secondary::SideWalk>,
         texts: &[(&str, crate::core::Operator, &Value)],
         (deadline, site): (Deadline, DeadlineSite),
         shows: &mut dyn FnMut(usize) -> Result<bool>,
-        each: &mut dyn FnMut(usize, &mut super::writer::RowReader) -> Result<()>,
+        visit: &mut dyn FnMut(usize, &mut super::writer::RowReader) -> Result<()>,
     ) -> Result<()> {
         let vol = &self.vol;
         let mut reader = super::writer::RowReader::new(Arc::clone(vol));
+        let mut charged_visits = 0;
+        let mut each = |i, charged_end, reader: &mut super::writer::RowReader| {
+            if i >= charged_end {
+                deadline.charge(site, 1)?;
+            } else if !deadline.is_none() {
+                charged_visits += 1;
+                if charged_visits == CHARGE_BEAT {
+                    deadline.check()?;
+                    charged_visits = 0;
+                }
+            }
+            visit(i, reader)
+        };
         if self.reach.positions.is_some()
             || walk.is_some()
             || SegmentedTable::range_beats_side(vol, self.range.0, self.range.1)
         {
             return self
                 .reach
-                .each_position(walk, self.range, &mut |i| each(i, &mut reader));
+                .each_position(walk, self.range, &mut |i| each(i, 0, &mut reader));
         }
         let store = if vol.columns.should_use_group_cache() {
             vol.columns.compressed_store()
@@ -326,7 +337,7 @@ impl WalkVolume<'_> {
         if filters.is_empty() {
             return self
                 .reach
-                .each_position(None, self.range, &mut |i| each(i, &mut reader));
+                .each_position(None, self.range, &mut |i| each(i, 0, &mut reader));
         }
         let shift = vol.meta.group_shift();
         let mut reads = super::writer::ScanReads::default();
@@ -336,15 +347,30 @@ impl WalkVolume<'_> {
             let group_idx = lo >> shift;
             let hi = ((group_idx + 1) << shift).min(end);
             // The group's filter blocks are read only for a row it shows
-            let mut hidden = true;
-            for i in lo..hi {
-                if shows(i)? {
-                    hidden = false;
+            let mut shown = false;
+            let mut charged_end = lo;
+            for from in (lo..hi).step_by(CHARGE_BEAT) {
+                let to = (from + CHARGE_BEAT).min(hi);
+                charged_end = to;
+                for i in from..to {
+                    #[cfg(feature = "test-failpoints")]
+                    crate::test_failpoints::write_group_visibility_probed();
+                    if shows(i)? {
+                        charged_end = i + 1;
+                        shown = true;
+                        break;
+                    }
+                }
+                let count = charged_end - from;
+                deadline.charge(site, count)?;
+                if count < CHARGE_BEAT {
+                    deadline.check()?;
+                }
+                if shown {
                     break;
                 }
             }
-            if hidden {
-                deadline.charge(site, hi - lo)?;
+            if !shown {
                 lo = hi;
                 continue;
             }
@@ -365,11 +391,17 @@ impl WalkVolume<'_> {
             if decided {
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::write_group_narrowed();
-                // `each` charges the rows it is called with
-                deadline.charge(site, hi - lo - candidates.len())?;
-                candidates.iter().try_for_each(|&i| each(i, &mut reader))?;
+                // Charge only unprobed rows that `each` will not visit.
+                let first_uncharged = candidates.partition_point(|&i| i < charged_end);
+                let skipped = hi - charged_end - (candidates.len() - first_uncharged);
+                if skipped != 0 {
+                    deadline.charge(site, skipped)?;
+                }
+                candidates
+                    .iter()
+                    .try_for_each(|&i| each(i, charged_end, &mut reader))?;
             } else {
-                (lo..hi).try_for_each(|i| each(i, &mut reader))?;
+                (lo..hi).try_for_each(|i| each(i, charged_end, &mut reader))?;
             }
             lo = hi;
         }
@@ -380,15 +412,26 @@ impl WalkVolume<'_> {
 /// The comparisons of the conditions `where_expr` asks before the first that
 /// can fail, None when none can: a row a dictionary leaves out by them is
 /// one the filter ends at before any error is raised
-fn before_any_failure(
-    where_expr: Option<&dyn Expression>,
-) -> Option<Vec<(&str, crate::core::Operator, &Value)>> {
+fn before_any_failure<'a>(
+    where_expr: Option<&'a dyn Expression>,
+    comparisons: &[(&str, crate::core::Operator, &Value)],
+) -> Option<Vec<(&'a str, crate::core::Operator, &'a Value)>> {
     let expr = where_expr.filter(|expr| expr.can_fail())?;
+    if !comparisons
+        .iter()
+        .any(|&(_, op, value)| super::scanner::dictionary_text_key(op, value).is_some())
+    {
+        return Some(Vec::new());
+    }
     Some(expr.get_and_operands().map_or_else(Vec::new, |children| {
         children
             .iter()
             .take_while(|child| !child.can_fail())
-            .flat_map(|child| child.collect_comparisons())
+            .flat_map(|child| {
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::note_read("seg.write_leading_comparisons");
+                child.collect_comparisons()
+            })
             .collect()
     }))
 }
@@ -3527,7 +3570,7 @@ impl SegmentedTable {
         let mut left = reaches.iter().map(WalkVolume::candidates).sum();
         let mut decides = self.hot_decides(left);
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
-        let leading = before_any_failure(where_expr);
+        let leading = before_any_failure(where_expr, asks.comparisons);
         let texts = leading.as_deref().unwrap_or(asks.comparisons);
         for reached in &reaches {
             let walk = self.open_walk(reached, &mut left, &mut decides)?;
@@ -3541,7 +3584,6 @@ impl SegmentedTable {
                 self.shows_cold_row_by(cs, (i, row_ids.at(i)), &tombstones_arc, &decides, cut)
             };
             reached.each_candidate(walk, texts, site, shows, &mut |i, reader| {
-                deadline.charge(DeadlineSite::StorageUpdate, 1)?;
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &tombstones_arc, &decides, cut)?
                     || prep.visited.contains_key(&row_id)
@@ -5913,7 +5955,7 @@ impl SegmentedTable {
         // Reused for every row: the buffer is allocated once
         let mut reusable_row = Row::with_capacity(schema.columns.len());
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
-        let leading = before_any_failure(where_expr);
+        let leading = before_any_failure(where_expr, asks.comparisons);
         let texts = leading.as_deref().unwrap_or(asks.comparisons);
         for reached in &reaches {
             let walk = self.open_walk(reached, &mut left, &mut decides)?;
@@ -5927,7 +5969,6 @@ impl SegmentedTable {
                 self.shows_cold_row_by(cs, (i, row_ids.at(i)), &snap.tombstones, &decides, cut)
             };
             reached.each_candidate(walk, texts, site, shows, &mut |i, reader| {
-                deadline.charge(DeadlineSite::StorageDelete, 1)?;
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &snap.tombstones, &decides, cut)?
                     || (!prep.prepared.is_empty() && prep.prepared.contains(&row_id))

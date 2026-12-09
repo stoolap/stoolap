@@ -153,6 +153,13 @@ pub(crate) fn zone_rules_out(
     })
 }
 
+pub(crate) fn dictionary_text_key(op: crate::core::Operator, value: &Value) -> Option<&str> {
+    match (op, value) {
+        (crate::core::Operator::Eq, Value::Text(text)) => Some(text.as_str()),
+        _ => None,
+    }
+}
+
 /// The dictionary ids the text equalities of `comparisons` ask of
 /// `volume`, each column found through `column`, its dictionary read from
 /// `store` when given, else from the loaded column; None when a value is
@@ -166,16 +173,13 @@ pub(crate) fn dictionary_asks<'c>(
 ) -> Result<Option<Vec<(usize, u32)>>> {
     let mut filters = Vec::new();
     for &(col_name, op, value) in comparisons {
-        if op != crate::core::Operator::Eq {
-            continue;
-        }
-        if let Value::Text(s) = value
+        if let Some(value) = dictionary_text_key(op, value)
             && let Some(col_idx) = column(col_name)
         {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::dictionary_searched();
             let search = DictionaryId {
-                value: s.as_str(),
+                value,
                 deadline,
                 site,
             };

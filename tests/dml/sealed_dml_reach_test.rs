@@ -1057,3 +1057,104 @@ fn a_write_by_text_keys_reads_no_block_of_a_group_it_sees_no_row_of() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_timed_write_checks_visibility_in_beats_before_decoding_the_filter() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{
+        fail_group_decode, keep_deadlines, pass_deadline_after_here, write_group_visibility_probes,
+        FailpointGuard,
+    };
+
+    let _guard = FailpointGuard::new();
+    let mut wrong = Vec::new();
+    for (rows, hidden, charges, probes) in [
+        (70_000, 65_536, 1, 4096),
+        (70_000, 65_535, 1, 4096),
+        (3000, 2999, 2, 3000),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+        let db = Database::open(&dsn).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+            (),
+        )
+        .unwrap();
+        db.execute(
+            &format!("INSERT INTO t SELECT value, 'hit', 0 FROM generate_series(1, {rows})"),
+            (),
+        )
+        .unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        db.close().unwrap();
+        let db = Database::open(&dsn).unwrap();
+        assert_eq!(
+            db.execute("DELETE FROM t WHERE id <= $1", (hidden,))
+                .unwrap(),
+            hidden
+        );
+        fail_group_decode(Some((1, 0)));
+        for (site, sql) in [
+            (
+                DeadlineSite::StorageUpdate,
+                "UPDATE t SET v = 1 WHERE tag = 'hit'",
+            ),
+            (
+                DeadlineSite::StorageDelete,
+                "DELETE FROM t WHERE tag = 'hit'",
+            ),
+        ] {
+            let before = write_group_visibility_probes();
+            pass_deadline_after_here(site, charges);
+            let result = db.execute_with_timeout(sql, (), 60_000);
+            keep_deadlines();
+            let actual = write_group_visibility_probes() - before;
+            if !matches!(result, Err(stoolap::Error::QueryCancelled)) || actual != probes {
+                wrong.push(format!(
+                    "{sql}, {hidden}/{rows} hidden: {result:?}, {actual} probes, expected {probes}"
+                ));
+            }
+        }
+        fail_group_decode(None);
+        assert_eq!(
+            db.query_one::<i64, _>("SELECT COUNT(*) FROM t WHERE v = 0", ())
+                .unwrap(),
+            rows - hidden,
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_fallible_numeric_filter_does_not_recollect_comparisons() {
+    use stoolap::test_failpoints::take_read_paths;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER)",
+        "INSERT INTO t VALUES (1, -1, 0), (2, 1, 0)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let mut actual = Vec::new();
+    for sql in [
+        "UPDATE t SET y = 1 WHERE x >= 0 AND ABS(y) >= 0",
+        "DELETE FROM t WHERE x >= 0 AND ABS(y) >= 0",
+    ] {
+        take_read_paths();
+        assert_eq!(db.execute(sql, ()).unwrap(), 1, "{sql}");
+        if take_read_paths().contains(&"seg.write_leading_comparisons") {
+            actual.push(sql);
+        }
+    }
+    assert!(actual.is_empty(), "recollected comparisons: {actual:?}");
+}
