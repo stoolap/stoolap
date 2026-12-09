@@ -666,3 +666,119 @@ fn a_restore_waits_for_a_rolled_back_drop_to_bring_its_table_back() {
         "the table the snapshot does not hold came back"
     );
 }
+
+fn insert_next(db: &Database, v: &str) -> i64 {
+    db.execute(&format!("INSERT INTO t (v) VALUES ('{v}')"), ())
+        .unwrap();
+    query_i64(db, &format!("SELECT id FROM t WHERE v = '{v}'"))
+}
+
+fn open_counter_table(dsn: &str, rows: i64, deleted: &str) -> Database {
+    let db = Database::open(dsn).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY AUTO_INCREMENT, v TEXT)",
+        (),
+    )
+    .unwrap();
+    for i in 1..=rows {
+        db.execute(&format!("INSERT INTO t (v) VALUES ('r{i}')"), ())
+            .unwrap();
+    }
+    db.execute(&format!("DELETE FROM t WHERE {deleted}"), ())
+        .unwrap();
+    db
+}
+
+#[test]
+fn a_restore_keeps_the_counter_past_deleted_top_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}/counter", dir.path().display());
+    let db = open_counter_table(&dsn, 7, "id IN (3, 4, 5, 7)");
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    assert_eq!(insert_next(&db, "after-snapshot-1"), 8);
+    assert_eq!(insert_next(&db, "after-snapshot-2"), 9);
+    db.execute("PRAGMA RESTORE", ()).unwrap();
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM t"), 3);
+    assert_eq!(insert_next(&db, "after-restore"), 8);
+}
+
+#[test]
+fn a_restore_of_an_emptied_table_keeps_its_counter() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}/counter_empty", dir.path().display());
+    let db = open_counter_table(&dsn, 3, "true");
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    db.execute("PRAGMA RESTORE", ()).unwrap();
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM t"), 0);
+    assert_eq!(insert_next(&db, "after-restore"), 4);
+}
+
+#[test]
+fn a_restore_after_a_checkpoint_keeps_gaps_and_the_next_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}/counter_gaps", dir.path().display());
+    let db = open_counter_table(&dsn, 1000, "id IN (3, 10)");
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    db.execute("PRAGMA RESTORE", ()).unwrap();
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM t"), 998);
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM t WHERE id IN (3, 10)"),
+        0
+    );
+    assert_eq!(insert_next(&db, "after-restore"), 1001);
+}
+
+#[test]
+fn a_restore_of_a_snapshot_without_a_counter_starts_after_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}/counter_old", dir.path().display());
+    let db = open_counter_table(&dsn, 7, "id IN (3, 4, 5, 7)");
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    // An older build leaves the counter's footer bytes zero
+    let table_dir = dir.path().join("counter_old/snapshots/t");
+    let snapshot = std::fs::read_dir(&table_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "bin"))
+        .unwrap();
+    let mut bytes = std::fs::read(&snapshot).unwrap();
+    let footer = bytes.len() - 4 - 64;
+    assert_eq!(bytes[footer + 52], 1, "the snapshot carries its counter");
+    bytes[footer + 44..footer + 53].fill(0);
+    let crc = crc32fast::hash(&bytes[..bytes.len() - 4]);
+    let at = bytes.len() - 4;
+    bytes[at..].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&snapshot, &bytes).unwrap();
+
+    db.execute("PRAGMA RESTORE", ()).unwrap();
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM t"), 3);
+    assert_eq!(insert_next(&db, "after-restore"), 7);
+}
+
+#[test]
+fn a_restore_past_16_mib_keeps_the_counter_past_a_deleted_top_id() {
+    #[cfg(feature = "test-failpoints")]
+    let _failpoints = stoolap::test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY AUTO_INCREMENT, v TEXT)",
+        (),
+    )
+    .unwrap();
+    let insert = db.prepare("INSERT INTO t (v) VALUES ($1)").unwrap();
+    let mut tx = db.begin().unwrap();
+    for id in 1..=100_000i64 {
+        insert.execute_in(&mut tx, (payload(id),)).unwrap();
+    }
+    tx.commit().unwrap();
+    db.execute("DELETE FROM t WHERE id = 100000", ()).unwrap();
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    db.execute("PRAGMA RESTORE", ()).unwrap();
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM t"), 99_999);
+    assert_eq!(insert_next(&db, "after-restore"), 100_001);
+}

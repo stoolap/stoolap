@@ -1068,6 +1068,8 @@ struct BackupTable {
     /// The volume file beside the snapshot that holds its rows, if any
     volume: Option<std::path::PathBuf>,
     scratch: Option<RestoreScratch>,
+    /// The auto-increment counter the snapshot carries, if any
+    auto_increment: Option<i64>,
 }
 
 /// A volume a restore converted beside a backup, removed with the mark its
@@ -2424,23 +2426,26 @@ impl MVCCEngine {
     /// Load a single table's snapshot from disk into the hot buffer.
     /// Returns the source_lsn from the snapshot header (0 if v2 format or not available)
     fn load_table_snapshot(&self, _table_name: &str, snapshot_path: &Path) -> Result<u64> {
-        let (schema, version_store, source_lsn) = self.read_table_snapshot(snapshot_path, false)?;
+        let (schema, version_store, source_lsn, _) =
+            self.read_table_snapshot(snapshot_path, false)?;
         self.install_table(schema, version_store, false)?;
         Ok(source_lsn)
     }
 
     /// Reads a table's snapshot into a version store no map holds: its
     /// schema, with the values of its defaults when `defaults`, the store
-    /// with the snapshot's rows, and the snapshot's source LSN
+    /// with the snapshot's rows, the snapshot's source LSN and the
+    /// auto-increment counter it carries
     fn read_table_snapshot(
         &self,
         snapshot_path: &Path,
         defaults: bool,
-    ) -> Result<(Schema, Arc<VersionStore>, u64)> {
+    ) -> Result<(Schema, Arc<VersionStore>, u64, Option<i64>)> {
         let mut reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
 
         // Get the source LSN from the snapshot header (v3+ format)
         let source_lsn = reader.source_lsn();
+        let auto_increment = reader.auto_increment();
 
         // Get the schema from the snapshot
         let mut schema = reader.schema().clone();
@@ -2458,7 +2463,7 @@ impl MVCCEngine {
             version_store.apply_recovered_version(row_id, version);
             true
         })?;
-        Ok((schema, version_store, source_lsn))
+        Ok((schema, version_store, source_lsn, auto_increment))
     }
 
     /// An empty version store of table `schema`, with its primary key index
@@ -2499,7 +2504,8 @@ impl MVCCEngine {
         let file_size = std::fs::metadata(snapshot_path).map_or(0, |m| m.len());
         if !vol_path.exists() && file_size <= 16 * 1024 * 1024 {
             // The rows are judged by the defaults the restore ends with, which a short row reads
-            let (schema, store, _) = self.read_table_snapshot(snapshot_path, true)?;
+            let (schema, store, _, auto_increment) =
+                self.read_table_snapshot(snapshot_path, true)?;
             if let Some((row_id, at, held, t)) = store.unstored_timestamp() {
                 let column = &schema.columns[at].name;
                 return Err(unstored_in_backup(&schema, row_id, column, held, &t));
@@ -2509,9 +2515,11 @@ impl MVCCEngine {
                 store,
                 volume: None,
                 scratch: None,
+                auto_increment,
             });
         }
         let reader = super::snapshot::SnapshotReader::open(snapshot_path)?;
+        let auto_increment = reader.auto_increment();
         let mut schema = reader.schema().clone();
         let (volume, vol_path, scratch) = match vol_path.exists() {
             true => {
@@ -2537,6 +2545,7 @@ impl MVCCEngine {
             schema,
             volume: (rows > 0).then_some(vol_path),
             scratch,
+            auto_increment,
         })
     }
 
@@ -6601,6 +6610,12 @@ impl MVCCEngine {
                 .collect()
         };
 
+        // Read before the cutoff: an id committed in between is above it, and restore keeps the higher
+        let counters: ahash::AHashMap<String, i64> = (self.version_stores.read())
+            .iter()
+            .map(|(name, store)| (name.clone(), store.get_auto_increment_counter()))
+            .collect();
+
         let snapshot_commit_seq = self.registry.current_commit_sequence();
 
         let schemas = self.schemas.read();
@@ -6654,6 +6669,9 @@ impl MVCCEngine {
                 writer.fail();
                 all_succeeded = false;
                 break;
+            }
+            if let Some(&counter) = counters.get(table_name) {
+                writer.set_auto_increment(counter);
             }
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::snapshot_schema_written();
@@ -7488,7 +7506,12 @@ impl MVCCEngine {
                 store,
                 volume,
                 scratch: _scratch,
+                auto_increment,
             } = table;
+            // Raises only: the ids the rows hold, synced below, keep the counter above them
+            if let Some(counter) = auto_increment {
+                store.set_auto_increment_counter(counter);
+            }
             let name = schema.table_name_lower.clone();
             let load_result = self
                 .install_table(schema, store, true)

@@ -233,7 +233,8 @@ impl FileHeader {
 /// - TxnIDs Offset (8 bytes)
 /// - TxnIDs Count (8 bytes)
 /// - Data Checksum (4 bytes): CRC of row data only
-/// - Reserved (12 bytes): For future use
+/// - Auto-increment counter (8 bytes) and its flag (1 byte, 1 = set)
+/// - Reserved (3 bytes): For future use
 /// - Footer Magic (8 bytes): "STEND"
 #[derive(Debug, Clone, Copy)]
 struct Footer {
@@ -249,6 +250,9 @@ struct Footer {
     txn_ids_count: u64,
     /// CRC32 checksum of row data section only
     data_checksum: u32,
+    /// The table's auto-increment counter when the snapshot was taken;
+    /// None in a file a build before the field wrote
+    auto_increment: Option<i64>,
     /// Footer magic bytes for validation
     magic: u64,
 }
@@ -265,7 +269,11 @@ impl Footer {
         buf[24..32].copy_from_slice(&self.txn_ids_offset.to_le_bytes());
         buf[32..40].copy_from_slice(&self.txn_ids_count.to_le_bytes());
         buf[40..44].copy_from_slice(&self.data_checksum.to_le_bytes());
-        // Bytes 44-55 are reserved (already zeroed)
+        if let Some(counter) = self.auto_increment {
+            buf[44..52].copy_from_slice(&counter.to_le_bytes());
+            buf[52] = 1;
+        }
+        // Bytes 53-55 are reserved (already zeroed)
         buf[56..64].copy_from_slice(&self.magic.to_le_bytes());
         buf
     }
@@ -290,6 +298,7 @@ impl Footer {
                 txn_ids_offset: u64::from_le_bytes(data[24..32].try_into().unwrap()),
                 txn_ids_count: u64::from_le_bytes(data[32..40].try_into().unwrap()),
                 data_checksum: 0,
+                auto_increment: None,
                 magic,
             });
         }
@@ -314,6 +323,10 @@ impl Footer {
             txn_ids_offset: u64::from_le_bytes(data[24..32].try_into().unwrap()),
             txn_ids_count: u64::from_le_bytes(data[32..40].try_into().unwrap()),
             data_checksum: u32::from_le_bytes(data[40..44].try_into().unwrap()),
+            auto_increment: match (data[52], data[44..52].try_into()) {
+                (1, Ok(bytes)) => Some(i64::from_le_bytes(bytes)),
+                _ => None,
+            },
             magic,
         })
     }
@@ -798,6 +811,8 @@ pub struct SnapshotWriter {
     row_data_start: u64,
     /// LZ4 compressor and output buffer, reused for every row
     compressor: PrefixedCompressor,
+    /// The auto-increment counter the footer carries
+    auto_increment: Option<i64>,
 }
 
 impl SnapshotWriter {
@@ -851,7 +866,13 @@ impl SnapshotWriter {
             file_hasher,
             row_data_start: 0, // Will be set after schema is written
             compressor: PrefixedCompressor::new(),
+            auto_increment: None,
         })
+    }
+
+    /// Record the table's auto-increment counter in the footer
+    pub fn set_auto_increment(&mut self, counter: i64) {
+        self.auto_increment = Some(counter);
     }
 
     /// Mark the writer as failed (will delete file on close)
@@ -1024,6 +1045,7 @@ impl SnapshotWriter {
             txn_ids_offset,
             txn_ids_count: self.committed_txn_ids.len() as u64,
             data_checksum,
+            auto_increment: self.auto_increment,
             magic: FOOTER_MAGIC,
         };
 
@@ -1245,6 +1267,12 @@ impl SnapshotReader {
     /// Returns 0 for v2 files that don't have this field
     pub fn source_lsn(&self) -> u64 {
         self.header.source_lsn
+    }
+
+    /// The table's auto-increment counter when the snapshot was taken, if
+    /// the file carries one
+    pub fn auto_increment(&self) -> Option<i64> {
+        self.footer.auto_increment
     }
 
     /// Iterate over all rows
