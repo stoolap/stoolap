@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 
-use crate::common::deadline::{Deadline, DeadlineSite};
+use crate::common::deadline::{Deadline, DeadlineSite, CHARGE_BEAT};
 use crate::common::smart_string::cmp_bytes;
 use crate::common::SmartString;
 use crate::core::value::float_word;
@@ -160,6 +160,7 @@ pub(crate) fn dictionary_asks<'c>(
     volume: &FrozenVolume,
     store: Option<&super::writer::CompressedBlockStore>,
     comparisons: &[(&'c str, crate::core::Operator, &'c Value)],
+    (deadline, site): (Deadline, DeadlineSite),
     column: impl Fn(&str) -> Option<usize>,
 ) -> Result<Option<Vec<(usize, u32)>>> {
     let mut filters = Vec::new();
@@ -172,11 +173,12 @@ pub(crate) fn dictionary_asks<'c>(
         {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::dictionary_searched();
-            let dict_id = if let Some(st) = store {
-                st.dict_lookup(col_idx, s.as_str())
+            let entries = if let Some(st) = store {
+                st.dictionary_entries(col_idx)
             } else {
-                volume.columns.get(col_idx)?.dict_lookup(s.as_str())
+                volume.columns.get(col_idx)?.dictionary_entries()
             };
+            let dict_id = dictionary_id(entries.unwrap_or_default(), s.as_str(), deadline, site)?;
             match dict_id {
                 Some(id) => filters.push((col_idx, id)),
                 None => return Ok(None),
@@ -184,6 +186,27 @@ pub(crate) fn dictionary_asks<'c>(
         }
     }
     Ok(Some(filters))
+}
+
+fn dictionary_id(
+    entries: &[SmartString],
+    value: &str,
+    deadline: Deadline,
+    site: DeadlineSite,
+) -> Result<Option<u32>> {
+    use super::column::dictionary_position;
+    if deadline.is_none() {
+        return Ok(dictionary_position(entries, value).map(|pos| pos as u32));
+    }
+    for (chunk, entries) in entries.chunks(CHARGE_BEAT).enumerate() {
+        let pos = dictionary_position(entries, value);
+        deadline.charge(site, pos.map_or(entries.len(), |pos| pos + 1))?;
+        if let Some(pos) = pos {
+            return Ok(Some((chunk * CHARGE_BEAT + pos) as u32));
+        }
+    }
+    deadline.check()?;
+    Ok(None)
 }
 
 /// Sets `candidates` to the rows in `[lo, hi)` of the group starting at
@@ -883,9 +906,13 @@ impl VolumeScanner {
         } else {
             &comparisons[..]
         };
-        match dictionary_asks(&self.volume, store, searched, |name| {
-            self.filter_column(name)
-        })? {
+        match dictionary_asks(
+            &self.volume,
+            store,
+            searched,
+            (self.deadline, DeadlineSite::StorageRead),
+            |name| self.filter_column(name),
+        )? {
             Some(filters) => self.dict_filters = filters,
             None => {
                 self.current_idx = self.end_idx;

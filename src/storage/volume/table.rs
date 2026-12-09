@@ -297,12 +297,18 @@ impl WalkVolume<'_> {
         texts: &[(&str, crate::core::Operator, &Value)],
         (deadline, site): (Deadline, DeadlineSite),
         shows: &mut dyn FnMut(usize) -> Result<bool>,
-        each: &mut dyn FnMut(usize) -> Result<()>,
+        each: &mut dyn FnMut(usize, &mut super::writer::RowReader) -> Result<()>,
     ) -> Result<()> {
-        if self.reach.positions.is_some() || walk.is_some() {
-            return self.reach.each_position(walk, self.range, each);
-        }
         let vol = &self.vol;
+        let mut reader = super::writer::RowReader::new(Arc::clone(vol));
+        if self.reach.positions.is_some()
+            || walk.is_some()
+            || SegmentedTable::range_beats_side(vol, self.range.0, self.range.1)
+        {
+            return self
+                .reach
+                .each_position(walk, self.range, &mut |i| each(i, &mut reader));
+        }
         let store = if vol.columns.should_use_group_cache() {
             vol.columns.compressed_store()
         } else {
@@ -310,14 +316,17 @@ impl WalkVolume<'_> {
         };
         // Through the mapping: the volume may hold a dropped or renamed
         // column under this name
-        let Some(filters) = super::scanner::dictionary_asks(vol, store, texts, |name| {
-            self.cs.mapping.volume_column(vol, name)
-        })?
+        let Some(filters) =
+            super::scanner::dictionary_asks(vol, store, texts, (deadline, site), |name| {
+                self.cs.mapping.volume_column(vol, name)
+            })?
         else {
             return Ok(());
         };
         if filters.is_empty() {
-            return self.reach.each_position(None, self.range, each);
+            return self
+                .reach
+                .each_position(None, self.range, &mut |i| each(i, &mut reader));
         }
         let shift = vol.meta.group_shift();
         let mut reads = super::writer::ScanReads::default();
@@ -339,22 +348,28 @@ impl WalkVolume<'_> {
                 lo = hi;
                 continue;
             }
-            let (decided, _) = super::scanner::dictionary_group_candidates(
+            let group_start = group_idx << shift;
+            let (decided, blocks) = super::scanner::dictionary_group_candidates(
                 store,
                 &filters,
-                (group_idx << shift, group_idx, lo, hi),
+                (group_start, group_idx, lo, hi),
                 &mut reads,
                 |col_idx, idx| Ok((vol.columns.get(col_idx)?, idx)),
                 &mut candidates,
             )?;
+            if !decided || !candidates.is_empty() {
+                for (col, block) in blocks {
+                    reader.pin_group_column(col, group_start, block);
+                }
+            }
             if decided {
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::write_group_narrowed();
                 // `each` charges the rows it is called with
                 deadline.charge(site, hi - lo - candidates.len())?;
-                candidates.iter().try_for_each(|&i| each(i))?;
+                candidates.iter().try_for_each(|&i| each(i, &mut reader))?;
             } else {
-                (lo..hi).try_for_each(&mut *each)?;
+                (lo..hi).try_for_each(|i| each(i, &mut reader))?;
             }
             lo = hi;
         }
@@ -3520,13 +3535,12 @@ impl SegmentedTable {
                 seg_id, cs, vol, ..
             } = reached;
             let mapping = cs.mapping.clone();
-            let mut reader = super::writer::RowReader::new(Arc::clone(vol));
             let row_ids = vol.row_ids()?;
             let site = (deadline, DeadlineSite::StorageUpdate);
             let shows = &mut |i| {
                 self.shows_cold_row_by(cs, (i, row_ids.at(i)), &tombstones_arc, &decides, cut)
             };
-            reached.each_candidate(walk, texts, site, shows, &mut |i| {
+            reached.each_candidate(walk, texts, site, shows, &mut |i, reader| {
                 deadline.charge(DeadlineSite::StorageUpdate, 1)?;
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &tombstones_arc, &decides, cut)?
@@ -5475,9 +5489,13 @@ impl SegmentedTable {
                 };
                 // Through the mapping: the volume may hold a dropped or
                 // renamed column under this name
-                let dict_filters = super::scanner::dictionary_asks(vol, store, searched, |name| {
-                    cs.mapping.volume_column(vol, name)
-                })?
+                let dict_filters = super::scanner::dictionary_asks(
+                    vol,
+                    store,
+                    searched,
+                    (deadline, DeadlineSite::StorageRead),
+                    |name| cs.mapping.volume_column(vol, name),
+                )?
                 .unwrap_or_else(|| {
                     start = end;
                     Vec::new()
@@ -5903,16 +5921,12 @@ impl SegmentedTable {
                 seg_id, cs, vol, ..
             } = reached;
             let mapping = &cs.mapping;
-            // One reader for the volume's filtered and deleted rows: it
-            // decodes the row groups they fall in, never a column whole, and
-            // its pins keep them across the rows
-            let mut reader = super::writer::RowReader::new(Arc::clone(vol));
             let row_ids = vol.row_ids()?;
             let site = (deadline, DeadlineSite::StorageDelete);
             let shows = &mut |i| {
                 self.shows_cold_row_by(cs, (i, row_ids.at(i)), &snap.tombstones, &decides, cut)
             };
-            reached.each_candidate(walk, texts, site, shows, &mut |i| {
+            reached.each_candidate(walk, texts, site, shows, &mut |i, reader| {
                 deadline.charge(DeadlineSite::StorageDelete, 1)?;
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &snap.tombstones, &decides, cut)?

@@ -723,6 +723,163 @@ fn a_write_by_text_keys_builds_only_the_rows_their_dictionaries_match() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_two_row_pk_range_skips_the_text_dictionary() {
+    use stoolap::test_failpoints::dictionary_searches_here;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE narrow (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+        "INSERT INTO narrow SELECT value, 'tag' || value, 0 FROM generate_series(1, 70000)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "UPDATE narrow SET v = 1 WHERE id BETWEEN 69998 AND 69999 AND tag = 'tag69999'",
+        "DELETE FROM narrow WHERE id BETWEEN 69998 AND 69999 AND tag = 'tag69998'",
+    ] {
+        let before = dictionary_searches_here();
+        assert_eq!(db.execute(sql, ()).unwrap(), 1);
+        assert_eq!(dictionary_searches_here() - before, 0, "{sql}");
+    }
+    let mut rows = db
+        .query(
+            "SELECT id, v FROM narrow WHERE id BETWEEN 69998 AND 69999",
+            (),
+        )
+        .unwrap();
+    let row = rows.next().unwrap().unwrap();
+    assert_eq!(
+        (row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap()),
+        (69999, 1)
+    );
+    assert!(rows.next().is_none());
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_sealed_write_reuses_the_text_blocks_without_a_group_cache() {
+    use stoolap::test_failpoints::{take_group_column_decodes, FailpointGuard};
+
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE pins (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+        "INSERT INTO pins SELECT value, CASE value % 65536 WHEN 1 THEN 'hit' WHEN 2 THEN 'zap' ELSE 'miss' END, 0 \
+         FROM generate_series(1, 70000)",
+        "PRAGMA CHECKPOINT",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    let budget: i64 = db.query_one("PRAGMA GROUP_CACHE_MB", ()).unwrap();
+    db.execute("PRAGMA GROUP_CACHE_MB = 0", ()).unwrap();
+    let mut actual = Vec::new();
+    for sql in [
+        "UPDATE pins SET v = 1 WHERE tag = 'hit'",
+        "DELETE FROM pins WHERE tag = 'zap'",
+    ] {
+        take_group_column_decodes();
+        let changed = db.execute(sql, ());
+        let decoded = take_group_column_decodes()
+            .into_iter()
+            .filter_map(|(col, group)| (col == 1).then_some(group))
+            .collect::<Vec<_>>();
+        actual.push((changed, decoded));
+    }
+    db.execute(&format!("PRAGMA GROUP_CACHE_MB = {budget}"), ())
+        .unwrap();
+    for (changed, decoded) in actual {
+        assert_eq!(changed.unwrap(), 2);
+        assert_eq!(decoded, [0, 1]);
+    }
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT COUNT(*) FROM pins WHERE v = 1", ())
+            .unwrap(),
+        2
+    );
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_timed_dictionary_miss_stops_before_the_next_volume() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{
+        dictionary_searches_here, keep_deadlines, pass_deadline_after_here,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?checkpoint_interval=0&compact_threshold=1000",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE timed (id INTEGER PRIMARY KEY, tag TEXT, v INTEGER)",
+        (),
+    )
+    .unwrap();
+    for offset in [0, 10_000] {
+        let sql = format!(
+            "INSERT INTO timed SELECT value + {offset}, 'tag' || value, 0 FROM generate_series(1, 10000)"
+        );
+        db.execute(&sql, ()).unwrap();
+        db.engine().seal_for_test().unwrap();
+    }
+
+    for evict in [false, true] {
+        if evict {
+            assert_eq!(db.engine().cold_volumes_for_test("timed"), (2, 2));
+        }
+        let missing = (0..20_000)
+            .find(|suffix| {
+                let sql = format!("UPDATE timed SET v = 1 WHERE tag = 'tag5x{suffix}'");
+                let before = dictionary_searches_here();
+                assert_eq!(db.execute(&sql, ()).unwrap(), 0);
+                dictionary_searches_here() - before == 2
+            })
+            .unwrap_or_else(|| panic!("evict={evict}: no missing key passed both blooms"));
+        for (sql, site) in [
+            (
+                format!("UPDATE timed SET v = 1 WHERE tag = 'tag5x{missing}'"),
+                DeadlineSite::StorageUpdate,
+            ),
+            (
+                format!("DELETE FROM timed WHERE tag = 'tag5x{missing}'"),
+                DeadlineSite::StorageDelete,
+            ),
+        ] {
+            let before = dictionary_searches_here();
+            pass_deadline_after_here(site, 1);
+            let result = db.execute_with_timeout(&sql, (), 3_600_000);
+            keep_deadlines();
+            assert!(
+                matches!(result, Err(stoolap::Error::QueryCancelled)),
+                "evict={evict}: {sql}: {result:?}"
+            );
+            assert_eq!(
+                dictionary_searches_here() - before,
+                1,
+                "evict={evict}: {sql}"
+            );
+        }
+        assert_eq!(
+            db.query_one::<i64, _>("SELECT COUNT(*) FROM timed WHERE v = 0", ())
+                .unwrap(),
+            20_000
+        );
+    }
+}
+
 /// A row group whose rows a write sees none of is passed over before its
 /// filter blocks are read, so a damaged one fails no write; a group with a
 /// row it sees still reads them and fails on the damage

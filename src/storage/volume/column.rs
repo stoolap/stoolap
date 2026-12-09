@@ -837,18 +837,19 @@ impl ColumnData {
     /// build a reverse HashMap externally (done by VolumeScanner's dict
     /// filter cache) instead of calling this per-row.
     pub fn dict_lookup(&self, value: &str) -> Option<u32> {
+        dictionary_position(self.dictionary_entries()?, value).map(|pos| pos as u32)
+    }
+
+    pub(crate) fn dictionary_entries(&self) -> Option<&[SmartString]> {
         match self {
-            ColumnData::Dictionary { dictionary, .. } => {
-                // Linear scan — cache-friendly and avoids the wasted O(log n)
-                // binary search attempt that always fails on unsorted dicts.
-                dictionary
-                    .iter()
-                    .position(|s| s.as_str() == value)
-                    .map(|p| p as u32)
-            }
+            ColumnData::Dictionary { dictionary, .. } => Some(dictionary),
             _ => None,
         }
     }
+}
+
+pub(crate) fn dictionary_position(entries: &[SmartString], value: &str) -> Option<usize> {
+    entries.iter().position(|entry| entry.as_str() == value)
 }
 
 /// Simple bloom filter for fast membership testing on column values.

@@ -1625,16 +1625,16 @@ impl CompressedBlockStore {
     /// Look up a string in a Dictionary column's shared dictionary.
     /// Returns the dict_id without decompressing any column blocks.
     pub fn dict_lookup(&self, col_idx: usize, value: &str) -> Option<u32> {
+        super::column::dictionary_position(self.dictionary_entries(col_idx)?, value)
+            .map(|pos| pos as u32)
+    }
+
+    pub(crate) fn dictionary_entries(&self, col_idx: usize) -> Option<&[SmartString]> {
         if self.col_type_tags[col_idx] != COL_DICTIONARY {
             return None;
         }
         let dict = self.col_dicts.iter().find(|(ci, _)| *ci == col_idx)?;
-        for (i, s) in dict.1.entries().iter().enumerate() {
-            if s.as_str() == value {
-                return Some(i as u32);
-            }
-        }
-        None
+        Some(dict.1.entries())
     }
 
     /// Binary search on a sorted column using row-group zone maps.
@@ -4220,6 +4220,10 @@ impl RowReader {
 
     pub fn volume(&self) -> &Arc<FrozenVolume> {
         &self.volume
+    }
+
+    pub(crate) fn pin_group_column(&mut self, col: usize, start: usize, data: Arc<ColumnData>) {
+        self.pinned[col] = Some((data, start));
     }
 
     /// The cell of `col_idx` at `row_idx`, whose row id is `row_id` when the
