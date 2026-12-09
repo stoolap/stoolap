@@ -6614,14 +6614,17 @@ impl MVCCEngine {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::snapshot_cutoff_taken();
 
-        // Read after the cutoff: an id any commit it takes in gave out, kept or deleted, is below
-        let counters: ahash::AHashMap<String, i64> = (self.version_stores.read())
+        let schemas = self.schemas.read();
+        let stores = self.version_stores.read();
+
+        // Read after the cutoff: an id any commit it takes in gave out, kept or deleted, is below.
+        // Read from the stores the rows come from, so a counter goes with its own table's rows
+        let counters: ahash::AHashMap<String, i64> = stores
             .iter()
             .map(|(name, store)| (name.clone(), store.get_auto_increment_counter()))
             .collect();
-
-        let schemas = self.schemas.read();
-        let stores = self.version_stores.read();
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::snapshot_counters_read();
 
         // Generate consistent timestamp for all snapshots in this batch
         let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f").to_string();

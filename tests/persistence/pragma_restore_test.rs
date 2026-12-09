@@ -815,7 +815,7 @@ fn a_restore_skips_an_id_given_out_between_the_cutoff_and_the_counter_read() {
     });
     db.execute("PRAGMA SNAPSHOT", ()).unwrap();
     let in_window = written
-        .recv()
+        .try_recv()
         .expect("the snapshot ran its hook")
         .expect("the insert in the window committed within 5 s");
     assert_eq!(in_window, 8);
@@ -828,4 +828,58 @@ fn a_restore_skips_an_id_given_out_between_the_cutoff_and_the_counter_read() {
         "a row the cutoff left out came back"
     );
     assert_eq!(insert_next(&db, "after-restore"), 9);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_snapshot_takes_each_counter_from_the_table_it_takes_the_rows_from() {
+    use std::time::Duration;
+    let _failpoints = stoolap::test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}/counter_table", dir.path().display());
+    // Rows 1-6, counter 7
+    let db = open_counter_table(&dsn, 7, "id = 7");
+    let engine = db.engine().clone();
+    let (done, hooked) = std::sync::mpsc::channel();
+    stoolap::test_failpoints::after_snapshot_counters_read(move || {
+        let (sent, swapped) = std::sync::mpsc::channel();
+        // The storage calls skip the DDL lock the snapshot holds: only the
+        // table maps it reads keep a new, empty `t` out of it
+        let swap = std::thread::spawn(move || {
+            engine.drop_table_internal("t").unwrap();
+            let schema = stoolap::core::SchemaBuilder::new("t")
+                .add_with_constraints(
+                    "id",
+                    stoolap::core::DataType::Integer,
+                    false,
+                    true,
+                    true,
+                    None,
+                    None,
+                )
+                .add_nullable("v", stoolap::core::DataType::Text)
+                .build();
+            engine.create_table(schema).unwrap();
+            let _ = sent.send(());
+        });
+        let in_hook = swapped.recv_timeout(Duration::from_millis(500));
+        let _ = done.send((in_hook, swapped, swap));
+    });
+    db.execute("PRAGMA SNAPSHOT", ()).unwrap();
+    let (in_hook, swapped, swap) = hooked.try_recv().expect("the snapshot ran its hook");
+    if in_hook.is_err() {
+        swapped
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the swap ran once the snapshot ended");
+    }
+    swap.join().unwrap();
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) FROM t"), 0);
+
+    db.execute("PRAGMA RESTORE", ()).unwrap();
+    assert_eq!(
+        query_i64(&db, "SELECT COUNT(*) FROM t"),
+        6,
+        "the snapshot took the swapped-in table's rows"
+    );
+    assert_eq!(insert_next(&db, "after-restore"), 8);
 }

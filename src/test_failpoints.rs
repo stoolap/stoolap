@@ -2226,6 +2226,7 @@ thread_local! {
     static ADD_COLUMN_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static SNAPSHOT_SCHEMA_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static SNAPSHOT_CUTOFF_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SNAPSHOT_COUNTERS_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static JOIN_INDEX_CHOSEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static JOIN_NEXT_CHUNK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static ALTER_DDL_GUARD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -3003,6 +3004,16 @@ pub fn after_snapshot_cutoff_taken(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn snapshot_cutoff_taken() {
     run_hook(&SNAPSHOT_CUTOFF_TAKEN_HOOK);
+}
+
+/// Run once on this thread when its next backup snapshot has read the
+/// tables' id counters, before it writes the first table
+pub fn after_snapshot_counters_read(hook: impl FnOnce() + 'static) {
+    SNAPSHOT_COUNTERS_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn snapshot_counters_read() {
+    run_hook(&SNAPSHOT_COUNTERS_READ_HOOK);
 }
 
 /// Run once on this thread when its next join plan has taken an inner
@@ -5084,6 +5095,7 @@ pub fn reset_all() {
     ADD_COLUMN_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     SNAPSHOT_SCHEMA_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     SNAPSHOT_CUTOFF_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SNAPSHOT_COUNTERS_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
     JOIN_INDEX_CHOSEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     JOIN_NEXT_CHUNK_HOOK.with(|slot| *slot.borrow_mut() = None);
     ALTER_DDL_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
