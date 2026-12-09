@@ -4034,6 +4034,13 @@ impl MVCCEngine {
         self.txn_version_stores.read().len()
     }
 
+    /// Whether a table could be created or dropped now: no one holds the
+    /// table map
+    #[cfg(feature = "test-failpoints")]
+    pub fn table_map_free_for_test(&self) -> bool {
+        self.version_stores.try_write().is_some()
+    }
+
     /// Replay an ALTER TABLE operation from WAL
     fn replay_alter_table(&self, data: &[u8], lsn: u64) -> Result<()> {
         if data.is_empty() {
