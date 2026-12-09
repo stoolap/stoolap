@@ -329,22 +329,25 @@ fn a_condition_that_can_fail_before_a_text_key_fails_a_sealed_write() {
             table.delete(ScanAccess::Seq, Some(&filter), none)
         };
         // What the transaction sees before it rolls back
-        let seen: Vec<String> = table
+        let mut seen: Vec<(Value, Value)> = table
             .collect_all_rows(None)
             .unwrap()
             .iter()
-            .map(|(_, row)| format!("{row:?}"))
+            .map(|(_, row)| (row.get(0).unwrap().clone(), row.get(2).unwrap().clone()))
             .collect();
+        seen.sort_by_key(|(id, _)| id.as_int64());
         drop(table);
         tx.rollback().unwrap();
-        let untouched = seen.len() == 2 && seen[1].contains("yes");
+        let row = |id, tag| (Value::Integer(id), Value::text(tag));
         let ok = match &got {
             Err(e) => {
-                failing_first && e.to_string().contains("Integer overflow in ABS") && untouched
+                failing_first
+                    && e.to_string().contains("Integer overflow in ABS")
+                    && seen == [row(1, "no"), row(2, "yes")]
             }
             Ok(1) if !failing_first => match update {
-                true => seen.len() == 2 && seen[1].contains("set"),
-                false => seen.len() == 1 && seen[0].contains("no"),
+                true => seen == [row(1, "no"), row(2, "set")],
+                false => seen == [row(1, "no")],
             },
             Ok(_) => false,
         };

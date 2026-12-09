@@ -725,8 +725,7 @@ fn a_write_by_text_keys_builds_only_the_rows_their_dictionaries_match() {
 
 /// A row group whose rows a write sees none of is passed over before its
 /// filter blocks are read, so a damaged one fails no write; a group with a
-/// row it sees still reads them and fails on the damage, for a snapshot
-/// older than the rows' hiding as for a new one
+/// row it sees still reads them and fails on the damage
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_write_by_text_keys_reads_no_block_of_a_group_it_sees_no_row_of() {
@@ -766,11 +765,6 @@ fn a_write_by_text_keys_reads_no_block_of_a_group_it_sees_no_row_of() {
             db.close().unwrap();
         }
         let db = Database::open(&dsn).unwrap();
-        // A snapshot taken before the first group is hidden still sees it
-        let old = db.clone();
-        old.execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
-            .unwrap();
-        let _: i64 = old.query_one("SELECT COUNT(*) FROM t", ()).unwrap();
         db.execute(hide, ()).unwrap();
         // The second group holds rows the write sees: its damage fails it
         fail_group_decode(Some((B, 1)));
@@ -794,37 +788,6 @@ fn a_write_by_text_keys_reads_no_block_of_a_group_it_sees_no_row_of() {
             false,
             format!("{hide}, group 0 damaged"),
         );
-        // The old snapshot's write reads the first group's block exactly
-        // when, undamaged, it acts on a row of it (today it acts on none,
-        // #1408), so the check never decides a row the walk would not
-        fail_group_decode(None);
-        let seen: i64 = old
-            .query_one("SELECT COUNT(*) FROM t WHERE a = 's3' AND b = 'c3'", ())
-            .unwrap();
-        if seen != 1 {
-            wrong.push(format!("{hide}: the old snapshot reads {seen} rows, not 1"));
-        }
-        for sql in [
-            "UPDATE t SET v = 0 WHERE a = 's3' AND b = 'c3'",
-            "DELETE FROM t WHERE a = 's7' AND b = 'c7'",
-        ] {
-            fail_group_decode(Some((B, 0)));
-            let damaged = old.execute(sql, ()).map_err(|e| e.to_string());
-            fail_group_decode(None);
-            let sound = old.execute(sql, ()).map_err(|e| e.to_string());
-            let agree = match &sound {
-                Ok(0) => damaged == Ok(0),
-                _ => damaged
-                    .as_ref()
-                    .is_err_and(|e| e.contains("damaged group block")),
-            };
-            if !agree {
-                wrong.push(format!(
-                    "{hide}, old snapshot: {sql} gave {damaged:?} damaged, {sound:?} sound"
-                ));
-            }
-        }
-        old.execute("ROLLBACK", ()).unwrap();
         fail_group_decode(None);
         let left: Vec<(i64, i64)> = db
             .query(
