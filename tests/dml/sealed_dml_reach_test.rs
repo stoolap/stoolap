@@ -722,3 +722,76 @@ fn a_write_by_text_keys_builds_only_the_rows_their_dictionaries_match() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A row group whose rows a write sees none of is passed over before its
+/// filter blocks are read, so a damaged one fails no write; a group with a
+/// row it sees still reads them and fails on the damage
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_write_by_text_keys_reads_no_block_of_a_group_it_sees_no_row_of() {
+    use stoolap::test_failpoints::fail_group_decode;
+    // Column b of the volume (id, a, b, v)
+    const B: usize = 2;
+    let mut wrong = Vec::new();
+    for hide in [
+        "DELETE FROM t WHERE id <= 65536",
+        "UPDATE t SET v = -v WHERE id <= 65536",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!(
+            "file://{}?checkpoint_interval=0&checkpoint_on_close=off&sync_mode=none",
+            dir.path().display()
+        );
+        {
+            let db = Database::open(&dsn).unwrap();
+            for sql in [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, v INTEGER)",
+                "INSERT INTO t SELECT value, 's' || (value % 10), 'c' || value, value \
+                 FROM generate_series(1, 70000)",
+                "PRAGMA CHECKPOINT",
+                hide,
+            ] {
+                db.execute(sql, ()).unwrap();
+            }
+            db.close().unwrap();
+        }
+        // Each check on a fresh open: a block decoded once is not read again
+        // The second group holds rows the write sees: its damage fails it
+        let db = Database::open(&dsn).unwrap();
+        fail_group_decode(Some((B, 1)));
+        let sql = "UPDATE t SET v = 0 WHERE a = 's3' AND b = 'c69993'";
+        match db.execute(sql, ()) {
+            Err(e) if e.to_string().contains("damaged group block") => {}
+            other => wrong.push(format!("{hide}: {sql} gave {other:?}, not the damage")),
+        }
+        db.close().unwrap();
+        // The first group's rows are all hidden: its block is never read
+        let db = Database::open(&dsn).unwrap();
+        fail_group_decode(Some((B, 0)));
+        for sql in [
+            "UPDATE t SET v = 0 WHERE a = 's3' AND b = 'c69993'",
+            "DELETE FROM t WHERE a = 's7' AND b = 'c69997'",
+        ] {
+            match db.execute(sql, ()) {
+                Ok(1) => {}
+                other => wrong.push(format!("{hide}: {sql} gave {other:?}, not 1 row")),
+            }
+        }
+        fail_group_decode(None);
+        let left: Vec<(i64, i64)> = db
+            .query(
+                "SELECT id, v FROM t WHERE id IN (69993, 69997, 69999) ORDER BY id",
+                (),
+            )
+            .unwrap()
+            .map(|row| {
+                let row = row.unwrap();
+                (row.get(0).unwrap(), row.get(1).unwrap())
+            })
+            .collect();
+        if left != [(69_993, 0), (69_999, 69_999)] {
+            wrong.push(format!("{hide}: rows left {left:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

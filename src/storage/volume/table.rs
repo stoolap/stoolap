@@ -287,14 +287,16 @@ impl WalkVolume<'_> {
     }
 
     /// Calls `each` with every position the reach names. A plain range is
-    /// narrowed a row group at a time by the text equalities of `asks`
-    /// through the volume's dictionaries, as a scan narrows it, and the
-    /// rows passed over are charged to `deadline` at `site`
+    /// narrowed a row group at a time by the text equalities of `texts`
+    /// through the volume's dictionaries, as a scan narrows it, past a group
+    /// `shows` shows no row of; the rows passed over are charged to
+    /// `deadline` at `site`
     fn each_candidate(
         &self,
         walk: Option<super::secondary::SideWalk>,
-        asks: &ReachAsks<'_>,
+        texts: &[(&str, crate::core::Operator, &Value)],
         (deadline, site): (Deadline, DeadlineSite),
+        shows: &mut dyn FnMut(usize) -> Result<bool>,
         each: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<()> {
         if self.reach.positions.is_some() || walk.is_some() {
@@ -308,10 +310,9 @@ impl WalkVolume<'_> {
         };
         // Through the mapping: the volume may hold a dropped or renamed
         // column under this name
-        let Some(filters) =
-            super::scanner::dictionary_asks(vol, store, asks.comparisons, |name| {
-                self.cs.mapping.volume_column(vol, name)
-            })?
+        let Some(filters) = super::scanner::dictionary_asks(vol, store, texts, |name| {
+            self.cs.mapping.volume_column(vol, name)
+        })?
         else {
             return Ok(());
         };
@@ -325,6 +326,19 @@ impl WalkVolume<'_> {
         while lo < end {
             let group_idx = lo >> shift;
             let hi = ((group_idx + 1) << shift).min(end);
+            // The group's filter blocks are read only for a row it shows
+            let mut hidden = true;
+            for i in lo..hi {
+                if shows(i)? {
+                    hidden = false;
+                    break;
+                }
+            }
+            if hidden {
+                deadline.charge(site, hi - lo)?;
+                lo = hi;
+                continue;
+            }
             let (decided, _) = super::scanner::dictionary_group_candidates(
                 store,
                 &filters,
@@ -346,6 +360,22 @@ impl WalkVolume<'_> {
         }
         Ok(())
     }
+}
+
+/// The comparisons of the conditions `where_expr` asks before the first that
+/// can fail, None when none can: a row a dictionary leaves out by them is
+/// one the filter ends at before any error is raised
+fn before_any_failure(
+    where_expr: Option<&dyn Expression>,
+) -> Option<Vec<(&str, crate::core::Operator, &Value)>> {
+    let expr = where_expr.filter(|expr| expr.can_fail())?;
+    Some(expr.get_and_operands().map_or_else(Vec::new, |children| {
+        children
+            .iter()
+            .take_while(|child| !child.can_fail())
+            .flat_map(|child| child.collect_comparisons())
+            .collect()
+    }))
 }
 
 #[cold]
@@ -3482,6 +3512,8 @@ impl SegmentedTable {
         let mut left = reaches.iter().map(WalkVolume::candidates).sum();
         let mut decides = self.hot_decides(left);
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
+        let leading = before_any_failure(where_expr);
+        let texts = leading.as_deref().unwrap_or(asks.comparisons);
         for reached in &reaches {
             let walk = self.open_walk(reached, &mut left, &mut decides)?;
             let WalkVolume {
@@ -3491,7 +3523,10 @@ impl SegmentedTable {
             let mut reader = super::writer::RowReader::new(Arc::clone(vol));
             let row_ids = vol.row_ids()?;
             let site = (deadline, DeadlineSite::StorageUpdate);
-            reached.each_candidate(walk, asks, site, &mut |i| {
+            let shows = &mut |i| {
+                self.shows_cold_row_by(cs, (i, row_ids.at(i)), &tombstones_arc, &decides, cut)
+            };
+            reached.each_candidate(walk, texts, site, shows, &mut |i| {
                 deadline.charge(DeadlineSite::StorageUpdate, 1)?;
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &tombstones_arc, &decides, cut)?
@@ -5860,6 +5895,8 @@ impl SegmentedTable {
         // Reused for every row: the buffer is allocated once
         let mut reusable_row = Row::with_capacity(schema.columns.len());
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
+        let leading = before_any_failure(where_expr);
+        let texts = leading.as_deref().unwrap_or(asks.comparisons);
         for reached in &reaches {
             let walk = self.open_walk(reached, &mut left, &mut decides)?;
             let WalkVolume {
@@ -5872,7 +5909,10 @@ impl SegmentedTable {
             let mut reader = super::writer::RowReader::new(Arc::clone(vol));
             let row_ids = vol.row_ids()?;
             let site = (deadline, DeadlineSite::StorageDelete);
-            reached.each_candidate(walk, asks, site, &mut |i| {
+            let shows = &mut |i| {
+                self.shows_cold_row_by(cs, (i, row_ids.at(i)), &snap.tombstones, &decides, cut)
+            };
+            reached.each_candidate(walk, texts, site, shows, &mut |i| {
                 deadline.charge(DeadlineSite::StorageDelete, 1)?;
                 let row_id = row_ids.at(i);
                 if !self.shows_cold_row_by(cs, (i, row_id), &snap.tombstones, &decides, cut)?

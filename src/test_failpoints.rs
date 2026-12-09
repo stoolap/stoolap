@@ -4808,6 +4808,21 @@ pub(crate) fn group_column_decoded(col: usize, group: usize) {
 }
 
 thread_local! {
+    static FAILING_GROUP_DECODE: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Makes the decode of the (column, row group) block `at` fail on this
+/// thread, as a damaged block does; None ends it
+pub fn fail_group_decode(at: Option<(usize, usize)>) {
+    FAILING_GROUP_DECODE.with(|f| f.set(at));
+}
+
+pub(crate) fn group_decode_fails(col: usize, group: usize) -> bool {
+    FAILING_GROUP_DECODE.with(|f| f.get() == Some((col, group)))
+}
+
+thread_local! {
     static SMALL_OUTER_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static JOIN_SIDE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static JOIN_ORDERS_DECIDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

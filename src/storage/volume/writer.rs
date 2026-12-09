@@ -757,6 +757,10 @@ impl CompressedBlockStore {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::group_column_decoded(col_idx, group_idx);
+            #[cfg(feature = "test-failpoints")]
+            if crate::test_failpoints::group_decode_fails(col_idx, group_idx) {
+                return Err(std::io::Error::other("damaged group block"));
+            }
             self.decompress_group_in(col_idx, group_idx, ahead)
         })
     }
