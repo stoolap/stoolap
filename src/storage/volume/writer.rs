@@ -748,6 +748,10 @@ impl CompressedBlockStore {
         let key_group = u32::try_from(group_idx).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "group index out of range")
         })?;
+        #[cfg(feature = "test-failpoints")]
+        if crate::test_failpoints::group_decode_fails(col_idx, group_idx) {
+            return Err(std::io::Error::other("damaged group block"));
+        }
         super::group_cache::DECODED_GROUPS.get_or_decode((self.id, key_col, key_group), || {
             if let Some(column) = self.row_id_group(col_idx, group_idx) {
                 return column;
@@ -757,10 +761,6 @@ impl CompressedBlockStore {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::group_column_decoded(col_idx, group_idx);
-            #[cfg(feature = "test-failpoints")]
-            if crate::test_failpoints::group_decode_fails(col_idx, group_idx) {
-                return Err(std::io::Error::other("damaged group block"));
-            }
             self.decompress_group_in(col_idx, group_idx, ahead)
         })
     }

@@ -4812,8 +4812,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Makes the decode of the (column, row group) block `at` fail on this
-/// thread, as a damaged block does; None ends it
+/// Makes a read of the (column, row group) block `at` fail on this thread,
+/// decoded or cached, as a damaged block does; None ends it
 pub fn fail_group_decode(at: Option<(usize, usize)>) {
     FAILING_GROUP_DECODE.with(|f| f.set(at));
 }
@@ -5078,6 +5078,7 @@ pub fn reset_all() {
     BLOOM_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
     EQUALITY_READER_HOOK.with(|slot| *slot.borrow_mut() = None);
     KEY_READS_OFF.with(|off| off.set(false));
+    fail_group_decode(None);
     WAL_LISTING_FAILS_FOR.with(|slot| *slot.borrow_mut() = None);
     CATALOG_COPIES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     CATALOG_COPIES_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
