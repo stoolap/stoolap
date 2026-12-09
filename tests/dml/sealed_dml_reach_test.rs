@@ -562,3 +562,104 @@ fn a_later_refused_side_walk_decides_over_the_volumes_left() {
         assert_eq!(gathered, 0, "{sql} counted a walked volume's rows again");
     }
 }
+
+/// Reopened, a sealed volume over several row groups is narrowed by the
+/// dictionary of each text equality, so an UPDATE or DELETE of one row
+/// through a composite index builds that row alone, in whichever group it
+/// lies
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_write_by_text_keys_builds_only_the_rows_their_dictionaries_match() {
+    use stoolap::test_failpoints::{
+        cold_delete_rows_walked, cold_update_rows_walked, dictionary_searches,
+    };
+    // Past two row groups of 65,536 rows
+    const ROWS: i64 = 140_000;
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?checkpoint_interval=0&sync_mode=none",
+        dir.path().display()
+    );
+    {
+        let db = Database::open(&dsn).unwrap();
+        for table in ["t", "u"] {
+            let unique = if table == "t" { "UNIQUE " } else { "" };
+            for sql in [
+                format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, a TEXT, b TEXT, v INTEGER)"),
+                format!("CREATE {unique}INDEX {table}_ab ON {table} (a, b)"),
+                format!(
+                    "INSERT INTO {table} SELECT value, 's' || (value % 10), 'c' || value, value \
+                     FROM generate_series(1, {ROWS})"
+                ),
+            ] {
+                db.execute(&sql, ()).unwrap();
+            }
+        }
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        db.close().unwrap();
+    }
+    let db = Database::open(&dsn).unwrap();
+    let mut wrong = Vec::new();
+    for table in ["t", "u"] {
+        // One row in each group
+        for id in [7_i64, 100_003, 131_075] {
+            let keys = format!("a = 's{}' AND b = 'c{id}'", id % 10);
+            let before = cold_update_rows_walked();
+            let sql = format!("UPDATE {table} SET v = -v WHERE {keys}");
+            assert_eq!(db.execute(&sql, ()).unwrap(), 1, "{sql}");
+            let walked = cold_update_rows_walked() - before;
+            if walked != 1 {
+                wrong.push(format!("{sql}: {walked} sealed rows built, not 1"));
+            }
+        }
+        let changed: Vec<i64> = db
+            .query(
+                &format!("SELECT id FROM {table} WHERE v < 0 ORDER BY id"),
+                (),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect();
+        assert_eq!(changed, [7, 100_003, 131_075], "{table}: the rows changed");
+        let before = cold_delete_rows_walked();
+        let sql = format!("DELETE FROM {table} WHERE a = 's9' AND b = 'c139999'");
+        assert_eq!(db.execute(&sql, ()).unwrap(), 1, "{sql}");
+        let walked = cold_delete_rows_walked() - before;
+        if walked != 1 {
+            wrong.push(format!("{sql}: {walked} sealed rows asked, not 1"));
+        }
+        let left: i64 = db
+            .query_one(&format!("SELECT COUNT(*) FROM {table}"), ())
+            .unwrap();
+        assert_eq!(left, ROWS - 1, "{table}: one row deleted");
+        let (updated, deleted) = (cold_update_rows_walked(), cold_delete_rows_walked());
+        // Both keys are in the dictionaries, no row holds the pair
+        let mut keys = vec!["a = 's1' AND b = 'c5'".to_string()];
+        // A key every bloom lets through and no dictionary holds: the
+        // dictionary leaves the volume out, as only a search can tell
+        let missing = (0..20_000).find(|k| {
+            let searches = dictionary_searches();
+            let sql = format!("UPDATE {table} SET v = 0 WHERE a = 's1' AND b = 'c5x{k}'");
+            assert_eq!(db.execute(&sql, ()).unwrap(), 0, "{sql}");
+            dictionary_searches() - searches >= 2
+        });
+        match missing {
+            Some(missing) => keys.push(format!("a = 's1' AND b = 'c5x{missing}'")),
+            None => wrong.push(format!("{table}: no write searched a dictionary")),
+        }
+        for keys in &keys {
+            for sql in [
+                format!("UPDATE {table} SET v = 0 WHERE {keys}"),
+                format!("DELETE FROM {table} WHERE {keys}"),
+            ] {
+                assert_eq!(db.execute(&sql, ()).unwrap(), 0, "{sql}");
+            }
+        }
+        assert_eq!(
+            (cold_update_rows_walked(), cold_delete_rows_walked()),
+            (updated, deleted),
+            "{table}: no row matched by the dictionaries is built"
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

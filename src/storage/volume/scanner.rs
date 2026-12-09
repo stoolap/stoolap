@@ -152,6 +152,91 @@ pub(crate) fn zone_rules_out(
     })
 }
 
+/// The dictionary ids the text equalities of `comparisons` ask of
+/// `volume`, each column found through `column`, its dictionary read from
+/// `store` when given, else from the loaded column; None when a value is
+/// in no dictionary of its column, so no row of the volume matches
+pub(crate) fn dictionary_asks<'c>(
+    volume: &FrozenVolume,
+    store: Option<&super::writer::CompressedBlockStore>,
+    comparisons: &[(&'c str, crate::core::Operator, &'c Value)],
+    column: impl Fn(&str) -> Option<usize>,
+) -> Result<Option<Vec<(usize, u32)>>> {
+    let mut filters = Vec::new();
+    for &(col_name, op, value) in comparisons {
+        if op != crate::core::Operator::Eq {
+            continue;
+        }
+        if let Value::Text(s) = value
+            && let Some(col_idx) = column(col_name)
+        {
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::dictionary_searched();
+            let dict_id = if let Some(st) = store {
+                st.dict_lookup(col_idx, s.as_str())
+            } else {
+                volume.columns.get(col_idx)?.dict_lookup(s.as_str())
+            };
+            match dict_id {
+                Some(id) => filters.push((col_idx, id)),
+                None => return Ok(None),
+            }
+        }
+    }
+    Ok(Some(filters))
+}
+
+/// Sets `candidates` to the rows in `[lo, hi)` of the row group starting at
+/// `group_start` that pass every dictionary filter, found in one pass over
+/// the raw ids; false when a filter column is not a dictionary column here
+/// and the rows must be tested one by one. With `store` only the filter
+/// columns of the group are decoded, and they come back for the group's
+/// load to take over; without, `column_at` gives a column and the local
+/// index of a row
+pub(crate) fn dictionary_group_candidates<'a>(
+    store: Option<&super::writer::CompressedBlockStore>,
+    dict_filters: &[(usize, u32)],
+    (group_start, group_idx, lo, hi): (usize, usize, usize, usize),
+    reads: &mut super::writer::ScanReads,
+    column_at: impl Fn(usize, usize) -> Result<(&'a super::column::ColumnData, usize)>,
+    candidates: &mut Vec<usize>,
+) -> Result<(bool, GroupBlocks)> {
+    // One block per column, however many filters name it
+    let mut blocks = GroupBlocks::new();
+    if let Some(st) = store {
+        for &(col_idx, _) in dict_filters {
+            if blocks.iter().all(|&(c, _)| c != col_idx) {
+                let col = st
+                    .group_column_in(col_idx, group_idx, reads)
+                    .map_err(Error::from)?;
+                blocks.push((col_idx, col));
+            }
+        }
+    }
+    candidates.clear();
+    let decided = {
+        let filters: smallvec::SmallVec<[super::column::DictFilter<'_>; 4]> = dict_filters
+            .iter()
+            .map(
+                |&(col_idx, expected)| match blocks.iter().find(|&&(c, _)| c == col_idx) {
+                    Some((_, col)) => Ok((&**col, lo - group_start, expected)),
+                    None => {
+                        let (col, local_lo) = column_at(col_idx, lo)?;
+                        Ok((col, local_lo, expected))
+                    }
+                },
+            )
+            .collect::<Result<_>>()?;
+        super::column::ColumnData::dict_matching_offsets(&filters, hi - lo, candidates).is_some()
+    };
+    if decided {
+        for idx in candidates.iter_mut() {
+            *idx += lo;
+        }
+    }
+    Ok((decided, blocks))
+}
+
 pub struct VolumeScanner {
     /// Shared reference to the frozen volume
     volume: Arc<FrozenVolume>,
@@ -401,44 +486,16 @@ impl VolumeScanner {
         } else {
             None
         };
-        // One block per column, however many filters name it
-        let mut blocks = GroupBlocks::new();
-        if let Some(st) = store {
-            for &(col_idx, _) in &self.dict_filters {
-                if blocks.iter().all(|&(c, _)| c != col_idx) {
-                    let col = st
-                        .group_column_in(col_idx, group_idx, &mut self.reads.borrow_mut())
-                        .map_err(Error::from)?;
-                    blocks.push((col_idx, col));
-                }
-            }
-        }
-        let group_start = group_idx << self.group_shift;
         let mut candidates = Vec::new();
-        let decided = {
-            let filters: smallvec::SmallVec<[super::column::DictFilter<'_>; 4]> = self
-                .dict_filters
-                .iter()
-                .map(
-                    |&(col_idx, expected)| match blocks.iter().find(|&&(c, _)| c == col_idx) {
-                        Some((_, col)) => Ok((&**col, lo - group_start, expected)),
-                        None => {
-                            let (col, local_lo) = self.col_and_idx(col_idx, lo)?;
-                            Ok((col, local_lo, expected))
-                        }
-                    },
-                )
-                .collect::<Result<_>>()?;
-            super::column::ColumnData::dict_matching_offsets(&filters, hi - lo, &mut candidates)
-                .is_some()
-        };
-        if !decided {
-            return Ok((None, blocks));
-        }
-        for idx in &mut candidates {
-            *idx += lo;
-        }
-        Ok((Some(candidates), blocks))
+        let (decided, blocks) = dictionary_group_candidates(
+            store,
+            &self.dict_filters,
+            (group_idx << self.group_shift, group_idx, lo, hi),
+            &mut self.reads.borrow_mut(),
+            |col_idx, idx| self.col_and_idx(col_idx, idx),
+            &mut candidates,
+        )?;
+        Ok((decided.then_some(candidates), blocks))
     }
 
     /// The reverse walk: the newest row of the range first. Row groups are
@@ -828,27 +885,14 @@ impl VolumeScanner {
         } else {
             &comparisons[..]
         };
-        for &(col_name, op, value) in searched {
-            if op != crate::core::Operator::Eq {
-                continue;
-            }
-            if let Value::Text(s) = value
-                && let Some(col_idx) = self.filter_column(col_name)
-            {
-                #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::dictionary_searched();
-                let dict_id = if let Some(st) = store {
-                    st.dict_lookup(col_idx, s.as_str())
-                } else {
-                    self.volume.columns.get(col_idx)?.dict_lookup(s.as_str())
-                };
-                if let Some(id) = dict_id {
-                    self.dict_filters.push((col_idx, id));
-                } else {
-                    self.current_idx = self.end_idx;
-                    self.filter = Some(filter);
-                    return Ok(());
-                }
+        match dictionary_asks(&self.volume, store, searched, |name| {
+            self.filter_column(name)
+        })? {
+            Some(filters) => self.dict_filters = filters,
+            None => {
+                self.current_idx = self.end_idx;
+                self.filter = Some(filter);
+                return Ok(());
             }
         }
         // Pre-compute matching row indices from dictionary filters.
