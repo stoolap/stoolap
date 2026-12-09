@@ -6610,13 +6610,13 @@ impl MVCCEngine {
                 .collect()
         };
 
-        // Read before the cutoff: an id committed in between is above it, and restore keeps the higher
+        let snapshot_commit_seq = self.registry.current_commit_sequence();
+
+        // Read after the cutoff: an id any commit it takes in gave out, kept or deleted, is below
         let counters: ahash::AHashMap<String, i64> = (self.version_stores.read())
             .iter()
             .map(|(name, store)| (name.clone(), store.get_auto_increment_counter()))
             .collect();
-
-        let snapshot_commit_seq = self.registry.current_commit_sequence();
 
         let schemas = self.schemas.read();
         let stores = self.version_stores.read();

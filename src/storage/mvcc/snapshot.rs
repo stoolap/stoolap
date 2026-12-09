@@ -1592,6 +1592,23 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
+    #[test]
+    fn a_footer_keeps_a_zero_counter_apart_from_none() {
+        let dir = tempfile::tempdir().unwrap();
+        for counter in [None, Some(0), Some(-1), Some(i64::MAX)] {
+            let path = dir.path().join("snapshot.bin");
+            let mut writer = SnapshotWriter::new(&path).unwrap();
+            writer.write_schema(&create_test_schema()).unwrap();
+            if let Some(counter) = counter {
+                writer.set_auto_increment(counter);
+            }
+            writer.finalize().unwrap();
+            drop(writer);
+            let reader = SnapshotReader::open(&path).unwrap();
+            assert_eq!(reader.auto_increment(), counter);
+        }
+    }
+
     fn create_test_schema() -> Schema {
         Schema::new(
             "test_table",
