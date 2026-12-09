@@ -430,11 +430,7 @@ fn before_any_failure<'a>(
         children
             .iter()
             .take_while(|child| !child.can_fail())
-            .flat_map(|child| {
-                #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::note_read("seg.write_leading_comparisons");
-                child.collect_comparisons()
-            })
+            .flat_map(|child| child.collect_comparisons())
             .collect()
     }))
 }

@@ -1258,6 +1258,16 @@ thread_local! {
     static WRITE_GROUP_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITE_GROUP_VISIBILITY_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DICTIONARIES_BUILT_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DICTIONARY_TEXTS_VISITED_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Raw dictionary entries read by searches on this thread
+pub fn dictionary_texts_visited_here() -> usize {
+    DICTIONARY_TEXTS_VISITED_HERE.with(std::cell::Cell::get)
+}
+
+pub(crate) fn dictionary_text_visited() {
+    DICTIONARY_TEXTS_VISITED_HERE.with(|c| c.set(c.get() + 1));
 }
 
 /// Dictionaries this thread built from a volume file's text

@@ -617,6 +617,8 @@ impl ColumnDict {
                 return search.over(dict.ends[start..end].iter().map(|&to| {
                     let entry = &dict.text.as_bytes()[from..to as usize];
                     from = to as usize;
+                    #[cfg(feature = "test-failpoints")]
+                    crate::test_failpoints::dictionary_text_visited();
                     entry
                 }));
             }

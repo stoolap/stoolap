@@ -881,6 +881,7 @@ fn a_timed_dictionary_miss_stops_before_the_next_volume() {
     }
 }
 
+#[cfg(feature = "test-failpoints")]
 fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -901,8 +902,8 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
 fn a_timed_miss_in_an_unread_dictionary_builds_no_entries() {
     use stoolap::executor::DeadlineSite;
     use stoolap::test_failpoints::{
-        dictionaries_built_here, dictionary_searches_here, keep_deadlines,
-        pass_deadline_after_here, FailpointGuard,
+        dictionaries_built_here, dictionary_searches_here, dictionary_texts_visited_here,
+        keep_deadlines, pass_deadline_after_here, FailpointGuard,
     };
 
     let _guard = FailpointGuard::new();
@@ -936,6 +937,7 @@ fn a_timed_miss_in_an_unread_dictionary_builds_no_entries() {
         .expect("no missing key passed the bloom");
     db.close().unwrap();
 
+    let mut visits = Vec::new();
     for (name, timed, hit, site) in [
         (
             "update",
@@ -953,8 +955,10 @@ fn a_timed_miss_in_an_unread_dictionary_builds_no_entries() {
         copy_dir(&root.path().join("base"), &root.path().join(name));
         let db = Database::open(&dsn(name)).unwrap();
         let (searched, built) = (dictionary_searches_here(), dictionaries_built_here());
+        let visited = dictionary_texts_visited_here();
         pass_deadline_after_here(site, 1);
         let result = db.execute_with_timeout(&timed, (), 3_600_000);
+        visits.push((name, dictionary_texts_visited_here() - visited));
         keep_deadlines();
         assert!(
             matches!(result, Err(stoolap::Error::QueryCancelled)),
@@ -972,6 +976,10 @@ fn a_timed_miss_in_an_unread_dictionary_builds_no_entries() {
         assert_eq!(db.execute(hit, ()).unwrap(), 1, "{hit}");
         db.close().unwrap();
     }
+    assert!(
+        visits.iter().all(|&(_, count)| (1..=8192).contains(&count)),
+        "raw dictionary visits before cancellation: {visits:?}"
+    );
 }
 
 /// A row group whose rows a write sees none of is passed over before its
@@ -1178,7 +1186,60 @@ fn a_write_does_not_list_rows_it_found_hidden_as_candidates() {
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_fallible_numeric_filter_does_not_recollect_comparisons() {
-    use stoolap::test_failpoints::take_read_paths;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use stoolap::common::KeyMap;
+    use stoolap::core::{Operator, Row, Schema, Value};
+    use stoolap::executor::Deadline;
+    use stoolap::functions::scalar::AbsFunction;
+    use stoolap::storage::expression::{
+        AndExpr, ComparisonExpr, Expression, FunctionArg, FunctionExpr,
+    };
+    use stoolap::storage::traits::{Engine, ScanAccess};
+
+    #[derive(Clone, Debug)]
+    struct CountedComparison(ComparisonExpr, Arc<AtomicUsize>);
+
+    impl Expression for CountedComparison {
+        fn evaluate(&self, row: &Row) -> stoolap::Result<bool> {
+            self.0.evaluate(row)
+        }
+
+        fn evaluate_fast(&self, row: &Row) -> bool {
+            self.0.evaluate_fast(row)
+        }
+
+        fn with_aliases(&self, aliases: &KeyMap<String, String>) -> Box<dyn Expression> {
+            self.0.with_aliases(aliases)
+        }
+
+        fn prepare_for_schema(&mut self, schema: &Schema) {
+            self.0.prepare_for_schema(schema);
+        }
+
+        fn is_prepared(&self) -> bool {
+            self.0.is_prepared()
+        }
+
+        fn collect_column_indices(&self, out: &mut Vec<usize>) -> bool {
+            self.0.collect_column_indices(out)
+        }
+
+        fn collect_comparisons(&self) -> Vec<(&str, Operator, &Value)> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.collect_comparisons()
+        }
+
+        fn clone_box(&self) -> Box<dyn Expression> {
+            Box::new(self.clone())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
@@ -1193,16 +1254,54 @@ fn a_fallible_numeric_filter_does_not_recollect_comparisons() {
     ] {
         db.execute(sql, ()).unwrap();
     }
-    let mut actual = Vec::new();
-    for sql in [
-        "UPDATE t SET y = 1 WHERE x >= 0 AND ABS(y) >= 0",
-        "DELETE FROM t WHERE x >= 0 AND ABS(y) >= 0",
-    ] {
-        take_read_paths();
-        assert_eq!(db.execute(sql, ()).unwrap(), 1, "{sql}");
-        if take_read_paths().contains(&"seg.write_leading_comparisons") {
-            actual.push(sql);
-        }
+    let mut counts = Vec::new();
+    for update in [true, false] {
+        let mut tx = db.engine().begin_transaction().unwrap();
+        let mut table = tx.get_table("t").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut filter = AndExpr::new(vec![
+            Box::new(CountedComparison(
+                ComparisonExpr::new("x", Operator::Gte, Value::Integer(0)),
+                Arc::clone(&calls),
+            )),
+            Box::new(FunctionExpr::new(
+                Arc::new(AbsFunction),
+                vec![FunctionArg::Column("y".to_string())],
+                Operator::Gte,
+                Value::Integer(0),
+            )),
+        ]);
+        filter.prepare_for_schema(table.schema());
+        let affected = if update {
+            table.update(
+                ScanAccess::Seq,
+                Some(&filter),
+                &mut |_, mut row| {
+                    row.set(2, Value::Integer(1))?;
+                    Ok((row, true))
+                },
+                Deadline::NONE,
+            )
+        } else {
+            table.delete(ScanAccess::Seq, Some(&filter), Deadline::NONE)
+        };
+        assert_eq!(affected.unwrap(), 1, "update={update}");
+        counts.push(calls.load(Ordering::Relaxed));
+        let mut rows: Vec<_> = table
+            .collect_all_rows(None)
+            .unwrap()
+            .iter()
+            .map(|(id, row)| (*id, row[2].as_int64().unwrap()))
+            .collect();
+        rows.sort_unstable();
+        let expected: &[(i64, i64)] = if update { &[(1, 0), (2, 1)] } else { &[(1, 0)] };
+        assert_eq!(rows, expected, "update={update}");
+        drop(table);
+        tx.rollback().unwrap();
     }
-    assert!(actual.is_empty(), "recollected comparisons: {actual:?}");
+    assert_eq!(
+        counts,
+        [1, 1],
+        "comparison collections for UPDATE and DELETE"
+    );
 }
