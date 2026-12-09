@@ -334,6 +334,8 @@ impl WalkVolume<'_> {
                 &mut candidates,
             )?;
             if decided {
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::write_group_narrowed();
                 // `each` charges the rows it is called with
                 deadline.charge(site, hi - lo - candidates.len())?;
                 candidates.iter().try_for_each(|&i| each(i))?;

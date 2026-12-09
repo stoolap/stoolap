@@ -186,13 +186,11 @@ pub(crate) fn dictionary_asks<'c>(
     Ok(Some(filters))
 }
 
-/// Sets `candidates` to the rows in `[lo, hi)` of the row group starting at
-/// `group_start` that pass every dictionary filter, found in one pass over
-/// the raw ids; false when a filter column is not a dictionary column here
-/// and the rows must be tested one by one. With `store` only the filter
-/// columns of the group are decoded, and they come back for the group's
-/// load to take over; without, `column_at` gives a column and the local
-/// index of a row
+/// Sets `candidates` to the rows in `[lo, hi)` of the group starting at
+/// `group_start` that pass every dictionary filter; false when a filter
+/// column is no dictionary here. With `store` only the group's filter
+/// columns are decoded, and come back for the group's load; without,
+/// `column_at` gives a column and a row's local index
 pub(crate) fn dictionary_group_candidates<'a>(
     store: Option<&super::writer::CompressedBlockStore>,
     dict_filters: &[(usize, u32)],

@@ -1253,6 +1253,23 @@ thread_local! {
     static WRITE_HOT_ID_GATHERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COLUMNS_DECODED_WHOLE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LOCAL_ROWS_ADDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DICTIONARY_SEARCHES_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WRITE_GROUPS_NARROWED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Dictionary lookups the filters built on this thread made
+pub fn dictionary_searches_here() -> usize {
+    DICTIONARY_SEARCHES_HERE.with(std::cell::Cell::get)
+}
+
+/// Row groups of a plain range an UPDATE's or a DELETE's sealed walk on
+/// this thread narrowed through the dictionaries
+pub fn write_groups_narrowed() -> usize {
+    WRITE_GROUPS_NARROWED.with(std::cell::Cell::get)
+}
+
+pub(crate) fn write_group_narrowed() {
+    WRITE_GROUPS_NARROWED.with(|c| c.set(c.get() + 1));
 }
 
 /// The transaction's own rows indexed reads on this thread added to what
@@ -4369,6 +4386,7 @@ pub fn dictionary_searches() -> usize {
 
 pub(crate) fn dictionary_searched() {
     DICTIONARY_SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DICTIONARY_SEARCHES_HERE.with(|c| c.set(c.get() + 1));
 }
 
 /// Process-wide: the most bytes a TEXT probe's key buffer held

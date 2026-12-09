@@ -571,7 +571,8 @@ fn a_later_refused_side_walk_decides_over_the_volumes_left() {
 #[test]
 fn a_write_by_text_keys_builds_only_the_rows_their_dictionaries_match() {
     use stoolap::test_failpoints::{
-        cold_delete_rows_walked, cold_update_rows_walked, dictionary_searches,
+        cold_delete_rows_walked, cold_update_rows_walked, dictionary_searches_here,
+        write_groups_narrowed,
     };
     // Past two row groups of 65,536 rows
     const ROWS: i64 = 140_000;
@@ -638,10 +639,10 @@ fn a_write_by_text_keys_builds_only_the_rows_their_dictionaries_match() {
         // A key every bloom lets through and no dictionary holds: the
         // dictionary leaves the volume out, as only a search can tell
         let missing = (0..20_000).find(|k| {
-            let searches = dictionary_searches();
+            let searches = dictionary_searches_here();
             let sql = format!("UPDATE {table} SET v = 0 WHERE a = 's1' AND b = 'c5x{k}'");
             assert_eq!(db.execute(&sql, ()).unwrap(), 0, "{sql}");
-            dictionary_searches() - searches >= 2
+            dictionary_searches_here() - searches >= 2
         });
         match missing {
             Some(missing) => keys.push(format!("a = 's1' AND b = 'c5x{missing}'")),
@@ -655,11 +656,69 @@ fn a_write_by_text_keys_builds_only_the_rows_their_dictionaries_match() {
                 assert_eq!(db.execute(&sql, ()).unwrap(), 0, "{sql}");
             }
         }
-        assert_eq!(
-            (cold_update_rows_walked(), cold_delete_rows_walked()),
-            (updated, deleted),
-            "{table}: no row matched by the dictionaries is built"
+        let built = (
+            cold_update_rows_walked() - updated,
+            cold_delete_rows_walked() - deleted,
         );
+        if built != (0, 0) {
+            wrong.push(format!(
+                "{table}: {built:?} rows no dictionary matched built"
+            ));
+        }
+        // A key range from the middle of the first group to the middle of
+        // the second: each group narrowed from its own first row, at the
+        // rows' places in the volume
+        let range = "id BETWEEN 60001 AND 70000";
+        let expected = |r: i64| {
+            (60_001..=70_000)
+                .filter(|id| id % 10 == r)
+                .collect::<Vec<i64>>()
+        };
+        let (walked, groups) = (cold_update_rows_walked(), write_groups_narrowed());
+        let sql = format!("UPDATE {table} SET v = v + {ROWS} WHERE a = 's3' AND {range}");
+        assert_eq!(db.execute(&sql, ()).unwrap(), 1000, "{sql}");
+        let seen = (
+            cold_update_rows_walked() - walked,
+            write_groups_narrowed() - groups,
+        );
+        if seen != (1000, 2) {
+            wrong.push(format!(
+                "{sql}: (rows built, groups narrowed) {seen:?}, not (1000, 2)"
+            ));
+        }
+        let changed: Vec<i64> = db
+            .query(
+                &format!("SELECT id FROM {table} WHERE v > {ROWS} ORDER BY id"),
+                (),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect();
+        assert_eq!(changed, expected(3), "{table}: the range's rows changed");
+        let (walked, groups) = (cold_delete_rows_walked(), write_groups_narrowed());
+        let sql = format!("DELETE FROM {table} WHERE a = 's7' AND {range}");
+        assert_eq!(db.execute(&sql, ()).unwrap(), 1000, "{sql}");
+        let seen = (
+            cold_delete_rows_walked() - walked,
+            write_groups_narrowed() - groups,
+        );
+        if seen != (1000, 2) {
+            wrong.push(format!(
+                "{sql}: (rows asked, groups narrowed) {seen:?}, not (1000, 2)"
+            ));
+        }
+        let gone: Vec<i64> = db
+            .query(
+                &format!(
+                    "SELECT value FROM generate_series(1, {ROWS}) \
+                     WHERE value <> 139999 AND value NOT IN (SELECT id FROM {table}) ORDER BY value"
+                ),
+                (),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect();
+        assert_eq!(gone, expected(7), "{table}: the range's rows deleted");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
