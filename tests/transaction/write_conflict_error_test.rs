@@ -168,17 +168,19 @@ fn a_write_meeting_an_uncommitted_change_of_a_sealed_row_is_a_typed_conflict() {
 }
 
 #[test]
-fn a_snapshot_write_of_a_sealed_row_committed_since_is_a_typed_conflict() {
-    for sql in [
-        "UPDATE t SET v = 8 WHERE id = 3",
-        "UPDATE t SET v = 8 WHERE w = 3",
-        "DELETE FROM t WHERE id = 3",
-        "DELETE FROM t WHERE w = 3",
+fn a_sealed_row_write_conflicts_until_a_new_snapshot_begins() {
+    for (sql, after_retry) in [
+        ("UPDATE t SET v = 8 WHERE id = 3", Some((3, 8))),
+        ("UPDATE t SET v = 8 WHERE w = 3", Some((3, 8))),
+        ("DELETE FROM t WHERE id = 3", None),
+        ("DELETE FROM t WHERE w = 3", None),
     ] {
-        // The newer version left hot, then sealed too; hot rows beside the
-        // sealed ones many enough that the walk asks the hot store row by row
-        for (seal_again, hot_rows) in [(false, 0), (true, 0), (false, 100), (true, 100)] {
-            let what = format!("{sql}, newer version sealed: {seal_again}, hot rows: {hot_rows}");
+        for (checkpoint_during_snapshot, extra_rows) in
+            [(false, 0), (true, 0), (false, 100), (true, 100)]
+        {
+            let what = format!(
+                "{sql}, checkpoint during snapshot: {checkpoint_during_snapshot}, extra rows: {extra_rows}"
+            );
             let dir = tempfile::tempdir().unwrap();
             let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
             let db = Database::open(&dsn).unwrap();
@@ -190,7 +192,7 @@ fn a_snapshot_write_of_a_sealed_row_committed_since_is_a_typed_conflict() {
             db.execute("INSERT INTO t VALUES (1, 0, 1), (2, 0, 2), (3, 0, 3)", ())
                 .unwrap();
             db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-            for id in 100..100 + hot_rows {
+            for id in 100..100 + extra_rows {
                 db.execute("INSERT INTO t VALUES ($1, 0, 0)", (id,))
                     .unwrap();
             }
@@ -206,7 +208,7 @@ fn a_snapshot_write_of_a_sealed_row_committed_since_is_a_typed_conflict() {
             };
             assert_eq!(read(&snapshot), 0, "{what}");
             db.execute("UPDATE t SET v = 7 WHERE id = 3", ()).unwrap();
-            if seal_again {
+            if checkpoint_during_snapshot {
                 db.execute("PRAGMA CHECKPOINT", ()).unwrap();
             }
             assert_eq!(read(&snapshot), 0, "{what}");
@@ -220,8 +222,11 @@ fn a_snapshot_write_of_a_sealed_row_committed_since_is_a_typed_conflict() {
             ] {
                 assert_eq!(snapshot.execute(none, ()).unwrap(), 0, "{what}: {none}");
             }
-            let refused = snapshot.execute(sql, ()).expect_err(&what);
-            assert_conflict(refused, Some(3), None, &what);
+            for attempt in 1..=2 {
+                let attempt = format!("{what}, attempt: {attempt}");
+                let refused = snapshot.execute(sql, ()).expect_err(&attempt);
+                assert_conflict(refused, Some(3), None, &attempt);
+            }
             assert_eq!(
                 snapshot
                     .execute("UPDATE t SET v = 5 WHERE id = 1", ())
@@ -231,6 +236,20 @@ fn a_snapshot_write_of_a_sealed_row_committed_since_is_a_typed_conflict() {
             );
             snapshot.execute("COMMIT", ()).unwrap();
             assert_eq!(rows(&db)[..3], [(1, 5), (2, 0), (3, 7)], "{what}");
+
+            snapshot
+                .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+                .unwrap();
+            assert_eq!(read(&snapshot), 7, "{what}");
+            assert_eq!(snapshot.execute(sql, ()).unwrap(), 1, "{what}");
+            snapshot.execute("COMMIT", ()).unwrap();
+            let rows = rows(&db);
+            assert_eq!(rows[..2], [(1, 5), (2, 0)], "{what}");
+            assert_eq!(
+                rows.into_iter().find(|&(id, _)| id == 3),
+                after_retry,
+                "{what}"
+            );
         }
     }
 }

@@ -191,7 +191,7 @@ Stoolap uses optimistic concurrency control with lock-free design:
 3. A write that meets another transaction's uncommitted change to the same row fails at once; it does not wait
 4. At commit time, a SNAPSHOT transaction checks for write-write conflicts
 
-Both fail with `Error::WriteConflict`, whose kind is `write_conflict` and for which `Error::is_retryable()` is true. The error names the table, and the row and the transaction holding it where they are known. A refused statement keeps nothing and leaves its transaction open, so it may be run again. A refused COMMIT rolls the transaction back: begin a new one and run its reads and writes again, since a second COMMIT finds no transaction and writes nothing. See [Error Handling](../getting-started/api-reference#error-handling).
+Both fail with `Error::WriteConflict`, whose kind is `write_conflict` and for which `Error::is_retryable()` is true. The error names the table, and the row and the transaction holding it where they are known. A refused statement keeps nothing and leaves its transaction open. A refused COMMIT rolls the transaction back: begin a new one and run its reads and writes again, since a second COMMIT finds no transaction and writes nothing. See [Error Handling](../getting-started/api-reference#error-handling).
 
 ### Write-Write Conflict Detection
 
@@ -202,6 +202,8 @@ For SNAPSHOT isolation, Stoolap implements write-write conflict detection to pre
 - At commit time, if any row being written has a write timestamp greater than the transaction's begin timestamp, a conflict is detected
 - The commit fails with `write conflict: row 1 of table 'accounts' was modified by another transaction`
 - An UPDATE or DELETE whose WHERE matches, as the snapshot sees it, a row already written to a volume on disk that another transaction changed after it began may fail at that statement instead, with the same retryable `write_conflict`; it does not report 0 rows
+
+After this statement conflict, the transaction stays open and can still write to an unaffected row. Repeating the same write in that transaction still uses the old snapshot and hits the same conflict. To retry the write against the new version, finish the old transaction and begin a new SNAPSHOT transaction.
 
 This ensures that concurrent transactions cannot overwrite each other's changes without detection.
 
