@@ -109,6 +109,18 @@ pub(crate) fn answer_parameter(slot: usize) -> Expression {
 /// Whether a table's indexes are still as the statement found them
 type IndexesHeld<'a> = &'a dyn Fn(&dyn Table) -> bool;
 
+/// Whether an autocommit upsert whose commit failed with `e` may run once
+/// more, over a key another transaction committed first. Not once a
+/// function has been registered: what it did in the first run, the rolled
+/// back rows aside, would be done again, so the first error is returned,
+/// as a SELECT does under the same rule
+fn upsert_runs_again(stmt: &InsertStatement, ctx: &ExecutionContext, e: &Error) -> bool {
+    stmt.on_duplicate
+        && ctx.query_depth == 0
+        && e.is_pk_or_unique_violation()
+        && !crate::functions::global_registry().has_registered_functions()
+}
+
 /// Check whether a constraint violation matches the ON CONFLICT target columns.
 /// Returns true if the conflict should be handled (DO UPDATE / DO NOTHING).
 /// Returns false if the violation is on a different constraint, meaning the
@@ -1447,13 +1459,11 @@ impl Executor {
             ctx.check_deadline()?;
             // Commit if this is a standalone (auto-commit) transaction
             if should_auto_commit && let Some(mut tx) = standalone_tx {
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::insert_autocommitting();
                 match tx.commit() {
                     Ok(()) => {}
-                    Err(e)
-                        if stmt.on_duplicate
-                            && ctx.query_depth == 0
-                            && e.is_pk_or_unique_violation() =>
-                    {
+                    Err(e) if upsert_runs_again(stmt, ctx, &e) => {
                         if !conflict_matches_target(
                             &stmt.conflict_target,
                             &*table,
@@ -1832,13 +1842,11 @@ impl Executor {
         ctx.check_deadline()?;
         // Commit if this is a standalone (auto-commit) transaction
         if should_auto_commit && let Some(mut tx) = standalone_tx {
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::insert_autocommitting();
             match tx.commit() {
                 Ok(()) => {}
-                Err(e)
-                    if stmt.on_duplicate
-                        && ctx.query_depth == 0
-                        && e.is_pk_or_unique_violation() =>
-                {
+                Err(e) if upsert_runs_again(stmt, ctx, &e) => {
                     if !conflict_matches_target(&stmt.conflict_target, &*table, &indexes_held, &e)?
                     {
                         return Err(e);

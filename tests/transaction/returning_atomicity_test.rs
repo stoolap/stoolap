@@ -222,6 +222,9 @@ impl Drop for ReturningHook {
     }
 }
 
+/// With a function registered, an upsert refused at commit is not run
+/// again, DO UPDATE no more than DO NOTHING: the refusing commit's error
+/// is the answer, its RETURNING evaluated once and none of its rows kept
 fn check_commit_conflict(name: &str, source: &str, upsert: bool) {
     let db = Database::open(&format!("memory://{name}")).unwrap();
     db.execute(
@@ -246,25 +249,13 @@ fn check_commit_conflict(name: &str, source: &str, upsert: bool) {
         ),
         (),
     );
-    if upsert {
-        let mut rows = returned.unwrap();
-        assert_eq!(rows.columns(), ["id", "v", "COMMIT_DURING_RETURNING(v)"]);
-        let row = rows.next().unwrap().unwrap();
-        assert_eq!(row.get::<i64>(0).unwrap(), 1);
-        assert_eq!(row.get::<i64>(1).unwrap(), 20);
-        assert_eq!(row.get::<i64>(2).unwrap(), 20);
-        assert!(rows.next().is_none());
-        assert_eq!(hook.calls(), 2);
-        assert_eq!(values(&db), [(1, 20)]);
-    } else {
-        assert!(
-            matches!(returned, Err(Error::UniqueConstraint { .. })),
-            "{:?}",
-            returned.err()
-        );
-        assert_eq!(hook.calls(), 1);
-        assert_eq!(values(&db), [(1, 50)]);
-    }
+    assert!(
+        matches!(returned, Err(Error::UniqueConstraint { .. })),
+        "{:?}",
+        returned.err()
+    );
+    assert_eq!(hook.calls(), 1);
+    assert_eq!(values(&db), [(1, 50)]);
 }
 
 #[test]
@@ -286,18 +277,18 @@ fn select_do_nothing_discards_prepared_returning_after_commit_conflict() {
 }
 
 #[test]
-fn upsert_retry_replaces_prepared_returning_after_commit_conflict() {
+fn upsert_discards_prepared_returning_after_commit_conflict() {
     check_commit_conflict(
-        "upsert_retry_replaces_prepared_returning_after_commit_conflict",
+        "upsert_discards_prepared_returning_after_commit_conflict",
         "VALUES (2, 7, 10)",
         true,
     );
 }
 
 #[test]
-fn select_upsert_retry_replaces_prepared_returning_after_commit_conflict() {
+fn select_upsert_discards_prepared_returning_after_commit_conflict() {
     check_commit_conflict(
-        "select_upsert_retry_replaces_prepared_returning_after_commit_conflict",
+        "select_upsert_discards_prepared_returning_after_commit_conflict",
         "SELECT 2, 7, 10",
         true,
     );
@@ -377,15 +368,26 @@ fn an_upsert_refused_at_commit_on_a_key_its_target_does_not_name_is_not_run_agai
     }
 }
 
+/// The two-row upsert of #1349, meeting the competing commit on its first
+/// row: run once, so the function runs once per row, and refused with the
+/// commit's error, writing nothing. Each source (VALUES, a query) and each
+/// way of writing the upsert
 #[test]
-fn an_upsert_run_again_reads_its_source_as_the_refusing_commit_left_it() {
-    let values_read = ["v", "(SELECT s.v FROM src s WHERE s.id = src.id)"];
-    let cases = ["", "SELECT 1; "]
+fn an_upsert_refused_at_commit_is_not_run_again_once_a_function_is_registered() {
+    let sources = [
+        "VALUES (1, 101, 10), (2, 102, 20)",
+        "SELECT id, id + 100, v FROM src",
+    ];
+    let actions = [
+        "ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        "ON DUPLICATE KEY UPDATE v = EXCLUDED.v",
+    ];
+    let cases = sources
         .into_iter()
-        .flat_map(|before| values_read.map(|value| (before, value)));
-    for (at, (before, value)) in cases.enumerate() {
+        .flat_map(|source| actions.map(|action| (source, action)));
+    for (at, (source, action)) in cases.enumerate() {
         let db = Database::open(&format!(
-            "memory://an_upsert_run_again_reads_its_source_as_the_refusing_commit_left_it_{at}"
+            "memory://an_upsert_refused_at_commit_is_not_run_again_once_a_function_is_registered_{at}"
         ))
         .unwrap();
         db.execute(
@@ -405,21 +407,24 @@ fn an_upsert_run_again_reads_its_source_as_the_refusing_commit_left_it() {
             .execute("UPDATE src SET v = 99 WHERE id = 2", ())
             .unwrap();
         let hook = ReturningHook::new(competing);
-        let returned: Vec<i64> = db
-            .query(
-                &format!(
-                    "{before}INSERT INTO t SELECT id, id + 100, {value} FROM src \
-                     ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v \
-                     RETURNING id, COMMIT_DURING_RETURNING(v)"
-                ),
-                (),
-            )
+        let returned = db.query(
+            &format!("INSERT INTO t {source} {action} RETURNING id, COMMIT_DURING_RETURNING(v)"),
+            (),
+        );
+        let case = format!("{source} {action}");
+        assert_eq!(hook.calls(), 2, "{case}");
+        assert!(
+            matches!(returned, Err(Error::PrimaryKeyConstraint { row_id: 1 })),
+            "{case}: {:?}",
+            returned.err()
+        );
+        assert_eq!(values(&db), [(1, 50)], "{case}");
+        let src: Vec<i64> = db
+            .query("SELECT v FROM src ORDER BY id", ())
             .unwrap()
             .map(|row| row.unwrap().get::<i64>(0).unwrap())
             .collect();
-        assert_eq!(hook.calls(), 4, "{before}{value}");
-        assert_eq!(returned, [1, 2], "{before}{value}");
-        assert_eq!(values(&db), [(1, 10), (2, 99)], "{before}{value}");
+        assert_eq!(src, [10, 99], "{case}");
         drop(hook);
     }
 }

@@ -3607,6 +3607,20 @@ pub(crate) fn dml_table_opened() {
 }
 
 thread_local! {
+    static INSERT_AUTOCOMMIT_HOOK: HookSlot = RefCell::new(None);
+}
+
+/// Run once on this thread when its next autocommit INSERT has written
+/// its rows and is about to commit them
+pub fn before_insert_autocommit(hook: impl FnOnce() + 'static) {
+    INSERT_AUTOCOMMIT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn insert_autocommitting() {
+    run_hook(&INSERT_AUTOCOMMIT_HOOK);
+}
+
+thread_local! {
     static PK_HOT_FETCHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 

@@ -1,0 +1,133 @@
+// Copyright 2026 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! An autocommit upsert whose commit meets a key another transaction
+//! committed first, in a process where no function has been registered:
+//! DO UPDATE and ON DUPLICATE KEY UPDATE run once more, DO NOTHING returns
+//! the commit's error. Whether a function was registered is the process's,
+//! so no test of this target registers one; the competing commit lands
+//! through a failpoint instead
+
+#![cfg(feature = "test-failpoints")]
+
+use stoolap::core::{Error, Result};
+use stoolap::functions::global_registry;
+use stoolap::test_failpoints::before_insert_autocommit;
+use stoolap::Database;
+
+/// Opens `name` with `t` and `src`, and a transaction holding row 1 of
+/// `t` and a new value of `src` row 2, committed once the next autocommit
+/// INSERT of this thread has written its rows
+fn racing(name: &str) -> Database {
+    assert!(
+        !global_registry().has_registered_functions(),
+        "no test of this target registers a function"
+    );
+    let db = Database::open(&format!("memory://{name}")).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
+        (),
+    )
+    .unwrap();
+    db.execute("CREATE TABLE src (id INTEGER PRIMARY KEY, v INTEGER)", ())
+        .unwrap();
+    db.execute("INSERT INTO src VALUES (1, 10), (2, 20)", ())
+        .unwrap();
+    let mut competing = db.begin().unwrap();
+    competing
+        .execute("INSERT INTO t VALUES (1, 7, 50)", ())
+        .unwrap();
+    competing
+        .execute("UPDATE src SET v = 99 WHERE id = 2", ())
+        .unwrap();
+    before_insert_autocommit(move || competing.commit().unwrap());
+    db
+}
+
+fn ids(db: &Database, sql: &str) -> Result<Vec<i64>> {
+    db.query(sql, ())?
+        .map(|row| row.and_then(|row| row.get::<i64>(0)))
+        .collect()
+}
+
+fn values(db: &Database) -> Vec<(i64, i64)> {
+    db.query("SELECT id, v FROM t ORDER BY id", ())
+        .unwrap()
+        .map(|row| {
+            let row = row.unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        })
+        .collect()
+}
+
+/// The run again reads its source as the refusing commit left it: row 1
+/// takes the competing row's key, row 2 the value committed beside it.
+/// Each source, each way of writing the upsert, and after another
+/// statement of the same call
+#[test]
+fn an_upsert_refused_at_commit_runs_again_over_the_committed_key() {
+    let sources = [
+        "VALUES (1, 101, 10), (2, 102, 99)",
+        "SELECT id, id + 100, v FROM src",
+        "SELECT id, id + 100, (SELECT s.v FROM src s WHERE s.id = src.id) FROM src",
+    ];
+    let actions = [
+        "ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        "ON DUPLICATE KEY UPDATE v = EXCLUDED.v",
+    ];
+    let cases = ["", "SELECT 1; "].into_iter().flat_map(|before| {
+        sources
+            .into_iter()
+            .flat_map(move |source| actions.map(move |action| (before, source, action)))
+    });
+    for (at, (before, source, action)) in cases.enumerate() {
+        let db = racing(&format!(
+            "an_upsert_refused_at_commit_runs_again_over_the_committed_key_{at}"
+        ));
+        let case = format!("{before}{source} {action}");
+        let returned = ids(
+            &db,
+            &format!("{before}INSERT INTO t {source} {action} RETURNING id"),
+        );
+        assert_eq!(returned.unwrap(), [1, 2], "{case}");
+        assert_eq!(values(&db), [(1, 10), (2, 99)], "{case}");
+        // Row 1 is the competing row, updated: its key, not the statement's
+        let key = db.query_one::<i64, _>("SELECT u FROM t WHERE id = 1", ());
+        assert_eq!(key.unwrap(), 7, "{case}");
+    }
+}
+
+#[test]
+fn do_nothing_refused_at_commit_returns_the_commit_error() {
+    for (at, source) in [
+        "VALUES (1, 101, 10), (2, 102, 20)",
+        "SELECT id, id + 100, v FROM src",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let db = racing(&format!(
+            "do_nothing_refused_at_commit_returns_the_commit_error_{at}"
+        ));
+        let returned = ids(
+            &db,
+            &format!("INSERT INTO t {source} ON CONFLICT (id) DO NOTHING RETURNING id"),
+        );
+        assert!(
+            matches!(returned, Err(Error::PrimaryKeyConstraint { row_id: 1 })),
+            "{source}: {returned:?}"
+        );
+        assert_eq!(values(&db), [(1, 50)], "{source}");
+    }
+}
