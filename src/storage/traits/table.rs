@@ -660,6 +660,13 @@ pub trait Table: Send + Sync + AsTable {
         self.collect_hot_row_ids_into(dest);
     }
 
+    /// Adds the ids of the hot rows a version this handle's reader sees
+    /// decides, a delete included: under a snapshot, none committed since
+    /// it began. By default the rows [`Self::collect_hot_row_ids_into`] adds
+    fn collect_seen_row_ids_into(&self, dest: &mut crate::common::KeySet<i64>) {
+        self.collect_hot_row_ids_into(dest);
+    }
+
     /// Check whether a row ID exists, propagating failures from cold identity reads.
     fn has_row_id(&self, _row_id: i64) -> Result<bool> {
         Ok(false)
