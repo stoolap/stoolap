@@ -543,6 +543,18 @@ pub trait Table: Send + Sync + AsTable {
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
     ) -> Result<i32>;
 
+    /// Like `update_by_row_ids`, with a deadline. The default checks it
+    /// before calling the implementation's untimed method.
+    fn update_by_row_ids_with_deadline(
+        &mut self,
+        row_ids: &[i64],
+        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        deadline: Deadline,
+    ) -> Result<i32> {
+        deadline.check()?;
+        self.update_by_row_ids(row_ids, setter)
+    }
+
     /// Runs the setter on the rows `update` sets, except the ids in `skip`,
     /// and adds what it set to `plan` without writing it
     fn plan_update(
@@ -566,6 +578,19 @@ pub trait Table: Send + Sync + AsTable {
         _plan: &mut PlannedUpdate,
     ) -> Result<()> {
         Err(Error::NotSupported("plan_update_by_row_ids".to_string()))
+    }
+
+    /// Like `plan_update_by_row_ids`, with a deadline. The default checks it
+    /// before calling the implementation's untimed method.
+    fn plan_update_by_row_ids_with_deadline(
+        &mut self,
+        row_ids: &[i64],
+        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        plan: &mut PlannedUpdate,
+        deadline: Deadline,
+    ) -> Result<()> {
+        deadline.check()?;
+        self.plan_update_by_row_ids(row_ids, setter, plan)
     }
 
     /// Validates and coerces a row an UPDATE set, as an insert stores it

@@ -3311,6 +3311,7 @@ impl MVCCTable {
         row_ids: &[i64],
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
         plan: &mut PlannedUpdate,
+        deadline: Deadline,
     ) -> Result<()> {
         let schema = &self.cached_schema;
         let start = plan.hot.len();
@@ -3335,7 +3336,7 @@ impl MVCCTable {
             let batch_rows = self.version_store.get_visible_versions_for_update(
                 &remaining_row_ids,
                 self.txn_id,
-                Deadline::NONE,
+                deadline,
             )?;
             self.check_read()?;
             let stored = plan.hot.len();
@@ -4004,9 +4005,18 @@ impl Table for MVCCTable {
         row_ids: &[i64],
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
     ) -> Result<i32> {
+        self.update_by_row_ids_with_deadline(row_ids, setter, Deadline::NONE)
+    }
+
+    fn update_by_row_ids_with_deadline(
+        &mut self,
+        row_ids: &[i64],
+        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        deadline: Deadline,
+    ) -> Result<i32> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let mut plan = PlannedUpdate::default();
-        self.plan_rows_by_id(row_ids, setter, &mut plan)?;
+        self.plan_rows_by_id(row_ids, setter, &mut plan, deadline)?;
         self.publish(&mut plan)
     }
 
@@ -4029,8 +4039,18 @@ impl Table for MVCCTable {
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
         plan: &mut PlannedUpdate,
     ) -> Result<()> {
+        self.plan_update_by_row_ids_with_deadline(row_ids, setter, plan, Deadline::NONE)
+    }
+
+    fn plan_update_by_row_ids_with_deadline(
+        &mut self,
+        row_ids: &[i64],
+        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        plan: &mut PlannedUpdate,
+        deadline: Deadline,
+    ) -> Result<()> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
-        self.plan_rows_by_id(row_ids, setter, plan)
+        self.plan_rows_by_id(row_ids, setter, plan, deadline)
     }
 
     fn validate_row(&self, row: &mut Row) -> Result<()> {

@@ -3769,8 +3769,12 @@ impl SegmentedTable {
         let planned = if prepared.hot_ids.is_empty() {
             Ok(())
         } else {
-            self.hot
-                .plan_update_by_row_ids(&prepared.hot_ids, setter, &mut plan)
+            self.hot.plan_update_by_row_ids_with_deadline(
+                &prepared.hot_ids,
+                setter,
+                &mut plan,
+                deadline,
+            )
         };
         Self::publish_prepared(&mut self.hot, &self.segment_mgr, txn_id, plan, planned)
     }
@@ -6624,11 +6628,20 @@ impl Table for SegmentedTable {
         row_ids: &[i64],
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
     ) -> Result<i32> {
+        self.update_by_row_ids_with_deadline(row_ids, setter, Deadline::NONE)
+    }
+
+    fn update_by_row_ids_with_deadline(
+        &mut self,
+        row_ids: &[i64],
+        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        deadline: Deadline,
+    ) -> Result<i32> {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
-        self.update_admitted_by_row_ids(row_ids, setter, Deadline::NONE)
+        self.update_admitted_by_row_ids(row_ids, setter, deadline)
     }
 
     fn delete_by_row_ids(&mut self, row_ids: &[i64]) -> Result<i32> {

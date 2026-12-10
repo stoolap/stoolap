@@ -37,7 +37,7 @@ use smallvec::SmallVec;
 
 use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::{I64Map, I64Set};
-use crate::core::{Error, ForeignKeyAction, ForeignKeyConstraint, Result, Schema, Value};
+use crate::core::{Error, ForeignKeyAction, ForeignKeyConstraint, Result, Row, Schema, Value};
 use crate::storage::expression::{Expression as StorageExpression, InListExpr, OrExpr};
 use crate::storage::mvcc::engine::MVCCEngine;
 use crate::storage::mvcc::version_store::LayoutToken;
@@ -704,7 +704,7 @@ impl Reached {
                 columns.contains(&c)
             });
         let mut vm = super::expression::ExprVM::new();
-        child.update_by_row_ids(&ids, &mut |id, mut row| {
+        let mut setter = |id, mut row: Row| {
             deadline.charge(DeadlineSite::ForeignKey, 1)?;
             let from = rows.partition_point(|r| r.0 < id);
             let mut changed = false;
@@ -722,7 +722,8 @@ impl Reached {
                 }
             }
             Ok((row, changed))
-        })?;
+        };
+        child.update_by_row_ids_with_deadline(&ids, &mut setter, deadline)?;
         Ok(())
     }
 }
@@ -1565,7 +1566,7 @@ fn write_changed(
         let mut vm = super::expression::ExprVM::new();
         let mut moves = Vec::new();
         let mut apply: Vec<(usize, &Taken)> = Vec::new();
-        child.update_by_row_ids(&ids, &mut |id, mut row| {
+        let mut setter = |id, mut row: Row| {
             deadline.charge(DeadlineSite::ForeignKey, 1)?;
             apply.clear();
             for column in &of_table {
@@ -1602,7 +1603,8 @@ fn write_changed(
                 }
                 None => Ok((row, true)),
             }
-        })?;
+        };
+        child.update_by_row_ids_with_deadline(&ids, &mut setter, deadline)?;
         super::dml::move_rows(&mut *child, moves)?;
     }
     Ok(())
