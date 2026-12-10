@@ -5795,8 +5795,14 @@ impl SegmentedTable {
             ..ColdDeletes::default()
         };
         let held = self.cold_rounds(mgr, &mut |snap, cut, round, settled| {
-            // Read before the round looks at the hot store; see claim_prepared
-            prep.quiet = self.hot.publish_epoch_if_quiet();
+            // Read before the round looks at the hot store; see claim_prepared.
+            // A snapshot keeps a row whose hot version it does not see, one
+            // published before this epoch: the claim asks each row
+            prep.quiet = self
+                .snapshot
+                .is_none()
+                .then(|| self.hot.publish_epoch_if_quiet())
+                .flatten();
             if let Some(hot_ids) = &mut prep.hot_ids {
                 hot_ids.clear();
             }
@@ -12305,10 +12311,10 @@ mod tests {
         fn name(&self) -> &str {
             "test"
         }
-        // No commit publishes to the mock but the one that left `unseen`,
-        // which a write checks row by row
+        // Quiet at one epoch: the commit that left `unseen` published
+        // before any read of the mock
         fn publish_epoch_if_quiet(&self) -> Option<u64> {
-            self.unseen.is_empty().then_some(0)
+            Some(0)
         }
         fn validate_row(&self, _: &mut Row) -> Result<()> {
             Ok(())
@@ -12842,8 +12848,11 @@ mod tests {
         };
         let updated = table.update(ScanAccess::Seq, Some(&filter), &mut setter, Deadline::NONE);
         assert!(conflict(updated.clone()), "update: {updated:?}");
+        // The hot store quiet at the same epoch all along says nothing of
+        // what the snapshot sees: the claim still asks the row
         let deleted = table.delete(ScanAccess::Seq, Some(&filter), Deadline::NONE);
-        assert!(conflict(deleted), "delete");
+        assert!(conflict(deleted.clone()), "delete: {deleted:?}");
+        assert!(!mgr.is_pending_tombstone(table.pending(), 2));
         assert!(mgr.row_exists(2).unwrap());
         assert!(!mgr.is_tombstoned(2));
         assert!(matches!(
