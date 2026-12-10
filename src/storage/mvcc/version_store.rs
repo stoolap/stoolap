@@ -4965,7 +4965,8 @@ impl VersionStore {
             return Ok(());
         };
         let checker = reader.over(&**checker);
-        let versions = self.versions.read();
+        // The root only under the lock: the set grows with it let go
+        let versions = self.snapshot_versions();
         let mut unpaid = 0usize;
         for (&row_id, chain) in versions.iter() {
             let meter = (deadline, &mut unpaid);
@@ -12002,6 +12003,38 @@ mod tests {
         store.collect_seen_row_ids_into(Reader::from(5), &mut dest);
         assert_eq!(dest.capacity(), capacity, "seen ids");
         assert_eq!(dest.len(), 10_000);
+    }
+
+    /// The ids a reader sees are gathered from the version root, read
+    /// under the lock and walked with it let go: a writer of the same
+    /// store goes on while the set fills, and its version is not gathered
+    #[test]
+    fn gathering_seen_ids_holds_no_lock_a_writer_waits_on() {
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "t".to_string(),
+            test_schema(),
+            Arc::new(TestVisibilityChecker::new()) as Arc<dyn VisibilityChecker>,
+        ));
+        for row_id in 1..=1_000 {
+            store.add_version(
+                row_id,
+                RowVersion::new(1, Row::from(vec![Value::from(row_id)])),
+            );
+        }
+        let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (writer, done) = (Arc::clone(&store), Arc::clone(&wrote));
+        crate::test_failpoints::after_version_root(move || {
+            assert!(writer.versions.try_write().is_some(), "lock held");
+            writer.add_version(5_000, RowVersion::new(1, Row::from(vec![Value::from(0)])));
+            done.store(true, Ordering::SeqCst);
+        });
+        let mut dest = crate::common::KeySet::<i64>::default();
+        store
+            .insert_seen_row_ids(Reader::from(5), &mut dest, Deadline::NONE)
+            .unwrap();
+        assert!(wrote.load(Ordering::SeqCst), "no writer went on");
+        assert_eq!(dest.len(), 1_000);
+        assert!(!dest.contains(&5_000));
     }
 
     #[test]
