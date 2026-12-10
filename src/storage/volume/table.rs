@@ -7244,6 +7244,10 @@ impl Table for SegmentedTable {
         self.hot.collect_committed_row_ids_into(dest);
     }
 
+    fn collect_seen_row_ids_into(&self, dest: &mut KeySet<i64>) {
+        self.hot.collect_seen_row_ids_into(dest);
+    }
+
     // =========================================================================
     // Row count
     // =========================================================================

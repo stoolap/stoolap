@@ -201,6 +201,7 @@ For SNAPSHOT isolation, Stoolap implements write-write conflict detection to pre
 - When rows are modified, write timestamps are tracked
 - At commit time, if any row being written has a write timestamp greater than the transaction's begin timestamp, a conflict is detected
 - The commit fails with `write conflict: row 1 of table 'accounts' was modified by another transaction`
+- An UPDATE or DELETE whose WHERE matches, as the snapshot sees it, a row already written to a volume on disk that another transaction changed after it began may fail at that statement instead, with the same retryable `write_conflict`; it does not report 0 rows
 
 This ensures that concurrent transactions cannot overwrite each other's changes without detection.
 
