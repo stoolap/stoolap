@@ -12305,9 +12305,27 @@ mod tests {
         fn name(&self) -> &str {
             "test"
         }
-        // No commit ever publishes to the mock
+        // No commit publishes to the mock but the one that left `unseen`,
+        // which a write checks row by row
         fn publish_epoch_if_quiet(&self) -> Option<u64> {
-            Some(0)
+            self.unseen.is_empty().then_some(0)
+        }
+        fn validate_row(&self, _: &mut Row) -> Result<()> {
+            Ok(())
+        }
+        fn plan_update(
+            &mut self,
+            _: ScanAccess<'_>,
+            _: Option<&dyn Expression>,
+            _: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+            _: Option<&KeyMap<i64, u64>>,
+            _: &mut PlannedUpdate,
+            _: Deadline,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn has_row_id(&self, row_id: i64) -> Result<bool> {
+            Ok(self.unseen.contains(&row_id))
         }
         fn schema(&self) -> &Schema {
             &self.schema
@@ -12789,7 +12807,7 @@ mod tests {
     /// A hot store that cannot gather the ids a snapshot sees leaves each
     /// sealed row asked by `has_visible_row`, even where a walk would
     /// gather: a hot version the snapshot does not see keeps the sealed
-    /// row a candidate, as the walk asking row by row keeps it
+    /// row a candidate, and the claim refuses it as a write conflict
     #[test]
     fn a_snapshot_write_over_a_hot_store_without_seen_ids_asks_each_row() {
         use crate::core::Operator;
@@ -12807,14 +12825,31 @@ mod tests {
         hot.hint = 1;
         let mut table =
             SegmentedTable::with_snapshot(Box::new(hot), Arc::clone(&mgr), CommitCut::every());
+        let mut filter = ComparisonExpr::new("value", Operator::Eq, Value::Float(20.0));
+        filter.prepare_for_schema(table.schema());
+        let conflict = |result: Result<i32>| {
+            matches!(
+                result,
+                Err(crate::core::Error::WriteConflict {
+                    row_id: Some(2),
+                    ..
+                })
+            )
+        };
+        let mut setter = |id: i64, _: Row| {
+            let row = vec![Value::Integer(id), Value::Float(99.0)];
+            Ok((Row::from_values(row), true))
+        };
+        let updated = table.update(ScanAccess::Seq, Some(&filter), &mut setter, Deadline::NONE);
+        assert!(conflict(updated.clone()), "update: {updated:?}");
+        let deleted = table.delete(ScanAccess::Seq, Some(&filter), Deadline::NONE);
+        assert!(conflict(deleted), "delete");
+        assert!(mgr.row_exists(2).unwrap());
+        assert!(!mgr.is_tombstoned(2));
         assert!(matches!(
             table.hot_decides(3, Deadline::NONE).unwrap(),
             HotDecides::ByRow(_)
         ));
-        let mut filter = ComparisonExpr::new("value", Operator::Eq, Value::Float(20.0));
-        filter.prepare_for_schema(table.schema());
-        let deleted = table.delete(ScanAccess::Seq, Some(&filter), Deadline::NONE);
-        assert_eq!(deleted.unwrap(), 1);
     }
 
     /// A volume whose producer ordered the rows itself is looked up by row

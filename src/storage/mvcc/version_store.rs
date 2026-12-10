@@ -1159,25 +1159,31 @@ fn sum_heads_charged<const LEAD: u8>(
     Ok(sum)
 }
 
-/// Whether any version of `chain` is visible to `txn_id` through `checker`
-fn chain_seen<C: VisibilityChecker + ?Sized>(
-    checker: &ReaderChecker<'_, '_, C>,
-    txn_id: i64,
-    chain: &VersionChainEntry,
-) -> bool {
-    let mut current = Some(chain);
-    while let Some(node) = current {
-        if checker.is_visible(node.version.txn_id, txn_id) {
-            return true;
-        }
-        current = node.prev.as_deref();
-    }
-    false
-}
-
 /// The deadline a timed chain walk charges, and the older versions it has
 /// passed since its last charge
 type Meter<'u> = (Deadline, &'u mut usize);
+
+/// Whether any version of `chain` is visible to `txn_id` through `checker`.
+/// `TIMED` charges `meter` each version it passes
+#[inline(always)]
+fn chain_seen<C: VisibilityChecker + ?Sized, const TIMED: bool>(
+    checker: &ReaderChecker<'_, '_, C>,
+    txn_id: i64,
+    chain: &VersionChainEntry,
+    (deadline, unpaid): Meter<'_>,
+) -> crate::core::Result<bool> {
+    let mut current = Some(chain);
+    while let Some(node) = current {
+        if TIMED {
+            deadline.charge_one(DeadlineSite::StorageRead, unpaid)?;
+        }
+        if checker.is_visible(node.version.txn_id, txn_id) {
+            return Ok(true);
+        }
+        current = node.prev.as_deref();
+    }
+    Ok(false)
+}
 
 /// The row of `chain` that `txn_id` sees through `checker`, unless a
 /// deletion it sees hides it. `last` is the last head transaction asked
@@ -4925,7 +4931,9 @@ impl VersionStore {
             return false;
         };
         let reader = reader();
-        chain_seen(&reader.over(&**checker), reader.txn_id, chain)
+        let meter = (Deadline::NONE, &mut 0);
+        let seen = chain_seen::<_, false>(&reader.over(&**checker), reader.txn_id, chain, meter);
+        matches!(seen, Ok(true))
     }
 
     /// Adds the row ids whose chain holds a version `reader` sees, a delete
@@ -4960,14 +4968,9 @@ impl VersionStore {
         let versions = self.versions.read();
         let mut unpaid = 0usize;
         for (&row_id, chain) in versions.iter() {
-            let mut current = Some(chain);
-            while let Some(node) = current {
-                deadline.charge_one(DeadlineSite::StorageRead, &mut unpaid)?;
-                if checker.is_visible(node.version.txn_id, reader.txn_id) {
-                    dest.insert(row_id);
-                    break;
-                }
-                current = node.prev.as_deref();
+            let meter = (deadline, &mut unpaid);
+            if chain_seen::<_, true>(&checker, reader.txn_id, chain, meter)? {
+                dest.insert(row_id);
             }
         }
         Ok(())
@@ -4985,8 +4988,13 @@ impl VersionStore {
         };
         let checker = reader.over(&**checker);
         let versions = self.versions.read();
+        let mut unpaid = 0usize;
         for (&row_id, chain) in versions.iter() {
-            if chain_seen(&checker, reader.txn_id, chain) {
+            let meter = (Deadline::NONE, &mut unpaid);
+            if matches!(
+                chain_seen::<_, false>(&checker, reader.txn_id, chain, meter),
+                Ok(true)
+            ) {
                 seen.push(row_id);
             }
         }
