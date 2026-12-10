@@ -20,7 +20,8 @@ use std::fs;
 use std::path::Path;
 
 /// Top-level test files that are binaries of their own without setting the
-/// global allocator: a feature of their own, or a long stress run
+/// global allocator: a feature of their own, a long stress run, or a
+/// process where no function is ever registered
 const OWN_BINARIES: &[&str] = &[
     "concurrency_history_test.rs",
     "crash_soak_test.rs",
@@ -28,6 +29,7 @@ const OWN_BINARIES: &[&str] = &[
     "heap_profile_test.rs",
     "layout_test.rs",
     "metamorphic_test.rs",
+    "upsert_commit_rerun_test.rs",
 ];
 
 fn tests_dir() -> std::path::PathBuf {

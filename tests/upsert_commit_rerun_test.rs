@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! An autocommit upsert whose commit meets a key another transaction
-//! committed first, in a process where no function has been registered:
-//! DO UPDATE and ON DUPLICATE KEY UPDATE run once more, DO NOTHING returns
-//! the commit's error. Whether a function was registered is the process's,
-//! so no test of this target registers one; the competing commit lands
-//! through a failpoint instead
+//! An autocommit upsert whose commit meets a key committed first, with no
+//! function registered: DO UPDATE and ON DUPLICATE KEY UPDATE run once
+//! more, DO NOTHING returns the commit's error. Registration is the
+//! process's, so no test here registers one; a failpoint lands the
+//! competing commit
 
 #![cfg(feature = "test-failpoints")]
 
