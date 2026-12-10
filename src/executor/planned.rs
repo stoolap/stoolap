@@ -60,21 +60,6 @@ impl Executor {
         ctx: Option<&ExecutionContext>,
         run: impl FnOnce(&PreparedSelect) -> R,
     ) -> Option<R> {
-        self.with_planned_or_error(stmt, compiled, classification, (ctx, false), run, &mut None)
-    }
-
-    /// [`Self::with_planned`], keeping in `error` the error planning gives
-    /// a statement that names what its table does not have; `spelled` when
-    /// `stmt` has passed its entry's rowid spelling
-    pub(crate) fn with_planned_or_error<R>(
-        &self,
-        stmt: &SelectStatement,
-        compiled: &RwLock<CompiledExecution>,
-        classification: Option<&OnceLock<Arc<QueryClassification>>>,
-        (ctx, spelled): (Option<&ExecutionContext>, bool),
-        run: impl FnOnce(&PreparedSelect) -> R,
-        error: &mut Option<Error>,
-    ) -> Option<R> {
         let epoch = self.engine.schema_epoch();
         let held = match &*compiled.read() {
             // A context of other CTEs than it was planned in may hide its
@@ -104,17 +89,48 @@ impl Executor {
             crate::test_failpoints::compiled_epoch_checked();
             return Some(run(&p));
         }
-        let planned = match self.plan_into(stmt, compiled, classification, (ctx?, spelled), epoch) {
-            Ok(planned) => planned?,
-            Err(e) => {
-                *error = Some(e);
-                return None;
-            }
-        };
+        let planned = self
+            .plan_into(stmt, compiled, classification, (ctx?, false), epoch)
+            .ok()??;
         // The run that plans reads through its view; a count or bound the
         // table keeps answers the runs after it
         planned.key_read()?;
         Some(run(&planned))
+    }
+
+    /// Plan a stored-table SELECT for the runner after rowid spelling.
+    pub(crate) fn plan_for_select_run(
+        &self,
+        stmt: &SelectStatement,
+        slot: &RwLock<CompiledExecution>,
+        classification: Option<&OnceLock<Arc<QueryClassification>>>,
+        ctx: &ExecutionContext,
+    ) -> Result<bool> {
+        let Some(Expression::TableSource(source)) = stmt.table_expr.as_deref() else {
+            return Ok(false);
+        };
+        let epoch = self.engine.schema_epoch();
+        match &*slot.read() {
+            CompiledExecution::NotOptimizable(validity) if validity.holds(&*self.engine, epoch) => {
+                return Ok(false)
+            }
+            CompiledExecution::Unknown
+            | CompiledExecution::NotOptimizable(_)
+            | CompiledExecution::PreparedSelect(_) => {}
+            _ => return Ok(false),
+        }
+        let Some(plan) = self.plan_into(stmt, slot, classification, (ctx, true), epoch)? else {
+            return Ok(false);
+        };
+        if !plan
+            .validity
+            .holds(&*self.engine, self.engine.schema_epoch())
+        {
+            return Err(Error::SchemaChanged {
+                table: source.name.value_lower.to_string(),
+            });
+        }
+        Ok(true)
     }
 
     /// The plan of `stmt`, kept in `compiled`; a name no table or view has,

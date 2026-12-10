@@ -399,6 +399,53 @@ fn a_prepared_select_compiled_across_a_drop_column_reads_its_column() {
     assert_eq!(a, [100]);
 }
 
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_select_overtaken_twice_by_column_ddl_returns_schema_changed() {
+    use stoolap::test_failpoints::after_compile_schema_read;
+
+    let db = Database::open("memory://compiled_positions_select_replan").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)",
+        "CREATE INDEX t_a ON t (a)",
+        "INSERT INTO t VALUES (2, 'b'), (1, 'a')",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let plan = db.cached_plan("SELECT id, a FROM t ORDER BY id").unwrap();
+    let other = db.clone();
+    let changes = Rc::new(Cell::new(0));
+    let fired = Rc::clone(&changes);
+    after_compile_schema_read(move || {
+        other
+            .execute("ALTER TABLE t ADD COLUMN c1 INTEGER", ())
+            .unwrap();
+        fired.set(1);
+        after_compile_schema_read(move || {
+            other
+                .execute("ALTER TABLE t ADD COLUMN c2 INTEGER", ())
+                .unwrap();
+            fired.set(2);
+        });
+    });
+    let result = db.query_plan(&plan, ()).map(|rows| rows.count());
+    assert_eq!(changes.get(), 2);
+    assert!(
+        matches!(&result, Err(Error::SchemaChanged { table }) if table == "t"),
+        "{result:?}"
+    );
+
+    let rows = db.query_plan(&plan, ()).unwrap();
+    assert_eq!(rows.columns(), ["id", "a"]);
+    let rows: Vec<(i64, String)> = rows
+        .map(|row| {
+            let row = row.unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        })
+        .collect();
+    assert_eq!(rows, [(1, "a".to_string()), (2, "b".to_string())]);
+}
+
 /// Two handles of one transaction, opened on either side of a column
 /// change: the older one may not write rows the newer one reads as its own
 #[test]
