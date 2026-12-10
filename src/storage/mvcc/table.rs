@@ -4129,8 +4129,14 @@ impl Table for MVCCTable {
         (self.version_store).collect_seen_row_ids_into(NEWEST_COMMITTED, dest);
     }
 
-    fn collect_seen_row_ids_into(&self, dest: &mut crate::common::KeySet<i64>) {
-        (self.version_store).collect_seen_row_ids_into(self.reader(), dest);
+    fn collect_seen_row_ids_into(
+        &self,
+        dest: &mut crate::common::KeySet<i64>,
+        deadline: Deadline,
+    ) -> Result<bool> {
+        let store = &self.version_store;
+        store.insert_seen_row_ids(self.reader(), dest, deadline)?;
+        Ok(true)
     }
 
     fn has_row_id(&self, row_id: i64) -> Result<bool> {

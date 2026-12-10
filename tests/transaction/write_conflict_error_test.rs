@@ -254,6 +254,92 @@ fn a_sealed_row_write_conflicts_until_a_new_snapshot_begins() {
     }
 }
 
+/// A snapshot asking whether it sees a sealed row's newer versions walks
+/// every version committed since it began; a statement with a deadline
+/// stops in that walk and keeps nothing, one without meets the conflict
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_snapshot_write_walking_a_long_history_of_a_sealed_row_stops_at_its_deadline() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{keep_deadlines, pass_deadline_at, FailpointGuard};
+    let _guard = FailpointGuard::new();
+    let mut wrong = Vec::new();
+    // No hot row beside row 3: the walk gathers the ids the snapshot
+    // sees; 100: it asks row by row. `id = 3` asks for the one row
+    for (hot_rows, statements) in [
+        (
+            0,
+            [
+                "UPDATE t SET v = 8 WHERE id = 3",
+                "UPDATE t SET v = 8 WHERE w = 3",
+                "DELETE FROM t WHERE w = 3",
+            ],
+        ),
+        (
+            100,
+            [
+                "DELETE FROM t WHERE id = 3",
+                "UPDATE t SET v = 8 WHERE w = 3",
+                "DELETE FROM t WHERE w = 3",
+            ],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+        let db = Database::open(&dsn).unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, w INTEGER)",
+            (),
+        )
+        .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 0, 1), (2, 0, 2), (3, 0, 3)", ())
+            .unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        for id in 100..100 + hot_rows {
+            db.execute("INSERT INTO t VALUES ($1, 0, 0)", (id,))
+                .unwrap();
+        }
+        let snapshot = db.clone();
+        snapshot
+            .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+            .unwrap();
+        let v: i64 = snapshot
+            .query_one("SELECT v FROM t WHERE id = 3", ())
+            .unwrap();
+        assert_eq!(v, 0);
+        // More versions than one charge's run, all kept for the snapshot
+        for v in 1..=6_000 {
+            db.execute("UPDATE t SET v = $1 WHERE id = 3", (v,))
+                .unwrap();
+        }
+
+        for sql in statements {
+            let what = format!("{sql}, hot rows: {hot_rows}");
+            snapshot
+                .execute("PRAGMA query_timeout = 3600000", ())
+                .unwrap();
+            pass_deadline_at(DeadlineSite::StorageRead);
+            let stopped = snapshot.execute(sql, ());
+            keep_deadlines();
+            if !matches!(stopped, Err(Error::QueryCancelled)) {
+                wrong.push(format!("{what} past its deadline gave {stopped:?}"));
+            }
+            snapshot.execute("PRAGMA query_timeout = 0", ()).unwrap();
+            let refused = snapshot.execute(sql, ()).expect_err(&what);
+            assert_conflict(refused, Some(3), None, &what);
+        }
+        assert_eq!(
+            snapshot
+                .execute("UPDATE t SET v = 5 WHERE id = 1", ())
+                .unwrap(),
+            1
+        );
+        snapshot.execute("COMMIT", ()).unwrap();
+        assert_eq!(rows(&db)[..3], [(1, 5), (2, 0), (3, 6_000)]);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 fn rows(db: &Database) -> Vec<(i64, i64)> {
     db.query("SELECT id, v FROM t ORDER BY id", ())
         .unwrap()

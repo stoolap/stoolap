@@ -4942,6 +4942,37 @@ impl VersionStore {
         }
     }
 
+    /// [`Self::collect_seen_row_ids_into`] inserting each id into `dest` as
+    /// it is met, `deadline` charged each version passed
+    pub fn insert_seen_row_ids(
+        &self,
+        reader: Reader<'_>,
+        dest: &mut crate::common::KeySet<i64>,
+        deadline: Deadline,
+    ) -> crate::core::Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(checker) = self.visibility_checker.as_ref() else {
+            return Ok(());
+        };
+        let checker = reader.over(&**checker);
+        let versions = self.versions.read();
+        let mut unpaid = 0usize;
+        for (&row_id, chain) in versions.iter() {
+            let mut current = Some(chain);
+            while let Some(node) = current {
+                deadline.charge_one(DeadlineSite::StorageRead, &mut unpaid)?;
+                if checker.is_visible(node.version.txn_id, reader.txn_id) {
+                    dest.insert(row_id);
+                    break;
+                }
+                current = node.prev.as_deref();
+            }
+        }
+        Ok(())
+    }
+
     /// The ids [`Self::collect_seen_row_ids_into`] adds, in a buffer that
     /// grows only by them, so the set it fills grows once
     fn seen_row_ids(&self, reader: Reader<'_>) -> Vec<i64> {
