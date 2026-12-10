@@ -1159,25 +1159,31 @@ fn sum_heads_charged<const LEAD: u8>(
     Ok(sum)
 }
 
-/// Whether any version of `chain` is visible to `txn_id` through `checker`
-fn chain_seen<C: VisibilityChecker + ?Sized>(
-    checker: &ReaderChecker<'_, '_, C>,
-    txn_id: i64,
-    chain: &VersionChainEntry,
-) -> bool {
-    let mut current = Some(chain);
-    while let Some(node) = current {
-        if checker.is_visible(node.version.txn_id, txn_id) {
-            return true;
-        }
-        current = node.prev.as_deref();
-    }
-    false
-}
-
 /// The deadline a timed chain walk charges, and the older versions it has
 /// passed since its last charge
 type Meter<'u> = (Deadline, &'u mut usize);
+
+/// Whether any version of `chain` is visible to `txn_id` through `checker`.
+/// `TIMED` charges `meter` each version it passes
+#[inline(always)]
+fn chain_seen<C: VisibilityChecker + ?Sized, const TIMED: bool>(
+    checker: &ReaderChecker<'_, '_, C>,
+    txn_id: i64,
+    chain: &VersionChainEntry,
+    (deadline, unpaid): Meter<'_>,
+) -> crate::core::Result<bool> {
+    let mut current = Some(chain);
+    while let Some(node) = current {
+        if TIMED {
+            deadline.charge_one(DeadlineSite::StorageRead, unpaid)?;
+        }
+        if checker.is_visible(node.version.txn_id, txn_id) {
+            return Ok(true);
+        }
+        current = node.prev.as_deref();
+    }
+    Ok(false)
+}
 
 /// The row of `chain` that `txn_id` sees through `checker`, unless a
 /// deletion it sees hides it. `last` is the last head transaction asked
@@ -4925,7 +4931,9 @@ impl VersionStore {
             return false;
         };
         let reader = reader();
-        chain_seen(&reader.over(&**checker), reader.txn_id, chain)
+        let meter = (Deadline::NONE, &mut 0);
+        let seen = chain_seen::<_, false>(&reader.over(&**checker), reader.txn_id, chain, meter);
+        matches!(seen, Ok(true))
     }
 
     /// Adds the row ids whose chain holds a version `reader` sees, a delete
@@ -4942,6 +4950,33 @@ impl VersionStore {
         }
     }
 
+    /// [`Self::collect_seen_row_ids_into`] inserting each id into `dest` as
+    /// it is met, `deadline` charged each version passed
+    pub fn insert_seen_row_ids(
+        &self,
+        reader: Reader<'_>,
+        dest: &mut crate::common::KeySet<i64>,
+        deadline: Deadline,
+    ) -> crate::core::Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(checker) = self.visibility_checker.as_ref() else {
+            return Ok(());
+        };
+        let checker = reader.over(&**checker);
+        // The root only under the lock: the set grows with it let go
+        let versions = self.snapshot_versions();
+        let mut unpaid = 0usize;
+        for (&row_id, chain) in versions.iter() {
+            let meter = (deadline, &mut unpaid);
+            if chain_seen::<_, true>(&checker, reader.txn_id, chain, meter)? {
+                dest.insert(row_id);
+            }
+        }
+        Ok(())
+    }
+
     /// The ids [`Self::collect_seen_row_ids_into`] adds, in a buffer that
     /// grows only by them, so the set it fills grows once
     fn seen_row_ids(&self, reader: Reader<'_>) -> Vec<i64> {
@@ -4954,8 +4989,13 @@ impl VersionStore {
         };
         let checker = reader.over(&**checker);
         let versions = self.versions.read();
+        let mut unpaid = 0usize;
         for (&row_id, chain) in versions.iter() {
-            if chain_seen(&checker, reader.txn_id, chain) {
+            let meter = (Deadline::NONE, &mut unpaid);
+            if matches!(
+                chain_seen::<_, false>(&checker, reader.txn_id, chain, meter),
+                Ok(true)
+            ) {
                 seen.push(row_id);
             }
         }
@@ -11963,6 +12003,38 @@ mod tests {
         store.collect_seen_row_ids_into(Reader::from(5), &mut dest);
         assert_eq!(dest.capacity(), capacity, "seen ids");
         assert_eq!(dest.len(), 10_000);
+    }
+
+    /// The ids a reader sees are gathered from the version root, read
+    /// under the lock and walked with it let go: a writer of the same
+    /// store goes on while the set fills, and its version is not gathered
+    #[test]
+    fn gathering_seen_ids_holds_no_lock_a_writer_waits_on() {
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "t".to_string(),
+            test_schema(),
+            Arc::new(TestVisibilityChecker::new()) as Arc<dyn VisibilityChecker>,
+        ));
+        for row_id in 1..=1_000 {
+            store.add_version(
+                row_id,
+                RowVersion::new(1, Row::from(vec![Value::from(row_id)])),
+            );
+        }
+        let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (writer, done) = (Arc::clone(&store), Arc::clone(&wrote));
+        crate::test_failpoints::after_version_root(move || {
+            assert!(writer.versions.try_write().is_some(), "lock held");
+            writer.add_version(5_000, RowVersion::new(1, Row::from(vec![Value::from(0)])));
+            done.store(true, Ordering::SeqCst);
+        });
+        let mut dest = crate::common::KeySet::<i64>::default();
+        store
+            .insert_seen_row_ids(Reader::from(5), &mut dest, Deadline::NONE)
+            .unwrap();
+        assert!(wrote.load(Ordering::SeqCst), "no writer went on");
+        assert_eq!(dest.len(), 1_000);
+        assert!(!dest.contains(&5_000));
     }
 
     #[test]

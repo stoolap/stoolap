@@ -2938,7 +2938,13 @@ impl Executor {
                     Candidates::Pruned => 0,
                     Candidates::Keyed(mut row_ids) => {
                         row_ids.sort_unstable();
-                        table.update_by_row_ids(&row_ids, &mut setter)?
+                        #[cfg(feature = "test-failpoints")]
+                        crate::test_failpoints::updating_by_row_ids();
+                        table.update_by_row_ids_with_deadline(
+                            &row_ids,
+                            &mut setter,
+                            ctx.deadline_of_call(),
+                        )?
                     }
                     Candidates::Scan(expr) | Candidates::Whole(expr) => {
                         // The access the plan decided, else the rule's answer now
@@ -4039,7 +4045,9 @@ impl Executor {
         // row_id i64::MIN means "unknown" (sentinel from UniqueConstraint error).
         // A row DO UPDATE ... WHERE left alone is not an updated row
         let updated = if row_id != i64::MIN {
-            table.update_by_row_ids(&[row_id], &mut setter)?
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::updating_by_row_ids();
+            table.update_by_row_ids_with_deadline(&[row_id], &mut setter, ctx.deadline_of_call())?
         } else {
             let plan = where_expr.as_deref().and_then(|e| table.index_plan(e));
             let access = plan.as_ref().map_or(ScanAccess::Seq, ScanAccess::Index);

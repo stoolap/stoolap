@@ -3607,6 +3607,19 @@ pub(crate) fn dml_table_opened() {
 }
 
 thread_local! {
+    static UPDATE_BY_ROW_IDS_HOOK: HookSlot = RefCell::new(None);
+}
+
+/// Run once on this thread after the executor has chosen the row IDs to update.
+pub fn before_update_by_row_ids(hook: impl FnOnce() + 'static) {
+    UPDATE_BY_ROW_IDS_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn updating_by_row_ids() {
+    run_hook(&UPDATE_BY_ROW_IDS_HOOK);
+}
+
+thread_local! {
     static INSERT_AUTOCOMMIT_HOOK: HookSlot = RefCell::new(None);
 }
 
@@ -5187,6 +5200,7 @@ pub fn reset_all() {
     ALTER_DDL_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_BOUND_HOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     JOIN_INNER_OPENED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    UPDATE_BY_ROW_IDS_HOOK.with(|slot| *slot.borrow_mut() = None);
     DROP_RECORDED_HOOK.with(|slot| *slot.borrow_mut() = None);
     DROP_HOT_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_CLAIM_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
@@ -5210,13 +5224,15 @@ const PASSED_AT: usize = 2;
 const PASSED_AFTER: usize = 64;
 const COUNTED_AT: usize = 128;
 
+#[derive(Clone, Copy)]
+enum DeadlineHere {
+    Check,
+    At(crate::executor::DeadlineSite),
+    After(crate::executor::DeadlineSite, usize),
+}
+
 thread_local! {
-    /// The calling thread's own deadline mode, read before the shared one:
-    /// None, the shared one; Some(None), passed at a check that reads the
-    /// clock alone; Some(Some((site, left))), passed at `site` after
-    /// `left` more charges there, and at every check after them
-    static DEADLINE_HERE: std::cell::Cell<Option<Option<(crate::executor::DeadlineSite, usize)>>> =
-        const { std::cell::Cell::new(None) };
+    static DEADLINE_HERE: std::cell::Cell<Option<DeadlineHere>> = const { std::cell::Cell::new(None) };
 }
 
 /// Every statement with a deadline finds it passed at its next check or
@@ -5228,13 +5244,18 @@ pub fn pass_deadlines() {
 /// A statement with a deadline on this thread alone finds it passed at a
 /// check that reads the clock; charges keep their beat and pass
 pub fn pass_deadline_checks_here() {
-    DEADLINE_HERE.with(|here| here.set(Some(None)));
+    DEADLINE_HERE.with(|here| here.set(Some(DeadlineHere::Check)));
+}
+
+/// On this thread alone, fail deadline charges at `site` and nowhere else.
+pub fn pass_deadline_at_here(site: crate::executor::DeadlineSite) {
+    DEADLINE_HERE.with(|here| here.set(Some(DeadlineHere::At(site))));
 }
 
 /// On this thread alone, the first `charges` charges at `site` pass; after
 /// them the deadline is passed at `site` and at every check
 pub fn pass_deadline_after_here(site: crate::executor::DeadlineSite, charges: usize) {
-    DEADLINE_HERE.with(|here| here.set(Some(Some((site, charges)))));
+    DEADLINE_HERE.with(|here| here.set(Some(DeadlineHere::After(site, charges))));
 }
 
 /// Every statement with a deadline finds it passed at its next charge at
@@ -5281,7 +5302,7 @@ pub fn keep_deadlines() {
 /// Whether a test passes some deadlines, so a charge reads them at once
 pub(crate) fn deadline_forced() -> bool {
     match DEADLINE_HERE.with(std::cell::Cell::get) {
-        Some(here) => here.is_some(),
+        Some(here) => !matches!(here, DeadlineHere::Check),
         None => DEADLINES_PASSED.load(std::sync::atomic::Ordering::Acquire) != 0,
     }
 }
@@ -5292,15 +5313,16 @@ pub(crate) fn deadline_passed_at(site: Option<crate::executor::DeadlineSite>) ->
     use std::sync::atomic::Ordering;
     if let Some(here) = DEADLINE_HERE.with(std::cell::Cell::get) {
         return match (here, site) {
-            (None, site) => site.is_none(),
-            (Some((_, left)), None) => left == 0,
-            (Some((at, left)), Some(site)) if at == site => {
+            (DeadlineHere::Check, site) => site.is_none(),
+            (DeadlineHere::At(at), site) => site == Some(at),
+            (DeadlineHere::After(_, left), None) => left == 0,
+            (DeadlineHere::After(at, left), Some(site)) if at == site => {
                 if left > 0 {
-                    DEADLINE_HERE.with(|here| here.set(Some(Some((at, left - 1)))));
+                    DEADLINE_HERE.with(|here| here.set(Some(DeadlineHere::After(at, left - 1))));
                 }
                 left == 0
             }
-            (Some(_), Some(_)) => false,
+            (DeadlineHere::After(..), Some(_)) => false,
         };
     }
     let at = |base: usize| site.map(|site| site as usize + base);

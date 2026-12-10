@@ -257,10 +257,11 @@ impl VolumeReach {
 }
 
 /// Which sealed rows of a walk the hot store decides: every hot id gathered
-/// once, or each row asked as the walk meets it
+/// once, or each row asked as the walk meets it, charging the statement's
+/// deadline the versions a snapshot's ask passes
 enum HotDecides {
     Gathered(KeySet<i64>),
-    ByRow,
+    ByRow(Deadline),
 }
 
 /// A walk naming fewer sealed rows than the hot rows over this asks each
@@ -2390,9 +2391,9 @@ impl SegmentedTable {
             HotDecides::Gathered(hot_skip) => {
                 self.shows_cold_row(cs, i, row_id, tombstones, hot_skip, cut)
             }
-            HotDecides::ByRow => {
+            HotDecides::ByRow(deadline) => {
                 self.cold_row_live(cs, i, row_id, tombstones, cut)
-                    && !self.hot_decides_row(row_id)?
+                    && !self.hot_decides_row(row_id, *deadline)?
                     && !self
                         .segment_mgr
                         .is_pending_tombstone(self.pending(), row_id)
@@ -2403,10 +2404,11 @@ impl SegmentedTable {
     /// Whether a hot version decides the sealed row `row_id` for a write
     /// through this handle. Under a snapshot only one it sees does, as for
     /// its reads: a row committed since it began stays sealed for it, so
-    /// the claim meets the change as a write conflict
-    fn hot_decides_row(&self, row_id: i64) -> Result<bool> {
+    /// the claim meets the change as a write conflict. `deadline` is
+    /// charged the versions that ask passes
+    fn hot_decides_row(&self, row_id: i64, deadline: Deadline) -> Result<bool> {
         if self.snapshot.is_some() {
-            return self.hot.has_visible_row(row_id, Deadline::NONE);
+            return self.hot.has_visible_row(row_id, deadline);
         }
         self.hot.has_decided_row(row_id)
     }
@@ -2461,8 +2463,10 @@ impl SegmentedTable {
             return Ok(None);
         };
         let walk = start_walk(plan)?;
-        if walk.is_none() && matches!(decides, HotDecides::ByRow) {
-            *decides = self.hot_decides(*left + (reached.range.1 - reached.range.0));
+        if walk.is_none()
+            && let HotDecides::ByRow(deadline) = *decides
+        {
+            *decides = self.hot_decides(*left + (reached.range.1 - reached.range.0), deadline)?;
         }
         Ok(walk)
     }
@@ -2470,23 +2474,29 @@ impl SegmentedTable {
     /// How a walk naming about `candidates` sealed rows learns which of them
     /// the hot store decides: each asked as a walk by ids asks it, when they
     /// are few beside the hot rows, else every hot id gathered once; under a
-    /// snapshot, as [`Self::hot_decides_row`] asks, those it sees
-    fn hot_decides(&self, candidates: usize) -> HotDecides {
+    /// snapshot, as [`Self::hot_decides_row`] asks, those it sees, or each
+    /// asked when the hot store cannot gather them
+    fn hot_decides(&self, candidates: usize, deadline: Deadline) -> Result<HotDecides> {
         if candidates.saturating_mul(HOT_BY_ROW_SHARE) < self.hot.row_count_hint() {
-            return HotDecides::ByRow;
+            return Ok(HotDecides::ByRow(deadline));
         }
-        #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::hot_ids_gathered_for_write();
         let mut hot_skip: KeySet<i64> =
             KeySet::with_capacity_and_hasher(10_000, Default::default());
         if self.snapshot.is_some() {
-            self.hot.collect_seen_row_ids_into(&mut hot_skip);
+            if !self
+                .hot
+                .collect_seen_row_ids_into(&mut hot_skip, deadline)?
+            {
+                return Ok(HotDecides::ByRow(deadline));
+            }
         } else {
             self.hot.collect_hot_row_ids_into(&mut hot_skip);
         }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::hot_ids_gathered_for_write();
         self.segment_mgr
             .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
-        HotDecides::Gathered(hot_skip)
+        Ok(HotDecides::Gathered(hot_skip))
     }
 
     /// One round of `get_active_row_ids` across seals: the ids this handle
@@ -3371,7 +3381,7 @@ impl SegmentedTable {
         let held = self.cold_rounds(mgr, &mut |snap, cut, round, settled| {
             prep.hot_ids.clear();
             if round > 0 {
-                self.revalidate_prepared(snap, cut, &mut prep)?;
+                self.revalidate_prepared(snap, cut, &mut prep, deadline)?;
             }
             match ids {
                 Some(ids) => {
@@ -3478,13 +3488,15 @@ impl SegmentedTable {
         snap: &super::manifest::StatementSnapshot,
         cut: &CommitCut,
         prep: &mut ColdPrepare,
+        deadline: Deadline,
     ) -> Result<()> {
         let ColdPrepare {
             changes, visited, ..
         } = prep;
         for change in changes.iter() {
             let read_from = visited.entry(change.row_id).or_insert(u64::MAX);
-            self.revalidate_row(snap, cut, change.row_id, &change.old_row, read_from)?;
+            let row = (change.row_id, &change.old_row);
+            self.revalidate_row(snap, cut, row, read_from, deadline)?;
         }
         Ok(())
     }
@@ -3495,11 +3507,11 @@ impl SegmentedTable {
         &self,
         snap: &super::manifest::StatementSnapshot,
         cut: &CommitCut,
-        row_id: i64,
-        old_row: &Row,
+        (row_id, old_row): (i64, &Row),
         read_from: &mut u64,
+        deadline: Deadline,
     ) -> Result<()> {
-        let Some((seg_id, cs, idx)) = self.find_segment_row_in(snap, cut, row_id)? else {
+        let Some((seg_id, cs, idx)) = self.find_segment_row_in(snap, cut, row_id, deadline)? else {
             return Err(Self::write_conflict(&self.segment_mgr, row_id));
         };
         if *read_from != seg_id {
@@ -3531,7 +3543,8 @@ impl SegmentedTable {
             if prep.visited.contains_key(&row_id) {
                 continue;
             }
-            let Some((seg_id, cs, idx)) = self.find_segment_row_in(snap, cut, row_id)? else {
+            let Some((seg_id, cs, idx)) = self.find_segment_row_in(snap, cut, row_id, deadline)?
+            else {
                 prep.hot_ids.push(row_id);
                 continue;
             };
@@ -3583,7 +3596,7 @@ impl SegmentedTable {
             return Ok(());
         }
         let mut left = reaches.iter().map(WalkVolume::candidates).sum();
-        let mut decides = self.hot_decides(left);
+        let mut decides = self.hot_decides(left, deadline)?;
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
         let leading = before_any_failure(where_expr, asks.comparisons);
         let texts = leading.as_deref().unwrap_or(asks.comparisons);
@@ -3729,17 +3742,13 @@ impl SegmentedTable {
         &mut self,
         row_ids: &[i64],
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        deadline: Deadline,
     ) -> Result<i32> {
         let txn_id = self.txn_id();
         // The cold rows named are read, set and checked outside the fence;
         // the ids no cold volume holds are the hot store's
-        let prepared = self.prepare_cold_updates(
-            &self.segment_mgr,
-            Some(row_ids),
-            None,
-            setter,
-            Deadline::NONE,
-        )?;
+        let prepared =
+            self.prepare_cold_updates(&self.segment_mgr, Some(row_ids), None, setter, deadline)?;
         let mut plan = PlannedUpdate {
             cold: prepared.changes,
             ..PlannedUpdate::default()
@@ -3760,8 +3769,12 @@ impl SegmentedTable {
         let planned = if prepared.hot_ids.is_empty() {
             Ok(())
         } else {
-            self.hot
-                .plan_update_by_row_ids(&prepared.hot_ids, setter, &mut plan)
+            self.hot.plan_update_by_row_ids_with_deadline(
+                &prepared.hot_ids,
+                setter,
+                &mut plan,
+                deadline,
+            )
         };
         Self::publish_prepared(&mut self.hot, &self.segment_mgr, txn_id, plan, planned)
     }
@@ -5711,14 +5724,16 @@ impl SegmentedTable {
     /// The snapshot is pre-verified warm (see segments_snapshot), so this
     /// statement-scoped lookup never reloads a volume after hot mutations.
     /// Compaction can remove live segments, but the snapshot pins their older
-    /// volumes for the statement's original view.
+    /// volumes for the statement's original view. `deadline` is charged the
+    /// versions a snapshot's hot ask passes.
     fn find_segment_row_in(
         &self,
         snap: &super::manifest::StatementSnapshot,
         cut: &CommitCut,
         row_id: i64,
+        deadline: Deadline,
     ) -> Result<Option<(u64, super::manifest::ColdSegment, usize)>> {
-        if self.hot_decides_row(row_id)? {
+        if self.hot_decides_row(row_id, deadline)? {
             return Ok(None);
         }
         // Tombstone view from the SAME snapshot; only the pending set is
@@ -5784,14 +5799,21 @@ impl SegmentedTable {
             ..ColdDeletes::default()
         };
         let held = self.cold_rounds(mgr, &mut |snap, cut, round, settled| {
-            // Read before the round looks at the hot store; see claim_prepared
-            prep.quiet = self.hot.publish_epoch_if_quiet();
+            // Read before the round looks at the hot store; see claim_prepared.
+            // A snapshot keeps a row whose hot version it does not see, one
+            // published before this epoch: the claim asks each row
+            prep.quiet = self
+                .snapshot
+                .is_none()
+                .then(|| self.hot.publish_epoch_if_quiet())
+                .flatten();
             if let Some(hot_ids) = &mut prep.hot_ids {
                 hot_ids.clear();
             }
             if round > 0 {
                 for d in prep.deletes.iter_mut() {
-                    self.revalidate_row(snap, cut, d.row_id, &d.old_row, &mut d.seg_id)?;
+                    let row = (d.row_id, &d.old_row);
+                    self.revalidate_row(snap, cut, row, &mut d.seg_id, deadline)?;
                 }
                 prep.prepared.extend(prep.deletes.iter().map(|d| d.row_id));
             }
@@ -5873,7 +5895,7 @@ impl SegmentedTable {
             if prep.prepared.contains(&row_id) {
                 return Ok(());
             }
-            match self.find_segment_row_in(snap, cut, row_id)? {
+            match self.find_segment_row_in(snap, cut, row_id, deadline)? {
                 Some((seg_id, cold, idx)) => {
                     let old_row = Self::cold_row_of(&mut None, &cold, idx)?;
                     prep.deletes.push(ColdDelete {
@@ -5898,7 +5920,7 @@ impl SegmentedTable {
                 if prep.prepared.contains(&row_id) {
                     continue;
                 }
-                match self.find_segment_row_in(snap, cut, row_id)? {
+                match self.find_segment_row_in(snap, cut, row_id, deadline)? {
                     Some((seg_id, cold, idx)) => {
                         segments.entry(seg_id).or_insert(cold);
                         located.push((seg_id, idx, row_id));
@@ -5949,7 +5971,7 @@ impl SegmentedTable {
             return Ok(());
         }
         let mut left = reaches.iter().map(WalkVolume::candidates).sum();
-        let mut decides = self.hot_decides(left);
+        let mut decides = self.hot_decides(left, deadline)?;
         let schema = self.hot.schema();
         // The columns the predicate reads; every row matches without one,
         // and an expression whose columns are unknown reads them all
@@ -6561,7 +6583,7 @@ impl Table for SegmentedTable {
             .filter(|_| keyed)
             .and_then(|e| crate::storage::mvcc::table::pk_equality_id(e, self.hot.schema()))
         {
-            return self.update_admitted_by_row_ids(&[pk], setter);
+            return self.update_admitted_by_row_ids(&[pk], setter, deadline);
         }
         let txn_id = self.txn_id();
         // A key, or a key IN list, ANDed with other conditions names the
@@ -6606,11 +6628,20 @@ impl Table for SegmentedTable {
         row_ids: &[i64],
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
     ) -> Result<i32> {
+        self.update_by_row_ids_with_deadline(row_ids, setter, Deadline::NONE)
+    }
+
+    fn update_by_row_ids_with_deadline(
+        &mut self,
+        row_ids: &[i64],
+        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        deadline: Deadline,
+    ) -> Result<i32> {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::statement_admitted();
-        self.update_admitted_by_row_ids(row_ids, setter)
+        self.update_admitted_by_row_ids(row_ids, setter, deadline)
     }
 
     fn delete_by_row_ids(&mut self, row_ids: &[i64]) -> Result<i32> {
@@ -7244,8 +7275,12 @@ impl Table for SegmentedTable {
         self.hot.collect_committed_row_ids_into(dest);
     }
 
-    fn collect_seen_row_ids_into(&self, dest: &mut KeySet<i64>) {
-        self.hot.collect_seen_row_ids_into(dest);
+    fn collect_seen_row_ids_into(
+        &self,
+        dest: &mut KeySet<i64>,
+        deadline: Deadline,
+    ) -> Result<bool> {
+        self.hot.collect_seen_row_ids_into(dest, deadline)
     }
 
     // =========================================================================
@@ -12269,11 +12304,19 @@ mod tests {
     struct MockHotTable {
         schema: Schema,
         rows: Vec<(i64, Row)>,
+        /// Ids with a hot version no reader sees
+        unseen: Vec<i64>,
+        hint: usize,
     }
 
     impl MockHotTable {
         fn new(schema: Schema, rows: Vec<(i64, Row)>) -> Self {
-            Self { schema, rows }
+            Self {
+                schema,
+                rows,
+                unseen: Vec::new(),
+                hint: usize::MAX,
+            }
         }
     }
 
@@ -12281,9 +12324,27 @@ mod tests {
         fn name(&self) -> &str {
             "test"
         }
-        // No commit ever publishes to the mock
+        // Quiet at one epoch: the commit that left `unseen` published
+        // before any read of the mock
         fn publish_epoch_if_quiet(&self) -> Option<u64> {
             Some(0)
+        }
+        fn validate_row(&self, _: &mut Row) -> Result<()> {
+            Ok(())
+        }
+        fn plan_update(
+            &mut self,
+            _: ScanAccess<'_>,
+            _: Option<&dyn Expression>,
+            _: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+            _: Option<&KeyMap<i64, u64>>,
+            _: &mut PlannedUpdate,
+            _: Deadline,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn has_row_id(&self, row_id: i64) -> Result<bool> {
+            Ok(self.unseen.contains(&row_id))
         }
         fn schema(&self) -> &Schema {
             &self.schema
@@ -12355,6 +12416,10 @@ mod tests {
             for (id, _) in &self.rows {
                 dest.insert(*id);
             }
+            dest.extend(self.unseen.iter().copied());
+        }
+        fn row_count_hint(&self) -> usize {
+            self.hint
         }
         fn has_visible_row(&self, row_id: i64, _: Deadline) -> Result<bool> {
             Ok(self.rows.iter().any(|(id, _)| *id == row_id))
@@ -12756,6 +12821,57 @@ mod tests {
         assert!(mgr.row_exists(1).unwrap());
         assert!(mgr.row_exists(3).unwrap());
         assert!(!mgr.row_exists(2).unwrap());
+    }
+
+    /// A hot store that cannot gather the ids a snapshot sees leaves each
+    /// sealed row asked by `has_visible_row`, even where a walk would
+    /// gather: a hot version the snapshot does not see keeps the sealed
+    /// row a candidate, and the claim refuses it as a write conflict
+    #[test]
+    fn a_snapshot_write_over_a_hot_store_without_seen_ids_asks_each_row() {
+        use crate::core::Operator;
+        use crate::storage::expression::ComparisonExpr;
+        let schema = test_schema();
+        let seg_rows: Vec<(i64, Row)> = (1..=3)
+            .map(|id| {
+                let row = vec![Value::Integer(id), Value::Float(id as f64 * 10.0)];
+                (id, Row::from_values(row))
+            })
+            .collect();
+        let mgr = make_segment_mgr(&schema, &seg_rows);
+        let mut hot = MockHotTable::new(schema.clone(), vec![]);
+        hot.unseen = vec![2];
+        hot.hint = 1;
+        let mut table =
+            SegmentedTable::with_snapshot(Box::new(hot), Arc::clone(&mgr), CommitCut::every());
+        let mut filter = ComparisonExpr::new("value", Operator::Eq, Value::Float(20.0));
+        filter.prepare_for_schema(table.schema());
+        let conflict = |result: Result<i32>| {
+            matches!(
+                result,
+                Err(crate::core::Error::WriteConflict {
+                    row_id: Some(2),
+                    ..
+                })
+            )
+        };
+        let mut setter = |id: i64, _: Row| {
+            let row = vec![Value::Integer(id), Value::Float(99.0)];
+            Ok((Row::from_values(row), true))
+        };
+        let updated = table.update(ScanAccess::Seq, Some(&filter), &mut setter, Deadline::NONE);
+        assert!(conflict(updated.clone()), "update: {updated:?}");
+        // The hot store quiet at the same epoch all along says nothing of
+        // what the snapshot sees: the claim still asks the row
+        let deleted = table.delete(ScanAccess::Seq, Some(&filter), Deadline::NONE);
+        assert!(conflict(deleted.clone()), "delete: {deleted:?}");
+        assert!(!mgr.is_pending_tombstone(table.pending(), 2));
+        assert!(mgr.row_exists(2).unwrap());
+        assert!(!mgr.is_tombstoned(2));
+        assert!(matches!(
+            table.hot_decides(3, Deadline::NONE).unwrap(),
+            HotDecides::ByRow(_)
+        ));
     }
 
     /// A volume whose producer ordered the rows itself is looked up by row
