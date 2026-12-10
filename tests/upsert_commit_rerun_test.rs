@@ -203,3 +203,33 @@ fn a_hook_an_upsert_left_before_its_commit_is_cleared_by_reset_all() {
     assert_eq!(db.execute(sql, ()).unwrap(), 1);
     assert!(!ran.get());
 }
+
+/// A plain INSERT a call's earlier statement sends down the upsert's
+/// path, from either source, leaves the hook to the next upsert, which
+/// runs it once
+#[test]
+fn a_plain_insert_leaves_the_hook_to_the_next_upsert() {
+    for (at, source) in ["VALUES (2, 2)", "SELECT 2, 2"].into_iter().enumerate() {
+        let db = Database::open(&format!(
+            "memory://a_plain_insert_leaves_the_hook_to_the_next_upsert_{at}"
+        ))
+        .unwrap();
+        db.execute(
+            "CREATE TABLE h (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)",
+            (),
+        )
+        .unwrap();
+        let runs = Rc::new(Cell::new(0));
+        let hook_runs = Rc::clone(&runs);
+        before_insert_autocommit(move || hook_runs.set(hook_runs.get() + 1));
+        let plain = format!("SELECT 1; INSERT INTO h {source}");
+        assert_eq!(db.execute(&plain, ()).unwrap(), 1, "{source}");
+        assert_eq!(runs.get(), 0, "{source}");
+        let upsert = "INSERT INTO h VALUES (3, 3) ON CONFLICT (id) DO NOTHING";
+        assert_eq!(db.execute(upsert, ()).unwrap(), 1, "{source}");
+        assert_eq!(runs.get(), 1, "{source}");
+        let upsert = "INSERT INTO h VALUES (4, 4) ON CONFLICT (id) DO NOTHING";
+        assert_eq!(db.execute(upsert, ()).unwrap(), 1, "{source}");
+        assert_eq!(runs.get(), 1, "{source}");
+    }
+}

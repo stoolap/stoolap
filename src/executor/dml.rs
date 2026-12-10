@@ -1457,7 +1457,9 @@ impl Executor {
             // Commit if this is a standalone (auto-commit) transaction
             if should_auto_commit && let Some(mut tx) = standalone_tx {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::insert_autocommitting();
+                if stmt.on_duplicate || stmt.do_nothing {
+                    crate::test_failpoints::insert_autocommitting();
+                }
                 match tx.commit() {
                     Ok(()) => {}
                     Err(e)
@@ -1845,7 +1847,9 @@ impl Executor {
         // Commit if this is a standalone (auto-commit) transaction
         if should_auto_commit && let Some(mut tx) = standalone_tx {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::insert_autocommitting();
+            if stmt.on_duplicate || stmt.do_nothing {
+                crate::test_failpoints::insert_autocommitting();
+            }
             match tx.commit() {
                 Ok(()) => {}
                 Err(e)
