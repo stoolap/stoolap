@@ -343,6 +343,27 @@ fn a_snapshot_write_walking_a_long_history_of_a_sealed_row_stops_at_its_deadline
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_snapshot_row_id_update_keeps_its_deadline_after_finding_the_keys() {
+    for (layer, checkpoint_after) in [("hot", None), ("mixed", Some(1)), ("sealed", Some(3))] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+        let db = Database::open(&dsn).unwrap();
+        check_snapshot_row_id_update_deadline(&db, layer, checkpoint_after);
+    }
+}
+
+#[cfg(all(feature = "test-failpoints", not(feature = "test-filedb")))]
+#[test]
+fn a_memory_snapshot_row_id_update_keeps_its_deadline_after_finding_the_keys() {
+    let db = Database::open("memory://snapshot_row_id_update_deadline").unwrap();
+    check_snapshot_row_id_update_deadline(&db, "memory", None);
+}
+
+#[cfg(feature = "test-failpoints")]
+fn check_snapshot_row_id_update_deadline(
+    db: &Database,
+    layer: &str,
+    checkpoint_after: Option<i64>,
+) {
     use std::cell::Cell;
     use std::rc::Rc;
     use stoolap::executor::DeadlineSite;
@@ -352,73 +373,68 @@ fn a_snapshot_row_id_update_keeps_its_deadline_after_finding_the_keys() {
 
     let _guard = FailpointGuard::new();
     let mut wrong = Vec::new();
-    for (layer, checkpoint_after) in [("hot", None), ("mixed", Some(1)), ("sealed", Some(3))] {
-        let dir = tempfile::tempdir().unwrap();
-        let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
-        let db = Database::open(&dsn).unwrap();
-        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
-            .unwrap();
-        for id in [1, 3] {
-            db.execute("INSERT INTO t VALUES ($1, 0)", (id,)).unwrap();
-            if checkpoint_after == Some(id) {
-                db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-            }
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+        .unwrap();
+    for id in [1, 3] {
+        db.execute("INSERT INTO t VALUES ($1, 0)", (id,)).unwrap();
+        if checkpoint_after == Some(id) {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
         }
-        let snapshots = [db.clone(), db.clone()];
-        for snapshot in &snapshots {
-            snapshot
-                .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
-                .unwrap();
-            assert_eq!(rows(snapshot), [(1, 0), (3, 0)]);
-        }
-        for v in 1..=6_000 {
-            db.execute("UPDATE t SET v = $1 WHERE id = 3", (v,))
-                .unwrap();
-        }
-
-        for (snapshot, sql) in snapshots.into_iter().zip([
-            "UPDATE t SET v = 8 WHERE id IN (SELECT k FROM (VALUES (1), (3)) AS v(k))",
-            "INSERT INTO t VALUES (4, 8), (3, 8) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
-        ]) {
-            let what = format!("{sql}, layer: {layer}");
-            let fired = Rc::new(Cell::new(false));
-            let called = Rc::clone(&fired);
-            let reader = db.clone();
-            before_update_by_row_ids(move || {
-                called.set(true);
-                pass_deadline_at_here(DeadlineSite::StorageRead);
-                std::thread::spawn(move || {
-                    reader.execute("BEGIN", ()).unwrap();
-                    let row = reader
-                        .query_with_timeout("SELECT v FROM t WHERE id = $1", (3,), 3_600_000)
-                        .unwrap()
-                        .next()
-                        .unwrap()
-                        .unwrap();
-                    assert_eq!(row.get::<i64>(0).unwrap(), 6_000);
-                    reader.execute("COMMIT", ()).unwrap();
-                })
-                .join()
-                .unwrap();
-            });
-            snapshot
-                .execute("PRAGMA query_timeout = 3600000", ())
-                .unwrap();
-            let stopped = snapshot.execute(sql, ());
-            keep_deadlines();
-            assert!(fired.get(), "did not reach the row-ID update: {what}");
-            let still_visible = rows(&snapshot);
-            if !matches!(stopped, Err(Error::QueryCancelled)) || still_visible != [(1, 0), (3, 0)] {
-                wrong.push(format!("{what}: {stopped:?}; snapshot: {still_visible:?}"));
-            } else if layer == "sealed" {
-                snapshot.execute("PRAGMA query_timeout = 0", ()).unwrap();
-                let refused = snapshot.execute(sql, ()).expect_err(&what);
-                assert_conflict(refused, Some(3), None, &what);
-            }
-            snapshot.execute("ROLLBACK", ()).unwrap();
-        }
-        assert_eq!(rows(&db), [(1, 0), (3, 6_000)]);
     }
+    let snapshots = [db.clone(), db.clone()];
+    for snapshot in &snapshots {
+        snapshot
+            .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+            .unwrap();
+        assert_eq!(rows(snapshot), [(1, 0), (3, 0)]);
+    }
+    for v in 1..=6_000 {
+        db.execute("UPDATE t SET v = $1 WHERE id = 3", (v,))
+            .unwrap();
+    }
+
+    for (snapshot, sql) in snapshots.into_iter().zip([
+        "UPDATE t SET v = 8 WHERE id IN (SELECT k FROM (VALUES (1), (3)) AS v(k))",
+        "INSERT INTO t VALUES (4, 8), (3, 8) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+    ]) {
+        let what = format!("{sql}, layer: {layer}");
+        let fired = Rc::new(Cell::new(false));
+        let called = Rc::clone(&fired);
+        let reader = db.clone();
+        before_update_by_row_ids(move || {
+            called.set(true);
+            pass_deadline_at_here(DeadlineSite::StorageRead);
+            std::thread::spawn(move || {
+                reader.execute("BEGIN", ()).unwrap();
+                let row = reader
+                    .query_with_timeout("SELECT v FROM t WHERE id = $1", (3,), 3_600_000)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.get::<i64>(0).unwrap(), 6_000);
+                reader.execute("COMMIT", ()).unwrap();
+            })
+            .join()
+            .unwrap();
+        });
+        snapshot
+            .execute("PRAGMA query_timeout = 3600000", ())
+            .unwrap();
+        let stopped = snapshot.execute(sql, ());
+        keep_deadlines();
+        assert!(fired.get(), "did not reach the row-ID update: {what}");
+        let still_visible = rows(&snapshot);
+        if !matches!(stopped, Err(Error::QueryCancelled)) || still_visible != [(1, 0), (3, 0)] {
+            wrong.push(format!("{what}: {stopped:?}; snapshot: {still_visible:?}"));
+        } else if layer == "sealed" {
+            snapshot.execute("PRAGMA query_timeout = 0", ()).unwrap();
+            let refused = snapshot.execute(sql, ()).expect_err(&what);
+            assert_conflict(refused, Some(3), None, &what);
+        }
+        snapshot.execute("ROLLBACK", ()).unwrap();
+    }
+    assert_eq!(rows(db), [(1, 0), (3, 6_000)]);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
