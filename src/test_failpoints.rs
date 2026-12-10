@@ -3610,8 +3610,9 @@ thread_local! {
     static INSERT_AUTOCOMMIT_HOOK: HookSlot = RefCell::new(None);
 }
 
-/// Run once on this thread when its next autocommit INSERT has written
-/// its rows and is about to commit them
+/// Run once on this thread when its next autocommit upsert (ON CONFLICT,
+/// ON DUPLICATE KEY UPDATE) has written its rows and is about to commit
+/// them
 pub fn before_insert_autocommit(hook: impl FnOnce() + 'static) {
     INSERT_AUTOCOMMIT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -5190,6 +5191,7 @@ pub fn reset_all() {
     DROP_HOT_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_CLAIM_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_ONLY_CLAIMED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INSERT_AUTOCOMMIT_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_RECHECKS.with(|n| n.set(0));
     TXN_GATE_LOOKUPS.with(|n| n.set(0));
     TXN_GATE_ADMISSIONS.with(|n| n.set(0));

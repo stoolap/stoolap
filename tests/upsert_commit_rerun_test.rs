@@ -20,14 +20,17 @@
 
 #![cfg(feature = "test-failpoints")]
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use stoolap::core::{Error, Result};
 use stoolap::functions::global_registry;
-use stoolap::test_failpoints::before_insert_autocommit;
+use stoolap::test_failpoints::{before_insert_autocommit, FailpointGuard};
 use stoolap::Database;
 
 /// Opens `name` with `t` and `src`, and a transaction holding row 1 of
 /// `t` and a new value of `src` row 2, committed once the next autocommit
-/// INSERT of this thread has written its rows
+/// upsert of this thread has written its rows
 fn racing(name: &str) -> Database {
     assert!(
         !global_registry().has_registered_functions(),
@@ -95,11 +98,12 @@ fn an_upsert_refused_at_commit_runs_again_over_the_committed_key() {
             "an_upsert_refused_at_commit_runs_again_over_the_committed_key_{at}"
         ));
         let case = format!("{before}{source} {action}");
+        // The run again's rows are returned: the first run's are 101, 102
         let returned = ids(
             &db,
-            &format!("{before}INSERT INTO t {source} {action} RETURNING id"),
+            &format!("{before}INSERT INTO t {source} {action} RETURNING u"),
         );
-        assert_eq!(returned.unwrap(), [1, 2], "{case}");
+        assert_eq!(returned.unwrap(), [7, 102], "{case}");
         assert_eq!(values(&db), [(1, 10), (2, 99)], "{case}");
         // Row 1 is the competing row, updated: its key, not the statement's
         let key = db.query_one::<i64, _>("SELECT u FROM t WHERE id = 1", ());
@@ -129,4 +133,73 @@ fn do_nothing_refused_at_commit_returns_the_commit_error() {
         );
         assert_eq!(values(&db), [(1, 50)], "{source}");
     }
+}
+
+/// The competing commit takes the primary key the statement's row was
+/// given, a key the target `(u)` does not name: the commit's error, not a
+/// run again under a new id
+#[test]
+fn an_upsert_refused_at_commit_on_a_key_its_target_does_not_name_is_not_run_again() {
+    for (at, source) in ["VALUES (8, 10)", "SELECT 8, 10"].into_iter().enumerate() {
+        assert!(!global_registry().has_registered_functions());
+        let db = Database::open(&format!(
+            "memory://an_upsert_refused_at_commit_on_a_key_its_target_does_not_name_{at}"
+        ))
+        .unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY AUTO_INCREMENT, u INTEGER UNIQUE, v INTEGER)",
+            (),
+        )
+        .unwrap();
+        let mut competing = db.begin().unwrap();
+        before_insert_autocommit(move || {
+            competing
+                .execute("INSERT INTO t VALUES (1, 7, 50)", ())
+                .unwrap();
+            competing.commit().unwrap();
+        });
+        let returned = ids(
+            &db,
+            &format!(
+                "INSERT INTO t (u, v) {source} ON CONFLICT (u) DO UPDATE SET v = 99 RETURNING id"
+            ),
+        );
+        assert!(
+            matches!(returned, Err(Error::PrimaryKeyConstraint { row_id: 1 })),
+            "{source}: {returned:?}"
+        );
+        assert_eq!(values(&db), [(1, 50)], "{source}");
+    }
+}
+
+/// A hook an upsert left, failing before its commit, is gone once the
+/// failpoints are reset: the next upsert does not run it
+#[test]
+fn a_hook_an_upsert_left_before_its_commit_is_cleared_by_reset_all() {
+    let db = Database::open("memory://a_hook_an_upsert_left_before_its_commit").unwrap();
+    db.execute(
+        "CREATE TABLE h (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO h VALUES (1, 1)", ()).unwrap();
+    let ran = Rc::new(Cell::new(false));
+    {
+        let _guard = FailpointGuard::new();
+        let hook_ran = Rc::clone(&ran);
+        before_insert_autocommit(move || hook_ran.set(true));
+        // Refused on `u`, a key the target does not name, as it writes
+        let refused = db.execute(
+            "INSERT INTO h VALUES (2, 1) ON CONFLICT (id) DO NOTHING",
+            (),
+        );
+        assert!(
+            matches!(refused, Err(Error::UniqueConstraint { .. })),
+            "{refused:?}"
+        );
+        assert!(!ran.get());
+    }
+    let sql = "INSERT INTO h VALUES (3, 3) ON CONFLICT (id) DO NOTHING";
+    assert_eq!(db.execute(sql, ()).unwrap(), 1);
+    assert!(!ran.get());
 }

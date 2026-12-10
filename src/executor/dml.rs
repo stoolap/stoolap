@@ -109,16 +109,13 @@ pub(crate) fn answer_parameter(slot: usize) -> Expression {
 /// Whether a table's indexes are still as the statement found them
 type IndexesHeld<'a> = &'a dyn Fn(&dyn Table) -> bool;
 
-/// Whether an autocommit upsert whose commit failed with `e` may run once
-/// more, over a key another transaction committed first. Not once a
-/// function has been registered: what it did in the first run, the rolled
-/// back rows aside, would be done again, so the first error is returned,
-/// as a SELECT does under the same rule
-fn upsert_runs_again(stmt: &InsertStatement, ctx: &ExecutionContext, e: &Error) -> bool {
-    stmt.on_duplicate
-        && ctx.query_depth == 0
-        && e.is_pk_or_unique_violation()
-        && !crate::functions::global_registry().has_registered_functions()
+/// Whether an autocommit upsert whose commit met, on a key its target
+/// names, a key another transaction committed first runs once more over
+/// it. Not once a function has been registered: what it did in the first
+/// run, the rolled back rows aside, would be done again, so the first
+/// error is returned, as a SELECT does under the same rule
+fn upsert_runs_again() -> bool {
+    !crate::functions::global_registry().has_registered_functions()
 }
 
 /// Check whether a constraint violation matches the ON CONFLICT target columns.
@@ -1463,13 +1460,18 @@ impl Executor {
                 crate::test_failpoints::insert_autocommitting();
                 match tx.commit() {
                     Ok(()) => {}
-                    Err(e) if upsert_runs_again(stmt, ctx, &e) => {
+                    Err(e)
+                        if stmt.on_duplicate
+                            && ctx.query_depth == 0
+                            && e.is_pk_or_unique_violation() =>
+                    {
                         if !conflict_matches_target(
                             &stmt.conflict_target,
                             &*table,
                             &indexes_held,
                             &e,
-                        )? {
+                        )? || !upsert_runs_again()
+                        {
                             return Err(e);
                         }
                         // A concurrent INSERT committed a key the target names
@@ -1846,8 +1848,13 @@ impl Executor {
             crate::test_failpoints::insert_autocommitting();
             match tx.commit() {
                 Ok(()) => {}
-                Err(e) if upsert_runs_again(stmt, ctx, &e) => {
+                Err(e)
+                    if stmt.on_duplicate
+                        && ctx.query_depth == 0
+                        && e.is_pk_or_unique_violation() =>
+                {
                     if !conflict_matches_target(&stmt.conflict_target, &*table, &indexes_held, &e)?
+                        || !upsert_runs_again()
                     {
                         return Err(e);
                     }

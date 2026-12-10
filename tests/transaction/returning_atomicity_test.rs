@@ -428,3 +428,46 @@ fn an_upsert_refused_at_commit_is_not_run_again_once_a_function_is_registered() 
         drop(hook);
     }
 }
+
+/// A function registered, used by the statement or not, leaves a commit
+/// conflict across a schema change the retryable schema change it is,
+/// not the constraint error: whether to run again is asked only of a
+/// conflict on the key the target names. Each source
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_upsert_meeting_a_key_across_a_schema_change_is_a_schema_change_with_a_function_registered() {
+    let _serial = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    global_registry()
+        .register_scalar::<CommitDuringReturning>()
+        .unwrap();
+    for (at, source) in ["VALUES (2, 7, 0)", "SELECT 2, 7, 0"]
+        .into_iter()
+        .enumerate()
+    {
+        let db = Database::open(&format!(
+            "memory://an_upsert_meeting_a_key_across_a_schema_change_with_a_function_{at}"
+        ))
+        .unwrap();
+        db.execute(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, v INTEGER)",
+            (),
+        )
+        .unwrap();
+        let other = db.clone();
+        // The statement found the key free; another commit takes it, and
+        // an index is added to the table
+        stoolap::test_failpoints::after_unique_index_found(move || {
+            other.execute("INSERT INTO t VALUES (5, 7, 0)", ()).unwrap();
+            other.execute("CREATE INDEX tv ON t (v)", ()).unwrap();
+        });
+        let refused = db.execute(
+            &format!("INSERT INTO t {source} ON CONFLICT (u) DO UPDATE SET v = 1"),
+            (),
+        );
+        match refused {
+            Err(error @ Error::SchemaChanged { .. }) => assert!(error.is_retryable(), "{source}"),
+            other => panic!("{source}: {other:?}"),
+        }
+        assert_eq!(values(&db), [(5, 0)], "{source}");
+    }
+}
