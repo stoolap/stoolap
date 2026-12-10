@@ -167,6 +167,74 @@ fn a_write_meeting_an_uncommitted_change_of_a_sealed_row_is_a_typed_conflict() {
     db.execute("UPDATE t SET v = 2 WHERE id = 1", ()).unwrap();
 }
 
+#[test]
+fn a_snapshot_write_of_a_sealed_row_committed_since_is_a_typed_conflict() {
+    for sql in [
+        "UPDATE t SET v = 8 WHERE id = 3",
+        "UPDATE t SET v = 8 WHERE w = 3",
+        "DELETE FROM t WHERE id = 3",
+        "DELETE FROM t WHERE w = 3",
+    ] {
+        // The newer version left hot, then sealed too; hot rows beside the
+        // sealed ones many enough that the walk asks the hot store row by row
+        for (seal_again, hot_rows) in [(false, 0), (true, 0), (false, 100), (true, 100)] {
+            let what = format!("{sql}, newer version sealed: {seal_again}, hot rows: {hot_rows}");
+            let dir = tempfile::tempdir().unwrap();
+            let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+            let db = Database::open(&dsn).unwrap();
+            db.execute(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, w INTEGER)",
+                (),
+            )
+            .unwrap();
+            db.execute("INSERT INTO t VALUES (1, 0, 1), (2, 0, 2), (3, 0, 3)", ())
+                .unwrap();
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+            for id in 100..100 + hot_rows {
+                db.execute("INSERT INTO t VALUES ($1, 0, 0)", (id,))
+                    .unwrap();
+            }
+
+            let snapshot = db.clone();
+            snapshot
+                .execute("BEGIN TRANSACTION ISOLATION LEVEL SNAPSHOT", ())
+                .unwrap();
+            let read = |snapshot: &Database| -> i64 {
+                snapshot
+                    .query_one("SELECT v FROM t WHERE id = 3", ())
+                    .unwrap()
+            };
+            assert_eq!(read(&snapshot), 0, "{what}");
+            db.execute("UPDATE t SET v = 7 WHERE id = 3", ()).unwrap();
+            if seal_again {
+                db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+            }
+            assert_eq!(read(&snapshot), 0, "{what}");
+
+            // No row, or none the snapshot's row matches, is no conflict
+            for none in [
+                "UPDATE t SET v = 8 WHERE id = 99",
+                "UPDATE t SET v = 8 WHERE w = 99",
+                "UPDATE t SET v = 8 WHERE id = 3 AND v = 7",
+                "DELETE FROM t WHERE w = 3 AND v = 7",
+            ] {
+                assert_eq!(snapshot.execute(none, ()).unwrap(), 0, "{what}: {none}");
+            }
+            let refused = snapshot.execute(sql, ()).expect_err(&what);
+            assert_conflict(refused, Some(3), None, &what);
+            assert_eq!(
+                snapshot
+                    .execute("UPDATE t SET v = 5 WHERE id = 1", ())
+                    .unwrap(),
+                1,
+                "{what}"
+            );
+            snapshot.execute("COMMIT", ()).unwrap();
+            assert_eq!(rows(&db)[..3], [(1, 5), (2, 0), (3, 7)], "{what}");
+        }
+    }
+}
+
 fn rows(db: &Database) -> Vec<(i64, i64)> {
     db.query("SELECT id, v FROM t ORDER BY id", ())
         .unwrap()

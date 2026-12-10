@@ -2392,12 +2392,23 @@ impl SegmentedTable {
             }
             HotDecides::ByRow => {
                 self.cold_row_live(cs, i, row_id, tombstones, cut)
-                    && !self.hot.has_decided_row(row_id)?
+                    && !self.hot_decides_row(row_id)?
                     && !self
                         .segment_mgr
                         .is_pending_tombstone(self.pending(), row_id)
             }
         })
+    }
+
+    /// Whether a hot version decides the sealed row `row_id` for a write
+    /// through this handle. Under a snapshot only one it sees does, as for
+    /// its reads: a row committed since it began stays sealed for it, so
+    /// the claim meets the change as a write conflict
+    fn hot_decides_row(&self, row_id: i64) -> Result<bool> {
+        if self.snapshot.is_some() {
+            return self.hot.has_visible_row(row_id, Deadline::NONE);
+        }
+        self.hot.has_decided_row(row_id)
     }
 
     /// The volumes of `volumes` a walk has not walked whole yet that `asks`
@@ -2458,7 +2469,8 @@ impl SegmentedTable {
 
     /// How a walk naming about `candidates` sealed rows learns which of them
     /// the hot store decides: each asked as a walk by ids asks it, when they
-    /// are few beside the hot rows, else every hot id gathered once
+    /// are few beside the hot rows, else every hot id gathered once; under a
+    /// snapshot, as [`Self::hot_decides_row`] asks, those it sees
     fn hot_decides(&self, candidates: usize) -> HotDecides {
         if candidates.saturating_mul(HOT_BY_ROW_SHARE) < self.hot.row_count_hint() {
             return HotDecides::ByRow;
@@ -2467,7 +2479,11 @@ impl SegmentedTable {
         crate::test_failpoints::hot_ids_gathered_for_write();
         let mut hot_skip: KeySet<i64> =
             KeySet::with_capacity_and_hasher(10_000, Default::default());
-        self.hot.collect_hot_row_ids_into(&mut hot_skip);
+        if self.snapshot.is_some() {
+            self.hot.collect_seen_row_ids_into(&mut hot_skip);
+        } else {
+            self.hot.collect_hot_row_ids_into(&mut hot_skip);
+        }
         self.segment_mgr
             .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
         HotDecides::Gathered(hot_skip)
@@ -5702,7 +5718,7 @@ impl SegmentedTable {
         cut: &CommitCut,
         row_id: i64,
     ) -> Result<Option<(u64, super::manifest::ColdSegment, usize)>> {
-        if self.hot.has_decided_row(row_id)? {
+        if self.hot_decides_row(row_id)? {
             return Ok(None);
         }
         // Tombstone view from the SAME snapshot; only the pending set is
