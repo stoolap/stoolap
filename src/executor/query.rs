@@ -2141,21 +2141,7 @@ impl Executor {
         // the statement it runs
         let held = self.holds_prepared_select(slot, ctx)
             || match slot {
-                Some(slot) => {
-                    let mut error = None;
-                    self.with_planned_or_error(
-                        stmt,
-                        slot,
-                        plan_classification,
-                        (Some(ctx), true),
-                        |_| (),
-                        &mut error,
-                    );
-                    if let Some(e) = error {
-                        return Err(e);
-                    }
-                    self.holds_prepared_select(Some(slot), ctx)
-                }
+                Some(slot) => self.plan_for_select_run(stmt, slot, plan_classification, ctx)?,
                 None => false,
             };
         let in_family = held

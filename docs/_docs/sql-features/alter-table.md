@@ -155,6 +155,8 @@ A MODIFY COLUMN whose WAL record may or may not have been written (the failed wr
 
 In a file database, a statement can return `SchemaChanged` if column DDL overlaps its capture of the schema and frozen-volume mappings. The engine rejects the mixed view instead of waiting for the ALTER to finish. A new statement can proceed after the ALTER completes.
 
+A single-table SELECT can also return `SchemaChanged` if concurrent DDL invalidates its plan while it is being rebuilt. This applies to both in-memory and file databases. Retry the SELECT after the ALTER completes.
+
 A transaction that wrote rows to a table before another connection added or dropped one of its columns cannot commit those rows: its COMMIT returns `SchemaChanged` and the transaction rolls back. The rows were written with the columns as they were, and the table now lays its rows out as the columns are.
 
 `SchemaChanged` is a public Rust error variant. The C API and drivers report it as a database error and do not automatically retry statements. Applications should coordinate column DDL with concurrent work and handle this error explicitly.
