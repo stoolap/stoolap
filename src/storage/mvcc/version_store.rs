@@ -4797,9 +4797,18 @@ impl VersionStore {
     ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::note_read("vs.get_visible_versions_for_update");
+        self.visible_versions_for_write(row_ids, txn_id.into(), deadline)
+    }
+
+    pub(crate) fn visible_versions_for_write(
+        &self,
+        row_ids: &[i64],
+        reader: Reader<'_>,
+        deadline: Deadline,
+    ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
         match deadline.is_none() {
-            true => self.versions_for_update::<false>(row_ids, txn_id, deadline),
-            false => self.versions_for_update_timed(row_ids, txn_id, deadline),
+            true => self.versions_for_update::<false>(row_ids, reader, deadline),
+            false => self.versions_for_update_timed(row_ids, reader, deadline),
         }
     }
 
@@ -4809,10 +4818,10 @@ impl VersionStore {
     fn versions_for_update_timed(
         &self,
         row_ids: &[i64],
-        txn_id: i64,
+        reader: Reader<'_>,
         deadline: Deadline,
     ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
-        self.versions_for_update::<true>(row_ids, txn_id, deadline)
+        self.versions_for_update::<true>(row_ids, reader, deadline)
     }
 
     /// [`Self::get_visible_versions_for_update`]; `TIMED` charges `deadline`
@@ -4821,7 +4830,7 @@ impl VersionStore {
     fn versions_for_update<const TIMED: bool>(
         &self,
         row_ids: &[i64],
-        txn_id: i64,
+        reader: Reader<'_>,
         deadline: Deadline,
     ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
         if self.closed.load(Ordering::Acquire) {
@@ -4829,9 +4838,10 @@ impl VersionStore {
         }
 
         let checker = match self.visibility_checker.as_ref() {
-            Some(c) => c,
+            Some(c) => reader.over(&**c),
             None => return Ok(Vec::new()),
         };
+        let txn_id = reader.txn_id;
 
         let mut results = Vec::with_capacity(row_ids.len());
 

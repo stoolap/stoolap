@@ -80,6 +80,13 @@ SELECT * FROM accounts; -- May see the new changes
 COMMIT;
 ```
 
+For a `DELETE` that evaluates its `WHERE` condition on hot rows (rows not yet
+sealed into volumes), both table scans and secondary-index scans check the
+version that satisfied the condition. If the row stays hot and another
+transaction commits a change before the delete claims it, the delete fails
+with a write conflict rather than deleting the newer row. In an explicit
+transaction, the conflict can be reported at `COMMIT`.
+
 ### SNAPSHOT (Repeatable Read)
 
 The entire transaction sees a consistent snapshot from when it began. No changes from other transactions are visible:

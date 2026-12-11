@@ -470,6 +470,24 @@ pub(crate) fn seal_cutoff_read() {
     }
 }
 
+type ReadHook = Box<dyn FnOnce(&'static str)>;
+
+thread_local! {
+    static HOT_ROWS_JUDGED_HOOK: RefCell<Option<ReadHook>> = RefCell::new(None);
+}
+
+/// Run once after a hot UPDATE or DELETE judges its rows, before it writes them.
+pub fn after_hot_rows_judged(hook: impl FnOnce(&'static str) + 'static) {
+    HOT_ROWS_JUDGED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn hot_rows_judged(read: &'static str) {
+    let hook = HOT_ROWS_JUDGED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(read);
+    }
+}
+
 type FlagHook = Box<dyn FnOnce(bool)>;
 
 thread_local! {
@@ -5107,6 +5125,7 @@ pub fn reset_all() {
     STATEMENT_INDEXES_HOOK.with(|slot| *slot.borrow_mut() = None);
     STATEMENT_VOLUMES_HOOK.with(|slot| *slot.borrow_mut() = None);
     ESTIMATE_COLD_VIEW_HOOK.with(|slot| *slot.borrow_mut() = None);
+    HOT_ROWS_JUDGED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_ROUND_PREPARED_HOOK.with(|slot| *slot.borrow_mut() = None);
     IN_MEMBER_PROBED_HOOK.with(|slot| *slot.borrow_mut() = None);
     HOT_TOP_K_VISIT_HOOK.with(|slot| *slot.borrow_mut() = None);
