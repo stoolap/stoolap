@@ -4342,12 +4342,7 @@ impl Table for MVCCTable {
                 let mut committed = if remaining_row_ids.is_empty() {
                     Vec::new()
                 } else {
-                    if !deadline.is_none() {
-                        for ids in remaining_row_ids.chunks(CHARGE_BEAT) {
-                            deadline.charge(DeadlineSite::StorageRead, ids.len())?;
-                        }
-                    }
-                    self.version_store.visible_versions_for_write(
+                    self.version_store.visible_versions_for_delete(
                         &remaining_row_ids,
                         self.reader(),
                         deadline,

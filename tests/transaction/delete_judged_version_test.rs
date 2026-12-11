@@ -14,6 +14,11 @@
 
 #![cfg(feature = "test-failpoints")]
 
+use std::sync::Arc;
+use stoolap::core::{Row, Schema};
+use stoolap::executor::{Deadline, DeadlineSite};
+use stoolap::storage::mvcc::version_store::{RowVersion, VersionStore};
+use stoolap::storage::mvcc::TransactionRegistry;
 use stoolap::{test_failpoints, Database, Error};
 
 fn setup(dsn: &str, indexed: bool) -> Database {
@@ -105,6 +110,61 @@ fn timed_prepared_index_delete_refuses_a_row_changed_after_it_was_judged() {
     let delete = db.prepare("DELETE FROM t WHERE v = $1").unwrap();
     change_after_judgment(&db, "delete-index");
     assert_conflict(&db, delete.execute((1,)));
+}
+
+#[test]
+fn timed_index_delete_checks_its_deadline_after_capturing_the_hot_root() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    let db = setup("memory://delete_judged_root_deadline", true);
+    db.execute("PRAGMA query_timeout = 3600000", ()).unwrap();
+    test_failpoints::after_version_root(|| {
+        test_failpoints::pass_deadline_at_here(DeadlineSite::StorageRead);
+    });
+    let result = db.execute("DELETE FROM t WHERE v = 1", ());
+    test_failpoints::keep_deadlines();
+    assert!(matches!(result, Err(Error::QueryCancelled)), "{result:?}");
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT COUNT(*) FROM t", ())
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn versioned_write_batch_capacity_follows_results_not_asks() {
+    let registry = Arc::new(TransactionRegistry::new());
+    let store =
+        VersionStore::with_visibility_checker("t", Schema::new("t", vec![]), Arc::clone(&registry));
+    let ids: Vec<i64> = (1..=8192).collect();
+    let (writer, _) = registry.begin_transaction();
+    let empty = store
+        .get_visible_versions_for_update(&ids, writer, Deadline::NONE)
+        .unwrap();
+    assert_eq!(empty.capacity(), 0, "empty root");
+    registry.start_commit(writer);
+    store
+        .add_version_single(
+            1,
+            RowVersion::new(writer, Row::from(vec![stoolap::Value::Integer(1)])),
+            None,
+        )
+        .unwrap();
+    registry.complete_commit(writer);
+    let (reader, _) = registry.begin_transaction();
+    let missing = store
+        .get_visible_versions_for_update(&ids[1..], reader, Deadline::NONE)
+        .unwrap();
+    assert_eq!(missing.capacity(), 0, "no visible results");
+    let sparse = store
+        .get_visible_versions_for_update(&ids, reader, Deadline::NONE)
+        .unwrap();
+    assert_eq!(sparse.len(), 1);
+    assert_eq!(sparse[0].2.txn_id, writer);
+    assert!(
+        sparse.capacity() < 16,
+        "one result, capacity {}",
+        sparse.capacity()
+    );
 }
 
 #[test]

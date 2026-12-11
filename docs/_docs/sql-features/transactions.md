@@ -80,12 +80,13 @@ SELECT * FROM accounts; -- May see the new changes
 COMMIT;
 ```
 
-For a `DELETE` that evaluates its `WHERE` condition on hot rows (rows not yet
-sealed into volumes), both table scans and secondary-index scans check the
-version that satisfied the condition. If the row stays hot and another
-transaction commits a change before the delete claims it, the delete fails
-with a write conflict rather than deleting the newer row. In an explicit
-transaction, the conflict can be reported at `COMMIT`.
+When a `DELETE` evaluates `WHERE` directly in a storage table scan or
+secondary-index scan, it checks the hot row version that matched the condition.
+If the row stays hot (not sealed into a volume) and another transaction commits a
+change before the delete claims it, the delete reports a write conflict. In an
+explicit transaction, the conflict can be reported at `COMMIT`. A different path,
+used by `DELETE … RETURNING` when it collects rows before deleting them, can
+re-evaluate `WHERE` on the newer row and skip it if it no longer matches.
 
 ### SNAPSHOT (Repeatable Read)
 
