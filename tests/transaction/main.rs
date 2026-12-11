@@ -31,6 +31,8 @@ mod ddl_transaction_test;
 mod direct_table_commit_test;
 mod dirty_read_test;
 mod failed_commit_table_test;
+#[cfg(feature = "test-failpoints")]
+mod gc_index_membership_test;
 mod index_build_commits_test;
 mod isolation_level_test;
 mod join_sees_own_updates_test;

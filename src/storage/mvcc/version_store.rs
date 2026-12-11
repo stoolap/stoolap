@@ -8310,6 +8310,14 @@ impl VersionStore {
             let indexes = self.indexes.read();
 
             for index in indexes.values().map(|entry| &entry.index) {
+                // Commit and replay remove these hot keys. Removing them again
+                // here can erase a newer row that reused the same key and ID.
+                let concrete = index.as_any();
+                if concrete.is::<crate::storage::index::PkIndex>()
+                    || concrete.is::<crate::storage::index::BTreeIndex>()
+                {
+                    continue;
+                }
                 let column_ids = index.column_ids();
                 if column_ids.is_empty() {
                     continue;
