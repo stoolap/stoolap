@@ -14,11 +14,7 @@
 
 #![cfg(feature = "test-failpoints")]
 
-use std::sync::Arc;
-use stoolap::core::{Row, Schema};
-use stoolap::executor::{Deadline, DeadlineSite};
-use stoolap::storage::mvcc::version_store::{RowVersion, VersionStore};
-use stoolap::storage::mvcc::TransactionRegistry;
+use stoolap::executor::DeadlineSite;
 use stoolap::{test_failpoints, Database, Error};
 
 fn setup(dsn: &str, indexed: bool) -> Database {
@@ -131,39 +127,29 @@ fn timed_index_delete_checks_its_deadline_after_capturing_the_hot_root() {
 }
 
 #[test]
-fn versioned_write_batch_capacity_follows_results_not_asks() {
-    let registry = Arc::new(TransactionRegistry::new());
-    let store =
-        VersionStore::with_visibility_checker("t", Schema::new("t", vec![]), Arc::clone(&registry));
-    let ids: Vec<i64> = (1..=8192).collect();
-    let (writer, _) = registry.begin_transaction();
-    let empty = store
-        .get_visible_versions_for_update(&ids, writer, Deadline::NONE)
+fn timed_index_delete_checks_the_second_batch_before_filtering() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    let db = Database::open("memory://delete_judged_second_batch").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
         .unwrap();
-    assert_eq!(empty.capacity(), 0, "empty root");
-    registry.start_commit(writer);
-    store
-        .add_version_single(
-            1,
-            RowVersion::new(writer, Row::from(vec![stoolap::Value::Integer(1)])),
-            None,
-        )
-        .unwrap();
-    registry.complete_commit(writer);
-    let (reader, _) = registry.begin_transaction();
-    let missing = store
-        .get_visible_versions_for_update(&ids[1..], reader, Deadline::NONE)
-        .unwrap();
-    assert_eq!(missing.capacity(), 0, "no visible results");
-    let sparse = store
-        .get_visible_versions_for_update(&ids, reader, Deadline::NONE)
-        .unwrap();
-    assert_eq!(sparse.len(), 1);
-    assert_eq!(sparse[0].2.txn_id, writer);
-    assert!(
-        sparse.capacity() < 16,
-        "one result, capacity {}",
-        sparse.capacity()
+    db.execute("CREATE INDEX t_v ON t (v)", ()).unwrap();
+    db.execute(
+        "INSERT INTO t SELECT value, 1 FROM generate_series(1, 4097)",
+        (),
+    )
+    .unwrap();
+    db.execute("PRAGMA query_timeout = 3600000", ()).unwrap();
+    test_failpoints::after_version_root(|| {
+        test_failpoints::pass_deadline_after_here(DeadlineSite::StorageRead, 1);
+    });
+    test_failpoints::after_hot_rows_judged(|path| panic!("finished judging rows via {path}"));
+    let result = db.execute("DELETE FROM t WHERE v = 1", ());
+    test_failpoints::keep_deadlines();
+    assert!(matches!(result, Err(Error::QueryCancelled)), "{result:?}");
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT COUNT(*) FROM t", ())
+            .unwrap(),
+        4097
     );
 }
 

@@ -4810,34 +4810,34 @@ impl VersionStore {
         self.visible_versions_for_write::<true>(row_ids, reader, deadline)
     }
 
-    fn visible_versions_for_write<const CHARGE_IDS: bool>(
+    fn visible_versions_for_write<const INDEX_DELETE: bool>(
         &self,
         row_ids: &[i64],
         reader: Reader<'_>,
         deadline: Deadline,
     ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
         match deadline.is_none() {
-            true => self.versions_for_update::<false, false>(row_ids, reader, deadline),
-            false => self.versions_for_update_timed::<CHARGE_IDS>(row_ids, reader, deadline),
+            true => self.versions_for_update::<false, INDEX_DELETE>(row_ids, reader, deadline),
+            false => self.versions_for_update_timed::<INDEX_DELETE>(row_ids, reader, deadline),
         }
     }
 
     /// [`Self::versions_for_update`] charged, compiled apart so the untimed
     /// loop holds no charge
     #[inline(never)]
-    fn versions_for_update_timed<const CHARGE_IDS: bool>(
+    fn versions_for_update_timed<const INDEX_DELETE: bool>(
         &self,
         row_ids: &[i64],
         reader: Reader<'_>,
         deadline: Deadline,
     ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
-        self.versions_for_update::<true, CHARGE_IDS>(row_ids, reader, deadline)
+        self.versions_for_update::<true, INDEX_DELETE>(row_ids, reader, deadline)
     }
 
     /// [`Self::get_visible_versions_for_update`]; `TIMED` charges `deadline`
-    /// for each older version passed and `CHARGE_IDS` for each candidate ID
+    /// for each older version passed and index DELETE also charges candidate IDs
     #[inline(always)]
-    fn versions_for_update<const TIMED: bool, const CHARGE_IDS: bool>(
+    fn versions_for_update<const TIMED: bool, const INDEX_DELETE: bool>(
         &self,
         row_ids: &[i64],
         reader: Reader<'_>,
@@ -4853,15 +4853,19 @@ impl VersionStore {
         };
         let txn_id = reader.txn_id;
 
-        let mut results = Vec::new();
         // Clone CowBTree to release read lock early, allowing concurrent commits
         let versions = self.snapshot_versions();
         if versions.is_empty() {
-            return Ok(results);
+            return Ok(Vec::new());
         }
+        let mut results = if INDEX_DELETE {
+            Vec::new()
+        } else {
+            Vec::with_capacity(row_ids.len())
+        };
 
         for (i, &row_id) in row_ids.iter().enumerate() {
-            if CHARGE_IDS && i % CHARGE_BEAT == 0 {
+            if TIMED && INDEX_DELETE && i % CHARGE_BEAT == 0 {
                 deadline.charge(
                     DeadlineSite::StorageRead,
                     (row_ids.len() - i).min(CHARGE_BEAT),
@@ -14420,6 +14424,70 @@ mod tests {
         };
         store.add_version_single(1, version, None).unwrap();
         txn_id
+    }
+
+    #[test]
+    fn dense_update_reserves_its_version_buffer_once() {
+        let (registry, store) = registry_store(1);
+        let (writer, _) = registry.begin_transaction();
+        let ids: Vec<i64> = (1..=65_537).collect();
+        let deadlines = [Deadline::NONE, Deadline::after_ms(60_000)];
+        for deadline in deadlines {
+            assert_eq!(
+                store
+                    .get_visible_versions_for_update(&ids, writer, deadline)
+                    .unwrap()
+                    .capacity(),
+                0,
+                "empty root"
+            );
+        }
+        registry.start_commit(writer);
+        let row = Row::from(vec![Value::Integer(1)]);
+        let versions = ids
+            .iter()
+            .map(|&id| (id, RowVersion::new(writer, row.clone())))
+            .collect();
+        store.add_versions_batch(versions, None).unwrap();
+        registry.complete_commit(writer);
+        let (reader, _) = registry.begin_transaction();
+        for deadline in deadlines {
+            let results = store
+                .get_visible_versions_for_update(&ids, reader, deadline)
+                .unwrap();
+            assert_eq!(results.len(), ids.len());
+            assert_eq!(results.capacity(), ids.len(), "dense update buffer");
+        }
+    }
+
+    #[test]
+    fn indexed_delete_version_buffer_grows_only_for_visible_rows() {
+        for deadline in [Deadline::NONE, Deadline::after_ms(60_000)] {
+            let (registry, store) = registry_store(1);
+            let ids: Vec<i64> = (1..=8192).collect();
+            let (reader, _) = registry.begin_transaction();
+            let empty = store
+                .visible_versions_for_delete(&ids, reader.into(), deadline)
+                .unwrap();
+            assert_eq!(empty.capacity(), 0, "empty root");
+
+            let writer = publish(&registry, &store, false);
+            registry.complete_commit(writer);
+            let missing = store
+                .visible_versions_for_delete(&ids[1..], reader.into(), deadline)
+                .unwrap();
+            assert_eq!(missing.capacity(), 0, "no visible results");
+            let sparse = store
+                .visible_versions_for_delete(&ids, reader.into(), deadline)
+                .unwrap();
+            assert_eq!(sparse.len(), 1);
+            assert_eq!(sparse[0].2.txn_id, writer);
+            assert!(
+                sparse.capacity() < 16,
+                "one result, capacity {}",
+                sparse.capacity()
+            );
+        }
     }
 
     #[test]
