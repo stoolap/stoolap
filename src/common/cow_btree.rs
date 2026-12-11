@@ -978,6 +978,14 @@ impl<V: Clone> CowBTree<V> {
         self.root.is_none()
     }
 
+    pub(crate) fn same_root(&self, other: &Self) -> bool {
+        match (&self.root, &other.root) {
+            (Some(first), Some(second)) => CompactArc::ptr_eq(&first.ptr, &second.ptr),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// Get a value by key. Lock-free, O(log n).
     #[inline]
     pub fn get(&self, key: i64) -> Option<&V> {

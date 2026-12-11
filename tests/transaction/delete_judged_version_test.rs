@@ -99,6 +99,38 @@ fn index_delete_refuses_a_row_changed_after_it_was_judged() {
 }
 
 #[test]
+fn arena_index_delete_checks_the_judged_residual_and_releases_claims_on_rollback() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    let db = Database::open("memory://delete_judged_arena_residual_rollback").unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+        (),
+    )
+    .unwrap();
+    db.execute("CREATE INDEX t_k ON t (k)", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (1, 1, 1), (2, 1, 2), (3, 1, 1)", ())
+        .unwrap();
+    let delete = "DELETE FROM t WHERE k = 1 AND v = 1";
+    change_after_judgment(&db, "delete-index");
+    test_failpoints::take_read_paths();
+    assert_conflict(&db, db.execute(delete, ()));
+    assert!(
+        test_failpoints::take_read_paths().contains(&"vs.visible_versions_for_delete.arena_batch")
+    );
+
+    db.execute("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED", ())
+        .unwrap();
+    assert_eq!(db.execute(delete, ()).unwrap(), 1);
+    db.execute("ROLLBACK", ()).unwrap();
+    assert_eq!(db.clone().execute(delete, ()).unwrap(), 1);
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT COUNT(*) FROM t", ())
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
 fn timed_prepared_index_delete_refuses_a_row_changed_after_it_was_judged() {
     let _guard = test_failpoints::FailpointGuard::new();
     let db = setup("memory://delete_judged_prepared", true);

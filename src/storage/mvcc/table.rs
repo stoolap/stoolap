@@ -4306,7 +4306,7 @@ impl Table for MVCCTable {
                 ));
                 // OPTIMIZATION: Batch collect rows to delete, then batch put
                 // This reduces lock contention from 2N locks to 2 locks for N rows
-                let mut rows_to_delete = RowVec::new();
+                let mut rows_to_delete = RowVec::with_capacity(0);
 
                 // Step 1: Check local versions first (single lock acquisition)
                 // Use get_local_version to distinguish "no local version" from "locally deleted"
@@ -4346,12 +4346,19 @@ impl Table for MVCCTable {
                         &remaining_row_ids,
                         self.reader(),
                         deadline,
+                        matches!(
+                            index,
+                            IndexPlan::Read {
+                                read: Read::Equal,
+                                ..
+                            }
+                        ),
                     )?
                 };
                 let kept = keep_passing(
                     &mut committed,
                     0,
-                    |(_, row, _)| row,
+                    |read| &read.data,
                     expr,
                     fallible,
                     deadline,
@@ -4368,7 +4375,7 @@ impl Table for MVCCTable {
                     if !rows_to_delete.is_empty() {
                         writes.put_batch_deleted(rows_to_delete)?;
                     }
-                    writes.put_batch_deleted_with_originals(committed)?;
+                    writes.put_batch_deleted_from_reads(committed)?;
                 }
                 return Ok(delete_count);
             }
