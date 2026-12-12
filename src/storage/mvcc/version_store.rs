@@ -10779,8 +10779,8 @@ impl TransactionVersionStore {
 
     /// OCC validation that tolerates seal-removed rows.
     ///
-    /// A sealed original may be absent from the hot B-tree. For engine
-    /// DELETE, a hot original was read and claimed under the seal fence,
+    /// A sealed original may be absent from the hot B-tree. An engine
+    /// write's hot original was read and claimed under the seal fence,
     /// and seal skips claimed rows, so its absence is a conflict.
     ///
     /// For INSERT paths (read_version is None), we still check whether another
@@ -10806,6 +10806,7 @@ impl TransactionVersionStore {
         }
         // The write set's new keys: how many, and the first
         let (mut set_inserts, mut first_insert) = (0usize, 0i64);
+        let mut raw_missing = Vec::new();
         if let Some(write_set) = self.write_set.as_ref() {
             for (row_id, write_entry) in write_set.iter() {
                 let Some(read_version) = &write_entry.read_version else {
@@ -10826,12 +10827,7 @@ impl TransactionVersionStore {
                         ));
                     }
                     Some(_) => {}
-                    None if self.hot_claims_fenced
-                        && !write_entry.sealed
-                        && self
-                            .local_version_at(row_id, EVERY_WRITE)
-                            .is_some_and(RowVersion::is_deleted) =>
-                    {
+                    None if self.hot_claims_fenced && !write_entry.sealed => {
                         #[cfg(feature = "test-failpoints")]
                         crate::test_failpoints::hot_delete_original_missing();
                         return Err(self.written_since(row_id));
@@ -10839,11 +10835,28 @@ impl TransactionVersionStore {
                     None => {
                         // A sealed original's keys are published before its hot version.
                         stripes |= key_stripe(row_id);
+                        if !self.hot_claims_fenced {
+                            raw_missing.push(row_id);
+                        }
                     }
                 }
             }
         }
         let keys = parent.lock_key_stripes(stripes);
+        if !raw_missing.is_empty() {
+            // A raw handle may have crossed a seal, but must not replace a new hot head.
+            let replaced = {
+                let versions = parent.versions.read();
+                raw_missing
+                    .iter()
+                    .copied()
+                    .find(|&row_id| versions.get(row_id).is_some())
+            };
+            if let Some(row_id) = replaced {
+                drop(keys);
+                return Err(self.written_since(row_id));
+            }
+        }
         // A fresh row, or one moved out of the fresh rows, is an insert where
         // none was seen, asked as one, a chunk under one hold of the
         // parent's versions
