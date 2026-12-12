@@ -7619,6 +7619,18 @@ impl VersionStore {
         }
     }
 
+    // A checkerless store has no snapshot view, but deletion still needs the live index key.
+    fn checkerless_index_row(&self, row_id: i64) -> Option<Row> {
+        if self.visibility_checker.is_some() || self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.versions
+            .read()
+            .get(row_id)
+            .filter(|entry| !entry.version.is_deleted())
+            .map(|entry| entry.version.data.clone())
+    }
+
     /// Mark a row as deleted during WAL replay
     ///
     /// This creates a deleted version for the row during recovery.
@@ -7627,7 +7639,8 @@ impl VersionStore {
         // Get the old row data for index removal BEFORE creating the deleted version
         let old_row = self
             .get_visible_version(row_id, txn_id.into())
-            .map(|v| v.data.clone());
+            .map(|v| v.data)
+            .or_else(|| self.checkerless_index_row(row_id));
 
         // Create a deleted version (empty data with deleted flag)
         let deleted_version = RowVersion {
@@ -10963,11 +10976,9 @@ impl TransactionVersionStore {
             let is_deleted = new_version.is_deleted();
             let new_row = &new_version.data;
 
-            // Get old version from write_set (if exists)
             let entry = self.write_set.as_ref().and_then(|ws| ws.get(row_id));
-            let old_row: Option<&crate::core::Row> = entry
-                .and_then(|entry| entry.read_version.as_ref())
-                .map(|rv| &rv.data);
+            let (old_row, checkerless) = self.previous_index_row(entry, row_id, is_deleted);
+            let old_row = old_row.or(checkerless.as_ref());
             let sealed = entry.is_some_and(|entry| entry.sealed);
             membership |= is_deleted || old_row.is_none() || sealed;
 
@@ -11286,6 +11297,23 @@ impl TransactionVersionStore {
         Ok(())
     }
 
+    fn previous_index_row<'a>(
+        &self,
+        entry: Option<&'a WriteSetEntry>,
+        row_id: i64,
+        is_deleted: bool,
+    ) -> (Option<&'a Row>, Option<Row>) {
+        let judged = entry
+            .and_then(|entry| entry.read_version.as_ref())
+            .map(|version| &version.data);
+        let checkerless = if is_deleted && judged.is_none() {
+            self.parent_store.checkerless_index_row(row_id)
+        } else {
+            None
+        };
+        (judged, checkerless)
+    }
+
     /// Fast path for single-row index updates
     ///
     /// Uses SmallVec to avoid heap allocation for indexes with 1-2 columns (most common case).
@@ -11309,11 +11337,9 @@ impl TransactionVersionStore {
         let is_deleted = new_version.is_deleted();
         let new_row = &new_version.data;
 
-        // Get old version from write_set (if exists)
         let entry = self.write_set.as_ref().and_then(|ws| ws.get(row_id));
-        let old_row: Option<&Row> = entry
-            .and_then(|entry| entry.read_version.as_ref())
-            .map(|rv| &rv.data);
+        let (old_row, checkerless) = self.previous_index_row(entry, row_id, is_deleted);
+        let old_row = old_row.or(checkerless.as_ref());
         let sealed = entry.is_some_and(|entry| entry.sealed);
         if is_deleted || old_row.is_none() || sealed {
             self.parent_store.note_membership_change();
@@ -12964,15 +12990,78 @@ mod tests {
 
     #[test]
     fn test_delete_in_a_store_without_a_checker_commits() {
-        let store = Arc::new(VersionStore::new("test_table", test_schema()));
+        checkerless_delete_releases_unique_key(|store| {
+            let mut second = TransactionVersionStore::new(Arc::clone(store), 2);
+            second.put(1, Row::new(), true).unwrap();
+            second.commit().unwrap();
+            1
+        });
+    }
+
+    #[test]
+    fn batch_delete_without_a_checker_releases_the_unique_key() {
+        checkerless_delete_releases_unique_key(|store| {
+            let mut second = TransactionVersionStore::new(Arc::clone(store), 2);
+            second
+                .put_batch_deleted([(1, Row::new()), (2, Row::new())].into_iter().collect())
+                .unwrap();
+            second.commit().unwrap();
+            2
+        });
+    }
+
+    #[test]
+    fn mark_deleted_without_a_checker_releases_the_unique_key() {
+        checkerless_delete_releases_unique_key(|store| {
+            store.mark_deleted(1, 2);
+            1
+        });
+    }
+
+    fn checkerless_delete_releases_unique_key(delete: impl FnOnce(&Arc<VersionStore>) -> i32) {
+        let schema = SchemaBuilder::new("test_table")
+            .column("id", DataType::Integer, false, true)
+            .column("k", DataType::Integer, false, false)
+            .build();
+        let store = Arc::new(VersionStore::new("test_table", schema));
+        let index = Arc::new(crate::storage::index::BTreeIndex::new(
+            "k_unique".to_string(),
+            "test_table".to_string(),
+            1,
+            "k".to_string(),
+            DataType::Integer,
+            true,
+        ));
+        store.add_index("k_unique".to_string(), index.clone());
+        let row = |id| Row::from(vec![Value::from(id), Value::from(7i64)]);
+        let key = [Value::from(7i64)];
         let mut first = TransactionVersionStore::new(Arc::clone(&store), 1);
+        first.put(1, row(1i64), false).unwrap();
         first
-            .put(1, Row::from(vec![Value::from(42)]), false)
+            .put(
+                2,
+                Row::from(vec![Value::from(2i64), Value::from(8i64)]),
+                false,
+            )
             .unwrap();
         first.commit().unwrap();
-        let mut second = TransactionVersionStore::new(Arc::clone(&store), 2);
-        second.put(1, Row::new(), true).unwrap();
-        second.commit().unwrap();
+        assert_eq!(index.get_row_ids_equal(&key).as_slice(), &[1]);
+
+        let cleaned = delete(&store);
+        let before_gc = index.get_row_ids_equal(&key);
+        assert_eq!(
+            store.cleanup_deleted_rows(std::time::Duration::ZERO),
+            cleaned
+        );
+        let after_gc = index.get_row_ids_equal(&key);
+        let mut third = TransactionVersionStore::new(Arc::clone(&store), 3);
+        third.put(3, row(3i64), false).unwrap();
+        let reinsert = third.commit();
+        assert!(
+            before_gc.is_empty() && after_gc.is_empty() && reinsert.is_ok(),
+            "old membership before GC: {before_gc:?}, after GC: {after_gc:?}; new PK commit: {reinsert:?}"
+        );
+        assert_eq!(index.get_row_ids_equal(&key).as_slice(), &[3]);
     }
 
     #[test]
