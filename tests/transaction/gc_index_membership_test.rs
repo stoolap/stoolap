@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use stoolap::test_failpoints as fp;
-use stoolap::{Database, Value};
+use stoolap::{Database, Error, Value};
 
 fn setup(db: &Database, unique: bool) {
     db.execute(
@@ -153,16 +152,31 @@ fn gc_respects_a_snapshot_and_rollback_preserves_index_membership() {
 fn a_failed_delete_commit_restores_index_membership() {
     let _guard = fp::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
-    let dsn = format!(
-        "file://{}?checkpoint_interval=3600&checkpoint_on_close=off",
-        dir.path().display()
-    );
-    let db = Database::open(&dsn).unwrap();
+    let other_dir = tempfile::tempdir().unwrap();
+    let open = |dir: &tempfile::TempDir| {
+        Database::open(&format!(
+            "file://{}?sync_mode=full&checkpoint_interval=3600&checkpoint_on_close=off",
+            dir.path().display()
+        ))
+        .unwrap()
+    };
+    let db = open(&dir);
+    let other = open(&other_dir);
     setup(&db, true);
-    fp::before_commit_marker(|| fp::WAL_WRITE_FAIL.store(true, Ordering::SeqCst));
+    setup(&other, true);
+    let target = dir.path().to_path_buf();
+    fp::before_commit_marker(move || {
+        fp::fail_wal_syncs_under(Some(&target));
+        assert_eq!(
+            other
+                .execute("INSERT INTO t VALUES (3, 9, 30)", ())
+                .unwrap(),
+            1
+        );
+    });
     let result = db.execute("DELETE FROM t WHERE v <= 20", ());
-    fp::WAL_WRITE_FAIL.store(false, Ordering::SeqCst);
-    assert!(result.is_err(), "the commit marker must fail");
+    fp::fail_wal_syncs_under(None);
+    assert_eq!(result, Err(Error::internal("failpoint: WAL sync")));
     assert_eq!(gc(&db), 0);
     assert_members(&db, &[1]);
     assert_eq!(members(&db, "id", 2), [2]);
