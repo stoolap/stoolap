@@ -12092,7 +12092,8 @@ impl TransactionEngineOperations for EngineOperations {
                 } else {
                     let layout = version_store.layout();
                     let unique_at = version_store.unique_generation();
-                    let store = TransactionVersionStore::new(Arc::clone(&version_store), txn_id);
+                    let store =
+                        TransactionVersionStore::new_for_engine(Arc::clone(&version_store), txn_id);
                     let new_store =
                         Arc::new(TxnTableStore::admitted_with(store, layout, unique_at));
                     // Built in place first: a store borrowed before it moves is copied

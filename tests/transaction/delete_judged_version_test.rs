@@ -98,6 +98,156 @@ fn index_delete_refuses_a_row_changed_after_it_was_judged() {
     check_delete("memory://delete_judged_index", true, "delete-index");
 }
 
+fn check_delete_after_gc(dsn: &str, indexed: bool, path: &'static str, reinsert: bool) {
+    let _guard = test_failpoints::FailpointGuard::new();
+    let db = setup(dsn, indexed);
+    let other = db.clone();
+    let store = db.engine().get_version_store("t").unwrap();
+    let before_gc = store.clone();
+    test_failpoints::after_hot_rows_judged(move |actual| {
+        assert_eq!(actual, path);
+        assert_eq!(other.execute("DELETE FROM t WHERE id = 1", ()).unwrap(), 1);
+        assert_eq!(
+            other
+                .engine()
+                .vacuum(Some("t"), std::time::Duration::ZERO)
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(before_gc.get_latest_version_id(1), None);
+    });
+
+    db.execute("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED", ())
+        .unwrap();
+    assert_eq!(db.execute("DELETE FROM t WHERE v = 1", ()).unwrap(), 2);
+
+    let other = db.clone();
+    let before_reinsert = store.clone();
+    let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+    let reached_hook = reached.clone();
+    let at_missing_original = move || {
+        if reached_hook.replace(true) {
+            return;
+        }
+        assert_eq!(before_reinsert.get_latest_version_id(1), None);
+        if reinsert {
+            assert_eq!(other.execute("INSERT INTO t VALUES (1, 2)", ()).unwrap(), 1);
+        }
+    };
+    let at_key_stripes = at_missing_original.clone();
+    test_failpoints::before_key_stripes_locked(move |_| at_key_stripes());
+    test_failpoints::after_hot_delete_original_missing(at_missing_original);
+    let answer = db.execute("COMMIT", ());
+    assert!(reached.get(), "commit did not observe the missing original");
+    let survivor = db.query_one::<i64, _>("SELECT v FROM t WHERE id = 1", ());
+    assert!(
+        matches!(
+            answer,
+            Err(Error::WriteConflict {
+                row_id: Some(1),
+                ..
+            })
+        ),
+        "expected a conflict on the collected row, got {answer:?}; new row: {survivor:?}"
+    );
+    if reinsert {
+        assert_eq!(survivor.unwrap(), 2);
+        if indexed {
+            let index = store.get_index("t_v").unwrap();
+            let entries = index.find(&[2i64.into()]).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].row_id, 1);
+        }
+    } else {
+        assert_eq!(store.get_latest_version_id(1), None);
+    }
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT v FROM t WHERE id = 3", ())
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.clone()
+            .execute("DELETE FROM t WHERE id = 3", ())
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn scan_delete_refuses_a_reinsert_after_gc_before_key_lock() {
+    check_delete_after_gc("memory://delete_judged_gc_scan", false, "delete-scan", true);
+}
+
+#[test]
+fn index_delete_refuses_a_reinsert_after_gc_before_key_lock() {
+    check_delete_after_gc(
+        "memory://delete_judged_gc_index",
+        true,
+        "delete-index",
+        true,
+    );
+}
+
+#[test]
+fn scan_delete_refuses_an_original_that_gc_removed_without_reinsert() {
+    check_delete_after_gc(
+        "memory://delete_judged_gc_absent",
+        false,
+        "delete-scan",
+        false,
+    );
+}
+
+#[test]
+fn scan_delete_can_commit_with_an_original_read_from_a_volume() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = setup(
+        &format!(
+            "file://{}?checkpoint_on_close=off&checkpoint_interval=0",
+            dir.path().display()
+        ),
+        false,
+    );
+    let store = db.engine().get_version_store("t").unwrap();
+    db.engine().seal_for_test().unwrap();
+    assert_eq!(store.get_latest_version_id(1), None);
+    assert!(!db.engine().volume_stats().is_empty());
+    assert_eq!(db.execute("DELETE FROM t WHERE v = 1", ()).unwrap(), 2);
+    assert_eq!(db.query_one::<i64, _>("SELECT id FROM t", ()).unwrap(), 2);
+}
+
+#[test]
+fn scan_delete_keeps_the_sealed_original_of_a_locally_updated_row() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = setup(
+        &format!(
+            "file://{}?checkpoint_on_close=off&checkpoint_interval=0",
+            dir.path().display()
+        ),
+        false,
+    );
+    db.engine().seal_for_test().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    assert_eq!(store.get_latest_version_id(1), None);
+    db.execute("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED", ())
+        .unwrap();
+    assert_eq!(
+        db.execute("UPDATE t SET v = 9 WHERE id = 1", ()).unwrap(),
+        1
+    );
+    assert_eq!(db.execute("DELETE FROM t WHERE v = 9", ()).unwrap(), 1);
+    db.execute("COMMIT", ()).unwrap();
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT COUNT(*) FROM t WHERE id = 1", ())
+            .unwrap(),
+        0
+    );
+}
+
 #[test]
 fn arena_index_delete_checks_the_judged_residual_and_releases_claims_on_rollback() {
     let _guard = test_failpoints::FailpointGuard::new();

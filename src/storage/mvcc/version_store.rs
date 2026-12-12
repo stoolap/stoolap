@@ -9226,6 +9226,8 @@ pub struct TransactionVersionStore {
     parent_store: Arc<VersionStore>,
     /// This transaction's ID
     txn_id: i64,
+    /// Engine handles take hot row claims under the table's seal fence.
+    hot_claims_fenced: bool,
     /// Write set for conflict detection
     /// Lazily allocated on first write to avoid allocation overhead for read-only queries
     write_set: Option<I64Map<WriteSetEntry>>,
@@ -9566,6 +9568,7 @@ impl TransactionVersionStore {
             fresh: None,
             parent_store,
             txn_id,
+            hot_claims_fenced: false,
             write_set: None,
             index_undo: Mutex::new(SmallVec::new()),
             removals: Mutex::new(None),
@@ -9577,6 +9580,12 @@ impl TransactionVersionStore {
             inserting: AtomicBool::new(false),
             local_indexes: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn new_for_engine(parent_store: Arc<VersionStore>, txn_id: i64) -> Self {
+        let mut store = Self::new(parent_store, txn_id);
+        store.hot_claims_fenced = true;
+        store
     }
 
     /// The rows the transaction holds
@@ -10770,12 +10779,9 @@ impl TransactionVersionStore {
 
     /// OCC validation that tolerates seal-removed rows.
     ///
-    /// If a row is missing from the hot B-tree, it was moved to cold by seal.
-    /// This is not a conflict for READ COMMITTED transactions. The transaction
-    /// read the row data into its local txn_versions before seal removed it.
-    /// On commit, the updated version is re-inserted into hot, and the
-    /// skip-set dedup mechanism ensures the stale cold version is shadowed.
-    /// Seal also skips rows claimed by active transactions (uncommitted_writes).
+    /// A sealed original may be absent from the hot B-tree. For engine
+    /// DELETE, a hot original was read and claimed under the seal fence,
+    /// and seal skips claimed rows, so its absence is a conflict.
     ///
     /// For INSERT paths (read_version is None), we still check whether another
     /// transaction concurrently inserted the same row_id to prevent lost writes
@@ -10820,14 +10826,18 @@ impl TransactionVersionStore {
                         ));
                     }
                     Some(_) => {}
+                    None if self.hot_claims_fenced
+                        && !write_entry.sealed
+                        && self
+                            .local_version_at(row_id, EVERY_WRITE)
+                            .is_some_and(RowVersion::is_deleted) =>
+                    {
+                        #[cfg(feature = "test-failpoints")]
+                        crate::test_failpoints::hot_delete_original_missing();
+                        return Err(self.written_since(row_id));
+                    }
                     None => {
-                        // Row is absent from the hot B-tree. This happens when seal
-                        // moved the row to cold storage between our read and commit.
-                        // This is NOT a real conflict — the row data is unchanged,
-                        // just relocated. Skip the conflict check for this row.
-                        // The commit will add the updated version to hot, and the
-                        // skip-set mechanism at scan time handles dedup with cold.
-                        // Its index entries come before any version of it in memory
+                        // A sealed original's keys are published before its hot version.
                         stripes |= key_stripe(row_id);
                     }
                 }
@@ -10946,9 +10956,7 @@ impl TransactionVersionStore {
         // are published
         let layout = self.layout_bound();
         self.parent_store.check_layout(layout)?;
-        // OCC validation: detect concurrent write conflicts.
-        // Rows removed by seal (missing from hot B-tree) are not conflicts —
-        // they were moved to cold segments, not modified by another transaction.
+        // Check conflicts before the indexes see the write.
         let keys = self.check_and_hold_keys(&self.parent_store)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::commit_index_capture_next();

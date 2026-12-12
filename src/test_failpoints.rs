@@ -488,6 +488,22 @@ pub(crate) fn hot_rows_judged(read: &'static str) {
     }
 }
 
+thread_local! {
+    static HOT_DELETE_ORIGINAL_MISSING_HOOK: HookSlot = RefCell::new(None);
+}
+
+/// Run once before a hot DELETE commit refuses a missing original.
+pub fn after_hot_delete_original_missing(hook: impl FnOnce() + 'static) {
+    HOT_DELETE_ORIGINAL_MISSING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn hot_delete_original_missing() {
+    let hook = HOT_DELETE_ORIGINAL_MISSING_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 type FlagHook = Box<dyn FnOnce(bool)>;
 
 thread_local! {
@@ -5126,6 +5142,8 @@ pub fn reset_all() {
     STATEMENT_VOLUMES_HOOK.with(|slot| *slot.borrow_mut() = None);
     ESTIMATE_COLD_VIEW_HOOK.with(|slot| *slot.borrow_mut() = None);
     HOT_ROWS_JUDGED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    HOT_DELETE_ORIGINAL_MISSING_HOOK.with(|slot| *slot.borrow_mut() = None);
+    STRIPES_LOCKING_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_ROUND_PREPARED_HOOK.with(|slot| *slot.borrow_mut() = None);
     IN_MEMBER_PROBED_HOOK.with(|slot| *slot.borrow_mut() = None);
     HOT_TOP_K_VISIT_HOOK.with(|slot| *slot.borrow_mut() = None);
