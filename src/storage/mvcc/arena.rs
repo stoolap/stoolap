@@ -358,6 +358,18 @@ impl RowArena {
         }
     }
 
+    #[inline]
+    pub(super) fn try_read_guard(&self) -> Option<ArenaReadGuard<'_>> {
+        self.inner.try_read().map(|inner| ArenaReadGuard { inner })
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_write_for_test(
+        &self,
+    ) -> parking_lot::MappedRwLockWriteGuard<'_, [ArenaRowMeta]> {
+        parking_lot::RwLockWriteGuard::map(self.inner.write(), |inner| &mut inner.meta[..])
+    }
+
     /// Get Arc for a row by arena index - O(1) clone
     #[inline]
     pub fn get_arc(&self, arena_idx: usize) -> Option<CompactArc<[Value]>> {

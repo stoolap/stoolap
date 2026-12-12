@@ -1421,16 +1421,32 @@ type HeldStore<'s> = (
     &'s [CompactArc<[Value]>],
 );
 
+pub(crate) struct IndexDeleteRead {
+    row_id: i64,
+    pub(crate) data: Row,
+    txn_id: i64,
+}
+
+impl IndexDeleteRead {
+    fn visible(row_id: i64, data: Row, txn_id: i64) -> Self {
+        Self {
+            row_id,
+            data,
+            txn_id,
+        }
+    }
+}
+
 /// Passes `callback` the row the reader sees of each of `row_ids` that has
 /// one: false once `callback` stops. `TIMED` charges `meter` each older
 /// version it passes
 #[inline(always)]
-fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool>(
+fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool, const EXACT: bool>(
     row_ids: &[i64],
     (versions, arena_meta, arena_data): HeldStore<'_>,
     checker: &ReaderChecker<'_, '_, C>,
     txn_id: i64,
-    (callback, (deadline, unpaid)): (&mut impl FnMut(i64, Row) -> bool, Meter<'_>),
+    (callback, (deadline, unpaid)): (&mut impl FnMut(i64, Row, i64) -> bool, Meter<'_>),
 ) -> crate::core::Result<bool> {
     for &row_id in row_ids {
         // Speculative arena probe: O(1) for auto-increment PKs
@@ -1443,7 +1459,7 @@ fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool>(
                         || !checker.is_visible(meta.deleted_at_txn_id, txn_id)
                     {
                         let row = Row::from_arc(CompactArc::clone(&arena_data[probe_idx]));
-                        if !callback(row_id, row) {
+                        if !callback(row_id, row, meta.txn_id) {
                             return Ok(false);
                         }
                     }
@@ -1468,7 +1484,7 @@ fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool>(
                     } else {
                         chain.version.data.clone()
                     };
-                    if !callback(row_id, row) {
+                    if !callback(row_id, row, head_txn_id) {
                         return Ok(false);
                     }
                 }
@@ -1478,7 +1494,9 @@ fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool>(
             // Traverse version chain for older visible versions
             let mut current: Option<&VersionChainEntry> = chain.prev.as_ref().map(|b| b.as_ref());
             while let Some(e) = current {
-                if TIMED {
+                if TIMED && EXACT {
+                    deadline.charge(DeadlineSite::StorageRead, 1)?;
+                } else if TIMED {
                     deadline.charge_one(DeadlineSite::StorageRead, unpaid)?;
                 }
                 if checker.is_visible(e.version.txn_id, txn_id) {
@@ -1494,7 +1512,7 @@ fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool>(
                         } else {
                             e.version.data.clone()
                         };
-                        if !callback(row_id, row) {
+                        if !callback(row_id, row, e.version.txn_id) {
                             return Ok(false);
                         }
                     }
@@ -4593,17 +4611,18 @@ impl VersionStore {
         let arena_guard = self.arena.read_guard();
         let store = (&*versions, arena_guard.meta(), arena_guard.data());
         let mut unpaid = 0usize;
+        let mut data_only = |id, row, _| callback(id, row);
         if TIMED {
             for ids in row_ids.chunks(CHARGE_BEAT) {
                 deadline.charge(DeadlineSite::StorageRead, ids.len())?;
-                let each = (&mut callback, (deadline, &mut unpaid));
-                if !each_visible_of::<_, true>(ids, store, &checker, txn_id, each)? {
+                let each = (&mut data_only, (deadline, &mut unpaid));
+                if !each_visible_of::<_, true, false>(ids, store, &checker, txn_id, each)? {
                     break;
                 }
             }
         } else {
-            let each = (&mut callback, (deadline, &mut unpaid));
-            each_visible_of::<_, false>(row_ids, store, &checker, txn_id, each)?;
+            let each = (&mut data_only, (deadline, &mut unpaid));
+            each_visible_of::<_, false, false>(row_ids, store, &checker, txn_id, each)?;
         }
         Ok(())
     }
@@ -4797,10 +4816,128 @@ impl VersionStore {
     ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::note_read("vs.get_visible_versions_for_update");
+        let reader = txn_id.into();
         match deadline.is_none() {
-            true => self.versions_for_update::<false>(row_ids, txn_id, deadline),
-            false => self.versions_for_update_timed(row_ids, txn_id, deadline),
+            true => self.versions_for_update::<false>(row_ids, reader, deadline),
+            false => self.versions_for_update_timed(row_ids, reader, deadline),
         }
+    }
+
+    /// Fetch versions for index DELETE, also charging for the candidate lookups.
+    pub(crate) fn visible_versions_for_delete(
+        &self,
+        row_ids: &[i64],
+        reader: Reader<'_>,
+        deadline: Deadline,
+        arena_hint: bool,
+    ) -> crate::core::Result<Vec<IndexDeleteRead>> {
+        if self.closed.load(Ordering::Acquire) || row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(checker) = self.visibility_checker.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let checker = reader.over(&**checker);
+        let versions = self.snapshot_versions();
+        if versions.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let probe_arena = arena_hint && row_ids.len() <= versions.len();
+        let mut candidates = Vec::with_capacity(if probe_arena {
+            row_ids.len().min(CHARGE_BEAT)
+        } else {
+            0
+        });
+        #[cfg(test)]
+        tests::INDEX_DELETE_SCRATCH_CAPACITY
+            .with(|capacity| capacity.set((candidates.capacity(), 0)));
+        let mut results = Vec::new();
+        let tree: HeldStore<'_> = (&versions, &[], &[]);
+        let timed = !deadline.is_none();
+        let from_tree = |ids: &[i64], mut push: &mut dyn FnMut(i64, Row, i64) -> bool| {
+            let mut unused = 0usize;
+            if timed {
+                let each = (&mut push, (deadline, &mut unused));
+                each_visible_of::<_, true, true>(ids, tree, &checker, reader.txn_id, each)
+            } else {
+                let each = (&mut push, (deadline, &mut unused));
+                each_visible_of::<_, false, true>(ids, tree, &checker, reader.txn_id, each)
+            }
+        };
+
+        for ids in row_ids.chunks(CHARGE_BEAT) {
+            if timed {
+                deadline.charge(DeadlineSite::StorageRead, ids.len())?;
+            }
+            if probe_arena
+                && let Some(live) = self.versions.try_read()
+                && live.same_root(&versions)
+                && let Some(arena) = self.arena.try_read_guard()
+            {
+                debug_assert!(candidates.is_empty() && candidates.capacity() >= ids.len());
+                for &id in ids {
+                    let idx = id.wrapping_sub(1) as usize;
+                    // During GC a matching deleted slot may belong to an older insertion.
+                    if id > 0
+                        && let Some(meta) = arena.meta().get(idx)
+                        && meta.row_id == id
+                        && meta.deleted_at_txn_id == 0
+                    {
+                        let row = Row::from_arc(CompactArc::clone(&arena.data()[idx]));
+                        candidates.push(IndexDeleteRead::visible(id, row, meta.txn_id));
+                    } else {
+                        candidates.push(IndexDeleteRead::visible(id, Row::new(), 0));
+                    }
+                }
+            }
+
+            if candidates.is_empty() {
+                from_tree(ids, &mut |id, row, txn| {
+                    results.push(IndexDeleteRead::visible(id, row, txn));
+                    true
+                })?;
+                continue;
+            }
+
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::note_read("vs.visible_versions_for_delete.arena_batch");
+            let mut kept = 0;
+            for i in 0..candidates.len() {
+                let IndexDeleteRead { row_id, txn_id, .. } = candidates[i];
+                let found = if txn_id != 0 && checker.is_visible(txn_id, reader.txn_id) {
+                    true
+                } else {
+                    let mut found = false;
+                    from_tree(std::slice::from_ref(&row_id), &mut |id, row, txn| {
+                        candidates[i] = IndexDeleteRead::visible(id, row, txn);
+                        found = true;
+                        true
+                    })?;
+                    found
+                };
+                if found {
+                    if kept != i {
+                        candidates.swap(kept, i);
+                    }
+                    kept += 1;
+                }
+            }
+            candidates.truncate(kept);
+            if kept != 0 && row_ids.len() == ids.len() {
+                return Ok(candidates);
+            }
+            if results.capacity() - results.len() < kept {
+                let capacity = (results.capacity() * 2).max(results.len() + kept);
+                results.reserve_exact(capacity.min(row_ids.len()) - results.len());
+            }
+            results.append(&mut candidates);
+        }
+        #[cfg(test)]
+        tests::INDEX_DELETE_SCRATCH_CAPACITY.with(|capacity| {
+            capacity.set((capacity.get().0, candidates.capacity()));
+        });
+        Ok(results)
     }
 
     /// [`Self::versions_for_update`] charged, compiled apart so the untimed
@@ -4809,19 +4946,19 @@ impl VersionStore {
     fn versions_for_update_timed(
         &self,
         row_ids: &[i64],
-        txn_id: i64,
+        reader: Reader<'_>,
         deadline: Deadline,
     ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
-        self.versions_for_update::<true>(row_ids, txn_id, deadline)
+        self.versions_for_update::<true>(row_ids, reader, deadline)
     }
 
     /// [`Self::get_visible_versions_for_update`]; `TIMED` charges `deadline`
-    /// each older version a chain walk passes
+    /// for each older version passed
     #[inline(always)]
     fn versions_for_update<const TIMED: bool>(
         &self,
         row_ids: &[i64],
-        txn_id: i64,
+        reader: Reader<'_>,
         deadline: Deadline,
     ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
         if self.closed.load(Ordering::Acquire) {
@@ -4829,14 +4966,17 @@ impl VersionStore {
         }
 
         let checker = match self.visibility_checker.as_ref() {
-            Some(c) => c,
+            Some(c) => reader.over(&**c),
             None => return Ok(Vec::new()),
         };
-
-        let mut results = Vec::with_capacity(row_ids.len());
+        let txn_id = reader.txn_id;
 
         // Clone CowBTree to release read lock early, allowing concurrent commits
         let versions = self.snapshot_versions();
+        if versions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results = Vec::with_capacity(row_ids.len());
 
         for &row_id in row_ids {
             if let Some(chain) = versions.get(row_id) {
@@ -10419,7 +10559,24 @@ impl TransactionVersionStore {
         &mut self,
         rows: Vec<(i64, Row, RowVersion)>,
     ) -> Result<(), Error> {
-        if rows.is_empty() {
+        self.put_batch_deleted_versioned(rows.into_iter())
+    }
+
+    pub(crate) fn put_batch_deleted_from_reads(
+        &mut self,
+        rows: Vec<IndexDeleteRead>,
+    ) -> Result<(), Error> {
+        self.put_batch_deleted_versioned(rows.into_iter().map(|read| {
+            let original = RowVersion::new_with_timestamp(read.txn_id, read.data.clone(), 0);
+            (read.row_id, read.data, original)
+        }))
+    }
+
+    fn put_batch_deleted_versioned(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = (i64, Row, RowVersion)>,
+    ) -> Result<(), Error> {
+        if rows.len() == 0 {
             return Ok(());
         }
         // Get timestamp once for all rows in the batch
@@ -11816,6 +11973,10 @@ mod tests {
     use super::*;
     use crate::core::Value;
     use std::sync::atomic::AtomicI64;
+
+    thread_local! {
+        pub(super) static INDEX_DELETE_SCRATCH_CAPACITY: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
 
     #[test]
     fn a_pool_keeps_a_small_map_and_frees_a_large_one() {
@@ -14392,6 +14553,286 @@ mod tests {
         };
         store.add_version_single(1, version, None).unwrap();
         txn_id
+    }
+
+    #[test]
+    fn dense_update_reserves_its_version_buffer_once() {
+        let (registry, store) = registry_store(1);
+        let (writer, _) = registry.begin_transaction();
+        let ids: Vec<i64> = (1..=65_537).collect();
+        let deadlines = [Deadline::NONE, Deadline::after_ms(60_000)];
+        for deadline in deadlines {
+            assert_eq!(
+                store
+                    .get_visible_versions_for_update(&ids, writer, deadline)
+                    .unwrap()
+                    .capacity(),
+                0,
+                "empty root"
+            );
+        }
+        registry.start_commit(writer);
+        let row = Row::from(vec![Value::Integer(1)]);
+        let versions = ids
+            .iter()
+            .map(|&id| (id, RowVersion::new(writer, row.clone())))
+            .collect();
+        store.add_versions_batch(versions, None).unwrap();
+        registry.complete_commit(writer);
+        let (reader, _) = registry.begin_transaction();
+        for deadline in deadlines {
+            let results = store
+                .get_visible_versions_for_update(&ids, reader, deadline)
+                .unwrap();
+            assert_eq!(results.len(), ids.len());
+            assert_eq!(results.capacity(), ids.len(), "dense update buffer");
+        }
+    }
+
+    #[test]
+    fn indexed_delete_version_buffer_grows_only_for_visible_rows() {
+        for deadline in [Deadline::NONE, Deadline::after_ms(60_000)] {
+            let (registry, store) = registry_store(1);
+            let ids: Vec<i64> = (1..=8192).collect();
+            let (reader, _) = registry.begin_transaction();
+            let empty = store
+                .visible_versions_for_delete(&ids, reader.into(), deadline, true)
+                .unwrap();
+            assert_eq!(empty.capacity(), 0, "empty root");
+
+            let writer = publish(&registry, &store, false);
+            registry.complete_commit(writer);
+            let missing = store
+                .visible_versions_for_delete(&ids[1..], reader.into(), deadline, true)
+                .unwrap();
+            assert_eq!(missing.capacity(), 0, "no visible results");
+            let sparse = store
+                .visible_versions_for_delete(&ids, reader.into(), deadline, true)
+                .unwrap();
+            assert_eq!(sparse.len(), 1);
+            assert_eq!(sparse[0].txn_id, writer);
+            assert!(
+                sparse.capacity() < 16,
+                "one result, capacity {}",
+                sparse.capacity()
+            );
+        }
+    }
+
+    #[test]
+    fn arena_delete_read_does_not_reserve_one_slot_per_invisible_candidate() {
+        let (registry, store) = registry_store(1);
+        let ids: Vec<i64> = (1..=8192).collect();
+        let (writer, _) = registry.begin_transaction();
+        registry.start_commit(writer);
+        let row = Row::from(vec![Value::Integer(1)]);
+        store
+            .add_versions_batch(
+                ids.iter()
+                    .map(|&id| (id, RowVersion::new(writer, row.clone())))
+                    .collect(),
+                None,
+            )
+            .unwrap();
+        registry.complete_commit(writer);
+        let (deleter, _) = registry.begin_transaction();
+        registry.start_commit(deleter);
+        store
+            .add_versions_batch(
+                ids.iter()
+                    .map(|&id| {
+                        (
+                            id,
+                            RowVersion {
+                                txn_id: deleter,
+                                deleted_at_txn_id: deleter,
+                                data: row.clone(),
+                                create_time: 0,
+                            },
+                        )
+                    })
+                    .collect(),
+                None,
+            )
+            .unwrap();
+        registry.complete_commit(deleter);
+        assert_eq!(store.versions.read().len(), ids.len());
+        let (reader, _) = registry.begin_transaction();
+        let results = store
+            .visible_versions_for_delete(&ids, reader.into(), Deadline::NONE, true)
+            .unwrap();
+        assert!(results.is_empty());
+        assert_eq!(
+            results.capacity(),
+            0,
+            "result capacity after zero visible rows"
+        );
+        assert_eq!(
+            INDEX_DELETE_SCRATCH_CAPACITY.with(std::cell::Cell::get),
+            (CHARGE_BEAT, CHARGE_BEAT),
+            "initial and peak arena scratch capacity"
+        );
+    }
+
+    fn assert_arena_delete_read_does_not_wait(hold_arena: bool) {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let (registry, store) = registry_store(1);
+        let first = publish(&registry, &store, false);
+        registry.complete_commit(first);
+        let (reader, _) = registry.begin_transaction();
+        let limit = Duration::from_secs(2);
+        std::thread::scope(|scope| {
+            let (captured, root) = channel();
+            let (resume, proceed) = channel();
+            let (finished, read) = channel();
+            let store = &store;
+            scope.spawn(move || {
+                crate::test_failpoints::after_version_root(move || {
+                    captured.send(()).unwrap();
+                    proceed.recv_timeout(limit).unwrap();
+                });
+                let rows = store
+                    .visible_versions_for_delete(
+                        &[1],
+                        reader.into(),
+                        Deadline::after_ms(60_000),
+                        true,
+                    )
+                    .unwrap();
+                let _ = finished.send(rows);
+            });
+            root.recv_timeout(limit).unwrap();
+            let rows = if hold_arena {
+                let _arena = store.arena.hold_write_for_test();
+                resume.send(()).unwrap();
+                read.recv_timeout(limit)
+            } else {
+                let _versions = store.versions.write();
+                resume.send(()).unwrap();
+                read.recv_timeout(limit)
+            }
+            .expect("candidate read waited for a write guard");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].data.get(0), rows[0].txn_id),
+                (Some(&Value::Integer(first)), first)
+            );
+        });
+    }
+
+    #[test]
+    fn arena_delete_read_does_not_wait_for_the_live_versions_lock() {
+        assert_arena_delete_read_does_not_wait(false);
+    }
+
+    #[test]
+    fn arena_delete_read_does_not_wait_for_the_arena_lock() {
+        assert_arena_delete_read_does_not_wait(true);
+    }
+
+    #[test]
+    fn arena_delete_read_keeps_the_payloads_writer_across_delete_and_reinsert() {
+        let (registry, store) = registry_store(8);
+        let first = publish(&registry, &store, false);
+        let original = Row::from(vec![Value::Integer(first)]);
+        let second = 100;
+        store
+            .add_version_single(second, RowVersion::new(first, original.clone()), None)
+            .unwrap();
+        registry.complete_commit(first);
+        let view = registry.capture_view();
+        let (reader, _) = registry.begin_transaction();
+        let old = Reader {
+            txn_id: reader,
+            view: Some(&view),
+        };
+        let ids = [1, second];
+
+        let deleted = publish(&registry, &store, true);
+        registry.complete_commit(deleted);
+        let old_rows = store
+            .visible_versions_for_delete(&ids, old, Deadline::NONE, true)
+            .unwrap();
+        assert_eq!(old_rows.len(), 2);
+        for (old, expected_id) in old_rows.into_iter().zip(ids) {
+            assert_eq!(
+                (old.row_id, &old.data, old.txn_id),
+                (expected_id, &original, first)
+            );
+        }
+        let latest = store
+            .visible_versions_for_delete(&ids, reader.into(), Deadline::NONE, true)
+            .unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!((latest[0].row_id, latest[0].txn_id), (second, first));
+
+        let reinserted = publish(&registry, &store, false);
+        registry.complete_commit(reinserted);
+        let old_rows = store
+            .visible_versions_for_delete(&ids, old, Deadline::NONE, true)
+            .unwrap();
+        assert_eq!(old_rows.len(), 2);
+        assert_eq!((&old_rows[0].data, old_rows[0].txn_id), (&original, first));
+        let latest = store
+            .visible_versions_for_delete(&ids, reader.into(), Deadline::NONE, true)
+            .unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(
+            (latest[0].data.get(0), latest[0].txn_id),
+            (Some(&Value::Integer(reinserted)), reinserted)
+        );
+    }
+
+    #[test]
+    fn arena_delete_read_finds_the_reinsert_before_gc_clears_the_old_slot() {
+        let _guard = crate::test_failpoints::FailpointGuard::new();
+        let (registry, store) = registry_store(8);
+        let store = Arc::new(store);
+        let inserted = publish(&registry, &store, false);
+        registry.complete_commit(inserted);
+        let deleted = publish(&registry, &store, true);
+        registry.complete_commit(deleted);
+
+        let (other_registry, other_store) = (registry.clone(), store.clone());
+        crate::test_failpoints::after_gc_rows_removed(move || {
+            let reinserted = publish(&other_registry, &other_store, false);
+            other_registry.complete_commit(reinserted);
+            let (reader, _) = other_registry.begin_transaction();
+            let rows = other_store
+                .visible_versions_for_delete(&[1], reader.into(), Deadline::NONE, true)
+                .unwrap();
+            assert_eq!(rows.len(), 1, "candidate read skipped the live reinsert");
+            assert_eq!(
+                (rows[0].data.get(0), rows[0].txn_id),
+                (Some(&Value::Integer(reinserted)), reinserted)
+            );
+        });
+        assert_eq!(store.cleanup_deleted_rows(std::time::Duration::ZERO), 1);
+    }
+
+    #[test]
+    fn arena_delete_read_uses_the_captured_tree_if_the_arena_changes() {
+        let _guard = crate::test_failpoints::FailpointGuard::new();
+        let (registry, store) = registry_store(8);
+        let store = Arc::new(store);
+        let first = publish(&registry, &store, false);
+        registry.complete_commit(first);
+        let (reader, _) = registry.begin_transaction();
+        let (registry_2, store_2) = (registry.clone(), store.clone());
+        crate::test_failpoints::after_version_root(move || {
+            let second = publish(&registry_2, &store_2, false);
+            registry_2.complete_commit(second);
+        });
+        let rows = store
+            .visible_versions_for_delete(&[1], reader.into(), Deadline::NONE, true)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].data.get(0), rows[0].txn_id),
+            (Some(&Value::Integer(first)), first)
+        );
     }
 
     #[test]

@@ -702,6 +702,12 @@ impl MVCCTable {
         self.local_store().map(|store| store.write_for(self.layout))
     }
 
+    #[inline(never)]
+    fn delete_judged_version(&self, row_id: i64, version: RowVersion) -> Result<()> {
+        self.writes()?
+            .put_with_original(row_id, version.data.clone(), version, true)
+    }
+
     /// The transaction's local store of this table: a read handle has none
     /// and takes no write
     fn local_store(&self) -> Result<&TxnTableStore> {
@@ -3301,6 +3307,8 @@ impl MVCCTable {
             )?;
             plan.hot.truncate(kept);
         }
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::hot_rows_judged("update");
         self.set_planned(plan, start, setter)
     }
 
@@ -4304,7 +4312,7 @@ impl Table for MVCCTable {
                 ));
                 // OPTIMIZATION: Batch collect rows to delete, then batch put
                 // This reduces lock contention from 2N locks to 2 locks for N rows
-                let mut rows_to_delete = RowVec::with_capacity(filtered_row_ids.len());
+                let mut rows_to_delete = RowVec::with_capacity(0);
 
                 // Step 1: Check local versions first (single lock acquisition)
                 // Use get_local_version to distinguish "no local version" from "locally deleted"
@@ -4337,33 +4345,43 @@ impl Table for MVCCTable {
                 )?;
                 rows_to_delete.truncate(kept);
 
-                // Step 2: Batch fetch remaining from version store (1 lock for N rows)
-                if !remaining_row_ids.is_empty() {
-                    let store = &self.version_store;
-                    let mut batch_rows = match deadline.is_none() {
-                        true => store.get_visible_versions_batch(&remaining_row_ids, self.reader()),
-                        false => store.get_visible_versions_batch_charged(
-                            &remaining_row_ids,
-                            self.reader(),
-                            deadline,
-                        )?,
-                    };
-                    for batch in batch_rows.chunks_mut(CHARGE_BEAT) {
-                        deadline.charge(DeadlineSite::StorageDelete, batch.len())?;
-                        for (row_id, row) in batch.iter_mut() {
-                            // Re-apply filter (index may be partial match)
-                            if passes(expr, fallible, row)? {
-                                rows_to_delete.push((*row_id, std::mem::take(row)));
+                let mut committed = if remaining_row_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    self.version_store.visible_versions_for_delete(
+                        &remaining_row_ids,
+                        self.reader(),
+                        deadline,
+                        matches!(
+                            index,
+                            IndexPlan::Read {
+                                read: Read::Equal,
+                                ..
                             }
-                        }
-                    }
-                }
+                        ),
+                    )?
+                };
+                let kept = keep_passing(
+                    &mut committed,
+                    0,
+                    |read| &read.data,
+                    expr,
+                    fallible,
+                    deadline,
+                    DeadlineSite::StorageDelete,
+                )?;
+                committed.truncate(kept);
                 self.check_read()?;
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::hot_rows_judged("delete-index");
 
-                // Single batch write for all deletes
-                let delete_count = rows_to_delete.len() as i32;
-                if !rows_to_delete.is_empty() {
-                    self.writes()?.put_batch_deleted(rows_to_delete)?;
+                let delete_count = (rows_to_delete.len() + committed.len()) as i32;
+                if delete_count != 0 {
+                    let mut writes = self.writes()?;
+                    if !rows_to_delete.is_empty() {
+                        writes.put_batch_deleted(rows_to_delete)?;
+                    }
+                    writes.put_batch_deleted_from_reads(committed)?;
                 }
                 return Ok(delete_count);
             }
@@ -4426,8 +4444,9 @@ impl Table for MVCCTable {
                     continue; // Skip clone entirely!
                 }
 
-                // Only clone AFTER filter passes
-                self.writes()?.put(row_id, version.data.clone(), true)?;
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::hot_rows_judged("delete-scan");
+                self.delete_judged_version(row_id, version)?;
                 delete_count += 1;
             }
         }

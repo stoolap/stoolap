@@ -279,6 +279,15 @@ const CASES: &[(&str, Case)] = &[
         Stops(Hot, false, "UPDATE t SET v = v WHERE k = 3", StorageUpdate),
     ),
     (
+        "vs.visible_versions_for_delete.arena_batch",
+        Stops(
+            Hot,
+            false,
+            "DELETE FROM t WHERE k = 3 AND v < 0",
+            StorageDelete,
+        ),
+    ),
+    (
         "vs.max_column",
         Stops(Hot, false, "SELECT MAX(v) FROM t", StorageAggregate),
     ),
