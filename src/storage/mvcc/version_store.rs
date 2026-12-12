@@ -1425,7 +1425,6 @@ pub(crate) struct IndexDeleteRead {
     row_id: i64,
     pub(crate) data: Row,
     txn_id: i64,
-    deleted_at: i64,
 }
 
 impl IndexDeleteRead {
@@ -1434,7 +1433,6 @@ impl IndexDeleteRead {
             row_id,
             data,
             txn_id,
-            deleted_at: 0,
         }
     }
 }
@@ -4845,8 +4843,16 @@ impl VersionStore {
             return Ok(Vec::new());
         }
 
-        let reserve = arena_hint && row_ids.len() <= versions.len();
-        let mut results = Vec::with_capacity(if reserve { row_ids.len() } else { 0 });
+        let probe_arena = arena_hint && row_ids.len() <= versions.len();
+        let mut candidates = Vec::with_capacity(if probe_arena {
+            row_ids.len().min(CHARGE_BEAT)
+        } else {
+            0
+        });
+        #[cfg(test)]
+        tests::INDEX_DELETE_SCRATCH_CAPACITY
+            .with(|capacity| capacity.set((candidates.capacity(), 0)));
+        let mut results = Vec::new();
         let tree: HeldStore<'_> = (&versions, &[], &[]);
         let timed = !deadline.is_none();
         let from_tree = |ids: &[i64], mut push: &mut dyn FnMut(i64, Row, i64) -> bool| {
@@ -4864,34 +4870,29 @@ impl VersionStore {
             if timed {
                 deadline.charge(DeadlineSite::StorageRead, ids.len())?;
             }
-            let start = results.len();
-            if reserve {
-                let live = self.versions.read();
-                // Resolve visibility only after letting go of the arena guard.
-                if live.same_root(&versions) {
-                    let arena = self.arena.read_guard();
-                    debug_assert!(results.capacity() - results.len() >= ids.len());
-                    for &id in ids {
-                        let idx = id.wrapping_sub(1) as usize;
-                        if id > 0
-                            && let Some(meta) = arena.meta().get(idx)
-                            && meta.row_id == id
-                        {
-                            let row = Row::from_arc(CompactArc::clone(&arena.data()[idx]));
-                            results.push(IndexDeleteRead {
-                                row_id: id,
-                                data: row,
-                                txn_id: meta.txn_id,
-                                deleted_at: meta.deleted_at_txn_id,
-                            });
-                        } else {
-                            results.push(IndexDeleteRead::visible(id, Row::new(), 0));
-                        }
+            if probe_arena
+                && let Some(live) = self.versions.try_read()
+                && live.same_root(&versions)
+                && let Some(arena) = self.arena.try_read_guard()
+            {
+                debug_assert!(candidates.is_empty() && candidates.capacity() >= ids.len());
+                for &id in ids {
+                    let idx = id.wrapping_sub(1) as usize;
+                    // During GC a matching deleted slot may belong to an older insertion.
+                    if id > 0
+                        && let Some(meta) = arena.meta().get(idx)
+                        && meta.row_id == id
+                        && meta.deleted_at_txn_id == 0
+                    {
+                        let row = Row::from_arc(CompactArc::clone(&arena.data()[idx]));
+                        candidates.push(IndexDeleteRead::visible(id, row, meta.txn_id));
+                    } else {
+                        candidates.push(IndexDeleteRead::visible(id, Row::new(), 0));
                     }
                 }
             }
 
-            if results.len() == start {
+            if candidates.is_empty() {
                 from_tree(ids, &mut |id, row, txn| {
                     results.push(IndexDeleteRead::visible(id, row, txn));
                     true
@@ -4901,32 +4902,41 @@ impl VersionStore {
 
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::note_read("vs.visible_versions_for_delete.arena_batch");
-            let mut kept = start;
-            for i in start..results.len() {
-                let IndexDeleteRead {
-                    row_id,
-                    txn_id,
-                    deleted_at,
-                    ..
-                } = results[i];
+            let mut kept = 0;
+            for i in 0..candidates.len() {
+                let IndexDeleteRead { row_id, txn_id, .. } = candidates[i];
                 let found = if txn_id != 0 && checker.is_visible(txn_id, reader.txn_id) {
-                    deleted_at == 0 || !checker.is_visible(deleted_at, reader.txn_id)
+                    true
                 } else {
                     let mut found = false;
                     from_tree(std::slice::from_ref(&row_id), &mut |id, row, txn| {
-                        results[i] = IndexDeleteRead::visible(id, row, txn);
+                        candidates[i] = IndexDeleteRead::visible(id, row, txn);
                         found = true;
                         true
                     })?;
                     found
                 };
                 if found {
-                    results.swap(kept, i);
+                    if kept != i {
+                        candidates.swap(kept, i);
+                    }
                     kept += 1;
                 }
             }
-            results.truncate(kept);
+            candidates.truncate(kept);
+            if kept != 0 && row_ids.len() == ids.len() {
+                return Ok(candidates);
+            }
+            if results.capacity() - results.len() < kept {
+                let capacity = (results.capacity() * 2).max(results.len() + kept);
+                results.reserve_exact(capacity.min(row_ids.len()) - results.len());
+            }
+            results.append(&mut candidates);
         }
+        #[cfg(test)]
+        tests::INDEX_DELETE_SCRATCH_CAPACITY.with(|capacity| {
+            capacity.set((capacity.get().0, candidates.capacity()));
+        });
         Ok(results)
     }
 
@@ -11964,6 +11974,10 @@ mod tests {
     use crate::core::Value;
     use std::sync::atomic::AtomicI64;
 
+    thread_local! {
+        pub(super) static INDEX_DELETE_SCRATCH_CAPACITY: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
     #[test]
     fn a_pool_keeps_a_small_map_and_frees_a_large_one() {
         fn pooled<V>(what: &str) {
@@ -14606,6 +14620,119 @@ mod tests {
     }
 
     #[test]
+    fn arena_delete_read_does_not_reserve_one_slot_per_invisible_candidate() {
+        let (registry, store) = registry_store(1);
+        let ids: Vec<i64> = (1..=8192).collect();
+        let (writer, _) = registry.begin_transaction();
+        registry.start_commit(writer);
+        let row = Row::from(vec![Value::Integer(1)]);
+        store
+            .add_versions_batch(
+                ids.iter()
+                    .map(|&id| (id, RowVersion::new(writer, row.clone())))
+                    .collect(),
+                None,
+            )
+            .unwrap();
+        registry.complete_commit(writer);
+        let (deleter, _) = registry.begin_transaction();
+        registry.start_commit(deleter);
+        store
+            .add_versions_batch(
+                ids.iter()
+                    .map(|&id| {
+                        (
+                            id,
+                            RowVersion {
+                                txn_id: deleter,
+                                deleted_at_txn_id: deleter,
+                                data: row.clone(),
+                                create_time: 0,
+                            },
+                        )
+                    })
+                    .collect(),
+                None,
+            )
+            .unwrap();
+        registry.complete_commit(deleter);
+        assert_eq!(store.versions.read().len(), ids.len());
+        let (reader, _) = registry.begin_transaction();
+        let results = store
+            .visible_versions_for_delete(&ids, reader.into(), Deadline::NONE, true)
+            .unwrap();
+        assert!(results.is_empty());
+        assert_eq!(
+            results.capacity(),
+            0,
+            "result capacity after zero visible rows"
+        );
+        assert_eq!(
+            INDEX_DELETE_SCRATCH_CAPACITY.with(std::cell::Cell::get),
+            (CHARGE_BEAT, CHARGE_BEAT),
+            "initial and peak arena scratch capacity"
+        );
+    }
+
+    fn assert_arena_delete_read_does_not_wait(hold_arena: bool) {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let (registry, store) = registry_store(1);
+        let first = publish(&registry, &store, false);
+        registry.complete_commit(first);
+        let (reader, _) = registry.begin_transaction();
+        let limit = Duration::from_secs(2);
+        std::thread::scope(|scope| {
+            let (captured, root) = channel();
+            let (resume, proceed) = channel();
+            let (finished, read) = channel();
+            let store = &store;
+            scope.spawn(move || {
+                crate::test_failpoints::after_version_root(move || {
+                    captured.send(()).unwrap();
+                    proceed.recv_timeout(limit).unwrap();
+                });
+                let rows = store
+                    .visible_versions_for_delete(
+                        &[1],
+                        reader.into(),
+                        Deadline::after_ms(60_000),
+                        true,
+                    )
+                    .unwrap();
+                let _ = finished.send(rows);
+            });
+            root.recv_timeout(limit).unwrap();
+            let rows = if hold_arena {
+                let _arena = store.arena.hold_write_for_test();
+                resume.send(()).unwrap();
+                read.recv_timeout(limit)
+            } else {
+                let _versions = store.versions.write();
+                resume.send(()).unwrap();
+                read.recv_timeout(limit)
+            }
+            .expect("candidate read waited for a write guard");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].data.get(0), rows[0].txn_id),
+                (Some(&Value::Integer(first)), first)
+            );
+        });
+    }
+
+    #[test]
+    fn arena_delete_read_does_not_wait_for_the_live_versions_lock() {
+        assert_arena_delete_read_does_not_wait(false);
+    }
+
+    #[test]
+    fn arena_delete_read_does_not_wait_for_the_arena_lock() {
+        assert_arena_delete_read_does_not_wait(true);
+    }
+
+    #[test]
     fn arena_delete_read_keeps_the_payloads_writer_across_delete_and_reinsert() {
         let (registry, store) = registry_store(8);
         let first = publish(&registry, &store, false);
@@ -14656,6 +14783,33 @@ mod tests {
             (latest[0].data.get(0), latest[0].txn_id),
             (Some(&Value::Integer(reinserted)), reinserted)
         );
+    }
+
+    #[test]
+    fn arena_delete_read_finds_the_reinsert_before_gc_clears_the_old_slot() {
+        let _guard = crate::test_failpoints::FailpointGuard::new();
+        let (registry, store) = registry_store(8);
+        let store = Arc::new(store);
+        let inserted = publish(&registry, &store, false);
+        registry.complete_commit(inserted);
+        let deleted = publish(&registry, &store, true);
+        registry.complete_commit(deleted);
+
+        let (other_registry, other_store) = (registry.clone(), store.clone());
+        crate::test_failpoints::after_gc_rows_removed(move || {
+            let reinserted = publish(&other_registry, &other_store, false);
+            other_registry.complete_commit(reinserted);
+            let (reader, _) = other_registry.begin_transaction();
+            let rows = other_store
+                .visible_versions_for_delete(&[1], reader.into(), Deadline::NONE, true)
+                .unwrap();
+            assert_eq!(rows.len(), 1, "candidate read skipped the live reinsert");
+            assert_eq!(
+                (rows[0].data.get(0), rows[0].txn_id),
+                (Some(&Value::Integer(reinserted)), reinserted)
+            );
+        });
+        assert_eq!(store.cleanup_deleted_rows(std::time::Duration::ZERO), 1);
     }
 
     #[test]
