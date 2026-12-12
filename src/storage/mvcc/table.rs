@@ -702,6 +702,12 @@ impl MVCCTable {
         self.local_store().map(|store| store.write_for(self.layout))
     }
 
+    #[inline(never)]
+    fn delete_judged_version(&self, row_id: i64, version: RowVersion) -> Result<()> {
+        self.writes()?
+            .put_with_original(row_id, version.data.clone(), version, true)
+    }
+
     /// The transaction's local store of this table: a read handle has none
     /// and takes no write
     fn local_store(&self) -> Result<&TxnTableStore> {
@@ -4440,8 +4446,7 @@ impl Table for MVCCTable {
 
                 #[cfg(feature = "test-failpoints")]
                 crate::test_failpoints::hot_rows_judged("delete-scan");
-                self.writes()?
-                    .put_with_original(row_id, version.data.clone(), version, true)?;
+                self.delete_judged_version(row_id, version)?;
                 delete_count += 1;
             }
         }
