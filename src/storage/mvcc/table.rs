@@ -943,6 +943,48 @@ impl MVCCTable {
         ids
     }
 
+    #[inline(never)]
+    fn collect_index_delete_locals(
+        &self,
+        row_ids: &[i64],
+        deadline: Deadline,
+    ) -> Result<(RowVec, Vec<i64>)> {
+        let mut rows = RowVec::with_capacity(0);
+        let mut remaining = Vec::with_capacity(row_ids.len());
+        loop {
+            let capacity = rows.capacity();
+            let mut needed = 0;
+            {
+                let local = self.local();
+                for ids in row_ids.chunks(CHARGE_BEAT) {
+                    deadline.charge(DeadlineSite::StorageDelete, ids.len())?;
+                    for &row_id in ids {
+                        if let Some(version) = local.get_local_version(row_id) {
+                            if !version.is_deleted() {
+                                if needed < capacity {
+                                    rows.push((row_id, version.data.clone()));
+                                }
+                                needed += 1;
+                            }
+                        } else {
+                            remaining.push(row_id);
+                        }
+                    }
+                }
+                #[cfg(test)]
+                assert_eq!(rows.capacity(), capacity);
+            }
+            if needed <= capacity {
+                return Ok((rows, remaining));
+            }
+            // Resample both lists under one guard after growing the local buffer.
+            deadline.check()?;
+            rows.clear();
+            rows.reserve(needed);
+            remaining.clear();
+        }
+    }
+
     /// The transaction's rows `plan` may name for the conjuncts in `scope`,
     /// by their keys; None when the plan is not equalities the keys answer
     fn local_keyed(
@@ -4310,29 +4352,8 @@ impl Table for MVCCTable {
                     expr,
                     &filtered_row_ids,
                 ));
-                // OPTIMIZATION: Batch collect rows to delete, then batch put
-                // This reduces lock contention from 2N locks to 2 locks for N rows
-                let mut rows_to_delete = RowVec::with_capacity(0);
-
-                // Step 1: Check local versions first (single lock acquisition)
-                // Use get_local_version to distinguish "no local version" from "locally deleted"
-                let mut remaining_row_ids: Vec<i64> = Vec::with_capacity(filtered_row_ids.len());
-                {
-                    let txn_versions = self.local();
-                    for ids in filtered_row_ids.chunks(CHARGE_BEAT) {
-                        deadline.charge(DeadlineSite::StorageDelete, ids.len())?;
-                        for &row_id in ids {
-                            if let Some(local) = txn_versions.get_local_version(row_id) {
-                                if !local.is_deleted() {
-                                    rows_to_delete.push((row_id, local.data.clone()));
-                                }
-                                // Already locally deleted — skip, don't fall through
-                            } else {
-                                remaining_row_ids.push(row_id);
-                            }
-                        }
-                    }
-                }
+                let (mut rows_to_delete, remaining_row_ids) =
+                    self.collect_index_delete_locals(&filtered_row_ids, deadline)?;
                 // Re-apply filter (index may be partial match)
                 let kept = keep_passing(
                     rows_to_delete.as_mut_slice(),
@@ -6714,6 +6735,62 @@ mod tests {
         let mut scanner = table.scan(&[0], None, Deadline::NONE).unwrap();
         assert!(!scanner.next());
         scanner.close().unwrap();
+    }
+
+    #[test]
+    fn index_delete_local_buffer_counts_repeated_candidates_and_skips_local_deletes() {
+        let version_store = Arc::new(VersionStore::new("test_table".to_string(), simple_schema()));
+        let txn_versions = TransactionVersionStore::new(Arc::clone(&version_store), 1);
+        let mut table = MVCCTable::new(1, version_store, txn_versions);
+        for id in [1, 2] {
+            table
+                .insert(Row::from_values(vec![Value::Integer(id)]))
+                .unwrap();
+        }
+        table.delete_by_row_ids(&[2]).unwrap();
+        crate::core::row_vec::clear_row_vec_pool();
+
+        let (rows, remaining) = table
+            .collect_index_delete_locals(&[1, 2, 3, 1], Deadline::NONE)
+            .unwrap();
+        assert_eq!(rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(remaining, [3]);
+        drop(rows);
+        crate::core::row_vec::clear_row_vec_pool();
+
+        let (rows, remaining) = table
+            .collect_index_delete_locals(&[2, 3], Deadline::NONE)
+            .unwrap();
+        assert_eq!(rows.capacity(), 0);
+        assert_eq!(remaining, [3]);
+    }
+
+    #[test]
+    #[cfg(feature = "test-failpoints")]
+    fn indexed_delete_does_not_grow_its_local_row_buffer_under_a_read_guard() {
+        let _guard = crate::test_failpoints::FailpointGuard::new();
+        let db = crate::Database::open("memory://indexed_delete_local_buffer").unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+            .unwrap();
+        db.execute("CREATE INDEX t_v ON t(v)", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (1, 2)", ()).unwrap();
+        db.execute("BEGIN", ()).unwrap();
+        db.execute(
+            "INSERT INTO t SELECT value + 1, 1 FROM generate_series(1, 64)",
+            (),
+        )
+        .unwrap();
+        crate::core::row_vec::clear_row_vec_pool();
+        let judged = std::rc::Rc::new(std::cell::Cell::new(false));
+        let hook = judged.clone();
+        crate::test_failpoints::after_hot_rows_judged(move |path| {
+            assert_eq!(path, "delete-index");
+            hook.set(true);
+        });
+        assert_eq!(db.execute("DELETE FROM t WHERE v = 1", ()).unwrap(), 64);
+        assert!(judged.get());
+        db.execute("ROLLBACK", ()).unwrap();
+        assert_eq!(db.query_one::<i64, _>("SELECT id FROM t", ()).unwrap(), 1);
     }
 
     #[test]
