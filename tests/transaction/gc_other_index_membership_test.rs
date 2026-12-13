@@ -149,8 +149,8 @@ fn entries(db: &Database, kind: Kind, a: i64, b: i64, v: &str) -> Vec<i64> {
 }
 
 /// The indexed query is answered by its index, the other query by a full
-/// scan, and both return the same rows
-fn read_both_ways(db: &Database, kind: Kind, a: i64, b: i64, v: &str) -> Vec<i64> {
+/// scan, and each returns the expected rows
+fn read_both_ways(db: &Database, kind: Kind, (a, b, v): (i64, i64, &str), expected: &[i64]) {
     let (indexed, scanned) = queries(kind, a, b, v);
     let (_, _, index_plan) = predicate(kind, a, b, v);
     assert!(plan(db, &indexed).contains(index_plan), "{indexed}");
@@ -164,6 +164,7 @@ fn read_both_ways(db: &Database, kind: Kind, a: i64, b: i64, v: &str) -> Vec<i64
     let by_scan = ids(db, &scanned);
     assert_eq!(fp::scan_paths_taken(), ["seq"], "{scanned}");
     assert_eq!(fp::nearest_index_answers(), nearest, "{scanned}");
+    assert_eq!(by_scan, expected, "{scanned}");
     fp::reset_scan_paths();
     let by_index = ids(db, &indexed);
     if kind == Kind::Hnsw {
@@ -172,8 +173,7 @@ fn read_both_ways(db: &Database, kind: Kind, a: i64, b: i64, v: &str) -> Vec<i64
     } else {
         assert_eq!(fp::scan_paths_taken(), ["index"], "{indexed}");
     }
-    assert_eq!(by_index, by_scan, "{indexed} against {scanned}");
-    by_index
+    assert_eq!(by_index, expected, "{indexed}");
 }
 
 fn race(kind: Kind, key: Key, from_wal: bool) {
@@ -223,15 +223,31 @@ fn race(kind: Kind, key: Key, from_wal: bool) {
         .cleanup_deleted_rows(Duration::ZERO);
     assert_eq!(reclaimed, 2);
 
-    let (a, b, v) = match (kind, key) {
+    // Live rows: 1 as inserted again, 3 (9, 3, [0,0,1]), 4 (8, 1, [0,1,1])
+    // and 5 (9, 2, [1,1,0])
+    let new_key = match (kind, key) {
         (_, Key::Same) => (7, 1, "[1,0,0]"),
         (Kind::Prefix, Key::Other) => (7, 5, "[1,0,0]"),
         (_, Key::Other) => (6, 5, "[5,5,5]"),
     };
-    assert!(read_both_ways(&db, kind, a, b, v).contains(&1));
+    // Row 4 shares b = 1 with the old row 1
+    let new_rows: &[i64] = match (kind, key) {
+        (Kind::Bitmap, Key::Same) => &[1, 4],
+        _ => &[1],
+    };
+    read_both_ways(&db, kind, new_key, new_rows);
+    // After a reopen rows 3 to 5 are sealed and out of the hot index, so the
+    // index is checked only for the rows of this race
+    let (a, b, v) = new_key;
     assert!(entries(&db, kind, a, b, v).contains(&1));
     if key == Key::Other && kind != Kind::Prefix {
-        assert!(!read_both_ways(&db, kind, 7, 1, "[1,0,0]").contains(&1));
+        // The old key: row 5 is the nearest vector once row 1 moved away
+        let old_rows: &[i64] = match kind {
+            Kind::Bitmap => &[4],
+            Kind::Hnsw => &[5],
+            _ => &[],
+        };
+        read_both_ways(&db, kind, (7, 1, "[1,0,0]"), old_rows);
         if kind != Kind::Hnsw {
             assert!(!entries(&db, kind, 7, 1, "[1,0,0]").contains(&1));
         }
@@ -239,7 +255,13 @@ fn race(kind: Kind, key: Key, from_wal: bool) {
     // The deleted row that did not come back is in no index
     assert!(!entries(&db, kind, 8, 2, "[0,1,0]").contains(&2));
     if kind != Kind::Hnsw {
-        assert!(!read_both_ways(&db, kind, 8, 2, "[0,1,0]").contains(&2));
+        // Row 4 has a = 8 and row 5 has b = 2
+        let row2_rows: &[i64] = match kind {
+            Kind::Hash | Kind::Prefix => &[4],
+            Kind::Bitmap => &[5],
+            _ => &[],
+        };
+        read_both_ways(&db, kind, (8, 2, "[0,1,0]"), row2_rows);
     } else {
         // GC still compacts the graph: two of five nodes were tombstoned
         let index = index(&db);

@@ -8351,7 +8351,7 @@ impl VersionStore {
         // before removing it to prevent data loss.
         // Arena indices are read directly from the live entry under the write lock
         // to avoid index misalignment with the rows_to_delete vector.
-        let mut actually_deleted = Vec::with_capacity(rows_to_delete.len());
+        let mut actually_deleted = 0usize;
         let mut actual_arena_indices = Vec::with_capacity(rows_to_delete.len());
         {
             let mut versions = self.versions.write();
@@ -8367,12 +8367,12 @@ impl VersionStore {
                     // A point before the delete would need the row
                     self.raise_history_mark(entry.version.create_time);
                     versions.remove(row_id);
-                    actually_deleted.push(row_id);
+                    actually_deleted += 1;
                 }
             }
         }
 
-        if actually_deleted.is_empty() {
+        if actually_deleted == 0 {
             return 0;
         }
         admitted.removed = true;
@@ -8382,15 +8382,17 @@ impl VersionStore {
         // Commit and replay already removed the reclaimed rows' index entries.
         // Removing them again here could erase a newer row that reused the
         // same key and ID, so only index-specific maintenance runs (e.g. HNSW
-        // graph compaction)
-        for entry in self.indexes.read().values() {
-            let _ = entry.index.cleanup();
+        // graph compaction), outside the index map lock
+        for index in self.get_all_indexes() {
+            if !index.column_ids().is_empty() {
+                let _ = index.cleanup();
+            }
         }
 
         // Clear arena slots only for rows we actually removed
         self.arena.clear_batch(&actual_arena_indices);
 
-        actually_deleted.len() as i32
+        actually_deleted as i32
     }
 
     /// Cleanup old previous versions that are no longer needed
