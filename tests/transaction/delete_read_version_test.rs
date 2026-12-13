@@ -432,6 +432,7 @@ fn a_row_another_session_changed_after_the_delete_read_it_is_a_write_conflict() 
 /// the failpoints are reset: the next DELETE runs neither
 #[test]
 fn what_a_delete_matching_nothing_left_is_cleared_by_reset_all() {
+    let _guard = fp::FailpointGuard::new();
     for indexed in [false, true] {
         let db = Database::open(&format!("memory://delete_left_reset_{indexed}")).unwrap();
         db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())

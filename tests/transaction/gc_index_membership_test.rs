@@ -66,6 +66,28 @@ fn gc(db: &Database) -> i32 {
         .cleanup_deleted_rows(Duration::ZERO)
 }
 
+/// Row 1 reinserted as (1, k, 77) is found by a full scan and by its index,
+/// and is a member of both indexes; another k leaves key 7 empty
+fn assert_reinserted_after_gc(db: &Database, unique: bool, k: i64) {
+    fp::reset_scan_paths();
+    let scanned = format!("SELECT v FROM t WHERE k + 0 = {k}");
+    assert_eq!(db.query_one::<i64, _>(&scanned, ()).unwrap(), 77);
+    assert!(fp::scan_paths_taken().contains(&"seq"));
+    fp::reset_key_read_paths();
+    let indexed = db.query_one::<i64, _>(&format!("SELECT v FROM t WHERE k = {k}"), ());
+    let path = if unique { "unique_get" } else { "index_get" };
+    assert!(fp::key_read_paths_taken().contains(&path));
+    assert_members_at(db, k, &[1]);
+    assert_eq!(indexed.unwrap(), 77);
+    if k != 7 {
+        assert!(members(db, "k", 7).is_empty());
+        let old_key = "SELECT COUNT(*) FROM t WHERE k = 7";
+        assert_eq!(db.query_one::<i64, _>(old_key, ()).unwrap(), 0);
+        let old_key_scanned = "SELECT COUNT(*) FROM t WHERE k + 0 = 7";
+        assert_eq!(db.query_one::<i64, _>(old_key_scanned, ()).unwrap(), 0);
+    }
+}
+
 fn gc_keeps_reinserted_keys(dsn: &str, unique: bool, delete_sql: &str, deleted: i32, k: i64) {
     let _guard = fp::FailpointGuard::new();
     let db = Database::open(dsn).unwrap();
@@ -82,23 +104,7 @@ fn gc_keeps_reinserted_keys(dsn: &str, unique: bool, delete_sql: &str, deleted: 
     });
     assert_eq!(gc(&db), deleted);
 
-    fp::reset_scan_paths();
-    let scanned = format!("SELECT v FROM t WHERE k + 0 = {k}");
-    assert_eq!(db.query_one::<i64, _>(&scanned, ()).unwrap(), 77);
-    assert!(fp::scan_paths_taken().contains(&"seq"));
-    fp::reset_key_read_paths();
-    let indexed = db.query_one::<i64, _>(&format!("SELECT v FROM t WHERE k = {k}"), ());
-    let path = if unique { "unique_get" } else { "index_get" };
-    assert!(fp::key_read_paths_taken().contains(&path));
-    assert_members_at(&db, k, &[1]);
-    assert_eq!(indexed.unwrap(), 77);
-    if k != 7 {
-        assert!(members(&db, "k", 7).is_empty());
-        let old_key = "SELECT COUNT(*) FROM t WHERE k = 7";
-        assert_eq!(db.query_one::<i64, _>(old_key, ()).unwrap(), 0);
-        let old_key_scanned = "SELECT COUNT(*) FROM t WHERE k + 0 = 7";
-        assert_eq!(db.query_one::<i64, _>(old_key_scanned, ()).unwrap(), 0);
-    }
+    assert_reinserted_after_gc(&db, unique, k);
     if deleted == 2 {
         assert!(members(&db, "id", 2).is_empty());
         assert!(members(&db, "k", 8).is_empty());
@@ -242,14 +248,5 @@ fn gc_after_wal_replay_keeps_reinserted_keys(k: i64) {
         assert_eq!(writer.execute(&insert, ()).unwrap(), 1);
     });
     assert_eq!(gc(&db), 1, "the WAL replay must leave a hot delete marker");
-    assert_members_at(&db, k, &[1]);
-    let indexed = format!("SELECT v FROM t WHERE k = {k}");
-    assert_eq!(db.query_one::<i64, _>(&indexed, ()).unwrap(), 77);
-    let scanned = format!("SELECT v FROM t WHERE k + 0 = {k}");
-    assert_eq!(db.query_one::<i64, _>(&scanned, ()).unwrap(), 77);
-    if k != 7 {
-        assert!(members(&db, "k", 7).is_empty());
-        let old_key = "SELECT COUNT(*) FROM t WHERE k = 7";
-        assert_eq!(db.query_one::<i64, _>(old_key, ()).unwrap(), 0);
-    }
+    assert_reinserted_after_gc(&db, true, k);
 }
