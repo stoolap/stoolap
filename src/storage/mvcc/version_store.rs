@@ -2835,7 +2835,10 @@ impl VersionStore {
         })
     }
 
-    fn try_raw_seal_read(&self) -> Result<Option<parking_lot::RwLockReadGuard<'_, ()>>, Error> {
+    fn try_raw_seal_read(
+        &self,
+        txn_id: i64,
+    ) -> Result<Option<parking_lot::RwLockReadGuard<'_, ()>>, Error> {
         let Some(fence) = &self.raw_seal_fence else {
             return Ok(None);
         };
@@ -2844,13 +2847,22 @@ impl VersionStore {
             .and_then(|fence| fence.try_read())
             .map(Some)
             .ok_or_else(|| {
-                Error::write_conflict(
-                    self.table_name(),
-                    None,
-                    None,
+                self.raw_publication_conflict(
+                    txn_id,
                     "could not hold the table's seal fence for raw publication",
                 )
             })
+    }
+
+    fn raw_publication_conflict(&self, txn_id: i64, detail: &'static str) -> Error {
+        if self
+            .visibility_checker
+            .as_ref()
+            .is_some_and(|checker| !matches!(checker.writer_state(txn_id), WriterState::Open))
+        {
+            return Error::TransactionEnded;
+        }
+        Error::write_conflict(self.table_name(), None, None, detail)
     }
 
     /// Sets the visibility checker (production)
@@ -10840,7 +10852,7 @@ impl TransactionVersionStore {
     /// write whose hot original moved or disappeared must be retried with
     /// a segment-aware handle.
     pub fn detect_conflicts_safe(&self) -> Result<(), Error> {
-        let _seal = self.parent_store.try_raw_seal_read()?;
+        let _seal = self.parent_store.try_raw_seal_read(self.txn_id)?;
         let _publication = self.try_raw_publication(&self.parent_store)?;
         self.check_and_hold_keys::<false>(&self.parent_store)
             .map(drop)
@@ -10851,17 +10863,7 @@ impl TransactionVersionStore {
         store: &'a VersionStore,
     ) -> Result<parking_lot::RwLockWriteGuard<'a, ()>, Error> {
         store.raw_publication.try_write().ok_or_else(|| {
-            if store.visibility_checker.as_ref().is_some_and(|checker| {
-                !matches!(checker.writer_state(self.txn_id), WriterState::Open)
-            }) {
-                return Error::TransactionEnded;
-            }
-            Error::write_conflict(
-                store.table_name(),
-                None,
-                None,
-                "another publication is in progress",
-            )
+            store.raw_publication_conflict(self.txn_id, "another publication is in progress")
         })
     }
 
@@ -10964,12 +10966,13 @@ impl TransactionVersionStore {
     /// Publishes raw changes to the hot store. A busy fence, another publisher
     /// or a changed hot original returns `WriteConflict` before index updates.
     /// Use a segment-aware handle to retry cold writes.
+    /// A transaction that already ended returns `TransactionEnded` instead.
     pub fn commit(&mut self) -> Result<(), Error> {
         if !self.has_local_changes() {
             return self.publish::<false>();
         }
         let store = Arc::clone(&self.parent_store);
-        let seal = store.try_raw_seal_read()?;
+        let seal = store.try_raw_seal_read(self.txn_id)?;
         let publication = self.try_raw_publication(&store)?;
         // A transaction's commit gives each store it publishes its sequence
         // in `begin_publish`, first; a store without one publishes outside

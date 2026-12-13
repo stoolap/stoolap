@@ -1054,6 +1054,63 @@ fn raw_publication_refuses_during_first_seal_before_the_hot_head_leaves() {
 }
 
 #[test]
+fn raw_publication_under_seal_reports_an_ended_transaction() {
+    use stoolap::core::Row;
+    use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+
+    let _guard = test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = setup(
+        &format!(
+            "file://{}?checkpoint_on_close=off&checkpoint_interval=0",
+            dir.path().display()
+        ),
+        true,
+    );
+    let store = db.engine().get_version_store("t").unwrap();
+    let mut ended = db.engine().begin_transaction().unwrap();
+    let mut pending = TransactionVersionStore::new(store.clone(), ended.id());
+    pending
+        .put(4, Row::from(vec![4i64.into(), 9i64.into()]), false)
+        .unwrap();
+    ended.rollback().unwrap();
+
+    let mut open = db.engine().begin_transaction().unwrap();
+    let mut active = TransactionVersionStore::new(store.clone(), open.id());
+    active
+        .put(5, Row::from(vec![5i64.into(), 10i64.into()]), false)
+        .unwrap();
+    let places = test_failpoints::publication_places_taken();
+    let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let reached = observed.clone();
+    let at_seal = store.clone();
+    test_failpoints::in_seal_after_rows_classified(move || {
+        assert!(at_seal.get_latest_version_id(1).is_some());
+        reached.set(true);
+        let published = watch_index_publication();
+        assert!(matches!(active.commit(), Err(Error::WriteConflict { .. })));
+        let result = pending.commit();
+        assert!(matches!(result, Err(Error::TransactionEnded)), "{result:?}");
+        assert!(matches!(
+            pending.detect_conflicts_safe(),
+            Err(Error::TransactionEnded)
+        ));
+        assert!(!published.get());
+        assert_eq!(test_failpoints::publication_places_taken(), places);
+    });
+    db.engine().seal_for_test().unwrap();
+    assert!(observed.get());
+    let kept = test_failpoints::forgotten_transactions_kept();
+    open.rollback().unwrap();
+    assert_eq!(test_failpoints::forgotten_transactions_kept(), kept);
+    let index = store.get_index("t_v").unwrap();
+    for (row_id, key) in [(4, 9i64), (5, 10)] {
+        assert_eq!(store.get_latest_version_id(row_id), None);
+        assert!(index.find(&[key.into()]).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn scan_delete_can_commit_with_an_original_read_from_a_volume() {
     let _guard = test_failpoints::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
