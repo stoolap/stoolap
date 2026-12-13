@@ -1427,84 +1427,65 @@ type HeldStore<'s> = (
 #[inline(always)]
 fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool>(
     row_ids: &[i64],
-    (versions, arena_meta, arena_data): HeldStore<'_>,
+    store: HeldStore<'_>,
     checker: &ReaderChecker<'_, '_, C>,
     txn_id: i64,
     (callback, (deadline, unpaid)): (&mut impl FnMut(i64, Row) -> bool, Meter<'_>),
 ) -> crate::core::Result<bool> {
     for &row_id in row_ids {
-        // Speculative arena probe: O(1) for auto-increment PKs
-        if row_id > 0 {
-            let probe_idx = (row_id - 1) as usize;
-            if probe_idx < arena_meta.len() {
-                let meta = arena_meta[probe_idx];
-                if meta.row_id == row_id && checker.is_visible(meta.txn_id, txn_id) {
-                    if meta.deleted_at_txn_id == 0
-                        || !checker.is_visible(meta.deleted_at_txn_id, txn_id)
-                    {
-                        let row = Row::from_arc(CompactArc::clone(&arena_data[probe_idx]));
-                        if !callback(row_id, row) {
-                            return Ok(false);
-                        }
-                    }
-                    continue; // Skip CowBTree lookup
-                }
-            }
-        }
-
-        // CowBTree lookup: O(log n)
-        if let Some(chain) = versions.get(row_id) {
-            let head_txn_id = chain.version.txn_id;
-            let head_deleted_at = chain.version.deleted_at_txn_id;
-
-            if checker.is_visible(head_txn_id, txn_id) {
-                if head_deleted_at == 0 || !checker.is_visible(head_deleted_at, txn_id) {
-                    let row = if let Some(idx) = unpack_arena_idx(chain.arena_idx) {
-                        if let Some(arc_row) = arena_data.get(idx) {
-                            Row::from_arc(CompactArc::clone(arc_row))
-                        } else {
-                            chain.version.data.clone()
-                        }
-                    } else {
-                        chain.version.data.clone()
-                    };
-                    if !callback(row_id, row) {
-                        return Ok(false);
-                    }
-                }
-                continue;
-            }
-
-            // Traverse version chain for older visible versions
-            let mut current: Option<&VersionChainEntry> = chain.prev.as_ref().map(|b| b.as_ref());
-            while let Some(e) = current {
-                if TIMED {
-                    deadline.charge_one(DeadlineSite::StorageRead, unpaid)?;
-                }
-                if checker.is_visible(e.version.txn_id, txn_id) {
-                    if e.version.deleted_at_txn_id == 0
-                        || !checker.is_visible(e.version.deleted_at_txn_id, txn_id)
-                    {
-                        let row = if let Some(idx) = unpack_arena_idx(e.arena_idx) {
-                            if let Some(arc_row) = arena_data.get(idx) {
-                                Row::from_arc(CompactArc::clone(arc_row))
-                            } else {
-                                e.version.data.clone()
-                            }
-                        } else {
-                            e.version.data.clone()
-                        };
-                        if !callback(row_id, row) {
-                            return Ok(false);
-                        }
-                    }
-                    break;
-                }
-                current = e.prev.as_ref().map(|b| b.as_ref());
-            }
+        if let Some((_, row)) =
+            visible_batch_row::<_, TIMED>(row_id, store, checker, txn_id, (deadline, unpaid))?
+            && !callback(row_id, row)
+        {
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+#[inline(always)]
+fn visible_batch_row<C: VisibilityChecker + ?Sized, const TIMED: bool>(
+    row_id: i64,
+    (versions, arena_meta, arena_data): HeldStore<'_>,
+    checker: &ReaderChecker<'_, '_, C>,
+    txn_id: i64,
+    (deadline, unpaid): Meter<'_>,
+) -> crate::core::Result<Option<(i64, Row)>> {
+    if row_id > 0 {
+        let idx = (row_id - 1) as usize;
+        if let Some(meta) = arena_meta.get(idx)
+            && meta.row_id == row_id
+            && checker.is_visible(meta.txn_id, txn_id)
+        {
+            if meta.deleted_at_txn_id == 0 || !checker.is_visible(meta.deleted_at_txn_id, txn_id) {
+                let row = Row::from_arc(CompactArc::clone(&arena_data[idx]));
+                return Ok(Some((meta.txn_id, row)));
+            }
+            return Ok(None);
+        }
+    }
+
+    let mut current = versions.get(row_id);
+    while let Some(entry) = current {
+        let version = &entry.version;
+        if checker.is_visible(version.txn_id, txn_id) {
+            if version.deleted_at_txn_id != 0
+                && checker.is_visible(version.deleted_at_txn_id, txn_id)
+            {
+                return Ok(None);
+            }
+            let row = unpack_arena_idx(entry.arena_idx)
+                .and_then(|idx| arena_data.get(idx))
+                .map(|arc| Row::from_arc(CompactArc::clone(arc)))
+                .unwrap_or_else(|| version.data.clone());
+            return Ok(Some((version.txn_id, row)));
+        }
+        current = entry.prev.as_deref();
+        if TIMED && current.is_some() {
+            deadline.charge_one(DeadlineSite::StorageRead, unpaid)?;
+        }
+    }
+    Ok(None)
 }
 
 /// Passes `callback` the row the reader sees of each of `chains` that
@@ -4637,6 +4618,67 @@ impl VersionStore {
             true
         })?;
         Ok(rows)
+    }
+
+    /// Appends hot DELETE rows and stores their writers in consumed candidate cells.
+    #[inline(never)]
+    pub(crate) fn read_delete_batch<const TIMED: bool>(
+        &self,
+        candidates: &mut Vec<i64>,
+        reader: Reader<'_>,
+        rows: &mut RowVec,
+        deadline: Deadline,
+    ) -> crate::core::Result<()> {
+        #[cfg(feature = "test-failpoints")]
+        if TIMED {
+            crate::test_failpoints::note_read("vs.read_delete_batch.timed");
+        } else {
+            crate::test_failpoints::note_read("vs.read_delete_batch");
+        }
+        if self.closed.load(Ordering::Acquire) || candidates.is_empty() {
+            candidates.clear();
+            return Ok(());
+        }
+        let Some(checker) = self.visibility_checker.as_ref() else {
+            candidates.clear();
+            return Ok(());
+        };
+        rows.reserve(candidates.len());
+        let start = rows.len();
+        let checker = reader.over(&**checker);
+        {
+            let versions = read_for_delete(&self.versions, deadline)?;
+            let arena = self.arena.read_guard();
+            if !TIMED && arena.meta().is_empty() && versions.is_empty() {
+                candidates.clear();
+                return Ok(());
+            }
+            let store = (&*versions, arena.meta(), arena.data());
+            let step = if TIMED { CHARGE_BEAT } else { candidates.len() };
+            let mut unpaid = 0;
+            for from in (0..candidates.len()).step_by(step) {
+                let to = (from + step).min(candidates.len());
+                if TIMED {
+                    deadline.charge(DeadlineSite::StorageRead, to - from)?;
+                }
+                for i in from..to {
+                    let row_id = candidates[i];
+                    if let Some((writer, row)) = visible_batch_row::<_, TIMED>(
+                        row_id,
+                        store,
+                        &checker,
+                        reader.txn_id,
+                        (deadline, &mut unpaid),
+                    )? {
+                        // The output can only overwrite candidates already read.
+                        candidates[rows.len() - start] = writer;
+                        rows.push((row_id, row));
+                    }
+                }
+            }
+        }
+        candidates.truncate(rows.len() - start);
+        Ok(())
     }
 
     /// Counts visible versions for batch operations (COUNT optimization)
@@ -8660,6 +8702,47 @@ impl VersionStore {
         versions.get(row_id).map(|entry| entry.version.txn_id)
     }
 
+    pub(crate) fn verify_delete_version(
+        &self,
+        row_id: i64,
+        txn_id: i64,
+        writer: i64,
+        claimed_here: bool,
+        deadline: Deadline,
+    ) -> Result<(), Error> {
+        let head = if deadline.is_none() {
+            self.get_latest_version_id(row_id)
+        } else if !self.closed.load(Ordering::Acquire) {
+            read_for_delete(&self.versions, deadline)?
+                .get(row_id)
+                .map(|entry| entry.version.txn_id)
+        } else {
+            None
+        };
+        if head != Some(writer) {
+            return Err(Error::write_conflict(
+                self.table_name(),
+                Some(row_id),
+                head,
+                "the version read by DELETE is no longer current",
+            ));
+        }
+        if !claimed_here {
+            let owner = read_for_delete(&self.uncommitted_writes, deadline)?
+                .get(row_id)
+                .copied();
+            if owner != Some(txn_id) {
+                return Err(Error::write_conflict(
+                    self.table_name(),
+                    Some(row_id),
+                    owner,
+                    "DELETE no longer holds the row claim",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Compute grouped aggregates directly from arena storage, reading each
     /// row in place: a key value is cloned once, when its group is made
     ///
@@ -10347,8 +10430,18 @@ impl TransactionVersionStore {
     /// Parameters:
     /// - rows: RowVec of (row_id, row_data) to mark as deleted
     pub fn put_batch_deleted(&mut self, rows: RowVec) -> Result<(), Error> {
-        if rows.is_empty() {
-            return Ok(());
+        self.put_batch_deleted_iter(rows.into_iter(), usize::MAX)?;
+        Ok(())
+    }
+
+    /// Reports whether this call took a claim for every row after the local prefix.
+    pub(crate) fn put_batch_deleted_iter(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = (i64, Row)>,
+        hot_start: usize,
+    ) -> Result<bool, Error> {
+        if rows.len() == 0 {
+            return Ok(true);
         }
         // Get timestamp once for all rows in the batch
         let timestamp = next_write_order();
@@ -10356,7 +10449,9 @@ impl TransactionVersionStore {
         // binds nothing
         let mut seen = Some(self.layout_to_bind()?);
 
-        for (row_id, data) in rows {
+        let mut all_hot_claimed = true;
+        for (i, (row_id, data)) in rows.enumerate() {
+            let mut claimed_here = false;
             self.local_written(row_id);
             self.promote(row_id);
             // Check if we already have a local version
@@ -10380,6 +10475,7 @@ impl TransactionVersionStore {
                     // refused claim leaves out
                     if read_version.is_some() {
                         self.parent_store.try_claim_row(row_id, self.txn_id)?;
+                        claimed_here = true;
                     }
                     self.ensure_write_set().insert(
                         row_id,
@@ -10391,6 +10487,7 @@ impl TransactionVersionStore {
                     );
                 }
             }
+            all_hot_claimed &= i < hot_start || claimed_here;
 
             if let Some(seen) = seen.take() {
                 self.bind_layout(seen, timestamp);
@@ -10407,7 +10504,7 @@ impl TransactionVersionStore {
                 local_versions.insert(row_id, smallvec![rv]);
             }
         }
-        Ok(())
+        Ok(all_hot_claimed)
     }
 
     /// Optimized batch delete with pre-fetched original versions
@@ -11809,6 +11906,21 @@ impl fmt::Debug for TransactionVersionStore {
             )
             .finish()
     }
+}
+
+#[inline]
+fn read_for_delete<T>(
+    lock: &RwLock<T>,
+    deadline: Deadline,
+) -> Result<parking_lot::RwLockReadGuard<'_, T>, Error> {
+    let Some(at) = deadline.instant() else {
+        return Ok(lock.read());
+    };
+    if let Some(guard) = lock.try_read() {
+        return Ok(guard);
+    }
+    let left = at.saturating_duration_since(crate::common::time_compat::Instant::now());
+    lock.try_read_for(left).ok_or(Error::QueryCancelled)
 }
 
 #[cfg(test)]
@@ -13283,6 +13395,53 @@ mod tests {
     }
 
     #[test]
+    fn delete_batch_keeps_the_local_prefix_and_aligns_visible_writers() {
+        let store = VersionStore::with_visibility_checker(
+            "test_table".to_string(),
+            test_schema(),
+            Arc::new(TestVisibilityChecker::new()),
+        );
+        let mut rows = RowVec::from_vec(vec![(5, Row::from(vec![Value::from(5)]))]);
+        let mut writers = vec![1, 99, -4];
+        store
+            .read_delete_batch::<false>(&mut writers, 9.into(), &mut rows, Deadline::NONE)
+            .unwrap();
+        assert!(writers.is_empty());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 5);
+
+        for (id, writer) in [(1, 3), (-4, 7)] {
+            store.add_version(
+                id,
+                RowVersion::new(writer, Row::from(vec![Value::from(id)])),
+            );
+        }
+        for timed in [false, true] {
+            let mut rows = RowVec::from_vec(vec![(5, Row::from(vec![Value::from(5)]))]);
+            let mut writers = vec![1, 99, -4];
+            if timed {
+                store
+                    .read_delete_batch::<true>(
+                        &mut writers,
+                        9.into(),
+                        &mut rows,
+                        Deadline::after_ms(3_600_000),
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .read_delete_batch::<false>(&mut writers, 9.into(), &mut rows, Deadline::NONE)
+                    .unwrap();
+            }
+            assert_eq!(writers, [3, 7]);
+            assert_eq!(
+                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                [5, 1, -4]
+            );
+        }
+    }
+
+    #[test]
     fn test_version_store_count_visible_versions_batch() {
         let checker = Arc::new(TestVisibilityChecker::new());
         let store =
@@ -13534,6 +13693,48 @@ mod tests {
         // Release and another transaction can claim
         store.release_row_claim(100, 1);
         assert!(store.try_claim_row(100, 2).is_ok());
+    }
+
+    #[test]
+    fn delete_checks_the_read_writer_before_the_claim() {
+        let store = VersionStore::new("test_table".to_string(), test_schema());
+        let check =
+            |writer, proof| store.verify_delete_version(1, 9, writer, proof, Deadline::NONE);
+        let rejected = |writer, proof, expected| match check(writer, proof) {
+            Err(Error::WriteConflict { row_id, holder, .. }) => {
+                assert_eq!(row_id, Some(1));
+                assert_eq!(holder, expected);
+            }
+            other => panic!("expected a write conflict, got {other:?}"),
+        };
+
+        for proof in [false, true] {
+            rejected(7, proof, None);
+        }
+        store.add_version(1, RowVersion::new(7, Row::from(vec![Value::from(1)])));
+        rejected(7, false, None);
+
+        store.try_claim_row(1, 11).unwrap();
+        for proof in [false, true] {
+            rejected(5, proof, Some(7));
+        }
+        rejected(7, false, Some(11));
+        check(7, true).unwrap();
+
+        store.release_row_claim(1, 11);
+        store.try_claim_row(1, 9).unwrap();
+        check(7, false).unwrap();
+    }
+
+    #[test]
+    fn delete_read_lock_respects_an_expired_deadline() {
+        let lock = RwLock::new(());
+        let _held = lock.write();
+        let deadline = Deadline::at(Some(crate::common::time_compat::Instant::now()));
+        assert!(matches!(
+            read_for_delete(&lock, deadline),
+            Err(Error::QueryCancelled)
+        ));
     }
 
     #[test]

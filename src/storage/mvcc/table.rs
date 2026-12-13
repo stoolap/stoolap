@@ -4222,6 +4222,8 @@ impl Table for MVCCTable {
         // OPTIMIZATION: Borrow schema instead of cloning - saves allocation per delete
         let schema = &self.cached_schema;
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
+        let verify_version =
+            where_expr.is_some() && !self.version_store.needs_snapshot_isolation(self.txn_id);
 
         if let Some(expr) = where_expr {
             let access = write_access(schema, access, Some(expr));
@@ -4302,8 +4304,6 @@ impl Table for MVCCTable {
                     expr,
                     &filtered_row_ids,
                 ));
-                // OPTIMIZATION: Batch collect rows to delete, then batch put
-                // This reduces lock contention from 2N locks to 2 locks for N rows
                 let mut rows_to_delete = RowVec::with_capacity(filtered_row_ids.len());
 
                 // Step 1: Check local versions first (single lock acquisition)
@@ -4337,33 +4337,69 @@ impl Table for MVCCTable {
                 )?;
                 rows_to_delete.truncate(kept);
 
-                // Step 2: Batch fetch remaining from version store (1 lock for N rows)
+                // Append hot rows after the local prefix and reuse candidate cells for writers.
+                let hot_start = rows_to_delete.len();
                 if !remaining_row_ids.is_empty() {
                     let store = &self.version_store;
-                    let mut batch_rows = match deadline.is_none() {
-                        true => store.get_visible_versions_batch(&remaining_row_ids, self.reader()),
-                        false => store.get_visible_versions_batch_charged(
-                            &remaining_row_ids,
+                    match deadline.is_none() {
+                        true => store.read_delete_batch::<false>(
+                            &mut remaining_row_ids,
                             self.reader(),
+                            &mut rows_to_delete,
                             deadline,
                         )?,
-                    };
-                    for batch in batch_rows.chunks_mut(CHARGE_BEAT) {
-                        deadline.charge(DeadlineSite::StorageDelete, batch.len())?;
-                        for (row_id, row) in batch.iter_mut() {
-                            // Re-apply filter (index may be partial match)
-                            if passes(expr, fallible, row)? {
-                                rows_to_delete.push((*row_id, std::mem::take(row)));
+                        false => store.read_delete_batch::<true>(
+                            &mut remaining_row_ids,
+                            self.reader(),
+                            &mut rows_to_delete,
+                            deadline,
+                        )?,
+                    }
+                    let hot_rows = &mut rows_to_delete.as_mut_slice()[hot_start..];
+                    let mut kept = 0;
+                    for from in (0..hot_rows.len()).step_by(CHARGE_BEAT) {
+                        let to = (from + CHARGE_BEAT).min(hot_rows.len());
+                        deadline.charge(DeadlineSite::StorageDelete, to - from)?;
+                        for i in from..to {
+                            if passes(expr, fallible, &hot_rows[i].1)? {
+                                remaining_row_ids[kept] = remaining_row_ids[i];
+                                hot_rows.swap(kept, i);
+                                kept += 1;
                             }
                         }
                     }
+                    rows_to_delete.truncate(hot_start + kept);
+                    remaining_row_ids.truncate(kept);
                 }
                 self.check_read()?;
 
-                // Single batch write for all deletes
                 let delete_count = rows_to_delete.len() as i32;
                 if !rows_to_delete.is_empty() {
-                    self.writes()?.put_batch_deleted(rows_to_delete)?;
+                    let mut writes = self.writes()?;
+                    let payloads = rows_to_delete
+                        .as_mut_slice()
+                        .iter_mut()
+                        .map(|(id, row)| (*id, std::mem::take(row)));
+                    let claimed = writes.put_batch_deleted_iter(payloads, hot_start)?;
+                    if verify_version {
+                        let hot_rows = &rows_to_delete.as_slice()[hot_start..];
+                        debug_assert_eq!(hot_rows.len(), remaining_row_ids.len());
+                        for (rows, writers) in hot_rows
+                            .chunks(CHARGE_BEAT)
+                            .zip(remaining_row_ids.chunks(CHARGE_BEAT))
+                        {
+                            deadline.charge(DeadlineSite::StorageDelete, rows.len())?;
+                            for (&(row_id, _), &writer) in rows.iter().zip(writers) {
+                                self.version_store.verify_delete_version(
+                                    row_id,
+                                    self.txn_id,
+                                    writer,
+                                    claimed,
+                                    deadline,
+                                )?;
+                            }
+                        }
+                    }
                 }
                 return Ok(delete_count);
             }
@@ -4426,8 +4462,17 @@ impl Table for MVCCTable {
                     continue; // Skip clone entirely!
                 }
 
-                // Only clone AFTER filter passes
-                self.writes()?.put(row_id, version.data.clone(), true)?;
+                let mut writes = self.writes()?;
+                writes.put(row_id, version.data, true)?;
+                if verify_version {
+                    self.version_store.verify_delete_version(
+                        row_id,
+                        self.txn_id,
+                        version.txn_id,
+                        false,
+                        deadline,
+                    )?;
+                }
                 delete_count += 1;
             }
         }

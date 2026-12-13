@@ -275,6 +275,19 @@ const CASES: &[(&str, Case)] = &[
         Bounded("one version per id, read at its arena slot"),
     ),
     (
+        "vs.read_delete_batch",
+        Unreached("a DELETE with a deadline uses the charged batch reader"),
+    ),
+    (
+        "vs.read_delete_batch.timed",
+        Stops(
+            Hot,
+            false,
+            "DELETE FROM t WHERE k = 3 AND v < 0",
+            StorageRead,
+        ),
+    ),
+    (
         "vs.get_visible_versions_for_update",
         Stops(Hot, false, "UPDATE t SET v = v WHERE k = 3", StorageUpdate),
     ),

@@ -119,6 +119,8 @@ In READ COMMITTED mode (the default):
 - A transaction sees all changes committed by other transactions at the time of each query
 - A transaction never sees uncommitted changes from other transactions
 
+When a filtered `DELETE` scans hot rows or reads them through a secondary index, it checks that each matching hot row still has the writer seen by the filter and that the deleting transaction holds the write claim. If another transaction changed the row after it was read, the statement returns `write_conflict` instead of deleting the newer version. Changes committed before the row is read are eligible for normal predicate evaluation.
+
 #### SNAPSHOT Mode
 
 In SNAPSHOT mode:
