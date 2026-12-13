@@ -148,8 +148,8 @@ fn entries(db: &Database, kind: Kind, a: i64, b: i64, v: &str) -> Vec<i64> {
     ids
 }
 
-/// The indexed query takes its index, the other query a full scan, and both
-/// return the same rows
+/// The indexed query is answered by its index, the other query by a full
+/// scan, and both return the same rows
 fn read_both_ways(db: &Database, kind: Kind, a: i64, b: i64, v: &str) -> Vec<i64> {
     let (indexed, scanned) = queries(kind, a, b, v);
     let (_, _, index_plan) = predicate(kind, a, b, v);
@@ -160,9 +160,18 @@ fn read_both_ways(db: &Database, kind: Kind, a: i64, b: i64, v: &str) -> Vec<i64
         "{scanned}: {scan_plan}"
     );
     fp::reset_scan_paths();
+    let nearest = fp::nearest_index_answers();
     let by_scan = ids(db, &scanned);
     assert_eq!(fp::scan_paths_taken(), ["seq"], "{scanned}");
+    assert_eq!(fp::nearest_index_answers(), nearest, "{scanned}");
+    fp::reset_scan_paths();
     let by_index = ids(db, &indexed);
+    if kind == Kind::Hnsw {
+        // The plan's SeqScan fallback did not answer
+        assert_eq!(fp::nearest_index_answers(), nearest + 1, "{indexed}");
+    } else {
+        assert_eq!(fp::scan_paths_taken(), ["index"], "{indexed}");
+    }
     assert_eq!(by_index, by_scan, "{indexed} against {scanned}");
     by_index
 }
@@ -170,10 +179,14 @@ fn read_both_ways(db: &Database, kind: Kind, a: i64, b: i64, v: &str) -> Vec<i64
 fn race(kind: Kind, key: Key, from_wal: bool) {
     let _guard = fp::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
-    let dsn = format!(
-        "file://{}?checkpoint_interval=3600&checkpoint_on_close=off",
-        dir.path().display()
-    );
+    let dsn = if from_wal {
+        format!(
+            "file://{}?checkpoint_interval=3600&checkpoint_on_close=off",
+            dir.path().display()
+        )
+    } else {
+        format!("memory://gc_other_index_{}_{}", kind as u8, key as u8)
+    };
     let mut db = Database::open(&dsn).unwrap();
     db.execute(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, v VECTOR(3))",
