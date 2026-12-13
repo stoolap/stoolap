@@ -3538,6 +3538,11 @@ impl VersionStore {
     }
 
     /// Adds a new version for a row
+    ///
+    /// Touches no index: the caller keeps the indexes in step with the
+    /// version it adds. Reclaiming a deleted row leaves its primary-key and
+    /// single-column B-tree entries alone, so a delete added here keeps its
+    /// keys there until the caller removes them
     pub fn add_version(&self, row_id: i64, version: RowVersion) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -3691,7 +3696,8 @@ impl VersionStore {
     /// Version data uses Arc-backed storage for O(1) clones on read.
     #[inline]
     /// Applies committed versions at the heads of their rows' chains; the
-    /// rows that did not exist before come back, for an undo to remove
+    /// rows that did not exist before come back, for an undo to remove.
+    /// Touches no index, as [`Self::add_version`]
     pub fn add_versions_batch(
         &self,
         batch: Vec<(i64, RowVersion)>,
@@ -3875,7 +3881,8 @@ impl VersionStore {
     ///
     /// This avoids Vec allocation for the common single-row commit case.
     /// True when the row did not exist before, so an undo removes it rather
-    /// than restoring the version before
+    /// than restoring the version before. Touches no index, as
+    /// [`Self::add_version`]
     #[inline]
     pub fn add_version_single(
         &self,
@@ -4023,6 +4030,8 @@ impl VersionStore {
     /// when its commit failed after the version was applied: the version
     /// before it is the head again, in the arena too, a row the commit
     /// created leaves, and the committed row count is what it was.
+    /// Touches no index: the caller puts back the keys its publication
+    /// changed, and a key it never removed is still found.
     pub fn unpublish_version(&self, applied: &Applied, txn_id: i64) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -13349,6 +13358,80 @@ mod tests {
             "old membership before GC: {before_gc:?}, after GC: {after_gc:?}; new PK commit: {reinsert:?}"
         );
         assert_eq!(index.get_row_ids_equal(&key).as_slice(), &[3]);
+    }
+
+    /// A delete added straight to the store leaves the indexes to its caller:
+    /// reclaiming the row keeps its UNIQUE entry, and taking the delete back
+    /// finds the row by its key again
+    #[test]
+    fn a_delete_added_directly_leaves_its_index_entry_to_the_caller() {
+        let schema = SchemaBuilder::new("test_table")
+            .column("id", DataType::Integer, false, true)
+            .column("k", DataType::Integer, false, false)
+            .build();
+        let deleted = || RowVersion {
+            txn_id: 2,
+            deleted_at_txn_id: 2,
+            data: Row::new(),
+            create_time: 0,
+        };
+        type Delete = fn(&VersionStore, RowVersion) -> Option<Applied>;
+        let deletes: [(&str, Delete); 3] = [
+            ("add_version", |store, version| {
+                store.add_version(1, version);
+                None
+            }),
+            ("add_version_single", |store, version| {
+                Some(store.add_version_single(1, version, None).unwrap())
+            }),
+            ("add_versions_batch", |store, version| {
+                store
+                    .add_versions_batch(vec![(1, version)], None)
+                    .unwrap()
+                    .pop()
+            }),
+        ];
+        for (name, delete) in deletes {
+            let store = Arc::new(VersionStore::new("test_table", schema.clone()));
+            let index = Arc::new(crate::storage::index::BTreeIndex::new(
+                "k_unique".to_string(),
+                "test_table".to_string(),
+                1,
+                "k".to_string(),
+                DataType::Integer,
+                true,
+            ));
+            store.add_index("k_unique".to_string(), index.clone());
+            let key = [Value::from(7i64)];
+            let mut first = TransactionVersionStore::new(Arc::clone(&store), 1);
+            first
+                .put(
+                    1,
+                    Row::from(vec![Value::from(1i64), Value::from(7i64)]),
+                    false,
+                )
+                .unwrap();
+            first.commit().unwrap();
+
+            let applied = delete(&store, deleted());
+            assert_eq!(index.get_row_ids_equal(&key).as_slice(), &[1], "{name}");
+            if let Some(applied) = applied {
+                store.unpublish_version(&applied, 2);
+                let head = store.head_for_delete(1, crate::executor::Deadline::NONE);
+                assert!(
+                    matches!(head, Ok(Some(ref v)) if v.txn_id == 1 && !v.is_deleted()),
+                    "{name}: undone to {head:?}"
+                );
+                assert_eq!(index.get_row_ids_equal(&key).as_slice(), &[1], "{name}");
+                delete(&store, deleted());
+            }
+            assert_eq!(
+                store.cleanup_deleted_rows(std::time::Duration::ZERO),
+                1,
+                "{name}"
+            );
+            assert_eq!(index.get_row_ids_equal(&key).as_slice(), &[1], "{name}");
+        }
     }
 
     #[test]
