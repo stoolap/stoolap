@@ -8370,6 +8370,11 @@ impl VersionStore {
                     actually_deleted += 1;
                 }
             }
+            // Readers probe slot row_id - 1 before the chain, so the slot must
+            // stop naming the row before a reinsert can commit it elsewhere
+            if !actual_arena_indices.is_empty() {
+                self.arena.clear_batch(&actual_arena_indices);
+            }
         }
 
         if actually_deleted == 0 {
@@ -8388,9 +8393,6 @@ impl VersionStore {
                 let _ = index.cleanup();
             }
         }
-
-        // Clear arena slots only for rows we actually removed
-        self.arena.clear_batch(&actual_arena_indices);
 
         actually_deleted as i32
     }

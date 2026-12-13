@@ -903,7 +903,7 @@ pub(crate) fn between_count_captures_reached() {
 }
 
 /// Run once on this thread when its next deleted-row cleanup let go of the
-/// versions lock, before it cleans the indexes and the arena
+/// versions lock, before it runs index maintenance
 pub fn after_gc_rows_removed(hook: impl FnOnce() + 'static) {
     GC_ROWS_REMOVED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
