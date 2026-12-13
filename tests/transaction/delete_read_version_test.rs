@@ -427,3 +427,32 @@ fn a_row_another_session_changed_after_the_delete_read_it_is_a_write_conflict() 
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A hook and a misread a DELETE matching no row left behind are gone once
+/// the failpoints are reset: the next DELETE runs neither
+#[test]
+fn what_a_delete_matching_nothing_left_is_cleared_by_reset_all() {
+    for indexed in [false, true] {
+        let db = Database::open(&format!("memory://delete_left_reset_{indexed}")).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+            .unwrap();
+        if indexed {
+            db.execute("CREATE INDEX t_v ON t(v)", ()).unwrap();
+        }
+        db.execute("INSERT INTO t VALUES (1, 1), (2, 3)", ())
+            .unwrap();
+
+        let fired = Rc::new(Cell::new(false));
+        let hook = Rc::clone(&fired);
+        fp::after_delete_rows_passed(move || hook.set(true));
+        fp::misread_delete_writer(1);
+        let none = db.execute("DELETE FROM t WHERE v = 99", ()).unwrap();
+        assert_eq!(none, 0, "indexed {indexed}");
+        fp::reset_all();
+
+        let deleted = db.execute("DELETE FROM t WHERE v = 1", ());
+        assert!(matches!(deleted, Ok(1)), "indexed {indexed}: {deleted:?}");
+        assert!(!fired.get(), "indexed {indexed}: the hook ran");
+        assert_eq!(ids(&db, "SELECT id FROM t ORDER BY id"), [2]);
+    }
+}

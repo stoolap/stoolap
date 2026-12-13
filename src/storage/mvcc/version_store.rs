@@ -8716,9 +8716,11 @@ impl VersionStore {
 
     /// The head of `row_id`'s chain whatever its visibility, read by a
     /// delete that holds the row's claim and waited for no longer than
-    /// `deadline`. Every write of a head sets its data and its arena slot
-    /// to the same row under the versions write lock, so the head's own
-    /// data is the arena's
+    /// `deadline`. Every write of a live head sets its data and its arena
+    /// slot to the same row under the versions write lock, so a live head's
+    /// own data is the arena's. A deleted head's data may differ from the
+    /// slot (marking it deleted changes only the slot's metadata); the
+    /// delete's writer check decides such a row, not its data
     pub(crate) fn head_for_delete(
         &self,
         row_id: i64,

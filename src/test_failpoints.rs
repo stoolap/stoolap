@@ -5242,6 +5242,8 @@ pub fn reset_all() {
     COLD_RECHECKS.with(|n| n.set(0));
     TXN_GATE_LOOKUPS.with(|n| n.set(0));
     TXN_GATE_ADMISSIONS.with(|n| n.set(0));
+    MISREAD_DELETE_WRITER.with(|slot| slot.set(None));
+    DELETE_ROWS_PASSED_HOOK.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Deadlines a test has passed: 0 none, 1 every one, 2 plus a site's
