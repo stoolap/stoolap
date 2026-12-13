@@ -8310,7 +8310,8 @@ impl VersionStore {
         if self.closed.load(Ordering::Acquire) || self.is_cold_restricted() {
             return 0;
         }
-        // Held through the index and arena cleanup after the versions lock
+        // Held through the index maintenance and the release of the slots'
+        // data after the versions lock; the slots' identity is cleared under it
         let Some(mut admitted) = self.admit_gc() else {
             return 0;
         };
@@ -8373,7 +8374,7 @@ impl VersionStore {
             // Readers probe slot row_id - 1 before the chain, so the slot must
             // stop naming the row before a reinsert can commit it elsewhere
             if !actual_arena_indices.is_empty() {
-                self.arena.clear_batch(&actual_arena_indices);
+                self.arena.clear_meta_batch(&actual_arena_indices);
             }
         }
 
@@ -8393,6 +8394,9 @@ impl VersionStore {
                 let _ = index.cleanup();
             }
         }
+
+        // A slot reaches the free list only here, after its row is gone
+        self.arena.clear_batch(&actual_arena_indices);
 
         actually_deleted as i32
     }
@@ -15137,5 +15141,31 @@ mod tests {
         drop(view);
         store.cleanup_deleted_rows(std::time::Duration::ZERO);
         assert!(!store.has_committed_row(1), "kept after the view");
+    }
+
+    #[test]
+    fn gc_clears_a_slots_identity_under_the_versions_lock() {
+        let checker = Arc::new(TestVisibilityChecker::new());
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "test_table".to_string(),
+            test_schema(),
+            checker,
+        ));
+        store.add_version(1, RowVersion::new(1, Row::from(vec![Value::from(1)])));
+        let mut deleted = RowVersion::new(1, Row::from(vec![Value::from(1)]));
+        deleted.deleted_at_txn_id = 2;
+        store.add_version(1, deleted);
+
+        let held = Arc::new(std::sync::Mutex::new(None));
+        let (seen, gc_store) = (held.clone(), store.clone());
+        crate::test_failpoints::after_arena_meta_cleared(move || {
+            *seen.lock().unwrap() = Some(gc_store.versions.try_write().is_none());
+        });
+        assert_eq!(store.cleanup_deleted_rows(std::time::Duration::ZERO), 1);
+        assert_eq!(
+            *held.lock().unwrap(),
+            Some(true),
+            "cleared after the unlock"
+        );
     }
 }

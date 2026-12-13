@@ -248,6 +248,26 @@ impl RowArena {
         count
     }
 
+    /// Marks slots as holding no row, leaving their data, the bytes held
+    /// and the free list to a later `clear_batch`
+    pub fn clear_meta_batch(&self, arena_indices: &[usize]) {
+        {
+            let mut inner = self.inner.write();
+            let cleared_meta = ArenaRowMeta {
+                row_id: 0,
+                txn_id: 0,
+                deleted_at_txn_id: 0,
+            };
+            for &arena_idx in arena_indices {
+                if let Some(meta) = inner.meta.get_mut(arena_idx) {
+                    *meta = cleared_meta;
+                }
+            }
+        }
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::test_failpoints::arena_meta_cleared();
+    }
+
     /// Update data at an existing arena index (for slot reuse during UPDATEs)
     ///
     /// This replaces both data and metadata at the given index, avoiding

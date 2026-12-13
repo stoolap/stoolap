@@ -146,6 +146,12 @@ fn read_row_1(db: &Database, kind: Kind, when: &str) {
     );
     let scanned = "SELECT (SELECT COUNT(*) FROM o WHERE o.k + 0 = p.k) FROM p";
     read(db, scanned, seq, &[1], when);
+    // The outer scan of p takes seq too, so the inner count is checked apart
+    let taken = fp::aggregate_paths_taken();
+    assert!(
+        taken.contains(&"prepared_block") && !taken.contains(&"index_count"),
+        "{when}: {scanned}: {taken:?}"
+    );
 }
 
 /// A transaction that began before the reinsert sees no row 1
