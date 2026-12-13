@@ -35,6 +35,8 @@ Tables in Stoolap are composed of:
 
 In memory mode, all data lives in the hot buffer. In persistence mode, tables automatically seal hot rows into cold segments when they accumulate enough data (100K rows for first seal, 10K incremental). The query engine merges hot and cold sources transparently, with multiple acceleration paths: columnar aggregate pushdown evaluates SUM/COUNT/MIN/MAX/AVG directly on raw typed arrays, dictionary-indexed GROUP BY avoids hashing, DISTINCT extracts from volume dictionaries, and ORDER BY on the primary key uses a k-way merge across sorted volumes. See [Persistence]({{ '/docs/architecture/persistence/' | relative_url }}) for details.
 
+For Rust callers using `TransactionVersionStore` directly, a raw `commit` returns `WriteConflict` before changing indexes if it cannot take the table's seal fence or verify the original hot version. This includes a version moved unchanged into a volume. Retry the transaction through the engine's segment-aware table handle, or use SQL, to read and modify the current row. A successful `detect_conflicts_safe` call does not reserve the right to publish later.
+
 ### Data Types
 
 Stoolap supports a variety of data types, each with optimized storage:

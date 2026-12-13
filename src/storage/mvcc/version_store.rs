@@ -2407,6 +2407,8 @@ pub struct VersionStore {
     /// Only acquired for upsert statements to prevent TOCTOU races.
     /// Plain INSERTs (no ON CONFLICT) proceed lock-free.
     upsert_mutex: Arc<parking_lot::Mutex<()>>,
+    /// A sealable store refuses raw publication until its manager binds this.
+    raw_seal_fence: Option<std::sync::OnceLock<Arc<RwLock<()>>>>,
     /// Commits between their index updates and their versions being visible
     publishing: AtomicUsize,
     /// Raised while an index is filled and added: a commit that would begin
@@ -2638,6 +2640,7 @@ impl VersionStore {
             history_mark: AtomicI64::new(created),
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
+            raw_seal_fence: None,
             publishing: AtomicUsize::new(0),
             index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
@@ -2691,6 +2694,7 @@ impl VersionStore {
             history_mark: AtomicI64::new(0),
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
+            raw_seal_fence: None,
             publishing: AtomicUsize::new(0),
             index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
@@ -2783,6 +2787,51 @@ impl VersionStore {
         checker: Arc<dyn VisibilityChecker>,
     ) -> Self {
         Self::with_capacity(table_name, schema, Some(checker), 0)
+    }
+
+    pub(crate) fn require_raw_seal_fence(mut self, sealable: bool) -> Self {
+        self.raw_seal_fence = sealable.then(std::sync::OnceLock::new);
+        self
+    }
+
+    pub(crate) fn bind_raw_seal_fence(
+        &self,
+        manager: &crate::storage::volume::manifest::SegmentManager,
+    ) {
+        if let Some(fence) = &self.raw_seal_fence {
+            let bound = fence.get_or_init(|| Arc::clone(manager.seal_fence()));
+            debug_assert!(Arc::ptr_eq(bound, manager.seal_fence()));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn matches_raw_seal_fence(
+        &self,
+        manager: &crate::storage::volume::manifest::SegmentManager,
+    ) -> bool {
+        self.raw_seal_fence.as_ref().is_some_and(|fence| {
+            fence
+                .get()
+                .is_none_or(|fence| Arc::ptr_eq(fence, manager.seal_fence()))
+        })
+    }
+
+    fn try_raw_seal_read(&self) -> Result<Option<parking_lot::RwLockReadGuard<'_, ()>>, Error> {
+        let Some(fence) = &self.raw_seal_fence else {
+            return Ok(None);
+        };
+        fence
+            .get()
+            .and_then(|fence| fence.try_read())
+            .map(Some)
+            .ok_or_else(|| {
+                Error::write_conflict(
+                    self.table_name(),
+                    None,
+                    None,
+                    "could not hold the table's seal fence for raw publication",
+                )
+            })
     }
 
     /// Sets the visibility checker (production)
@@ -9226,8 +9275,6 @@ pub struct TransactionVersionStore {
     parent_store: Arc<VersionStore>,
     /// This transaction's ID
     txn_id: i64,
-    /// Engine handles take hot row claims under the table's seal fence.
-    hot_claims_fenced: bool,
     /// Write set for conflict detection
     /// Lazily allocated on first write to avoid allocation overhead for read-only queries
     write_set: Option<I64Map<WriteSetEntry>>,
@@ -9568,7 +9615,6 @@ impl TransactionVersionStore {
             fresh: None,
             parent_store,
             txn_id,
-            hot_claims_fenced: false,
             write_set: None,
             index_undo: Mutex::new(SmallVec::new()),
             removals: Mutex::new(None),
@@ -9580,12 +9626,6 @@ impl TransactionVersionStore {
             inserting: AtomicBool::new(false),
             local_indexes: Mutex::new(None),
         }
-    }
-
-    pub(crate) fn new_for_engine(parent_store: Arc<VersionStore>, txn_id: i64) -> Self {
-        let mut store = Self::new(parent_store, txn_id);
-        store.hot_claims_fenced = true;
-        store
     }
 
     /// The rows the transaction holds
@@ -10777,23 +10817,21 @@ impl TransactionVersionStore {
             .map(|v| v.data.clone())
     }
 
-    /// OCC validation that tolerates seal-removed rows.
-    ///
-    /// A sealed original may be absent from the hot B-tree. An engine
-    /// write's hot original was read and claimed under the seal fence,
-    /// and seal skips claimed rows, so its absence is a conflict.
-    ///
-    /// For INSERT paths (read_version is None), we still check whether another
-    /// transaction concurrently inserted the same row_id to prevent lost writes
-    /// when explicit PK values are used.
+    /// Checks raw writes without publishing or retaining the locks. A raw
+    /// write whose hot original moved or disappeared must be retried with
+    /// a segment-aware handle.
     pub fn detect_conflicts_safe(&self) -> Result<(), Error> {
-        self.check_and_hold_keys(&self.parent_store).map(drop)
+        let _seal = self.parent_store.try_raw_seal_read()?;
+        self.check_and_hold_keys::<false>(&self.parent_store)
+            .map(drop)
     }
 
-    /// `detect_conflicts_safe` for the commit, which holds the stripes of
-    /// its new keys, locked in order before they are checked, until its rows
-    /// are published
-    fn check_and_hold_keys<'p>(&self, parent: &'p VersionStore) -> Result<KeyLocks<'p>, Error> {
+    /// Checks originals and holds new keys until their rows are published.
+    /// Only the engine can publish a cold original it verified and claimed.
+    fn check_and_hold_keys<'p, const ENGINE: bool>(
+        &self,
+        parent: &'p VersionStore,
+    ) -> Result<KeyLocks<'p>, Error> {
         let mut stripes = 0u64;
         if let Some(fresh) = self.fresh.as_ref() {
             let ids = (fresh.iter().map(|(row_id, _)| row_id)).chain(fresh.moved.iter().copied());
@@ -10806,7 +10844,6 @@ impl TransactionVersionStore {
         }
         // The write set's new keys: how many, and the first
         let (mut set_inserts, mut first_insert) = (0usize, 0i64);
-        let mut raw_missing = Vec::new();
         if let Some(write_set) = self.write_set.as_ref() {
             for (row_id, write_entry) in write_set.iter() {
                 let Some(read_version) = &write_entry.read_version else {
@@ -10815,6 +10852,9 @@ impl TransactionVersionStore {
                     first_insert = row_id;
                     continue;
                 };
+                if !ENGINE && write_entry.sealed {
+                    return Err(self.written_since(row_id));
+                }
                 // UPDATE path: check that the row hasn't been modified concurrently
                 match self.parent_store.get_latest_version_id(row_id) {
                     Some(latest_txn_id) if latest_txn_id != read_version.txn_id => {
@@ -10827,7 +10867,7 @@ impl TransactionVersionStore {
                         ));
                     }
                     Some(_) => {}
-                    None if self.hot_claims_fenced && !write_entry.sealed => {
+                    None if !ENGINE || !write_entry.sealed => {
                         #[cfg(feature = "test-failpoints")]
                         crate::test_failpoints::hot_delete_original_missing();
                         return Err(self.written_since(row_id));
@@ -10835,28 +10875,11 @@ impl TransactionVersionStore {
                     None => {
                         // A sealed original's keys are published before its hot version.
                         stripes |= key_stripe(row_id);
-                        if !self.hot_claims_fenced {
-                            raw_missing.push(row_id);
-                        }
                     }
                 }
             }
         }
         let keys = parent.lock_key_stripes(stripes);
-        if !raw_missing.is_empty() {
-            // A raw handle may have crossed a seal, but must not replace a new hot head.
-            let replaced = {
-                let versions = parent.versions.read();
-                raw_missing
-                    .iter()
-                    .copied()
-                    .find(|&row_id| versions.get(row_id).is_some())
-            };
-            if let Some(row_id) = replaced {
-                drop(keys);
-                return Err(self.written_since(row_id));
-            }
-        }
         // A fresh row, or one moved out of the fresh rows, is an insert where
         // none was seen, asked as one, a chunk under one hold of the
         // parent's versions
@@ -10892,21 +10915,28 @@ impl TransactionVersionStore {
         Ok(keys)
     }
 
-    /// Commit local changes to parent store
-    ///
-    /// Performance: This method drains local_versions to take ownership of
-    /// RowVersion values, avoiding expensive clones. The transaction is
-    /// consumed after commit anyway, so this is safe.
+    /// Publishes raw local changes to the hot store. Returns `WriteConflict`
+    /// before index publication if the seal fence is busy or a hot original
+    /// cannot be verified. Use a segment-aware handle to retry cold writes.
     pub fn commit(&mut self) -> Result<(), Error> {
+        if !self.has_local_changes() {
+            return self.publish::<false>();
+        }
+        let store = Arc::clone(&self.parent_store);
+        let seal = store.try_raw_seal_read()?;
         // A transaction's commit gives each store it publishes its sequence
         // in `begin_publish`, first; a store without one publishes outside
         // that commit, and the transaction's end settles the publication.
         // Its place among the transaction's publications is taken before
         // its rows are visible, so a publication over them comes after it
-        if self.commit_seq.load(Ordering::Relaxed) == 0 && self.has_local_changes() {
-            return self.publish_outside_commit();
+        if self.commit_seq.load(Ordering::Relaxed) == 0 {
+            return self.publish_outside_commit(&store, seal);
         }
-        self.publish()
+        self.publish::<false>()
+    }
+
+    pub(crate) fn commit_for_engine(&mut self) -> Result<(), Error> {
+        self.publish::<true>()
     }
 
     /// [`Self::commit`] of a store without a sequence: the records park in
@@ -10919,8 +10949,12 @@ impl TransactionVersionStore {
     /// seen before the place is taken refuses it with no place taken, and
     /// a transaction that ended gets its own error, build or not
     #[cold]
-    fn publish_outside_commit(&mut self) -> Result<(), Error> {
-        let (store, txn_id) = (Arc::clone(&self.parent_store), self.txn_id);
+    fn publish_outside_commit(
+        &mut self,
+        store: &VersionStore,
+        seal: Option<parking_lot::RwLockReadGuard<'_, ()>>,
+    ) -> Result<(), Error> {
+        let txn_id = self.txn_id;
         // Asked without touching the transaction's state: an open one is
         // refused as a conflict, one that ended goes on to its own error
         let building = || {
@@ -10940,11 +10974,12 @@ impl TransactionVersionStore {
             return Err(conflict());
         }
         let place = (store.visibility_checker.as_ref())
-            .and_then(|checker| checker.reserve_publication_in(txn_id, &store));
+            .and_then(|checker| checker.reserve_publication_in(txn_id, store));
         let published = match building() {
             true => Err(conflict()),
-            false => self.publish(),
+            false => self.publish::<false>(),
         };
+        drop(seal);
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::raw_publication_made();
         if place.is_some()
@@ -10957,7 +10992,7 @@ impl TransactionVersionStore {
     }
 
     /// Publishes the local changes: the indexes, then the versions
-    fn publish(&mut self) -> Result<(), Error> {
+    fn publish<const ENGINE: bool>(&mut self) -> Result<(), Error> {
         // Before any index or version is touched: a transaction that ended
         // publishes nothing
         if self.has_local_changes() && !self.parent_store.admit_publication(self.txn_id) {
@@ -10970,7 +11005,7 @@ impl TransactionVersionStore {
         let layout = self.layout_bound();
         self.parent_store.check_layout(layout)?;
         // Check conflicts before the indexes see the write.
-        let keys = self.check_and_hold_keys(&self.parent_store)?;
+        let keys = self.check_and_hold_keys::<ENGINE>(&self.parent_store)?;
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::commit_index_capture_next();
 

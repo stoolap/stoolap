@@ -309,7 +309,7 @@ fn index_delete_then_local_insert_refuses_a_missing_hot_original() {
 }
 
 #[test]
-fn raw_delete_refuses_a_reinsert_after_gc_before_key_lock() {
+fn raw_delete_refuses_a_reinsert_after_gc_before_validation() {
     use stoolap::core::{Operator, Value};
     use stoolap::executor::Deadline;
     use stoolap::storage::expression::{ComparisonExpr, Expression};
@@ -332,17 +332,15 @@ fn raw_delete_refuses_a_reinsert_after_gc_before_key_lock() {
         2
     );
 
-    let other = db.clone();
-    let at_stripes = store.clone();
-    let published = std::rc::Rc::new(std::cell::Cell::new(false));
-    let published_hook = published.clone();
-    test_failpoints::before_key_stripes_locked(move |held| {
-        assert!(!held);
-        assert_eq!(at_stripes.get_latest_version_id(1), None);
-        assert_eq!(other.execute("INSERT INTO t VALUES (1, 2)", ()).unwrap(), 1);
-        assert!(at_stripes.get_latest_version_id(1).is_some());
-        test_failpoints::after_indexes_published(move || published_hook.set(true));
-    });
+    assert_eq!(store.get_latest_version_id(1), None);
+    assert_eq!(
+        db.clone()
+            .execute("INSERT INTO t VALUES (1, 2)", ())
+            .unwrap(),
+        1
+    );
+    assert!(store.get_latest_version_id(1).is_some());
+    let published = watch_index_publication();
     let mut writes = handle.txn_versions().unwrap().write_store();
     let answer = writes.commit();
     assert!(
@@ -381,13 +379,340 @@ fn raw_delete_refuses_a_reinsert_after_gc_before_key_lock() {
     );
 }
 
-#[test]
-fn raw_delete_conflict_check_accepts_an_original_moved_to_a_volume() {
-    use stoolap::core::{Operator, Value};
+fn watch_index_publication() -> std::rc::Rc<std::cell::Cell<bool>> {
+    let published = std::rc::Rc::new(std::cell::Cell::new(false));
+    let hook = published.clone();
+    test_failpoints::after_indexes_published(move || hook.set(true));
+    published
+}
+
+fn assert_raw_index_holders(db: &Database, pk: i64, key: i64, expected: &[i64]) {
+    let store = db.engine().get_version_store("t").unwrap();
+    let indexes = store.get_all_indexes();
+    assert_eq!(indexes.len(), 3);
+    let mut mismatches = Vec::new();
+    for index in indexes {
+        let key = if index.index_type() == stoolap::core::IndexType::PrimaryKey {
+            pk
+        } else {
+            key
+        };
+        let rows: Vec<_> = index
+            .find(&[key.into()])
+            .unwrap()
+            .iter()
+            .map(|entry| entry.row_id)
+            .collect();
+        if rows != expected {
+            mismatches.push((index.name().to_owned(), key, rows));
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "raw membership differs from {expected:?}: {mismatches:?}"
+    );
+}
+
+fn check_raw_delete_after_gc(dsn: &str, batch: bool, reinsert: bool) {
+    use stoolap::core::{Operator, Row, Value};
     use stoolap::executor::Deadline;
     use stoolap::storage::expression::{ComparisonExpr, Expression};
     use stoolap::storage::mvcc::{version_store::TransactionVersionStore, MVCCTable};
     use stoolap::storage::traits::{ScanAccess, Table};
+
+    let _guard = test_failpoints::FailpointGuard::new();
+    let db = Database::open(dsn).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, u INTEGER)",
+        (),
+    )
+    .unwrap();
+    db.execute("CREATE INDEX t_v ON t(v)", ()).unwrap();
+    db.execute("CREATE UNIQUE INDEX t_u ON t(u)", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (1, 1, 1), (2, 5, 5)", ())
+        .unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let local = TransactionVersionStore::new(store.clone(), txn.id());
+    let mut handle = MVCCTable::new(txn.id(), store.clone(), local);
+    let mut filter = ComparisonExpr::new(
+        "id",
+        Operator::Lt,
+        Value::Integer(if batch { 3 } else { 2 }),
+    );
+    filter.prepare_for_schema(handle.schema());
+    collect_original_after_judgment(&db, "delete-scan");
+    assert_eq!(
+        handle
+            .delete(ScanAccess::Seq, Some(&filter), Deadline::NONE)
+            .unwrap(),
+        if batch { 2 } else { 1 }
+    );
+    assert!(store.get_latest_version_id(1).is_none());
+    assert_raw_index_holders(&db, 1, 1, &[]);
+    assert_raw_index_holders(&db, 2, 5, &[2]);
+    if reinsert {
+        handle
+            .insert(Row::from(vec![1i64.into(), 1i64.into(), 1i64.into()]))
+            .unwrap();
+    }
+
+    let published = watch_index_publication();
+    let mut writes = handle.txn_versions().unwrap().write_store();
+    assert_eq!(writes.local_count(), if batch { 2 } else { 1 });
+    let result = writes.commit();
+    drop(writes);
+    drop(handle);
+    txn.rollback().unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(Error::WriteConflict {
+                row_id: Some(1),
+                ..
+            })
+        ),
+        "raw commit: {result:?}, indexes published: {}",
+        published.get()
+    );
+    assert!(!published.get());
+    assert!(store.get_latest_version_id(1).is_none());
+    assert_raw_index_holders(&db, 1, 1, &[]);
+    assert_raw_index_holders(&db, 2, 5, &[2]);
+    assert_eq!(db.query_one::<i64, _>("SELECT id FROM t", ()).unwrap(), 2);
+    assert_eq!(db.execute("INSERT INTO t VALUES (4, 1, 1)", ()).unwrap(), 1);
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT id FROM t WHERE u = 1", ())
+            .unwrap(),
+        4
+    );
+    assert_raw_index_holders(&db, 4, 1, &[4]);
+}
+
+#[test]
+fn raw_single_reinsert_after_gc_refuses_before_publication() {
+    check_raw_delete_after_gc("memory://raw_single_reinsert_after_gc", false, true);
+}
+
+#[test]
+fn raw_batch_reinsert_after_gc_refuses_before_publication() {
+    check_raw_delete_after_gc("memory://raw_batch_reinsert_after_gc", true, true);
+}
+
+#[test]
+fn raw_single_delete_after_gc_refuses_before_publication() {
+    check_raw_delete_after_gc("memory://raw_single_delete_after_gc", false, false);
+}
+
+#[test]
+fn raw_batch_delete_after_gc_refuses_before_publication() {
+    check_raw_delete_after_gc("memory://raw_batch_delete_after_gc", true, false);
+}
+
+fn check_raw_delete_after_seal(rewrites: usize) {
+    use stoolap::core::{Operator, Value};
+    use stoolap::executor::Deadline;
+    use stoolap::storage::expression::{ComparisonExpr, Expression};
+    use stoolap::storage::index::HnswIndex;
+    use stoolap::storage::mvcc::{version_store::TransactionVersionStore, MVCCTable};
+    use stoolap::storage::traits::{ScanAccess, Table};
+
+    let _guard = test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, u INTEGER UNIQUE, v VECTOR(2))",
+        (),
+    )
+    .unwrap();
+    db.execute("CREATE INDEX t_k ON t(k)", ()).unwrap();
+    db.execute("CREATE INDEX t_v ON t(v) USING HNSW", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 7, 9, '[1,0]')", ())
+        .unwrap();
+
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let local = TransactionVersionStore::new(store.clone(), txn.id());
+    let mut handle = MVCCTable::new(txn.id(), store.clone(), local);
+    let mut filter = ComparisonExpr::new("id", Operator::Eq, Value::Integer(1));
+    filter.prepare_for_schema(handle.schema());
+    let other = db.clone();
+    let sealing = store.clone();
+    let original_txn = store.get_latest_version_id(1).unwrap();
+    test_failpoints::after_hot_rows_judged(move |path| {
+        assert_eq!(path, "delete-scan");
+        for value in ["[0,1]", "[1,0]"].into_iter().take(rewrites) {
+            assert_eq!(
+                other
+                    .execute("UPDATE t SET v = ? WHERE id = 1", (value,))
+                    .unwrap(),
+                1
+            );
+        }
+        assert_eq!(
+            sealing.get_latest_version_id(1) == Some(original_txn),
+            rewrites == 0
+        );
+        other.engine().seal_for_test().unwrap();
+        assert!(!other.engine().volume_stats().is_empty());
+    });
+    assert_eq!(
+        handle
+            .delete(ScanAccess::Seq, Some(&filter), Deadline::NONE)
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.get_latest_version_id(1), None);
+    let index = store.get_index("t_v").unwrap();
+    let hnsw = index.as_any().downcast_ref::<HnswIndex>().unwrap();
+    let a = Value::vector(vec![1.0, 0.0]);
+    let b = Value::vector(vec![0.0, 1.0]);
+    let (winning, other) = if rewrites == 1 { (&b, &a) } else { (&a, &b) };
+    let memberships =
+        || [winning, other].map(|value| hnsw.find_exact_duplicate(value, i64::MIN, None));
+    assert_eq!(memberships(), [Some(1), None]);
+
+    let published = watch_index_publication();
+    let mut writes = handle.txn_versions().unwrap().write_store();
+    let preflight = writes.detect_conflicts_safe();
+    let result = writes.commit();
+    drop(writes);
+    drop(handle);
+    txn.rollback().unwrap();
+
+    assert_eq!(store.get_latest_version_id(1), None);
+    assert_eq!(
+        memberships(),
+        [Some(1), None],
+        "raw rollback must retain the winning sealed vector"
+    );
+    assert!(
+        matches!(
+            preflight,
+            Err(Error::WriteConflict {
+                row_id: Some(1),
+                ..
+            })
+        ),
+        "raw preflight: {preflight:?}"
+    );
+    assert!(
+        matches!(
+            result,
+            Err(Error::WriteConflict {
+                row_id: Some(1),
+                ..
+            })
+        ),
+        "raw commit: {result:?}"
+    );
+    assert!(!published.get());
+
+    if rewrites == 0 {
+        db.execute("BEGIN", ()).unwrap();
+        assert_eq!(db.execute("DELETE FROM t WHERE id = 1", ()).unwrap(), 1);
+        test_failpoints::before_commit_marker(|| {
+            test_failpoints::WAL_WRITE_FAIL.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let failed = db.execute("COMMIT", ());
+        test_failpoints::WAL_WRITE_FAIL.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            failed.is_err(),
+            "the segment-aware publication did not roll back"
+        );
+        assert!(
+            published.get(),
+            "the segment-aware commit did not reach publication"
+        );
+        assert_eq!(memberships(), [Some(1), None]);
+        assert_eq!(
+            db.query_one::<i64, _>("SELECT id FROM t WHERE id = 1 AND k = 7 AND u = 9", ())
+                .unwrap(),
+            1
+        );
+        drop((index, store, db));
+        let db = Database::open(&dsn).unwrap();
+        assert!(matches!(
+            db.execute("INSERT INTO t VALUES (2, 7, 9, '[1,0]')", ()),
+            Err(Error::UniqueConstraint { .. })
+        ));
+        assert_eq!(db.execute("DELETE FROM t WHERE id = 1", ()).unwrap(), 1);
+        let index = db
+            .engine()
+            .get_version_store("t")
+            .unwrap()
+            .get_index("t_v")
+            .unwrap();
+        let hnsw = index.as_any().downcast_ref::<HnswIndex>().unwrap();
+        assert_eq!(hnsw.find_exact_duplicate(winning, i64::MIN, None), None);
+        assert_eq!(
+            db.execute("INSERT INTO t VALUES (2, 7, 9, '[1,0]')", ())
+                .unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn raw_delete_refuses_a_newer_sealed_vector() {
+    check_raw_delete_after_seal(1);
+}
+
+#[test]
+fn raw_delete_refuses_a_newer_sealed_version_with_identical_values() {
+    check_raw_delete_after_seal(2);
+}
+
+#[test]
+fn raw_delete_refuses_the_same_sealed_version_then_segment_aware_retry_can_delete() {
+    check_raw_delete_after_seal(0);
+}
+
+#[test]
+fn raw_hot_delete_can_publish_and_roll_back_after_reopen() {
+    use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+
+    let _guard = test_failpoints::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    );
+    drop(setup(&dsn, true));
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(db.execute("INSERT INTO t VALUES (4, 9)", ()).unwrap(), 1);
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let version = store.get_visible_version(4, txn.id().into()).unwrap();
+    let index = store.get_index("t_v").unwrap();
+    let key = [9i64.into()];
+    assert_eq!(index.find(&key).unwrap()[0].row_id, 4);
+    let mut local = TransactionVersionStore::new(store.clone(), txn.id());
+    local
+        .put_with_original(4, version.data.clone(), version, true)
+        .unwrap();
+    local.detect_conflicts_safe().unwrap();
+    let published = watch_index_publication();
+    local.commit().unwrap();
+    assert!(published.get());
+    assert!(index.find(&key).unwrap().is_empty());
+    txn.rollback().unwrap();
+    assert_eq!(index.find(&key).unwrap()[0].row_id, 4);
+    assert_eq!(
+        db.query_one::<i64, _>("SELECT v FROM t WHERE id = 4", ())
+            .unwrap(),
+        9
+    );
+}
+
+#[test]
+fn raw_publication_refuses_during_first_seal_before_the_hot_head_leaves() {
+    use stoolap::storage::mvcc::version_store::TransactionVersionStore;
 
     let _guard = test_failpoints::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
@@ -396,34 +721,37 @@ fn raw_delete_conflict_check_accepts_an_original_moved_to_a_volume() {
             "file://{}?checkpoint_on_close=off&checkpoint_interval=0",
             dir.path().display()
         ),
-        false,
+        true,
     );
     let mut txn = db.engine().begin_transaction().unwrap();
     let store = db.engine().get_version_store("t").unwrap();
-    let local = TransactionVersionStore::new(store.clone(), txn.id());
-    let mut handle = MVCCTable::new(txn.id(), store.clone(), local);
-    let mut filter = ComparisonExpr::new("v", Operator::Eq, Value::Integer(1));
-    filter.prepare_for_schema(handle.schema());
-
-    let other = db.clone();
-    test_failpoints::after_hot_rows_judged(move |path| {
-        assert_eq!(path, "delete-scan");
-        other.engine().seal_for_test().unwrap();
-        assert!(!other.engine().volume_stats().is_empty());
+    let mut local = TransactionVersionStore::new(store.clone(), txn.id());
+    let original = store.get_visible_version(1, txn.id().into()).unwrap();
+    let at_seal = store.clone();
+    let outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let recorded = outcome.clone();
+    assert!(db.engine().volume_stats().is_empty());
+    test_failpoints::in_seal_after_rows_classified(move || {
+        assert_eq!(at_seal.get_latest_version_id(1), Some(original.txn_id));
+        local
+            .put_with_original(1, original.data.clone(), original, true)
+            .unwrap();
+        let published = watch_index_publication();
+        *recorded.borrow_mut() = Some((local.commit(), published.get()));
     });
-    assert!(
-        handle
-            .delete(ScanAccess::Seq, Some(&filter), Deadline::NONE)
-            .unwrap()
-            > 0
-    );
-    assert_eq!(store.get_latest_version_id(1), None);
-    let writes = handle.txn_versions().unwrap().write_store();
-    writes.detect_conflicts_safe().unwrap();
-    writes.rollback();
-    drop(writes);
-    drop(handle);
+    db.engine().seal_for_test().unwrap();
     txn.rollback().unwrap();
+    let (result, published) = outcome
+        .borrow_mut()
+        .take()
+        .expect("seal classified the original");
+    assert!(
+        matches!(result, Err(Error::WriteConflict { .. })),
+        "raw commit: {result:?}"
+    );
+    assert!(!published);
+    assert_eq!(store.get_latest_version_id(1), None);
+    assert!(!db.engine().volume_stats().is_empty());
     assert_eq!(
         db.query_one::<i64, _>("SELECT v FROM t WHERE id = 1", ())
             .unwrap(),

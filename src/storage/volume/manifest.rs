@@ -2068,7 +2068,7 @@ pub struct SegmentManager {
     /// Per-table fence that serializes seal with cold-check + hot insert.
     /// INSERTs take a shared guard while checking cold constraints and
     /// publishing into hot; seal takes the exclusive guard while moving rows.
-    seal_fence: RwLock<()>,
+    seal_fence: Arc<RwLock<()>>,
     /// Monotonic counter incremented on every register_segment. Used at
     /// commit time to detect whether a seal happened since statement time.
     /// If unchanged, the commit-time cold recheck is skipped (fast path).
@@ -2140,7 +2140,7 @@ impl SegmentManager {
             pending_txn_tombstones: RwLock::new(KeyMap::default()),
             count_epoch: std::sync::atomic::AtomicU64::new(0),
             cached_count: parking_lot::Mutex::new(None),
-            seal_fence: RwLock::new(()),
+            seal_fence: Arc::new(RwLock::new(())),
             seal_generation: std::sync::atomic::AtomicU64::new(0),
             txn_seal_gens: parking_lot::Mutex::new(crate::common::KeyMap::default()),
             seal_overlap_count: std::sync::atomic::AtomicUsize::new(0),
@@ -2197,7 +2197,7 @@ impl SegmentManager {
             pending_txn_tombstones: RwLock::new(KeyMap::default()),
             count_epoch: std::sync::atomic::AtomicU64::new(0),
             cached_count: parking_lot::Mutex::new(None),
-            seal_fence: RwLock::new(()),
+            seal_fence: Arc::new(RwLock::new(())),
             seal_generation: std::sync::atomic::AtomicU64::new(0),
             txn_seal_gens: parking_lot::Mutex::new(crate::common::KeyMap::default()),
             seal_overlap_count: std::sync::atomic::AtomicUsize::new(0),
@@ -4524,6 +4524,10 @@ impl SegmentManager {
     fn invalidate_count(&self) {
         self.count_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn seal_fence(&self) -> &Arc<RwLock<()>> {
+        &self.seal_fence
     }
 
     /// Acquire a shared guard while performing a cold check + hot insert.

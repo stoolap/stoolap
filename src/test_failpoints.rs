@@ -1587,7 +1587,17 @@ pub(crate) fn merged_read_collected() {
 }
 
 thread_local! {
+    static SEAL_ROWS_CLASSIFIED_HOOK: HookSlot = RefCell::new(None);
     static SEAL_ROWS_REMOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once under the seal fence after classification, before hot rows move.
+pub fn in_seal_after_rows_classified(hook: impl FnOnce() + 'static) {
+    SEAL_ROWS_CLASSIFIED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn seal_rows_classified() {
+    run_hook(&SEAL_ROWS_CLASSIFIED_HOOK);
 }
 
 /// Run once on this thread when its next seal, under the table's fence, has
@@ -5153,6 +5163,7 @@ pub fn reset_all() {
     COMPACTION_CANDIDATES_HOOK.with(|slot| *slot.borrow_mut() = None);
     SEAL_CANDIDATES_HOOK.with(|slot| *slot.borrow_mut() = None);
     SEAL_MANAGER_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SEAL_ROWS_CLASSIFIED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMPACTION_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     MANIFESTS_PERSISTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     BETWEEN_COUNT_CAPTURES_HOOK.with(|slot| *slot.borrow_mut() = None);

@@ -910,12 +910,20 @@ fn new_table_store(
     schema: &Schema,
     registry: &Arc<TransactionRegistry>,
     indexes: &[NewIndex],
+    persistence: &Option<PersistenceManager>,
 ) -> Result<Arc<VersionStore>> {
-    let version_store = Arc::new(VersionStore::with_visibility_checker(
-        schema.table_name.clone(),
-        schema.clone(),
-        registry_as_visibility_checker(registry),
-    ));
+    let version_store = Arc::new(
+        VersionStore::with_visibility_checker(
+            schema.table_name.clone(),
+            schema.clone(),
+            registry_as_visibility_checker(registry),
+        )
+        .require_raw_seal_fence(
+            persistence
+                .as_ref()
+                .is_some_and(PersistenceManager::is_enabled),
+        ),
+    );
     register_pk_index(schema, &version_store);
     if !indexes.is_empty() {
         let txn_versions = TransactionVersionStore::new(Arc::clone(&version_store), 0);
@@ -2117,6 +2125,13 @@ impl MVCCEngine {
                 self.loading_from_disk.store(true, Ordering::Release);
             }
 
+            // Replay can move a manager between names before the catalog settles.
+            let names: Vec<_> = self.version_stores.read().keys().cloned().collect();
+            for name in names {
+                let store = self.get_version_store(&name)?;
+                store.bind_raw_seal_fence(&self.get_or_create_segment_manager(&name));
+            }
+
             // Clear the loading flag
             self.loading_from_disk.store(false, Ordering::Release);
         }
@@ -2468,11 +2483,19 @@ impl MVCCEngine {
 
     /// An empty version store of table `schema`, with its primary key index
     fn empty_version_store(&self, schema: &Schema) -> Arc<VersionStore> {
-        let version_store = Arc::new(VersionStore::with_visibility_checker(
-            schema.table_name.clone(),
-            schema.clone(),
-            registry_as_visibility_checker(&self.registry),
-        ));
+        let sealable = self
+            .persistence
+            .as_ref()
+            .as_ref()
+            .is_some_and(PersistenceManager::is_enabled);
+        let version_store = Arc::new(
+            VersionStore::with_visibility_checker(
+                schema.table_name.clone(),
+                schema.clone(),
+                registry_as_visibility_checker(&self.registry),
+            )
+            .require_raw_seal_fence(sealable),
+        );
         register_pk_index(schema, &version_store);
         version_store
     }
@@ -2487,7 +2510,7 @@ impl MVCCEngine {
     ) -> Result<()> {
         let table_name_lower = schema.table_name_lower.clone();
         if new_id {
-            self.create_restored_table_files(&table_name_lower)?;
+            self.create_restored_table_files(&table_name_lower, &version_store)?;
         }
         (self.schemas.write()).insert(table_name_lower.clone(), CompactArc::new(schema));
         (self.version_stores.write()).insert(table_name_lower, version_store);
@@ -2551,8 +2574,9 @@ impl MVCCEngine {
 
     /// Gives table `table_name`, which a restore loads, a new id, with its
     /// directory and empty manifest
-    fn create_restored_table_files(&self, table_name: &str) -> Result<()> {
+    fn create_restored_table_files(&self, table_name: &str, store: &VersionStore) -> Result<()> {
         if let Some(mgr) = create_table_files(&self.persistence, table_name)? {
+            store.bind_raw_seal_fence(&mgr);
             self.segment_managers
                 .write()
                 .insert(table_name.to_string(), mgr);
@@ -3084,14 +3108,8 @@ impl MVCCEngine {
                 }
 
                 // Create the table (version store)
-                let version_store = Arc::new(VersionStore::with_visibility_checker(
-                    schema.table_name.clone(),
-                    schema.clone(),
-                    registry_as_visibility_checker(&self.registry),
-                ));
+                let version_store = self.empty_version_store(&schema);
 
-                // Register virtual PkIndex for INTEGER PRIMARY KEY
-                register_pk_index(&schema, &version_store);
                 if let Some(counter) = auto_increment {
                     version_store.set_auto_increment_counter(counter);
                 }
@@ -4638,7 +4656,7 @@ impl MVCCEngine {
         // Validate schema before acquiring locks
         self.validate_schema(&schema)?;
 
-        let version_store = new_table_store(&schema, &self.registry, indexes)?;
+        let version_store = new_table_store(&schema, &self.registry, indexes, &self.persistence)?;
 
         // Prepare WAL data before locks (avoids holding lock during serialization)
         let mut schema_data = Self::serialize_schema(&schema);
@@ -4662,6 +4680,7 @@ impl MVCCEngine {
                 return Err(Error::TableAlreadyExists(table_name.to_string()));
             }
             if let Some(mgr) = mgr {
+                version_store.bind_raw_seal_fence(&mgr);
                 self.segment_managers
                     .write()
                     .insert(table_name.clone(), mgr);
@@ -9969,6 +9988,8 @@ impl MVCCEngine {
                 continue;
             }
             let mgr = self.get_or_create_segment_manager(&table_name);
+            #[cfg(debug_assertions)]
+            debug_assert!(store.matches_raw_seal_fence(&mgr));
             let generation = mgr.schema_generation();
             if generation & 1 != 0 {
                 #[cfg(feature = "test-failpoints")]
@@ -10241,6 +10262,8 @@ impl MVCCEngine {
                     // only moved rows get authority and leave the hot store
                     let outcome =
                         store.classify_sealed_rows(&all_row_ids, &extraction_snapshot, begun_since);
+                    #[cfg(feature = "test-failpoints")]
+                    crate::test_failpoints::seal_rows_classified();
                     mark_dead_copies(&mut entries, &outcome);
                     // Counted by both hot and cold until they leave the hot store
                     mgr.set_seal_overlap(outcome.moved.len());
@@ -12092,8 +12115,7 @@ impl TransactionEngineOperations for EngineOperations {
                 } else {
                     let layout = version_store.layout();
                     let unique_at = version_store.unique_generation();
-                    let store =
-                        TransactionVersionStore::new_for_engine(Arc::clone(&version_store), txn_id);
+                    let store = TransactionVersionStore::new(Arc::clone(&version_store), txn_id);
                     let new_store =
                         Arc::new(TxnTableStore::admitted_with(store, layout, unique_at));
                     // Built in place first: a store borrowed before it moves is copied
@@ -12188,7 +12210,7 @@ impl TransactionEngineOperations for EngineOperations {
     ) -> Result<Box<dyn Table>> {
         let table_name = name.to_lowercase();
 
-        let version_store = new_table_store(&schema, &self.registry, indexes)?;
+        let version_store = new_table_store(&schema, &self.registry, indexes, self.persistence())?;
         version_store.set_creation(creation);
         let mut schema_data = MVCCEngine::serialize_schema(&schema);
         if self.schemas().read().contains_key(&table_name) {
@@ -12214,6 +12236,7 @@ impl TransactionEngineOperations for EngineOperations {
                 self.creating.store(true, Ordering::Release);
             }
             if let Some(mgr) = mgr {
+                version_store.bind_raw_seal_fence(&mgr);
                 self.segment_managers
                     .write()
                     .insert(table_name.clone(), mgr);

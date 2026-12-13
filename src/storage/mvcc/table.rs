@@ -2493,7 +2493,7 @@ impl MVCCTable {
     pub(crate) fn commit_published(&mut self) -> Result<()> {
         // Commit versions to the version store (this also updates indexes)
         match &self.txn_versions {
-            Some(store) => store.write_store().commit(),
+            Some(store) => store.write_store().commit_for_engine(),
             None => Ok(()),
         }
     }
@@ -6506,7 +6506,12 @@ mod tests {
                 ]))
                 .unwrap();
         }
-        writer.commit_published().unwrap();
+        writer
+            .txn_versions()
+            .unwrap()
+            .write_store()
+            .commit()
+            .unwrap();
         registry.commit_transaction(writer_txn);
         (registry, version_store)
     }
