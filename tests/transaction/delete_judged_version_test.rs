@@ -814,7 +814,7 @@ fn check_raw_delete_after_seal(rewrites: usize) {
     let _guard = test_failpoints::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!(
-        "file://{}?checkpoint_on_close=off&checkpoint_interval=0",
+        "file://{}?sync_mode=full&checkpoint_on_close=off&checkpoint_interval=0",
         dir.path().display()
     );
     let db = Database::open(&dsn).unwrap();
@@ -908,16 +908,47 @@ fn check_raw_delete_after_seal(rewrites: usize) {
     assert!(!published.get());
 
     if rewrites == 0 {
+        let neighbor_dir = tempfile::tempdir().unwrap();
+        let neighbor = Database::open(&format!(
+            "file://{}?sync_mode=full&checkpoint_on_close=off&checkpoint_interval=0",
+            neighbor_dir.path().display()
+        ))
+        .unwrap();
+        neighbor
+            .execute("CREATE TABLE sibling (id INTEGER PRIMARY KEY)", ())
+            .unwrap();
+        let writer = neighbor.clone();
+        let inserted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let outcome = inserted.clone();
+        let target = dir.path().to_path_buf();
         db.execute("BEGIN", ()).unwrap();
         assert_eq!(db.execute("DELETE FROM t WHERE id = 1", ()).unwrap(), 1);
-        test_failpoints::before_commit_marker(|| {
-            test_failpoints::WAL_WRITE_FAIL.store(true, std::sync::atomic::Ordering::SeqCst);
+        test_failpoints::before_commit_marker(move || {
+            test_failpoints::fail_wal_syncs_under(Some(&target));
+            *outcome.borrow_mut() = Some(
+                std::thread::spawn(move || writer.execute("INSERT INTO sibling VALUES (1)", ()))
+                    .join(),
+            );
         });
         let failed = db.execute("COMMIT", ());
-        test_failpoints::WAL_WRITE_FAIL.store(false, std::sync::atomic::Ordering::SeqCst);
+        test_failpoints::fail_wal_syncs_under(None);
         assert!(
-            failed.is_err(),
-            "the segment-aware publication did not roll back"
+            failed
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("failpoint: WAL sync")),
+            "the segment-aware publication did not fail its WAL sync: {failed:?}"
+        );
+        let sibling = inserted
+            .borrow_mut()
+            .take()
+            .expect("the marker hook ran")
+            .unwrap();
+        assert_eq!(sibling.unwrap(), 1);
+        assert_eq!(
+            neighbor
+                .query_one::<i64, _>("SELECT id FROM sibling", ())
+                .unwrap(),
+            1
         );
         assert!(
             published.get(),

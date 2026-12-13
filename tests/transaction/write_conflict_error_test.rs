@@ -782,6 +782,7 @@ fn an_insert_over_a_key_committed_after_its_index_check_is_a_primary_key_violati
 fn an_insert_over_a_key_whose_delete_is_not_committed_is_refused_and_outlives_its_rollback() {
     use std::cell::RefCell;
     use std::rc::Rc;
+    let _guard = stoolap::test_failpoints::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?sync_mode=full&checkpoint_on_close=off&checkpoint_interval=0",
@@ -1060,6 +1061,7 @@ fn across_a_failed_commit(
 ) -> (stoolap::Result<usize>, Database, tempfile::TempDir) {
     use std::cell::RefCell;
     use std::rc::Rc;
+    let _guard = stoolap::test_failpoints::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?sync_mode=full&checkpoint_on_close=off&checkpoint_interval=0",
@@ -1182,6 +1184,7 @@ fn do_nothing_over_a_value_whose_update_published_only_its_index_is_retryable() 
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn do_nothing_over_a_value_whose_sealed_row_update_published_only_its_index_is_retryable() {
+    let _guard = stoolap::test_failpoints::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!(
         "file://{}?sync_mode=full&checkpoint_on_close=off&checkpoint_interval=0",
