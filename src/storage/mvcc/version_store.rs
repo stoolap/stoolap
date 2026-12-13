@@ -8716,7 +8716,9 @@ impl VersionStore {
 
     /// The head of `row_id`'s chain whatever its visibility, read by a
     /// delete that holds the row's claim and waited for no longer than
-    /// `deadline`
+    /// `deadline`. Every write of a head sets its data and its arena slot
+    /// to the same row under the versions write lock, so the head's own
+    /// data is the arena's
     pub(crate) fn head_for_delete(
         &self,
         row_id: i64,
@@ -8726,25 +8728,7 @@ impl VersionStore {
             return Ok(None);
         }
         let versions = read_for_delete(&self.versions, deadline)?;
-        let Some(chain) = versions.get(row_id) else {
-            return Ok(None);
-        };
-        let data = match unpack_arena_idx(chain.arena_idx) {
-            Some(idx) => self
-                .arena
-                .read_guard_by(deadline)?
-                .data()
-                .get(idx)
-                .map(|arc| Row::from_arc(CompactArc::clone(arc))),
-            None => None,
-        }
-        .unwrap_or_else(|| chain.version.data.clone());
-        Ok(Some(RowVersion {
-            txn_id: chain.version.txn_id,
-            deleted_at_txn_id: chain.version.deleted_at_txn_id,
-            data,
-            create_time: chain.version.create_time,
-        }))
+        Ok(versions.get(row_id).map(|chain| chain.version.clone()))
     }
 
     pub(crate) fn verify_delete_version(
@@ -13882,6 +13866,62 @@ mod tests {
         // Release and another transaction can claim
         store.release_row_claim(100, 1);
         assert!(store.try_claim_row(100, 2).is_ok());
+    }
+
+    /// The head a delete reads is the row in the arena and the row a reader
+    /// sees, after a publication is taken back and after a column cast
+    #[test]
+    fn a_delete_reads_the_head_the_arena_holds() {
+        use crate::core::DataType;
+
+        let schema = |v| {
+            crate::core::SchemaBuilder::new("head")
+                .column("id", DataType::Integer, false, true)
+                .column("v", v, true, false)
+                .build()
+        };
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "head".to_string(),
+            schema(DataType::Integer),
+            Arc::new(ReadCommittedChecker),
+        ));
+        let same = |id: i64, v: Value| {
+            let head = store.head_for_delete(id, Deadline::NONE).unwrap().unwrap();
+            let idx = unpack_arena_idx(store.versions.read().get(id).unwrap().arena_idx).unwrap();
+            let slot = store.arena.get_arc(idx).unwrap();
+            let seen = store.get_visible_version(id, 99.into()).unwrap();
+            assert_eq!(head.data.as_slice(), &slot[..], "row {id}");
+            assert_eq!(head.data.as_slice(), seen.data.as_slice(), "row {id}");
+            assert_eq!(head.data.get(1), Some(&v), "row {id}");
+        };
+        let mut seed = TransactionVersionStore::new(Arc::clone(&store), 1);
+        for (id, v) in [(1i64, 10i64), (2, 20)] {
+            seed.put(id, Row::from(vec![Value::from(id), Value::from(v)]), false)
+                .unwrap();
+        }
+        seed.commit().unwrap();
+
+        let mut txn = TransactionVersionStore::new(Arc::clone(&store), 2);
+        txn.put(
+            2,
+            Row::from(vec![Value::from(2i64), Value::from(99i64)]),
+            false,
+        )
+        .unwrap();
+        txn.note_commit_seq(1);
+        txn.commit().unwrap();
+        same(2, Value::from(99i64));
+        txn.undo_publication();
+        same(2, Value::from(20i64));
+
+        store.close_for_column_change();
+        let cast = store
+            .prepare_cast(1, CompactArc::new(schema(DataType::Float)), true, false)
+            .unwrap();
+        store.publish_cast(cast);
+        store.open_after_column_change();
+        same(1, Value::Float(10.0));
+        same(2, Value::Float(20.0));
     }
 
     #[test]
