@@ -1427,84 +1427,65 @@ type HeldStore<'s> = (
 #[inline(always)]
 fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool>(
     row_ids: &[i64],
-    (versions, arena_meta, arena_data): HeldStore<'_>,
+    store: HeldStore<'_>,
     checker: &ReaderChecker<'_, '_, C>,
     txn_id: i64,
     (callback, (deadline, unpaid)): (&mut impl FnMut(i64, Row) -> bool, Meter<'_>),
 ) -> crate::core::Result<bool> {
     for &row_id in row_ids {
-        // Speculative arena probe: O(1) for auto-increment PKs
-        if row_id > 0 {
-            let probe_idx = (row_id - 1) as usize;
-            if probe_idx < arena_meta.len() {
-                let meta = arena_meta[probe_idx];
-                if meta.row_id == row_id && checker.is_visible(meta.txn_id, txn_id) {
-                    if meta.deleted_at_txn_id == 0
-                        || !checker.is_visible(meta.deleted_at_txn_id, txn_id)
-                    {
-                        let row = Row::from_arc(CompactArc::clone(&arena_data[probe_idx]));
-                        if !callback(row_id, row) {
-                            return Ok(false);
-                        }
-                    }
-                    continue; // Skip CowBTree lookup
-                }
-            }
-        }
-
-        // CowBTree lookup: O(log n)
-        if let Some(chain) = versions.get(row_id) {
-            let head_txn_id = chain.version.txn_id;
-            let head_deleted_at = chain.version.deleted_at_txn_id;
-
-            if checker.is_visible(head_txn_id, txn_id) {
-                if head_deleted_at == 0 || !checker.is_visible(head_deleted_at, txn_id) {
-                    let row = if let Some(idx) = unpack_arena_idx(chain.arena_idx) {
-                        if let Some(arc_row) = arena_data.get(idx) {
-                            Row::from_arc(CompactArc::clone(arc_row))
-                        } else {
-                            chain.version.data.clone()
-                        }
-                    } else {
-                        chain.version.data.clone()
-                    };
-                    if !callback(row_id, row) {
-                        return Ok(false);
-                    }
-                }
-                continue;
-            }
-
-            // Traverse version chain for older visible versions
-            let mut current: Option<&VersionChainEntry> = chain.prev.as_ref().map(|b| b.as_ref());
-            while let Some(e) = current {
-                if TIMED {
-                    deadline.charge_one(DeadlineSite::StorageRead, unpaid)?;
-                }
-                if checker.is_visible(e.version.txn_id, txn_id) {
-                    if e.version.deleted_at_txn_id == 0
-                        || !checker.is_visible(e.version.deleted_at_txn_id, txn_id)
-                    {
-                        let row = if let Some(idx) = unpack_arena_idx(e.arena_idx) {
-                            if let Some(arc_row) = arena_data.get(idx) {
-                                Row::from_arc(CompactArc::clone(arc_row))
-                            } else {
-                                e.version.data.clone()
-                            }
-                        } else {
-                            e.version.data.clone()
-                        };
-                        if !callback(row_id, row) {
-                            return Ok(false);
-                        }
-                    }
-                    break;
-                }
-                current = e.prev.as_ref().map(|b| b.as_ref());
-            }
+        if let Some((_, row)) =
+            visible_batch_row::<_, TIMED>(row_id, store, checker, txn_id, (deadline, unpaid))?
+            && !callback(row_id, row)
+        {
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+#[inline(always)]
+fn visible_batch_row<C: VisibilityChecker + ?Sized, const TIMED: bool>(
+    row_id: i64,
+    (versions, arena_meta, arena_data): HeldStore<'_>,
+    checker: &ReaderChecker<'_, '_, C>,
+    txn_id: i64,
+    (deadline, unpaid): Meter<'_>,
+) -> crate::core::Result<Option<(i64, Row)>> {
+    if row_id > 0 {
+        let idx = (row_id - 1) as usize;
+        if let Some(meta) = arena_meta.get(idx)
+            && meta.row_id == row_id
+            && checker.is_visible(meta.txn_id, txn_id)
+        {
+            if meta.deleted_at_txn_id == 0 || !checker.is_visible(meta.deleted_at_txn_id, txn_id) {
+                let row = Row::from_arc(CompactArc::clone(&arena_data[idx]));
+                return Ok(Some((meta.txn_id, row)));
+            }
+            return Ok(None);
+        }
+    }
+
+    let mut current = versions.get(row_id);
+    while let Some(entry) = current {
+        let version = &entry.version;
+        if checker.is_visible(version.txn_id, txn_id) {
+            if version.deleted_at_txn_id != 0
+                && checker.is_visible(version.deleted_at_txn_id, txn_id)
+            {
+                return Ok(None);
+            }
+            let row = unpack_arena_idx(entry.arena_idx)
+                .and_then(|idx| arena_data.get(idx))
+                .map(|arc| Row::from_arc(CompactArc::clone(arc)))
+                .unwrap_or_else(|| version.data.clone());
+            return Ok(Some((version.txn_id, row)));
+        }
+        current = entry.prev.as_deref();
+        if TIMED && current.is_some() {
+            deadline.charge_one(DeadlineSite::StorageRead, unpaid)?;
+        }
+    }
+    Ok(None)
 }
 
 /// Passes `callback` the row the reader sees of each of `chains` that
@@ -4639,6 +4620,67 @@ impl VersionStore {
         Ok(rows)
     }
 
+    /// Appends hot DELETE rows and stores their writers in consumed candidate cells.
+    #[inline(never)]
+    pub(crate) fn read_delete_batch<const TIMED: bool>(
+        &self,
+        candidates: &mut Vec<i64>,
+        reader: Reader<'_>,
+        rows: &mut RowVec,
+        deadline: Deadline,
+    ) -> crate::core::Result<()> {
+        #[cfg(feature = "test-failpoints")]
+        if TIMED {
+            crate::test_failpoints::note_read("vs.read_delete_batch.timed");
+        } else {
+            crate::test_failpoints::note_read("vs.read_delete_batch");
+        }
+        if self.closed.load(Ordering::Acquire) || candidates.is_empty() {
+            candidates.clear();
+            return Ok(());
+        }
+        let Some(checker) = self.visibility_checker.as_ref() else {
+            candidates.clear();
+            return Ok(());
+        };
+        rows.reserve(candidates.len());
+        let start = rows.len();
+        let checker = reader.over(&**checker);
+        {
+            let versions = read_for_delete(&self.versions, deadline)?;
+            let arena = self.arena.read_guard_by(deadline)?;
+            if !TIMED && arena.meta().is_empty() && versions.is_empty() {
+                candidates.clear();
+                return Ok(());
+            }
+            let store = (&*versions, arena.meta(), arena.data());
+            let step = if TIMED { CHARGE_BEAT } else { candidates.len() };
+            let mut unpaid = 0;
+            for from in (0..candidates.len()).step_by(step) {
+                let to = (from + step).min(candidates.len());
+                if TIMED {
+                    deadline.charge(DeadlineSite::StorageRead, to - from)?;
+                }
+                for i in from..to {
+                    let row_id = candidates[i];
+                    if let Some((writer, row)) = visible_batch_row::<_, TIMED>(
+                        row_id,
+                        store,
+                        &checker,
+                        reader.txn_id,
+                        (deadline, &mut unpaid),
+                    )? {
+                        // The output can only overwrite candidates already read.
+                        candidates[rows.len() - start] = writer;
+                        rows.push((row_id, row));
+                    }
+                }
+            }
+        }
+        candidates.truncate(rows.len() - start);
+        Ok(())
+    }
+
     /// Counts visible versions for batch operations (COUNT optimization)
     ///
     /// This is an optimized version of get_visible_versions_batch that only counts
@@ -7017,6 +7059,18 @@ impl VersionStore {
         )
     }
 
+    /// A delete's refusal of `row_id`, whose newest change is `head`'s and
+    /// not the one the delete read
+    pub(super) fn delete_read_changed(&self, row_id: i64, head: Option<i64>) -> Error {
+        let table = self.name_now();
+        Error::write_conflict(
+            table.as_str(),
+            Some(row_id),
+            head,
+            format!("row {row_id} of table '{table}' changed after DELETE read it"),
+        )
+    }
+
     /// Check if an index exists
     pub fn index_exists(&self, index_name: &str) -> bool {
         let indexes = self.indexes.read();
@@ -8660,6 +8714,57 @@ impl VersionStore {
         versions.get(row_id).map(|entry| entry.version.txn_id)
     }
 
+    /// The head of `row_id`'s chain whatever its visibility, read by a
+    /// delete that holds the row's claim and waited for no longer than
+    /// `deadline`. Every write of a live head sets its data and its arena
+    /// slot to the same row under the versions write lock, so a live head's
+    /// own data is the arena's. A deleted head's data may differ from the
+    /// slot (marking it deleted changes only the slot's metadata); the
+    /// delete's writer check decides such a row, not its data
+    pub(crate) fn head_for_delete(
+        &self,
+        row_id: i64,
+        deadline: Deadline,
+    ) -> Result<Option<RowVersion>, Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let versions = read_for_delete(&self.versions, deadline)?;
+        Ok(versions.get(row_id).map(|chain| chain.version.clone()))
+    }
+
+    pub(crate) fn verify_delete_version(
+        &self,
+        row_id: i64,
+        txn_id: i64,
+        writer: i64,
+        deadline: Deadline,
+    ) -> Result<(), Error> {
+        let head = if self.closed.load(Ordering::Acquire) {
+            None
+        } else {
+            read_for_delete(&self.versions, deadline)?
+                .get(row_id)
+                .map(|entry| newest_change(&entry.version))
+        };
+        if head != Some(writer) {
+            return Err(self.delete_read_changed(row_id, head));
+        }
+        let owner = read_for_delete(&self.uncommitted_writes, deadline)?
+            .get(row_id)
+            .copied();
+        if owner != Some(txn_id) {
+            let table = self.name_now();
+            return Err(Error::write_conflict(
+                table.as_str(),
+                Some(row_id),
+                owner,
+                format!("DELETE no longer holds the claim on row {row_id} of table '{table}'"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Compute grouped aggregates directly from arena storage, reading each
     /// row in place: a key value is cloned once, when its group is made
     ///
@@ -10020,14 +10125,26 @@ impl TransactionVersionStore {
     }
 
     pub fn put(&mut self, row_id: i64, data: Row, is_delete: bool) -> Result<(), Error> {
-        self.put_row(row_id, data, is_delete, false)
+        self.put_row(row_id, data, is_delete, false, None)
     }
 
     /// Inserts `row_id` where the statement found no row: a live row another
     /// transaction committed there since is a primary key violation, not a
     /// version this insert replaces
     pub fn put_new(&mut self, row_id: i64, data: Row) -> Result<(), Error> {
-        self.put_row(row_id, data, false, true)
+        self.put_row(row_id, data, false, true, None)
+    }
+
+    /// Deletes `row_id` once its head is still the version by `writer` the
+    /// delete read, checked after the claim and before anything is written
+    pub(crate) fn put_deleted_read(
+        &mut self,
+        row_id: i64,
+        data: Row,
+        writer: i64,
+        deadline: Deadline,
+    ) -> Result<(), Error> {
+        self.put_row(row_id, data, true, false, Some((writer, deadline)))
     }
 
     fn put_row(
@@ -10036,6 +10153,7 @@ impl TransactionVersionStore {
         data: Row,
         is_delete: bool,
         new_key: bool,
+        read: Option<(i64, Deadline)>,
     ) -> Result<(), Error> {
         self.local_written(row_id);
         self.promote(row_id);
@@ -10062,6 +10180,9 @@ impl TransactionVersionStore {
             .is_some_and(|lv| lv.contains_key(row_id));
 
         if has_local {
+            if let Some((writer, deadline)) = read {
+                self.check_read_writer(row_id, writer, deadline)?;
+            }
             self.note_layout(timestamp)?;
             let rv = version(data);
             if !is_delete {
@@ -10078,16 +10199,33 @@ impl TransactionVersionStore {
                 .write_set
                 .as_ref()
                 .is_none_or(|ws| !ws.contains_key(row_id));
-            let read_version = needs_write_set_entry
-                .then(|| (self.parent_store).get_visible_version(row_id, self.txn_id.into()))
-                .flatten();
+            // A delete's layout is taken before its claim, which no later
+            // failure here then leaves held
+            let read_seen = match read {
+                Some(_) if needs_write_set_entry => Some(self.layout_to_bind()?),
+                _ => None,
+            };
+            let read_version = match (needs_write_set_entry, read) {
+                (false, _) => None,
+                // A row the delete read is claimed first: no other writer
+                // can then publish over it, so its head, read once, is both
+                // the version checked and the entry's
+                (true, Some((writer, deadline))) => {
+                    self.parent_store.try_claim_row(row_id, self.txn_id)?;
+                    self.claimed_head(row_id, writer, deadline)?
+                }
+                (true, None) => (self.parent_store).get_visible_version(row_id, self.txn_id.into()),
+            };
             // A new key over a version is judged by its writer before the
             // write binds anything: taken, held by an open writer, or free again
             if new_key && read_version.is_some() {
                 self.parent_store.check_new_keys(&[row_id], self.txn_id)?;
             }
             // Bound once the row is written, so a refused claim binds nothing
-            let seen = self.layout_to_bind()?;
+            let seen = match read_seen {
+                Some(seen) => seen,
+                None => self.layout_to_bind()?,
+            };
             let mut rv = version(data);
 
             if needs_write_set_entry {
@@ -10111,7 +10249,7 @@ impl TransactionVersionStore {
 
                 // An existing row is claimed before its entry: a refused
                 // claim leaves no entry to skip the claim at the next write
-                if row_exists {
+                if row_exists && read.is_none() {
                     self.parent_store.try_claim_row(row_id, self.txn_id)?;
                 }
                 self.ensure_write_set().insert(
@@ -10122,6 +10260,8 @@ impl TransactionVersionStore {
                         shared: false,
                     },
                 );
+            } else if let Some((writer, deadline)) = read {
+                self.check_read_writer(row_id, writer, deadline)?;
             }
             self.bind_layout(seen, timestamp);
             if !is_delete {
@@ -10347,7 +10487,18 @@ impl TransactionVersionStore {
     /// Parameters:
     /// - rows: RowVec of (row_id, row_data) to mark as deleted
     pub fn put_batch_deleted(&mut self, rows: RowVec) -> Result<(), Error> {
-        if rows.is_empty() {
+        self.put_batch_deleted_iter(rows.into_iter(), None)
+    }
+
+    /// [`Self::put_batch_deleted`] over `rows`; with `read`, each row from
+    /// its first index on is checked, before it is written, against the
+    /// writer the delete read for it, the slice's entry at the same offset
+    pub(crate) fn put_batch_deleted_iter(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = (i64, Row)>,
+        read: Option<(usize, &[i64], Deadline)>,
+    ) -> Result<(), Error> {
+        if rows.len() == 0 {
             return Ok(());
         }
         // Get timestamp once for all rows in the batch
@@ -10356,7 +10507,30 @@ impl TransactionVersionStore {
         // binds nothing
         let mut seen = Some(self.layout_to_bind()?);
 
-        for (row_id, data) in rows {
+        // The first row found changed since the delete read it is not
+        // written; the rows after it are only claimed, so a claim refused
+        // later is the error the delete reports
+        let mut changed: Option<Error> = None;
+        for (i, (row_id, data)) in rows.enumerate() {
+            // The writer the delete read, for a hot row past the local
+            // prefix; each run of checks is charged as it starts
+            let read_writer = match read {
+                Some((hot_start, writers, deadline)) if i >= hot_start => {
+                    let at = i - hot_start;
+                    if at % CHARGE_BEAT == 0 {
+                        let run = (writers.len() - at).min(CHARGE_BEAT);
+                        deadline.charge(DeadlineSite::StorageDelete, run)?;
+                    }
+                    Some((writers[at], deadline))
+                }
+                _ => None,
+            };
+            if changed.is_some() {
+                if let Some((_, deadline)) = read_writer {
+                    self.probe_claim(row_id, deadline)?;
+                }
+                continue;
+            }
             self.local_written(row_id);
             self.promote(row_id);
             // Check if we already have a local version
@@ -10365,22 +10539,57 @@ impl TransactionVersionStore {
                 .as_ref()
                 .is_some_and(|lv| lv.contains_key(row_id));
 
-            if !has_local {
+            if has_local {
+                if let Some((writer, deadline)) = read_writer
+                    && let Err(e) = self.check_read_writer(row_id, writer, deadline)
+                {
+                    changed = Some(conflict_only(e)?);
+                    continue;
+                }
+            } else {
                 // Check if this row exists in parent store and track in write-set
                 let needs_write_set_entry = self
                     .write_set
                     .as_ref()
                     .is_none_or(|ws| !ws.contains_key(row_id));
 
+                if !needs_write_set_entry
+                    && let Some((writer, deadline)) = read_writer
+                    && let Err(e) = self.check_read_writer(row_id, writer, deadline)
+                {
+                    changed = Some(conflict_only(e)?);
+                    continue;
+                }
                 if needs_write_set_entry {
-                    let read_version = self
-                        .parent_store
-                        .get_visible_version(row_id, self.txn_id.into());
-                    // An existing row is claimed before its entry, which a
-                    // refused claim leaves out
-                    if read_version.is_some() {
-                        self.parent_store.try_claim_row(row_id, self.txn_id)?;
-                    }
+                    let store = &self.parent_store;
+                    let read_version = match read_writer {
+                        // A row the delete read is claimed first: no other
+                        // writer can then publish over it, so its newest
+                        // version, read once, is both the head checked and
+                        // the entry's version
+                        Some((writer, deadline)) => {
+                            store.try_claim_row(row_id, self.txn_id)?;
+                            // A row changed since the delete read it is
+                            // refused before its entry and its version
+                            match self.claimed_head(row_id, writer, deadline) {
+                                Ok(read_version) => read_version,
+                                Err(e) => {
+                                    changed = Some(conflict_only(e)?);
+                                    continue;
+                                }
+                            }
+                        }
+                        None => {
+                            let read_version =
+                                store.get_visible_version(row_id, self.txn_id.into());
+                            // An existing row is claimed before its entry,
+                            // which a refused claim leaves out
+                            if read_version.is_some() {
+                                store.try_claim_row(row_id, self.txn_id)?;
+                            }
+                            read_version
+                        }
+                    };
                     self.ensure_write_set().insert(
                         row_id,
                         WriteSetEntry {
@@ -10391,7 +10600,6 @@ impl TransactionVersionStore {
                     );
                 }
             }
-
             if let Some(seen) = seen.take() {
                 self.bind_layout(seen, timestamp);
             }
@@ -10407,7 +10615,52 @@ impl TransactionVersionStore {
                 local_versions.insert(row_id, smallvec![rv]);
             }
         }
-        Ok(())
+        changed.map_or(Ok(()), Err)
+    }
+
+    /// Refuses `row_id`, a row a delete that already failed read, as its
+    /// claim would when another transaction holds it, waiting for the claims
+    /// no longer than `deadline`; a row the transaction holds is passed
+    fn probe_claim(&self, row_id: i64, deadline: Deadline) -> Result<(), Error> {
+        let held = (self.write_set.as_ref()).is_some_and(|ws| ws.contains_key(row_id))
+            || (self.local_versions.as_ref()).is_some_and(|lv| lv.contains_key(row_id));
+        if held {
+            return Ok(());
+        }
+        let store = &self.parent_store;
+        let owner = read_for_delete(&store.uncommitted_writes, deadline)?
+            .get(row_id)
+            .copied();
+        match owner {
+            Some(owner) if owner != self.txn_id => Err(store.claim_refused(row_id, owner)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The head of `row_id`, a row a delete read from `writer` and just
+    /// claimed, while its newest change is still `writer`; on any failure
+    /// the claim goes
+    fn claimed_head(
+        &self,
+        row_id: i64,
+        writer: i64,
+        deadline: Deadline,
+    ) -> Result<Option<RowVersion>, Error> {
+        let store = &self.parent_store;
+        let failed = match store.head_for_delete(row_id, deadline) {
+            Ok(head) if head.as_ref().map(newest_change) == Some(writer) => return Ok(head),
+            Ok(head) => store.delete_read_changed(row_id, head.as_ref().map(newest_change)),
+            Err(e) => e,
+        };
+        store.release_row_claim(row_id, self.txn_id);
+        Err(failed)
+    }
+
+    /// Fails when the head of `row_id`, a row the transaction already wrote
+    /// or holds an entry for, is no longer the version by `writer` a delete
+    /// read or the transaction holds no claim on it
+    fn check_read_writer(&self, row_id: i64, writer: i64, deadline: Deadline) -> Result<(), Error> {
+        (self.parent_store).verify_delete_version(row_id, self.txn_id, writer, deadline)
     }
 
     /// Optimized batch delete with pre-fetched original versions
@@ -11809,6 +12062,40 @@ impl fmt::Debug for TransactionVersionStore {
             )
             .finish()
     }
+}
+
+/// A write conflict a batch delete reports after its later claims; any
+/// other error, a passed deadline, is returned at once
+fn conflict_only(error: Error) -> Result<Error, Error> {
+    match error {
+        Error::WriteConflict { .. } => Ok(error),
+        other => Err(other),
+    }
+}
+
+/// The transaction that last changed a chain head: its deleter when the
+/// head carries a delete, else its writer
+#[inline]
+fn newest_change(version: &RowVersion) -> i64 {
+    match version.deleted_at_txn_id {
+        0 => version.txn_id,
+        deleter => deleter,
+    }
+}
+
+#[inline]
+pub(super) fn read_for_delete<T>(
+    lock: &RwLock<T>,
+    deadline: Deadline,
+) -> Result<parking_lot::RwLockReadGuard<'_, T>, Error> {
+    let Some(at) = deadline.instant() else {
+        return Ok(lock.read());
+    };
+    if let Some(guard) = lock.try_read() {
+        return Ok(guard);
+    }
+    let left = at.saturating_duration_since(crate::common::time_compat::Instant::now());
+    lock.try_read_for(left).ok_or(Error::QueryCancelled)
 }
 
 #[cfg(test)]
@@ -13283,6 +13570,53 @@ mod tests {
     }
 
     #[test]
+    fn delete_batch_keeps_the_local_prefix_and_aligns_visible_writers() {
+        let store = VersionStore::with_visibility_checker(
+            "test_table".to_string(),
+            test_schema(),
+            Arc::new(TestVisibilityChecker::new()),
+        );
+        let mut rows = RowVec::from_vec(vec![(5, Row::from(vec![Value::from(5)]))]);
+        let mut writers = vec![1, 99, -4];
+        store
+            .read_delete_batch::<false>(&mut writers, 9.into(), &mut rows, Deadline::NONE)
+            .unwrap();
+        assert!(writers.is_empty());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 5);
+
+        for (id, writer) in [(1, 3), (-4, 7)] {
+            store.add_version(
+                id,
+                RowVersion::new(writer, Row::from(vec![Value::from(id)])),
+            );
+        }
+        for timed in [false, true] {
+            let mut rows = RowVec::from_vec(vec![(5, Row::from(vec![Value::from(5)]))]);
+            let mut writers = vec![1, 99, -4];
+            if timed {
+                store
+                    .read_delete_batch::<true>(
+                        &mut writers,
+                        9.into(),
+                        &mut rows,
+                        Deadline::after_ms(3_600_000),
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .read_delete_batch::<false>(&mut writers, 9.into(), &mut rows, Deadline::NONE)
+                    .unwrap();
+            }
+            assert_eq!(writers, [3, 7]);
+            assert_eq!(
+                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                [5, 1, -4]
+            );
+        }
+    }
+
+    #[test]
     fn test_version_store_count_visible_versions_batch() {
         let checker = Arc::new(TestVisibilityChecker::new());
         let store =
@@ -13534,6 +13868,198 @@ mod tests {
         // Release and another transaction can claim
         store.release_row_claim(100, 1);
         assert!(store.try_claim_row(100, 2).is_ok());
+    }
+
+    /// The head a delete reads is the row in the arena and the row a reader
+    /// sees, after a publication is taken back and after a column cast
+    #[test]
+    fn a_delete_reads_the_head_the_arena_holds() {
+        use crate::core::DataType;
+
+        let schema = |v| {
+            crate::core::SchemaBuilder::new("head")
+                .column("id", DataType::Integer, false, true)
+                .column("v", v, true, false)
+                .build()
+        };
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "head".to_string(),
+            schema(DataType::Integer),
+            Arc::new(ReadCommittedChecker),
+        ));
+        let same = |id: i64, v: Value| {
+            let head = store.head_for_delete(id, Deadline::NONE).unwrap().unwrap();
+            let idx = unpack_arena_idx(store.versions.read().get(id).unwrap().arena_idx).unwrap();
+            let slot = store.arena.get_arc(idx).unwrap();
+            let seen = store.get_visible_version(id, 99.into()).unwrap();
+            assert_eq!(head.data.as_slice(), &slot[..], "row {id}");
+            assert_eq!(head.data.as_slice(), seen.data.as_slice(), "row {id}");
+            assert_eq!(head.data.get(1), Some(&v), "row {id}");
+        };
+        let mut seed = TransactionVersionStore::new(Arc::clone(&store), 1);
+        for (id, v) in [(1i64, 10i64), (2, 20)] {
+            seed.put(id, Row::from(vec![Value::from(id), Value::from(v)]), false)
+                .unwrap();
+        }
+        seed.commit().unwrap();
+
+        let mut txn = TransactionVersionStore::new(Arc::clone(&store), 2);
+        txn.put(
+            2,
+            Row::from(vec![Value::from(2i64), Value::from(99i64)]),
+            false,
+        )
+        .unwrap();
+        txn.note_commit_seq(1);
+        txn.commit().unwrap();
+        same(2, Value::from(99i64));
+        txn.undo_publication();
+        same(2, Value::from(20i64));
+
+        store.close_for_column_change();
+        let cast = store
+            .prepare_cast(1, CompactArc::new(schema(DataType::Float)), true, false)
+            .unwrap();
+        store.publish_cast(cast);
+        store.open_after_column_change();
+        same(1, Value::Float(10.0));
+        same(2, Value::Float(20.0));
+    }
+
+    #[test]
+    fn delete_checks_the_read_writer_before_the_claim() {
+        let store = VersionStore::new("test_table".to_string(), test_schema());
+        let check = |writer| store.verify_delete_version(1, 9, writer, Deadline::NONE);
+        let rejected = |writer, expected| match check(writer) {
+            Err(Error::WriteConflict { row_id, holder, .. }) => {
+                assert_eq!(row_id, Some(1));
+                assert_eq!(holder, expected);
+            }
+            other => panic!("expected a write conflict, got {other:?}"),
+        };
+
+        rejected(7, None);
+        store.add_version(1, RowVersion::new(7, Row::from(vec![Value::from(1)])));
+        rejected(7, None);
+
+        store.try_claim_row(1, 11).unwrap();
+        rejected(5, Some(7));
+        rejected(7, Some(11));
+
+        store.release_row_claim(1, 11);
+        store.try_claim_row(1, 9).unwrap();
+        check(7).unwrap();
+
+        // A delete on the head is its newest change
+        let deleted = RowVersion {
+            deleted_at_txn_id: 8,
+            ..RowVersion::new(7, Row::from(vec![Value::from(1)]))
+        };
+        store.add_version(1, deleted);
+        rejected(7, Some(8));
+    }
+
+    /// A delete refused for a writer other than the one it read leaves no
+    /// entry, version or claim for that row; the rows the call wrote before
+    /// it and the transaction's earlier writes stay
+    #[test]
+    fn a_refused_delete_row_leaves_nothing_of_itself() {
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "test_table".to_string(),
+            test_schema(),
+            Arc::new(TestVisibilityChecker::new()),
+        ));
+        let row = |id: i64| Row::from(vec![Value::from(id)]);
+        for id in 1..=3 {
+            store.add_version(id, RowVersion::new(3, row(id)));
+        }
+        type State = (Vec<i64>, Vec<(i64, usize)>, Vec<(i64, i64)>);
+        let state = |txn: &TransactionVersionStore| -> State {
+            let mut entries: Vec<i64> =
+                (txn.write_set.as_ref()).map_or_else(Vec::new, |set| set.keys().collect());
+            entries.sort_unstable();
+            let mut local: Vec<(i64, usize)> =
+                (txn.local_versions.as_ref()).map_or_else(Vec::new, |all| {
+                    all.iter()
+                        .map(|(id, versions)| (id, versions.len()))
+                        .collect()
+                });
+            local.sort_unstable();
+            let mut claims: Vec<(i64, i64)> = (store.uncommitted_writes.read().iter())
+                .map(|(id, owner)| (id, *owner))
+                .collect();
+            claims.sort_unstable();
+            (entries, local, claims)
+        };
+        let conflict = |refused: Result<(), Error>| match refused {
+            Err(Error::WriteConflict { row_id, holder, .. }) => (row_id, holder),
+            other => panic!("expected a write conflict, got {other:?}"),
+        };
+
+        // Earlier writes: row 1 updated, row 5 a sealed row's claim
+        let mut txn = TransactionVersionStore::new(Arc::clone(&store), 9);
+        txn.put(1, row(1), false).unwrap();
+        txn.track_external_claim(5);
+        let before = state(&txn);
+        assert_eq!(before.2, [(1, 9)]);
+
+        // A scanned row read from writer 5 whose head is writer 3: refused
+        // before its entry or version is written, its claim let go
+        let refused = txn.put_deleted_read(2, row(2), 5, Deadline::NONE);
+        assert_eq!(conflict(refused), (Some(2), Some(3)));
+        assert_eq!(state(&txn), before);
+
+        // A batch refused at its last row keeps the local row 1 and the hot
+        // row 2 it wrote before; row 3 gets nothing
+        let rows = [(1, row(1)), (2, row(2)), (3, row(3))].into_iter();
+        let refused = txn.put_batch_deleted_iter(rows, Some((1, &[3, 5], Deadline::NONE)));
+        assert_eq!(conflict(refused), (Some(3), Some(3)));
+        let after: State = (vec![1, 2, 5], vec![(1, 2), (2, 1)], vec![(1, 9), (2, 9)]);
+        assert_eq!(state(&txn), after);
+        txn.rollback();
+
+        // A row changed early is not written, nor are the rows after it,
+        // which are only probed: a claim refused later is the error, else
+        // the change
+        for later_held in [true, false] {
+            if later_held {
+                store.try_claim_row(3, 11).unwrap();
+            }
+            let mut txn = TransactionVersionStore::new(Arc::clone(&store), 9);
+            let rows = [(2, row(2)), (3, row(3))].into_iter();
+            let refused = txn.put_batch_deleted_iter(rows, Some((0, &[5, 3], Deadline::NONE)));
+            let expected = match later_held {
+                true => (Some(3), Some(11)),
+                false => (Some(2), Some(3)),
+            };
+            assert_eq!(conflict(refused), expected);
+            let held = match later_held {
+                true => vec![(3, 11)],
+                false => vec![],
+            };
+            assert_eq!(state(&txn), (vec![], vec![], held));
+            store.release_row_claim(3, 11);
+        }
+
+        // A newer version the delete cannot see yet is a change too: the
+        // newest version is checked, not the one visible
+        store.add_version(3, RowVersion::new(20, row(3)));
+        let mut txn = TransactionVersionStore::new(Arc::clone(&store), 9);
+        let rows = [(3, row(3))].into_iter();
+        let refused = txn.put_batch_deleted_iter(rows, Some((0, &[3], Deadline::NONE)));
+        assert_eq!(conflict(refused), (Some(3), Some(20)));
+        assert_eq!(state(&txn), (vec![], vec![], vec![]));
+    }
+
+    #[test]
+    fn delete_read_lock_respects_an_expired_deadline() {
+        let lock = RwLock::new(());
+        let _held = lock.write();
+        let deadline = Deadline::at(Some(crate::common::time_compat::Instant::now()));
+        assert!(matches!(
+            read_for_delete(&lock, deadline),
+            Err(Error::QueryCancelled)
+        ));
     }
 
     #[test]

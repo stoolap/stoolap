@@ -560,6 +560,7 @@ thread_local! {
     static TRUNCATE_MARKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COUNT_CAPTURED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static KEY_DELETE_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static MISREAD_DELETE_WRITER: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
     static GC_ROWS_REMOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COLUMN_CHANGE_WAITING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static CHECKPOINT_CUT_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -718,6 +719,38 @@ pub(crate) fn key_delete_read() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+/// The next filtered delete on this thread by an index or a scan takes hot
+/// row `row_id` as read from a writer that is not its head's, once
+pub fn misread_delete_writer(row_id: i64) {
+    MISREAD_DELETE_WRITER.with(|slot| slot.set(Some(row_id)));
+}
+
+/// The writer a filtered delete read for hot row `row_id`: `writer`,
+/// unless [`misread_delete_writer`] named the row
+pub(crate) fn delete_writer_read(row_id: i64, writer: i64) -> i64 {
+    match MISREAD_DELETE_WRITER.with(|slot| slot.get()) == Some(row_id) {
+        true => {
+            MISREAD_DELETE_WRITER.with(|slot| slot.set(None));
+            -1
+        }
+        false => writer,
+    }
+}
+
+thread_local! {
+    static DELETE_ROWS_PASSED_HOOK: HookSlot = RefCell::new(None);
+}
+
+/// Run once on this thread when its next filtered delete by an index or a
+/// scan found a hot row that passes its WHERE and has not written it yet
+pub fn after_delete_rows_passed(hook: impl FnOnce() + 'static) {
+    DELETE_ROWS_PASSED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn delete_rows_passed() {
+    run_hook(&DELETE_ROWS_PASSED_HOOK);
 }
 
 /// Run once on this thread when its next segment set clearing emptied
@@ -5209,6 +5242,8 @@ pub fn reset_all() {
     COLD_RECHECKS.with(|n| n.set(0));
     TXN_GATE_LOOKUPS.with(|n| n.set(0));
     TXN_GATE_ADMISSIONS.with(|n| n.set(0));
+    MISREAD_DELETE_WRITER.with(|slot| slot.set(None));
+    DELETE_ROWS_PASSED_HOOK.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Deadlines a test has passed: 0 none, 1 every one, 2 plus a site's

@@ -119,6 +119,10 @@ In READ COMMITTED mode (the default):
 - A transaction sees all changes committed by other transactions at the time of each query
 - A transaction never sees uncommitted changes from other transactions
 
+When the storage layer evaluates a `DELETE` filter itself, scanning hot rows or reading them through a secondary index, it checks that each matching hot row still has the writer seen by the filter and that the deleting transaction holds the write claim. If another transaction changed the row after it was read, the statement returns `write_conflict` instead of deleting the newer version. The changed row is left as the other transaction wrote it, and the statement's other deletions are rolled back with the statement. Changes committed before the row is read are eligible for normal predicate evaluation.
+
+This check does not cover `DELETE ... RETURNING` or a `DELETE` whose filter the executor evaluates in memory. These read the changed row again, evaluate the filter on the new version and delete it if it still matches.
+
 #### SNAPSHOT Mode
 
 In SNAPSHOT mode:
