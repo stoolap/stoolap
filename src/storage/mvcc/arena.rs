@@ -28,7 +28,7 @@
 //! - Guarantee atomic insert operations
 
 use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::version_store::read_for_delete;
 use crate::common::deadline::Deadline;
@@ -94,6 +94,8 @@ pub struct RowArena {
     free_list: Mutex<Vec<usize>>,
     /// Bytes of the rows in live slots, kept exact by every mutation
     bytes: AtomicUsize,
+    /// Times `clear_all` emptied the arena, moved under the inner lock
+    resets: AtomicU64,
 }
 
 impl RowArena {
@@ -114,6 +116,7 @@ impl RowArena {
             }),
             free_list: Mutex::new(Vec::new()),
             bytes: AtomicUsize::new(0),
+            resets: AtomicU64::new(0),
         }
     }
 
@@ -126,6 +129,7 @@ impl RowArena {
             }),
             free_list: Mutex::new(Vec::new()),
             bytes: AtomicUsize::new(0),
+            resets: AtomicU64::new(0),
         }
     }
 
@@ -249,9 +253,10 @@ impl RowArena {
     }
 
     /// Marks slots as holding no row, leaving their data, the bytes held
-    /// and the free list to a later `clear_batch`
-    pub fn clear_meta_batch(&self, arena_indices: &[usize]) {
-        {
+    /// and the free list to `release_batch`. Returns the `clear_all` count
+    /// it saw, for `release_batch`
+    pub fn clear_meta_batch(&self, arena_indices: &[usize]) -> u64 {
+        let resets = {
             let mut inner = self.inner.write();
             let cleared_meta = ArenaRowMeta {
                 row_id: 0,
@@ -263,9 +268,37 @@ impl RowArena {
                     *meta = cleared_meta;
                 }
             }
-        }
+            self.resets.load(Ordering::Relaxed)
+        };
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::arena_meta_cleared();
+        resets
+    }
+
+    /// Releases the data of slots `clear_meta_batch` cleared and puts them
+    /// on the free list. Releases none when `clear_all` ran since `resets`:
+    /// the slots may hold new rows then. Returns the slots released
+    pub fn release_batch(&self, arena_indices: &[usize], resets: u64) -> usize {
+        let mut inner = self.inner.write();
+        if self.resets.load(Ordering::Relaxed) != resets {
+            return 0;
+        }
+        let empty_data: CompactArc<[Value]> = CompactArc::from(Vec::<Value>::new());
+        // Pushed under the arena lock, so no `clear_all` comes in between
+        let mut free_list = self.free_list.lock();
+        free_list.reserve(arena_indices.len());
+        let mut freed = 0usize;
+        let mut released = 0usize;
+        for &arena_idx in arena_indices {
+            if let Some(slot) = inner.data.get_mut(arena_idx) {
+                freed += row_bytes(slot);
+                *slot = CompactArc::clone(&empty_data);
+                free_list.push(arena_idx);
+                released += 1;
+            }
+        }
+        self.bytes.fetch_sub(freed, Ordering::Relaxed);
+        released
     }
 
     /// Update data at an existing arena index (for slot reuse during UPDATEs)
@@ -340,6 +373,7 @@ impl RowArena {
         let mut inner = self.inner.write();
         inner.data = Vec::new();
         inner.meta = Vec::new();
+        self.resets.fetch_add(1, Ordering::Relaxed);
         self.free_list.lock().clear();
         self.bytes.store(0, Ordering::Relaxed);
     }
