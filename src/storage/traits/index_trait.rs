@@ -508,8 +508,8 @@ pub trait Index: Send + Sync {
 
     /// Performs post-deletion maintenance on the index.
     ///
-    /// Called by the background cleanup cycle after deleted rows have been
-    /// removed via `remove_batch_slice`. Most index types are no-ops because
+    /// Called by the background cleanup cycle after it reclaims deleted rows,
+    /// whose entries commit or replay already removed. Most index types are no-ops because
     /// `remove` already reclaims storage. HNSW overrides this to compact
     /// the graph when the tombstone ratio exceeds a threshold.
     fn cleanup(&self) -> Result<()> {

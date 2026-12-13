@@ -3540,9 +3540,9 @@ impl VersionStore {
     /// Adds a new version for a row
     ///
     /// Touches no index: the caller keeps the indexes in step with the
-    /// version it adds. Reclaiming a deleted row leaves its primary-key and
-    /// single-column B-tree entries alone, so a delete added here keeps its
-    /// keys there until the caller removes them
+    /// version it adds. Reclaiming a deleted row leaves its index entries
+    /// alone, so a delete added here keeps its keys in every index until the
+    /// caller removes them
     pub fn add_version(&self, row_id: i64, version: RowVersion) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -8328,7 +8328,7 @@ impl VersionStore {
                 })
         };
 
-        // Clone CowBTree once, reuse for index cleanup (O(1) Arc clone)
+        // Clone CowBTree once (O(1) Arc clone) to choose rows without the lock
         let versions = self.versions.read().clone();
 
         // First pass: identify deleted rows older than retention period
@@ -8351,7 +8351,7 @@ impl VersionStore {
         // before removing it to prevent data loss.
         // Arena indices are read directly from the live entry under the write lock
         // to avoid index misalignment with the rows_to_delete vector.
-        let mut actually_deleted = Vec::with_capacity(rows_to_delete.len());
+        let mut actually_deleted = 0usize;
         let mut actual_arena_indices = Vec::with_capacity(rows_to_delete.len());
         {
             let mut versions = self.versions.write();
@@ -8367,76 +8367,24 @@ impl VersionStore {
                     // A point before the delete would need the row
                     self.raise_history_mark(entry.version.create_time);
                     versions.remove(row_id);
-                    actually_deleted.push(row_id);
+                    actually_deleted += 1;
                 }
             }
         }
 
-        if actually_deleted.is_empty() {
+        if actually_deleted == 0 {
             return 0;
         }
         admitted.removed = true;
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::gc_rows_removed();
 
-        // Third pass: remove from indexes using batch operations (single lock per index)
-        // This runs AFTER the version store removal so we use the snapshot data
-        // (which is still valid for the rows we confirmed were deleted).
-        {
-            let indexes = self.indexes.read();
-
-            for index in indexes.values().map(|entry| &entry.index) {
-                // Commit and replay remove these hot keys. Removing them again
-                // here can erase a newer row that reused the same key and ID.
-                let concrete = index.as_any();
-                if concrete.is::<crate::storage::index::PkIndex>()
-                    || concrete.is::<crate::storage::index::BTreeIndex>()
-                {
-                    continue;
-                }
-                let column_ids = index.column_ids();
-                if column_ids.is_empty() {
-                    continue;
-                }
-
-                // Collect all entries for this index
-                let mut entries: Vec<(i64, Vec<crate::core::Value>)> =
-                    Vec::with_capacity(actually_deleted.len());
-
-                for &row_id in &actually_deleted {
-                    if let Some(entry) = versions.get(row_id) {
-                        let version = &entry.version;
-                        if column_ids.len() == 1 {
-                            // Single-column index
-                            let col_id = column_ids[0] as usize;
-                            if let Some(value) = version.data.get(col_id) {
-                                entries.push((row_id, vec![value.clone()]));
-                            }
-                        } else {
-                            // Multi-column index
-                            let values: Vec<crate::core::Value> = column_ids
-                                .iter()
-                                .map(|&col_id| {
-                                    version.data.get(col_id as usize).cloned().unwrap_or(
-                                        crate::core::Value::Null(crate::core::DataType::Null),
-                                    )
-                                })
-                                .collect();
-                            entries.push((row_id, values));
-                        }
-                    }
-                }
-
-                if !entries.is_empty() {
-                    // Convert to slice format for remove_batch_slice
-                    let batch: Vec<(i64, &[crate::core::Value])> = entries
-                        .iter()
-                        .map(|(row_id, values)| (*row_id, values.as_slice()))
-                        .collect();
-                    let _ = index.remove_batch_slice(&batch);
-                }
-
-                // Let index-specific maintenance run (e.g., HNSW graph compaction)
+        // Commit and replay already removed the reclaimed rows' index entries.
+        // Removing them again here could erase a newer row that reused the
+        // same key and ID, so only index-specific maintenance runs (e.g. HNSW
+        // graph compaction), outside the index map lock
+        for index in self.get_all_indexes() {
+            if !index.column_ids().is_empty() {
                 let _ = index.cleanup();
             }
         }
@@ -8444,7 +8392,7 @@ impl VersionStore {
         // Clear arena slots only for rows we actually removed
         self.arena.clear_batch(&actual_arena_indices);
 
-        actually_deleted.len() as i32
+        actually_deleted as i32
     }
 
     /// Cleanup old previous versions that are no longer needed
