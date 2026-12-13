@@ -4671,11 +4671,12 @@ impl MVCCEngine {
         );
 
         // Atomically check-and-insert under write lock to prevent TOCTOU race
+        let ddl = self.ddl_guard();
         let return_schema = schema.clone();
         {
             let mut schemas = self.schemas.write();
             if schemas.contains_key(&table_name) {
-                drop(schemas);
+                drop((schemas, ddl));
                 let _ = remove_dropped_table_files(&self.persistence, &table_name, mgr.as_deref());
                 return Err(Error::TableAlreadyExists(table_name.to_string()));
             }
@@ -4685,11 +4686,10 @@ impl MVCCEngine {
                     .write()
                     .insert(table_name.clone(), mgr);
             }
+            self.version_stores
+                .write()
+                .insert(table_name.clone(), version_store);
             schemas.insert(table_name.clone(), CompactArc::new(schema));
-        }
-        {
-            let mut stores = self.version_stores.write();
-            stores.insert(table_name, version_store);
         }
 
         // Record DDL to WAL only after successful insertion
@@ -4744,63 +4744,8 @@ impl MVCCEngine {
         if !self.is_open() {
             return Err(Error::EngineNotOpen);
         }
-        let dropped = to_lowercase_cow(name);
-        check_name_changeable(
-            &self.schemas.read(),
-            &self.segment_managers.read(),
-            dropped.as_ref(),
-        )?;
-        // A view taken before the rows go, or while they go, is overtaken
-        let _destruction = self.registry.begin_destruction();
-
-        let table_name = name.to_lowercase();
-
-        // Atomically remove schema AND strip FK references under single write lock.
-        // This prevents a race where find_referencing_fks reads stale state between
-        // schema removal and FK stripping.
-        let mut neighbors = {
-            let mut schemas = self.schemas.write();
-            if !schemas.contains_key(&table_name) {
-                return Err(Error::TableNotFound(table_name.to_string()));
-            }
-            let removed = schemas.remove(&table_name);
-            let neighbors = fk_neighbors(&schemas, removed.as_deref(), &table_name);
-
-            // Strip FK constraints from child tables that referenced the dropped table.
-            // Done under the same schemas write lock for atomicity.
-            let version_stores = self.version_stores.read();
-            strip_fk_references(&mut schemas, &version_stores, &table_name);
-            neighbors
-        };
-
-        // Close and remove version store
-        {
-            let mut stores = self.version_stores.write();
-            if let Some(store) = stores.remove(&table_name) {
-                store.close();
-            }
-        }
-
-        // WAL FIRST: record the drop before deleting segment files.
-        // If crash happens after WAL but before file deletion, WAL replay
-        // will re-execute the drop. Orphan files are harmless.
-        self.record_ddl(name, WALOperationType::DropTable, &[])?;
-
-        // Clear in-memory segment state
-        let mgr = self.segment_managers.read().get(&table_name).cloned();
-        if let Some(mgr) = &mgr {
-            mgr.clear();
-            mgr.persist()?;
-        }
-        self.segment_managers.write().remove(&table_name);
-        remove_dropped_table_files(&self.persistence, &table_name, mgr.as_deref())?;
-
-        // Increment schema epoch for cache invalidation
-        neighbors.push(table_name);
-        self.ddl
-            .changed(&neighbors.iter().map(String::as_str).collect::<Vec<_>>());
-
-        Ok(())
+        self.operations()
+            .drop_table(super::persistence::DDL_TXN_ID, name)
     }
 
     /// Gets a version store for a table
@@ -11605,6 +11550,7 @@ impl EngineOperations {
     /// over it goes with it; with `creation`, only the table made with it,
     /// false when the name holds another table now
     fn drop_table_of(&self, txn_id: i64, name: &str, creation: Option<u64>) -> Result<bool> {
+        let ddl = self.ddl.guard();
         let table_name_lower = name.to_lowercase();
         check_name_changeable(
             &self.schemas().read(),
@@ -11614,8 +11560,7 @@ impl EngineOperations {
         // A view taken before the rows go, or while they go, is overtaken
         let _destruction = self.registry.begin_destruction();
 
-        // Remove schema and clean up FK references in child tables
-        let mut neighbors = {
+        let (mut neighbors, dropped, mgr) = {
             let mut schemas = self.schemas().write();
             if let Some(creation) = creation {
                 let made = self.version_stores().read();
@@ -11627,17 +11572,22 @@ impl EngineOperations {
                 return Err(Error::TableNotFound(table_name_lower.to_string()));
             };
             let neighbors = fk_neighbors(&schemas, Some(&removed), &table_name_lower);
-            let version_stores = self.version_stores().read();
-            strip_fk_references(&mut schemas, &version_stores, &table_name_lower);
-            neighbors
+            let dropped = {
+                let mut stores = self.version_stores().write();
+                let dropped = stores.remove(&table_name_lower);
+                strip_fk_references(&mut schemas, &stores, &table_name_lower);
+                dropped
+            };
+            let mgr = self.segment_managers.write().remove(&table_name_lower);
+            (neighbors, dropped, mgr)
         };
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::table_unlisted();
-        // Close and remove version store
-        let dropped = self.version_stores().write().remove(&table_name_lower);
         if let Some(store) = dropped {
             store.close();
-            self.let_go_of_store_over(txn_id, &store);
+            if txn_id != super::persistence::DDL_TXN_ID {
+                self.let_go_of_store_over(txn_id, &store);
+            }
         }
 
         // Record DDL to WAL so the drop survives crash recovery
@@ -11648,18 +11598,16 @@ impl EngineOperations {
             pm.record_ddl_operation(name, WALOperationType::DropTable, &[])?;
         }
 
-        // Clear in-memory segment state (prevents phantom rows on re-create)
-        let mgr = self.segment_managers.read().get(&table_name_lower).cloned();
+        neighbors.push(table_name_lower.clone());
+        self.ddl
+            .changed(&neighbors.iter().map(String::as_str).collect::<Vec<_>>());
+        drop(ddl);
+
         if let Some(mgr) = &mgr {
             mgr.clear();
             mgr.persist()?;
         }
-        self.segment_managers.write().remove(&table_name_lower);
         remove_dropped_table_files(self.persistence(), &table_name_lower, mgr.as_deref())?;
-
-        neighbors.push(table_name_lower);
-        self.ddl
-            .changed(&neighbors.iter().map(String::as_str).collect::<Vec<_>>());
         Ok(true)
     }
 
@@ -12224,10 +12172,11 @@ impl TransactionEngineOperations for EngineOperations {
         );
 
         // Atomically check-and-insert under write lock to prevent TOCTOU race
+        let ddl = self.ddl.guard();
         {
             let mut schemas = self.schemas().write();
             if schemas.contains_key(&table_name) {
-                drop(schemas);
+                drop((schemas, ddl));
                 let _ = remove_dropped_table_files(self.persistence(), &table_name, mgr.as_deref());
                 return Err(Error::TableAlreadyExists(table_name.to_string()));
             }
@@ -12241,11 +12190,10 @@ impl TransactionEngineOperations for EngineOperations {
                     .write()
                     .insert(table_name.clone(), mgr);
             }
+            self.version_stores()
+                .write()
+                .insert(table_name.clone(), Arc::clone(&version_store));
             schemas.insert(table_name.clone(), CompactArc::new(schema));
-        }
-        {
-            let mut stores = self.version_stores().write();
-            stores.insert(table_name.clone(), Arc::clone(&version_store));
         }
         if let Err(e) = self.record_created_table(txn_id, name, &schema_data) {
             let _ = self.drop_table(txn_id, name);

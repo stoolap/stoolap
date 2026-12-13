@@ -64,6 +64,86 @@ fn only_table_dir(db_dir: &Path) -> PathBuf {
     dirs.into_iter().next().unwrap()
 }
 
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn direct_drop_keeps_the_manager_and_files_of_a_recreated_table() {
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use stoolap::core::Row;
+    use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+    use stoolap::{test_failpoints as fp, Engine, Error};
+
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let db = Database::open(&dsn(&db_dir)).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10)", ()).unwrap();
+    db.engine().seal_for_test().unwrap();
+    let old_path = only_table_dir(&db_dir);
+    let old = db.engine().get_version_store("t").unwrap();
+    let replacement = (*old.schema()).clone();
+    let recorded = Rc::new(std::cell::RefCell::new(None));
+    let at_manifest = recorded.clone();
+    let old_manifest = old_path.join("manifest.bin");
+    let creating = db.clone();
+    fp::after_manifest_captured(move || {
+        assert!(old_manifest.is_file());
+        let (send, recv) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let result = creating.engine().create_table(replacement);
+            send.send(result).unwrap();
+        });
+        recv.recv_timeout(Duration::from_secs(5))
+            .expect("CREATE waited on DROP manifest I/O")
+            .unwrap();
+        worker.join().unwrap();
+        *at_manifest.borrow_mut() = Some(());
+    });
+    db.engine().drop_table_internal("t").unwrap();
+    assert_eq!(recorded.borrow_mut().take(), Some(()));
+    assert!(!old_path.join("manifest.bin").exists());
+    let new_path = only_table_dir(&db_dir);
+    assert_ne!(new_path, old_path);
+    assert!(new_path.join("manifest.bin").is_file());
+    let current = db.engine().get_version_store("t").unwrap();
+    assert_ne!(
+        std::sync::Arc::as_ptr(&old),
+        std::sync::Arc::as_ptr(&current)
+    );
+    db.execute("INSERT INTO t VALUES (2, 20)", ()).unwrap();
+
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let mut raw = TransactionVersionStore::new(current.clone(), txn.id());
+    raw.put(3, Row::from(vec![3i64.into(), 30i64.into()]), false)
+        .unwrap();
+    let refused = Rc::new(std::cell::RefCell::new(None));
+    let during_seal = refused.clone();
+    fp::in_seal_after_rows_classified(move || *during_seal.borrow_mut() = Some(raw.commit()));
+    db.engine().seal_for_test().unwrap();
+    assert!(matches!(
+        refused.borrow_mut().take(),
+        Some(Err(Error::WriteConflict { .. }))
+    ));
+    txn.rollback().unwrap();
+    assert_eq!(current.get_latest_version_id(2), None);
+    assert_eq!(rows(&db, "SELECT id, v FROM t"), [(2, 20)]);
+    assert_eq!(only_table_dir(&db_dir), new_path);
+    assert!(std::fs::read_dir(&new_path).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "vol")
+    }));
+    let image = dir.path().join("image");
+    crash_image(&db_dir, &image);
+    let reopened = Database::open(&dsn(&image)).unwrap();
+    assert_eq!(rows(&reopened, "SELECT id, v FROM t"), [(2, 20)]);
+}
+
 #[test]
 fn a_name_a_rename_gave_away_and_a_new_table_took_keeps_both_tables_rows() {
     let dir = tempfile::tempdir().unwrap();

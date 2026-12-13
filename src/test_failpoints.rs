@@ -3462,8 +3462,8 @@ thread_local! {
     static TABLE_UNLISTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
-/// Run once on this thread when its next table drop has taken the table out
-/// of the catalog and has not yet removed its store or logged the drop
+/// Run once on this thread after a table is removed from the catalog and
+/// before the drop is logged.
 pub fn after_table_unlisted(hook: impl FnOnce() + 'static) {
     TABLE_UNLISTED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
