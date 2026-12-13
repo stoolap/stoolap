@@ -509,6 +509,300 @@ fn raw_batch_delete_after_gc_refuses_before_publication() {
     check_raw_delete_after_gc("memory://raw_batch_delete_after_gc", true, false);
 }
 
+fn check_raw_delete_after_own_publication(dsn: &str, batch: bool, round_trip: bool) {
+    use stoolap::core::{Operator, Row};
+    use stoolap::executor::Deadline;
+    use stoolap::storage::expression::{ComparisonExpr, Expression};
+    use stoolap::storage::mvcc::index_plan::{IndexPlan, Read};
+    use stoolap::storage::mvcc::{version_store::TransactionVersionStore, MVCCTable};
+    use stoolap::storage::traits::{ScanAccess, Table};
+
+    let _guard = test_failpoints::FailpointGuard::new();
+    let db = Database::open(dsn).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, u INTEGER)",
+        (),
+    )
+    .unwrap();
+    db.execute("CREATE INDEX t_k ON t(k)", ()).unwrap();
+    db.execute("CREATE UNIQUE INDEX t_u ON t(u)", ()).unwrap();
+    if batch {
+        db.execute("INSERT INTO t VALUES (2, 7, 8)", ()).unwrap();
+    }
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let id = txn.id();
+    let store = db.engine().get_version_store("t").unwrap();
+    let row = |key| Row::from(vec![1i64.into(), 7i64.into(), key]);
+    let mut first = TransactionVersionStore::new(store.clone(), id);
+    first.put(1, row(7i64.into()), false).unwrap();
+    first.commit().unwrap();
+
+    let local = TransactionVersionStore::new(store.clone(), id);
+    let mut delete = MVCCTable::new(id, store.clone(), local);
+    let mut filter = ComparisonExpr::new("k", Operator::Eq, 7i64.into());
+    filter.prepare_for_schema(delete.schema());
+    let plan = IndexPlan::Read {
+        index: store.get_index("t_k").unwrap(),
+        read: Read::Equal,
+    };
+    let writer = store.clone();
+    let judged = std::rc::Rc::new(std::cell::Cell::new(false));
+    let at_judgment = judged.clone();
+    let winner = if round_trip { 7i64 } else { 9 };
+    test_failpoints::after_hot_rows_judged(move |path| {
+        assert_eq!(path, if batch { "delete-index" } else { "delete-scan" });
+        at_judgment.set(true);
+        for k in [9i64, 7].into_iter().take(if round_trip { 2 } else { 1 }) {
+            let mut rewrite = TransactionVersionStore::new(writer.clone(), id);
+            rewrite.put(1, row(k.into()), false).unwrap();
+            rewrite.commit().unwrap();
+            assert_eq!(writer.get_latest_version_id(1), Some(id));
+        }
+    });
+    let access = if batch {
+        ScanAccess::Index(&plan)
+    } else {
+        ScanAccess::Seq
+    };
+    assert_eq!(
+        delete
+            .delete(access, Some(&filter), Deadline::NONE)
+            .unwrap(),
+        if batch { 2 } else { 1 },
+    );
+    assert!(judged.get());
+    let published = watch_index_publication();
+    let mut writes = delete.txn_versions().unwrap().write_store();
+    let preflight = writes.detect_conflicts_safe();
+    let outcome = writes.commit();
+    let seen = store.get_visible_version(1, id.into()).map(|v| v.data);
+    let unique = store.get_index("t_u").unwrap();
+    let holders = |key: i64| {
+        unique
+            .find(&[key.into()])
+            .unwrap()
+            .iter()
+            .map(|e| e.row_id)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        matches!(&outcome, Err(Error::WriteConflict { row_id: Some(1), .. })),
+        "raw commit: {outcome:?}; indexes published: {}; row: {seen:?}; UNIQUE 7: {:?}; UNIQUE 9: {:?}",
+        published.get(), holders(7), holders(9),
+    );
+    assert!(matches!(
+        preflight,
+        Err(Error::WriteConflict {
+            row_id: Some(1),
+            ..
+        })
+    ));
+    assert!(!published.get());
+    assert_eq!(seen, Some(row(winner.into())));
+    assert_eq!(holders(winner), [1]);
+    assert!(holders(if round_trip { 9 } else { 7 }).is_empty());
+    if batch {
+        assert_eq!(holders(8), [2]);
+    }
+    drop(writes);
+    drop(delete);
+    txn.rollback().unwrap();
+    assert!(holders(7).is_empty());
+    assert!(holders(9).is_empty());
+    db.execute("INSERT INTO t VALUES (3, 7, 7), (4, 7, 9)", ())
+        .unwrap();
+    assert_eq!(holders(7), [3]);
+    assert_eq!(holders(9), [4]);
+}
+
+#[test]
+fn raw_single_delete_rejects_own_newer_publication() {
+    check_raw_delete_after_own_publication("memory://raw_single_delete_own_newer", false, false);
+}
+
+#[test]
+fn raw_single_delete_rejects_own_equal_publication() {
+    check_raw_delete_after_own_publication("memory://raw_single_delete_own_equal", false, true);
+}
+
+#[test]
+fn raw_index_batch_delete_rejects_own_newer_publication() {
+    check_raw_delete_after_own_publication("memory://raw_batch_delete_own_newer", true, false);
+}
+
+#[test]
+fn raw_index_batch_delete_rejects_own_equal_publication() {
+    check_raw_delete_after_own_publication("memory://raw_batch_delete_own_equal", true, true);
+}
+
+fn check_raw_update_original_from_scan(dsn: &str, filtered: bool) {
+    use stoolap::core::{Operator, Row};
+    use stoolap::executor::Deadline;
+    use stoolap::storage::expression::{ComparisonExpr, Expression};
+    use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+
+    let db = Database::open(dsn).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER)", ())
+        .unwrap();
+    db.execute("CREATE UNIQUE INDEX t_k ON t(k)", ()).unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let id = txn.id();
+    let row = |k: i64| Row::from(vec![1i64.into(), k.into()]);
+    let mut first = TransactionVersionStore::new(store.clone(), id);
+    first.put(1, row(7), false).unwrap();
+    first.commit().unwrap();
+
+    let rows = if filtered {
+        let mut filter = ComparisonExpr::new("k", Operator::Eq, 7i64.into());
+        filter.prepare_for_schema(&store.schema());
+        store.get_all_visible_rows_for_update_filtered(
+            id,
+            &filter,
+            |_| false,
+            |_| false,
+            Deadline::NONE,
+        )
+    } else {
+        store.get_all_visible_rows_for_update(id, Deadline::NONE)
+    }
+    .unwrap();
+    let [(row_id, data, original)] = rows.try_into().ok().unwrap();
+    assert_eq!((row_id, data), (1, row(7)));
+    let mut second = TransactionVersionStore::new(store.clone(), id);
+    second
+        .put_with_original(row_id, row(9), original, false)
+        .unwrap();
+    second.commit().unwrap();
+
+    let unique = store.get_index("t_k").unwrap();
+    assert_eq!(
+        store.get_visible_version(1, id.into()).unwrap().data,
+        row(9)
+    );
+    assert_eq!(unique.find(&[9i64.into()]).unwrap()[0].row_id, 1);
+    assert!(unique.find(&[7i64.into()]).unwrap().is_empty());
+    txn.rollback().unwrap();
+    assert!(store.get_latest_version_id(1).is_none());
+    assert!(unique.find(&[9i64.into()]).unwrap().is_empty());
+    assert!(unique.find(&[7i64.into()]).unwrap().is_empty());
+    db.execute("INSERT INTO t VALUES (2, 7), (3, 9)", ())
+        .unwrap();
+}
+
+#[test]
+fn raw_update_accepts_a_current_original_from_a_full_scan() {
+    check_raw_update_original_from_scan("memory://raw_update_current_scan_original", false);
+}
+
+#[test]
+fn raw_update_accepts_a_current_original_from_a_filtered_scan() {
+    check_raw_update_original_from_scan("memory://raw_update_current_filter_original", true);
+}
+
+#[test]
+fn raw_same_transaction_publication_cannot_enter_after_index_publication() {
+    use stoolap::core::Row;
+    use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+
+    let _guard = test_failpoints::FailpointGuard::new();
+    let db = Database::open("memory://raw_publication_blocks_same_txn").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER)", ())
+        .unwrap();
+    db.execute("CREATE UNIQUE INDEX t_k ON t(k)", ()).unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let id = txn.id();
+    let row = |k: i64| Row::from(vec![1i64.into(), k.into()]);
+    let mut first = TransactionVersionStore::new(store.clone(), id);
+    first.put(1, row(7), false).unwrap();
+    first.commit().unwrap();
+    let mut outer = TransactionVersionStore::new(store.clone(), id);
+    outer.put(1, row(9), false).unwrap();
+    let mut rival = TransactionVersionStore::new(store.clone(), id);
+    rival.put(1, row(11), false).unwrap();
+
+    let reply = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let recorded = reply.clone();
+    let at_index = store.clone();
+    test_failpoints::after_indexes_published(move || {
+        assert_eq!(
+            at_index.get_visible_version(1, id.into()).unwrap().data,
+            row(7)
+        );
+        let index = at_index.get_index("t_k").unwrap();
+        assert_eq!(index.find(&[9i64.into()]).unwrap()[0].row_id, 1);
+        *recorded.borrow_mut() = Some(rival.commit());
+    });
+    outer.commit().unwrap();
+    let rival = reply
+        .borrow_mut()
+        .take()
+        .expect("outer publication reached its indexes");
+    assert!(
+        matches!(rival, Err(Error::WriteConflict { .. })),
+        "rival commit: {rival:?}"
+    );
+    assert_eq!(
+        store.get_visible_version(1, id.into()).unwrap().data,
+        row(9)
+    );
+    let index = store.get_index("t_k").unwrap();
+    assert_eq!(index.find(&[9i64.into()]).unwrap()[0].row_id, 1);
+    assert!(index.find(&[11i64.into()]).unwrap().is_empty());
+    txn.rollback().unwrap();
+    assert!(store.get_latest_version_id(1).is_none());
+    assert!(index.find(&[9i64.into()]).unwrap().is_empty());
+    db.execute("INSERT INTO t VALUES (2, 7), (3, 9), (4, 11)", ())
+        .unwrap();
+}
+
+#[test]
+fn raw_publications_are_seen_at_the_transaction_commit_point() {
+    use stoolap::core::Row;
+    use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+
+    let db = Database::open("memory://raw_publication_commit_point").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER)", ())
+        .unwrap();
+    db.execute("CREATE TABLE anchor (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    let store = db.engine().get_version_store("t").unwrap();
+    let mut first = db.engine().begin_transaction().unwrap();
+    let mut raw = TransactionVersionStore::new(store.clone(), first.id());
+    raw.put(1, Row::from(vec![1i64.into(), 7i64.into()]), false)
+        .unwrap();
+    raw.commit().unwrap();
+    first
+        .get_table("anchor")
+        .unwrap()
+        .insert(Row::from(vec![1i64.into()]))
+        .unwrap();
+    first.commit().unwrap();
+
+    let mut second = db.engine().begin_transaction().unwrap();
+    for k in [8i64, 9] {
+        let mut raw = TransactionVersionStore::new(store.clone(), second.id());
+        raw.put(1, Row::from(vec![1i64.into(), k.into()]), false)
+            .unwrap();
+        raw.commit().unwrap();
+    }
+    second
+        .get_table("anchor")
+        .unwrap()
+        .insert(Row::from(vec![2i64.into()]))
+        .unwrap();
+    second.commit().unwrap();
+
+    for (id, k) in [(first.id(), 7i64), (second.id(), 9)] {
+        assert_eq!(
+            db.query_one::<i64, _>(&format!("SELECT k FROM t AS OF TRANSACTION {id}"), ())
+                .unwrap(),
+            k,
+        );
+    }
+}
+
 fn check_raw_delete_after_seal(rewrites: usize) {
     use stoolap::core::{Operator, Value};
     use stoolap::executor::Deadline;

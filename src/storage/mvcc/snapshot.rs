@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use crate::core::{DataType, Error, Result, Schema, SchemaColumn};
 use crate::storage::lz4::{decompress_size_prepended, PrefixedCompressor};
 use crate::storage::mvcc::persistence::{deserialize_row_version, serialize_row_version};
-use crate::storage::mvcc::version_store::RowVersion;
+use crate::storage::mvcc::version_store::{persisted_stamp, RowVersion};
 
 /// Whether `snapshot_dir` holds backups PRAGMA SNAPSHOT wrote, which a build
 /// before volumes never wrote: they are restored on request only, never read
@@ -930,7 +930,7 @@ impl SnapshotWriter {
 
         // Track committed transaction
         self.committed_txn_ids
-            .insert(version.txn_id, version.create_time);
+            .insert(version.txn_id, persisted_stamp(version.create_time));
 
         // Try compression for larger rows
         let packed = match row_bytes.len() >= ROW_COMPRESSION_THRESHOLD {

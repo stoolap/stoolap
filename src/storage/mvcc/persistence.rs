@@ -29,7 +29,7 @@ use crate::common::time_compat::{SystemTime, UNIX_EPOCH};
 
 use crate::common::{CompactArc, SmartString};
 use crate::core::{DataType, Error, IndexType, Result, Row, Value};
-use crate::storage::mvcc::version_store::RowVersion;
+use crate::storage::mvcc::version_store::{persisted_stamp, RowVersion};
 use crate::storage::mvcc::wal_manager::{WALEntry, WALManager, WALOperationType};
 use crate::storage::PersistenceConfig;
 
@@ -698,7 +698,7 @@ pub fn serialize_row_version(version: &RowVersion) -> Result<Vec<u8>> {
     buf.extend_from_slice(&version.deleted_at_txn_id.to_le_bytes());
 
     // Create time
-    buf.extend_from_slice(&version.create_time.to_le_bytes());
+    buf.extend_from_slice(&persisted_stamp(version.create_time).to_le_bytes());
 
     // Data (Row - which is Vec<Value>)
     // Serialize values directly into buf using length-prefix-then-patch pattern

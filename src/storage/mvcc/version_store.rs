@@ -88,9 +88,8 @@ pub struct RowVersion {
     pub deleted_at_txn_id: i64,
     /// Complete row data
     pub data: Row,
-    /// In a transaction's own store the order it was written in; once
-    /// published, the sequence of the commit that published it, 0 for a
-    /// recovered version
+    /// Local write order, published commit sequence, or 0 after recovery.
+    /// Negative values identify raw publications resolved by the registry.
     pub create_time: i64,
 }
 
@@ -877,6 +876,20 @@ fn accumulate_row_with_expressions(
 /// sequence: a reader asks the registry for that commit
 pub const UNSTAMPED: i64 = i64::MAX;
 
+#[inline]
+fn unstamped(stamp: i64) -> bool {
+    stamp == UNSTAMPED || stamp < 0
+}
+
+/// Raw publication identifiers are only meaningful in the live store.
+pub(super) fn persisted_stamp(stamp: i64) -> i64 {
+    if unstamped(stamp) {
+        UNSTAMPED
+    } else {
+        stamp
+    }
+}
+
 /// What became of a transaction, for a version carrying [`UNSTAMPED`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitOf {
@@ -1425,14 +1438,16 @@ pub(crate) struct IndexDeleteRead {
     row_id: i64,
     pub(crate) data: Row,
     txn_id: i64,
+    stamp: i64,
 }
 
 impl IndexDeleteRead {
-    fn visible(row_id: i64, data: Row, txn_id: i64) -> Self {
+    fn visible(row_id: i64, data: Row, txn_id: i64, stamp: i64) -> Self {
         Self {
             row_id,
             data,
             txn_id,
+            stamp,
         }
     }
 }
@@ -1446,7 +1461,7 @@ fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool, const EXACT
     (versions, arena_meta, arena_data): HeldStore<'_>,
     checker: &ReaderChecker<'_, '_, C>,
     txn_id: i64,
-    (callback, (deadline, unpaid)): (&mut impl FnMut(i64, Row, i64) -> bool, Meter<'_>),
+    (callback, (deadline, unpaid)): (&mut impl FnMut(i64, Row, i64, i64) -> bool, Meter<'_>),
 ) -> crate::core::Result<bool> {
     for &row_id in row_ids {
         // Speculative arena probe: O(1) for auto-increment PKs
@@ -1459,7 +1474,7 @@ fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool, const EXACT
                         || !checker.is_visible(meta.deleted_at_txn_id, txn_id)
                     {
                         let row = Row::from_arc(CompactArc::clone(&arena_data[probe_idx]));
-                        if !callback(row_id, row, meta.txn_id) {
+                        if !callback(row_id, row, meta.txn_id, 0) {
                             return Ok(false);
                         }
                     }
@@ -1484,7 +1499,7 @@ fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool, const EXACT
                     } else {
                         chain.version.data.clone()
                     };
-                    if !callback(row_id, row, head_txn_id) {
+                    if !callback(row_id, row, head_txn_id, chain.version.create_time) {
                         return Ok(false);
                     }
                 }
@@ -1512,7 +1527,7 @@ fn each_visible_of<C: VisibilityChecker + ?Sized, const TIMED: bool, const EXACT
                         } else {
                             e.version.data.clone()
                         };
-                        if !callback(row_id, row, e.version.txn_id) {
+                        if !callback(row_id, row, e.version.txn_id, e.version.create_time) {
                             return Ok(false);
                         }
                     }
@@ -2409,6 +2424,8 @@ pub struct VersionStore {
     upsert_mutex: Arc<parking_lot::Mutex<()>>,
     /// A sealable store refuses raw publication until its manager binds this.
     raw_seal_fence: Option<std::sync::OnceLock<Arc<RwLock<()>>>>,
+    /// Raw handles share transaction claims, so their publication excludes other publishers.
+    raw_publication: RwLock<()>,
     /// Commits between their index updates and their versions being visible
     publishing: AtomicUsize,
     /// Raised while an index is filled and added: a commit that would begin
@@ -2641,6 +2658,7 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             raw_seal_fence: None,
+            raw_publication: RwLock::new(()),
             publishing: AtomicUsize::new(0),
             index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
@@ -2695,6 +2713,7 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             upsert_mutex: Arc::new(parking_lot::Mutex::new(())),
             raw_seal_fence: None,
+            raw_publication: RwLock::new(()),
             publishing: AtomicUsize::new(0),
             index_build: AtomicBool::new(false),
             publish_epoch: AtomicU64::new(0),
@@ -2727,7 +2746,7 @@ impl VersionStore {
     fn history_kept(&self, existing: &VersionChainEntry, head_stamp: i64) -> KeptHistory {
         let limit = self.max_version_history;
         // An unstamped head has not committed: every point until it does reads below it
-        if limit == 0 || head_stamp == UNSTAMPED || !chain_reaches(existing, limit) {
+        if limit == 0 || unstamped(head_stamp) || !chain_reaches(existing, limit) {
             return KeptHistory::Whole;
         }
         let Some(checker) = self.visibility_checker.as_ref() else {
@@ -3465,12 +3484,12 @@ impl VersionStore {
     /// discard it guards becomes visible
     pub fn raise_history_mark(&self, seq: i64) {
         // Callers pass a committed version's stamp: unstamped, every point so far
-        let seq = match seq {
-            UNSTAMPED => self
-                .visibility_checker
+        let seq = if unstamped(seq) {
+            self.visibility_checker
                 .as_ref()
-                .map_or(0, |checker| checker.get_current_sequence()),
-            seq => seq,
+                .map_or(0, |checker| checker.get_current_sequence())
+        } else {
+            seq
         };
         self.history_mark.fetch_max(seq, Ordering::AcqRel);
     }
@@ -3528,7 +3547,7 @@ impl VersionStore {
     /// The commit of `version`: its stamp, or for an unstamped one the registry's answer
     #[inline]
     fn commit_of(&self, version: &RowVersion) -> CommitOf {
-        if version.create_time != UNSTAMPED {
+        if !unstamped(version.create_time) {
             return CommitOf::Committed(version.create_time);
         }
         self.visibility_checker
@@ -4221,7 +4240,10 @@ impl VersionStore {
             let arena_meta = arena_guard.meta();
             if probe_idx < arena_meta.len() {
                 let meta = arena_meta[probe_idx];
-                if meta.row_id == row_id && checker.is_visible(meta.txn_id, txn_id) {
+                if meta.row_id == row_id
+                    && (meta.txn_id != txn_id || txn_id == 0)
+                    && checker.is_visible(meta.txn_id, txn_id)
+                {
                     if meta.deleted_at_txn_id != 0
                         && checker.is_visible(meta.deleted_at_txn_id, txn_id)
                     {
@@ -4660,7 +4682,7 @@ impl VersionStore {
         let arena_guard = self.arena.read_guard();
         let store = (&*versions, arena_guard.meta(), arena_guard.data());
         let mut unpaid = 0usize;
-        let mut data_only = |id, row, _| callback(id, row);
+        let mut data_only = |id, row, _, _| callback(id, row);
         if TIMED {
             for ids in row_ids.chunks(CHARGE_BEAT) {
                 deadline.charge(DeadlineSite::StorageRead, ids.len())?;
@@ -4904,7 +4926,7 @@ impl VersionStore {
         let mut results = Vec::new();
         let tree: HeldStore<'_> = (&versions, &[], &[]);
         let timed = !deadline.is_none();
-        let from_tree = |ids: &[i64], mut push: &mut dyn FnMut(i64, Row, i64) -> bool| {
+        let from_tree = |ids: &[i64], mut push: &mut dyn FnMut(i64, Row, i64, i64) -> bool| {
             let mut unused = 0usize;
             if timed {
                 let each = (&mut push, (deadline, &mut unused));
@@ -4934,16 +4956,16 @@ impl VersionStore {
                         && meta.deleted_at_txn_id == 0
                     {
                         let row = Row::from_arc(CompactArc::clone(&arena.data()[idx]));
-                        candidates.push(IndexDeleteRead::visible(id, row, meta.txn_id));
+                        candidates.push(IndexDeleteRead::visible(id, row, meta.txn_id, 0));
                     } else {
-                        candidates.push(IndexDeleteRead::visible(id, Row::new(), 0));
+                        candidates.push(IndexDeleteRead::visible(id, Row::new(), 0, 0));
                     }
                 }
             }
 
             if candidates.is_empty() {
-                from_tree(ids, &mut |id, row, txn| {
-                    results.push(IndexDeleteRead::visible(id, row, txn));
+                from_tree(ids, &mut |id, row, txn, stamp| {
+                    results.push(IndexDeleteRead::visible(id, row, txn, stamp));
                     true
                 })?;
                 continue;
@@ -4954,12 +4976,15 @@ impl VersionStore {
             let mut kept = 0;
             for i in 0..candidates.len() {
                 let IndexDeleteRead { row_id, txn_id, .. } = candidates[i];
-                let found = if txn_id != 0 && checker.is_visible(txn_id, reader.txn_id) {
+                let found = if txn_id != 0
+                    && txn_id != reader.txn_id
+                    && checker.is_visible(txn_id, reader.txn_id)
+                {
                     true
                 } else {
                     let mut found = false;
-                    from_tree(std::slice::from_ref(&row_id), &mut |id, row, txn| {
-                        candidates[i] = IndexDeleteRead::visible(id, row, txn);
+                    from_tree(std::slice::from_ref(&row_id), &mut |id, row, txn, stamp| {
+                        candidates[i] = IndexDeleteRead::visible(id, row, txn, stamp);
                         found = true;
                         true
                     })?;
@@ -6135,8 +6160,6 @@ impl VersionStore {
             None => return Ok(Vec::new()),
         };
 
-        let current_seq = checker.get_current_sequence();
-
         // Clone CowBTree to release read lock early, allowing concurrent commits
         let versions = self.snapshot_versions();
 
@@ -6151,9 +6174,7 @@ impl VersionStore {
             if checker.is_visible(head_txn_id, txn_id) {
                 // HEAD is visible - check if deleted
                 if head_deleted_at == 0 || !checker.is_visible(head_deleted_at, txn_id) {
-                    let mut version_copy = chain.version.clone();
-                    version_copy.create_time = current_seq;
-                    result.push((row_id, chain.version.data.clone(), version_copy));
+                    result.push((row_id, chain.version.data.clone(), chain.version.clone()));
                 }
                 continue;
             }
@@ -6169,9 +6190,7 @@ impl VersionStore {
 
                 if checker.is_visible(version_txn_id, txn_id) {
                     if deleted_at_txn_id == 0 || !checker.is_visible(deleted_at_txn_id, txn_id) {
-                        let mut version_copy = e.version.clone();
-                        version_copy.create_time = current_seq;
-                        result.push((row_id, e.version.data.clone(), version_copy));
+                        result.push((row_id, e.version.data.clone(), e.version.clone()));
                     }
                     break;
                 }
@@ -6247,8 +6266,6 @@ impl VersionStore {
             None => return Ok(Vec::new()),
         };
 
-        let current_seq = checker.get_current_sequence();
-
         // Compile the filter once at the start for speedup in hot loop
         let schema = self.schema.read();
         let compiled_filter = CompiledFilter::compile(filter, &schema);
@@ -6286,9 +6303,7 @@ impl VersionStore {
                     })?
                     && (fallible || !hidden(row_id))
                 {
-                    let mut version_copy = chain.version.clone();
-                    version_copy.create_time = current_seq;
-                    result.push((row_id, chain.version.data.clone(), version_copy));
+                    result.push((row_id, chain.version.data.clone(), chain.version.clone()));
                 }
                 continue;
             }
@@ -6313,9 +6328,7 @@ impl VersionStore {
                         })?
                         && (fallible || !hidden(row_id))
                     {
-                        let mut version_copy = e.version.clone();
-                        version_copy.create_time = current_seq;
-                        result.push((row_id, e.version.data.clone(), version_copy));
+                        result.push((row_id, e.version.data.clone(), e.version.clone()));
                     }
                     break;
                 }
@@ -8841,12 +8854,17 @@ impl VersionStore {
     /// - Some(txn_id) if the row exists
     /// - None if the row does not exist
     pub fn get_latest_version_id(&self, row_id: i64) -> Option<i64> {
+        self.latest_version(row_id, |version| version.txn_id)
+    }
+
+    #[inline]
+    fn latest_version<T>(&self, row_id: i64, read: impl FnOnce(&RowVersion) -> T) -> Option<T> {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
 
         let versions = self.versions.read();
-        versions.get(row_id).map(|entry| entry.version.txn_id)
+        versions.get(row_id).map(|entry| read(&entry.version))
     }
 
     /// Compute grouped aggregates directly from arena storage, reading each
@@ -10616,7 +10634,8 @@ impl TransactionVersionStore {
         rows: Vec<IndexDeleteRead>,
     ) -> Result<(), Error> {
         self.put_batch_deleted_versioned(rows.into_iter().map(|read| {
-            let original = RowVersion::new_with_timestamp(read.txn_id, read.data.clone(), 0);
+            let original =
+                RowVersion::new_with_timestamp(read.txn_id, read.data.clone(), read.stamp);
             (read.row_id, read.data, original)
         }))
     }
@@ -10822,8 +10841,28 @@ impl TransactionVersionStore {
     /// a segment-aware handle.
     pub fn detect_conflicts_safe(&self) -> Result<(), Error> {
         let _seal = self.parent_store.try_raw_seal_read()?;
+        let _publication = self.try_raw_publication(&self.parent_store)?;
         self.check_and_hold_keys::<false>(&self.parent_store)
             .map(drop)
+    }
+
+    fn try_raw_publication<'a>(
+        &self,
+        store: &'a VersionStore,
+    ) -> Result<parking_lot::RwLockWriteGuard<'a, ()>, Error> {
+        store.raw_publication.try_write().ok_or_else(|| {
+            if store.visibility_checker.as_ref().is_some_and(|checker| {
+                !matches!(checker.writer_state(self.txn_id), WriterState::Open)
+            }) {
+                return Error::TransactionEnded;
+            }
+            Error::write_conflict(
+                store.table_name(),
+                None,
+                None,
+                "another publication is in progress",
+            )
+        })
     }
 
     /// Checks originals and holds new keys until their rows are published.
@@ -10856,8 +10895,14 @@ impl TransactionVersionStore {
                     return Err(self.written_since(row_id));
                 }
                 // UPDATE path: check that the row hasn't been modified concurrently
-                match self.parent_store.get_latest_version_id(row_id) {
-                    Some(latest_txn_id) if latest_txn_id != read_version.txn_id => {
+                let latest = parent.latest_version(row_id, |head| {
+                    let same_write = self.txn_id == 0
+                        || head.txn_id != self.txn_id
+                        || (!head.is_deleted() && head.create_time == read_version.create_time);
+                    (head.txn_id, same_write)
+                });
+                match latest {
+                    Some((latest_txn_id, _)) if latest_txn_id != read_version.txn_id => {
                         let table = self.parent_store.name_now();
                         return Err(Error::write_conflict(
                             table.as_str(),
@@ -10866,7 +10911,8 @@ impl TransactionVersionStore {
                             format!("row {row_id} of table '{table}' was modified by another transaction"),
                         ));
                     }
-                    Some(_) => {}
+                    Some((_, true)) => {}
+                    Some((_, false)) => return Err(self.written_since(row_id)),
                     None if !ENGINE || !write_entry.sealed => {
                         #[cfg(feature = "test-failpoints")]
                         crate::test_failpoints::hot_delete_original_missing();
@@ -10915,27 +10961,32 @@ impl TransactionVersionStore {
         Ok(keys)
     }
 
-    /// Publishes raw local changes to the hot store. Returns `WriteConflict`
-    /// before index publication if the seal fence is busy or a hot original
-    /// cannot be verified. Use a segment-aware handle to retry cold writes.
+    /// Publishes raw changes to the hot store. A busy fence, another publisher
+    /// or a changed hot original returns `WriteConflict` before index updates.
+    /// Use a segment-aware handle to retry cold writes.
     pub fn commit(&mut self) -> Result<(), Error> {
         if !self.has_local_changes() {
             return self.publish::<false>();
         }
         let store = Arc::clone(&self.parent_store);
         let seal = store.try_raw_seal_read()?;
+        let publication = self.try_raw_publication(&store)?;
         // A transaction's commit gives each store it publishes its sequence
         // in `begin_publish`, first; a store without one publishes outside
         // that commit, and the transaction's end settles the publication.
         // Its place among the transaction's publications is taken before
         // its rows are visible, so a publication over them comes after it
         if self.commit_seq.load(Ordering::Relaxed) == 0 {
-            return self.publish_outside_commit(&store, seal);
+            return self.publish_outside_commit(&store, seal, publication);
         }
         self.publish::<false>()
     }
 
     pub(crate) fn commit_for_engine(&mut self) -> Result<(), Error> {
+        let store = Arc::clone(&self.parent_store);
+        let _publication = self
+            .has_local_changes()
+            .then(|| store.raw_publication.read());
         self.publish::<true>()
     }
 
@@ -10953,6 +11004,7 @@ impl TransactionVersionStore {
         &mut self,
         store: &VersionStore,
         seal: Option<parking_lot::RwLockReadGuard<'_, ()>>,
+        publication: parking_lot::RwLockWriteGuard<'_, ()>,
     ) -> Result<(), Error> {
         let txn_id = self.txn_id;
         // Asked without touching the transaction's state: an open one is
@@ -10979,7 +11031,7 @@ impl TransactionVersionStore {
             true => Err(conflict()),
             false => self.publish::<false>(),
         };
-        drop(seal);
+        drop((publication, seal));
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::raw_publication_made();
         if place.is_some()
@@ -11014,12 +11066,14 @@ impl TransactionVersionStore {
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::indexes_published();
 
-        // Commit local versions to parent store, each stamped with the
-        // commit's sequence in place of its write time
-        let stamp = match self.parent_store.committing_sequence(self.txn_id) {
-            // Published before the commit took a sequence: 0 is recovered state
-            0 => UNSTAMPED,
-            seq => seq,
+        let stamp = if ENGINE {
+            match self.parent_store.committing_sequence(self.txn_id) {
+                0 => UNSTAMPED,
+                seq => seq,
+            }
+        } else {
+            // One identity per raw publication; its commit still comes from the registry.
+            -next_write_order()
         };
         let stamped = |mut version: RowVersion| {
             version.create_time = stamp;
