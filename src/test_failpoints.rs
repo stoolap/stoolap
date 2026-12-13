@@ -560,6 +560,7 @@ thread_local! {
     static TRUNCATE_MARKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COUNT_CAPTURED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static KEY_DELETE_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static MISREAD_DELETE_WRITER: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
     static GC_ROWS_REMOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COLUMN_CHANGE_WAITING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static CHECKPOINT_CUT_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -717,6 +718,24 @@ pub(crate) fn key_delete_read() {
     let hook = KEY_DELETE_READ_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
+    }
+}
+
+/// The next filtered delete on this thread by an index or a scan takes hot
+/// row `row_id` as read from a writer that is not its head's, once
+pub fn misread_delete_writer(row_id: i64) {
+    MISREAD_DELETE_WRITER.with(|slot| slot.set(Some(row_id)));
+}
+
+/// The writer a filtered delete read for hot row `row_id`: `writer`,
+/// unless [`misread_delete_writer`] named the row
+pub(crate) fn delete_writer_read(row_id: i64, writer: i64) -> i64 {
+    match MISREAD_DELETE_WRITER.with(|slot| slot.get()) == Some(row_id) {
+        true => {
+            MISREAD_DELETE_WRITER.with(|slot| slot.set(None));
+            -1
+        }
+        false => writer,
     }
 }
 

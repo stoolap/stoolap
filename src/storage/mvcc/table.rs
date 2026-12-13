@@ -4375,31 +4375,26 @@ impl Table for MVCCTable {
 
                 let delete_count = rows_to_delete.len() as i32;
                 if !rows_to_delete.is_empty() {
+                    #[cfg(feature = "test-failpoints")]
+                    for (&(row_id, _), writer) in rows_to_delete.as_slice()[hot_start..]
+                        .iter()
+                        .zip(remaining_row_ids.iter_mut())
+                    {
+                        *writer = crate::test_failpoints::delete_writer_read(row_id, *writer);
+                    }
                     let mut writes = self.writes()?;
                     let payloads = rows_to_delete
                         .as_mut_slice()
                         .iter_mut()
                         .map(|(id, row)| (*id, std::mem::take(row)));
-                    let claimed = writes.put_batch_deleted_iter(payloads, hot_start)?;
-                    if verify_version {
-                        let hot_rows = &rows_to_delete.as_slice()[hot_start..];
-                        debug_assert_eq!(hot_rows.len(), remaining_row_ids.len());
-                        for (rows, writers) in hot_rows
-                            .chunks(CHARGE_BEAT)
-                            .zip(remaining_row_ids.chunks(CHARGE_BEAT))
-                        {
-                            deadline.charge(DeadlineSite::StorageDelete, rows.len())?;
-                            for (&(row_id, _), &writer) in rows.iter().zip(writers) {
-                                self.version_store.verify_delete_version(
-                                    row_id,
-                                    self.txn_id,
-                                    writer,
-                                    claimed,
-                                    deadline,
-                                )?;
-                            }
-                        }
-                    }
+                    // Each hot row is checked against the writer read for it
+                    // before it is written
+                    let read = verify_version.then_some((
+                        hot_start,
+                        remaining_row_ids.as_slice(),
+                        deadline,
+                    ));
+                    writes.put_batch_deleted_iter(payloads, read)?;
                 }
                 return Ok(delete_count);
             }
@@ -4462,16 +4457,17 @@ impl Table for MVCCTable {
                     continue; // Skip clone entirely!
                 }
 
+                #[cfg(feature = "test-failpoints")]
+                let version = crate::storage::mvcc::RowVersion {
+                    txn_id: crate::test_failpoints::delete_writer_read(row_id, version.txn_id),
+                    ..version
+                };
                 let mut writes = self.writes()?;
-                writes.put(row_id, version.data, true)?;
-                if verify_version {
-                    self.version_store.verify_delete_version(
-                        row_id,
-                        self.txn_id,
-                        version.txn_id,
-                        false,
-                        deadline,
-                    )?;
+                match verify_version {
+                    true => {
+                        writes.put_deleted_read(row_id, version.data, version.txn_id, deadline)?
+                    }
+                    false => writes.put(row_id, version.data, true)?,
                 }
                 delete_count += 1;
             }

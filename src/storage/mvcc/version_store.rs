@@ -4648,7 +4648,7 @@ impl VersionStore {
         let checker = reader.over(&**checker);
         {
             let versions = read_for_delete(&self.versions, deadline)?;
-            let arena = self.arena.read_guard();
+            let arena = self.arena.read_guard_by(deadline)?;
             if !TIMED && arena.meta().is_empty() && versions.is_empty() {
                 candidates.clear();
                 return Ok(());
@@ -8702,22 +8702,52 @@ impl VersionStore {
         versions.get(row_id).map(|entry| entry.version.txn_id)
     }
 
+    /// The head of `row_id`'s chain whatever its visibility, read by a
+    /// delete that holds the row's claim and waited for no longer than
+    /// `deadline`
+    pub(crate) fn head_for_delete(
+        &self,
+        row_id: i64,
+        deadline: Deadline,
+    ) -> Result<Option<RowVersion>, Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let versions = read_for_delete(&self.versions, deadline)?;
+        let Some(chain) = versions.get(row_id) else {
+            return Ok(None);
+        };
+        let data = match unpack_arena_idx(chain.arena_idx) {
+            Some(idx) => self
+                .arena
+                .read_guard_by(deadline)?
+                .data()
+                .get(idx)
+                .map(|arc| Row::from_arc(CompactArc::clone(arc))),
+            None => None,
+        }
+        .unwrap_or_else(|| chain.version.data.clone());
+        Ok(Some(RowVersion {
+            txn_id: chain.version.txn_id,
+            deleted_at_txn_id: chain.version.deleted_at_txn_id,
+            data,
+            create_time: chain.version.create_time,
+        }))
+    }
+
     pub(crate) fn verify_delete_version(
         &self,
         row_id: i64,
         txn_id: i64,
         writer: i64,
-        claimed_here: bool,
         deadline: Deadline,
     ) -> Result<(), Error> {
-        let head = if deadline.is_none() {
-            self.get_latest_version_id(row_id)
-        } else if !self.closed.load(Ordering::Acquire) {
+        let head = if self.closed.load(Ordering::Acquire) {
+            None
+        } else {
             read_for_delete(&self.versions, deadline)?
                 .get(row_id)
-                .map(|entry| entry.version.txn_id)
-        } else {
-            None
+                .map(|entry| newest_change(&entry.version))
         };
         if head != Some(writer) {
             return Err(Error::write_conflict(
@@ -8727,18 +8757,16 @@ impl VersionStore {
                 "the version read by DELETE is no longer current",
             ));
         }
-        if !claimed_here {
-            let owner = read_for_delete(&self.uncommitted_writes, deadline)?
-                .get(row_id)
-                .copied();
-            if owner != Some(txn_id) {
-                return Err(Error::write_conflict(
-                    self.table_name(),
-                    Some(row_id),
-                    owner,
-                    "DELETE no longer holds the row claim",
-                ));
-            }
+        let owner = read_for_delete(&self.uncommitted_writes, deadline)?
+            .get(row_id)
+            .copied();
+        if owner != Some(txn_id) {
+            return Err(Error::write_conflict(
+                self.table_name(),
+                Some(row_id),
+                owner,
+                "DELETE no longer holds the row claim",
+            ));
         }
         Ok(())
     }
@@ -10103,14 +10131,26 @@ impl TransactionVersionStore {
     }
 
     pub fn put(&mut self, row_id: i64, data: Row, is_delete: bool) -> Result<(), Error> {
-        self.put_row(row_id, data, is_delete, false)
+        self.put_row(row_id, data, is_delete, false, None)
     }
 
     /// Inserts `row_id` where the statement found no row: a live row another
     /// transaction committed there since is a primary key violation, not a
     /// version this insert replaces
     pub fn put_new(&mut self, row_id: i64, data: Row) -> Result<(), Error> {
-        self.put_row(row_id, data, false, true)
+        self.put_row(row_id, data, false, true, None)
+    }
+
+    /// Deletes `row_id` once its head is still the version by `writer` the
+    /// delete read, checked after the claim and before anything is written
+    pub(crate) fn put_deleted_read(
+        &mut self,
+        row_id: i64,
+        data: Row,
+        writer: i64,
+        deadline: Deadline,
+    ) -> Result<(), Error> {
+        self.put_row(row_id, data, true, false, Some((writer, deadline)))
     }
 
     fn put_row(
@@ -10119,6 +10159,7 @@ impl TransactionVersionStore {
         data: Row,
         is_delete: bool,
         new_key: bool,
+        read: Option<(i64, Deadline)>,
     ) -> Result<(), Error> {
         self.local_written(row_id);
         self.promote(row_id);
@@ -10145,6 +10186,9 @@ impl TransactionVersionStore {
             .is_some_and(|lv| lv.contains_key(row_id));
 
         if has_local {
+            if let Some((writer, deadline)) = read {
+                self.check_read_writer(row_id, writer, deadline)?;
+            }
             self.note_layout(timestamp)?;
             let rv = version(data);
             if !is_delete {
@@ -10161,16 +10205,33 @@ impl TransactionVersionStore {
                 .write_set
                 .as_ref()
                 .is_none_or(|ws| !ws.contains_key(row_id));
-            let read_version = needs_write_set_entry
-                .then(|| (self.parent_store).get_visible_version(row_id, self.txn_id.into()))
-                .flatten();
+            // A delete's layout is taken before its claim, which no later
+            // failure here then leaves held
+            let read_seen = match read {
+                Some(_) if needs_write_set_entry => Some(self.layout_to_bind()?),
+                _ => None,
+            };
+            let read_version = match (needs_write_set_entry, read) {
+                (false, _) => None,
+                // A row the delete read is claimed first: no other writer
+                // can then publish over it, so its head, read once, is both
+                // the version checked and the entry's
+                (true, Some((writer, deadline))) => {
+                    self.parent_store.try_claim_row(row_id, self.txn_id)?;
+                    self.claimed_head(row_id, writer, deadline)?
+                }
+                (true, None) => (self.parent_store).get_visible_version(row_id, self.txn_id.into()),
+            };
             // A new key over a version is judged by its writer before the
             // write binds anything: taken, held by an open writer, or free again
             if new_key && read_version.is_some() {
                 self.parent_store.check_new_keys(&[row_id], self.txn_id)?;
             }
             // Bound once the row is written, so a refused claim binds nothing
-            let seen = self.layout_to_bind()?;
+            let seen = match read_seen {
+                Some(seen) => seen,
+                None => self.layout_to_bind()?,
+            };
             let mut rv = version(data);
 
             if needs_write_set_entry {
@@ -10194,7 +10255,7 @@ impl TransactionVersionStore {
 
                 // An existing row is claimed before its entry: a refused
                 // claim leaves no entry to skip the claim at the next write
-                if row_exists {
+                if row_exists && read.is_none() {
                     self.parent_store.try_claim_row(row_id, self.txn_id)?;
                 }
                 self.ensure_write_set().insert(
@@ -10205,6 +10266,8 @@ impl TransactionVersionStore {
                         shared: false,
                     },
                 );
+            } else if let Some((writer, deadline)) = read {
+                self.check_read_writer(row_id, writer, deadline)?;
             }
             self.bind_layout(seen, timestamp);
             if !is_delete {
@@ -10430,18 +10493,19 @@ impl TransactionVersionStore {
     /// Parameters:
     /// - rows: RowVec of (row_id, row_data) to mark as deleted
     pub fn put_batch_deleted(&mut self, rows: RowVec) -> Result<(), Error> {
-        self.put_batch_deleted_iter(rows.into_iter(), usize::MAX)?;
-        Ok(())
+        self.put_batch_deleted_iter(rows.into_iter(), None)
     }
 
-    /// Reports whether this call took a claim for every row after the local prefix.
+    /// [`Self::put_batch_deleted`] over `rows`; with `read`, each row from
+    /// its first index on is checked, before it is written, against the
+    /// writer the delete read for it, the slice's entry at the same offset
     pub(crate) fn put_batch_deleted_iter(
         &mut self,
         rows: impl ExactSizeIterator<Item = (i64, Row)>,
-        hot_start: usize,
-    ) -> Result<bool, Error> {
+        read: Option<(usize, &[i64], Deadline)>,
+    ) -> Result<(), Error> {
         if rows.len() == 0 {
-            return Ok(true);
+            return Ok(());
         }
         // Get timestamp once for all rows in the batch
         let timestamp = next_write_order();
@@ -10449,9 +10513,30 @@ impl TransactionVersionStore {
         // binds nothing
         let mut seen = Some(self.layout_to_bind()?);
 
-        let mut all_hot_claimed = true;
+        // The first row found changed since the delete read it is not
+        // written; the rows after it are only claimed, so a claim refused
+        // later is the error the delete reports
+        let mut changed: Option<Error> = None;
         for (i, (row_id, data)) in rows.enumerate() {
-            let mut claimed_here = false;
+            // The writer the delete read, for a hot row past the local
+            // prefix; each run of checks is charged as it starts
+            let read_writer = match read {
+                Some((hot_start, writers, deadline)) if i >= hot_start => {
+                    let at = i - hot_start;
+                    if at % CHARGE_BEAT == 0 {
+                        let run = (writers.len() - at).min(CHARGE_BEAT);
+                        deadline.charge(DeadlineSite::StorageDelete, run)?;
+                    }
+                    Some((writers[at], deadline))
+                }
+                _ => None,
+            };
+            if changed.is_some() {
+                if let Some((_, deadline)) = read_writer {
+                    self.probe_claim(row_id, deadline)?;
+                }
+                continue;
+            }
             self.local_written(row_id);
             self.promote(row_id);
             // Check if we already have a local version
@@ -10460,23 +10545,57 @@ impl TransactionVersionStore {
                 .as_ref()
                 .is_some_and(|lv| lv.contains_key(row_id));
 
-            if !has_local {
+            if has_local {
+                if let Some((writer, deadline)) = read_writer
+                    && let Err(e) = self.check_read_writer(row_id, writer, deadline)
+                {
+                    changed = Some(conflict_only(e)?);
+                    continue;
+                }
+            } else {
                 // Check if this row exists in parent store and track in write-set
                 let needs_write_set_entry = self
                     .write_set
                     .as_ref()
                     .is_none_or(|ws| !ws.contains_key(row_id));
 
+                if !needs_write_set_entry
+                    && let Some((writer, deadline)) = read_writer
+                    && let Err(e) = self.check_read_writer(row_id, writer, deadline)
+                {
+                    changed = Some(conflict_only(e)?);
+                    continue;
+                }
                 if needs_write_set_entry {
-                    let read_version = self
-                        .parent_store
-                        .get_visible_version(row_id, self.txn_id.into());
-                    // An existing row is claimed before its entry, which a
-                    // refused claim leaves out
-                    if read_version.is_some() {
-                        self.parent_store.try_claim_row(row_id, self.txn_id)?;
-                        claimed_here = true;
-                    }
+                    let store = &self.parent_store;
+                    let read_version = match read_writer {
+                        // A row the delete read is claimed first: no other
+                        // writer can then publish over it, so its newest
+                        // version, read once, is both the head checked and
+                        // the entry's version
+                        Some((writer, deadline)) => {
+                            store.try_claim_row(row_id, self.txn_id)?;
+                            // A row changed since the delete read it is
+                            // refused before its entry and its version
+                            match self.claimed_head(row_id, writer, deadline) {
+                                Ok(read_version) => read_version,
+                                Err(e) => {
+                                    changed = Some(conflict_only(e)?);
+                                    continue;
+                                }
+                            }
+                        }
+                        None => {
+                            let read_version =
+                                store.get_visible_version(row_id, self.txn_id.into());
+                            // An existing row is claimed before its entry,
+                            // which a refused claim leaves out
+                            if read_version.is_some() {
+                                store.try_claim_row(row_id, self.txn_id)?;
+                            }
+                            read_version
+                        }
+                    };
                     self.ensure_write_set().insert(
                         row_id,
                         WriteSetEntry {
@@ -10487,8 +10606,6 @@ impl TransactionVersionStore {
                     );
                 }
             }
-            all_hot_claimed &= i < hot_start || claimed_here;
-
             if let Some(seen) = seen.take() {
                 self.bind_layout(seen, timestamp);
             }
@@ -10504,7 +10621,57 @@ impl TransactionVersionStore {
                 local_versions.insert(row_id, smallvec![rv]);
             }
         }
-        Ok(all_hot_claimed)
+        changed.map_or(Ok(()), Err)
+    }
+
+    /// Refuses `row_id`, a row a delete that already failed read, as its
+    /// claim would when another transaction holds it, waiting for the claims
+    /// no longer than `deadline`; a row the transaction holds is passed
+    fn probe_claim(&self, row_id: i64, deadline: Deadline) -> Result<(), Error> {
+        let held = (self.write_set.as_ref()).is_some_and(|ws| ws.contains_key(row_id))
+            || (self.local_versions.as_ref()).is_some_and(|lv| lv.contains_key(row_id));
+        if held {
+            return Ok(());
+        }
+        let store = &self.parent_store;
+        let owner = read_for_delete(&store.uncommitted_writes, deadline)?
+            .get(row_id)
+            .copied();
+        match owner {
+            Some(owner) if owner != self.txn_id => Err(store.claim_refused(row_id, owner)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The head of `row_id`, a row a delete read from `writer` and just
+    /// claimed, while its newest change is still `writer`; on any failure
+    /// the claim goes
+    fn claimed_head(
+        &self,
+        row_id: i64,
+        writer: i64,
+        deadline: Deadline,
+    ) -> Result<Option<RowVersion>, Error> {
+        let store = &self.parent_store;
+        let failed = match store.head_for_delete(row_id, deadline) {
+            Ok(head) if head.as_ref().map(newest_change) == Some(writer) => return Ok(head),
+            Ok(head) => Error::write_conflict(
+                store.table_name(),
+                Some(row_id),
+                head.as_ref().map(newest_change),
+                "the version read by DELETE is no longer current",
+            ),
+            Err(e) => e,
+        };
+        store.release_row_claim(row_id, self.txn_id);
+        Err(failed)
+    }
+
+    /// Fails when the head of `row_id`, a row the transaction already wrote
+    /// or holds an entry for, is no longer the version by `writer` a delete
+    /// read or the transaction holds no claim on it
+    fn check_read_writer(&self, row_id: i64, writer: i64, deadline: Deadline) -> Result<(), Error> {
+        (self.parent_store).verify_delete_version(row_id, self.txn_id, writer, deadline)
     }
 
     /// Optimized batch delete with pre-fetched original versions
@@ -11908,8 +12075,27 @@ impl fmt::Debug for TransactionVersionStore {
     }
 }
 
+/// A write conflict a batch delete reports after its later claims; any
+/// other error, a passed deadline, is returned at once
+fn conflict_only(error: Error) -> Result<Error, Error> {
+    match error {
+        Error::WriteConflict { .. } => Ok(error),
+        other => Err(other),
+    }
+}
+
+/// The transaction that last changed a chain head: its deleter when the
+/// head carries a delete, else its writer
 #[inline]
-fn read_for_delete<T>(
+fn newest_change(version: &RowVersion) -> i64 {
+    match version.deleted_at_txn_id {
+        0 => version.txn_id,
+        deleter => deleter,
+    }
+}
+
+#[inline]
+pub(super) fn read_for_delete<T>(
     lock: &RwLock<T>,
     deadline: Deadline,
 ) -> Result<parking_lot::RwLockReadGuard<'_, T>, Error> {
@@ -13698,9 +13884,8 @@ mod tests {
     #[test]
     fn delete_checks_the_read_writer_before_the_claim() {
         let store = VersionStore::new("test_table".to_string(), test_schema());
-        let check =
-            |writer, proof| store.verify_delete_version(1, 9, writer, proof, Deadline::NONE);
-        let rejected = |writer, proof, expected| match check(writer, proof) {
+        let check = |writer| store.verify_delete_version(1, 9, writer, Deadline::NONE);
+        let rejected = |writer, expected| match check(writer) {
             Err(Error::WriteConflict { row_id, holder, .. }) => {
                 assert_eq!(row_id, Some(1));
                 assert_eq!(holder, expected);
@@ -13708,22 +13893,117 @@ mod tests {
             other => panic!("expected a write conflict, got {other:?}"),
         };
 
-        for proof in [false, true] {
-            rejected(7, proof, None);
-        }
+        rejected(7, None);
         store.add_version(1, RowVersion::new(7, Row::from(vec![Value::from(1)])));
-        rejected(7, false, None);
+        rejected(7, None);
 
         store.try_claim_row(1, 11).unwrap();
-        for proof in [false, true] {
-            rejected(5, proof, Some(7));
-        }
-        rejected(7, false, Some(11));
-        check(7, true).unwrap();
+        rejected(5, Some(7));
+        rejected(7, Some(11));
 
         store.release_row_claim(1, 11);
         store.try_claim_row(1, 9).unwrap();
-        check(7, false).unwrap();
+        check(7).unwrap();
+
+        // A delete on the head is its newest change
+        let deleted = RowVersion {
+            deleted_at_txn_id: 8,
+            ..RowVersion::new(7, Row::from(vec![Value::from(1)]))
+        };
+        store.add_version(1, deleted);
+        rejected(7, Some(8));
+    }
+
+    /// A delete refused for a writer other than the one it read leaves no
+    /// entry, version or claim for that row; the rows the call wrote before
+    /// it and the transaction's earlier writes stay
+    #[test]
+    fn a_refused_delete_row_leaves_nothing_of_itself() {
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "test_table".to_string(),
+            test_schema(),
+            Arc::new(TestVisibilityChecker::new()),
+        ));
+        let row = |id: i64| Row::from(vec![Value::from(id)]);
+        for id in 1..=3 {
+            store.add_version(id, RowVersion::new(3, row(id)));
+        }
+        type State = (Vec<i64>, Vec<(i64, usize)>, Vec<(i64, i64)>);
+        let state = |txn: &TransactionVersionStore| -> State {
+            let mut entries: Vec<i64> =
+                (txn.write_set.as_ref()).map_or_else(Vec::new, |set| set.keys().collect());
+            entries.sort_unstable();
+            let mut local: Vec<(i64, usize)> =
+                (txn.local_versions.as_ref()).map_or_else(Vec::new, |all| {
+                    all.iter()
+                        .map(|(id, versions)| (id, versions.len()))
+                        .collect()
+                });
+            local.sort_unstable();
+            let mut claims: Vec<(i64, i64)> = (store.uncommitted_writes.read().iter())
+                .map(|(id, owner)| (id, *owner))
+                .collect();
+            claims.sort_unstable();
+            (entries, local, claims)
+        };
+        let conflict = |refused: Result<(), Error>| match refused {
+            Err(Error::WriteConflict { row_id, holder, .. }) => (row_id, holder),
+            other => panic!("expected a write conflict, got {other:?}"),
+        };
+
+        // Earlier writes: row 1 updated, row 5 a sealed row's claim
+        let mut txn = TransactionVersionStore::new(Arc::clone(&store), 9);
+        txn.put(1, row(1), false).unwrap();
+        txn.track_external_claim(5);
+        let before = state(&txn);
+        assert_eq!(before.2, [(1, 9)]);
+
+        // A scanned row read from writer 5 whose head is writer 3: refused
+        // before its entry or version is written, its claim let go
+        let refused = txn.put_deleted_read(2, row(2), 5, Deadline::NONE);
+        assert_eq!(conflict(refused), (Some(2), Some(3)));
+        assert_eq!(state(&txn), before);
+
+        // A batch refused at its last row keeps the local row 1 and the hot
+        // row 2 it wrote before; row 3 gets nothing
+        let rows = [(1, row(1)), (2, row(2)), (3, row(3))].into_iter();
+        let refused = txn.put_batch_deleted_iter(rows, Some((1, &[3, 5], Deadline::NONE)));
+        assert_eq!(conflict(refused), (Some(3), Some(3)));
+        let after: State = (vec![1, 2, 5], vec![(1, 2), (2, 1)], vec![(1, 9), (2, 9)]);
+        assert_eq!(state(&txn), after);
+        txn.rollback();
+
+        // A row changed early is not written, nor are the rows after it,
+        // which are only probed: a claim refused later is the error, else
+        // the change
+        for later_held in [true, false] {
+            if later_held {
+                store.try_claim_row(3, 11).unwrap();
+            }
+            let mut txn = TransactionVersionStore::new(Arc::clone(&store), 9);
+            let rows = [(2, row(2)), (3, row(3))].into_iter();
+            let refused = txn.put_batch_deleted_iter(rows, Some((0, &[5, 3], Deadline::NONE)));
+            let expected = match later_held {
+                true => (Some(3), Some(11)),
+                false => (Some(2), Some(3)),
+            };
+            assert_eq!(conflict(refused), expected);
+            let held = match later_held {
+                true => vec![(3, 11)],
+                false => vec![],
+            };
+            assert_eq!(state(&txn), (vec![], vec![], held));
+            store.release_row_claim(3, 11);
+        }
+
+        // A newer version the delete cannot see yet is a change too: the
+        // newest version is checked, not the one visible
+        store.add_version(3, RowVersion::new(20, row(3)));
+        let mut txn = TransactionVersionStore::new(Arc::clone(&store), 9);
+        let rows = [(3, row(3))].into_iter();
+        let refused = txn.put_batch_deleted_iter(rows, Some((0, &[3], Deadline::NONE)));
+        assert_eq!(conflict(refused), (Some(3), Some(20)));
+        assert_eq!(state(&txn), (vec![], vec![], vec![]));
     }
 
     #[test]

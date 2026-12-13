@@ -30,8 +30,10 @@
 use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use super::version_store::read_for_delete;
+use crate::common::deadline::Deadline;
 use crate::common::CompactArc;
-use crate::core::Value;
+use crate::core::{Error, Value};
 
 /// Given a row's values, the row in a new layout, or None when the row
 /// keeps the layout it has
@@ -358,6 +360,14 @@ impl RowArena {
         }
     }
 
+    /// A read guard waited for no longer than `deadline`
+    #[inline]
+    pub(crate) fn read_guard_by(&self, deadline: Deadline) -> Result<ArenaReadGuard<'_>, Error> {
+        Ok(ArenaReadGuard {
+            inner: read_for_delete(&self.inner, deadline)?,
+        })
+    }
+
     /// Get Arc for a row by arena index - O(1) clone
     #[inline]
     pub fn get_arc(&self, arena_idx: usize) -> Option<CompactArc<[Value]>> {
@@ -407,6 +417,17 @@ impl<'a> ArenaReadGuard<'a> {
 mod tests {
     use super::*;
     use crate::core::Value;
+
+    #[test]
+    fn a_read_by_a_deadline_gives_up_on_a_held_arena() {
+        let arena = RowArena::new();
+        let _held = arena.inner.write();
+        let deadline = Deadline::at(Some(crate::common::time_compat::Instant::now()));
+        assert!(matches!(
+            arena.read_guard_by(deadline),
+            Err(Error::QueryCancelled)
+        ));
+    }
 
     #[test]
     fn bytes_follow_inserts_updates_and_clears() {
