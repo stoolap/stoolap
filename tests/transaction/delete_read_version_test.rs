@@ -14,6 +14,8 @@
 
 #![cfg(feature = "test-failpoints")]
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use stoolap::common::KeyMap;
@@ -119,7 +121,7 @@ fn delete_read_version_keeps_scan_and_index_results() {
 
 /// What stops the delete of `k = 1`: a row whose head is not by the writer
 /// the delete read, its filter failing on a row, or its deadline passing.
-/// No second transaction writes, so the race of two sessions is not tested
+/// No second transaction writes here; `check_race` has another one commit
 #[derive(Debug, Clone, Copy)]
 enum Fault {
     Writer(i64),
@@ -338,6 +340,89 @@ fn a_failed_filtered_delete_leaves_nothing_on_the_row_it_stopped_at() {
                     wrong.extend(check_failed_delete(indexed, sql, Fault::Filter(row)));
                 }
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Row 1 has `v = 1`. Once a DELETE of `v = 1` found the row passing its
+/// WHERE, another session commits `v = 2` for it. The DELETE fails with a
+/// write conflict, on its own or in a transaction finished after it, and
+/// the row keeps `v = 2`, found by that value and not by the old one
+fn check_race(indexed: bool, finish: Option<&str>) -> Vec<String> {
+    let mode = finish.unwrap_or("auto");
+    let what = format!("indexed {indexed} {mode}");
+    let db = Database::open(&format!("memory://delete_race_{indexed}_{mode}")).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+        .unwrap();
+    if indexed {
+        db.execute("CREATE INDEX t_v ON t(v)", ()).unwrap();
+    }
+    db.execute("INSERT INTO t VALUES (1, 1), (2, 3)", ())
+        .unwrap();
+    if finish.is_some() {
+        db.execute("BEGIN", ()).unwrap();
+    }
+
+    let other = db.clone();
+    let fired = Rc::new(Cell::new(false));
+    let hook = Rc::clone(&fired);
+    fp::after_delete_rows_passed(move || {
+        other
+            .execute("UPDATE t SET v = 2 WHERE id = 1", ())
+            .unwrap();
+        hook.set(true);
+    });
+    fp::reset_scan_paths();
+    fp::take_read_paths();
+    let deleted = db.execute("DELETE FROM t WHERE v = 1", ());
+    let mut wrong = Vec::new();
+    if !fired.get() {
+        wrong.push(format!("{what}: the commit did not come between"));
+    }
+    let scanned = fp::scan_paths_taken().contains(&"seq");
+    let batched = fp::take_read_paths().contains(&"vs.read_delete_batch");
+    if (scanned, batched) != (!indexed, indexed) {
+        wrong.push(format!(
+            "{what}: read by scan {scanned}, by batch {batched}"
+        ));
+    }
+    match &deleted {
+        Err(e) if e.kind() == "write_conflict" => {}
+        other => wrong.push(format!("{what}: DELETE gave {other:?}")),
+    }
+    if let Some(finish) = finish
+        && let Err(e) = db.execute(finish, ())
+    {
+        wrong.push(format!("{what}: {finish} failed: {e}"));
+    }
+
+    let rows: Vec<(i64, i64)> = db
+        .query("SELECT id, v FROM t ORDER BY id", ())
+        .unwrap()
+        .map(|row| {
+            let row = row.unwrap();
+            (row.get(0).unwrap(), row.get(1).unwrap())
+        })
+        .collect();
+    if rows != [(1, 2), (2, 3)] {
+        wrong.push(format!("{what}: rows {rows:?}"));
+    }
+    for (v, want) in [(1, vec![]), (2, vec![1])] {
+        let found = ids(&db, &format!("SELECT id FROM t WHERE v = {v}"));
+        if found != want {
+            wrong.push(format!("{what}: v = {v} finds {found:?}"));
+        }
+    }
+    wrong
+}
+
+#[test]
+fn a_row_another_session_changed_after_the_delete_read_it_is_a_write_conflict() {
+    let mut wrong = Vec::new();
+    for indexed in [false, true] {
+        for finish in [None, Some("COMMIT"), Some("ROLLBACK")] {
+            wrong.extend(check_race(indexed, finish));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

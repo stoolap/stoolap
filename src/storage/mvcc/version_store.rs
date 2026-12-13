@@ -7059,6 +7059,18 @@ impl VersionStore {
         )
     }
 
+    /// A delete's refusal of `row_id`, whose newest change is `head`'s and
+    /// not the one the delete read
+    pub(super) fn delete_read_changed(&self, row_id: i64, head: Option<i64>) -> Error {
+        let table = self.name_now();
+        Error::write_conflict(
+            table.as_str(),
+            Some(row_id),
+            head,
+            format!("row {row_id} of table '{table}' changed after DELETE read it"),
+        )
+    }
+
     /// Check if an index exists
     pub fn index_exists(&self, index_name: &str) -> bool {
         let indexes = self.indexes.read();
@@ -8750,22 +8762,18 @@ impl VersionStore {
                 .map(|entry| newest_change(&entry.version))
         };
         if head != Some(writer) {
-            return Err(Error::write_conflict(
-                self.table_name(),
-                Some(row_id),
-                head,
-                "the version read by DELETE is no longer current",
-            ));
+            return Err(self.delete_read_changed(row_id, head));
         }
         let owner = read_for_delete(&self.uncommitted_writes, deadline)?
             .get(row_id)
             .copied();
         if owner != Some(txn_id) {
+            let table = self.name_now();
             return Err(Error::write_conflict(
-                self.table_name(),
+                table.as_str(),
                 Some(row_id),
                 owner,
-                "DELETE no longer holds the row claim",
+                format!("DELETE no longer holds the claim on row {row_id} of table '{table}'"),
             ));
         }
         Ok(())
@@ -10655,12 +10663,7 @@ impl TransactionVersionStore {
         let store = &self.parent_store;
         let failed = match store.head_for_delete(row_id, deadline) {
             Ok(head) if head.as_ref().map(newest_change) == Some(writer) => return Ok(head),
-            Ok(head) => Error::write_conflict(
-                store.table_name(),
-                Some(row_id),
-                head.as_ref().map(newest_change),
-                "the version read by DELETE is no longer current",
-            ),
+            Ok(head) => store.delete_read_changed(row_id, head.as_ref().map(newest_change)),
             Err(e) => e,
         };
         store.release_row_claim(row_id, self.txn_id);

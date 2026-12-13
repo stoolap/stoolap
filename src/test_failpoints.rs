@@ -739,6 +739,20 @@ pub(crate) fn delete_writer_read(row_id: i64, writer: i64) -> i64 {
     }
 }
 
+thread_local! {
+    static DELETE_ROWS_PASSED_HOOK: HookSlot = RefCell::new(None);
+}
+
+/// Run once on this thread when its next filtered delete by an index or a
+/// scan found a hot row that passes its WHERE and has not written it yet
+pub fn after_delete_rows_passed(hook: impl FnOnce() + 'static) {
+    DELETE_ROWS_PASSED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn delete_rows_passed() {
+    run_hook(&DELETE_ROWS_PASSED_HOOK);
+}
+
 /// Run once on this thread when its next segment set clearing emptied
 /// everything and has not moved the generation yet
 pub fn before_clear_generation_moves(hook: impl FnOnce() + 'static) {

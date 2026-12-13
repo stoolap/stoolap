@@ -581,6 +581,38 @@ fn a_conflict_names_the_table_as_a_rename_left_it() {
     holder.execute("ROLLBACK", ()).unwrap();
 }
 
+/// A DELETE refused for a row another session changed after the DELETE
+/// read it names the table as a rename left it, by a scan and an index
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_delete_of_a_changed_row_names_the_table_as_a_rename_left_it() {
+    for indexed in [false, true] {
+        let db = setup(&format!("memory://write_conflict_rename_delete_{indexed}"));
+        if indexed {
+            db.execute("CREATE INDEX t_v ON t(v)", ()).unwrap();
+        }
+        db.execute("ALTER TABLE t RENAME TO jobs", ()).unwrap();
+        let other = db.clone();
+        stoolap::test_failpoints::after_delete_rows_passed(move || {
+            other
+                .execute("UPDATE jobs SET v = 1 WHERE id = 1", ())
+                .unwrap();
+        });
+        let refused = db.execute("DELETE FROM jobs WHERE v = 0", ()).unwrap_err();
+        match &refused {
+            Error::WriteConflict { table, row_id, .. } => {
+                assert_eq!(table, "jobs", "indexed {indexed}");
+                assert_eq!(*row_id, Some(1), "indexed {indexed}");
+            }
+            other => panic!("indexed {indexed}: {other:?}"),
+        }
+        assert!(
+            refused.to_string().contains("row 1 of table 'jobs'"),
+            "{refused}"
+        );
+    }
+}
+
 #[test]
 fn a_snapshot_commit_over_a_key_committed_since_it_began_is_a_primary_key_violation() {
     // The key as the transaction's first row, and as a row past its first

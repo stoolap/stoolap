@@ -4376,6 +4376,10 @@ impl Table for MVCCTable {
                 let delete_count = rows_to_delete.len() as i32;
                 if !rows_to_delete.is_empty() {
                     #[cfg(feature = "test-failpoints")]
+                    if hot_start < rows_to_delete.len() {
+                        crate::test_failpoints::delete_rows_passed();
+                    }
+                    #[cfg(feature = "test-failpoints")]
                     for (&(row_id, _), writer) in rows_to_delete.as_slice()[hot_start..]
                         .iter()
                         .zip(remaining_row_ids.iter_mut())
@@ -4457,6 +4461,8 @@ impl Table for MVCCTable {
                     continue; // Skip clone entirely!
                 }
 
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::delete_rows_passed();
                 #[cfg(feature = "test-failpoints")]
                 let version = crate::storage::mvcc::RowVersion {
                     txn_id: crate::test_failpoints::delete_writer_read(row_id, version.txn_id),
