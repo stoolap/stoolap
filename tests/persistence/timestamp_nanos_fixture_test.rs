@@ -219,8 +219,13 @@ fn an_older_databases_whole_microseconds_outside_the_window_read_as_written() {
             .unwrap_or_else(|e| panic!("{fixture}: sealing the far rows: {e}"));
         the_older_rows_read(&db, &format!("{fixture} sealed"), true, &mut wrong);
         // A third volume takes t past the threshold, and the older rows are
-        // written again beside the far ones
-        for sql in ["UPDATE t SET ts = ts WHERE id = 9", "PRAGMA CHECKPOINT"] {
+        // written again beside the far ones. Row 9 is changed and changed
+        // back: an UPDATE that leaves it as it is writes nothing
+        for sql in [
+            "UPDATE t SET ts = '1453-05-30' WHERE id = 9",
+            "UPDATE t SET ts = '1453-05-29' WHERE id = 9",
+            "PRAGMA CHECKPOINT",
+        ] {
             db.execute(sql, ())
                 .unwrap_or_else(|e| panic!("{fixture}: {sql}: {e}"));
         }

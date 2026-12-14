@@ -42,9 +42,12 @@ enum Place {
 
 const PLACES: [Place; 3] = [Place::Memory, Place::Hot, Place::Sealed];
 
-/// Leaves row 1 of t as it is. Found by its unique key: an UPDATE of one
-/// primary key takes the compiled key path, which writes the row
+/// Leaves row 1 of t as it is. Found by its unique key, so it takes the
+/// general path; `KEY_SAME` takes the compiled key path
 const SAME: &str = "UPDATE t SET v = 10 WHERE k = 1";
+
+/// `SAME` by its primary key, which an UPDATE of one row runs compiled
+const KEY_SAME: &str = "UPDATE t SET v = 10 WHERE id = 1";
 
 /// t holds (1, 10, 1), (2, 20, 2), (3, 30, 3) with `k` unique, u holds (1, 0)
 fn open(place: Place) -> (Database, Option<tempfile::TempDir>) {
@@ -619,7 +622,7 @@ fn dir_size(dir: &Path) -> u64 {
 }
 
 #[test]
-fn upsert_key_move_and_compiled_key_update_write_as_before() {
+fn upsert_and_key_move_write_as_before() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
         let (db, _dir) = open(place);
@@ -631,16 +634,6 @@ fn upsert_key_move_and_compiled_key_update_write_as_before() {
             .unwrap();
         };
         assert!(writes_row_one(&db, upsert), "{place:?}: upsert");
-        let compiled = |txn: &mut Transaction| {
-            for _ in 0..3 {
-                txn.execute("UPDATE t SET v = $1 WHERE id = $2", (10, 1))
-                    .unwrap();
-            }
-        };
-        assert!(
-            writes_row_one(&db, compiled),
-            "{place:?}: compiled key update"
-        );
         // A key that moves to its own value leaves the row as it is
         let mut a = db.begin().unwrap();
         a.execute("UPDATE t SET id = 3 WHERE k = 3", ()).unwrap();
@@ -1339,5 +1332,237 @@ fn an_older_snapshot_leaving_a_changed_row_as_it_is_fails_at_the_statement() {
             matches!(held, Err(Error::WriteConflict { .. })),
             "{place:?}: {held:?}"
         );
+    }
+}
+
+/// `run` twice, the second time by the compiled key path, which a statement
+/// takes once its plan is cached
+fn by_key<T>(mut run: impl FnMut() -> stoolap::Result<T>) -> stoolap::Result<T> {
+    let _ = run();
+    let fired = Rc::new(RefCell::new(false));
+    let fired_in_hook = Rc::clone(&fired);
+    test_failpoints::after_compiled_epoch_checked(move || *fired_in_hook.borrow_mut() = true);
+    let second = run();
+    assert!(*fired.borrow(), "the compiled key path");
+    second
+}
+
+/// t's hot rows and versions, and the size of the database's files
+fn footprint(db: &Database, dir: &Option<tempfile::TempDir>) -> (i64, i64, u64) {
+    let (rows, versions) = db
+        .query("PRAGMA MEMORY_STATS", ())
+        .unwrap()
+        .map(|row| row.unwrap())
+        .find(|row| row.get::<String>(0).unwrap() == "t")
+        .map(|row| (row.get::<i64>(1).unwrap(), row.get::<i64>(5).unwrap()))
+        .unwrap();
+    let size = dir.as_ref().map_or(0, |dir| dir_size(dir.path()));
+    (rows, versions, size)
+}
+
+/// Updates of row 1 of t by its primary key that leave it as it is
+const KEY_SAMES: [(&str, &[i64]); 4] = [
+    (KEY_SAME, &[]),
+    ("UPDATE t SET v = $1 WHERE id = $2", &[10, 1]),
+    ("UPDATE t SET v = v WHERE id = 1", &[]),
+    ("UPDATE t SET v = 10 WHERE id = 1 AND k = 1", &[]),
+];
+
+fn params(values: &[i64]) -> Vec<Value> {
+    values.iter().map(|&v| Value::Integer(v)).collect()
+}
+
+#[test]
+fn a_key_update_leaving_its_row_as_it_is_holds_it_and_writes_nothing() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        for (sql, given) in KEY_SAMES {
+            for in_txn in [false, true] {
+                let at = format!("{place:?} {sql} (in a transaction: {in_txn})");
+                let (db, dir) = open(place);
+                let mut old = db
+                    .begin_with_isolation(IsolationLevel::SnapshotIsolation)
+                    .unwrap();
+                old.query("SELECT v FROM t", ()).unwrap().for_each(drop);
+                let before = footprint(&db, &dir);
+                let counts = if in_txn {
+                    let mut a = db.begin().unwrap();
+                    let counts = by_key(|| a.execute_counts(sql, params(given))).unwrap();
+                    assert!(refused(&db, "UPDATE t SET v = 11 WHERE id = 1"), "{at}");
+                    assert!(refused(&db, "DELETE FROM t WHERE id = 1"), "{at}");
+                    assert_eq!(footprint(&db, &dir), before, "{at}: before its commit");
+                    a.commit().unwrap();
+                    counts
+                } else {
+                    by_key(|| db.execute_counts(sql, params(given))).unwrap()
+                };
+                assert_eq!((counts.matched, counts.changed), (1, 0), "{at}");
+                assert_eq!(footprint(&db, &dir), before, "{at}");
+                assert!(
+                    !old_write_conflicts(old, "UPDATE t SET v = v + 100 WHERE id = 1"),
+                    "{at}: an older snapshot's write"
+                );
+                assert_eq!(values(&db), [(1, 110), (2, 20), (3, 30)], "{at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_update_whose_where_fails_holds_nothing() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        let mut a = db.begin().unwrap();
+        let counts =
+            by_key(|| a.execute_counts("UPDATE t SET v = 10 WHERE id = 1 AND k = 2", ())).unwrap();
+        assert_eq!((counts.matched, counts.changed), (0, 0), "{place:?}");
+        assert!(
+            !refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
+            "{place:?}"
+        );
+        a.commit().unwrap();
+    }
+}
+
+#[test]
+fn a_key_update_fails_on_a_row_it_would_leave_as_it_is() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        db.execute(
+            "CREATE TABLE e (id INTEGER PRIMARY KEY, v INTEGER NOT NULL, w INTEGER, \
+             c INTEGER CHECK (c > 0))",
+            (),
+        )
+        .unwrap();
+        db.execute("INSERT INTO e VALUES (1, 10, 5, 5)", ())
+            .unwrap();
+        if matches!(place, Place::Sealed) {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        let free = |set: &str| {
+            assert!(
+                !refused(&db, "UPDATE e SET v = 11 WHERE id = 1"),
+                "{place:?} {set}"
+            );
+        };
+        // v stays 10 while the other assignment fails on the key path
+        let failed = |set: &str| {
+            let sql = format!("UPDATE e {set} WHERE id = 1");
+            by_key(|| db.execute(&sql, ())).unwrap_err()
+        };
+        let set = "SET v = 10, w = 'x'";
+        let error = failed(set);
+        assert!(
+            matches!(&error, Error::Type(message)
+                if message == "cannot convert value 'x' to Integer for column 'w'"),
+            "{place:?} {set}: {error:?}"
+        );
+        free(set);
+        let set = "SET w = 5, v = NULLIF(v, 10)";
+        let error = failed(set);
+        assert!(
+            matches!(&error, Error::NotNullConstraint { column } if column == "v"),
+            "{place:?} {set}: {error:?}"
+        );
+        free(set);
+        // A CHECK reading a column set is the general path's
+        for set in ["SET v = 10, c = 0", "SET v = v, c = c - 5"] {
+            let sql = format!("UPDATE e {set} WHERE id = 1");
+            let _ = db.execute(&sql, ());
+            let fired = Rc::new(RefCell::new(false));
+            let fired_in_hook = Rc::clone(&fired);
+            test_failpoints::after_compiled_epoch_checked(move || {
+                *fired_in_hook.borrow_mut() = true
+            });
+            let error = db.execute(&sql, ()).unwrap_err();
+            assert!(!*fired.borrow(), "{place:?} {set}: the general path");
+            assert!(
+                matches!(&error, Error::CheckConstraintViolation { column, .. } if column == "c"),
+                "{place:?} {set}: {error:?}"
+            );
+            free(set);
+        }
+    }
+}
+
+#[test]
+fn a_key_update_stopped_at_its_deadline_lets_its_row_go() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        for in_txn in [false, true] {
+            let (db, _dir) = open(place);
+            // Caches the plan
+            db.execute_with_timeout(KEY_SAME, (), 3_600_000).unwrap();
+            if in_txn {
+                db.execute("BEGIN", ()).unwrap();
+            }
+            let stopped = by_key(|| {
+                test_failpoints::pass_deadline_after(DeadlineSite::Update, 0);
+                let stopped = db.execute_with_timeout(KEY_SAME, (), 3_600_000);
+                test_failpoints::keep_deadlines();
+                stopped
+            });
+            assert!(
+                matches!(stopped, Err(Error::QueryCancelled)),
+                "{place:?} (in a transaction: {in_txn}): {stopped:?}"
+            );
+            assert!(
+                !refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
+                "{place:?} (in a transaction: {in_txn})"
+            );
+            if in_txn {
+                db.execute("COMMIT", ()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_update_hold_ends_as_the_general_one_does() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        let other = "UPDATE t SET v = 11 WHERE id = 1";
+
+        // Held, then changed: written
+        let changed_after = |txn: &mut Transaction| {
+            by_key(|| txn.execute(KEY_SAME, ())).unwrap();
+            by_key(|| txn.execute("UPDATE t SET v = 12 WHERE id = 1", ())).unwrap();
+        };
+        assert!(writes_row_one(&db, changed_after), "{place:?}");
+        // Changed, then left as it is: written
+        let same_after = |txn: &mut Transaction| {
+            txn.execute("UPDATE t SET v = 10 WHERE k = 1", ()).unwrap();
+            by_key(|| txn.execute(KEY_SAME, ())).unwrap();
+        };
+        assert!(writes_row_one(&db, same_after), "{place:?}");
+        assert_eq!(values(&db)[0], (1, 10), "{place:?}");
+
+        // A savepoint undo lets a hold after it go and keeps one before it
+        let mut a = db.begin().unwrap();
+        a.execute("SAVEPOINT s", ()).unwrap();
+        by_key(|| a.execute(KEY_SAME, ())).unwrap();
+        a.execute("ROLLBACK TO SAVEPOINT s", ()).unwrap();
+        assert!(!refused(&db, other), "{place:?}: savepoint");
+        by_key(|| a.execute(KEY_SAME, ())).unwrap();
+        a.execute("SAVEPOINT r", ()).unwrap();
+        by_key(|| a.execute("UPDATE t SET v = 12 WHERE id = 1", ())).unwrap();
+        a.execute("ROLLBACK TO SAVEPOINT r", ()).unwrap();
+        assert!(refused(&db, other), "{place:?}: savepoint");
+        // A failed statement keeps the hold before it
+        let failed = a.execute("UPDATE t SET v = 'x' WHERE id = 1", ());
+        assert!(failed.is_err(), "{place:?}: {failed:?}");
+        assert!(refused(&db, other), "{place:?}: failed statement");
+        a.rollback().unwrap();
+        assert!(!refused(&db, other), "{place:?}: rollback");
+
+        // Held, then deleted
+        let mut a = db.begin().unwrap();
+        by_key(|| a.execute(KEY_SAME, ())).unwrap();
+        by_key(|| a.execute("DELETE FROM t WHERE id = 1", ())).unwrap();
+        a.commit().unwrap();
+        assert_eq!(values(&db), [(2, 20), (3, 30)], "{place:?}");
     }
 }
