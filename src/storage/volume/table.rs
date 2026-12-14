@@ -3515,7 +3515,8 @@ impl SegmentedTable {
     }
 
     /// A prepared row is still the row it was read from in `snap`: gone or
-    /// hot is another transaction's change; moved, it must read the same
+    /// hot is another transaction's change; moved, it must be stored the
+    /// same, bit for bit
     fn revalidate_row(
         &self,
         snap: &super::manifest::StatementSnapshot,
@@ -3529,7 +3530,13 @@ impl SegmentedTable {
         };
         if *read_from != seg_id {
             let mut reader = super::writer::RowReader::new(Arc::clone(&cs.volume));
-            if reader.row(idx, &cs.mapping)? != *old_row {
+            let row = reader.row(idx, &cs.mapping)?;
+            let stored_as_read = row.len() == old_row.len()
+                && row
+                    .iter()
+                    .zip(old_row.iter())
+                    .all(|(now, read)| now.stored_identical(read));
+            if !stored_as_read {
                 return Err(Self::write_conflict(&self.segment_mgr, row_id));
             }
             *read_from = seg_id;

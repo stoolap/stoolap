@@ -2012,6 +2012,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn equal_values_stored_otherwise_are_not_stored_identical() {
+        let pairs = [
+            (Value::Integer(1), Value::Float(1.0)),
+            (Value::Float(0.0), Value::Float(-0.0)),
+            (Value::text("{}"), Value::json("{}")),
+            (Value::null(DataType::Integer), Value::null(DataType::Text)),
+        ];
+        for (a, b) in pairs {
+            assert!(!a.stored_identical(&b), "{a:?} {b:?}");
+            assert!(!b.stored_identical(&a), "{b:?} {a:?}");
+        }
+        for value in [Value::Integer(1), Value::Float(-0.0), Value::json("{}")] {
+            assert!(value.stored_identical(&value.clone()), "{value:?}");
+        }
+    }
+
     // =========================================================================
     // Constructor tests
     // =========================================================================

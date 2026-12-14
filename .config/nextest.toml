@@ -14,6 +14,7 @@ not (
   | test(=close_wakes_cleanup_test::closing_a_database_does_not_wait_for_the_background_step)
   | test(=index_get_sealed_test::windows::a_deadline_passing_while_a_side_file_is_read_ends_the_read_before_the_next)
   | test(=index_get_sealed_test::windows::a_deadline_passing_while_a_bloom_filter_is_read_ends_the_read_before_the_next)
+  | test(=hot_limits_test::a_commit_over_the_byte_limit_does_not_wait_on_rows_it_left_as_they_are)
   | binary(=concurrency_history_test)
   | (binary(=seal_compaction) & test(/^volume_concurrency_test::/))
 )
@@ -34,5 +35,6 @@ test(=storage::mvcc::version_store::tests::test_unique_constraint_performance_bu
 | test(=close_wakes_cleanup_test::closing_a_database_does_not_wait_for_the_background_step)
 | test(=index_get_sealed_test::windows::a_deadline_passing_while_a_side_file_is_read_ends_the_read_before_the_next)
 | test(=index_get_sealed_test::windows::a_deadline_passing_while_a_bloom_filter_is_read_ends_the_read_before_the_next)
+| test(=hot_limits_test::a_commit_over_the_byte_limit_does_not_wait_on_rows_it_left_as_they_are)
 """
 threads-required = "num-test-threads"

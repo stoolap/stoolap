@@ -44,13 +44,18 @@ const SAME: &str = "UPDATE t SET v = 10 WHERE k = 1";
 
 /// t holds (1, 10, 1), (2, 20, 2), (3, 30, 3) with `k` unique, u holds (1, 0)
 fn open(place: Place) -> (Database, Option<tempfile::TempDir>) {
+    open_with(place, "")
+}
+
+/// `open` with `options` added to a file database's DSN
+fn open_with(place: Place, options: &str) -> (Database, Option<tempfile::TempDir>) {
     let dir = match place {
         Place::Memory => None,
         Place::Hot | Place::Sealed => Some(tempfile::tempdir().unwrap()),
     };
     let db = match &dir {
         None => Database::open(&format!("memory://unchanged_update_claim_{}", unique())),
-        Some(dir) => Database::open(&dsn(dir.path())),
+        Some(dir) => Database::open(&format!("{}{options}", dsn(dir.path()))),
     }
     .unwrap();
     for sql in [
@@ -409,13 +414,123 @@ fn a_value_stored_otherwise_is_written() {
 }
 
 #[test]
-fn a_checkpoint_while_a_row_is_held_keeps_the_hold_and_the_rows() {
+fn a_sealed_row_stored_otherwise_in_a_new_volume_since_the_read_conflicts() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    let (db, _dir) = open(Place::Sealed);
+    db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, x FLOAT)", ())
+        .unwrap();
+    db.execute("INSERT INTO f VALUES (1, 0.0)", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let writer = db.clone();
+    let fired = Rc::new(RefCell::new(false));
+    let fired_in_hook = Rc::clone(&fired);
+    // Between the read and the claim the row is written as -0.0, equal to
+    // 0.0 but stored otherwise, and sealed into a new volume
+    test_failpoints::after_cold_round_prepared(move || {
+        writer
+            .execute("UPDATE f SET x = -0.0 WHERE id >= 1", ())
+            .unwrap();
+        writer.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        *fired_in_hook.borrow_mut() = true;
+    });
+    let held = db.execute("UPDATE f SET x = 0.0 WHERE id >= 1", ());
+    assert!(*fired.borrow());
+    assert!(matches!(held, Err(Error::WriteConflict { .. })), "{held:?}");
+    let x: f64 = db.query_one("SELECT x FROM f WHERE id = 1", ()).unwrap();
+    assert!(x == 0.0 && x.is_sign_negative(), "{x}");
+}
+
+#[test]
+fn an_assignment_is_compared_after_it_takes_the_column_type() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, x FLOAT)", ())
+            .unwrap();
+        db.execute("INSERT INTO f VALUES (1, 1.0)", ()).unwrap();
+        if matches!(place, Place::Sealed) {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        // 10.0 is stored in INTEGER v as 10 and 1 in FLOAT x as 1.0: the
+        // rows are left as they are, so held
+        for (sql, other) in [
+            (
+                "UPDATE t SET v = 10.0 WHERE k = 1",
+                "UPDATE t SET v = 11 WHERE id = 1",
+            ),
+            (
+                "UPDATE f SET x = 1 WHERE id >= 1",
+                "UPDATE f SET x = 2.0 WHERE id = 1",
+            ),
+        ] {
+            let mut a = db.begin().unwrap();
+            a.execute(sql, ()).unwrap();
+            assert!(refused(&db, other), "{place:?}: {sql}");
+            a.commit().unwrap();
+        }
+        assert!(!writes_row_one(&db, |txn| {
+            txn.execute("UPDATE t SET v = 10.0 WHERE k = 1", ())
+                .unwrap();
+        }));
+        let x: f64 = db.query_one("SELECT x FROM f WHERE id = 1", ()).unwrap();
+        assert_eq!(x, 1.0, "{place:?}");
+    }
+}
+
+#[test]
+fn checks_and_key_actions_see_a_row_left_as_it_is_as_before() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        for sql in [
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, code INTEGER UNIQUE, n INTEGER CHECK (n > 0))",
+            "CREATE TABLE cc (id INTEGER PRIMARY KEY, pc INTEGER REFERENCES p(code) ON UPDATE CASCADE ON DELETE CASCADE)",
+            "CREATE TABLE cn (id INTEGER PRIMARY KEY, pc INTEGER REFERENCES p(code) ON UPDATE SET NULL ON DELETE SET NULL)",
+            "INSERT INTO p VALUES (1, 7, 5)",
+            "INSERT INTO cc VALUES (1, 7)",
+            "INSERT INTO cn VALUES (1, 7)",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        if matches!(place, Place::Sealed) {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        let mut a = db.begin().unwrap();
+        // The referenced key and the checked column set to what they hold
+        let counts = a
+            .execute_counts("UPDATE p SET code = 7, n = 5 WHERE n > 0", ())
+            .unwrap();
+        assert_eq!((counts.matched, counts.changed), (1, 0), "{place:?}");
+        assert!(refused(&db, "DELETE FROM p WHERE id = 1"), "{place:?}");
+        // The check still judges a row the statement changes
+        assert!(a.execute("UPDATE p SET n = 0 WHERE n > 0", ()).is_err());
+        a.commit().unwrap();
+        let children = |table: &str| -> Option<i64> {
+            db.query_one(&format!("SELECT pc FROM {table} WHERE id = 1"), ())
+                .unwrap()
+        };
+        assert_eq!(children("cc"), Some(7), "{place:?}");
+        assert_eq!(children("cn"), Some(7), "{place:?}");
+        // The key actions still run for a row that changes
+        db.execute("UPDATE p SET code = 8 WHERE n > 0", ()).unwrap();
+        assert_eq!(children("cc"), Some(8), "{place:?}");
+        assert_eq!(children("cn"), None, "{place:?}");
+        db.execute("DELETE FROM p WHERE id = 1", ()).unwrap();
+        let left: i64 = db.query_one("SELECT COUNT(*) FROM cc", ()).unwrap();
+        assert_eq!(left, 0, "{place:?}");
+    }
+}
+
+#[test]
+fn a_checkpoint_and_a_compaction_while_a_row_is_held_keep_the_hold_and_the_rows() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in [Place::Hot, Place::Sealed] {
-        let (db, dir) = open(place);
+        let (db, dir) = open_with(place, "&compact_threshold=2");
         let mut a = db.begin().unwrap();
         a.execute(SAME, ()).unwrap();
-        // Two seals of new rows; the second may merge the volumes
+        let before = volumes_of_t(&db);
+        // Each seal of a new row makes a second volume, which the
+        // checkpoint compacts with the first
         for id in [4, 5] {
             db.execute(&format!("INSERT INTO t VALUES ({id}, {id}0, {id})"), ())
                 .unwrap();
@@ -425,6 +540,17 @@ fn a_checkpoint_while_a_row_is_held_keeps_the_hold_and_the_rows() {
                 "{place:?}"
             );
         }
+        // The rows lie in one volume a compaction wrote while row 1 was
+        // held: sealed row 1 with them, hot row 1 left hot by the seal
+        let rows = match place {
+            Place::Sealed => 5,
+            _ => 4,
+        };
+        let after = volumes_of_t(&db);
+        assert!(
+            matches!(after[..], [(segment, n)] if n == rows && before.iter().all(|(old, _)| *old != segment)),
+            "{place:?}: {before:?} -> {after:?}"
+        );
         a.commit().unwrap();
         assert!(
             !refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
@@ -451,6 +577,16 @@ fn a_commit_of_rows_left_as_they_are_adds_nothing_to_the_log() {
         db.execute(SAME, ()).unwrap();
         assert_eq!(size(), before, "{place:?}");
     }
+}
+
+/// (segment id, rows) of every volume of t
+fn volumes_of_t(db: &Database) -> Vec<(i64, i64)> {
+    db.query("PRAGMA VOLUME_STATS", ())
+        .unwrap()
+        .map(|row| row.unwrap())
+        .filter(|row| row.get::<String>(0).unwrap() == "t")
+        .map(|row| (row.get::<i64>(1).unwrap(), row.get::<i64>(3).unwrap()))
+        .collect()
 }
 
 fn dir_size(dir: &Path) -> u64 {
