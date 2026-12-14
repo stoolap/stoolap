@@ -10802,9 +10802,9 @@ impl TransactionVersionStore {
     /// Holds the claim on committed `row_id`, which an UPDATE matched and
     /// left as it is, until the commit is visible or the transaction ends;
     /// `sealed` when a volume holds it. A row of the transaction's own is
-    /// its already. True when the claim is new to the transaction; a row
-    /// held before keeps the write order of its first claim, and a failed
-    /// statement no longer lets it go
+    /// its already. True when the hold is new, also on a row the write set
+    /// claimed; a row held before keeps the write order of its first claim,
+    /// and a failed statement no longer lets it go
     pub fn hold_claim(&mut self, row_id: i64, sealed: bool) -> Result<bool, Error> {
         if self.local_rows().contains(row_id) {
             return Ok(false);
@@ -10824,11 +10824,12 @@ impl TransactionVersionStore {
             shared: false,
         };
         held.insert(row_id, hold);
-        Ok(!claimed)
+        Ok(true)
     }
 
-    /// Lets go of a claim `hold_claim` took new, for a statement that
-    /// failed, while no other hold of the transaction met it
+    /// Lets go of a hold `hold_claim` took new, for a statement that
+    /// failed, while no other hold of the transaction met it; the claim
+    /// stays while the transaction wrote the row or its write set has it
     pub fn release_held(&mut self, row_id: i64) {
         let Some(held) = self.held.get_mut() else {
             return;

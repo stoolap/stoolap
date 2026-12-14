@@ -727,6 +727,47 @@ fn a_hold_another_handle_relies_on_survives_a_refused_update() {
 }
 
 #[test]
+fn a_hold_refused_beside_a_claim_for_a_change_leaves_nothing_once_both_fail() {
+    use std::sync::mpsc;
+    let _guard = test_failpoints::FailpointGuard::new();
+    let (db, _dir) = open(Place::Sealed);
+    // Another transaction holds row 2, uncommitted
+    let mut holder = db.begin().unwrap();
+    holder
+        .execute("UPDATE t SET v = 21 WHERE id = 2", ())
+        .unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let mut changer = txn.get_table("t").unwrap();
+    let mut keeper = txn.get_table("t").unwrap();
+    let (start, started) = mpsc::channel::<()>();
+    let (held, has_held) = mpsc::channel::<()>();
+    let (changed, kept) = std::thread::scope(|scope| {
+        let hold = scope.spawn(move || {
+            started.recv().unwrap();
+            // Holds row 1, which the changer's claim already has, then
+            // row 2 refuses it
+            let kept = keeper.update_holding_by_row_ids(&[1, 2], &mut same, Deadline::NONE);
+            held.send(()).unwrap();
+            kept
+        });
+        // The changer claims row 1 first, then row 2 refuses it
+        test_failpoints::after_cold_claim_taken(move || {
+            start.send(()).unwrap();
+            has_held.recv().unwrap();
+        });
+        let changed = changer.update_by_row_ids(&[1, 2], &mut |_, row| Ok((row, true)));
+        (changed, hold.join().unwrap())
+    });
+    let taken = refused(&db, "UPDATE t SET v = 12 WHERE id = 1");
+    drop(changer);
+    txn.rollback().unwrap();
+    holder.rollback().unwrap();
+    assert!(changed.is_err(), "row 2 is held: {changed:?}");
+    assert!(kept.is_err(), "row 2 is held: {kept:?}");
+    assert!(!taken, "no statement of the transaction holds row 1");
+}
+
+#[test]
 fn a_row_left_as_it_is_written_since_by_the_transaction_fails_the_statement() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
