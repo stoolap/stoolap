@@ -221,7 +221,7 @@ An UPDATE may match a row and leave every value it assigns stored as it already 
 
 Because nothing was written, the row does not conflict after the commit. A SNAPSHOT transaction that began before that commit can still write the row; it conflicts only if a write that changed a value committed since it began. For a SNAPSHOT transaction that leaves a row as it is, a change committed since it began fails the UPDATE statement itself, not its COMMIT.
 
-An application that relies on a write conflict to serialize transactions through a control row must change a value of that row, for example by incrementing a counter. Which UPDATE forms skip the write is not part of the contract: today the UPDATE of a single primary key and `INSERT ... ON CONFLICT DO UPDATE` still write the row.
+An application that relies on a write conflict to serialize transactions through a control row must change a value of that row, for example by incrementing a counter. Which UPDATE forms skip the write is not part of the contract: today `INSERT ... ON CONFLICT DO UPDATE` and the updates a foreign key action makes still write the row.
 
 ### Types of Conflicts
 

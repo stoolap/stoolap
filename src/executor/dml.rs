@@ -648,14 +648,24 @@ pub(crate) fn written_column(schema: &Schema, name: &str) -> Result<Option<usize
     }
 }
 
-/// Whether an UPDATE's SET `updates`, each to a column of its own, give a
-/// column of `row` a value different from its own, as a changed foreign
-/// key value counts
+/// What an UPDATE's SET `updates`, each to a column of its own, do to
+/// `row`: whether they give a column a value different from its own, as a
+/// changed foreign key value counts, and whether every one leaves the row
+/// stored as it is, which is then claimed, not written
 pub(crate) fn set_changes<'a>(
     row: &Row,
-    mut updates: impl Iterator<Item = &'a (usize, Value)>,
-) -> bool {
-    updates.any(|(at, value)| row.get(*at) != Some(value))
+    updates: impl Iterator<Item = &'a (usize, Value)>,
+) -> (bool, bool) {
+    let (mut changed, mut same) = (false, true);
+    for (at, value) in updates {
+        let old = row.get(*at);
+        changed |= old != Some(value);
+        same &= old.is_some_and(|old| old.stored_identical(value));
+        if changed && !same {
+            break;
+        }
+    }
+    (changed, same)
 }
 
 /// Moves each row of `moves`, (old row id, row), to the id its primary key
@@ -2868,13 +2878,8 @@ impl Executor {
                     };
 
                 let original = key_set.map(|_| row.clone());
-                let values_changed = set_changes(&row, updates_to_apply.iter());
-                // A row every assignment leaves stored as it is is claimed,
-                // not written
-                let same = changed
-                    && updates_to_apply.iter().all(|(idx, value)| {
-                        row.get(*idx).is_some_and(|old| old.stored_identical(value))
-                    });
+                let (values_changed, stored_same) = set_changes(&row, updates_to_apply.iter());
+                let same = changed && stored_same;
                 for (idx, new_value) in updates_to_apply {
                     let _ = row.set(idx, new_value);
                 }

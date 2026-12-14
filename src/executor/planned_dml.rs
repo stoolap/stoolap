@@ -28,7 +28,7 @@ use crate::storage::expression::{ComparisonExpr, Expression as StorageExpression
 use crate::storage::mvcc::index_plan::IndexPlan;
 use crate::storage::mvcc::version_store::LayoutToken;
 use crate::storage::traits::transaction::StatementTable;
-use crate::storage::traits::{Engine, QueryResult, ScanAccess, Table, Transaction};
+use crate::storage::traits::{Engine, QueryResult, ScanAccess, SetRow, Table, Transaction};
 
 use super::context::ExecutionContext;
 use super::dml::StatementRollback;
@@ -505,11 +505,11 @@ impl Executor {
             DmlWrite::Delete => table.delete(access, Some(&pk_expr), deadline),
             DmlWrite::Update(_) => {
                 let mut vm = super::expression::ExprVM::new();
-                let mut setter = |_: i64, mut row: Row| -> Result<(Row, bool)> {
+                let mut setter = |_: i64, mut row: Row| -> Result<(Row, SetRow)> {
                     if let Some(where_) = &plan.where_ {
                         let exec_ctx = super::expression::execute_context(&row, ctx, None);
                         if !vm.execute_bool_checked(where_, &exec_ctx)? {
-                            return Ok((row, false));
+                            return Ok((row, SetRow::Skipped));
                         }
                     }
                     let mut computed = Vec::with_capacity(programs.len());
@@ -530,16 +530,20 @@ impl Executor {
                             }
                         }
                     }
-                    changed = super::dml::set_changes(&row, computed.iter().chain(&values));
+                    let same;
+                    (changed, same) = super::dml::set_changes(&row, computed.iter().chain(&values));
+                    if same {
+                        return Ok((row, SetRow::Same));
+                    }
                     for (idx, value) in computed {
                         let _ = row.set(idx, value);
                     }
                     for (idx, value) in &values {
                         let _ = row.set(*idx, value.clone());
                     }
-                    Ok((row, true))
+                    Ok((row, SetRow::Changed))
                 };
-                table.update(access, Some(&pk_expr), &mut setter, deadline)
+                table.update_holding(access, Some(&pk_expr), &mut setter, deadline)
             }
         };
         // A write that outlasted its deadline is undone

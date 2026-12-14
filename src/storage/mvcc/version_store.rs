@@ -9264,6 +9264,9 @@ pub struct TransactionVersionStore {
     tracking: Option<Box<KeyTracking>>,
     /// Whether the parent store counts this transaction among its inserters
     inserting: AtomicBool,
+    /// Whether a failed commit's undo let the claims go, which the
+    /// transaction's end then names no more; a claim taken since clears it
+    claims_released: AtomicBool,
     /// The rows by the keys indexed reads asked for, once they hold enough
     local_indexes: Mutex<Option<Box<LocalIndexes>>>,
 }
@@ -9589,6 +9592,7 @@ impl TransactionVersionStore {
             writing: None,
             tracking: None,
             inserting: AtomicBool::new(false),
+            claims_released: AtomicBool::new(false),
             local_indexes: Mutex::new(None),
         }
     }
@@ -10062,6 +10066,7 @@ impl TransactionVersionStore {
         // The rows the transaction claimed are free for the next writer now,
         // not when the last handle to this store is dropped
         self.release_all_claims();
+        self.claims_released.store(true, Ordering::Relaxed);
     }
 
     /// Takes back the index updates of this transaction's commit, in reverse
@@ -10131,6 +10136,8 @@ impl TransactionVersionStore {
     /// Uses pooled maps when available to reduce allocation overhead.
     #[inline]
     fn ensure_write_set(&mut self) -> &mut I64Map<WriteSetEntry> {
+        // A row claimed after an undo is let go at the transaction's end
+        *self.claims_released.get_mut() = false;
         self.write_set.get_or_insert_with(get_write_set_map)
     }
 
@@ -10829,6 +10836,7 @@ impl TransactionVersionStore {
             return Ok(false);
         }
         let claimed = (self.write_set.as_ref()).is_some_and(|ws| ws.contains_key(row_id));
+        *self.claims_released.get_mut() = false;
         let held = self.held.get_mut().get_or_insert_with(I64Map::new);
         if let Some(hold) = held.get_mut(row_id) {
             hold.holds += 1;
@@ -12159,6 +12167,9 @@ impl TransactionVersionStore {
 
     /// Release all row claims held by this transaction
     pub(crate) fn release_all_claims(&self) {
+        if self.claims_released.load(Ordering::Relaxed) {
+            return;
+        }
         // A commit drained the set as it let its claims go
         let Some(write_set) = self.write_set.as_ref().filter(|set| !set.is_empty()) else {
             return self.release_held_claims();
@@ -13002,6 +13013,50 @@ mod tests {
                 Some(Some(Value::from(100 + update))),
                 "after update {update} the last committed update is the head again"
             );
+        }
+    }
+
+    /// The row a store claims after its undo let the claims go is let go
+    /// at its end, held or written, as is the one the undo released already
+    #[test]
+    fn a_claim_taken_after_an_undo_goes_at_the_end() {
+        use crate::core::DataType;
+
+        let schema = crate::core::SchemaBuilder::new("undo_claims")
+            .column("id", DataType::Integer, false, true)
+            .column("v", DataType::Integer, true, false)
+            .build();
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "undo_claims".to_string(),
+            schema,
+            Arc::new(ReadCommittedChecker),
+        ));
+        let mut seed = TransactionVersionStore::new(Arc::clone(&store), 1);
+        for id in 1..=3i64 {
+            seed.put(id, Row::from(vec![Value::from(id), Value::from(id)]), false)
+                .unwrap();
+        }
+        seed.commit().unwrap();
+        let row = |id: i64| Row::from(vec![Value::from(id), Value::from(id * 10)]);
+
+        // Each by a transaction of its own: a hold and a write clear the
+        // undo's mark at a place of their own
+        for (txn_id, held) in [(2, true), (4, false)] {
+            let mut txn = TransactionVersionStore::new(Arc::clone(&store), txn_id);
+            txn.put(1, row(1), false).unwrap();
+            txn.undo_publication();
+            if held {
+                assert!(txn.hold_claim(2, false).unwrap());
+            } else {
+                txn.put(2, row(2), false).unwrap();
+            }
+            assert!(store.try_claim_row(2, 9).is_err(), "held: {held}");
+            txn.rollback();
+            drop(txn);
+            for id in 1..=3 {
+                assert!(store.try_claim_row(id, 9).is_ok(), "held: {held}, row {id}");
+                store.release_row_claim(id, 9);
+            }
         }
     }
 
