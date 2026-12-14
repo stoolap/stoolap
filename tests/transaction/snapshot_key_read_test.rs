@@ -259,17 +259,22 @@ fn an_older_snapshot_inserting_the_key_judges_its_newest_write() {
         ),
         ("42 changed, then deleted", [conflict; 4], by_chain),
     ];
-    // A volume row's key is judged at COMMIT, as before this change: a row
-    // deleted since frees it with no conflict (#1442)
+    // A volume row the snapshot still sees holds its key at the statement,
+    // as an UPDATE or DELETE of it conflicts there: a row deleted since is a
+    // write conflict, one written again is taken. Before #1442 the key was
+    // judged at COMMIT: a row deleted since freed it with no conflict
+    let written_since = [taken, "write_conflict", skipped, skipped];
+    let by_commit = Some([committed; 4]);
+    let taken_by_commit = Some([taken_at_commit; 4]);
     let sealed = [
-        ("1 deleted", [committed; 4], None),
-        ("1 changed", [taken_at_commit; 4], None),
-        ("1 inserted again", [taken_at_commit; 4], None),
-        ("1 changed, then deleted", [committed; 4], None),
-        ("42 deleted", [committed; 4], None),
-        ("42 changed", [taken_at_commit; 4], None),
-        ("42 inserted again", [taken_at_commit; 4], None),
-        ("42 changed, then deleted", [committed; 4], None),
+        ("1 deleted", ["write_conflict"; 4], by_commit),
+        ("1 changed", written_since, taken_by_commit),
+        ("1 inserted again", written_since, taken_by_commit),
+        ("1 changed, then deleted", ["write_conflict"; 4], by_commit),
+        ("42 deleted", ["write_conflict"; 4], by_commit),
+        ("42 changed", written_since, taken_by_commit),
+        ("42 inserted again", written_since, taken_by_commit),
+        ("42 changed, then deleted", ["write_conflict"; 4], by_commit),
     ];
     let cases = (hot.iter().map(|case| ("Memory", case)))
         .chain(hot.iter().map(|case| ("Hot", case)))
@@ -393,4 +398,132 @@ fn a_transaction_inserting_a_key_it_holds_or_deleted() {
         txn.commit().unwrap();
         assert_eq!(values(&db), [(1, 0), (2, 20)], "{place:?}");
     }
+}
+
+/// The other statements that write a new key end over a volume row as over
+/// a hot one, but for a key the snapshot sees deleted since, which conflicts
+/// at the statement there (#1442). A unique key a row deleted or changed
+/// since held is free to an older snapshot in both places. COPY runs in no
+/// open transaction, so it writes with no older snapshot
+#[test]
+fn an_older_snapshot_writing_a_key_by_any_statement_ends_as_an_insert() {
+    let writes = [
+        "INSERT INTO t SELECT 1, 0, 9",
+        "INSERT INTO t SELECT 1, 0, 9 ON CONFLICT DO NOTHING",
+        "UPDATE t SET id = 1 WHERE id = 2",
+        "INSERT INTO t VALUES (7, 0, 1)",
+        "INSERT INTO t VALUES (7, 0, 1) ON CONFLICT (k) DO NOTHING",
+        "UPDATE t SET k = 1 WHERE id = 2",
+    ];
+    let (taken, unique) = ("primary_key_constraint", "unique_constraint");
+    let (skipped, committed) = ("0, committed", "1, committed");
+    let conflict = "1, write_conflict at commit";
+    let held = [taken, skipped, taken, unique, skipped, unique];
+    let key_moved = [taken, skipped, taken, committed, committed, committed];
+    // "open" deletes row 1 in a transaction left open until the write ends
+    let cases = [
+        ("", held, held),
+        (
+            "DELETE FROM t WHERE id = 1",
+            [
+                conflict, conflict, conflict, committed, committed, committed,
+            ],
+            [committed; 6],
+        ),
+        ("UPDATE t SET v = 11 WHERE id = 1", held, held),
+        ("UPDATE t SET k = 5 WHERE id = 1", key_moved, key_moved),
+        ("open", held, held),
+    ];
+    let isolations = [
+        IsolationLevel::SnapshotIsolation,
+        IsolationLevel::ReadCommitted,
+    ];
+    let mut seen = Vec::new();
+    let mut want = Vec::new();
+    for place in PLACES {
+        for isolation in isolations {
+            for (between, snapshot, read_committed) in cases {
+                let ends = match isolation {
+                    IsolationLevel::ReadCommitted => read_committed,
+                    _ => snapshot,
+                };
+                for (write, end) in writes.iter().zip(ends) {
+                    let (db, _dir) = open(place);
+                    let mut old = db.begin_with_isolation(isolation).unwrap();
+                    let _: i64 = old.query_one("SELECT v FROM t WHERE id = 2", ()).unwrap();
+                    let mut open = None;
+                    match between {
+                        "" => {}
+                        "open" => {
+                            let mut other = db.begin().unwrap();
+                            other.execute("DELETE FROM t WHERE id = 1", ()).unwrap();
+                            open = Some(other);
+                        }
+                        sql => {
+                            db.execute(sql, ()).unwrap();
+                        }
+                    }
+                    let case = format!("{place:?} {isolation:?} {between}, {write}");
+                    seen.push(format!("{case}: {}", ended(&mut old, write)));
+                    let _ = old.rollback();
+                    if let Some(mut other) = open {
+                        other.rollback().unwrap();
+                    }
+                    let end = match end {
+                        conflict_at_commit if conflict_at_commit == conflict => {
+                            if place == Place::Sealed {
+                                "write_conflict"
+                            } else {
+                                conflict
+                            }
+                        }
+                        end => end,
+                    };
+                    want.push(format!("{case}: {end}"));
+                }
+            }
+        }
+    }
+    assert_eq!(seen, want);
+}
+
+/// A key the transaction deleted itself is free to it, and a statement
+/// with no older snapshot takes a key deleted before it
+#[test]
+fn a_key_deleted_by_the_transaction_or_before_it_is_free() {
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        let mut old = db
+            .begin_with_isolation(IsolationLevel::SnapshotIsolation)
+            .unwrap();
+        let _: i64 = old.query_one("SELECT v FROM t WHERE id = 2", ()).unwrap();
+        old.execute("DELETE FROM t WHERE id = 1", ()).unwrap();
+        let end = ended(&mut old, "INSERT INTO t VALUES (1, 0, 9)");
+        assert_eq!(end, "1, committed", "{place:?}, its own delete");
+
+        let (db, _dir) = open(place);
+        db.execute("DELETE FROM t WHERE id = 1", ()).unwrap();
+        let inserted = db.execute("INSERT INTO t VALUES (1, 0, 9)", ());
+        assert_eq!(inserted.unwrap(), 1, "{place:?}, autocommit");
+    }
+}
+
+/// A volume row deleted since the snapshot conflicts with its key's INSERT
+/// after collection and a checkpoint have run: the older snapshot keeps the
+/// delete's hot version, and the tombstone decides alone
+#[test]
+fn an_older_snapshot_inserting_a_volume_key_conflicts_after_collection() {
+    let (db, _dir) = open(Place::Sealed);
+    let store = db.engine().get_version_store("t").unwrap();
+    let mut old = after_a_commit(
+        &db,
+        IsolationLevel::SnapshotIsolation,
+        "DELETE FROM t WHERE id = 1",
+    );
+    db.engine().registry().run_gc();
+    store.cleanup_deleted_rows(std::time::Duration::ZERO);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    assert!(store.has_committed_row(1), "kept for the older snapshot");
+    let end = ended(&mut old, "INSERT INTO t VALUES (1, 0, 9)");
+    assert_eq!(end, "write_conflict");
 }

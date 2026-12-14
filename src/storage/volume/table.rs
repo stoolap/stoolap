@@ -3186,9 +3186,11 @@ impl SegmentedTable {
             segment_mgr,
             schema_generation,
             cut,
+            snapshot: read,
             ..
         } = self;
         let (mgr, schema_generation, cut) = (&**segment_mgr, *schema_generation, *cut);
+        let read = read.as_ref();
         // A volume published after this may hold the id the admission takes
         let admitted_at = mgr.seal_generation();
         // The fence, then the snapshot it lets go after, held until the write
@@ -3213,7 +3215,7 @@ impl SegmentedTable {
                     Self::check_segment_constraints_with_snapshot(
                         hot,
                         mgr,
-                        cut,
+                        (cut, read),
                         snapshot,
                         loads,
                         row,
@@ -3910,13 +3912,14 @@ impl SegmentedTable {
     }
 
     /// Checks an admitted row's keys against the volumes, read with `hot` and
-    /// the pending tombstones at `cut`; `skip_pk` when its primary key was
-    /// generated and no volume was published since
+    /// the pending tombstones at `cut`, and by a snapshot transaction's
+    /// `read`; `skip_pk` when its primary key was generated and no volume
+    /// was published since
     #[allow(clippy::too_many_arguments)]
     fn check_segment_constraints_with_snapshot(
         hot: &dyn Table,
         segment_mgr: &SegmentManager,
-        cut: i64,
+        (cut, read): (i64, Option<&CommitCut>),
         snapshot: &super::manifest::ColdSnapshot,
         loads: &super::manifest::ColdLoads,
         row: &Row,
@@ -3924,15 +3927,22 @@ impl SegmentedTable {
     ) -> Result<()> {
         let schema = hot.schema();
 
-        // 1. PK constraint: binary search on sorted INT column
+        // 1. PK constraint: binary search on sorted INT column. A snapshot
+        // still sees a row deleted since it began
+        let sees = read.map(|read| move |seq: u64| read.sees(seq as i64));
         if !skip_pk
             && let Some(pk_idx) = schema.pk_column_index()
             && let Some(pk_value) = row.get(pk_idx)
             && !pk_value.is_null()
-            && let Some(row_id) =
-                segment_mgr.check_value_exists_with_snapshot(snapshot, loads, pk_idx, pk_value)?
+            && let Some(row_id) = segment_mgr.check_value_exists_with_snapshot(
+                snapshot,
+                loads,
+                pk_idx,
+                pk_value,
+                sees.as_ref()
+                    .map(|sees| sees as super::manifest::SeesCommit<'_>),
+            )?
         {
-            // check_value_exists_in_segments filters committed tombstones.
             // A row this txn deleted is no key conflict; the
             // row's unique keys are still checked below
             let pending = Pending {
@@ -3940,6 +3950,21 @@ impl SegmentedTable {
                 cut,
             };
             if !segment_mgr.is_pending_tombstone(pending, row_id) {
+                // A row the snapshot sees and another transaction deleted
+                // since: its key is taken when the row was written again,
+                // and the write conflicts with the delete otherwise, as an
+                // UPDATE or DELETE of the row does
+                if snapshot.ts.contains_key(&row_id) {
+                    hot.check_new_key(row_id)?;
+                    let name = segment_mgr.table_name();
+                    let table = name.as_str();
+                    return Err(crate::core::Error::write_conflict(
+                        table,
+                        Some(row_id),
+                        None,
+                        format!("row {row_id} of table '{table}' was deleted by another transaction since this transaction's snapshot"),
+                    ));
+                }
                 return Err(crate::core::Error::PrimaryKeyConstraint { row_id });
             }
         }

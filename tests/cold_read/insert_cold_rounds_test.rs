@@ -427,8 +427,14 @@ fn a_load_list_shared_by_two_tables_keeps_their_volumes_apart() {
     let b = cold_manager(dir_b.path(), "b", [2, 4]);
     let loads = ColdLoads::default();
     let found = |mgr: &SegmentManager, id: i64| {
-        mgr.check_value_exists_with_snapshot(&mgr.cold_snapshot(), &loads, 0, &Value::Integer(id))
-            .unwrap()
+        mgr.check_value_exists_with_snapshot(
+            &mgr.cold_snapshot(),
+            &loads,
+            0,
+            &Value::Integer(id),
+            None,
+        )
+        .unwrap()
     };
     assert_eq!(found(&a, 1), Some(1));
     assert_eq!(found(&b, 3), None, "table b found table a's key");

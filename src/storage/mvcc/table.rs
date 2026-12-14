@@ -4251,6 +4251,10 @@ impl Table for MVCCTable {
         Ok(self.version_store.has_committed_row(row_id))
     }
 
+    fn check_new_key(&self, row_id: i64) -> Result<()> {
+        self.version_store.check_new_keys(&[row_id], self.txn_id)
+    }
+
     fn has_decided_row(&self, row_id: i64) -> Result<bool> {
         // As `collect_hot_row_ids_into` decides: under a view, by what it sees
         Ok(self

@@ -778,6 +778,13 @@ pub trait Table: Send + Sync + AsTable {
         Ok(false)
     }
 
+    /// Whether this transaction may publish a new row at `row_id`, as its
+    /// commit judges it: another transaction's committed live row there
+    /// takes the key, and one whose write is open conflicts with it
+    fn check_new_key(&self, _row_id: i64) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether a version this transaction sees here decides the row: its own
     /// change, a delete included, or a committed live version visible to it.
     /// A committed delete is not counted; tombstones decide sealed copies.
