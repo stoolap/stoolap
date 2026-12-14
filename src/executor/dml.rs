@@ -4016,10 +4016,12 @@ impl Executor {
             // Apply the updates, then each CHECK an updated column reads over the row
             let changed = !updates_to_apply.is_empty();
             let original = key_set.map(|_| row.clone());
-            let (_, stored_same) = set_changes(&row, updates_to_apply.iter());
             let mut fk_moved = false;
+            let mut stored_same = true;
             for (idx, new_value) in updates_to_apply {
-                if let Some(old) = row.get(idx).filter(|old| **old != new_value) {
+                let old = row.get(idx);
+                stored_same &= old.is_some_and(|old| old.stored_identical(&new_value));
+                if let Some(old) = old.filter(|old| **old != new_value) {
                     if !old.is_null() && fks_by_ref_col.contains_key(&idx) {
                         ref_changes.push((idx, old.clone(), new_value.clone()));
                     }

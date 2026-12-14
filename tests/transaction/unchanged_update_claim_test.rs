@@ -1630,64 +1630,68 @@ fn a_key_update_hold_ends_as_the_general_one_does() {
     }
 }
 
+/// A row of t as (id, v)
+type IdV = (i64, i64);
+
 /// Upserts that leave every row of t they meet as it is, each with its
-/// parameters and the rows it counts
-const UPSERT_SAMES: [(&str, &[i64], i64); 11] = [
+/// parameters and the (id, v) rows it counts and returns: a row met by its
+/// unique key is returned with its own id, not the one proposed
+const UPSERT_SAMES: [(&str, &[i64], &[IdV]); 11] = [
     (
         "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = 10",
         &[],
-        1,
+        &[(1, 10)],
     ),
     (
         "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v, k = EXCLUDED.k",
         &[],
-        1,
+        &[(1, 10)],
     ),
     (
         "INSERT INTO t VALUES (9, 10, 1) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
         &[],
-        1,
+        &[(1, 10)],
     ),
     (
         "INSERT INTO t VALUES (1, 10, 1), (2, 20, 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
         &[],
-        2,
+        &[(1, 10), (2, 20)],
     ),
     (
         "INSERT INTO t SELECT id, 10, id FROM u ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
         &[],
-        1,
+        &[(1, 10)],
     ),
     (
         "INSERT INTO t SELECT id + 8, 10, id FROM u ON CONFLICT (k) DO UPDATE SET v = v",
         &[],
-        1,
+        &[(1, 10)],
     ),
     (
         "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT DO UPDATE SET v = v",
         &[],
-        1,
+        &[(1, 10)],
     ),
     (
         "INSERT INTO t VALUES (1, 10, 1) ON DUPLICATE KEY UPDATE v = 10",
         &[],
-        1,
+        &[(1, 10)],
     ),
     (
         "INSERT INTO t VALUES (9, 10, 1) ON DUPLICATE KEY UPDATE v = v",
         &[],
-        1,
+        &[(1, 10)],
     ),
     (
         "INSERT INTO t VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET v = $2",
         &[1, 10, 1],
-        1,
+        &[(1, 10)],
     ),
     // A subquery makes the statement run its prepared programs
     (
         "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = (SELECT 10)",
         &[],
-        1,
+        &[(1, 10)],
     ),
 ];
 
@@ -1700,7 +1704,7 @@ fn an_upsert_leaving_its_rows_as_they_are_holds_them_and_writes_nothing() {
     let _guard = test_failpoints::FailpointGuard::new();
     let prepared = prepared_dml_site_runs(PreparedDmlSite::ConflictUpdate);
     for place in PLACES {
-        for (sql, given, count) in UPSERT_SAMES {
+        for (sql, given, rows) in UPSERT_SAMES {
             for in_txn in [false, true] {
                 let at = format!("{place:?} {sql} (in a transaction: {in_txn})");
                 let (db, dir) = open(place);
@@ -1712,6 +1716,8 @@ fn an_upsert_leaving_its_rows_as_they_are_holds_them_and_writes_nothing() {
                 let affected = if in_txn {
                     let mut a = db.begin().unwrap();
                     let affected = a.execute(sql, params(given)).unwrap();
+                    let back = returned(&mut a, &format!("{sql} RETURNING id, v"), given);
+                    assert_eq!(back, rows, "{at}: RETURNING");
                     assert!(refused(&db, "UPDATE t SET v = 11 WHERE id = 1"), "{at}");
                     assert!(refused(&db, "DELETE FROM t WHERE id = 1"), "{at}");
                     assert_eq!(footprint(&db, &dir), before, "{at}: before its commit");
@@ -1720,7 +1726,7 @@ fn an_upsert_leaving_its_rows_as_they_are_holds_them_and_writes_nothing() {
                 } else {
                     db.execute(sql, params(given)).unwrap()
                 };
-                assert_eq!(affected, count, "{at}");
+                assert_eq!(affected, rows.len() as i64, "{at}");
                 assert_eq!(footprint(&db, &dir), before, "{at}");
                 assert!(
                     !old_write_conflicts(old, "UPDATE t SET v = v + 100 WHERE id = 1"),
@@ -1736,9 +1742,46 @@ fn an_upsert_leaving_its_rows_as_they_are_holds_them_and_writes_nothing() {
     );
 }
 
-/// The (id, v) rows `sql` returns
-fn returned(txn: &mut Transaction, sql: &str) -> Vec<(i64, i64)> {
-    txn.query(sql, ())
+/// Whether `run` made a commit change t's index on k: a volume row's write
+/// adds its key to the hot index, a hot row's write that moves k takes its
+/// old key out
+fn changes_index(place: Place, db: &Database, sql: &str) -> bool {
+    let fired = Rc::new(RefCell::new(false));
+    let fired_in_hook = Rc::clone(&fired);
+    let hook = move || *fired_in_hook.borrow_mut() = true;
+    match place {
+        Place::Sealed => test_failpoints::after_commit_index_added(hook),
+        Place::Memory | Place::Hot => test_failpoints::after_commit_index_removed(hook),
+    }
+    db.execute(sql, ()).unwrap();
+    *fired.borrow()
+}
+
+#[test]
+fn an_upsert_leaving_its_row_as_it_is_changes_no_index() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        let same =
+            "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v, \
+                    k = EXCLUDED.k";
+        assert!(!changes_index(place, &db, same), "{place:?}");
+        // The same observation sees a write that changes the index
+        let moves = match place {
+            Place::Sealed => {
+                "INSERT INTO t VALUES (1, 11, 1) ON CONFLICT (id) DO UPDATE SET v = 11"
+            }
+            Place::Memory | Place::Hot => {
+                "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET k = 5"
+            }
+        };
+        assert!(changes_index(place, &db, moves), "{place:?}");
+    }
+}
+
+/// The (id, v) rows `sql` returns with `given` bound
+fn returned(txn: &mut Transaction, sql: &str, given: &[i64]) -> Vec<(i64, i64)> {
+    txn.query(sql, params(given))
         .unwrap()
         .map(|row| {
             let row = row.unwrap();
@@ -1754,12 +1797,12 @@ fn an_upsert_returns_a_row_it_leaves_as_it_is_and_skips_one_its_where_refuses() 
         let (db, dir) = open(place);
         let before = footprint(&db, &dir);
         let mut a = db.begin().unwrap();
-        let rows = returned(&mut a, &format!("{UPSERT_SAME} RETURNING id, v"));
+        let rows = returned(&mut a, &format!("{UPSERT_SAME} RETURNING id, v"), &[]);
         assert_eq!(rows, [(1, 10)], "{place:?}");
         // DO UPDATE ... WHERE refuses row 2: not counted, returned nor held
         let refuses = "INSERT INTO t VALUES (2, 20, 2) ON CONFLICT (id) DO UPDATE SET v = 20 \
                        WHERE t.v = 99";
-        let rows = returned(&mut a, &format!("{refuses} RETURNING id, v"));
+        let rows = returned(&mut a, &format!("{refuses} RETURNING id, v"), &[]);
         assert_eq!(rows, [], "{place:?}");
         assert_eq!(a.execute(refuses, ()).unwrap(), 0, "{place:?}");
         assert!(
