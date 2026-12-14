@@ -1051,6 +1051,47 @@ fn a_rollback_lets_its_held_and_written_rows_go_once() {
 }
 
 #[test]
+fn a_commit_refused_at_its_check_lets_its_rows_go_once() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    // A memory database seals no row for the check to meet
+    for place in [Place::Hot, Place::Sealed] {
+        let (db, _dir) = open(place);
+        let mut a = db.begin().unwrap();
+        // Row 1 held, row 3 given the key 9
+        a.execute("UPDATE t SET v = v WHERE id = 1", ()).unwrap();
+        a.execute("UPDATE t SET k = 9 WHERE id = 3", ()).unwrap();
+        // Key 9 committed and sealed meanwhile: the commit's recheck refuses it
+        db.execute("INSERT INTO t VALUES (4, 40, 9)", ()).unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        let named = test_failpoints::claim_batch_rows();
+        let committed = a.commit();
+        assert!(
+            matches!(committed, Err(Error::UniqueConstraint { .. })),
+            "{place:?}: {committed:?}"
+        );
+        let rolled_back = a.rollback();
+        drop(a);
+        assert_eq!(
+            test_failpoints::claim_batch_rows() - named,
+            2,
+            "{place:?}: rows 1 and 3, each once"
+        );
+        assert!(rolled_back.is_err(), "{place:?}: {rolled_back:?}");
+        for id in 1..=3 {
+            assert!(
+                !refused(&db, &format!("UPDATE t SET v = 31 WHERE id = {id}")),
+                "{place:?} {id}"
+            );
+        }
+        assert_eq!(
+            values(&db),
+            [(1, 10), (2, 20), (3, 30), (4, 40)],
+            "{place:?}"
+        );
+    }
+}
+
+#[test]
 fn a_table_rolled_back_in_an_open_transaction_keeps_its_conflicts() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
