@@ -3934,7 +3934,7 @@ impl SegmentedTable {
             && let Some(pk_idx) = schema.pk_column_index()
             && let Some(pk_value) = row.get(pk_idx)
             && !pk_value.is_null()
-            && let Some(row_id) = segment_mgr.check_value_exists_with_snapshot(
+            && let Some(row_id) = segment_mgr.check_value_seen_with_snapshot(
                 snapshot,
                 loads,
                 pk_idx,

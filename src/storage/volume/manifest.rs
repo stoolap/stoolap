@@ -2770,9 +2770,21 @@ impl SegmentManager {
 
     /// Check if a value exists using a pre-captured snapshot (no lock
     /// acquisition); a cold volume is read through the owner the snapshot
-    /// captured and kept in `loads`. With `sees`, a row whose tombstone's
-    /// commit it does not see is still found
+    /// captured and kept in `loads`
     pub fn check_value_exists_with_snapshot(
+        &self,
+        snapshot: &ColdSnapshot,
+        loads: &ColdLoads,
+        col_idx: usize,
+        value: &crate::core::Value,
+    ) -> crate::core::Result<Option<i64>> {
+        self.check_value_seen_with_snapshot(snapshot, loads, col_idx, value, None)
+    }
+
+    /// `check_value_exists_with_snapshot` that, with `sees`, also finds a
+    /// row the reader sees whose tombstone's commit it does not see: one in
+    /// a volume whose publishing commit it sees
+    pub(crate) fn check_value_seen_with_snapshot(
         &self,
         snapshot: &ColdSnapshot,
         loads: &ColdLoads,
@@ -2866,9 +2878,12 @@ impl SegmentManager {
         stmt: Option<&dyn CapturedVolumes>,
     ) -> crate::core::Result<Option<i64>> {
         let mut seen = KeySet::default();
-        let live = |rid: &i64| {
-            ts.get(rid)
-                .is_none_or(|&seq| sees.is_some_and(|sees| !sees(seq)))
+        let live = |rid: &i64, cold: &ColdSegment| {
+            ts.get(rid).is_none_or(|&seq| {
+                sees.is_some_and(|sees| {
+                    !sees(seq) && cold.born.is_none_or(|born| sees(born as u64))
+                })
+            })
         };
 
         for &seg_id in seg_ids {
@@ -2941,7 +2956,7 @@ impl SegmentManager {
                         if cold.is_dead(global) || !seen.insert(rid) {
                             continue;
                         }
-                        if !col.is_null(i) && col.get_i64(i) == target && live(&rid) {
+                        if !col.is_null(i) && col.get_i64(i) == target && live(&rid, cold) {
                             if seg_ids.len() > 1
                                 && let Some(current_val) =
                                     self.get_authoritative_value(seg_ids, segs, rid, col_idx, stmt)?

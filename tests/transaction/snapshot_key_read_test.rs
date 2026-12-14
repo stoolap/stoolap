@@ -527,3 +527,102 @@ fn an_older_snapshot_inserting_a_volume_key_conflicts_after_collection() {
     let end = ended(&mut old, "INSERT INTO t VALUES (1, 0, 9)");
     assert_eq!(end, "write_conflict");
 }
+
+/// A snapshot begun while a delete's commit is in flight, with a later
+/// commit complete, still sees the row after the delete completes: the cut
+/// leaves out the delete's sequence though it is below the cut's own
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_snapshot_begun_while_a_delete_commits_inserts_its_key_as_a_seen_row() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    const WATCHDOG: Duration = Duration::from_secs(15);
+
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        let (published_tx, published_rx) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel::<()>();
+        let writer = db.clone();
+        let commit = std::thread::spawn(move || {
+            let mut tx = writer.begin().unwrap();
+            tx.execute("DELETE FROM t WHERE id = 1", ()).unwrap();
+            stoolap::test_failpoints::before_commit_visible(move || {
+                published_tx.send(()).unwrap();
+                finish_rx.recv_timeout(WATCHDOG).unwrap();
+            });
+            tx.commit().unwrap();
+        });
+        published_rx.recv_timeout(WATCHDOG).unwrap();
+        db.execute("INSERT INTO t VALUES (3, 30, 3)", ()).unwrap();
+        let mut old = db
+            .begin_with_isolation(IsolationLevel::SnapshotIsolation)
+            .unwrap();
+        let _: i64 = old.query_one("SELECT v FROM t WHERE id = 2", ()).unwrap();
+        finish.send(()).unwrap();
+        commit.join().unwrap();
+        let seen: i64 = old.query_one("SELECT v FROM t WHERE id = 1", ()).unwrap();
+        assert_eq!(seen, 10, "{place:?}: the snapshot sees the row");
+        let end = ended(&mut old, "INSERT INTO t VALUES (1, 0, 9)");
+        let want = match place {
+            Place::Sealed => "write_conflict",
+            _ => "1, write_conflict at commit",
+        };
+        assert_eq!(end, want, "{place:?}");
+    }
+}
+
+/// An older snapshot's UPDATE of a parent key whose ON UPDATE CASCADE moves
+/// a child's primary key to one a row deleted since held ends as the
+/// child's INSERT of that key, and its conflict leaves parent and child as
+/// they were
+#[test]
+fn an_older_snapshot_moving_a_child_key_by_its_parent_ends_as_an_insert() {
+    for place in PLACES {
+        let (db, _dir) = open_with(
+            place,
+            &[
+                "CREATE TABLE p (id INTEGER PRIMARY KEY, code INTEGER UNIQUE)",
+                "INSERT INTO p VALUES (1, 1), (2, 2)",
+                "CREATE TABLE c (id INTEGER PRIMARY KEY REFERENCES p (code) ON UPDATE CASCADE)",
+                "INSERT INTO c VALUES (1), (2)",
+            ],
+        );
+        let mut old = after_a_commit(
+            &db,
+            IsolationLevel::SnapshotIsolation,
+            "DELETE FROM c WHERE id = 1; UPDATE p SET code = 5 WHERE id = 1",
+        );
+        let end = ended(&mut old, "UPDATE p SET code = 1 WHERE id = 2");
+        let want = match place {
+            Place::Sealed => "write_conflict",
+            _ => "1, write_conflict at commit",
+        };
+        assert_eq!(end, want, "{place:?}");
+        if place == Place::Sealed {
+            // The statement is undone and the transaction reads as before it
+            let code: i64 = old
+                .query_one("SELECT code FROM p WHERE id = 2", ())
+                .unwrap();
+            let child: i64 = old
+                .query_one("SELECT COUNT(*) FROM c WHERE id = 2", ())
+                .unwrap();
+            assert_eq!((code, child), (2, 1), "{place:?}, in the transaction");
+        }
+        let _ = old.rollback();
+        let parent: Vec<(i64, i64)> = db
+            .query("SELECT id, code FROM p ORDER BY id", ())
+            .unwrap()
+            .map(|row| {
+                let row = row.unwrap();
+                (row.get(0).unwrap(), row.get(1).unwrap())
+            })
+            .collect();
+        let child: Vec<i64> = db
+            .query("SELECT id FROM c ORDER BY id", ())
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert_eq!(parent, [(1, 5), (2, 2)], "{place:?}");
+        assert_eq!(child, [2], "{place:?}");
+    }
+}

@@ -227,6 +227,53 @@ fn a_compaction_while_the_commit_is_in_flight_leaves_the_volume_hidden() {
     );
 }
 
+/// An older snapshot inserting the key of a volume row deleted since
+/// conflicts only when it saw the row: a row of a volume born after it was
+/// never its, so the key is free as for a hot row inserted and deleted since
+#[test]
+fn an_older_snapshot_inserts_the_key_of_a_born_row_deleted_since() {
+    let db = Database::open("memory://born_volume_insert_deleted").unwrap();
+    setup(&db);
+    let old = || {
+        let mut old = db
+            .begin_with_isolation(stoolap::core::IsolationLevel::SnapshotIsolation)
+            .unwrap();
+        let _: i64 = old.query_one("SELECT COUNT(*) FROM t", ()).unwrap();
+        old
+    };
+    let (mut saw, mut unseen) = (old(), old());
+    let stage = db
+        .engine()
+        .stage_born_volume_for_test("t", &born_rows())
+        .unwrap();
+    db.engine().complete_born_volume_for_test(stage);
+    db.execute("DELETE FROM t WHERE id IN (2, 101)", ())
+        .unwrap();
+    let end = saw
+        .execute("INSERT INTO t VALUES (2, 2, 0)", ())
+        .and_then(|_| saw.commit());
+    assert!(
+        matches!(end, Err(stoolap::Error::WriteConflict { .. })),
+        "a row the snapshot saw: {end:?}"
+    );
+    let inserted = unseen.execute("INSERT INTO t VALUES (101, 7, 0)", ());
+    assert_eq!(
+        inserted.unwrap(),
+        1,
+        "a row of a volume born after the snapshot"
+    );
+    unseen.commit().unwrap();
+    assert_eq!(
+        answer(&db, "SELECT id, v FROM t WHERE id > 100 ORDER BY id"),
+        vec![
+            "Some(Integer(101)),Some(Integer(0))",
+            "Some(Integer(102)),Some(Integer(1020))",
+            "Some(Integer(103)),Some(Integer(1030))",
+            "Some(Integer(104)),Some(Integer(1040))"
+        ]
+    );
+}
+
 #[test]
 fn a_snapshot_begun_while_the_commit_is_in_flight_reads_none_of_the_volume() {
     let db = Database::open("memory://born_volume_snapshot_in_flight").unwrap();
