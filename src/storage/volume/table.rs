@@ -8668,10 +8668,6 @@ impl Table for SegmentedTable {
     // =========================================================================
 
     fn close(&mut self) -> Result<()> {
-        // A closed transaction's finish owns its stores
-        let Ok(_admitted) = TxnGate::admit_for(&self.gate) else {
-            return Ok(());
-        };
         self.hot.close()
     }
 
@@ -8681,13 +8677,9 @@ impl Table for SegmentedTable {
     }
 
     fn rollback(&mut self) {
-        let Ok(_admitted) = TxnGate::admit_for(&self.gate) else {
-            return;
-        };
+        // The transaction's end drops the pending tombstones, as the hot
+        // store's rows and claims
         self.hot.rollback();
-        let txn_id = self.txn_id();
-        self.segment_mgr.rollback_pending_tombstones(txn_id);
-        self.segment_mgr.clear_txn_seal_generation(txn_id);
     }
 
     fn rollback_to_timestamp_with_pending(&self, timestamp: i64, retained: &[i64]) {

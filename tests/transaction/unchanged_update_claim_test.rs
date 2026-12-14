@@ -1064,48 +1064,77 @@ fn a_table_rolled_back_in_an_open_transaction_keeps_its_conflicts() {
         // A column with no index, and one with a unique index
         for (column, at) in [(1, "v"), (2, "k")] {
             for closed in [false, true] {
-                let (db, _dir) = open(place);
-                let mut txn = db.engine().begin_transaction().unwrap();
-                let mut table = txn.get_table("t").unwrap();
-                let mut set = |row_id: i64, mut row: Row| {
-                    row.set(column, Value::Integer(10 + row_id)).unwrap();
-                    Ok((row, true))
-                };
-                table.update_by_row_ids(&[1], &mut set).unwrap();
-                match closed {
-                    true => table.close().unwrap(),
-                    false => table.rollback(),
+                // What the transaction does to the row after the rollback:
+                // nothing, leave it as it is, change it, delete it
+                for then in ["none", "same", "changed", "deleted"] {
+                    let case = format!("{place:?} {at} closed {closed} then {then}");
+                    let (db, _dir) = open(place);
+                    let mut txn = db.engine().begin_transaction().unwrap();
+                    let mut table = txn.get_table("t").unwrap();
+                    let mut set = |row_id: i64, mut row: Row| {
+                        row.set(column, Value::Integer(10 + row_id)).unwrap();
+                        Ok((row, true))
+                    };
+                    table.update_by_row_ids(&[1], &mut set).unwrap();
+                    let batches = test_failpoints::claim_batch_releases();
+                    match closed {
+                        true => table.close().unwrap(),
+                        false => table.rollback(),
+                    }
+                    drop(table);
+                    // Its claims stay to the transaction's end
+                    assert_eq!(test_failpoints::claim_batch_releases(), batches, "{case}");
+                    let mut table = txn.get_table("t").unwrap();
+                    match then {
+                        "same" => {
+                            let held =
+                                table.update_holding_by_row_ids(&[1], &mut same, Deadline::NONE);
+                            assert!(matches!(held, Ok(1)), "{case}: {held:?}");
+                        }
+                        "changed" => {
+                            let mut change = |_: i64, mut row: Row| {
+                                row.set(column, Value::Integer(41)).unwrap();
+                                Ok((row, true))
+                            };
+                            table.update_by_row_ids(&[1], &mut change).unwrap();
+                        }
+                        "deleted" => assert_eq!(table.delete_by_row_ids(&[1]).unwrap(), 1),
+                        _ => {}
+                    }
+                    // A row first written after the rollback
+                    table.update_by_row_ids(&[2], &mut set).unwrap();
+                    drop(table);
+                    // The transaction still holds both rows
+                    for id in [1, 2] {
+                        assert!(
+                            refused(&db, &format!("UPDATE t SET {at} = 22 WHERE id = {id}")),
+                            "{case} {id}"
+                        );
+                    }
+                    txn.commit().unwrap();
+                    // And lets them go at its end
+                    for id in [1, 3] {
+                        assert!(
+                            !refused(&db, &format!("UPDATE t SET {at} = {at} WHERE id = {id}")),
+                            "{case} {id}"
+                        );
+                    }
+                    let found = |value: i64| -> Vec<i64> {
+                        db.query(&format!("SELECT id FROM t WHERE {at} = {value}"), ())
+                            .unwrap()
+                            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+                            .collect()
+                    };
+                    let (eleven, forty_one) = match then {
+                        "changed" => (vec![], vec![1]),
+                        "deleted" => (vec![], vec![]),
+                        _ => (vec![1], vec![]),
+                    };
+                    assert_eq!(found(11), eleven, "{case}");
+                    assert_eq!(found(41), forty_one, "{case}");
+                    assert_eq!(found(12), [2], "{case}");
+                    assert_eq!(found(22), Vec::<i64>::new(), "{case}");
                 }
-                drop(table);
-                // The claim is let go; the row's write still stands
-                db.execute(&format!("UPDATE t SET {at} = 22 WHERE id = 1"), ())
-                    .unwrap();
-                // A row written after the rollback is claimed, and let go
-                // when the transaction ends
-                let mut table = txn.get_table("t").unwrap();
-                table.update_by_row_ids(&[2], &mut set).unwrap();
-                drop(table);
-                let committed = txn.commit();
-                let case = format!("{place:?} {at} closed {closed}: {committed:?}");
-                assert!(
-                    matches!(committed, Err(Error::WriteConflict { .. })),
-                    "{case}"
-                );
-                assert!(
-                    !refused(&db, &format!("UPDATE t SET {at} = 32 WHERE id = 2")),
-                    "{case}"
-                );
-                let found: Vec<i64> = db
-                    .query(&format!("SELECT id FROM t WHERE {at} = 22"), ())
-                    .unwrap()
-                    .map(|row| row.unwrap().get::<i64>(0).unwrap())
-                    .collect();
-                assert_eq!(found, [1], "{case}");
-                let found = db
-                    .query(&format!("SELECT id FROM t WHERE {at} = 11"), ())
-                    .unwrap()
-                    .count();
-                assert_eq!(found, 0, "{case}");
             }
         }
     }

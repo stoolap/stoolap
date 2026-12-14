@@ -1039,9 +1039,10 @@ pub trait Table: Send + Sync + AsTable {
     /// to an earlier savepoint, drops them.
     fn commit(&mut self) -> Result<()>;
 
-    /// Rolls back any pending changes in this table's transaction
+    /// Leaves the table's pending changes with its transaction
     ///
-    /// This discards any local changes that have not been committed.
+    /// The transaction's rollback drops them and lets the rows it claimed
+    /// go; until it ends, other transactions still conflict on those rows.
     fn rollback(&mut self);
 
     /// Rolls back changes to a specific timestamp (for savepoint support)

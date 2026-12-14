@@ -9228,10 +9228,6 @@ pub struct TransactionVersionStore {
     /// Write set for conflict detection
     /// Lazily allocated on first write to avoid allocation overhead for read-only queries
     write_set: Option<I64Map<WriteSetEntry>>,
-    /// `release_all_claims` let the write set's claims go and no row joined
-    /// it since: the set stays for the conflict check of a transaction a
-    /// table rollback left open, and the transaction's end names none again
-    write_set_let_go: AtomicBool,
     /// Committed rows an UPDATE matched and left as they are, claimed and
     /// not written. Held until the commit is visible or the transaction
     /// ends, when the claims go with the map, and left out of the commit's
@@ -9575,7 +9571,6 @@ impl TransactionVersionStore {
             parent_store,
             txn_id,
             write_set: None,
-            write_set_let_go: AtomicBool::new(false),
             held: Mutex::new(None),
             index_undo: Mutex::new(SmallVec::new()),
             removals: Mutex::new(None),
@@ -10127,7 +10122,6 @@ impl TransactionVersionStore {
     /// Uses pooled maps when available to reduce allocation overhead.
     #[inline]
     fn ensure_write_set(&mut self) -> &mut I64Map<WriteSetEntry> {
-        *self.write_set_let_go.get_mut() = false;
         self.write_set.get_or_insert_with(get_write_set_map)
     }
 
@@ -12156,11 +12150,8 @@ impl TransactionVersionStore {
 
     /// Release all row claims held by this transaction
     pub(crate) fn release_all_claims(&self) {
-        // A commit drained the set as it let its claims go; a rollback of
-        // the table let them go already
-        let Some(write_set) = (self.write_set.as_ref())
-            .filter(|set| !set.is_empty() && !self.write_set_let_go.load(Ordering::Relaxed))
-        else {
+        // A commit drained the set as it let its claims go
+        let Some(write_set) = self.write_set.as_ref().filter(|set| !set.is_empty()) else {
             return self.release_held_claims();
         };
         let held = self.held.lock().take().filter(|held| !held.is_empty());
@@ -12184,7 +12175,6 @@ impl TransactionVersionStore {
         row_ids.sort_unstable();
         self.parent_store
             .release_row_claims_batch(&row_ids, self.txn_id);
-        self.write_set_let_go.store(true, Ordering::Relaxed);
     }
 }
 

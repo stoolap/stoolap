@@ -4916,14 +4916,7 @@ impl Table for MVCCTable {
     }
 
     fn close(&mut self) -> Result<()> {
-        // A closed transaction's finish owns its stores
-        let Ok(_admitted) = TxnGate::admit_for(&self.gate) else {
-            return Ok(());
-        };
-        // Rollback any uncommitted changes
-        if let Some(store) = &self.txn_versions {
-            store.write_store().rollback();
-        }
+        // The transaction's end lets its rows and their claims go
         Ok(())
     }
 
@@ -4932,12 +4925,8 @@ impl Table for MVCCTable {
     }
 
     fn rollback(&mut self) {
-        let Ok(_admitted) = TxnGate::admit_for(&self.gate) else {
-            return;
-        };
-        if let Some(store) = &self.txn_versions {
-            store.write_store().rollback();
-        }
+        // The transaction's end lets its rows and their claims go: a
+        // transaction left open keeps every row it wrote or held claimed
     }
 
     fn rollback_to_timestamp_with_pending(&self, timestamp: i64, pending: &[i64]) {
