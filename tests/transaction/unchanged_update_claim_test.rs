@@ -1944,3 +1944,38 @@ fn an_upsert_whose_row_gave_up_its_key_holds_nothing() {
         a.rollback().unwrap();
     }
 }
+
+#[test]
+fn an_upsert_writing_a_value_stored_otherwise_writes_it() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    // -0.0 equals 0.0, yet its sign is stored; y stays as it is
+    let upserts = [
+        "INSERT INTO f VALUES (1, 5, -0.0) ON CONFLICT (id) DO UPDATE SET x = EXCLUDED.x",
+        "INSERT INTO f VALUES (1, 5, -0.0) ON CONFLICT (id) DO UPDATE SET y = EXCLUDED.y, x = EXCLUDED.x",
+        "INSERT INTO f VALUES (1, 5, -0.0) ON CONFLICT (id) DO UPDATE SET x = EXCLUDED.x, y = EXCLUDED.y",
+        "INSERT INTO f VALUES (1, 5, -0.0) ON DUPLICATE KEY UPDATE x = -0.0",
+    ];
+    for place in PLACES {
+        for sql in upserts {
+            let (db, _dir) = open(place);
+            db.execute(
+                "CREATE TABLE f (id INTEGER PRIMARY KEY, y INTEGER, x FLOAT)",
+                (),
+            )
+            .unwrap();
+            db.execute("INSERT INTO f VALUES (1, 5, 0.0)", ()).unwrap();
+            if matches!(place, Place::Sealed) {
+                db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+            }
+            let mut a = db.begin().unwrap();
+            assert_eq!(a.execute(sql, ()).unwrap(), 1, "{place:?} {sql}");
+            a.commit().unwrap();
+            let y: i64 = db.query_one("SELECT y FROM f WHERE id = 1", ()).unwrap();
+            let x: f64 = db.query_one("SELECT x FROM f WHERE id = 1", ()).unwrap();
+            assert!(
+                y == 5 && x == 0.0 && x.is_sign_negative(),
+                "{place:?} {sql}: {y} {x}"
+            );
+        }
+    }
+}

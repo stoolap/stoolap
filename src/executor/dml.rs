@@ -4020,7 +4020,11 @@ impl Executor {
             let mut stored_same = true;
             for (idx, new_value) in updates_to_apply {
                 let old = row.get(idx);
-                stored_same &= old.is_some_and(|old| old.stored_identical(&new_value));
+                // A value stored as it is is also equal: nothing to record or set
+                if stored_same && old.is_some_and(|old| old.stored_identical(&new_value)) {
+                    continue;
+                }
+                stored_same = false;
                 if let Some(old) = old.filter(|old| **old != new_value) {
                     if !old.is_null() && fks_by_ref_col.contains_key(&idx) {
                         ref_changes.push((idx, old.clone(), new_value.clone()));
