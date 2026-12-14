@@ -3422,7 +3422,7 @@ impl MVCCTable {
                 if txn_versions.hold_claim(row_id, false)? {
                     taken.push(row_id);
                 }
-                let head = self.version_store.newest_change_of(row_id);
+                let head = self.version_store.newest_change_of(row_id, deadline)?;
                 if head != Some(read.txn_id) {
                     return Err(self.version_store.held_read_changed(row_id, head));
                 }

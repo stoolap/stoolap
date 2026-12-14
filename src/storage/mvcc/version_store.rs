@@ -377,9 +377,9 @@ struct HeldClaim {
     order: i64,
     /// A volume holds the row
     sealed: bool,
-    /// Another hold of the transaction met this one, so a statement that
-    /// fails does not let it go
-    shared: bool,
+    /// The holds taken on the row and not given back by a failed
+    /// statement; the claim goes when the last is given back
+    holds: u32,
 }
 
 // ============================================================================
@@ -8720,15 +8720,20 @@ impl VersionStore {
     }
 
     /// The transaction of the newest change to `row_id`'s head, its write
-    /// or its delete; None when the hot store holds no version of it
-    pub(crate) fn newest_change_of(&self, row_id: i64) -> Option<i64> {
+    /// or its delete, read waiting for no longer than `deadline`; None when
+    /// the hot store holds no version of it
+    pub(crate) fn newest_change_of(
+        &self,
+        row_id: i64,
+        deadline: Deadline,
+    ) -> Result<Option<i64>, Error> {
         if self.closed.load(Ordering::Acquire) {
-            return None;
+            return Ok(None);
         }
-        let versions = self.versions.read();
-        versions
+        let versions = read_for_delete(&self.versions, deadline)?;
+        Ok(versions
             .get(row_id)
-            .map(|entry| newest_change(&entry.version))
+            .map(|entry| newest_change(&entry.version)))
     }
 
     /// A held row's refusal: its newest change, `head`'s, is not the
@@ -10802,9 +10807,9 @@ impl TransactionVersionStore {
     /// Holds the claim on committed `row_id`, which an UPDATE matched and
     /// left as it is, until the commit is visible or the transaction ends;
     /// `sealed` when a volume holds it. A row of the transaction's own is
-    /// its already. True when the hold is new, also on a row the write set
-    /// claimed; a row held before keeps the write order of its first claim,
-    /// and a failed statement no longer lets it go
+    /// its already. True when a hold was taken, for the statement to give
+    /// back with `release_held` if it fails; a row held before keeps the
+    /// write order of its first claim
     pub fn hold_claim(&mut self, row_id: i64, sealed: bool) -> Result<bool, Error> {
         if self.local_rows().contains(row_id) {
             return Ok(false);
@@ -10812,8 +10817,8 @@ impl TransactionVersionStore {
         let claimed = (self.write_set.as_ref()).is_some_and(|ws| ws.contains_key(row_id));
         let held = self.held.get_mut().get_or_insert_with(I64Map::new);
         if let Some(hold) = held.get_mut(row_id) {
-            hold.shared = true;
-            return Ok(false);
+            hold.holds += 1;
+            return Ok(true);
         }
         if !claimed {
             self.parent_store.try_claim_row(row_id, self.txn_id)?;
@@ -10821,20 +10826,24 @@ impl TransactionVersionStore {
         let hold = HeldClaim {
             order: next_write_order(),
             sealed,
-            shared: false,
+            holds: 1,
         };
         held.insert(row_id, hold);
         Ok(true)
     }
 
-    /// Lets go of a hold `hold_claim` took new, for a statement that
-    /// failed, while no other hold of the transaction met it; the claim
-    /// stays while the transaction wrote the row or its write set has it
+    /// Gives back a hold `hold_claim` took, for a statement that failed;
+    /// the last one given back lets the claim go, unless the transaction
+    /// wrote the row or its write set has it
     pub fn release_held(&mut self, row_id: i64) {
         let Some(held) = self.held.get_mut() else {
             return;
         };
-        if held.get(row_id).is_none_or(|hold| hold.shared) {
+        let Some(hold) = held.get_mut(row_id) else {
+            return;
+        };
+        hold.holds -= 1;
+        if hold.holds > 0 {
             return;
         }
         held.remove(row_id);
@@ -12115,15 +12124,21 @@ impl TransactionVersionStore {
 
     /// Lets go of a claim `track_external_claim` recorded, with its write set
     /// entry, while no other claim of the transaction met it and no local
-    /// version of the row was written
+    /// version of the row was written; a row an UPDATE holds keeps its
+    /// claim, which its hold lets go
     pub fn release_external_claim(&mut self, row_id: i64) {
-        let written = self.local_rows().contains(row_id) || self.holds(row_id);
+        if self.local_rows().contains(row_id) {
+            return;
+        }
+        let held = self.holds(row_id);
         let Some(write_set) = self.write_set.as_mut() else {
             return;
         };
-        if !written && write_set.get(row_id).is_some_and(|e| !e.shared) {
+        if write_set.get(row_id).is_some_and(|e| !e.shared) {
             write_set.remove(row_id);
-            self.parent_store.release_row_claim(row_id, self.txn_id);
+            if !held {
+                self.parent_store.release_row_claim(row_id, self.txn_id);
+            }
         }
     }
 

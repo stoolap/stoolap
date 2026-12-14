@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 use stoolap::core::{IsolationLevel, Row, Value};
 use stoolap::executor::{Deadline, DeadlineSite};
-use stoolap::storage::traits::{Engine, SetRow};
+use stoolap::storage::traits::{Engine, SetRow, Table};
 use stoolap::test_failpoints;
 use stoolap::{ApiTransaction as Transaction, Database, Error};
 
@@ -730,41 +730,106 @@ fn a_hold_another_handle_relies_on_survives_a_refused_update() {
 fn a_hold_refused_beside_a_claim_for_a_change_leaves_nothing_once_both_fail() {
     use std::sync::mpsc;
     let _guard = test_failpoints::FailpointGuard::new();
-    let (db, _dir) = open(Place::Sealed);
-    // Another transaction holds row 2, uncommitted
-    let mut holder = db.begin().unwrap();
-    holder
-        .execute("UPDATE t SET v = 21 WHERE id = 2", ())
-        .unwrap();
-    let mut txn = db.engine().begin_transaction().unwrap();
-    let mut changer = txn.get_table("t").unwrap();
-    let mut keeper = txn.get_table("t").unwrap();
-    let (start, started) = mpsc::channel::<()>();
-    let (held, has_held) = mpsc::channel::<()>();
-    let (changed, kept) = std::thread::scope(|scope| {
-        let hold = scope.spawn(move || {
-            started.recv().unwrap();
-            // Holds row 1, which the changer's claim already has, then
-            // row 2 refuses it
-            let kept = keeper.update_holding_by_row_ids(&[1, 2], &mut same, Deadline::NONE);
-            held.send(()).unwrap();
-            kept
+    for change_first in [true, false] {
+        let (db, _dir) = open(Place::Sealed);
+        // Another transaction holds row 2, uncommitted
+        let mut holder = db.begin().unwrap();
+        holder
+            .execute("UPDATE t SET v = 21 WHERE id = 2", ())
+            .unwrap();
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut first = txn.get_table("t").unwrap();
+        let mut second = txn.get_table("t").unwrap();
+        let (start, started) = mpsc::channel::<()>();
+        let (took, has_taken) = mpsc::channel::<()>();
+        // The first takes row 1, the second takes it too, and row 2
+        // refuses both, the second first
+        let (by_first, by_second) = std::thread::scope(|scope| {
+            let then = scope.spawn(move || {
+                started.recv().unwrap();
+                let by_second = take_rows_one_and_two(second.as_mut(), !change_first);
+                took.send(()).unwrap();
+                by_second
+            });
+            test_failpoints::after_cold_claim_taken(move || {
+                start.send(()).unwrap();
+                has_taken.recv().unwrap();
+            });
+            let by_first = take_rows_one_and_two(first.as_mut(), change_first);
+            (by_first, then.join().unwrap())
         });
-        // The changer claims row 1 first, then row 2 refuses it
-        test_failpoints::after_cold_claim_taken(move || {
-            start.send(()).unwrap();
-            has_held.recv().unwrap();
+        let taken = refused(&db, "UPDATE t SET v = 12 WHERE id = 1");
+        drop(first);
+        txn.rollback().unwrap();
+        holder.rollback().unwrap();
+        assert!(by_first.is_err(), "row 2 is held: {by_first:?}");
+        assert!(by_second.is_err(), "row 2 is held: {by_second:?}");
+        assert!(
+            !taken,
+            "change first {change_first}: no statement of the transaction holds row 1"
+        );
+    }
+}
+
+/// Rows 1 and 2 changed, or left as they are
+fn take_rows_one_and_two(table: &mut dyn Table, change: bool) -> stoolap::Result<()> {
+    match change {
+        true => (table.update_by_row_ids(&[1, 2], &mut |_, row| Ok((row, true)))).map(drop),
+        false => (table.update_holding_by_row_ids(&[1, 2], &mut same, Deadline::NONE)).map(drop),
+    }
+}
+
+#[test]
+fn holds_of_two_handles_that_both_fail_leave_nothing() {
+    use std::sync::mpsc;
+    let _guard = test_failpoints::FailpointGuard::new();
+    for second_fails_first in [true, false] {
+        let (db, _dir) = open(Place::Sealed);
+        // Another transaction holds row 2, uncommitted
+        let mut holder = db.begin().unwrap();
+        holder
+            .execute("UPDATE t SET v = 21 WHERE id = 2", ())
+            .unwrap();
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut first = txn.get_table("t").unwrap();
+        let mut second = txn.get_table("t").unwrap();
+        let (start, started) = mpsc::channel::<()>();
+        let (took, has_taken) = mpsc::channel::<()>();
+        let (go, may_go) = mpsc::channel::<()>();
+        // Both hold row 1, then row 2 refuses both, in either order
+        let (by_first, by_second) = std::thread::scope(|scope| {
+            let then = scope.spawn(move || {
+                started.recv().unwrap();
+                if !second_fails_first {
+                    test_failpoints::after_cold_claim_taken(move || {
+                        took.send(()).unwrap();
+                        may_go.recv().unwrap();
+                    });
+                    return take_rows_one_and_two(second.as_mut(), false);
+                }
+                let by_second = take_rows_one_and_two(second.as_mut(), false);
+                took.send(()).unwrap();
+                by_second
+            });
+            test_failpoints::after_cold_claim_taken(move || {
+                start.send(()).unwrap();
+                has_taken.recv().unwrap();
+            });
+            let by_first = take_rows_one_and_two(first.as_mut(), false);
+            go.send(()).ok();
+            (by_first, then.join().unwrap())
         });
-        let changed = changer.update_by_row_ids(&[1, 2], &mut |_, row| Ok((row, true)));
-        (changed, hold.join().unwrap())
-    });
-    let taken = refused(&db, "UPDATE t SET v = 12 WHERE id = 1");
-    drop(changer);
-    txn.rollback().unwrap();
-    holder.rollback().unwrap();
-    assert!(changed.is_err(), "row 2 is held: {changed:?}");
-    assert!(kept.is_err(), "row 2 is held: {kept:?}");
-    assert!(!taken, "no statement of the transaction holds row 1");
+        let taken = refused(&db, "UPDATE t SET v = 12 WHERE id = 1");
+        drop(first);
+        txn.rollback().unwrap();
+        holder.rollback().unwrap();
+        assert!(by_first.is_err(), "row 2 is held: {by_first:?}");
+        assert!(by_second.is_err(), "row 2 is held: {by_second:?}");
+        assert!(
+            !taken,
+            "second fails first {second_fails_first}: no statement holds row 1"
+        );
+    }
 }
 
 #[test]
@@ -871,25 +936,27 @@ fn a_hold_stopped_at_its_deadline_lets_its_rows_go() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
         let (db, _dir) = open(place);
-        db.execute("PRAGMA query_timeout = 3600000", ()).unwrap();
-        // The deadline passes once the rows are read and set, at the holds
-        let stop = || test_failpoints::pass_deadline_at_here(DeadlineSite::StorageUpdate);
+        // The deadline passes at the second row's hold, once the first
+        // row's claim is taken
+        let stop = || test_failpoints::pass_deadline_after_here(DeadlineSite::StorageUpdate, 1);
         match place {
             Place::Memory | Place::Hot => test_failpoints::before_same_rows_held(stop),
             Place::Sealed => test_failpoints::after_cold_round_prepared(stop),
         }
-        db.execute("BEGIN", ()).unwrap();
-        let held = db.execute("UPDATE t SET v = v WHERE id > 0", ());
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut table = txn.get_table("t").unwrap();
+        let deadline = test_failpoints::an_hour_away();
+        let held = table.update_holding_by_row_ids(&[1, 2, 3], &mut same, deadline);
         test_failpoints::keep_deadlines();
+        // Asked with the transaction open: no rollback let the rows go
+        let taken = refused(&db, "UPDATE t SET v = 12 WHERE id = 1");
+        drop(table);
+        txn.rollback().unwrap();
         assert!(
             matches!(held, Err(Error::QueryCancelled)),
             "{place:?}: {held:?}"
         );
-        assert!(
-            !refused(&db, "UPDATE t SET v = 12 WHERE id = 1"),
-            "{place:?}: the stopped statement kept a hold"
-        );
-        db.execute("ROLLBACK", ()).unwrap();
+        assert!(!taken, "{place:?}: the stopped statement kept a hold");
     }
 }
 

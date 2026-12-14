@@ -5323,6 +5323,11 @@ pub fn pass_deadline_after_here(site: crate::executor::DeadlineSite, charges: us
     DEADLINE_HERE.with(|here| here.set(Some(DeadlineHere::After(site, charges))));
 }
 
+/// A deadline an hour away, for a storage call a test passes it to
+pub fn an_hour_away() -> crate::executor::Deadline {
+    crate::executor::Deadline::after_ms(3_600_000)
+}
+
 /// Every statement with a deadline finds it passed at its next charge at
 /// `site` alone, until [`keep_deadlines`]
 pub fn pass_deadline_at(site: crate::executor::DeadlineSite) {
