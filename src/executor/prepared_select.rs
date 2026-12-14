@@ -12015,11 +12015,14 @@ impl Executor {
         offset: usize,
     ) -> Result<(Box<dyn crate::storage::traits::QueryResult>, LayoutToken)> {
         let whole = extra.is_none() && limit.is_none() && offset == 0;
-        let semantic = conditions
-            .filter(|_| whole && run.failed_slots.is_none() && Self::reads_cacheable_rows(ctx))
-            .and_then(|conditions| where_.semantic_where(conditions, alias, ctx.literal_params()))
-            .filter(|_| !ctx.has_cte_by_lower(name));
-        let Some((predicate, has_parameters)) = semantic else {
+        let mut semantic = None;
+        let cached = conditions.is_some_and(|conditions| {
+            Self::semantic_source(ctx, name, None, whole && run.failed_slots.is_none(), || {
+                semantic = where_.semantic_where(conditions, alias, ctx.literal_params());
+                semantic.is_some()
+            })
+        });
+        let Some((predicate, has_parameters)) = semantic.filter(|_| cached) else {
             return self.join_side_scan(
                 held,
                 run,

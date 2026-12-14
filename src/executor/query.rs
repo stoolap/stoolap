@@ -2161,7 +2161,16 @@ impl Executor {
         let semantic_stamp = match (in_family, stmt.table_expr.as_deref()) {
             (true, Some(Expression::TableSource(source)))
                 if !self.active_transaction.is_open()
-                    && Self::semantic_writable(stmt, ctx, &classification, source) =>
+                    && Self::semantic_source(
+                        ctx,
+                        &source.name.value_lower,
+                        source.as_of.as_ref(),
+                        classification.is_select_star,
+                        || {
+                            stmt.where_clause.is_some()
+                                && classification.semantic_cacheable(ctx.literal_params())
+                        },
+                    ) =>
             {
                 self.semantic_write_stamp(&source.name.value_lower, ctx)
                     .map(|stamp| (source, stamp))
@@ -3408,14 +3417,20 @@ impl Executor {
         classification: &QueryClassification,
     ) -> Result<EarlySemantic> {
         let source = match stmt.table_expr.as_deref() {
-            Some(Expression::TableSource(source)) if source.as_of.is_none() => source,
+            Some(Expression::TableSource(source)) => source,
             _ => return Ok(EarlySemantic::NotTried),
         };
         let Some(where_expr) = stmt.where_clause.as_deref() else {
             return Ok(EarlySemantic::NotTried);
         };
-        if !classification.semantic_cacheable(ctx.literal_params())
-            || classification.has_offset
+        let table_name = source.name.value_lower.as_str();
+        if !Self::semantic_source(
+            ctx,
+            table_name,
+            source.as_of.as_ref(),
+            classification.is_select_star,
+            || classification.semantic_cacheable(ctx.literal_params()),
+        ) || classification.has_offset
             || classification.has_cte
             || classification.has_set_operations
             || classification.has_having
@@ -3428,9 +3443,9 @@ impl Executor {
         {
             return Ok(EarlySemantic::NotTried);
         }
-        let table_name = source.name.value_lower.as_str();
-        if ctx.has_cte_by_lower(table_name) || self.engine.get_view_lowercase(table_name)?.is_some()
-        {
+        // The one entry that runs before the name is resolved to a table:
+        // the others reach the cache only by a base table's read
+        if self.engine.get_view_lowercase(table_name)?.is_some() {
             return Ok(EarlySemantic::NotTried);
         }
         ctx.check_deadline()?;
@@ -3470,23 +3485,27 @@ impl Executor {
         }
     }
 
-    /// The cached rows of `SELECT *` over `table_name` filtered by
-    /// `where_expr` under `stamp`, with their output columns; None on a miss
-    /// Whether the semantic cache keeps the answer of `stmt`, a SELECT * read
-    /// from `source` outside an explicit transaction, by reads no older than
-    /// a stamp taken before them, as a cached subquery's are; a CTE of the
-    /// same name is not the table the stamp names
-    pub(crate) fn semantic_writable(
-        stmt: &SelectStatement,
+    /// Whether the semantic cache answers, and keeps, a read of base table
+    /// `table`'s rows: no AS OF point, whole rows asked for (`whole_rows`:
+    /// a statement's SELECT *, or a join side with no condition, LIMIT or
+    /// OFFSET of its own; the join checks the columns its scan reads once
+    /// the table is open), by reads no older than a stamp taken before them, as
+    /// a cached subquery's are, and by a filter the cache's rule takes,
+    /// asked only once the cheaper checks pass; a CTE of the same name is
+    /// not the table the stamp names. Each entry to the cache asks this one
+    /// decision
+    pub(crate) fn semantic_source(
         ctx: &ExecutionContext,
-        classification: &QueryClassification,
-        source: &SimpleTableSource,
+        table: &str,
+        as_of: Option<&AsOfClause>,
+        whole_rows: bool,
+        filter: impl FnOnce() -> bool,
     ) -> bool {
-        Self::reads_cacheable_rows(ctx)
-            && !ctx.has_cte_by_lower(&source.name.value_lower)
-            && source.as_of.is_none()
-            && stmt.where_clause.is_some()
-            && classification.semantic_cacheable(ctx.literal_params())
+        whole_rows
+            && as_of.is_none()
+            && Self::reads_cacheable_rows(ctx)
+            && filter()
+            && !ctx.has_cte_by_lower(table)
     }
 
     /// Whether `table`'s rows may fit a semantic cache entry, so collecting

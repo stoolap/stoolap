@@ -118,6 +118,64 @@ fn a_sealed_side_read_by_need_leaves_no_partial_rows_in_the_cache() {
 }
 
 #[test]
+fn a_join_side_in_a_transaction_reads_its_own_writes_not_the_cache() {
+    let db = Database::open("memory://semantic_join_side_transaction").unwrap();
+    tables(&db);
+    assert_eq!(pairs(&db).len(), 9, "cached before the transaction");
+    assert_eq!(pairs(&db).len(), 9, "answered by the cache");
+    db.execute("BEGIN", ()).unwrap();
+    db.execute("UPDATE o SET qty = 1 WHERE id < 10", ())
+        .unwrap();
+    let stats = db.semantic_cache_stats().unwrap();
+    let before = (stats.hits, stats.misses);
+    let ones = pairs(&db);
+    let stats = db.semantic_cache_stats().unwrap();
+    db.execute("ROLLBACK", ()).unwrap();
+    assert_eq!(
+        ones,
+        (1..10).map(|id| (1, id)).collect::<Vec<_>>(),
+        "the transaction's own rows"
+    );
+    assert_eq!(
+        (stats.hits, stats.misses),
+        before,
+        "the side asked the cache inside a transaction"
+    );
+}
+
+#[test]
+fn a_join_side_narrowed_by_the_outer_keys_is_not_kept_as_the_filter_answer() {
+    let db = Database::open("memory://semantic_join_side_narrowed").unwrap();
+    for sql in [
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER)",
+        "CREATE TABLE o (id INTEGER PRIMARY KEY, qty INTEGER, v INTEGER)",
+        "INSERT INTO p SELECT value, value FROM generate_series(1, 5)",
+        // Large enough for a small outer to narrow it by its keys
+        "INSERT INTO o SELECT value, value % 1000, value % 7 FROM generate_series(1, 70000)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    #[cfg(feature = "test-failpoints")]
+    let narrowings = stoolap::test_failpoints::small_outer_joins();
+    let joined = db
+        .query("SELECT * FROM p JOIN o ON o.qty = p.k WHERE o.v < 3", ())
+        .unwrap()
+        .count();
+    assert_eq!(joined, 150, "the join");
+    #[cfg(feature = "test-failpoints")]
+    assert_eq!(
+        stoolap::test_failpoints::small_outer_joins() - narrowings,
+        1,
+        "the outer keys narrowed the side"
+    );
+    let read = db
+        .query("SELECT * FROM o WHERE o.v < 3", ())
+        .unwrap()
+        .count();
+    assert_eq!(read, 30000, "every row of the filter");
+}
+
+#[test]
 fn a_filter_with_an_escape_parameter_is_read_from_its_table() {
     let mut wrong = Vec::new();
     for (at, (query, want)) in [
