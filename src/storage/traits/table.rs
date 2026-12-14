@@ -119,21 +119,37 @@ impl<'a> IndexJudge<'a> {
 /// The volume key check a segmented table runs inside its hot table's
 /// insert, and what it keeps of the row; only the crate builds one
 pub struct InsertCheck<'a> {
-    check: &'a mut dyn FnMut(&dyn Table, &Row) -> Result<()>,
+    check: &'a mut dyn FnMut(&dyn Table, &Row, NewKey<'_>) -> Result<()>,
     kept: &'a mut dyn FnMut(&Row),
 }
 
+/// Whether the inserting transaction may publish a new row at a row id, as
+/// its commit judges it: another transaction's committed live row there
+/// takes the key, and one whose write is open conflicts with it
+pub(crate) type NewKey<'b> = &'b dyn Fn(i64) -> Result<()>;
+
 impl<'a> InsertCheck<'a> {
     pub(crate) fn new(
-        check: &'a mut dyn FnMut(&dyn Table, &Row) -> Result<()>,
+        check: &'a mut dyn FnMut(&dyn Table, &Row, NewKey<'_>) -> Result<()>,
         kept: &'a mut dyn FnMut(&Row),
     ) -> Self {
         Self { check, kept }
     }
 
-    /// Judges `row` as `table` admitted it, before the table checks its keys
+    /// Judges `row` as `table` admitted it, before the table checks its keys;
+    /// a key a volume row deleted since held conflicts as a write
     pub fn check(&mut self, table: &dyn Table, row: &Row) -> Result<()> {
-        (self.check)(table, row)
+        (self.check)(table, row, &|_| Ok(()))
+    }
+
+    /// `check` with `new_key` judging such a key as the table's commit does
+    pub(crate) fn check_keys(
+        &mut self,
+        table: &dyn Table,
+        row: &Row,
+        new_key: NewKey<'_>,
+    ) -> Result<()> {
+        (self.check)(table, row, new_key)
     }
 
     /// Keeps `row` as stored, once its keys passed
@@ -776,13 +792,6 @@ pub trait Table: Send + Sync + AsTable {
     /// Check whether a row ID exists, propagating failures from cold identity reads.
     fn has_row_id(&self, _row_id: i64) -> Result<bool> {
         Ok(false)
-    }
-
-    /// Whether this transaction may publish a new row at `row_id`, as its
-    /// commit judges it: another transaction's committed live row there
-    /// takes the key, and one whose write is open conflicts with it
-    fn check_new_key(&self, _row_id: i64) -> Result<()> {
-        Ok(())
     }
 
     /// Whether a version this transaction sees here decides the row: its own

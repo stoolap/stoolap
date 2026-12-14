@@ -50,7 +50,7 @@ use crate::storage::mvcc::version_store::{
     AggregateCall, AggregateInput, AggregateOp, ExpressionCalls, GroupBy, LayoutToken, PlainCalls,
     RowCalls, EVERY_WRITE,
 };
-use crate::storage::traits::table::ScanAccess;
+use crate::storage::traits::table::{NewKey, ScanAccess};
 use crate::storage::traits::{
     row_setter, CapturedGroups, ColdChange, FoundVersions, Index, IndexJudge, InsertCheck,
     PlannedUpdate, QueryResult, RowSetter, Scanner, SetRow, Table, VersionMark,
@@ -3195,7 +3195,7 @@ impl SegmentedTable {
         let admitted_at = mgr.seal_generation();
         // The fence, then the snapshot it lets go after, held until the write
         let mut held = None;
-        let mut check = |hot: &dyn Table, row: &Row| {
+        let mut check = |hot: &dyn Table, row: &Row, new_key: NewKey<'_>| {
             let key_unread = (generated || key_at.is_none()) && mgr.has_segments();
             let unique_at = key_unread.then(|| hot.unique_generation()).flatten();
             let unkeyed = unique_at.is_some() && Self::no_unique_key(hot, row)?;
@@ -3213,7 +3213,7 @@ impl SegmentedTable {
                 |snapshot, loads, generation| {
                     let unsealed_since = generated && generation == admitted_at;
                     Self::check_segment_constraints_with_snapshot(
-                        hot,
+                        (hot, new_key),
                         mgr,
                         (cut, read),
                         snapshot,
@@ -3913,11 +3913,11 @@ impl SegmentedTable {
 
     /// Checks an admitted row's keys against the volumes, read with `hot` and
     /// the pending tombstones at `cut`, and by a snapshot transaction's
-    /// `read`; `skip_pk` when its primary key was generated and no volume
-    /// was published since
+    /// `read`, whose deleted row's key `new_key` judges; `skip_pk` when its
+    /// primary key was generated and no volume was published since
     #[allow(clippy::too_many_arguments)]
     fn check_segment_constraints_with_snapshot(
-        hot: &dyn Table,
+        (hot, new_key): (&dyn Table, NewKey<'_>),
         segment_mgr: &SegmentManager,
         (cut, read): (i64, Option<&CommitCut>),
         snapshot: &super::manifest::ColdSnapshot,
@@ -3955,7 +3955,7 @@ impl SegmentedTable {
                 // and the write conflicts with the delete otherwise, as an
                 // UPDATE or DELETE of the row does
                 if snapshot.ts.contains_key(&row_id) {
-                    hot.check_new_key(row_id)?;
+                    new_key(row_id)?;
                     let name = segment_mgr.table_name();
                     let table = name.as_str();
                     return Err(crate::core::Error::write_conflict(

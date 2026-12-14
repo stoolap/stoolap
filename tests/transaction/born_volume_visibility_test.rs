@@ -241,21 +241,21 @@ fn an_older_snapshot_inserts_the_key_of_a_born_row_deleted_since() {
         let _: i64 = old.query_one("SELECT COUNT(*) FROM t", ()).unwrap();
         old
     };
-    let (mut saw, mut unseen) = (old(), old());
+    let mut unseen = old();
     let stage = db
         .engine()
         .stage_born_volume_for_test("t", &born_rows())
         .unwrap();
     db.engine().complete_born_volume_for_test(stage);
-    db.execute("DELETE FROM t WHERE id IN (2, 101)", ())
-        .unwrap();
-    let end = saw
-        .execute("INSERT INTO t VALUES (2, 2, 0)", ())
-        .and_then(|_| saw.commit());
+    // The open older snapshot keeps the volume's birth for this one to see
+    let mut saw = old();
+    db.execute("DELETE FROM t WHERE id = 101", ()).unwrap();
+    let end = saw.execute("INSERT INTO t VALUES (101, 7, 0)", ());
     assert!(
         matches!(end, Err(stoolap::Error::WriteConflict { .. })),
         "a row the snapshot saw: {end:?}"
     );
+    saw.rollback().unwrap();
     let inserted = unseen.execute("INSERT INTO t VALUES (101, 7, 0)", ());
     assert_eq!(
         inserted.unwrap(),

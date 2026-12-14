@@ -235,7 +235,7 @@ pub type BoundedColdSnapshot = (
 );
 
 /// Whether a reader sees the commit with the given sequence
-pub type SeesCommit<'a> = &'a dyn Fn(u64) -> bool;
+pub(crate) type SeesCommit<'a> = &'a dyn Fn(u64) -> bool;
 
 /// Consistent segment order, visibility and tombstones for cold reads.
 /// Captured segments keep their file owners alive across compaction.
