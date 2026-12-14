@@ -10421,7 +10421,8 @@ impl TransactionVersionStore {
     /// Checks a planned UPDATE against the transaction's rows as they are
     /// now, writing nothing: a sealed row and a row read from the committed
     /// store have no local version since, and a row read from the
-    /// transaction's own versions still has the version read
+    /// transaction's own versions still has the version read. The rows
+    /// committed or left as they are charge the statement's deadline
     pub fn check_planned(&self, plan: &PlannedUpdate) -> Result<u64, Error> {
         let layout = self.layout_to_bind()?;
         let local = self.local_rows();
@@ -10430,10 +10431,12 @@ impl TransactionVersionStore {
                 .and_then(|versions| versions.last())
                 .map(|version| version.create_time)
         };
+        let deadline = plan.deadline;
         let committed = (plan.cold.iter().map(|change| change.row_id))
             .chain(plan.cold_same.iter().map(|&(row_id, _)| row_id))
             .chain(plan.hot_same.iter().map(|&(row_id, _)| row_id));
         for row_id in committed {
+            deadline.charge(DeadlineSite::StorageUpdate, 1)?;
             if latest(row_id).is_some() {
                 return Err(self.written_since(row_id));
             }
@@ -10445,6 +10448,7 @@ impl TransactionVersionStore {
             }
         }
         for &(row_id, read) in &plan.own_same {
+            deadline.charge(DeadlineSite::StorageUpdate, 1)?;
             if latest(row_id) != Some(read) {
                 return Err(self.written_since(row_id));
             }
@@ -10469,7 +10473,8 @@ impl TransactionVersionStore {
     pub fn publish_planned(&mut self, plan: &mut PlannedUpdate, layout: u64) {
         use crate::common::i64_map::Entry;
 
-        if plan.is_empty() {
+        // Rows left as they are write nothing and bind no layout
+        if plan.cold.is_empty() && plan.hot.is_empty() {
             return;
         }
         let now = next_write_order();
@@ -10865,7 +10870,7 @@ impl TransactionVersionStore {
         let Some(held) = self.held.lock().take().filter(|held| !held.is_empty()) else {
             return;
         };
-        let mut row_ids: Vec<i64> = held.keys().collect();
+        let mut row_ids: Vec<i64> = held.into_iter().map(|(row_id, _)| row_id).collect();
         row_ids.sort_unstable();
         self.parent_store
             .release_row_claims_batch(&row_ids, self.txn_id);
@@ -12075,23 +12080,19 @@ impl TransactionVersionStore {
             versions: self.local_versions.as_ref(),
             fresh: self.fresh.as_ref(),
         };
-        let held = self.held.get_mut().as_ref();
-        let kept = |row_id: i64| {
-            local.contains(row_id)
-                || pending.binary_search(&row_id).is_ok()
-                || held.is_some_and(|held| held.contains_key(row_id))
-        };
+        let written =
+            |row_id: i64| local.contains(row_id) || pending.binary_search(&row_id).is_ok();
+        // An undone write's entry goes; a held row keeps the claim under it
         let mut released: Vec<i64> = Vec::new();
         if let Some(write_set) = self.write_set.as_mut() {
-            released.extend(write_set.keys().filter(|&row_id| !kept(row_id)));
+            released.extend(write_set.keys().filter(|&row_id| !written(row_id)));
             for &row_id in &released {
                 write_set.remove(row_id);
             }
         }
-        let write_set = self.write_set.as_ref();
-        released.extend(unheld.into_iter().filter(|&row_id| {
-            !kept(row_id) && write_set.is_none_or(|ws| !ws.contains_key(row_id))
-        }));
+        let held = self.held.get_mut().as_ref();
+        released.retain(|&row_id| held.is_none_or(|held| !held.contains_key(row_id)));
+        released.extend(unheld.into_iter().filter(|&row_id| !written(row_id)));
         if !released.is_empty() {
             released.sort_unstable();
             released.dedup();

@@ -930,8 +930,8 @@ pub(crate) fn arena_meta_cleared() {
     }
 }
 
-/// Run once on this thread when its next UPDATE has read the rows it
-/// leaves as they are and is about to claim them
+/// Run once on this thread when its next UPDATE has read the hot rows it
+/// leaves as they are and is about to check and claim them
 pub fn before_same_rows_held(hook: impl FnOnce() + 'static) {
     SAME_ROWS_HOLDING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }

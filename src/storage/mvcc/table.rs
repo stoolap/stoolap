@@ -3379,7 +3379,7 @@ impl MVCCTable {
             plan.hot_keys_changed = self.hot_unique_keys_changed(plan);
         }
         #[cfg(feature = "test-failpoints")]
-        if !plan.hot_same.is_empty() {
+        if !plan.hot_same.is_empty() || !plan.own_same.is_empty() {
             crate::test_failpoints::same_rows_holding();
         }
         let mut txn_versions = self.writes()?;
@@ -3413,7 +3413,7 @@ impl MVCCTable {
         txn_versions: &mut TransactionVersionStore,
         plan: &mut PlannedUpdate,
     ) -> Result<Vec<i64>> {
-        let mut taken: Vec<i64> = Vec::new();
+        let mut taken: Vec<i64> = Vec::with_capacity(plan.hot_same.len());
         let deadline = plan.deadline;
         let mut held = || -> Result<()> {
             for (row_id, read) in std::mem::take(&mut plan.hot_same) {

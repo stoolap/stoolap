@@ -21,6 +21,8 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use stoolap::core::{IsolationLevel, Row, Value};
 use stoolap::executor::{Deadline, DeadlineSite};
@@ -309,6 +311,17 @@ fn a_commit_that_writes_elsewhere_keeps_a_held_row_until_it_is_visible() {
             "UPDATE t SET v = 22 WHERE id = 2",
         ];
         assert!(held_until_visible(&db, &undone), "{place:?}: undone write");
+        // The table holding it then publishes nothing
+        let undone_elsewhere = [
+            "SAVEPOINT s",
+            "UPDATE t SET v = 12 WHERE k = 1",
+            "ROLLBACK TO SAVEPOINT s",
+            "UPDATE u SET w = 2 WHERE id = 1",
+        ];
+        assert!(
+            held_until_visible(&db, &undone_elsewhere),
+            "{place:?}: undone write, another table written"
+        );
         assert!(
             !refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
             "{place:?}"
@@ -684,9 +697,16 @@ fn same(_: i64, row: Row) -> stoolap::Result<(Row, SetRow)> {
     Ok((row, SetRow::Same))
 }
 
+/// Waits for the other thread's signal, failing the test once it is long
+/// overdue: a hook that never runs never sends it
+fn wait(signal: &mpsc::Receiver<()>) {
+    signal
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the other thread's signal");
+}
+
 #[test]
 fn a_hold_another_handle_relies_on_survives_a_refused_update() {
-    use std::sync::mpsc;
     let _guard = test_failpoints::FailpointGuard::new();
     let (db, _dir) = open(Place::Sealed);
     // Another transaction holds row 2, uncommitted
@@ -701,7 +721,7 @@ fn a_hold_another_handle_relies_on_survives_a_refused_update() {
     let (held, has_held) = mpsc::channel::<()>();
     let (refused_first, held_second) = std::thread::scope(|scope| {
         let hold = scope.spawn(move || {
-            started.recv().unwrap();
+            wait(&started);
             let held_second = second.update_holding_by_row_ids(&[1], &mut same, Deadline::NONE);
             held.send(()).unwrap();
             held_second
@@ -709,7 +729,7 @@ fn a_hold_another_handle_relies_on_survives_a_refused_update() {
         // The first handle holds row 1 first, then row 2 refuses it
         test_failpoints::after_cold_claim_taken(move || {
             start.send(()).unwrap();
-            has_held.recv().unwrap();
+            wait(&has_held);
         });
         let refused_first = first.update_holding_by_row_ids(&[1, 2], &mut same, Deadline::NONE);
         (refused_first, hold.join().unwrap())
@@ -728,7 +748,6 @@ fn a_hold_another_handle_relies_on_survives_a_refused_update() {
 
 #[test]
 fn a_hold_refused_beside_a_claim_for_a_change_leaves_nothing_once_both_fail() {
-    use std::sync::mpsc;
     let _guard = test_failpoints::FailpointGuard::new();
     for change_first in [true, false] {
         let (db, _dir) = open(Place::Sealed);
@@ -746,14 +765,14 @@ fn a_hold_refused_beside_a_claim_for_a_change_leaves_nothing_once_both_fail() {
         // refuses both, the second first
         let (by_first, by_second) = std::thread::scope(|scope| {
             let then = scope.spawn(move || {
-                started.recv().unwrap();
+                wait(&started);
                 let by_second = take_rows_one_and_two(second.as_mut(), !change_first);
                 took.send(()).unwrap();
                 by_second
             });
             test_failpoints::after_cold_claim_taken(move || {
                 start.send(()).unwrap();
-                has_taken.recv().unwrap();
+                wait(&has_taken);
             });
             let by_first = take_rows_one_and_two(first.as_mut(), change_first);
             (by_first, then.join().unwrap())
@@ -781,7 +800,6 @@ fn take_rows_one_and_two(table: &mut dyn Table, change: bool) -> stoolap::Result
 
 #[test]
 fn holds_of_two_handles_that_both_fail_leave_nothing() {
-    use std::sync::mpsc;
     let _guard = test_failpoints::FailpointGuard::new();
     for second_fails_first in [true, false] {
         let (db, _dir) = open(Place::Sealed);
@@ -799,11 +817,11 @@ fn holds_of_two_handles_that_both_fail_leave_nothing() {
         // Both hold row 1, then row 2 refuses both, in either order
         let (by_first, by_second) = std::thread::scope(|scope| {
             let then = scope.spawn(move || {
-                started.recv().unwrap();
+                wait(&started);
                 if !second_fails_first {
                     test_failpoints::after_cold_claim_taken(move || {
                         took.send(()).unwrap();
-                        may_go.recv().unwrap();
+                        wait(&may_go);
                     });
                     return take_rows_one_and_two(second.as_mut(), false);
                 }
@@ -813,7 +831,7 @@ fn holds_of_two_handles_that_both_fail_leave_nothing() {
             });
             test_failpoints::after_cold_claim_taken(move || {
                 start.send(()).unwrap();
-                has_taken.recv().unwrap();
+                wait(&has_taken);
             });
             let by_first = take_rows_one_and_two(first.as_mut(), false);
             go.send(()).ok();
@@ -937,11 +955,14 @@ fn a_hold_stopped_at_its_deadline_lets_its_rows_go() {
     for place in PLACES {
         let (db, _dir) = open(place);
         // The deadline passes at the second row's hold, once the first
-        // row's claim is taken
-        let stop = || test_failpoints::pass_deadline_after_here(DeadlineSite::StorageUpdate, 1);
+        // row's claim is taken; a hot row is checked, charged once per
+        // row, before its hold
+        let after = |charges| {
+            move || test_failpoints::pass_deadline_after_here(DeadlineSite::StorageUpdate, charges)
+        };
         match place {
-            Place::Memory | Place::Hot => test_failpoints::before_same_rows_held(stop),
-            Place::Sealed => test_failpoints::after_cold_round_prepared(stop),
+            Place::Memory | Place::Hot => test_failpoints::before_same_rows_held(after(4)),
+            Place::Sealed => test_failpoints::after_cold_round_prepared(after(1)),
         }
         let mut txn = db.engine().begin_transaction().unwrap();
         let mut table = txn.get_table("t").unwrap();
@@ -964,18 +985,97 @@ fn a_hold_stopped_at_its_deadline_lets_its_rows_go() {
 fn a_commit_lets_its_held_rows_go_once() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
+        for undone in [false, true] {
+            let (db, _dir) = open(place);
+            let mut a = db.begin().unwrap();
+            a.execute("UPDATE t SET v = v WHERE id > 0", ()).unwrap();
+            if undone {
+                // A write of the held rows, undone: the holds keep their claims
+                a.execute("SAVEPOINT s", ()).unwrap();
+                a.execute("UPDATE t SET v = v + 1 WHERE id > 0", ())
+                    .unwrap();
+                a.execute("ROLLBACK TO SAVEPOINT s", ()).unwrap();
+                assert!(
+                    refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
+                    "{place:?}"
+                );
+            }
+            a.execute("UPDATE u SET w = 1 WHERE id = 1", ()).unwrap();
+            let before = test_failpoints::claim_batch_releases();
+            a.commit().unwrap();
+            drop(a);
+            assert_eq!(
+                test_failpoints::claim_batch_releases() - before,
+                1,
+                "{place:?} write undone {undone}"
+            );
+            assert!(
+                !refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
+                "{place:?} write undone {undone}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rows_left_as_they_are_bind_the_transaction_to_no_layout() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
         let (db, _dir) = open(place);
-        let mut a = db.begin().unwrap();
-        a.execute("UPDATE t SET v = v WHERE id > 0", ()).unwrap();
-        a.execute("UPDATE u SET w = 1 WHERE id = 1", ()).unwrap();
-        let before = test_failpoints::claim_batch_releases();
-        a.commit().unwrap();
-        drop(a);
-        assert_eq!(
-            test_failpoints::claim_batch_releases() - before,
-            1,
-            "{place:?}"
-        );
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut table = txn.get_table("t").unwrap();
+        let held = table.update_holding_by_row_ids(&[1], &mut same, Deadline::NONE);
+        drop(table);
+        db.execute("ALTER TABLE t ADD COLUMN w INTEGER", ())
+            .unwrap();
+        // No row written in the old layout: the table opens in the new one
+        let opened = txn.get_table("t").map(drop);
+        txn.rollback().unwrap();
+        assert_eq!(held.unwrap(), 1, "{place:?}");
+        assert!(opened.is_ok(), "{place:?}: {opened:?}");
+    }
+}
+
+#[test]
+fn a_check_of_rows_left_as_they_are_stops_at_its_deadline() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        // Rows of the transaction's own, or committed ones
+        for own in [false, true] {
+            let (db, _dir) = open(place);
+            let mut txn = db.engine().begin_transaction().unwrap();
+            let mut table = txn.get_table("t").unwrap();
+            if own {
+                let mut set = |_: i64, mut row: Row| {
+                    row.set(1, Value::Integer(5)).unwrap();
+                    Ok((row, true))
+                };
+                table.update_by_row_ids(&[1, 2, 3], &mut set).unwrap();
+            }
+            // The deadline passes at the check of the second row; a sealed
+            // row is checked after its hold, charged once per row
+            let after = |charges| {
+                move || {
+                    test_failpoints::pass_deadline_after_here(DeadlineSite::StorageUpdate, charges)
+                }
+            };
+            match (place, own) {
+                (Place::Sealed, false) => test_failpoints::after_cold_round_prepared(after(4)),
+                _ => test_failpoints::before_same_rows_held(after(1)),
+            }
+            let deadline = test_failpoints::an_hour_away();
+            let checked = table.update_holding_by_row_ids(&[1, 2, 3], &mut same, deadline);
+            test_failpoints::keep_deadlines();
+            let taken = refused(&db, "UPDATE t SET v = 12 WHERE id = 1");
+            drop(table);
+            txn.rollback().unwrap();
+            assert!(
+                matches!(checked, Err(Error::QueryCancelled)),
+                "{place:?} own {own}: {checked:?}"
+            );
+            // The transaction's own row stays its own
+            assert_eq!(taken, own, "{place:?} own {own}");
+        }
     }
 }
 

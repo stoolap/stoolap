@@ -3756,7 +3756,7 @@ impl SegmentedTable {
         seen: &RoundSeen,
         deadline: Deadline,
     ) -> Result<Vec<i64>> {
-        let mut taken = Vec::new();
+        let mut taken = Vec::with_capacity(rows.len());
         if rows.is_empty() {
             return Ok(taken);
         }
@@ -3843,6 +3843,7 @@ impl SegmentedTable {
         let mut plan = PlannedUpdate {
             cold: prepared.changes,
             cold_same: prepared.same,
+            deadline,
             ..PlannedUpdate::default()
         };
         let held = self.claim_planned(&plan, &prepared.held, deadline)?;
@@ -3874,6 +3875,8 @@ impl SegmentedTable {
         // A new key, a hot row's or a sealed one's, is checked against the
         // volumes when the statement ends, so it may swap keys among its rows
         plan.compare_hot_keys = segment_mgr.has_segments();
+        // Rows left as they are write no key and record no generation
+        let wrote = !plan.cold.is_empty() || !plan.hot.is_empty();
         let published = planned.and_then(|()| {
             let cold_keys_changed =
                 !plan.cold.is_empty() && cold_keys_changed(hot.as_ref(), &plan.cold)?;
@@ -3900,7 +3903,7 @@ impl SegmentedTable {
         }
         if plan.hot_keys_changed || cold_keys_changed {
             segment_mgr.mark_txn_unchecked(txn_id);
-        } else if count > 0 {
+        } else if wrote {
             segment_mgr.record_txn_seal_generation(txn_id);
         }
         Ok(count)
@@ -6701,6 +6704,7 @@ impl Table for SegmentedTable {
         let mut plan = PlannedUpdate {
             cold: prepared.changes,
             cold_same: prepared.same,
+            deadline,
             ..PlannedUpdate::default()
         };
         let held = self.claim_planned(&plan, &prepared.held, deadline)?;
