@@ -234,6 +234,9 @@ pub type BoundedColdSnapshot = (
     Arc<KeyMap<i64, u64>>,
 );
 
+/// Whether a reader sees the commit with the given sequence
+pub(crate) type SeesCommit<'a> = &'a dyn Fn(u64) -> bool;
+
 /// Consistent segment order, visibility and tombstones for cold reads.
 /// Captured segments keep their file owners alive across compaction.
 pub struct ColdSnapshot {
@@ -2775,10 +2778,24 @@ impl SegmentManager {
         col_idx: usize,
         value: &crate::core::Value,
     ) -> crate::core::Result<Option<i64>> {
+        self.check_value_seen_with_snapshot(snapshot, loads, col_idx, value, None)
+    }
+
+    /// `check_value_exists_with_snapshot` that, with `sees`, also finds a
+    /// row the reader sees whose tombstone's commit it does not see: one in
+    /// a volume whose publishing commit it sees
+    pub(crate) fn check_value_seen_with_snapshot(
+        &self,
+        snapshot: &ColdSnapshot,
+        loads: &ColdLoads,
+        col_idx: usize,
+        value: &crate::core::Value,
+        sees: Option<SeesCommit<'_>>,
+    ) -> crate::core::Result<Option<i64>> {
         self.check_value_exists_impl(
             &snapshot.seg_ids,
             &snapshot.segs,
-            &snapshot.ts,
+            (&snapshot.ts, sees),
             col_idx,
             value,
             Some(loads as &dyn CapturedVolumes),
@@ -2797,7 +2814,7 @@ impl SegmentManager {
         self.check_value_exists_impl(
             &snap.seg_ids_newest_first,
             &snap.segs,
-            &snap.tombstones,
+            (&snap.tombstones, None),
             col_idx,
             value,
             Some(snap as &dyn CapturedVolumes),
@@ -2855,12 +2872,19 @@ impl SegmentManager {
         &self,
         seg_ids: &[u64],
         segs: &KeyMap<u64, ColdSegment>,
-        ts: &KeyMap<i64, u64>,
+        (ts, sees): (&KeyMap<i64, u64>, Option<SeesCommit<'_>>),
         col_idx: usize,
         value: &crate::core::Value,
         stmt: Option<&dyn CapturedVolumes>,
     ) -> crate::core::Result<Option<i64>> {
         let mut seen = KeySet::default();
+        let live = |rid: &i64, cold: &ColdSegment| {
+            ts.get(rid).is_none_or(|&seq| {
+                sees.is_some_and(|sees| {
+                    !sees(seq) && cold.born.is_none_or(|born| sees(born as u64))
+                })
+            })
+        };
 
         for &seg_id in seg_ids {
             let Some(cold) = segs.get(&seg_id) else {
@@ -2932,7 +2956,7 @@ impl SegmentManager {
                         if cold.is_dead(global) || !seen.insert(rid) {
                             continue;
                         }
-                        if !col.is_null(i) && col.get_i64(i) == target && !ts.contains_key(&rid) {
+                        if !col.is_null(i) && col.get_i64(i) == target && live(&rid, cold) {
                             if seg_ids.len() > 1
                                 && let Some(current_val) =
                                     self.get_authoritative_value(seg_ids, segs, rid, col_idx, stmt)?

@@ -4153,7 +4153,8 @@ impl Table for MVCCTable {
     fn insert_checked(&mut self, mut row: Row, checked: &mut InsertCheck<'_>) -> Result<i64> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let row_id = self.admit_row(&mut row)?;
-        checked.check(&*self, &row)?;
+        let new_key = |id: i64| self.version_store.check_new_keys(&[id], self.txn_id);
+        checked.check_keys(&*self, &row, &new_key)?;
         self.check_new_row_keys(&row, row_id)?;
         checked.keep(&row);
         self.put_inserted(row_id, row)?;
