@@ -38,8 +38,14 @@ const BETWEEN: [&str; 2] = [
     "UPDATE t SET v = 11 WHERE id = 1",
 ];
 
-/// t holds (1, 10, 1), (2, 20, 2) with `k` unique; c references t
+/// t holds (1, 10, 1), (2, 20, 2) with `k` unique and no table referencing
+/// it, so a write by its key takes the compiled key path
 fn open(place: Place) -> (Database, Option<tempfile::TempDir>) {
+    open_with(place, &[])
+}
+
+/// `open` with `more` run before a checkpoint seals the rows
+fn open_with(place: Place, more: &[&str]) -> (Database, Option<tempfile::TempDir>) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = match place {
@@ -60,8 +66,10 @@ fn open(place: Place) -> (Database, Option<tempfile::TempDir>) {
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, k INTEGER UNIQUE)",
         "INSERT INTO t VALUES (1, 10, 1), (2, 20, 2)",
-        "CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES t (id))",
-    ] {
+    ]
+    .iter()
+    .chain(more)
+    {
         db.execute(sql, ()).unwrap();
     }
     if place == Place::Sealed {
@@ -70,11 +78,14 @@ fn open(place: Place) -> (Database, Option<tempfile::TempDir>) {
     (db, dir)
 }
 
-/// A transaction at `isolation` that has read t, then `between` committed
+/// A transaction at `isolation` that has read t, then each statement of
+/// `between` committed in turn
 fn after_a_commit(db: &Database, isolation: IsolationLevel, between: &str) -> Transaction {
     let mut old = db.begin_with_isolation(isolation).unwrap();
     let _: i64 = old.query_one("SELECT v FROM t WHERE id = 2", ()).unwrap();
-    db.execute(between, ()).unwrap();
+    for sql in between.split("; ") {
+        db.execute(sql, ()).unwrap();
+    }
     old
 }
 
@@ -167,60 +178,94 @@ fn an_older_snapshot_reads_a_row_deleted_or_changed_since_as_it_was() {
     }
 }
 
-/// How an older snapshot's INSERT of key 1, an upsert of it and a child
-/// row naming it end, as they did before key writes saw the snapshot's row
+/// How `sql` in `old` ends: its error, or its count and its commit's end
+fn ended(old: &mut Transaction, sql: &str) -> String {
+    match old.execute(sql, ()) {
+        Err(e) => e.kind().to_string(),
+        Ok(n) => match old.commit() {
+            Ok(()) => format!("{n}, committed"),
+            Err(e) => format!("{n}, {} at commit", e.kind()),
+        },
+    }
+}
+
+/// An older snapshot's INSERT of key 1 and its upserts end as they did
+/// before key writes saw the snapshot's row, also over a row deleted and
+/// inserted again since: the key check judges the key's newest write
 #[test]
 fn an_older_snapshot_inserting_the_key_ends_as_before() {
-    #[derive(Debug, PartialEq)]
-    enum End {
-        Committed,
-        ConflictAtCommit,
-        KeyTakenAtCommit,
-        KeyTaken,
-        NoParent,
-    }
-    let end = |old: &mut Transaction, sql: &str| match old.execute(sql, ()) {
-        Err(Error::PrimaryKeyConstraint { .. }) => End::KeyTaken,
-        Err(Error::ForeignKeyViolation { .. }) => End::NoParent,
-        Err(other) => panic!("{sql}: {other:?}"),
-        Ok(_) => match old.commit() {
-            Ok(()) => End::Committed,
-            Err(Error::WriteConflict { .. }) => End::ConflictAtCommit,
-            Err(Error::PrimaryKeyConstraint { .. }) => End::KeyTakenAtCommit,
-            Err(other) => panic!("{sql} commit: {other:?}"),
-        },
-    };
-    const INSERT: &str = "INSERT INTO t VALUES (1, 0, 9)";
-    const UPSERT: &str =
-        "INSERT INTO t VALUES (1, 0, 9) ON CONFLICT (id) DO UPDATE SET v = v + 100";
-    const CHILD: &str = "INSERT INTO c VALUES (1, 1)";
-    use End::*;
-    let cases = [
-        (Place::Memory, BETWEEN[0], INSERT, ConflictAtCommit),
-        (Place::Memory, BETWEEN[0], UPSERT, ConflictAtCommit),
-        (Place::Memory, BETWEEN[0], CHILD, NoParent),
-        (Place::Memory, BETWEEN[1], INSERT, KeyTaken),
-        (Place::Memory, BETWEEN[1], UPSERT, ConflictAtCommit),
-        (Place::Memory, BETWEEN[1], CHILD, Committed),
-        (Place::Hot, BETWEEN[0], INSERT, ConflictAtCommit),
-        (Place::Hot, BETWEEN[0], UPSERT, ConflictAtCommit),
-        (Place::Hot, BETWEEN[0], CHILD, NoParent),
-        (Place::Hot, BETWEEN[1], INSERT, KeyTaken),
-        (Place::Hot, BETWEEN[1], UPSERT, ConflictAtCommit),
-        (Place::Hot, BETWEEN[1], CHILD, Committed),
-        (Place::Sealed, BETWEEN[0], INSERT, Committed),
-        (Place::Sealed, BETWEEN[0], UPSERT, Committed),
-        (Place::Sealed, BETWEEN[0], CHILD, NoParent),
-        (Place::Sealed, BETWEEN[1], INSERT, KeyTakenAtCommit),
-        (Place::Sealed, BETWEEN[1], UPSERT, KeyTakenAtCommit),
-        (Place::Sealed, BETWEEN[1], CHILD, Committed),
+    let between = [
+        ("deleted", BETWEEN[0]),
+        ("changed", BETWEEN[1]),
+        (
+            "inserted again",
+            "DELETE FROM t WHERE id = 1; INSERT INTO t VALUES (1, 50, 5)",
+        ),
     ];
-    for (place, between, sql, want) in cases {
-        let (db, _dir) = open(place);
-        let mut old = after_a_commit(&db, IsolationLevel::SnapshotIsolation, between);
-        let ended = end(&mut old, sql);
-        let _ = old.rollback();
-        assert_eq!(ended, want, "{place:?}, {between}, then {sql}");
+    const INSERT: &str = "INSERT INTO t VALUES (1, 0, 9)";
+    let inserts = [
+        ("insert", String::new()),
+        (
+            "do update",
+            " ON CONFLICT (id) DO UPDATE SET v = v + 100".into(),
+        ),
+        ("do nothing (id)", " ON CONFLICT (id) DO NOTHING".into()),
+        ("do nothing", " ON CONFLICT DO NOTHING".into()),
+    ];
+    let mut seen = Vec::new();
+    for place in PLACES {
+        for (name, sql) in between {
+            for (kind, clause) in &inserts {
+                let (db, _dir) = open(place);
+                let mut old = after_a_commit(&db, IsolationLevel::SnapshotIsolation, sql);
+                let end = ended(&mut old, &format!("{INSERT}{clause}"));
+                let _ = old.rollback();
+                seen.push(format!("{place:?} {name}, {kind}: {end}"));
+            }
+        }
+    }
+    // As at 209c0fa3, before the change
+    let conflict = "1, write_conflict at commit";
+    let taken = "primary_key_constraint";
+    let taken_at_commit = "1, primary_key_constraint at commit";
+    let skipped = "0, committed";
+    let want = [
+        ("Memory deleted", [conflict, conflict, conflict, conflict]),
+        ("Memory changed", [taken, conflict, skipped, skipped]),
+        ("Memory inserted again", [taken, conflict, skipped, skipped]),
+        ("Hot deleted", [conflict, conflict, conflict, conflict]),
+        ("Hot changed", [taken, conflict, skipped, skipped]),
+        ("Hot inserted again", [taken, conflict, skipped, skipped]),
+        ("Sealed deleted", ["1, committed"; 4]),
+        ("Sealed changed", [taken_at_commit; 4]),
+        ("Sealed inserted again", [taken_at_commit; 4]),
+    ];
+    let want: Vec<String> = want
+        .iter()
+        .flat_map(|(case, ends)| {
+            (inserts.iter().zip(ends)).map(move |((kind, _), end)| format!("{case}, {kind}: {end}"))
+        })
+        .collect();
+    assert_eq!(seen, want);
+}
+
+/// A child row naming key 1 ends as before: the parent's newest write
+/// decides, not the snapshot's row
+#[test]
+fn an_older_snapshot_naming_the_key_from_a_child_ends_as_before() {
+    let child = ["CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES t (id))"];
+    for place in PLACES {
+        // As at 209c0fa3: the parent's delete refuses the child
+        for (between, want) in BETWEEN
+            .iter()
+            .zip(["foreign_key_violation", "1, committed"])
+        {
+            let (db, _dir) = open_with(place, &child);
+            let mut old = after_a_commit(&db, IsolationLevel::SnapshotIsolation, between);
+            let end = ended(&mut old, "INSERT INTO c VALUES (1, 1)");
+            let _ = old.rollback();
+            assert_eq!(end, want, "{place:?}, {between}");
+        }
     }
 }
 
