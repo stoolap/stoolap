@@ -1077,17 +1077,6 @@ pub trait VisibilityChecker: Send + Sync {
     }
 }
 
-/// The delete a returned version carries: one `reader` does not see is no
-/// delete to a view, so callers that ask `is_deleted` keep the row
-#[inline(always)]
-fn kept_delete(reader: Reader<'_>, deleted_at_txn_id: i64) -> i64 {
-    if reader.view.is_some() {
-        0
-    } else {
-        deleted_at_txn_id
-    }
-}
-
 /// The type a SUM column declares, tested first by [`add_led`]
 const SUM_ANY: u8 = 0;
 const SUM_INTEGER: u8 = 1;
@@ -4114,7 +4103,9 @@ impl VersionStore {
         self.versions.read().contains_key(row_id)
     }
 
-    /// Gets the latest visible version of a row
+    /// Gets the latest visible version of a row. It carries no delete: a
+    /// delete the reader sees leaves no version, and one it does not see
+    /// leaves the row live to it
     pub fn get_visible_version(&self, row_id: i64, reader: Reader<'_>) -> Option<RowVersion> {
         // An untimed read charges nothing, so it fails nowhere
         self.visible_version::<false>(row_id, reader, (Deadline::NONE, &mut 0), &mut None)
@@ -4174,7 +4165,7 @@ impl VersionStore {
                     crate::test_failpoints::note_read("vs.get_visible_version.arena_probe");
                     return Some(RowVersion {
                         txn_id: meta.txn_id,
-                        deleted_at_txn_id: kept_delete(reader, meta.deleted_at_txn_id),
+                        deleted_at_txn_id: 0,
                         data,
                         // Arena metadata doesn't store create_time (saves 8 bytes/row).
                         // All callers of get_visible_version() only use .data, .is_deleted(),
@@ -4213,7 +4204,7 @@ impl VersionStore {
             };
             return Some(RowVersion {
                 txn_id: head_txn_id,
-                deleted_at_txn_id: kept_delete(reader, head_deleted_at),
+                deleted_at_txn_id: 0,
                 data: row,
                 create_time: chain.version.create_time,
             });
@@ -4235,7 +4226,7 @@ impl VersionStore {
                     return None;
                 }
                 let mut version = e.version.clone();
-                version.deleted_at_txn_id = kept_delete(reader, deleted_at_txn_id);
+                version.deleted_at_txn_id = 0;
                 return Some(version);
             }
             current = e.prev.as_ref().map(|b| b.as_ref());
@@ -4274,6 +4265,24 @@ impl VersionStore {
     /// Held, no commit publishes an entry for it
     pub(crate) fn hold_key_publication(&self, row_id: i64) -> parking_lot::MutexGuard<'_, ()> {
         self.key_stripes[key_stripe(row_id).trailing_zeros() as usize].lock()
+    }
+
+    /// Whether `txn_id` may insert at `row_id`, a row it sees: the row holds
+    /// the key, also when its newest write is one `txn_id` published, unless
+    /// that write is another transaction's delete committed since, which
+    /// frees it. An open writer's write is a write conflict with it
+    pub fn check_seen_key(&self, row_id: i64, txn_id: i64) -> Result<(), Error> {
+        let versions = self.versions.read();
+        match self.newest_write(versions.get(row_id), txn_id) {
+            NewestWrite::Open(writer) => {
+                drop(versions);
+                Err(self.open_write(row_id, writer))
+            }
+            NewestWrite::Ended => Ok(()),
+            NewestWrite::Own | NewestWrite::Live(_) | NewestWrite::Absent => {
+                Err(Error::PrimaryKeyConstraint { row_id })
+            }
+        }
     }
 
     /// Whether `txn_id` may publish new rows at `row_ids`: a key whose newest
@@ -10260,7 +10269,7 @@ impl TransactionVersionStore {
             // A new key over a version is judged by its writer before the
             // write binds anything: taken, held by an open writer, or free again
             if new_key && read_version.is_some() {
-                self.parent_store.check_new_keys(&[row_id], self.txn_id)?;
+                self.parent_store.check_seen_key(row_id, self.txn_id)?;
             }
             // Bound once the row is written, so a refused claim binds nothing
             let seen = match read_seen {

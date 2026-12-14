@@ -2350,15 +2350,17 @@ impl MVCCTable {
                 .is_some_and(|version| version.is_deleted())
         };
 
-        // Check if row exists in global store
+        // A row this reader sees holds the key unless its newest write is a
+        // delete committed since: that frees the key, and the commit then
+        // conflicts on the row
         if !deleted_locally
             && self.version_store.quick_check_row_existence(row_id)
-            && let Some(version) = self
+            && self
                 .version_store
                 .get_visible_version(row_id, self.reader())
-            && !version.is_deleted()
+                .is_some()
         {
-            return Err(Error::primary_key_constraint(row_id));
+            self.version_store.check_seen_key(row_id, self.txn_id)?;
         }
 
         // Check unique index constraints (READ lock).

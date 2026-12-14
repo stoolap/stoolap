@@ -54,6 +54,7 @@ mod session_isolation_test;
 mod snapshot_begin_cut_test;
 mod snapshot_history_test;
 mod snapshot_index_bound_test;
+mod snapshot_key_read_test;
 mod statement_atomicity_test;
 mod statement_gate_order_test;
 mod statement_gate_test;
