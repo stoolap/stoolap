@@ -155,11 +155,19 @@ fn a_join_side_narrowed_by_the_outer_keys_is_not_kept_as_the_filter_answer() {
     ] {
         db.execute(sql, ()).unwrap();
     }
+    #[cfg(feature = "test-failpoints")]
+    let narrowings = stoolap::test_failpoints::small_outer_joins();
     let joined = db
         .query("SELECT * FROM p JOIN o ON o.qty = p.k WHERE o.v < 3", ())
         .unwrap()
         .count();
     assert_eq!(joined, 150, "the join");
+    #[cfg(feature = "test-failpoints")]
+    assert_eq!(
+        stoolap::test_failpoints::small_outer_joins() - narrowings,
+        1,
+        "the outer keys narrowed the side"
+    );
     let read = db
         .query("SELECT * FROM o WHERE o.v < 3", ())
         .unwrap()

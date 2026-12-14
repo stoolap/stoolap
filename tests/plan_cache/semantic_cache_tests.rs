@@ -866,3 +866,29 @@ fn test_a_cte_named_as_a_table_is_not_cached_as_the_table() {
         assert_eq!(read(cte, prepared), vec![2], "prepared {prepared}");
     }
 }
+
+#[test]
+fn test_a_read_by_a_transaction_id_does_not_ask_the_cache() {
+    let db = Database::open("memory://semantic_cache_transaction_id").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+        .unwrap();
+    db.execute(
+        "INSERT INTO t SELECT value, value % 3 FROM generate_series(1, 20)",
+        (),
+    )
+    .unwrap();
+    let executor = stoolap::Executor::new(std::sync::Arc::clone(db.engine()));
+    let ctx = stoolap::ExecutionContext::new().with_transaction_id(42);
+    for _ in 0..2 {
+        let mut rows = executor
+            .execute_with_context("SELECT * FROM t WHERE v = 1", &ctx)
+            .unwrap();
+        let mut read = 0;
+        while rows.next() {
+            read += 1;
+        }
+        assert_eq!(read, 7, "the rows of the filter");
+    }
+    let stats = executor.semantic_cache_stats();
+    assert_eq!((stats.hits, stats.misses), (0, 0), "the cache was asked");
+}
