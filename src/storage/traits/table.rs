@@ -1029,7 +1029,11 @@ pub trait Table: Send + Sync + AsTable {
         ))
     }
 
-    /// Closes the table and releases any resources
+    /// Closes the table handle
+    ///
+    /// The table's pending changes, the rows it claimed and a sealed
+    /// table's pending deletions stay with its transaction, whose commit
+    /// or rollback settles them.
     fn close(&mut self) -> Result<()>;
 
     /// Leaves the table's pending changes with its transaction
@@ -1041,8 +1045,10 @@ pub trait Table: Send + Sync + AsTable {
 
     /// Leaves the table's pending changes with its transaction
     ///
-    /// The transaction's rollback drops them and lets the rows it claimed
-    /// go; until it ends, other transactions still conflict on those rows.
+    /// It undoes nothing: the changes, the rows it claimed and a sealed
+    /// table's pending deletions stay, and the transaction's commit still
+    /// writes them. The transaction's rollback undoes them and lets the
+    /// rows go; until it ends, other transactions conflict on those rows.
     fn rollback(&mut self);
 
     /// Rolls back changes to a specific timestamp (for savepoint support)

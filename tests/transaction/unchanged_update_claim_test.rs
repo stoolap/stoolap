@@ -1112,12 +1112,17 @@ fn a_table_rolled_back_in_an_open_transaction_keeps_its_conflicts() {
                         );
                     }
                     txn.commit().unwrap();
-                    // And lets them go at its end
-                    for id in [1, 3] {
+                    // And lets them go at its end; a deleted row's key is
+                    // free to insert again
+                    for id in [1, 2] {
                         assert!(
                             !refused(&db, &format!("UPDATE t SET {at} = {at} WHERE id = {id}")),
                             "{case} {id}"
                         );
+                    }
+                    if then == "deleted" {
+                        db.execute("INSERT INTO t VALUES (1, 50, 50)", ()).unwrap();
+                        assert_eq!(values(&db)[0], (1, 50), "{case}");
                     }
                     let found = |value: i64| -> Vec<i64> {
                         db.query(&format!("SELECT id FROM t WHERE {at} = {value}"), ())
@@ -1144,54 +1149,114 @@ fn a_table_rolled_back_in_an_open_transaction_keeps_its_conflicts() {
 fn every_end_of_a_transaction_whose_table_was_rolled_back_lets_its_rows_go() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        for end in [
-            "rollback",
-            "drop",
-            "commit",
-            "failed commit",
-            "held only commit",
-            "held only rollback",
-        ] {
-            // A memory database's commit writes no log to fail
-            if matches!(place, Place::Memory) && end == "failed commit" {
-                continue;
-            }
-            let case = format!("{place:?} {end}");
-            let (db, dir) = open(place);
-            let mut txn = db.engine().begin_transaction().unwrap();
-            let mut table = txn.get_table("t").unwrap();
-            if !end.starts_with("held only") {
-                let mut set = |_: i64, mut row: Row| {
-                    row.set(1, Value::Integer(11)).unwrap();
-                    Ok((row, true))
-                };
-                table.update_by_row_ids(&[1], &mut set).unwrap();
-            }
-            let held = table.update_holding_by_row_ids(&[2], &mut same, Deadline::NONE);
-            assert!(matches!(held, Ok(1)), "{case}: {held:?}");
-            table.rollback();
-            drop(table);
-            match end {
-                "drop" => drop(txn),
-                "commit" | "held only commit" => txn.commit().unwrap(),
-                "failed commit" => {
-                    let own = dir.as_ref().unwrap().path().to_path_buf();
-                    test_failpoints::before_commit_marker(move || {
-                        test_failpoints::fail_wal_syncs_under(Some(&own));
-                    });
-                    let committed = txn.commit();
-                    test_failpoints::fail_wal_syncs_under(None);
-                    assert!(committed.is_err(), "{case}: {committed:?}");
+        for closed in [false, true] {
+            for end in [
+                "rollback",
+                "drop",
+                "commit",
+                "commit failed at its check",
+                "commit failed at its marker",
+                "held only commit",
+                "held only rollback",
+                "table dropped",
+            ] {
+                // A memory database seals no row and writes no log to fail
+                if matches!(place, Place::Memory) && end.starts_with("commit failed") {
+                    continue;
                 }
-                _ => txn.rollback().unwrap(),
-            }
-            for id in 1..=3 {
-                assert!(
-                    !refused(&db, &format!("UPDATE t SET v = 31 WHERE id = {id}")),
-                    "{case} {id}"
+                let case = format!("{place:?} closed {closed} {end}");
+                let (db, dir) = open(place);
+                let mut txn = db.engine().begin_transaction().unwrap();
+                let mut table = txn.get_table("t").unwrap();
+                if !end.starts_with("held only") {
+                    // Row 1 changed, row 3 given the key 9
+                    let mut set = |row_id: i64, mut row: Row| {
+                        match row_id {
+                            1 => row.set(1, Value::Integer(11)).unwrap(),
+                            _ => row.set(2, Value::Integer(9)).unwrap(),
+                        }
+                        Ok((row, true))
+                    };
+                    table.update_by_row_ids(&[1, 3], &mut set).unwrap();
+                }
+                let held = table.update_holding_by_row_ids(&[2], &mut same, Deadline::NONE);
+                assert!(matches!(held, Ok(1)), "{case}: {held:?}");
+                match closed {
+                    true => table.close().unwrap(),
+                    false => table.rollback(),
+                }
+                drop(table);
+                match end {
+                    "drop" => drop(txn),
+                    "commit" | "held only commit" => txn.commit().unwrap(),
+                    "commit failed at its check" => {
+                        // Key 9 committed and sealed meanwhile: the commit's
+                        // recheck refuses it before it lets a claim go
+                        db.execute("INSERT INTO t VALUES (4, 40, 9)", ()).unwrap();
+                        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+                        let committed = txn.commit();
+                        assert!(
+                            matches!(committed, Err(Error::UniqueConstraint { .. })),
+                            "{case}: {committed:?}"
+                        );
+                    }
+                    "commit failed at its marker" => {
+                        let own = dir.as_ref().unwrap().path().to_path_buf();
+                        test_failpoints::before_commit_marker(move || {
+                            test_failpoints::fail_wal_syncs_under(Some(&own));
+                        });
+                        let committed = txn.commit();
+                        test_failpoints::fail_wal_syncs_under(None);
+                        assert!(committed.is_err(), "{case}: {committed:?}");
+                    }
+                    "table dropped" => {
+                        // Dropped with the transaction open; a table of the
+                        // name then takes the rows again
+                        let dropped = db.execute("DROP TABLE t", ());
+                        assert!(dropped.is_ok(), "{case}: {dropped:?}");
+                        drop(txn);
+                        open_table_again(&db);
+                    }
+                    _ => txn.rollback().unwrap(),
+                }
+                if end == "commit failed at its marker" {
+                    // The log takes no write before a reopen; the claims
+                    // are checked before it is met
+                    for id in 1..=3 {
+                        assert!(
+                            !refused(&db, &format!("UPDATE t SET v = 31 WHERE id = {id}")),
+                            "{case} {id}"
+                        );
+                    }
+                    continue;
+                }
+                for id in 1..=3 {
+                    let written = db.execute(&format!("UPDATE t SET v = 31 WHERE id = {id}"), ());
+                    assert!(matches!(written, Ok(1)), "{case} {id}: {written:?}");
+                }
+                assert_eq!(
+                    values(&db),
+                    [(1, 31), (2, 31), (3, 31)]
+                        .into_iter()
+                        .chain(match end {
+                            "commit failed at its check" => Some((4, 40)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                    "{case}"
                 );
             }
         }
+    }
+}
+
+/// Creates t again with the rows `open` gives it
+fn open_table_again(db: &Database) {
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, k INTEGER UNIQUE)",
+        "INSERT INTO t VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3)",
+    ] {
+        db.execute(sql, ()).unwrap();
     }
 }
 

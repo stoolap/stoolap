@@ -186,7 +186,7 @@ During rollback:
 2. The transaction is removed from the active transactions list
 3. If a transaction-specific isolation level was set, it reverts to the session default
 
-Through the storage API, `Table::rollback` and `Table::close` leave the table's changes and the rows it claimed with its transaction: until the transaction commits or rolls back, another transaction's write of those rows still fails with `write_conflict`.
+Through the storage API, `Table::rollback` and `Table::close` undo nothing. The table's changes, the rows it claimed and a sealed table's pending deletions stay with its transaction, and its commit still writes them. Until the transaction commits or rolls back, another transaction's write of those rows fails with `write_conflict`. To undo the changes, roll back the transaction.
 
 ## Concurrency Control
 
