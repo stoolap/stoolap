@@ -259,6 +259,8 @@ fn an_older_snapshot_inserting_the_key_judges_its_newest_write() {
         ),
         ("42 changed, then deleted", [conflict; 4], by_chain),
     ];
+    // A volume row's key is judged at COMMIT, as before this change: a row
+    // deleted since frees it with no conflict (#1442)
     let sealed = [
         ("1 deleted", [committed; 4], None),
         ("1 changed", [taken_at_commit; 4], None),
