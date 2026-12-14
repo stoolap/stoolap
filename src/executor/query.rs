@@ -746,6 +746,14 @@ pub(crate) enum EarlySemantic {
     NotTried,
 }
 
+/// An answer read ahead for the semantic cache
+pub(crate) enum ReadAhead {
+    /// The whole answer, within the cache's rows per entry
+    Fits(RowVec),
+    /// A longer answer: the rows read, then the rest of the same result
+    Over(Box<dyn QueryResult>),
+}
+
 use super::aggregation::{FeedInput, PartRun, RowSource};
 use super::context::{ExecutionContext, SemanticMiss, StatementSnapshot};
 use super::expr_key::ExprKey;
@@ -780,7 +788,8 @@ use super::query_cache::{CachedPlanRef, CompiledExecution, NestedPlan};
 use super::query_classification::{get_classification, QueryClassification};
 use super::result::{
     AliasedResult, DistinctOnResult, DistinctResult, ExecResult, ExecutorResult, FilteredResult,
-    LimitedResult, OrderLimitPath, OrderedResult, ProjectedResult, RadixOrderSpec, TopNResult,
+    LimitedResult, OrderLimitPath, OrderedResult, PrefixedResult, ProjectedResult, RadixOrderSpec,
+    TopNResult,
 };
 use super::row_count::{row_counts, rows_needed, static_row_counts, RowCounts};
 use super::utils::compute_join_projection;
@@ -2303,33 +2312,35 @@ impl Executor {
                 (true, false) => (limit, offset),
             };
             // An answer kept for the cache is the WHERE's whole one, read
-            // only over a table small enough for the cache to take it; the
-            // caller then skips the OFFSET's rows
-            let semantic_stamp = semantic_stamp.filter(|(source, _)| {
-                self.prepared_table(&source.name.value_lower, ctx, None)
-                    .is_ok_and(|table| Self::semantic_rows_fit(&*table))
-            });
+            // ahead up to the rows an entry keeps; the caller then skips the
+            // OFFSET's rows
             let offset = if semantic_stamp.is_some() { 0 } else { offset };
             let (result, columns, applied, visible, layout, distinct) =
                 self.execute_prepared_select(stmt, ctx, compiled, limit, offset)?;
             let result = match (semantic_stamp, stmt.where_clause.as_deref()) {
                 (Some((source, stamp)), Some(where_expr)) => {
-                    let rows = Self::materialize_result(result, ctx.deadline_of_call())?;
-                    let predicate = match ctx.semantic_miss(stmt) {
-                        Some(miss) => miss.simplified.as_deref().unwrap_or(where_expr),
-                        None => simplified.as_ref().unwrap_or(where_expr),
-                    };
-                    let table_name = &source.name.value_lower;
-                    let params = classification.where_has_parameters.then(|| ctx.params());
-                    self.semantic_write(
-                        table_name,
-                        &columns,
-                        rows.rows(),
-                        predicate,
-                        params,
-                        stamp,
-                    );
-                    Box::new(ExecutorResult::with_arc_columns(columns.clone(), rows))
+                    let limit = self.semantic_cache.max_rows();
+                    match Self::semantic_read_ahead(result, limit, ctx.deadline_of_call())? {
+                        // A longer answer is not kept, and comes as it is read
+                        ReadAhead::Over(result) => result,
+                        ReadAhead::Fits(rows) => {
+                            let predicate = match ctx.semantic_miss(stmt) {
+                                Some(miss) => miss.simplified.as_deref().unwrap_or(where_expr),
+                                None => simplified.as_ref().unwrap_or(where_expr),
+                            };
+                            let table_name = &source.name.value_lower;
+                            let params = classification.where_has_parameters.then(|| ctx.params());
+                            self.semantic_write(
+                                table_name,
+                                &columns,
+                                rows.rows(),
+                                predicate,
+                                params,
+                                stamp,
+                            );
+                            Box::new(ExecutorResult::with_arc_columns(columns.clone(), rows))
+                        }
+                    }
                 }
                 _ => result,
             };
@@ -3506,13 +3517,6 @@ impl Executor {
             && Self::reads_cacheable_rows(ctx)
             && filter()
             && !ctx.has_cte_by_lower(table)
-    }
-
-    /// Whether `table`'s rows may fit a semantic cache entry, so collecting
-    /// an answer over it for the cache can pay off; an upper bound, so a
-    /// larger table's answers stream
-    pub(crate) fn semantic_rows_fit(table: &dyn crate::storage::traits::Table) -> bool {
-        table.row_count_hint() <= super::semantic_cache::DEFAULT_MAX_CACHED_ROWS
     }
 
     /// The stamp a semantic cache entry of `table_name` is written under,
@@ -7044,6 +7048,32 @@ impl Executor {
             return Err(err);
         }
         Ok(rows)
+    }
+
+    /// `result`'s rows when it ends within `limit` of them, so the semantic
+    /// cache may keep them; past that, the rows read and then the rest of
+    /// the same result. Each row read is charged to `deadline`, and an error
+    /// within the rows read is returned here
+    pub(crate) fn semantic_read_ahead(
+        mut result: Box<dyn QueryResult>,
+        limit: usize,
+        deadline: Deadline,
+    ) -> Result<ReadAhead> {
+        let capacity = result.estimated_count().unwrap_or(0).min(limit + 1);
+        let mut rows = RowVec::with_capacity(capacity);
+        let mut row_id = 0i64;
+        while result.next() {
+            deadline.charge(DeadlineSite::Result, 1)?;
+            rows.push((row_id, result.take_row()));
+            row_id += 1;
+            if rows.len() > limit {
+                return Ok(ReadAhead::Over(Box::new(PrefixedResult::new(rows, result))));
+            }
+        }
+        if let Some(err) = result.last_error() {
+            return Err(err);
+        }
+        Ok(ReadAhead::Fits(rows))
     }
 
     /// The inner table of a join: from the explicit transaction when one is

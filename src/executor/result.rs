@@ -281,6 +281,81 @@ impl QueryResult for ExecutorResult {
     }
 }
 
+/// The rows `held`, already read from `inner`, then the rest of `inner`
+pub(crate) struct PrefixedResult {
+    held: RowVec,
+    /// The held row `next` moved to, until they run out
+    index: Option<usize>,
+    inner: Box<dyn QueryResult>,
+    in_inner: bool,
+}
+
+impl PrefixedResult {
+    pub(crate) fn new(held: RowVec, inner: Box<dyn QueryResult>) -> Self {
+        Self {
+            held,
+            index: None,
+            inner,
+            in_inner: false,
+        }
+    }
+}
+
+impl QueryResult for PrefixedResult {
+    fn columns(&self) -> &[String] {
+        self.inner.columns()
+    }
+
+    fn columns_arc(&self) -> Option<CompactArc<Vec<String>>> {
+        self.inner.columns_arc()
+    }
+
+    fn next(&mut self) -> bool {
+        if !self.in_inner {
+            let next = self.index.map_or(0, |i| i + 1);
+            if next < self.held.len() {
+                self.index = Some(next);
+                return true;
+            }
+            self.in_inner = true;
+            self.held = RowVec::new();
+        }
+        self.inner.next()
+    }
+
+    fn row(&self) -> &Row {
+        match (self.in_inner, self.index) {
+            (false, Some(i)) => &self.held[i].1,
+            (false, None) => panic!("row() called without successful next()"),
+            (true, _) => self.inner.row(),
+        }
+    }
+
+    fn take_row(&mut self) -> Row {
+        match (self.in_inner, self.index) {
+            (false, Some(i)) => std::mem::take(&mut self.held[i].1),
+            (false, None) => panic!("take_row() called without successful next()"),
+            (true, _) => self.inner.take_row(),
+        }
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.inner.close()
+    }
+
+    fn estimated_count(&self) -> Option<usize> {
+        let held = match self.in_inner {
+            false => self.held.len(),
+            true => 0,
+        };
+        self.inner.estimated_count().map(|rest| rest + held)
+    }
+
+    fn last_error(&mut self) -> Option<crate::core::Error> {
+        self.inner.last_error()
+    }
+}
+
 /// Filtered result that applies a WHERE clause to an underlying result
 ///
 /// This struct owns a pre-compiled RowFilter, avoiding per-row compilation.

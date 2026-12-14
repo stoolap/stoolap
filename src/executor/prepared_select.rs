@@ -73,7 +73,7 @@ use super::prepared_join::{JoinSide, JoinSides, Shelf, SideLeaf};
 use super::projection::{Item, Projection};
 use super::pushdown::{self, coerce_constant, read_as_column, scan_compares};
 use super::query::{
-    any_constant_term, has_constant_term, true_for_no_row, ColumnSource, OutputLayout,
+    any_constant_term, has_constant_term, true_for_no_row, ColumnSource, OutputLayout, ReadAhead,
 };
 use super::query_cache::{CompiledExecution, NestedPlan, PlanValidity};
 use super::query_classification::{get_classification, QueryClassification};
@@ -12038,7 +12038,7 @@ impl Executor {
         // A row that leaves an unread column out, or carries its row id, is
         // no row of a `SELECT *`; the stamp is taken before the rows are read
         let whole_rows = !where_.widen && (where_.needed.is_none() || !table.narrows_scans());
-        let stamp = (whole_rows && Self::semantic_rows_fit(&*table))
+        let stamp = whole_rows
             .then(|| self.semantic_write_stamp(name, ctx))
             .flatten();
         let Some(stamp) = stamp else {
@@ -12077,12 +12077,18 @@ impl Executor {
         if where_.needed.is_some() && table.narrows_scans() {
             return Ok((result, token));
         }
-        let rows = Self::materialize_result(result, ctx.deadline_of_call())?;
-        self.semantic_write(name, &columns, rows.rows(), predicate, params, stamp);
-        Ok((
-            Box::new(ExecutorResult::with_arc_columns(columns, rows)),
-            token,
-        ))
+        let limit = self.semantic_cache.max_rows();
+        match Self::semantic_read_ahead(result, limit, ctx.deadline_of_call())? {
+            // A longer side is not kept, and comes as it is read
+            ReadAhead::Over(result) => Ok((result, token)),
+            ReadAhead::Fits(rows) => {
+                self.semantic_write(name, &columns, rows.rows(), predicate, params, stamp);
+                Ok((
+                    Box::new(ExecutorResult::with_arc_columns(columns, rows)),
+                    token,
+                ))
+            }
+        }
     }
 
     /// Table `name` of side `side` of the join `held`, refused as changed

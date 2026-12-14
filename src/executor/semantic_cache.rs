@@ -112,20 +112,22 @@ pub const DEFAULT_CACHE_TTL_SECS: u64 = 300;
 
 /// Maximum number of rows to cache per query result.
 ///
-/// Query results exceeding this threshold are not cached to prevent
-/// memory bloat. This is particularly important for queries that may
-/// return large result sets.
+/// A read the cache may keep reads its answer ahead up to one row past
+/// this; an answer that ends within it is kept, a longer one is returned
+/// as it is read and not kept.
 ///
-/// Default: 100,000 rows
-pub const DEFAULT_MAX_CACHED_ROWS: usize = 100_000;
+/// Default: 10,000 rows
+pub const DEFAULT_MAX_CACHED_ROWS: usize = 10_000;
 
 /// Global maximum total rows across all cache entries.
 ///
 /// This prevents unbounded memory growth when many tables/column patterns
 /// are cached. When exceeded, entries are evicted using LRU across all
-/// tables until under the limit.
+/// tables, the one written to included, until under the limit.
 ///
-/// Default: 1,000,000 rows (approximately 100-500MB depending on row size)
+/// Default: 1,000,000 rows. An entry keeps 16 bytes a row when its rows
+/// are shared with an in-memory table, and the row's values when they are
+/// its own (80 bytes for four columns, beside a text's own bytes)
 pub const DEFAULT_MAX_GLOBAL_CACHED_ROWS: usize = 1_000_000;
 
 /// Fingerprint for a cacheable query pattern
@@ -480,7 +482,7 @@ impl SemanticCache {
         let new_row_count = rows.len();
 
         // Don't cache if too many rows in this single result
-        if new_row_count > self.max_rows {
+        if new_row_count > self.max_rows.min(self.max_global_rows) {
             return;
         }
 
@@ -503,17 +505,10 @@ impl SemanticCache {
         column_key: u64,
     ) {
         let mut cache = self.cache.write();
-
-        // Check global limit and evict across other tables first if needed
-        let current_global = self.global_row_count.load(Ordering::Relaxed) as usize;
-        if current_global + new_row_count > self.max_global_rows {
-            let rows_to_free =
-                (current_global + new_row_count).saturating_sub(self.max_global_rows);
-            self.evict_global_lru(&mut cache, rows_to_free, &table_key);
-        }
+        let table_key = table_key.into_owned();
 
         // Navigate to nested entries: table -> columns -> entries
-        let table_cache = cache.entry(table_key.into_owned()).or_default();
+        let table_cache = cache.entry(table_key.clone()).or_default();
         let entries = table_cache.entry(column_key).or_default();
 
         // Evict expired entries and track row count reduction
@@ -556,10 +551,24 @@ impl SemanticCache {
                 .fetch_sub(rows_freed as u64, Ordering::Relaxed);
         }
 
+        // Past the global limit, the oldest entries of any table go, this
+        // one's included: the new entry is not in the cache yet
+        let current_global = self.global_row_count.load(Ordering::Relaxed) as usize;
+        if current_global + new_row_count > self.max_global_rows {
+            let rows_to_free =
+                (current_global + new_row_count).saturating_sub(self.max_global_rows);
+            self.evict_global_lru(&mut cache, rows_to_free);
+        }
+
         // Add the new entry and update global count
         self.global_row_count
             .fetch_add(new_row_count as u64, Ordering::Relaxed);
-        entries.push(entry);
+        cache
+            .entry(table_key)
+            .or_default()
+            .entry(column_key)
+            .or_default()
+            .push(entry);
     }
 
     /// Evict entries across all tables using global LRU until rows_to_free rows are freed
@@ -567,16 +576,12 @@ impl SemanticCache {
         &self,
         cache: &mut StringMap<HashedMap<Vec<CachedResult>>>,
         mut rows_to_free: usize,
-        skip_table: &str,
     ) {
         while rows_to_free > 0 {
             // Find the globally oldest entry across all tables
             let mut oldest: Option<(String, u64, usize, Instant, u64, usize)> = None;
 
             for (table_key, table_cache) in cache.iter() {
-                if table_key == skip_table {
-                    continue; // Don't evict from the table we're inserting into
-                }
                 for (col_key, entries) in table_cache.iter() {
                     for (idx, entry) in entries.iter().enumerate() {
                         let dominated = match &oldest {
@@ -673,6 +678,11 @@ impl SemanticCache {
             ttl_evictions: self.stats.ttl_evictions.load(Ordering::Relaxed),
             size_evictions: self.stats.size_evictions.load(Ordering::Relaxed),
         }
+    }
+
+    /// The most rows one entry keeps
+    pub(crate) fn max_rows(&self) -> usize {
+        self.max_rows
     }
 
     /// Get the number of cached entries
@@ -1577,5 +1587,31 @@ mod tests {
         assert!(matches!(lookup("Ö"), CacheLookupResult::ExactHit(_)));
         cache.invalidate_table("Ö");
         assert_eq!(cache.size(), 0, "ö is gone under Ö");
+    }
+
+    #[test]
+    fn test_one_table_keeps_no_more_than_the_global_rows() {
+        // 64 entries of 10 rows a table, 25 rows in all
+        let cache = SemanticCache::with_config(64, Duration::from_secs(300), 10, 25);
+        let columns = CompactArc::new(vec!["id".to_string(), "amount".to_string()]);
+        let rows = || {
+            (0..10)
+                .map(|i| Row::from_values(vec![Value::Integer(i), Value::Integer(i)]))
+                .collect()
+        };
+        for bound in 0..8 {
+            cache.insert(
+                "orders",
+                CompactArc::clone(&columns),
+                rows(),
+                Some(make_gt("amount", bound)),
+                STAMP,
+            );
+            let held = cache.global_row_count.load(Ordering::Relaxed);
+            assert!(held <= 25, "{held} rows held past 25 after {bound}");
+        }
+        assert_eq!(cache.size(), 2, "the two newest entries stay");
+        let oldest = cache.lookup("orders", &columns, Some(&make_gt("amount", 0)), STAMP);
+        assert!(matches!(oldest, CacheLookupResult::Miss), "{oldest:?}");
     }
 }
