@@ -36,6 +36,8 @@ mod failed_commit_table_test;
 mod gc_index_membership_test;
 #[cfg(feature = "test-failpoints")]
 mod gc_other_index_membership_test;
+#[cfg(feature = "test-failpoints")]
+mod gc_reinsert_visibility_test;
 mod index_build_commits_test;
 mod isolation_level_test;
 mod join_sees_own_updates_test;

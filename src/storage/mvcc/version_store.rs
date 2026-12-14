@@ -8310,7 +8310,8 @@ impl VersionStore {
         if self.closed.load(Ordering::Acquire) || self.is_cold_restricted() {
             return 0;
         }
-        // Held through the index and arena cleanup after the versions lock
+        // Held through the index maintenance and the release of the slots'
+        // data after the versions lock; the slots' identity is cleared under it
         let Some(mut admitted) = self.admit_gc() else {
             return 0;
         };
@@ -8353,7 +8354,7 @@ impl VersionStore {
         // to avoid index misalignment with the rows_to_delete vector.
         let mut actually_deleted = 0usize;
         let mut actual_arena_indices = Vec::with_capacity(rows_to_delete.len());
-        {
+        let resets = {
             let mut versions = self.versions.write();
             for &row_id in &rows_to_delete {
                 // Re-check: the row must still exist AND still be deleted below the bound
@@ -8370,7 +8371,11 @@ impl VersionStore {
                     actually_deleted += 1;
                 }
             }
-        }
+            // Readers probe slot row_id - 1 before the chain, so the slot must
+            // stop naming the row before a reinsert can commit it elsewhere
+            (!actual_arena_indices.is_empty())
+                .then(|| self.arena.clear_meta_batch(&actual_arena_indices))
+        };
 
         if actually_deleted == 0 {
             return 0;
@@ -8389,8 +8394,11 @@ impl VersionStore {
             }
         }
 
-        // Clear arena slots only for rows we actually removed
-        self.arena.clear_batch(&actual_arena_indices);
+        // A slot reaches the free list only here, after its row is gone; a
+        // TRUNCATE since may have put new rows in these slots
+        if let Some(resets) = resets {
+            self.arena.release_batch(&actual_arena_indices, resets);
+        }
 
         actually_deleted as i32
     }
@@ -15135,5 +15143,64 @@ mod tests {
         drop(view);
         store.cleanup_deleted_rows(std::time::Duration::ZERO);
         assert!(!store.has_committed_row(1), "kept after the view");
+    }
+
+    #[test]
+    fn gc_clears_a_slots_identity_under_the_versions_lock() {
+        let checker = Arc::new(TestVisibilityChecker::new());
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "test_table".to_string(),
+            test_schema(),
+            checker,
+        ));
+        store.add_version(1, RowVersion::new(1, Row::from(vec![Value::from(1)])));
+        let mut deleted = RowVersion::new(1, Row::from(vec![Value::from(1)]));
+        deleted.deleted_at_txn_id = 2;
+        store.add_version(1, deleted);
+
+        let held = Arc::new(std::sync::Mutex::new(None));
+        let (seen, gc_store) = (held.clone(), store.clone());
+        crate::test_failpoints::after_arena_meta_cleared(move || {
+            *seen.lock().unwrap() = Some(gc_store.versions.try_write().is_none());
+        });
+        assert_eq!(store.cleanup_deleted_rows(std::time::Duration::ZERO), 1);
+        assert_eq!(
+            *held.lock().unwrap(),
+            Some(true),
+            "cleared after the unlock"
+        );
+    }
+
+    #[test]
+    fn gc_releases_no_slot_a_truncate_gave_a_new_row() {
+        let checker = Arc::new(TestVisibilityChecker::new());
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "test_table".to_string(),
+            test_schema(),
+            checker,
+        ));
+        store.add_version(1, RowVersion::new(1, Row::from(vec![Value::from(1)])));
+        let mut deleted = RowVersion::new(1, Row::from(vec![Value::from(1)]));
+        deleted.deleted_at_txn_id = 2;
+        store.add_version(1, deleted);
+
+        // The new row takes the reclaimed row's slot between the versions
+        // lock and the release of the slots
+        let gc_store = store.clone();
+        crate::test_failpoints::after_gc_rows_removed(move || {
+            gc_store.truncate_all().unwrap();
+            gc_store.add_version(5, RowVersion::new(3, Row::from(vec![Value::from(5)])));
+        });
+        assert_eq!(store.cleanup_deleted_rows(std::time::Duration::ZERO), 1);
+        store.add_version(6, RowVersion::new(3, Row::from(vec![Value::from(6)])));
+
+        let arena = store.arena.read_guard();
+        let rows: Vec<(i64, usize)> = arena
+            .meta()
+            .iter()
+            .zip(arena.data())
+            .map(|(meta, data)| (meta.row_id, data.len()))
+            .collect();
+        assert_eq!(rows, [(5, 1), (6, 1)], "a new row's slot was released");
     }
 }
