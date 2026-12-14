@@ -340,6 +340,8 @@ impl QueryResult for PrefixedResult {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.in_inner = true;
+        self.held = RowVec::new();
         self.inner.close()
     }
 

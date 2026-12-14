@@ -21,6 +21,9 @@ use stoolap::Database;
 /// The rows one entry keeps
 const ENTRY_ROWS: i64 = 10_000;
 
+/// An answer whose rows go on past those read ahead
+const PAST_ENTRY_ROWS: i64 = ENTRY_ROWS + 1_500;
+
 /// A table `t` of `rows` rows, `v` and `note` the row's id, in memory or
 /// in a file database with its rows in volumes
 fn table(name: &str, file: bool, rows: i64, dir: &tempfile::TempDir) -> Database {
@@ -66,6 +69,7 @@ fn answers_within_the_entry_rows_are_kept_and_a_longer_one_comes_whole() {
             (ENTRY_ROWS - 1, true),
             (ENTRY_ROWS, true),
             (ENTRY_ROWS + 1, false),
+            (PAST_ENTRY_ROWS, false),
         ] {
             let sql = format!("SELECT * FROM t WHERE v <= {rows}");
             let whole: Vec<i64> = (1..=rows).collect();
@@ -99,7 +103,7 @@ fn an_offset_is_skipped_once_from_the_answer_read_ahead() {
     for file in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let db = table("offset", file, ENTRY_ROWS + 2_000, &dir);
-        let longer = ENTRY_ROWS + 1;
+        let longer = PAST_ENTRY_ROWS;
         assert_eq!(
             ids(
                 &db,
@@ -127,7 +131,7 @@ fn an_offset_is_skipped_once_from_the_answer_read_ahead() {
 fn a_set_operation_branch_reads_its_whole_answer() {
     let dir = tempfile::tempdir().unwrap();
     let db = table("union", false, ENTRY_ROWS + 2_000, &dir);
-    let longer = ENTRY_ROWS + 1;
+    let longer = PAST_ENTRY_ROWS;
     let union = |rows: i64| {
         let mut got = ids(
             &db,
@@ -164,12 +168,19 @@ fn a_join_side_within_the_entry_rows_is_kept_and_a_longer_one_is_read_whole() {
             let sql = format!(
                 "SELECT p.id, t.* FROM p JOIN t ON t.v % 5 + 1 = p.id WHERE t.id <= {rows}"
             );
-            db.query(&sql, ()).unwrap().count() as i64
+            let mut side: Vec<i64> = db
+                .query(&sql, ())
+                .unwrap()
+                .map(|row| row.unwrap().get::<i64>(1).unwrap())
+                .collect();
+            side.sort_unstable();
+            side
         };
-        for (rows, kept) in [(500, true), (ENTRY_ROWS + 1, false)] {
-            assert_eq!(join(rows), rows, "{rows} side rows, file {file}");
+        for (rows, kept) in [(500, true), (PAST_ENTRY_ROWS, false)] {
+            let whole: Vec<i64> = (1..=rows).collect();
+            assert_eq!(join(rows), whole, "{rows} side rows, file {file}");
             let before = hits(&db);
-            assert_eq!(join(rows), rows, "{rows} side rows again, file {file}");
+            assert_eq!(join(rows), whole, "{rows} side rows again, file {file}");
             assert_eq!(
                 hits(&db) > before,
                 kept,
@@ -188,6 +199,24 @@ fn an_error_within_the_rows_read_ahead_comes_from_the_query_and_keeps_nothing() 
     let sql = "SELECT * FROM t WHERE CAST(note AS INTEGER) <= 1000";
     assert!(db.query(sql, ()).is_err(), "the cast fails at row 300");
     assert!(db.query(sql, ()).is_err(), "and again: nothing was kept");
+}
+
+#[test]
+fn a_closed_answer_past_the_entry_rows_gives_no_more_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = table("close", false, ENTRY_ROWS + 2_000, &dir);
+    let executor = stoolap::Executor::new(std::sync::Arc::clone(db.engine()));
+    let ctx = stoolap::ExecutionContext::new();
+    let sql = format!("SELECT * FROM t WHERE v <= {PAST_ENTRY_ROWS}");
+    // Closed among the rows read ahead, then among those read after them
+    for read in [5, ENTRY_ROWS as usize + 5] {
+        let mut rows = executor.execute_with_context(&sql, &ctx).unwrap();
+        for _ in 0..read {
+            assert!(rows.next());
+        }
+        rows.close().unwrap();
+        assert!(!rows.next(), "a row after close, {read} read");
+    }
 }
 
 #[cfg(feature = "test-failpoints")]
