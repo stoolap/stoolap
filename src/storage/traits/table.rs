@@ -621,7 +621,7 @@ pub trait Table: Send + Sync + AsTable {
         self.update_by_row_ids(row_ids, setter)
     }
 
-    /// `update` for a plain UPDATE, whose setter may answer that a row it
+    /// `update` for an UPDATE or an upsert, whose setter may answer that a row it
     /// matched stays as it is: such a row is claimed until the transaction
     /// ends and not written. The default writes it
     fn update_holding(

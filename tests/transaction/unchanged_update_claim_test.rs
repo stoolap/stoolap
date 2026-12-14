@@ -622,18 +622,10 @@ fn dir_size(dir: &Path) -> u64 {
 }
 
 #[test]
-fn upsert_and_key_move_write_as_before() {
+fn a_key_move_writes_as_before() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
         let (db, _dir) = open(place);
-        let upsert = |txn: &mut Transaction| {
-            txn.execute(
-                "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = 10",
-                (),
-            )
-            .unwrap();
-        };
-        assert!(writes_row_one(&db, upsert), "{place:?}: upsert");
         // A key that moves to its own value leaves the row as it is
         let mut a = db.begin().unwrap();
         a.execute("UPDATE t SET id = 3 WHERE k = 3", ()).unwrap();
@@ -1635,5 +1627,277 @@ fn a_key_update_hold_ends_as_the_general_one_does() {
         by_key(|| a.execute("DELETE FROM t WHERE id = 1", ())).unwrap();
         a.commit().unwrap();
         assert_eq!(values(&db), [(2, 20), (3, 30)], "{place:?}");
+    }
+}
+
+/// Upserts that leave every row of t they meet as it is, each with its
+/// parameters and the rows it counts
+const UPSERT_SAMES: [(&str, &[i64], i64); 11] = [
+    (
+        "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = 10",
+        &[],
+        1,
+    ),
+    (
+        "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v, k = EXCLUDED.k",
+        &[],
+        1,
+    ),
+    (
+        "INSERT INTO t VALUES (9, 10, 1) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+        &[],
+        1,
+    ),
+    (
+        "INSERT INTO t VALUES (1, 10, 1), (2, 20, 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        &[],
+        2,
+    ),
+    (
+        "INSERT INTO t SELECT id, 10, id FROM u ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        &[],
+        1,
+    ),
+    (
+        "INSERT INTO t SELECT id + 8, 10, id FROM u ON CONFLICT (k) DO UPDATE SET v = v",
+        &[],
+        1,
+    ),
+    (
+        "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT DO UPDATE SET v = v",
+        &[],
+        1,
+    ),
+    (
+        "INSERT INTO t VALUES (1, 10, 1) ON DUPLICATE KEY UPDATE v = 10",
+        &[],
+        1,
+    ),
+    (
+        "INSERT INTO t VALUES (9, 10, 1) ON DUPLICATE KEY UPDATE v = v",
+        &[],
+        1,
+    ),
+    (
+        "INSERT INTO t VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET v = $2",
+        &[1, 10, 1],
+        1,
+    ),
+    // A subquery makes the statement run its prepared programs
+    (
+        "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = (SELECT 10)",
+        &[],
+        1,
+    ),
+];
+
+/// Leaves row 1 of t as it is through the update of an upsert
+const UPSERT_SAME: &str = "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = 10";
+
+#[test]
+fn an_upsert_leaving_its_rows_as_they_are_holds_them_and_writes_nothing() {
+    use stoolap::test_failpoints::{prepared_dml_site_runs, PreparedDmlSite};
+    let _guard = test_failpoints::FailpointGuard::new();
+    let prepared = prepared_dml_site_runs(PreparedDmlSite::ConflictUpdate);
+    for place in PLACES {
+        for (sql, given, count) in UPSERT_SAMES {
+            for in_txn in [false, true] {
+                let at = format!("{place:?} {sql} (in a transaction: {in_txn})");
+                let (db, dir) = open(place);
+                let mut old = db
+                    .begin_with_isolation(IsolationLevel::SnapshotIsolation)
+                    .unwrap();
+                old.query("SELECT v FROM t", ()).unwrap().for_each(drop);
+                let before = footprint(&db, &dir);
+                let affected = if in_txn {
+                    let mut a = db.begin().unwrap();
+                    let affected = a.execute(sql, params(given)).unwrap();
+                    assert!(refused(&db, "UPDATE t SET v = 11 WHERE id = 1"), "{at}");
+                    assert!(refused(&db, "DELETE FROM t WHERE id = 1"), "{at}");
+                    assert_eq!(footprint(&db, &dir), before, "{at}: before its commit");
+                    a.commit().unwrap();
+                    affected
+                } else {
+                    db.execute(sql, params(given)).unwrap()
+                };
+                assert_eq!(affected, count, "{at}");
+                assert_eq!(footprint(&db, &dir), before, "{at}");
+                assert!(
+                    !old_write_conflicts(old, "UPDATE t SET v = v + 100 WHERE id = 1"),
+                    "{at}: an older snapshot's write"
+                );
+                assert_eq!(values(&db), [(1, 110), (2, 20), (3, 30)], "{at}");
+            }
+        }
+    }
+    assert!(
+        prepared_dml_site_runs(PreparedDmlSite::ConflictUpdate) > prepared,
+        "the prepared upsert"
+    );
+}
+
+/// The (id, v) rows `sql` returns
+fn returned(txn: &mut Transaction, sql: &str) -> Vec<(i64, i64)> {
+    txn.query(sql, ())
+        .unwrap()
+        .map(|row| {
+            let row = row.unwrap();
+            (row.get::<i64>(0).unwrap(), row.get::<i64>(1).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn an_upsert_returns_a_row_it_leaves_as_it_is_and_skips_one_its_where_refuses() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, dir) = open(place);
+        let before = footprint(&db, &dir);
+        let mut a = db.begin().unwrap();
+        let rows = returned(&mut a, &format!("{UPSERT_SAME} RETURNING id, v"));
+        assert_eq!(rows, [(1, 10)], "{place:?}");
+        // DO UPDATE ... WHERE refuses row 2: not counted, returned nor held
+        let refuses = "INSERT INTO t VALUES (2, 20, 2) ON CONFLICT (id) DO UPDATE SET v = 20 \
+                       WHERE t.v = 99";
+        let rows = returned(&mut a, &format!("{refuses} RETURNING id, v"));
+        assert_eq!(rows, [], "{place:?}");
+        assert_eq!(a.execute(refuses, ()).unwrap(), 0, "{place:?}");
+        assert!(
+            refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
+            "{place:?}"
+        );
+        // Before a write of row 2 that the probe below rolls back
+        assert_eq!(footprint(&db, &dir), before, "{place:?}");
+        assert!(
+            !refused(&db, "UPDATE t SET v = 21 WHERE id = 2"),
+            "{place:?}"
+        );
+        a.commit().unwrap();
+    }
+}
+
+#[test]
+fn an_upsert_meeting_a_row_twice_keeps_its_rule() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        // A conflict target refuses the second, leaving nothing held
+        let (db, dir) = open(place);
+        let before = footprint(&db, &dir);
+        let mut a = db.begin().unwrap();
+        let twice = a.execute(
+            "INSERT INTO t VALUES (1, 10, 1), (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+            (),
+        );
+        assert!(
+            matches!(&twice, Err(e) if e.to_string().contains("second time")),
+            "{place:?}: {twice:?}"
+        );
+        assert_eq!(footprint(&db, &dir), before, "{place:?}");
+        assert!(
+            !refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
+            "{place:?}"
+        );
+        a.rollback().unwrap();
+
+        // Without one, and ON DUPLICATE KEY UPDATE, update it again
+        for upsert in [
+            "ON CONFLICT DO UPDATE SET v = EXCLUDED.v",
+            "ON DUPLICATE KEY UPDATE v = EXCLUDED.v",
+        ] {
+            for (rows, v, writes) in [
+                ("(1, 10, 1), (1, 12, 1)", 12, true),
+                ("(1, 12, 1), (1, 12, 1)", 12, true),
+                ("(1, 10, 1), (1, 10, 1)", 10, false),
+            ] {
+                let at = format!("{place:?} {rows} {upsert}");
+                let (db, _dir) = open(place);
+                let sql = format!("INSERT INTO t VALUES {rows} {upsert}");
+                let mut count = 0;
+                let run = |txn: &mut Transaction| count = txn.execute(&sql, ()).unwrap();
+                assert_eq!(writes_row_one(&db, run), writes, "{at}");
+                assert_eq!(count, 2, "{at}");
+                // The older snapshot's write lands where nothing was written
+                let v = if writes { v } else { v + 100 };
+                assert_eq!(values(&db)[0], (1, v), "{at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_older_snapshot_upsert_leaving_a_changed_row_as_it_is_fails_at_the_statement() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        let mut old = db
+            .begin_with_isolation(IsolationLevel::SnapshotIsolation)
+            .unwrap();
+        old.query("SELECT v FROM t", ()).unwrap().for_each(drop);
+        db.execute("UPDATE t SET v = 11 WHERE id = 1", ()).unwrap();
+        // The snapshot reads v = 10 and leaves it so
+        let held = old.execute(UPSERT_SAME, ());
+        let _ = old.rollback();
+        assert!(
+            matches!(held, Err(Error::WriteConflict { .. })),
+            "{place:?}: {held:?}"
+        );
+    }
+}
+
+#[test]
+fn an_upsert_hold_ends_as_an_update_hold_does() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    let other = "UPDATE t SET v = 11 WHERE id = 1";
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        // A rollback lets it go
+        let mut a = db.begin().unwrap();
+        a.execute(UPSERT_SAME, ()).unwrap();
+        assert!(refused(&db, other), "{place:?}");
+        a.rollback().unwrap();
+        assert!(!refused(&db, other), "{place:?}: rollback");
+
+        // A commit that writes elsewhere keeps it until the commit is visible
+        let refused_then = Rc::new(RefCell::new(None));
+        let slot = Rc::clone(&refused_then);
+        let probe = db.clone();
+        let mut a = db.begin().unwrap();
+        a.execute(UPSERT_SAME, ()).unwrap();
+        a.execute("UPDATE u SET w = 1 WHERE id = 1", ()).unwrap();
+        test_failpoints::before_commit_visible(move || {
+            *slot.borrow_mut() = Some(refused(&probe, other));
+        });
+        a.commit().unwrap();
+        assert_eq!(*refused_then.borrow(), Some(true), "{place:?}");
+        assert!(!refused(&db, other), "{place:?}: after the commit");
+    }
+}
+
+#[test]
+fn an_upsert_whose_row_gave_up_its_key_holds_nothing() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    // The unique index read the hook follows is a hot row's
+    for place in [Place::Memory, Place::Hot] {
+        let (db, _dir) = open(place);
+        let mut a = db.begin().unwrap();
+        let mover = db.clone();
+        test_failpoints::after_unique_index_found(move || {
+            mover
+                .execute("UPDATE t SET k = 8 WHERE id = 1", ())
+                .unwrap();
+        });
+        let met = a.execute(
+            "INSERT INTO t VALUES (9, 10, 1) ON CONFLICT (k) DO UPDATE SET v = v",
+            (),
+        );
+        assert!(
+            matches!(met, Err(Error::WriteConflict { .. })),
+            "{place:?}: {met:?}"
+        );
+        assert!(
+            !refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
+            "{place:?}"
+        );
+        a.rollback().unwrap();
     }
 }
