@@ -1141,6 +1141,61 @@ fn a_table_rolled_back_in_an_open_transaction_keeps_its_conflicts() {
 }
 
 #[test]
+fn every_end_of_a_transaction_whose_table_was_rolled_back_lets_its_rows_go() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        for end in [
+            "rollback",
+            "drop",
+            "commit",
+            "failed commit",
+            "held only commit",
+            "held only rollback",
+        ] {
+            // A memory database's commit writes no log to fail
+            if matches!(place, Place::Memory) && end == "failed commit" {
+                continue;
+            }
+            let case = format!("{place:?} {end}");
+            let (db, dir) = open(place);
+            let mut txn = db.engine().begin_transaction().unwrap();
+            let mut table = txn.get_table("t").unwrap();
+            if !end.starts_with("held only") {
+                let mut set = |_: i64, mut row: Row| {
+                    row.set(1, Value::Integer(11)).unwrap();
+                    Ok((row, true))
+                };
+                table.update_by_row_ids(&[1], &mut set).unwrap();
+            }
+            let held = table.update_holding_by_row_ids(&[2], &mut same, Deadline::NONE);
+            assert!(matches!(held, Ok(1)), "{case}: {held:?}");
+            table.rollback();
+            drop(table);
+            match end {
+                "drop" => drop(txn),
+                "commit" | "held only commit" => txn.commit().unwrap(),
+                "failed commit" => {
+                    let own = dir.as_ref().unwrap().path().to_path_buf();
+                    test_failpoints::before_commit_marker(move || {
+                        test_failpoints::fail_wal_syncs_under(Some(&own));
+                    });
+                    let committed = txn.commit();
+                    test_failpoints::fail_wal_syncs_under(None);
+                    assert!(committed.is_err(), "{case}: {committed:?}");
+                }
+                _ => txn.rollback().unwrap(),
+            }
+            for id in 1..=3 {
+                assert!(
+                    !refused(&db, &format!("UPDATE t SET v = 31 WHERE id = {id}")),
+                    "{case} {id}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn rows_left_as_they_are_bind_the_transaction_to_no_layout() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {

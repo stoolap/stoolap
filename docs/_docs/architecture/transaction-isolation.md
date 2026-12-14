@@ -186,6 +186,8 @@ During rollback:
 2. The transaction is removed from the active transactions list
 3. If a transaction-specific isolation level was set, it reverts to the session default
 
+Through the storage API, `Table::rollback` and `Table::close` leave the table's changes and the rows it claimed with its transaction: until the transaction commits or rolls back, another transaction's write of those rows still fails with `write_conflict`.
+
 ## Concurrency Control
 
 Stoolap uses optimistic concurrency control with lock-free design:
