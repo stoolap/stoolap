@@ -1540,7 +1540,7 @@ fn a_key_update_stopped_at_its_deadline_lets_its_row_go() {
                 db.execute("BEGIN", ()).unwrap();
             }
             let stopped = by_key(|| {
-                test_failpoints::pass_deadline_after(DeadlineSite::Update, 0);
+                test_failpoints::pass_deadline_after_here(DeadlineSite::Update, 0);
                 let stopped = db.execute_with_timeout(KEY_SAME, (), 3_600_000);
                 test_failpoints::keep_deadlines();
                 stopped
@@ -1556,6 +1556,36 @@ fn a_key_update_stopped_at_its_deadline_lets_its_row_go() {
             if in_txn {
                 db.execute("COMMIT", ()).unwrap();
             }
+        }
+    }
+}
+
+/// An older snapshot's compiled key UPDATE that would leave a row as it is
+/// still matches the row when another transaction deleted it and committed
+/// since, and conflicts at the statement. Key 1 is found by the hot store's
+/// arena lookup, key 42 by its version chain
+#[test]
+fn an_older_snapshot_leaving_a_row_deleted_since_as_it_is_conflicts() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        for id in [1i64, 42] {
+            let (db, _dir) = open(place);
+            db.execute("INSERT INTO t VALUES (42, 420, 42)", ())
+                .unwrap();
+            if matches!(place, Place::Sealed) {
+                db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+            }
+            let mut old = db
+                .begin_with_isolation(IsolationLevel::SnapshotIsolation)
+                .unwrap();
+            old.query("SELECT v FROM t", ()).unwrap().for_each(drop);
+            db.execute("DELETE FROM t WHERE id = $1", (id,)).unwrap();
+            let same = by_key(|| old.execute("UPDATE t SET v = v WHERE id = $1", (id,)));
+            assert!(
+                matches!(same, Err(Error::WriteConflict { .. })),
+                "{place:?}, row {id}: {same:?}"
+            );
+            let _ = old.rollback();
         }
     }
 }

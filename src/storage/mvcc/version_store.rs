@@ -13016,8 +13016,8 @@ mod tests {
         }
     }
 
-    /// The rows a store claims after its undo let the claims go are let go
-    /// at its end: held, written, and the one the undo released already
+    /// The row a store claims after its undo let the claims go is let go
+    /// at its end, held or written, as is the one the undo released already
     #[test]
     fn a_claim_taken_after_an_undo_goes_at_the_end() {
         use crate::core::DataType;
@@ -13039,18 +13039,24 @@ mod tests {
         seed.commit().unwrap();
         let row = |id: i64| Row::from(vec![Value::from(id), Value::from(id * 10)]);
 
-        let mut txn = TransactionVersionStore::new(Arc::clone(&store), 2);
-        txn.put(1, row(1), false).unwrap();
-        txn.undo_publication();
-        assert!(txn.hold_claim(2, false).unwrap());
-        txn.put(3, row(3), false).unwrap();
-        for id in [2, 3] {
-            assert!(store.try_claim_row(id, 9).is_err(), "row {id} is claimed");
-        }
-        txn.rollback();
-        drop(txn);
-        for id in 1..=3 {
-            assert!(store.try_claim_row(id, 9).is_ok(), "row {id} is free");
+        // Each by a transaction of its own: a hold and a write clear the
+        // undo's mark at a place of their own
+        for (txn_id, held) in [(2, true), (4, false)] {
+            let mut txn = TransactionVersionStore::new(Arc::clone(&store), txn_id);
+            txn.put(1, row(1), false).unwrap();
+            txn.undo_publication();
+            if held {
+                assert!(txn.hold_claim(2, false).unwrap());
+            } else {
+                txn.put(2, row(2), false).unwrap();
+            }
+            assert!(store.try_claim_row(2, 9).is_err(), "held: {held}");
+            txn.rollback();
+            drop(txn);
+            for id in 1..=3 {
+                assert!(store.try_claim_row(id, 9).is_ok(), "held: {held}, row {id}");
+                store.release_row_claim(id, 9);
+            }
         }
     }
 
