@@ -4267,6 +4267,24 @@ impl VersionStore {
         self.key_stripes[key_stripe(row_id).trailing_zeros() as usize].lock()
     }
 
+    /// Whether `txn_id` may insert at `row_id`, a row it sees: the row holds
+    /// the key, also when its newest write is one `txn_id` published, unless
+    /// that write is another transaction's delete committed since, which
+    /// frees it. An open writer's write is a write conflict with it
+    pub fn check_seen_key(&self, row_id: i64, txn_id: i64) -> Result<(), Error> {
+        let versions = self.versions.read();
+        match self.newest_write(versions.get(row_id), txn_id) {
+            NewestWrite::Open(writer) => {
+                drop(versions);
+                Err(self.open_write(row_id, writer))
+            }
+            NewestWrite::Ended => Ok(()),
+            NewestWrite::Own | NewestWrite::Live(_) | NewestWrite::Absent => {
+                Err(Error::PrimaryKeyConstraint { row_id })
+            }
+        }
+    }
+
     /// Whether `txn_id` may publish new rows at `row_ids`: a key whose newest
     /// version is another transaction's committed live row is taken, and one
     /// whose writer, inserting or deleting, has not ended is a write conflict
@@ -10251,7 +10269,7 @@ impl TransactionVersionStore {
             // A new key over a version is judged by its writer before the
             // write binds anything: taken, held by an open writer, or free again
             if new_key && read_version.is_some() {
-                self.parent_store.check_new_keys(&[row_id], self.txn_id)?;
+                self.parent_store.check_seen_key(row_id, self.txn_id)?;
             }
             // Bound once the row is written, so a refused claim binds nothing
             let seen = match read_seen {

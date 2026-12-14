@@ -2360,7 +2360,7 @@ impl MVCCTable {
                 .get_visible_version(row_id, self.reader())
                 .is_some()
         {
-            self.version_store.check_new_keys(&[row_id], self.txn_id)?;
+            self.version_store.check_seen_key(row_id, self.txn_id)?;
         }
 
         // Check unique index constraints (READ lock).
