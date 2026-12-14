@@ -778,8 +778,9 @@ impl Transaction for MvccTransaction {
             for table in self.tables.values() {
                 ops.rollback_table(self.id, table.as_ref());
             }
-            // Clean up txn_version_stores entry to prevent memory leak
-            ops.rollback_all_tables(self.id, self.handed_out());
+            // The stores' rows and claims go now, once, whoever still holds
+            // a store: a table's rollback leaves them to the transaction's end
+            ops.rollback_all_tables(self.id, true);
         }
 
         // Record in WAL if not read-only

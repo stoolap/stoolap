@@ -186,6 +186,8 @@ During rollback:
 2. The transaction is removed from the active transactions list
 3. If a transaction-specific isolation level was set, it reverts to the session default
 
+Through the storage API, `Table::rollback` and `Table::close` undo nothing. The table's changes, the rows it claimed and a sealed table's pending deletions stay with its transaction, and its commit still writes them. Until the transaction commits or rolls back, another transaction's write of those rows fails with `write_conflict`. To undo the changes, roll back the transaction.
+
 ## Concurrency Control
 
 Stoolap uses optimistic concurrency control with lock-free design:
@@ -210,6 +212,14 @@ For SNAPSHOT isolation, Stoolap implements write-write conflict detection to pre
 After this statement conflict, the transaction stays open and can still write to an unaffected row. Repeating the same write in that transaction still uses the old snapshot and hits the same conflict. To retry the write against the new version, finish the old transaction and begin a new SNAPSHOT transaction.
 
 This ensures that concurrent transactions cannot overwrite each other's changes without detection.
+
+### Updates That Leave a Row As It Is
+
+An UPDATE may match a row and leave every value it assigns stored as it already is, as `SET v = v` does. Such a row is not written: it gets no new version, no index change and no WAL record. The transaction still holds the row until it ends, so another transaction's write to it fails with `write_conflict` while the transaction is open and until its commit is visible.
+
+Because nothing was written, the row does not conflict after the commit. A SNAPSHOT transaction that began before that commit can still write the row; it conflicts only if a write that changed a value committed since it began. For a SNAPSHOT transaction that leaves a row as it is, a change committed since it began fails the UPDATE statement itself, not its COMMIT.
+
+An application that relies on a write conflict to serialize transactions through a control row must change a value of that row, for example by incrementing a counter. Which UPDATE forms skip the write is not part of the contract: today the UPDATE of a single primary key and `INSERT ... ON CONFLICT DO UPDATE` still write the row.
 
 ### Types of Conflicts
 

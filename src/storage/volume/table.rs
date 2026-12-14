@@ -52,8 +52,8 @@ use crate::storage::mvcc::version_store::{
 };
 use crate::storage::traits::table::ScanAccess;
 use crate::storage::traits::{
-    CapturedGroups, ColdChange, FoundVersions, Index, IndexJudge, InsertCheck, PlannedUpdate,
-    QueryResult, Scanner, Table, VersionMark,
+    row_setter, CapturedGroups, ColdChange, FoundVersions, Index, IndexJudge, InsertCheck,
+    PlannedUpdate, QueryResult, RowSetter, Scanner, SetRow, Table, VersionMark,
 };
 
 use super::column::ZoneMap;
@@ -1080,6 +1080,9 @@ struct ColdPrepare {
     /// The volumes walked whole at a settled generation
     seen_segments: KeySet<u64>,
     changes: Vec<ColdChange>,
+    /// The rows the setter matched and left as they are, with the volume's
+    /// copy each was read as
+    same: Vec<(i64, Row)>,
     /// The ids named by the statement that no cold volume holds
     hot_ids: Vec<i64>,
 }
@@ -1098,6 +1101,8 @@ struct RoundSeen {
 struct PreparedCold<'m> {
     held: HeldRound<'m>,
     changes: Vec<ColdChange>,
+    /// The rows the setter matched and left as they are, with their copy
+    same: Vec<(i64, Row)>,
     /// The ids named by the statement that no cold volume holds
     hot_ids: Vec<i64>,
     /// Every row the setter ran on, changed or not
@@ -3352,7 +3357,7 @@ impl SegmentedTable {
         mgr: &'m super::manifest::SegmentManager,
         ids: Option<&[i64]>,
         where_expr: Option<&dyn Expression>,
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
         deadline: Deadline,
     ) -> Result<PreparedCold<'m>> {
         if !mgr.has_segments() {
@@ -3366,6 +3371,7 @@ impl SegmentedTable {
                         mgr,
                     },
                     changes: Vec::new(),
+                    same: Vec::new(),
                     hot_ids: ids.map(<[i64]>::to_vec).unwrap_or_default(),
                     visited: KeyMap::default(),
                 });
@@ -3400,6 +3406,7 @@ impl SegmentedTable {
         Ok(PreparedCold {
             held,
             changes: prep.changes,
+            same: prep.same,
             hot_ids: prep.hot_ids,
             visited: prep.visited,
         })
@@ -3491,18 +3498,25 @@ impl SegmentedTable {
         deadline: Deadline,
     ) -> Result<()> {
         let ColdPrepare {
-            changes, visited, ..
+            changes,
+            same,
+            visited,
+            ..
         } = prep;
-        for change in changes.iter() {
-            let read_from = visited.entry(change.row_id).or_insert(u64::MAX);
-            let row = (change.row_id, &change.old_row);
+        let read = (changes
+            .iter()
+            .map(|change| (change.row_id, &change.old_row)))
+        .chain(same.iter().map(|(row_id, row)| (*row_id, row)));
+        for row in read {
+            let read_from = visited.entry(row.0).or_insert(u64::MAX);
             self.revalidate_row(snap, cut, row, read_from, deadline)?;
         }
         Ok(())
     }
 
     /// A prepared row is still the row it was read from in `snap`: gone or
-    /// hot is another transaction's change; moved, it must read the same
+    /// hot is another transaction's change; moved, it must be stored the
+    /// same, bit for bit
     fn revalidate_row(
         &self,
         snap: &super::manifest::StatementSnapshot,
@@ -3516,7 +3530,13 @@ impl SegmentedTable {
         };
         if *read_from != seg_id {
             let mut reader = super::writer::RowReader::new(Arc::clone(&cs.volume));
-            if reader.row(idx, &cs.mapping)? != *old_row {
+            let row = reader.row(idx, &cs.mapping)?;
+            let stored_as_read = row.len() == old_row.len()
+                && row
+                    .iter()
+                    .zip(old_row.iter())
+                    .all(|(now, read)| now.stored_identical(read));
+            if !stored_as_read {
                 return Err(Self::write_conflict(&self.segment_mgr, row_id));
             }
             *read_from = seg_id;
@@ -3531,7 +3551,7 @@ impl SegmentedTable {
         snap: &super::manifest::StatementSnapshot,
         cut: &CommitCut,
         (ids, where_expr, deadline): (&[i64], Option<&dyn Expression>, Deadline),
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
         prep: &mut ColdPrepare,
     ) -> Result<()> {
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
@@ -3584,7 +3604,7 @@ impl SegmentedTable {
         cut: &CommitCut,
         where_expr: Option<&dyn Expression>,
         asks: &ReachAsks<'_>,
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
         prep: &mut ColdPrepare,
         deadline: Deadline,
     ) -> Result<()> {
@@ -3634,20 +3654,29 @@ impl SegmentedTable {
         Ok(())
     }
 
-    /// Runs the setter on one cold row and keeps its new version
+    /// Runs the setter on one cold row and keeps its new version, or the
+    /// row as read when the setter left it as it is
     fn prepare_cold_row(
         &self,
         seg_id: u64,
         row_id: i64,
         row: Row,
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
         prep: &mut ColdPrepare,
     ) -> Result<()> {
         let old_row = row.clone();
-        let (mut new_row, changed) = setter(row_id, row)?;
-        if !changed {
-            prep.visited.insert(row_id, seg_id);
-            return Ok(());
+        let (mut new_row, set) = setter(row_id, row)?;
+        match set {
+            SetRow::Skipped => {
+                prep.visited.insert(row_id, seg_id);
+                return Ok(());
+            }
+            SetRow::Same => {
+                prep.visited.insert(row_id, seg_id);
+                prep.same.push((row_id, old_row));
+                return Ok(());
+            }
+            SetRow::Changed => {}
         }
         // The unique keys the commit checks are the ones the publish writes
         self.hot.validate_row(&mut new_row)?;
@@ -3676,7 +3705,12 @@ impl SegmentedTable {
             return Ok(());
         }
         let mut claimed = 0;
-        let result = Self::claim_each(hot, mgr, rows, &row_id, seen, &mut claimed);
+        let mut claim = |id| {
+            hot.try_claim_row(id)?;
+            claimed += 1;
+            Ok(())
+        };
+        let result = Self::claim_each(hot, mgr, rows, &row_id, seen, &mut claim);
         if result.is_err() {
             for row in &rows[..claimed] {
                 hot.release_claim(row_id(row));
@@ -3685,21 +3719,78 @@ impl SegmentedTable {
         result
     }
 
-    /// Claims and checks the rows in order; `claimed` counts the rows
-    /// whose claim is held
+    /// Claims the sealed rows `plan` changes and holds the ones it leaves
+    /// as they are, under the fence `held` keeps, and returns the holds it
+    /// took; a refusal lets go of what the statement claimed
+    fn claim_planned(
+        &self,
+        plan: &PlannedUpdate,
+        held: &HeldRound<'_>,
+        deadline: Deadline,
+    ) -> Result<Vec<i64>> {
+        let seen = RoundSeen {
+            quiet: None,
+            tombstones: (!plan.cold.is_empty() || !plan.cold_same.is_empty())
+                .then(|| self.unfiltered_tombstones(held))
+                .flatten(),
+        };
+        let hot = self.hot.as_ref();
+        Self::claim_prepared(hot, &self.segment_mgr, &plan.cold, |c| c.row_id, &seen)?;
+        let holds = Self::hold_prepared(hot, &self.segment_mgr, &plan.cold_same, &seen, deadline);
+        if holds.is_err() {
+            for change in &plan.cold {
+                hot.release_claim(change.row_id);
+            }
+        }
+        holds
+    }
+
+    /// Holds the claims of the prepared rows the statement left as they
+    /// are, checked as `claim_prepared` checks its rows, and returns the
+    /// holds it took; a statement that fails, or the deadline passing,
+    /// gives them back
+    fn hold_prepared(
+        hot: &dyn Table,
+        mgr: &super::manifest::SegmentManager,
+        rows: &[(i64, Row)],
+        seen: &RoundSeen,
+        deadline: Deadline,
+    ) -> Result<Vec<i64>> {
+        let mut taken = Vec::with_capacity(rows.len());
+        if rows.is_empty() {
+            return Ok(taken);
+        }
+        let mut hold = |id| {
+            deadline.charge(DeadlineSite::StorageUpdate, 1)?;
+            if hot.hold_claim_row(id)? {
+                taken.push(id);
+            }
+            Ok(())
+        };
+        match Self::claim_each(hot, mgr, rows, &|row| row.0, seen, &mut hold) {
+            Ok(()) => Ok(taken),
+            Err(e) => {
+                for id in taken {
+                    hot.release_held_claim(id);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Claims, with `claim`, and checks the rows in order
     fn claim_each<T>(
         hot: &dyn Table,
         mgr: &super::manifest::SegmentManager,
         rows: &[T],
         row_id: &impl Fn(&T) -> i64,
         seen: &RoundSeen,
-        claimed: &mut usize,
+        claim: &mut impl FnMut(i64) -> Result<()>,
     ) -> Result<()> {
         let quiet = seen.quiet;
         for row in rows {
             let id = row_id(row);
-            hot.try_claim_row(id)?;
-            *claimed += 1;
+            claim(id)?;
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::cold_claim_taken();
             if quiet.is_none() && hot.has_row_id(id)? {
@@ -3741,7 +3832,7 @@ impl SegmentedTable {
     fn update_admitted_by_row_ids(
         &mut self,
         row_ids: &[i64],
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
         deadline: Deadline,
     ) -> Result<i32> {
         let txn_id = self.txn_id();
@@ -3751,21 +3842,11 @@ impl SegmentedTable {
             self.prepare_cold_updates(&self.segment_mgr, Some(row_ids), None, setter, deadline)?;
         let mut plan = PlannedUpdate {
             cold: prepared.changes,
+            cold_same: prepared.same,
+            deadline,
             ..PlannedUpdate::default()
         };
-        let seen = RoundSeen {
-            quiet: None,
-            tombstones: (!plan.cold.is_empty())
-                .then(|| self.unfiltered_tombstones(&prepared.held))
-                .flatten(),
-        };
-        Self::claim_prepared(
-            self.hot.as_ref(),
-            &self.segment_mgr,
-            &plan.cold,
-            |c| c.row_id,
-            &seen,
-        )?;
+        let held = self.claim_planned(&plan, &prepared.held, deadline)?;
         let planned = if prepared.hot_ids.is_empty() {
             Ok(())
         } else {
@@ -3776,29 +3857,40 @@ impl SegmentedTable {
                 deadline,
             )
         };
-        Self::publish_prepared(&mut self.hot, &self.segment_mgr, txn_id, plan, planned)
+        let mgr = &self.segment_mgr;
+        Self::publish_prepared(&mut self.hot, mgr, txn_id, (plan, held), planned)
     }
 
     /// Writes a plan whose sealed rows are claimed through the hot store,
-    /// each sealed row under its own id. A plan that failed, or a refused
-    /// publish, lets go of the claims the statement took
+    /// each sealed row under its own id, and `held`, the holds the
+    /// statement took of its rows left as they are. A plan that failed, or
+    /// a refused publish, lets go of the claims and holds it took
     fn publish_prepared(
         hot: &mut Box<dyn Table>,
         segment_mgr: &super::manifest::SegmentManager,
         txn_id: i64,
-        mut plan: PlannedUpdate,
+        (mut plan, held): (PlannedUpdate, Vec<i64>),
         planned: Result<()>,
     ) -> Result<i32> {
         // A new key, a hot row's or a sealed one's, is checked against the
         // volumes when the statement ends, so it may swap keys among its rows
         plan.compare_hot_keys = segment_mgr.has_segments();
-        let cold_keys_changed =
-            !plan.cold.is_empty() && cold_keys_changed(hot.as_ref(), &plan.cold)?;
-        let count = match planned.and_then(|()| hot.publish_update(&mut plan)) {
-            Ok(count) => count,
+        // Rows left as they are write no key and record no generation
+        let wrote = !plan.cold.is_empty() || !plan.hot.is_empty();
+        let published = planned.and_then(|()| {
+            let cold_keys_changed =
+                !plan.cold.is_empty() && cold_keys_changed(hot.as_ref(), &plan.cold)?;
+            let count = hot.publish_update(&mut plan)?;
+            Ok((count, cold_keys_changed))
+        });
+        let (count, cold_keys_changed) = match published {
+            Ok(published) => published,
             Err(e) => {
                 for change in &plan.cold {
                     hot.release_claim(change.row_id);
+                }
+                for &row_id in &held {
+                    hot.release_held_claim(row_id);
                 }
                 return Err(e);
             }
@@ -3811,7 +3903,7 @@ impl SegmentedTable {
         }
         if plan.hot_keys_changed || cold_keys_changed {
             segment_mgr.mark_txn_unchecked(txn_id);
-        } else if count > 0 {
+        } else if wrote {
             segment_mgr.record_txn_seal_generation(txn_id);
         }
         Ok(count)
@@ -6572,6 +6664,16 @@ impl Table for SegmentedTable {
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
         deadline: Deadline,
     ) -> Result<i32> {
+        self.update_holding(access, where_expr, &mut row_setter(setter), deadline)
+    }
+
+    fn update_holding(
+        &mut self,
+        access: ScanAccess<'_>,
+        where_expr: Option<&dyn Expression>,
+        setter: &mut RowSetter<'_>,
+        deadline: Deadline,
+    ) -> Result<i32> {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
@@ -6601,26 +6703,17 @@ impl Table for SegmentedTable {
         )?;
         let mut plan = PlannedUpdate {
             cold: prepared.changes,
+            cold_same: prepared.same,
+            deadline,
             ..PlannedUpdate::default()
         };
-        let seen = RoundSeen {
-            quiet: None,
-            tombstones: (!plan.cold.is_empty())
-                .then(|| self.unfiltered_tombstones(&prepared.held))
-                .flatten(),
-        };
-        Self::claim_prepared(
-            self.hot.as_ref(),
-            &self.segment_mgr,
-            &plan.cold,
-            |c| c.row_id,
-            &seen,
-        )?;
+        let held = self.claim_planned(&plan, &prepared.held, deadline)?;
         let skip = (!prepared.visited.is_empty()).then_some(&prepared.visited);
         let planned = self
             .hot
             .plan_update(access, where_expr, setter, skip, &mut plan, deadline);
-        Self::publish_prepared(&mut self.hot, &self.segment_mgr, txn_id, plan, planned)
+        let mgr = &self.segment_mgr;
+        Self::publish_prepared(&mut self.hot, mgr, txn_id, (plan, held), planned)
     }
 
     fn update_by_row_ids(
@@ -6635,6 +6728,15 @@ impl Table for SegmentedTable {
         &mut self,
         row_ids: &[i64],
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        deadline: Deadline,
+    ) -> Result<i32> {
+        self.update_holding_by_row_ids(row_ids, &mut row_setter(setter), deadline)
+    }
+
+    fn update_holding_by_row_ids(
+        &mut self,
+        row_ids: &[i64],
+        setter: &mut RowSetter<'_>,
         deadline: Deadline,
     ) -> Result<i32> {
         self.segment_mgr.check_writable()?;
@@ -8566,10 +8668,6 @@ impl Table for SegmentedTable {
     // =========================================================================
 
     fn close(&mut self) -> Result<()> {
-        // A closed transaction's finish owns its stores
-        let Ok(_admitted) = TxnGate::admit_for(&self.gate) else {
-            return Ok(());
-        };
         self.hot.close()
     }
 
@@ -8579,13 +8677,9 @@ impl Table for SegmentedTable {
     }
 
     fn rollback(&mut self) {
-        let Ok(_admitted) = TxnGate::admit_for(&self.gate) else {
-            return;
-        };
+        // The transaction's end drops the pending tombstones, as the hot
+        // store's rows and claims
         self.hot.rollback();
-        let txn_id = self.txn_id();
-        self.segment_mgr.rollback_pending_tombstones(txn_id);
-        self.segment_mgr.clear_txn_seal_generation(txn_id);
     }
 
     fn rollback_to_timestamp_with_pending(&self, timestamp: i64, retained: &[i64]) {
@@ -12336,7 +12430,7 @@ mod tests {
             &mut self,
             _: ScanAccess<'_>,
             _: Option<&dyn Expression>,
-            _: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+            _: &mut RowSetter<'_>,
             _: Option<&KeyMap<i64, u64>>,
             _: &mut PlannedUpdate,
             _: Deadline,

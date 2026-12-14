@@ -1348,7 +1348,8 @@ fn a_read_past_a_long_history_of_one_row_charges_its_versions() {
         "UPDATE l SET v = v WHERE g = 1 AND v < 0",
         100,
     );
-    charged(&hot, update, "UPDATE l SET v = v", 100);
+    // A row it changes: one left as it is would conflict at the statement
+    charged(&hot, update, "UPDATE l SET v = v + 1", 100);
     // The hot check of each sealed id walks its row's history
     charged(&cold, rows, "SELECT v FROM s WHERE id IN (1, 2)", 100);
     read(&hot, "ROLLBACK", &ctx).unwrap();

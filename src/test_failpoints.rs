@@ -563,6 +563,7 @@ thread_local! {
     static MISREAD_DELETE_WRITER: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
     static GC_ROWS_REMOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static ARENA_META_CLEARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SAME_ROWS_HOLDING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COLUMN_CHANGE_WAITING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static CHECKPOINT_CUT_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static CHECKPOINT_MANAGERS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -924,6 +925,19 @@ pub fn after_arena_meta_cleared(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn arena_meta_cleared() {
     let hook = ARENA_META_CLEARED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next UPDATE has read the hot rows it
+/// leaves as they are and is about to check and claim them
+pub fn before_same_rows_held(hook: impl FnOnce() + 'static) {
+    SAME_ROWS_HOLDING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn same_rows_holding() {
+    let hook = SAME_ROWS_HOLDING_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -1955,6 +1969,8 @@ thread_local! {
     /// The batch releases of row claims on this thread, each one a take of
     /// the claim map's write lock
     static CLAIM_BATCH_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The rows those batch releases named
+    static CLAIM_BATCH_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The batch releases of row claims on this thread so far
@@ -1962,8 +1978,14 @@ pub fn claim_batch_releases() -> usize {
     CLAIM_BATCH_RELEASES.with(std::cell::Cell::get)
 }
 
-pub(crate) fn claim_batch_released() {
+/// The rows the batch releases of row claims on this thread named so far
+pub fn claim_batch_rows() -> usize {
+    CLAIM_BATCH_ROWS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn claim_batch_released(rows: usize) {
     CLAIM_BATCH_RELEASES.with(|n| n.set(n.get() + 1));
+    CLAIM_BATCH_ROWS.with(|n| n.set(n.get() + rows));
 }
 
 /// Process-wide: IN members asked of a table's candidates
@@ -5180,6 +5202,7 @@ pub fn reset_all() {
     KEY_DELETE_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
     GC_ROWS_REMOVED_HOOK.with(|slot| *slot.borrow_mut() = None);
     ARENA_META_CLEARED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SAME_ROWS_HOLDING_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLUMN_CHANGE_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
     CHECKPOINT_CUT_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     CHECKPOINT_MANAGERS_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
@@ -5306,6 +5329,11 @@ pub fn pass_deadline_at_here(site: crate::executor::DeadlineSite) {
 /// them the deadline is passed at `site` and at every check
 pub fn pass_deadline_after_here(site: crate::executor::DeadlineSite, charges: usize) {
     DEADLINE_HERE.with(|here| here.set(Some(DeadlineHere::After(site, charges))));
+}
+
+/// A deadline an hour away, for a storage call a test passes it to
+pub fn an_hour_away() -> crate::executor::Deadline {
+    crate::executor::Deadline::after_ms(3_600_000)
 }
 
 /// Every statement with a deadline finds it passed at its next charge at
