@@ -11272,15 +11272,16 @@ impl TransactionVersionStore {
                     self.parent_store.release_row_claim(row_id, self.txn_id);
                 }
             } else {
-                // At least the rows no hold keeps go now
-                let unheld = (write_set.len()).saturating_sub(held.map_or(0, |held| held.len()));
-                let mut row_ids: Vec<i64> = Vec::with_capacity(unheld);
-                row_ids.extend(
-                    (write_set.drain())
-                        .map(|(row_id, _)| row_id)
-                        .filter(|&row_id| held.is_none_or(|held| !held.contains_key(row_id))),
-                );
-                if !row_ids.is_empty() {
+                let mut unheld = (write_set.drain())
+                    .map(|(row_id, _)| row_id)
+                    .filter(|&row_id| held.is_none_or(|held| !held.contains_key(row_id)));
+                // Rows every one held reserve nothing; from the first row no
+                // hold keeps, the entries left bound the list
+                if let Some(first) = unheld.next() {
+                    let mut row_ids: Vec<i64> =
+                        Vec::with_capacity(1 + unheld.size_hint().1.unwrap_or(0));
+                    row_ids.push(first);
+                    row_ids.extend(unheld);
                     // Sort by row_id to ensure deterministic locking order
                     row_ids.sort_unstable();
                     self.parent_store
@@ -12018,9 +12019,14 @@ impl TransactionVersionStore {
     }
 
     /// Rollback - discard local changes and release claims
-    pub fn rollback(&mut self) {
+    pub fn rollback(&self) {
         self.release_all_claims();
-        // The drop after it has no claim left to let go
+    }
+
+    /// `rollback` at the transaction's end: the drop after it has no claim
+    /// left to let go
+    pub(crate) fn roll_back_claims(&mut self) {
+        self.release_all_claims();
         if let Some(write_set) = self.write_set.as_mut() {
             write_set.clear();
         }
