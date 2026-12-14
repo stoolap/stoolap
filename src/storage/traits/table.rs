@@ -805,13 +805,15 @@ pub trait Table: Send + Sync + AsTable {
     fn release_claim(&self, _row_id: i64) {}
 
     /// Claims a sealed row an UPDATE matched and left as it is, held until
-    /// the transaction ends with no write; true when this claim is the
-    /// transaction's first on the row
+    /// the transaction ends with no write; true when a hold was taken, also
+    /// on a row held before: a statement that fails gives back each hold
+    /// that answered true with one `release_held_claim`
     fn hold_claim_row(&self, _row_id: i64) -> Result<bool> {
         Ok(false)
     }
 
-    /// Lets go of a claim `hold_claim_row` took first
+    /// Gives back one hold `hold_claim_row` took; the last one given back
+    /// lets the claim go
     fn release_held_claim(&self, _row_id: i64) {}
 
     /// Deletes rows matching the given expression

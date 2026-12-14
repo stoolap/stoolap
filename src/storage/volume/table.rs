@@ -3720,8 +3720,8 @@ impl SegmentedTable {
     }
 
     /// Claims the sealed rows `plan` changes and holds the ones it leaves
-    /// as they are, under the fence `held` keeps, and returns the holds new
-    /// to the transaction; a refusal lets go of what the statement claimed
+    /// as they are, under the fence `held` keeps, and returns the holds it
+    /// took; a refusal lets go of what the statement claimed
     fn claim_planned(
         &self,
         plan: &PlannedUpdate,
@@ -3747,8 +3747,8 @@ impl SegmentedTable {
 
     /// Holds the claims of the prepared rows the statement left as they
     /// are, checked as `claim_prepared` checks its rows, and returns the
-    /// ones new to the transaction; a statement that fails, or the
-    /// deadline passing, lets go of the claims it took first
+    /// holds it took; a statement that fails, or the deadline passing,
+    /// gives them back
     fn hold_prepared(
         hot: &dyn Table,
         mgr: &super::manifest::SegmentManager,
@@ -3861,9 +3861,9 @@ impl SegmentedTable {
     }
 
     /// Writes a plan whose sealed rows are claimed through the hot store,
-    /// each sealed row under its own id, and `held`, the holds of its rows
-    /// left as they are new to the transaction. A plan that failed, or a
-    /// refused publish, lets go of the claims the statement took
+    /// each sealed row under its own id, and `held`, the holds the
+    /// statement took of its rows left as they are. A plan that failed, or
+    /// a refused publish, lets go of the claims and holds it took
     fn publish_prepared(
         hot: &mut Box<dyn Table>,
         segment_mgr: &super::manifest::SegmentManager,

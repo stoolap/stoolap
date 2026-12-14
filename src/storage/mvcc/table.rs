@@ -3404,9 +3404,8 @@ impl MVCCTable {
 
     /// Holds the claims of the committed rows the statement left as they
     /// are, each checked under its claim to be the version it read, and
-    /// returns the claims new to the transaction. A row changed since, or
-    /// the deadline passing, refuses the statement, which lets go of the
-    /// claims it took. No seal moves a row meanwhile: only a persistent
+    /// returns the holds it took. A row changed since, or the deadline
+    /// passing, refuses the statement, which gives them back. No seal moves a row meanwhile: only a persistent
     /// database seals, and its UPDATE holds the seal fence from its read
     /// to here
     fn hold_same(
