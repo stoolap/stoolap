@@ -1862,6 +1862,13 @@ impl PublishHold {
         self.stores.push(txn_store);
     }
 
+    /// Keeps a store that publishes nothing and holds rows the transaction
+    /// matched and left as they are: their claims go when the commit is
+    /// visible or undone, not when the commit drops the store
+    pub fn hold_claims(&mut self, txn_store: Arc<TxnTableStore>) {
+        self.stores.push(txn_store);
+    }
+
     /// Waits, counted on none of its tables, while an index is built on
     /// any of them: the build waits for its table's count to reach zero,
     /// and the commit, counted again once none is built, reads the indexes
@@ -8700,6 +8707,30 @@ impl VersionStore {
         versions.get(row_id).map(|entry| entry.version.txn_id)
     }
 
+    /// The transaction of the newest change to `row_id`'s head, its write
+    /// or its delete; None when the hot store holds no version of it
+    pub(crate) fn newest_change_of(&self, row_id: i64) -> Option<i64> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let versions = self.versions.read();
+        versions
+            .get(row_id)
+            .map(|entry| newest_change(&entry.version))
+    }
+
+    /// A held row's refusal: its newest change, `head`'s, is not the
+    /// version the UPDATE read
+    pub(crate) fn held_read_changed(&self, row_id: i64, head: i64) -> Error {
+        let table = self.name_now();
+        Error::write_conflict(
+            table.as_str(),
+            Some(row_id),
+            Some(head),
+            format!("row {row_id} of table '{table}' was modified by another transaction"),
+        )
+    }
+
     /// The head of `row_id`'s chain whatever its visibility, read by a
     /// delete that holds the row's claim and waited for no longer than
     /// `deadline`. Every write of a live head sets its data and its arena
@@ -9180,6 +9211,11 @@ pub struct TransactionVersionStore {
     /// Write set for conflict detection
     /// Lazily allocated on first write to avoid allocation overhead for read-only queries
     write_set: Option<I64Map<WriteSetEntry>>,
+    /// Committed rows an UPDATE matched and left as they are, claimed and
+    /// not written, each with the write order of its first claim and
+    /// whether a volume holds it. Held until the commit is visible or the
+    /// transaction ends, and left out of the commit's conflict check
+    held: Option<I64Map<(i64, bool)>>,
     /// Index updates applied by commit, until the commit is visible or undone
     index_undo: Mutex<SmallVec<[IndexUndo; 2]>>,
     /// The keys the commit published before taking them out of the indexes,
@@ -9518,6 +9554,7 @@ impl TransactionVersionStore {
             parent_store,
             txn_id,
             write_set: None,
+            held: None,
             index_undo: Mutex::new(SmallVec::new()),
             removals: Mutex::new(None),
             commit_seq: AtomicI64::new(0),
@@ -9981,6 +10018,7 @@ impl TransactionVersionStore {
         drop(std::mem::take(&mut *self.applied.lock()));
         self.end_removals();
         self.index_undo.lock().clear();
+        self.release_held_claims();
     }
 
     /// The sequence the commit of this transaction publishes under, given
@@ -10722,6 +10760,61 @@ impl TransactionVersionStore {
         self.write_set
             .as_ref()
             .is_some_and(|ws| ws.values().any(|e| e.read_version.is_some() && !e.sealed))
+            || (self.held.as_ref()).is_some_and(|held| held.values().any(|&(_, sealed)| !sealed))
+    }
+
+    /// Whether the transaction holds rows it matched and left as they are
+    pub fn has_held_claims(&self) -> bool {
+        self.held.as_ref().is_some_and(|held| !held.is_empty())
+    }
+
+    /// Holds the claim on committed `row_id`, which an UPDATE matched and
+    /// left as it is, until the commit is visible or the transaction ends;
+    /// `sealed` when a volume holds it. A row of the transaction's own is
+    /// its already. True when the claim is new to the transaction; a row
+    /// held before keeps the write order of its first claim
+    pub fn hold_claim(&mut self, row_id: i64, sealed: bool) -> Result<bool, Error> {
+        if self.local_rows().contains(row_id) {
+            return Ok(false);
+        }
+        let claimed = (self.write_set.as_ref()).is_some_and(|ws| ws.contains_key(row_id));
+        let held = self.held.get_or_insert_with(I64Map::new);
+        if held.contains_key(row_id) {
+            return Ok(false);
+        }
+        if !claimed {
+            self.parent_store.try_claim_row(row_id, self.txn_id)?;
+        }
+        held.insert(row_id, (next_write_order(), sealed));
+        Ok(!claimed)
+    }
+
+    /// Lets go of a claim `hold_claim` took new, for a statement that failed
+    pub fn release_held(&mut self, row_id: i64) {
+        if (self.held.as_mut()).is_some_and(|held| held.remove(row_id).is_some())
+            && !self.claimed_otherwise(row_id)
+        {
+            self.parent_store.release_row_claim(row_id, self.txn_id);
+        }
+    }
+
+    /// The transaction holds `row_id`'s claim for a write: a local row, or
+    /// an entry of its write set
+    fn claimed_otherwise(&self, row_id: i64) -> bool {
+        self.local_rows().contains(row_id)
+            || (self.write_set.as_ref()).is_some_and(|ws| ws.contains_key(row_id))
+    }
+
+    /// The claims held on rows matched and left as they are go, once the
+    /// commit is visible or the transaction ends
+    fn release_held_claims(&self) {
+        let Some(held) = self.held.as_ref().filter(|held| !held.is_empty()) else {
+            return;
+        };
+        let mut row_ids: Vec<i64> = held.keys().collect();
+        row_ids.sort_unstable();
+        self.parent_store
+            .release_row_claims_batch(&row_ids, self.txn_id);
     }
 
     /// Returns true if this transaction has any uncommitted local changes
@@ -10731,7 +10824,9 @@ impl TransactionVersionStore {
 
     /// Whether the store holds rows or claims for a discard to let go
     pub(crate) fn holds_writes(&self) -> bool {
-        self.has_local_changes() || self.write_set.as_ref().is_some_and(|ws| !ws.is_empty())
+        self.has_local_changes()
+            || self.write_set.as_ref().is_some_and(|ws| !ws.is_empty())
+            || self.has_held_claims()
     }
 
     /// Returns the number of local changes (distinct row IDs)
@@ -11108,15 +11203,20 @@ impl TransactionVersionStore {
 
         // Release ALL claims from write_set (includes both local and external claims).
         // Must drain the entire write_set — external claims from track_external_claim()
-        // have no corresponding local_versions entry.
+        // have no corresponding local_versions entry. A held row has no
+        // version to guard it until the commit is visible: its claim stays
+        let held = self.held.as_ref().filter(|held| !held.is_empty());
         if let Some(write_set) = self.write_set.as_mut() {
-            if write_set.len() == 1 {
+            if write_set.len() == 1 && held.is_none() {
                 // Single-claim fast path: avoid Vec allocation
                 if let Some((row_id, _)) = write_set.drain().next() {
                     self.parent_store.release_row_claim(row_id, self.txn_id);
                 }
             } else {
-                let mut row_ids: Vec<i64> = write_set.drain().map(|(row_id, _)| row_id).collect();
+                let mut row_ids: Vec<i64> = (write_set.drain())
+                    .map(|(row_id, _)| row_id)
+                    .filter(|&row_id| held.is_none_or(|held| !held.contains_key(row_id)))
+                    .collect();
                 // Sort by row_id to ensure deterministic locking order
                 row_ids.sort_unstable();
                 self.parent_store
@@ -11903,22 +12003,42 @@ impl TransactionVersionStore {
         // A layout no surviving row was written under is not the
         // transaction's any more
         self.bound.retain(|(_, first)| *first <= timestamp);
+        // A row held from before the cut keeps its claim; one held after it
+        // lets it go with the writes undone
+        let mut unheld: Vec<i64> = Vec::new();
+        if let Some(held) = self.held.as_mut() {
+            held.retain(|row_id, &mut (order, _)| {
+                let kept = order <= timestamp;
+                if !kept {
+                    unheld.push(row_id);
+                }
+                kept
+            });
+        }
         let local = LocalRows {
             versions: self.local_versions.as_ref(),
             fresh: self.fresh.as_ref(),
         };
-        let Some(write_set) = self.write_set.as_mut() else {
-            return;
+        let held = self.held.as_ref();
+        let kept = |row_id: i64| {
+            local.contains(row_id)
+                || pending.binary_search(&row_id).is_ok()
+                || held.is_some_and(|held| held.contains_key(row_id))
         };
-        let mut released: Vec<i64> = write_set
-            .keys()
-            .filter(|&row_id| !local.contains(row_id) && pending.binary_search(&row_id).is_err())
-            .collect();
-        for &row_id in &released {
-            write_set.remove(row_id);
+        let mut released: Vec<i64> = Vec::new();
+        if let Some(write_set) = self.write_set.as_mut() {
+            released.extend(write_set.keys().filter(|&row_id| !kept(row_id)));
+            for &row_id in &released {
+                write_set.remove(row_id);
+            }
         }
+        let write_set = self.write_set.as_ref();
+        released.extend(unheld.into_iter().filter(|&row_id| {
+            !kept(row_id) && write_set.is_none_or(|ws| !ws.contains_key(row_id))
+        }));
         if !released.is_empty() {
             released.sort_unstable();
+            released.dedup();
             self.parent_store
                 .release_row_claims_batch(&released, self.txn_id);
         }
@@ -11950,7 +12070,8 @@ impl TransactionVersionStore {
     /// entry, while no other claim of the transaction met it and no local
     /// version of the row was written
     pub fn release_external_claim(&mut self, row_id: i64) {
-        let written = self.local_rows().contains(row_id);
+        let written = self.local_rows().contains(row_id)
+            || (self.held.as_ref()).is_some_and(|held| held.contains_key(row_id));
         let Some(write_set) = self.write_set.as_mut() else {
             return;
         };
@@ -11962,6 +12083,7 @@ impl TransactionVersionStore {
 
     /// Release all row claims held by this transaction
     pub(crate) fn release_all_claims(&self) {
+        self.release_held_claims();
         // A commit drained the set as it let its claims go
         let Some(write_set) = self.write_set.as_ref().filter(|set| !set.is_empty()) else {
             return;
@@ -12014,6 +12136,7 @@ impl TransactionVersionStore {
         if let Some(map) = self.write_set.take() {
             return_write_set_map(map);
         }
+        self.held = None;
     }
 }
 

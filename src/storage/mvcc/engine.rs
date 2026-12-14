@@ -12842,6 +12842,9 @@ impl TransactionEngineOperations for EngineOperations {
                 {
                     let store = txn_store.read();
                     if !store.has_local_changes() {
+                        if store.has_held_claims() {
+                            hold.hold_claims(Arc::clone(txn_store));
+                        }
                         continue;
                     }
                     store.note_commit_seq(commit_seq);

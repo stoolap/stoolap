@@ -43,8 +43,8 @@ use crate::storage::mvcc::version_store::{unique_beside_key, unique_error};
 use crate::storage::mvcc::RowVersion;
 use crate::storage::mvcc::{TransactionVersionStore, TxnTableStore, VersionStore};
 use crate::storage::traits::{
-    FoundVersions, Index, IndexJudge, InsertCheck, PlannedUpdate, QueryResult, ScanAccess, Scanner,
-    Table, VersionMark,
+    row_setter, FoundVersions, Index, IndexJudge, InsertCheck, PlannedUpdate, QueryResult,
+    RowSetter, ScanAccess, Scanner, SetRow, Table, VersionMark,
 };
 use crate::storage::volume::side_index::{resolve_all, Domain, Resolved};
 use crate::storage::MemoryResult;
@@ -3024,22 +3024,35 @@ impl MVCCTable {
     }
 
     /// Runs the setter on the planned hot rows from `start` on, in order,
-    /// keeping the rows it changed, each validated as an insert is
+    /// keeping the rows it changed, each validated as an insert is; a
+    /// committed row it left as it is moves to `hot_same`
     fn set_planned(
         &self,
         plan: &mut PlannedUpdate,
         start: usize,
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
     ) -> Result<()> {
         let mut kept = start;
         for i in start..plan.hot.len() {
             let id = plan.hot[i].0;
-            let (mut row, changed) = setter(id, std::mem::take(&mut plan.hot[i].1))?;
-            if changed {
-                self.validate_and_coerce_row(&mut row)?;
-                plan.hot[i].1 = row;
-                plan.hot.swap(kept, i);
-                kept += 1;
+            let (mut row, set) = setter(id, std::mem::take(&mut plan.hot[i].1))?;
+            match set {
+                SetRow::Skipped => {}
+                SetRow::Same if plan.hot[i].2.txn_id == self.txn_id => plan.own_same += 1,
+                SetRow::Same => {
+                    // The entry is dropped with the rows not kept
+                    let read = std::mem::replace(
+                        &mut plan.hot[i].2,
+                        RowVersion::new_with_timestamp(0, Row::new(), 0),
+                    );
+                    plan.hot_same.push((id, row, read));
+                }
+                SetRow::Changed => {
+                    self.validate_and_coerce_row(&mut row)?;
+                    plan.hot[i].1 = row;
+                    plan.hot.swap(kept, i);
+                    kept += 1;
+                }
             }
         }
         plan.hot.truncate(kept);
@@ -3053,7 +3066,7 @@ impl MVCCTable {
         &self,
         access: ScanAccess<'_>,
         where_expr: Option<&dyn Expression>,
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
         skip: Option<&KeyMap<i64, u64>>,
         plan: &mut PlannedUpdate,
         deadline: Deadline,
@@ -3309,7 +3322,7 @@ impl MVCCTable {
     fn plan_rows_by_id(
         &self,
         row_ids: &[i64],
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
         plan: &mut PlannedUpdate,
         deadline: Deadline,
     ) -> Result<()> {
@@ -3357,6 +3370,9 @@ impl MVCCTable {
         if count == 0 {
             return Ok(0);
         }
+        if !plan.hot_same.is_empty() {
+            self.hold_same(plan)?;
+        }
         if plan.compare_hot_keys && !plan.hot.is_empty() {
             plan.hot_keys_changed = self.hot_unique_keys_changed(plan);
         }
@@ -3370,6 +3386,37 @@ impl MVCCTable {
             .claim_rows_all_or_none(committed, self.txn_id)?;
         txn_versions.publish_planned(plan, layout);
         Ok(count)
+    }
+
+    /// Holds the claims of the committed rows the statement left as they
+    /// are, each checked under its claim to be the version it read: one
+    /// changed since refuses the statement, which lets go of the claims it
+    /// took. A row a seal moved since is written as the others are
+    fn hold_same(&self, plan: &mut PlannedUpdate) -> Result<()> {
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::same_rows_holding();
+        let mut txn_versions = self.writes()?;
+        let mut taken: Vec<i64> = Vec::new();
+        let mut held = || -> Result<()> {
+            for (row_id, row, read) in std::mem::take(&mut plan.hot_same) {
+                if txn_versions.hold_claim(row_id, false)? {
+                    taken.push(row_id);
+                }
+                match self.version_store.newest_change_of(row_id) {
+                    Some(head) if head == read.txn_id => {}
+                    Some(head) => return Err(self.version_store.held_read_changed(row_id, head)),
+                    None => plan.hot.push((row_id, row, read)),
+                }
+            }
+            Ok(())
+        };
+        let result = held();
+        if result.is_err() {
+            for row_id in taken {
+                txn_versions.release_held(row_id);
+            }
+        }
+        result
     }
 
     /// Whether a planned hot row's new row differs from the version read in
@@ -3994,6 +4041,16 @@ impl Table for MVCCTable {
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
         deadline: Deadline,
     ) -> Result<i32> {
+        self.update_holding(access, where_expr, &mut row_setter(setter), deadline)
+    }
+
+    fn update_holding(
+        &mut self,
+        access: ScanAccess<'_>,
+        where_expr: Option<&dyn Expression>,
+        setter: &mut RowSetter<'_>,
+        deadline: Deadline,
+    ) -> Result<i32> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let mut plan = PlannedUpdate::default();
         self.plan_rows(access, where_expr, setter, None, &mut plan, deadline)?;
@@ -4014,6 +4071,15 @@ impl Table for MVCCTable {
         setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
         deadline: Deadline,
     ) -> Result<i32> {
+        self.update_holding_by_row_ids(row_ids, &mut row_setter(setter), deadline)
+    }
+
+    fn update_holding_by_row_ids(
+        &mut self,
+        row_ids: &[i64],
+        setter: &mut RowSetter<'_>,
+        deadline: Deadline,
+    ) -> Result<i32> {
         let _admitted = TxnGate::admit_for(&self.gate)?;
         let mut plan = PlannedUpdate::default();
         self.plan_rows_by_id(row_ids, setter, &mut plan, deadline)?;
@@ -4024,7 +4090,7 @@ impl Table for MVCCTable {
         &mut self,
         access: ScanAccess<'_>,
         where_expr: Option<&dyn Expression>,
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
         skip: Option<&KeyMap<i64, u64>>,
         plan: &mut PlannedUpdate,
         deadline: Deadline,
@@ -4036,7 +4102,7 @@ impl Table for MVCCTable {
     fn plan_update_by_row_ids(
         &mut self,
         row_ids: &[i64],
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
         plan: &mut PlannedUpdate,
     ) -> Result<()> {
         self.plan_update_by_row_ids_with_deadline(row_ids, setter, plan, Deadline::NONE)
@@ -4045,7 +4111,7 @@ impl Table for MVCCTable {
     fn plan_update_by_row_ids_with_deadline(
         &mut self,
         row_ids: &[i64],
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
         plan: &mut PlannedUpdate,
         deadline: Deadline,
     ) -> Result<()> {
@@ -4209,6 +4275,20 @@ impl Table for MVCCTable {
         // A read handle holds no claim
         if let Ok(mut writes) = self.writes() {
             writes.release_external_claim(row_id);
+        }
+    }
+
+    fn hold_claim_row(&self, row_id: i64) -> Result<bool> {
+        let _admitted = TxnGate::admit_for(&self.gate)?;
+        self.writes()?.hold_claim(row_id, true)
+    }
+
+    fn release_held_claim(&self, row_id: i64) {
+        let Ok(_admitted) = TxnGate::admit_for(&self.gate) else {
+            return;
+        };
+        if let Ok(mut writes) = self.writes() {
+            writes.release_held(row_id);
         }
     }
 

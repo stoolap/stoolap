@@ -354,14 +354,55 @@ pub struct ColdChange {
     pub new_row: Row,
 }
 
+/// What an UPDATE's setter did with a row it was given
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SetRow {
+    /// The row does not match: it is not written
+    Skipped,
+    /// The row matches and its stored values stay as they are: it is
+    /// claimed until the transaction ends, not written
+    Same,
+    /// The row matches and is written
+    Changed,
+}
+
+impl From<bool> for SetRow {
+    fn from(changed: bool) -> Self {
+        match changed {
+            true => SetRow::Changed,
+            false => SetRow::Skipped,
+        }
+    }
+}
+
+/// The setter of an UPDATE that may answer [`SetRow::Same`]
+pub type RowSetter<'a> = dyn FnMut(i64, Row) -> Result<(Row, SetRow)> + 'a;
+
+/// A setter answering whether it changed the row, as one answering
+/// [`SetRow::Changed`] or [`SetRow::Skipped`]
+pub fn row_setter(
+    setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+) -> impl FnMut(i64, Row) -> Result<(Row, SetRow)> + '_ {
+    move |row_id, row| setter(row_id, row).map(|(row, changed)| (row, changed.into()))
+}
+
 /// What one UPDATE statement set and has not written yet
 #[derive(Default)]
 pub struct PlannedUpdate {
     pub cold: Vec<ColdChange>,
+    /// Sealed rows the statement matched and left as they are, each with
+    /// the volume's copy it read: claimed, not written
+    pub cold_same: Vec<(i64, Row)>,
     /// Hot rows in the order the setter ran on them, with the new row and
     /// the version read: the committed one, or for a row read from the
     /// transaction's own versions its txn id, data and `create_time`
     pub hot: smallvec::SmallVec<[(i64, Row, crate::storage::mvcc::RowVersion); 1]>,
+    /// Committed hot rows the statement matched and left as they are, as
+    /// `hot` keeps them: claimed, not written
+    pub hot_same: Vec<(i64, Row, crate::storage::mvcc::RowVersion)>,
+    /// Rows of the transaction's own the statement matched and left as
+    /// they are: already its own, nothing to claim or write
+    pub own_same: usize,
     /// Set by the caller: the publish compares the hot rows' unique keys
     /// with the versions read
     pub compare_hot_keys: bool,
@@ -371,8 +412,13 @@ pub struct PlannedUpdate {
 }
 
 impl PlannedUpdate {
+    /// The rows the statement matched
     pub fn len(&self) -> usize {
-        self.cold.len() + self.hot.len()
+        self.cold.len()
+            + self.hot.len()
+            + self.cold_same.len()
+            + self.hot_same.len()
+            + self.own_same
     }
 
     pub fn is_empty(&self) -> bool {
@@ -555,13 +601,38 @@ pub trait Table: Send + Sync + AsTable {
         self.update_by_row_ids(row_ids, setter)
     }
 
+    /// `update` for a plain UPDATE, whose setter may answer that a row it
+    /// matched stays as it is: such a row is claimed until the transaction
+    /// ends and not written. The default writes it
+    fn update_holding(
+        &mut self,
+        access: ScanAccess<'_>,
+        where_expr: Option<&dyn Expression>,
+        setter: &mut RowSetter<'_>,
+        deadline: Deadline,
+    ) -> Result<i32> {
+        let mut writes = |id, row| setter(id, row).map(|(row, set)| (row, set != SetRow::Skipped));
+        self.update(access, where_expr, &mut writes, deadline)
+    }
+
+    /// `update_by_row_ids_with_deadline` as `update_holding` is `update`
+    fn update_holding_by_row_ids(
+        &mut self,
+        row_ids: &[i64],
+        setter: &mut RowSetter<'_>,
+        deadline: Deadline,
+    ) -> Result<i32> {
+        let mut writes = |id, row| setter(id, row).map(|(row, set)| (row, set != SetRow::Skipped));
+        self.update_by_row_ids_with_deadline(row_ids, &mut writes, deadline)
+    }
+
     /// Runs the setter on the rows `update` sets, except the ids in `skip`,
     /// and adds what it set to `plan` without writing it
     fn plan_update(
         &mut self,
         _access: ScanAccess<'_>,
         _where_expr: Option<&dyn Expression>,
-        _setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        _setter: &mut RowSetter<'_>,
         _skip: Option<&KeyMap<i64, u64>>,
         _plan: &mut PlannedUpdate,
         _deadline: Deadline,
@@ -574,7 +645,7 @@ pub trait Table: Send + Sync + AsTable {
     fn plan_update_by_row_ids(
         &mut self,
         _row_ids: &[i64],
-        _setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        _setter: &mut RowSetter<'_>,
         _plan: &mut PlannedUpdate,
     ) -> Result<()> {
         Err(Error::NotSupported("plan_update_by_row_ids".to_string()))
@@ -585,7 +656,7 @@ pub trait Table: Send + Sync + AsTable {
     fn plan_update_by_row_ids_with_deadline(
         &mut self,
         row_ids: &[i64],
-        setter: &mut dyn FnMut(i64, Row) -> Result<(Row, bool)>,
+        setter: &mut RowSetter<'_>,
         plan: &mut PlannedUpdate,
         deadline: Deadline,
     ) -> Result<()> {
@@ -728,6 +799,16 @@ pub trait Table: Send + Sync + AsTable {
     /// Lets go of a claim `try_claim_row` took, unless another claim of the
     /// transaction met it or the row was written since
     fn release_claim(&self, _row_id: i64) {}
+
+    /// Claims a sealed row an UPDATE matched and left as it is, held until
+    /// the transaction ends with no write; true when this claim is the
+    /// transaction's first on the row
+    fn hold_claim_row(&self, _row_id: i64) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Lets go of a claim `hold_claim_row` took first
+    fn release_held_claim(&self, _row_id: i64) {}
 
     /// Deletes rows matching the given expression
     ///
