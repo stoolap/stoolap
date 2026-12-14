@@ -3947,14 +3947,14 @@ impl Executor {
             None => None,
         };
         // Create a setter function that applies the ON DUPLICATE KEY UPDATE
-        let mut setter = |id: i64, row: Row| -> Result<(Row, bool)> {
+        let mut setter = |id: i64, row: Row| -> Result<(Row, SetRow)> {
             met = true;
             if let Some(index) = &key_index
                 && !(index.column_ids().iter())
                     .all(|&at| row.get(at as usize) == insert_values.get(at as usize))
             {
                 gave_up = Some(id);
-                return Ok((row, false));
+                return Ok((row, SetRow::Skipped));
             }
             let mut row = match effective.widens {
                 true => super::prepared_select::widened(row, id),
@@ -3983,7 +3983,7 @@ impl Executor {
                     if effective.widens {
                         row.pop();
                     }
-                    return Ok((row, false));
+                    return Ok((row, SetRow::Skipped));
                 }
             }
 
@@ -4017,8 +4017,15 @@ impl Executor {
             let changed = !updates_to_apply.is_empty();
             let original = key_set.map(|_| row.clone());
             let mut fk_moved = false;
+            let mut stored_same = true;
             for (idx, new_value) in updates_to_apply {
-                if let Some(old) = row.get(idx).filter(|old| **old != new_value) {
+                let old = row.get(idx);
+                // A value stored as it is is also equal: nothing to record or set
+                if stored_same && old.is_some_and(|old| old.stored_identical(&new_value)) {
+                    continue;
+                }
+                stored_same = false;
+                if let Some(old) = old.filter(|old| **old != new_value) {
                     if !old.is_null() && fks_by_ref_col.contains_key(&idx) {
                         ref_changes.push((idx, old.clone(), new_value.clone()));
                     }
@@ -4052,10 +4059,16 @@ impl Executor {
                     original.pop();
                 }
                 moves.push((id, row));
-                return Ok((original, true));
+                return Ok((original, SetRow::Changed));
             }
 
-            Ok((row, changed))
+            // A row whose values all stay stored as they are is claimed, not written
+            let set = match (changed, stored_same) {
+                (false, _) => SetRow::Skipped,
+                (true, true) => SetRow::Same,
+                (true, false) => SetRow::Changed,
+            };
+            Ok((row, set))
         };
 
         // Prefer direct row_id lookup when we have a concrete conflicting row_id.
@@ -4065,11 +4078,11 @@ impl Executor {
         let updated = if row_id != i64::MIN {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::updating_by_row_ids();
-            table.update_by_row_ids_with_deadline(&[row_id], &mut setter, ctx.deadline_of_call())?
+            table.update_holding_by_row_ids(&[row_id], &mut setter, ctx.deadline_of_call())?
         } else {
             let plan = where_expr.as_deref().and_then(|e| table.index_plan(e));
             let access = plan.as_ref().map_or(ScanAccess::Seq, ScanAccess::Index);
-            table.update(
+            table.update_holding(
                 access,
                 where_expr.as_deref(),
                 &mut setter,

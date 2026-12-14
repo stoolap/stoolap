@@ -217,11 +217,11 @@ This ensures that concurrent transactions cannot overwrite each other's changes 
 
 ### Updates That Leave a Row As It Is
 
-An UPDATE may match a row and leave every value it assigns stored as it already is, as `SET v = v` does. Such a row is not written: it gets no new version, no index change and no WAL record. The transaction still holds the row until it ends, so another transaction's write to it fails with `write_conflict` while the transaction is open and until its commit is visible.
+An UPDATE, or the update of an upsert (`INSERT ... ON CONFLICT DO UPDATE`, `ON DUPLICATE KEY UPDATE`), may match a row and leave every value it assigns stored as it already is, as `SET v = v` does. Such a row is not written: it gets no new version, no index change and no WAL record. The transaction still holds the row until it ends, so another transaction's write to it fails with `write_conflict` while the transaction is open and until its commit is visible.
 
-Because nothing was written, the row does not conflict after the commit. A SNAPSHOT transaction that began before that commit can still write the row; it conflicts only if a write that changed a value committed since it began. For a SNAPSHOT transaction that leaves a row as it is, a change committed since it began fails the UPDATE statement itself, not its COMMIT.
+Because nothing was written, the row does not conflict after the commit. A SNAPSHOT transaction that began before that commit can still write the row; it conflicts only if a write that changed a value committed since it began. For a SNAPSHOT transaction that leaves a row as it is, a change committed since it began fails the statement itself, not its COMMIT. An upsert that leaves its row as it is still counts it as updated and returns it through RETURNING.
 
-An application that relies on a write conflict to serialize transactions through a control row must change a value of that row, for example by incrementing a counter. Which UPDATE forms skip the write is not part of the contract: today `INSERT ... ON CONFLICT DO UPDATE` and the updates a foreign key action makes still write the row.
+An application that relies on a write conflict to serialize transactions through a control row must change a value of that row, for example by incrementing a counter. Which UPDATE forms skip the write is not part of the contract. A foreign key action writes only the child rows whose value it changes; a child row it would leave as it is is neither written nor held.
 
 ### Types of Conflicts
 
