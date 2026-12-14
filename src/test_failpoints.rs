@@ -1969,6 +1969,8 @@ thread_local! {
     /// The batch releases of row claims on this thread, each one a take of
     /// the claim map's write lock
     static CLAIM_BATCH_RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The rows those batch releases named
+    static CLAIM_BATCH_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The batch releases of row claims on this thread so far
@@ -1976,8 +1978,14 @@ pub fn claim_batch_releases() -> usize {
     CLAIM_BATCH_RELEASES.with(std::cell::Cell::get)
 }
 
-pub(crate) fn claim_batch_released() {
+/// The rows the batch releases of row claims on this thread named so far
+pub fn claim_batch_rows() -> usize {
+    CLAIM_BATCH_ROWS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn claim_batch_released(rows: usize) {
     CLAIM_BATCH_RELEASES.with(|n| n.set(n.get() + 1));
+    CLAIM_BATCH_ROWS.with(|n| n.set(n.get() + rows));
 }
 
 /// Process-wide: IN members asked of a table's candidates

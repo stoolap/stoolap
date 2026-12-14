@@ -1023,23 +1023,83 @@ fn a_commit_lets_its_held_rows_go_once() {
 fn a_rollback_lets_its_held_and_written_rows_go_once() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
-        let mut a = db.begin().unwrap();
-        a.execute("UPDATE t SET v = v WHERE id > 0", ()).unwrap();
-        a.execute("UPDATE t SET v = v + 1 WHERE id > 0", ())
-            .unwrap();
-        let before = test_failpoints::claim_batch_releases();
-        a.rollback().unwrap();
-        drop(a);
-        assert_eq!(
-            test_failpoints::claim_batch_releases() - before,
-            1,
-            "{place:?}"
-        );
-        assert!(
-            !refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
-            "{place:?}"
-        );
+        // Held and written rows: all of them, or rows 1 and 2 held and rows
+        // 2 and 3 written
+        for (held, written, rows) in [("id > 0", "id > 0", 3), ("id < 3", "id > 1", 2)] {
+            let (db, _dir) = open(place);
+            let mut a = db.begin().unwrap();
+            a.execute(&format!("UPDATE t SET v = v WHERE {held}"), ())
+                .unwrap();
+            a.execute(&format!("UPDATE t SET v = v + 1 WHERE {written}"), ())
+                .unwrap();
+            let batches = test_failpoints::claim_batch_releases();
+            let named = test_failpoints::claim_batch_rows();
+            a.rollback().unwrap();
+            drop(a);
+            // The rollback names each row once; the drop after it lets the
+            // written rows go again, as with no row held
+            assert_eq!(
+                test_failpoints::claim_batch_releases() - batches,
+                2,
+                "{place:?} {held}"
+            );
+            assert_eq!(
+                test_failpoints::claim_batch_rows() - named,
+                3 + rows,
+                "{place:?} {held}"
+            );
+            for id in 1..=3 {
+                assert!(
+                    !refused(&db, &format!("UPDATE t SET v = 11 WHERE id = {id}")),
+                    "{place:?} {held} {id}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_table_rolled_back_in_an_open_transaction_keeps_its_conflicts() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        // A column with no index, and one with a unique index
+        for (column, at) in [(1, "v"), (2, "k")] {
+            for closed in [false, true] {
+                let (db, _dir) = open(place);
+                let mut txn = db.engine().begin_transaction().unwrap();
+                let mut table = txn.get_table("t").unwrap();
+                let mut set = |_: i64, mut row: Row| {
+                    row.set(column, Value::Integer(11)).unwrap();
+                    Ok((row, true))
+                };
+                table.update_by_row_ids(&[1], &mut set).unwrap();
+                match closed {
+                    true => table.close().unwrap(),
+                    false => table.rollback(),
+                }
+                drop(table);
+                // The claim is let go; the row's write still stands
+                db.execute(&format!("UPDATE t SET {at} = 22 WHERE id = 1"), ())
+                    .unwrap();
+                let committed = txn.commit();
+                let case = format!("{place:?} {at} closed {closed}: {committed:?}");
+                assert!(
+                    matches!(committed, Err(Error::WriteConflict { .. })),
+                    "{case}"
+                );
+                let found: Vec<i64> = db
+                    .query(&format!("SELECT id FROM t WHERE {at} = 22"), ())
+                    .unwrap()
+                    .map(|row| row.unwrap().get::<i64>(0).unwrap())
+                    .collect();
+                assert_eq!(found, [1], "{case}");
+                let found = db
+                    .query(&format!("SELECT id FROM t WHERE {at} = 11"), ())
+                    .unwrap()
+                    .count();
+                assert_eq!(found, 0, "{case}");
+            }
+        }
     }
 }
 

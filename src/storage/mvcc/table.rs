@@ -4922,7 +4922,7 @@ impl Table for MVCCTable {
         };
         // Rollback any uncommitted changes
         if let Some(store) = &self.txn_versions {
-            store.write_store().roll_back_claims();
+            store.write_store().rollback();
         }
         Ok(())
     }
@@ -4936,7 +4936,7 @@ impl Table for MVCCTable {
             return;
         };
         if let Some(store) = &self.txn_versions {
-            store.write_store().roll_back_claims();
+            store.write_store().rollback();
         }
     }
 

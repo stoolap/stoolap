@@ -7033,7 +7033,7 @@ impl VersionStore {
     #[inline]
     pub fn release_row_claims_batch(&self, row_ids: &[i64], txn_id: i64) {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::claim_batch_released();
+        crate::test_failpoints::claim_batch_released(row_ids.len());
         let mut map = self.uncommitted_writes.write();
         for &row_id in row_ids {
             if let Some(&v) = map.get(row_id)
@@ -12021,15 +12021,6 @@ impl TransactionVersionStore {
     /// Rollback - discard local changes and release claims
     pub fn rollback(&self) {
         self.release_all_claims();
-    }
-
-    /// `rollback` at the transaction's end: the drop after it has no claim
-    /// left to let go
-    pub(crate) fn roll_back_claims(&mut self) {
-        self.release_all_claims();
-        if let Some(write_set) = self.write_set.as_mut() {
-            write_set.clear();
-        }
     }
 
     /// Retain claims for surviving cold tombstones as well as local versions.
