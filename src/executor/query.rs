@@ -3486,8 +3486,10 @@ impl Executor {
     }
 
     /// Whether the semantic cache answers, and keeps, a read of base table
-    /// `table`'s rows: no AS OF point, every column of each row read
-    /// (`whole_rows`), by reads no older than a stamp taken before them, as
+    /// `table`'s rows: no AS OF point, whole rows asked for (`whole_rows`:
+    /// a statement's SELECT *, or a join side with no condition, LIMIT or
+    /// OFFSET of its own; the join checks the columns its scan reads once
+    /// the table is open), by reads no older than a stamp taken before them, as
     /// a cached subquery's are, and by a filter the cache's rule takes,
     /// asked only once the cheaper checks pass; a CTE of the same name is
     /// not the table the stamp names. Each entry to the cache asks this one
