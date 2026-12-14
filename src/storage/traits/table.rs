@@ -401,8 +401,12 @@ pub struct PlannedUpdate {
     /// each with the version read: claimed, not written
     pub hot_same: Vec<(i64, crate::storage::mvcc::RowVersion)>,
     /// Rows of the transaction's own the statement matched and left as
-    /// they are: already its own, nothing to claim or write
-    pub own_same: usize,
+    /// they are, each with the `create_time` of the version read: already
+    /// its own, nothing to claim or write
+    pub own_same: Vec<(i64, i64)>,
+    /// The statement's deadline, which the holds of the rows left as they
+    /// are charge
+    pub deadline: Deadline,
     /// Set by the caller: the publish compares the hot rows' unique keys
     /// with the versions read
     pub compare_hot_keys: bool,
@@ -418,7 +422,7 @@ impl PlannedUpdate {
             + self.hot.len()
             + self.cold_same.len()
             + self.hot_same.len()
-            + self.own_same
+            + self.own_same.len()
     }
 
     pub fn is_empty(&self) -> bool {

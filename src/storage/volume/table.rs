@@ -3720,9 +3720,14 @@ impl SegmentedTable {
     }
 
     /// Claims the sealed rows `plan` changes and holds the ones it leaves
-    /// as they are, under the fence `held` keeps; a refusal lets go of
-    /// what the statement claimed
-    fn claim_planned(&self, plan: &PlannedUpdate, held: &HeldRound<'_>) -> Result<()> {
+    /// as they are, under the fence `held` keeps, and returns the holds new
+    /// to the transaction; a refusal lets go of what the statement claimed
+    fn claim_planned(
+        &self,
+        plan: &PlannedUpdate,
+        held: &HeldRound<'_>,
+        deadline: Deadline,
+    ) -> Result<Vec<i64>> {
         let seen = RoundSeen {
             quiet: None,
             tombstones: (!plan.cold.is_empty() || !plan.cold_same.is_empty())
@@ -3731,7 +3736,7 @@ impl SegmentedTable {
         };
         let hot = self.hot.as_ref();
         Self::claim_prepared(hot, &self.segment_mgr, &plan.cold, |c| c.row_id, &seen)?;
-        let holds = Self::hold_prepared(hot, &self.segment_mgr, &plan.cold_same, &seen);
+        let holds = Self::hold_prepared(hot, &self.segment_mgr, &plan.cold_same, &seen, deadline);
         if holds.is_err() {
             for change in &plan.cold {
                 hot.release_claim(change.row_id);
@@ -3741,31 +3746,36 @@ impl SegmentedTable {
     }
 
     /// Holds the claims of the prepared rows the statement left as they
-    /// are, checked as `claim_prepared` checks its rows; a statement that
-    /// fails lets go of the claims it took first
+    /// are, checked as `claim_prepared` checks its rows, and returns the
+    /// ones new to the transaction; a statement that fails, or the
+    /// deadline passing, lets go of the claims it took first
     fn hold_prepared(
         hot: &dyn Table,
         mgr: &super::manifest::SegmentManager,
         rows: &[(i64, Row)],
         seen: &RoundSeen,
-    ) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
+        deadline: Deadline,
+    ) -> Result<Vec<i64>> {
         let mut taken = Vec::new();
+        if rows.is_empty() {
+            return Ok(taken);
+        }
         let mut hold = |id| {
+            deadline.charge(DeadlineSite::StorageUpdate, 1)?;
             if hot.hold_claim_row(id)? {
                 taken.push(id);
             }
             Ok(())
         };
-        let result = Self::claim_each(hot, mgr, rows, &|row| row.0, seen, &mut hold);
-        if result.is_err() {
-            for id in taken {
-                hot.release_held_claim(id);
+        match Self::claim_each(hot, mgr, rows, &|row| row.0, seen, &mut hold) {
+            Ok(()) => Ok(taken),
+            Err(e) => {
+                for id in taken {
+                    hot.release_held_claim(id);
+                }
+                Err(e)
             }
         }
-        result
     }
 
     /// Claims, with `claim`, and checks the rows in order
@@ -3835,7 +3845,7 @@ impl SegmentedTable {
             cold_same: prepared.same,
             ..PlannedUpdate::default()
         };
-        self.claim_planned(&plan, &prepared.held)?;
+        let held = self.claim_planned(&plan, &prepared.held, deadline)?;
         let planned = if prepared.hot_ids.is_empty() {
             Ok(())
         } else {
@@ -3846,29 +3856,38 @@ impl SegmentedTable {
                 deadline,
             )
         };
-        Self::publish_prepared(&mut self.hot, &self.segment_mgr, txn_id, plan, planned)
+        let mgr = &self.segment_mgr;
+        Self::publish_prepared(&mut self.hot, mgr, txn_id, (plan, held), planned)
     }
 
     /// Writes a plan whose sealed rows are claimed through the hot store,
-    /// each sealed row under its own id. A plan that failed, or a refused
-    /// publish, lets go of the claims the statement took
+    /// each sealed row under its own id, and `held`, the holds of its rows
+    /// left as they are new to the transaction. A plan that failed, or a
+    /// refused publish, lets go of the claims the statement took
     fn publish_prepared(
         hot: &mut Box<dyn Table>,
         segment_mgr: &super::manifest::SegmentManager,
         txn_id: i64,
-        mut plan: PlannedUpdate,
+        (mut plan, held): (PlannedUpdate, Vec<i64>),
         planned: Result<()>,
     ) -> Result<i32> {
         // A new key, a hot row's or a sealed one's, is checked against the
         // volumes when the statement ends, so it may swap keys among its rows
         plan.compare_hot_keys = segment_mgr.has_segments();
-        let cold_keys_changed =
-            !plan.cold.is_empty() && cold_keys_changed(hot.as_ref(), &plan.cold)?;
-        let count = match planned.and_then(|()| hot.publish_update(&mut plan)) {
-            Ok(count) => count,
+        let published = planned.and_then(|()| {
+            let cold_keys_changed =
+                !plan.cold.is_empty() && cold_keys_changed(hot.as_ref(), &plan.cold)?;
+            let count = hot.publish_update(&mut plan)?;
+            Ok((count, cold_keys_changed))
+        });
+        let (count, cold_keys_changed) = match published {
+            Ok(published) => published,
             Err(e) => {
                 for change in &plan.cold {
                     hot.release_claim(change.row_id);
+                }
+                for &row_id in &held {
+                    hot.release_held_claim(row_id);
                 }
                 return Err(e);
             }
@@ -6684,12 +6703,13 @@ impl Table for SegmentedTable {
             cold_same: prepared.same,
             ..PlannedUpdate::default()
         };
-        self.claim_planned(&plan, &prepared.held)?;
+        let held = self.claim_planned(&plan, &prepared.held, deadline)?;
         let skip = (!prepared.visited.is_empty()).then_some(&prepared.visited);
         let planned = self
             .hot
             .plan_update(access, where_expr, setter, skip, &mut plan, deadline);
-        Self::publish_prepared(&mut self.hot, &self.segment_mgr, txn_id, plan, planned)
+        let mgr = &self.segment_mgr;
+        Self::publish_prepared(&mut self.hot, mgr, txn_id, (plan, held), planned)
     }
 
     fn update_by_row_ids(

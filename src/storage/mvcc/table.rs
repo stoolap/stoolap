@@ -3038,7 +3038,9 @@ impl MVCCTable {
             let (row, set) = setter(id, std::mem::take(&mut plan.hot[i].1))?;
             match set {
                 SetRow::Skipped => {}
-                SetRow::Same if plan.hot[i].2.txn_id == self.txn_id => plan.own_same += 1,
+                SetRow::Same if plan.hot[i].2.txn_id == self.txn_id => {
+                    plan.own_same.push((id, plan.hot[i].2.create_time));
+                }
                 SetRow::Same => {
                     // The entry is dropped with the rows not kept
                     let read = std::mem::replace(
@@ -3075,6 +3077,7 @@ impl MVCCTable {
         let schema = &self.cached_schema;
         let skipped = |row_id: i64| skip.is_some_and(|skip| skip.contains_key(&row_id));
         let start = plan.hot.len();
+        plan.deadline = deadline;
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
 
         if let Some(expr) = where_expr {
@@ -3329,6 +3332,7 @@ impl MVCCTable {
     ) -> Result<()> {
         let schema = &self.cached_schema;
         let start = plan.hot.len();
+        plan.deadline = deadline;
         plan.hot.reserve_exact(row_ids.len());
         let mut remaining_row_ids: Vec<i64> = Vec::with_capacity(row_ids.len());
         {
@@ -3371,36 +3375,50 @@ impl MVCCTable {
         if count == 0 {
             return Ok(0);
         }
-        if !plan.hot_same.is_empty() {
-            self.hold_same(plan)?;
-        }
         if plan.compare_hot_keys && !plan.hot.is_empty() {
             plan.hot_keys_changed = self.hot_unique_keys_changed(plan);
         }
+        #[cfg(feature = "test-failpoints")]
+        if !plan.hot_same.is_empty() {
+            crate::test_failpoints::same_rows_holding();
+        }
         let mut txn_versions = self.writes()?;
         let layout = txn_versions.check_planned(plan)?;
+        let taken = self.hold_same(&mut txn_versions, plan)?;
         let committed = plan
             .hot
             .iter()
             .filter_map(|(row_id, _, read)| (read.txn_id != self.txn_id).then_some(*row_id));
-        self.version_store
-            .claim_rows_all_or_none(committed, self.txn_id)?;
+        if let Err(e) = self
+            .version_store
+            .claim_rows_all_or_none(committed, self.txn_id)
+        {
+            for row_id in taken {
+                txn_versions.release_held(row_id);
+            }
+            return Err(e);
+        }
         txn_versions.publish_planned(plan, layout);
         Ok(count)
     }
 
     /// Holds the claims of the committed rows the statement left as they
-    /// are, each checked under its claim to be the version it read: one
-    /// changed since refuses the statement, which lets go of the claims it
-    /// took. No seal moves a row meanwhile: only a persistent database
-    /// seals, and its UPDATE holds the seal fence from its read to here
-    fn hold_same(&self, plan: &mut PlannedUpdate) -> Result<()> {
-        #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::same_rows_holding();
-        let mut txn_versions = self.writes()?;
+    /// are, each checked under its claim to be the version it read, and
+    /// returns the claims new to the transaction. A row changed since, or
+    /// the deadline passing, refuses the statement, which lets go of the
+    /// claims it took. No seal moves a row meanwhile: only a persistent
+    /// database seals, and its UPDATE holds the seal fence from its read
+    /// to here
+    fn hold_same(
+        &self,
+        txn_versions: &mut TransactionVersionStore,
+        plan: &mut PlannedUpdate,
+    ) -> Result<Vec<i64>> {
         let mut taken: Vec<i64> = Vec::new();
+        let deadline = plan.deadline;
         let mut held = || -> Result<()> {
             for (row_id, read) in std::mem::take(&mut plan.hot_same) {
+                deadline.charge(DeadlineSite::StorageUpdate, 1)?;
                 if txn_versions.hold_claim(row_id, false)? {
                     taken.push(row_id);
                 }
@@ -3411,13 +3429,15 @@ impl MVCCTable {
             }
             Ok(())
         };
-        let result = held();
-        if result.is_err() {
-            for row_id in taken {
-                txn_versions.release_held(row_id);
+        match held() {
+            Ok(()) => Ok(taken),
+            Err(e) => {
+                for row_id in taken {
+                    txn_versions.release_held(row_id);
+                }
+                Err(e)
             }
         }
-        result
     }
 
     /// Whether a planned hot row's new row differs from the version read in

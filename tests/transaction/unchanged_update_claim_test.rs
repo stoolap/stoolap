@@ -22,7 +22,9 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use stoolap::core::IsolationLevel;
+use stoolap::core::{IsolationLevel, Row, Value};
+use stoolap::executor::{Deadline, DeadlineSite};
+use stoolap::storage::traits::{Engine, SetRow};
 use stoolap::test_failpoints;
 use stoolap::{ApiTransaction as Transaction, Database, Error};
 
@@ -648,5 +650,243 @@ fn a_key_moved_to_its_own_value_holds_the_row() {
             txn.execute("UPDATE t SET id = 1 WHERE k = 1", ()).unwrap();
         };
         assert!(!writes_row_one(&db, kept), "{place:?}");
+    }
+}
+
+#[test]
+fn a_failed_delete_keeps_the_claim_of_a_row_held_before_it() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    // The delete's misread writer names a hot row
+    for place in [Place::Memory, Place::Hot] {
+        let (db, _dir) = open(place);
+        let mut a = db.begin().unwrap();
+        a.execute(SAME, ()).unwrap();
+        test_failpoints::misread_delete_writer(1);
+        let deleted = a.execute("DELETE FROM t WHERE k = 1", ());
+        assert!(
+            matches!(deleted, Err(Error::WriteConflict { .. })),
+            "{place:?}: {deleted:?}"
+        );
+        assert!(
+            refused(&db, "UPDATE t SET v = 12 WHERE id = 1"),
+            "{place:?}: the failed delete let the held row go"
+        );
+        a.rollback().unwrap();
+        assert!(
+            !refused(&db, "UPDATE t SET v = 12 WHERE id = 1"),
+            "{place:?}"
+        );
+    }
+}
+
+/// Leaves every row it is given as it is
+fn same(_: i64, row: Row) -> stoolap::Result<(Row, SetRow)> {
+    Ok((row, SetRow::Same))
+}
+
+#[test]
+fn a_hold_another_handle_relies_on_survives_a_refused_update() {
+    use std::sync::mpsc;
+    let _guard = test_failpoints::FailpointGuard::new();
+    let (db, _dir) = open(Place::Sealed);
+    // Another transaction holds row 2, uncommitted
+    let mut holder = db.begin().unwrap();
+    holder
+        .execute("UPDATE t SET v = 21 WHERE id = 2", ())
+        .unwrap();
+    let mut txn = db.engine().begin_transaction().unwrap();
+    let mut first = txn.get_table("t").unwrap();
+    let mut second = txn.get_table("t").unwrap();
+    let (start, started) = mpsc::channel::<()>();
+    let (held, has_held) = mpsc::channel::<()>();
+    let (refused_first, held_second) = std::thread::scope(|scope| {
+        let hold = scope.spawn(move || {
+            started.recv().unwrap();
+            let held_second = second.update_holding_by_row_ids(&[1], &mut same, Deadline::NONE);
+            held.send(()).unwrap();
+            held_second
+        });
+        // The first handle holds row 1 first, then row 2 refuses it
+        test_failpoints::after_cold_claim_taken(move || {
+            start.send(()).unwrap();
+            has_held.recv().unwrap();
+        });
+        let refused_first = first.update_holding_by_row_ids(&[1, 2], &mut same, Deadline::NONE);
+        (refused_first, hold.join().unwrap())
+    });
+    let taken = refused(&db, "UPDATE t SET v = 12 WHERE id = 1");
+    drop(first);
+    txn.rollback().unwrap();
+    holder.rollback().unwrap();
+    assert!(refused_first.is_err(), "row 2 is held: {refused_first:?}");
+    assert_eq!(held_second.unwrap(), 1);
+    assert!(
+        taken,
+        "another transaction wrote a row the second handle holds"
+    );
+}
+
+#[test]
+fn a_row_left_as_it_is_written_since_by_the_transaction_fails_the_statement() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        // Row 1 read committed, then read from the transaction's own write
+        for written_before in [false, true] {
+            let (db, _dir) = open(place);
+            // A hot row in every place, set after row 1
+            db.execute("INSERT INTO t VALUES (4, 40, 4)", ()).unwrap();
+            let mut txn = db.engine().begin_transaction().unwrap();
+            let mut updater = txn.get_table("t").unwrap();
+            let mut writer = txn.get_table("t").unwrap();
+            let mut write = |v: i64| {
+                let mut set = |_: i64, mut row: Row| {
+                    row.set(1, Value::Integer(v)).unwrap();
+                    Ok((row, true))
+                };
+                writer.update_by_row_ids(&[1], &mut set).unwrap();
+            };
+            if written_before {
+                write(5);
+            }
+            // The setter call of the row after row 1 writes row 1, already
+            // left as it is, through the other handle
+            let (mut set_one, mut wrote) = (false, false);
+            let updated = updater.update_holding_by_row_ids(
+                &[1, 4],
+                &mut |id, row| {
+                    if id == 1 {
+                        set_one = true;
+                    } else if set_one && !wrote {
+                        write(6);
+                        wrote = true;
+                    }
+                    Ok((row, SetRow::Same))
+                },
+                Deadline::NONE,
+            );
+            drop(updater);
+            drop(writer);
+            txn.rollback().unwrap();
+            assert!(wrote, "{place:?} written before {written_before}");
+            assert!(
+                matches!(&updated, Err(Error::WriteConflict { .. })),
+                "{place:?} written before {written_before}: {updated:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_storage_update_refused_after_its_holds_lets_them_go() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        // Row 4 is hot in every place, held by another transaction
+        db.execute("INSERT INTO t VALUES (4, 40, 4)", ()).unwrap();
+        let mut holder = db.begin().unwrap();
+        holder
+            .execute("UPDATE t SET v = 41 WHERE id = 4", ())
+            .unwrap();
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut updater = txn.get_table("t").unwrap();
+        let mut other = txn.get_table("t").unwrap();
+        for relied_on in [false, true] {
+            // Row 1 is left as it is, row 4 changed and refused at its claim
+            let updated = updater.update_holding_by_row_ids(
+                &[1, 4],
+                &mut |id, mut row| {
+                    if id == 1 {
+                        return Ok((row, SetRow::Same));
+                    }
+                    if relied_on {
+                        // The other handle holds row 1 too, and succeeds
+                        let held = other.update_holding_by_row_ids(&[1], &mut same, Deadline::NONE);
+                        assert_eq!(held.unwrap(), 1, "{place:?}");
+                    }
+                    row.set(1, Value::Integer(42)).unwrap();
+                    Ok((row, SetRow::Changed))
+                },
+                Deadline::NONE,
+            );
+            assert!(
+                matches!(&updated, Err(Error::WriteConflict { .. })),
+                "{place:?} relied on {relied_on}: {updated:?}"
+            );
+            assert_eq!(
+                refused(&db, "UPDATE t SET v = 12 WHERE id = 1"),
+                relied_on,
+                "{place:?}: relied on {relied_on}"
+            );
+        }
+        drop(updater);
+        drop(other);
+        txn.rollback().unwrap();
+        holder.rollback().unwrap();
+    }
+}
+
+#[test]
+fn a_hold_stopped_at_its_deadline_lets_its_rows_go() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        db.execute("PRAGMA query_timeout = 3600000", ()).unwrap();
+        // The deadline passes once the rows are read and set, at the holds
+        let stop = || test_failpoints::pass_deadline_at_here(DeadlineSite::StorageUpdate);
+        match place {
+            Place::Memory | Place::Hot => test_failpoints::before_same_rows_held(stop),
+            Place::Sealed => test_failpoints::after_cold_round_prepared(stop),
+        }
+        db.execute("BEGIN", ()).unwrap();
+        let held = db.execute("UPDATE t SET v = v WHERE id > 0", ());
+        test_failpoints::keep_deadlines();
+        assert!(
+            matches!(held, Err(Error::QueryCancelled)),
+            "{place:?}: {held:?}"
+        );
+        assert!(
+            !refused(&db, "UPDATE t SET v = 12 WHERE id = 1"),
+            "{place:?}: the stopped statement kept a hold"
+        );
+        db.execute("ROLLBACK", ()).unwrap();
+    }
+}
+
+#[test]
+fn a_commit_lets_its_held_rows_go_once() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        let mut a = db.begin().unwrap();
+        a.execute("UPDATE t SET v = v WHERE id > 0", ()).unwrap();
+        a.execute("UPDATE u SET w = 1 WHERE id = 1", ()).unwrap();
+        let before = test_failpoints::claim_batch_releases();
+        a.commit().unwrap();
+        drop(a);
+        assert_eq!(
+            test_failpoints::claim_batch_releases() - before,
+            1,
+            "{place:?}"
+        );
+    }
+}
+
+#[test]
+fn an_older_snapshot_leaving_a_changed_row_as_it_is_fails_at_the_statement() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        let mut old = db
+            .begin_with_isolation(IsolationLevel::SnapshotIsolation)
+            .unwrap();
+        old.query("SELECT v FROM t", ()).unwrap().for_each(drop);
+        db.execute("UPDATE t SET v = 11 WHERE id = 1", ()).unwrap();
+        // The snapshot reads v = 10 and leaves it so
+        let held = old.execute(SAME, ());
+        let _ = old.rollback();
+        assert!(
+            matches!(held, Err(Error::WriteConflict { .. })),
+            "{place:?}: {held:?}"
+        );
     }
 }
