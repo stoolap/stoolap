@@ -217,6 +217,34 @@ fn an_update_over_the_byte_limit_does_not_wait_on_its_own_claims() {
 }
 
 #[test]
+fn a_commit_over_the_byte_limit_does_not_wait_on_rows_it_left_as_they_are() {
+    let dir = tempdir().expect("tempdir");
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600&hot_max_rows=0",
+        dir.path().display()
+    ))
+    .expect("open");
+    db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, t TEXT)", ())
+        .expect("create");
+    insert_batch(&db, "u", 1, 2000);
+    db.execute("PRAGMA HOT_MAX_BYTES = 1", ()).expect("limit");
+    // The rows are held, not written; the insert makes the commit a writer's
+    let mut txn = db.begin().expect("begin");
+    txn.execute("UPDATE u SET t = t WHERE id <= 1500", ())
+        .expect("update");
+    txn.execute("INSERT INTO u VALUES (3000, 'new')", ())
+        .expect("insert");
+    let started = Instant::now();
+    txn.commit().expect("commit");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the commit waited {:?} for a seal its held rows block",
+        started.elapsed()
+    );
+    assert_eq!(int(&db, "SELECT COUNT(*) FROM u"), 2001);
+}
+
+#[test]
 fn updates_that_grow_past_the_byte_limit_request_a_seal() {
     let dir = tempdir().expect("tempdir");
     let db = Database::open(&format!(

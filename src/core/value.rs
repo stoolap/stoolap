@@ -982,6 +982,23 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
+impl Value {
+    /// Whether `other` is stored as this value is: the same type and the
+    /// same bits, so `0.0` and `-0.0`, or `1` and `1.0`, are not
+    pub fn stored_identical(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Null(a), Value::Null(b)) => a == b,
+            (Value::Integer(a), Value::Integer(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
+            (Value::Text(a), Value::Text(b)) => a == b,
+            (Value::Boolean(a), Value::Boolean(b)) => a == b,
+            (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
+            (Value::Extension(a), Value::Extension(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// The error for a CAST of `value` that `target_type` cannot read
 #[cold]
 #[inline(never)]

@@ -211,6 +211,14 @@ After this statement conflict, the transaction stays open and can still write to
 
 This ensures that concurrent transactions cannot overwrite each other's changes without detection.
 
+### Updates That Leave a Row As It Is
+
+An UPDATE may match a row and leave every value it assigns stored as it already is, as `SET v = v` does. Such a row is not written: it gets no new version, no index change and no WAL record. The transaction still holds the row until it ends, so another transaction's write to it fails with `write_conflict` while the transaction is open and until its commit is visible.
+
+Because nothing was written, the row does not conflict after the commit. A SNAPSHOT transaction that began before that commit can still write the row; it conflicts only if a write that changed a value committed since it began. For a SNAPSHOT transaction that leaves a row as it is, a change committed since it began fails the UPDATE statement itself, not its COMMIT.
+
+An application that relies on a write conflict to serialize transactions through a control row must change a value of that row, for example by incrementing a counter. Which UPDATE forms skip the write is not part of the contract: today the UPDATE of a single primary key and `INSERT ... ON CONFLICT DO UPDATE` still write the row.
+
 ### Types of Conflicts
 
 Conflicts are detected in the following scenarios:

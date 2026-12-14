@@ -8721,12 +8721,12 @@ impl VersionStore {
 
     /// A held row's refusal: its newest change, `head`'s, is not the
     /// version the UPDATE read
-    pub(crate) fn held_read_changed(&self, row_id: i64, head: i64) -> Error {
+    pub(crate) fn held_read_changed(&self, row_id: i64, head: Option<i64>) -> Error {
         let table = self.name_now();
         Error::write_conflict(
             table.as_str(),
             Some(row_id),
-            Some(head),
+            head,
             format!("row {row_id} of table '{table}' was modified by another transaction"),
         )
     }

@@ -397,9 +397,9 @@ pub struct PlannedUpdate {
     /// the version read: the committed one, or for a row read from the
     /// transaction's own versions its txn id, data and `create_time`
     pub hot: smallvec::SmallVec<[(i64, Row, crate::storage::mvcc::RowVersion); 1]>,
-    /// Committed hot rows the statement matched and left as they are, as
-    /// `hot` keeps them: claimed, not written
-    pub hot_same: Vec<(i64, Row, crate::storage::mvcc::RowVersion)>,
+    /// Committed hot rows the statement matched and left as they are,
+    /// each with the version read: claimed, not written
+    pub hot_same: Vec<(i64, crate::storage::mvcc::RowVersion)>,
     /// Rows of the transaction's own the statement matched and left as
     /// they are: already its own, nothing to claim or write
     pub own_same: usize,

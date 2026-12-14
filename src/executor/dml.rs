@@ -30,7 +30,9 @@ use crate::parser::ast::*;
 use crate::storage::expression::{ComparisonExpr, Expression as StorageExpr};
 use crate::storage::mvcc::version_store::LayoutToken;
 use crate::storage::traits::transaction::StatementTable;
-use crate::storage::traits::{Engine, QueryResult, ScanAccess, Table, Transaction, VersionMark};
+use crate::storage::traits::{
+    Engine, QueryResult, ScanAccess, SetRow, Table, Transaction, VersionMark,
+};
 use smallvec::SmallVec;
 use std::sync::Arc;
 
@@ -2791,7 +2793,7 @@ impl Executor {
                 None => ExecuteContext::new(&no_row).with_run(params, transaction_id, None),
             };
             let widen = dml_run.as_ref().is_some_and(|run| run.widens());
-            let mut set_row = |row_id: i64, row: Row| -> Result<(Row, bool)> {
+            let mut set_row = |row_id: i64, row: Row| -> Result<(Row, SetRow)> {
                 ctx.charge(DeadlineSite::Update, 1)?;
                 let mut row = match widen {
                     true => super::prepared_select::widened(row, row_id),
@@ -2813,12 +2815,12 @@ impl Executor {
                                 crate::test_failpoints::PreparedDmlSite::UpdateWhere,
                             );
                             if !run.matches(&mut vm, &exec_ctx)? {
-                                return Ok((row, false));
+                                return Ok((row, SetRow::Skipped));
                             }
                         }
                         RowWhere::Program(program) => {
                             if !vm.execute_bool_checked(program, &exec_ctx)? {
-                                return Ok((row, false));
+                                return Ok((row, SetRow::Skipped));
                             }
                         }
                         RowWhere::Failed(error) => return Err(error.clone()),
@@ -2867,6 +2869,12 @@ impl Executor {
 
                 let original = key_set.map(|_| row.clone());
                 let values_changed = set_changes(&row, updates_to_apply.iter());
+                // A row every assignment leaves stored as it is is claimed,
+                // not written
+                let same = changed
+                    && updates_to_apply.iter().all(|(idx, value)| {
+                        row.get(*idx).is_some_and(|old| old.stored_identical(value))
+                    });
                 for (idx, new_value) in updates_to_apply {
                     let _ = row.set(idx, new_value);
                 }
@@ -2916,18 +2924,23 @@ impl Executor {
                         row.pop();
                     }
                     moves.borrow_mut().push((row_id, row));
-                    return Ok((original, true));
+                    return Ok((original, SetRow::Changed));
                 }
 
-                Ok((row, changed))
+                let set = match (changed, same) {
+                    (false, _) => SetRow::Skipped,
+                    (true, true) => SetRow::Same,
+                    (true, false) => SetRow::Changed,
+                };
+                Ok((row, set))
             };
             // A widened row is written without its row id
-            let mut setter = |row_id: i64, row: Row| -> Result<(Row, bool)> {
-                let (mut row, changed) = set_row(row_id, row)?;
+            let mut setter = |row_id: i64, row: Row| -> Result<(Row, SetRow)> {
+                let (mut row, set) = set_row(row_id, row)?;
                 if widen {
                     row.pop();
                 }
-                Ok((row, changed))
+                Ok((row, set))
             };
 
             // OPTIMIZATION: Use SELECT executor to find matching row_ids, then batch update.
@@ -2940,7 +2953,7 @@ impl Executor {
                         row_ids.sort_unstable();
                         #[cfg(feature = "test-failpoints")]
                         crate::test_failpoints::updating_by_row_ids();
-                        table.update_by_row_ids_with_deadline(
+                        table.update_holding_by_row_ids(
                             &row_ids,
                             &mut setter,
                             ctx.deadline_of_call(),
@@ -2958,7 +2971,7 @@ impl Executor {
                         };
                         #[cfg(feature = "test-failpoints")]
                         crate::test_failpoints::scan_access_taken(&access);
-                        table.update(
+                        table.update_holding(
                             access,
                             expr.as_deref(),
                             &mut setter,
@@ -2971,7 +2984,7 @@ impl Executor {
                 // asks each the part it does not take
                 let plan = where_expr.as_deref().and_then(|e| table.index_plan(e));
                 let access = plan.as_ref().map_or(ScanAccess::Seq, ScanAccess::Index);
-                table.update(
+                table.update_holding(
                     access,
                     where_expr.as_deref(),
                     &mut setter,

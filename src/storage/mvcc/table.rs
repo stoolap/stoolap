@@ -3035,7 +3035,7 @@ impl MVCCTable {
         let mut kept = start;
         for i in start..plan.hot.len() {
             let id = plan.hot[i].0;
-            let (mut row, set) = setter(id, std::mem::take(&mut plan.hot[i].1))?;
+            let (row, set) = setter(id, std::mem::take(&mut plan.hot[i].1))?;
             match set {
                 SetRow::Skipped => {}
                 SetRow::Same if plan.hot[i].2.txn_id == self.txn_id => plan.own_same += 1,
@@ -3045,9 +3045,10 @@ impl MVCCTable {
                         &mut plan.hot[i].2,
                         RowVersion::new_with_timestamp(0, Row::new(), 0),
                     );
-                    plan.hot_same.push((id, row, read));
+                    plan.hot_same.push((id, read));
                 }
                 SetRow::Changed => {
+                    let mut row = row;
                     self.validate_and_coerce_row(&mut row)?;
                     plan.hot[i].1 = row;
                     plan.hot.swap(kept, i);
@@ -3391,21 +3392,21 @@ impl MVCCTable {
     /// Holds the claims of the committed rows the statement left as they
     /// are, each checked under its claim to be the version it read: one
     /// changed since refuses the statement, which lets go of the claims it
-    /// took. A row a seal moved since is written as the others are
+    /// took. No seal moves a row meanwhile: only a persistent database
+    /// seals, and its UPDATE holds the seal fence from its read to here
     fn hold_same(&self, plan: &mut PlannedUpdate) -> Result<()> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::same_rows_holding();
         let mut txn_versions = self.writes()?;
         let mut taken: Vec<i64> = Vec::new();
         let mut held = || -> Result<()> {
-            for (row_id, row, read) in std::mem::take(&mut plan.hot_same) {
+            for (row_id, read) in std::mem::take(&mut plan.hot_same) {
                 if txn_versions.hold_claim(row_id, false)? {
                     taken.push(row_id);
                 }
-                match self.version_store.newest_change_of(row_id) {
-                    Some(head) if head == read.txn_id => {}
-                    Some(head) => return Err(self.version_store.held_read_changed(row_id, head)),
-                    None => plan.hot.push((row_id, row, read)),
+                let head = self.version_store.newest_change_of(row_id);
+                if head != Some(read.txn_id) {
+                    return Err(self.version_store.held_read_changed(row_id, head));
                 }
             }
             Ok(())
