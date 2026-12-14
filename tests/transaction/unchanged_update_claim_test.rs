@@ -985,15 +985,17 @@ fn a_hold_stopped_at_its_deadline_lets_its_rows_go() {
 fn a_commit_lets_its_held_rows_go_once() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        for undone in [false, true] {
+        for (written, undone) in [(false, false), (true, true), (true, false)] {
             let (db, _dir) = open(place);
             let mut a = db.begin().unwrap();
             a.execute("UPDATE t SET v = v WHERE id > 0", ()).unwrap();
-            if undone {
-                // A write of the held rows, undone: the holds keep their claims
+            if written {
+                // A write of the held rows; undone, the holds keep their claims
                 a.execute("SAVEPOINT s", ()).unwrap();
                 a.execute("UPDATE t SET v = v + 1 WHERE id > 0", ())
                     .unwrap();
+            }
+            if undone {
                 a.execute("ROLLBACK TO SAVEPOINT s", ()).unwrap();
                 assert!(
                     refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
@@ -1007,13 +1009,37 @@ fn a_commit_lets_its_held_rows_go_once() {
             assert_eq!(
                 test_failpoints::claim_batch_releases() - before,
                 1,
-                "{place:?} write undone {undone}"
+                "{place:?} written {written} undone {undone}"
             );
             assert!(
                 !refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
-                "{place:?} write undone {undone}"
+                "{place:?} written {written} undone {undone}"
             );
         }
+    }
+}
+
+#[test]
+fn a_rollback_lets_its_held_and_written_rows_go_once() {
+    let _guard = test_failpoints::FailpointGuard::new();
+    for place in PLACES {
+        let (db, _dir) = open(place);
+        let mut a = db.begin().unwrap();
+        a.execute("UPDATE t SET v = v WHERE id > 0", ()).unwrap();
+        a.execute("UPDATE t SET v = v + 1 WHERE id > 0", ())
+            .unwrap();
+        let before = test_failpoints::claim_batch_releases();
+        a.rollback().unwrap();
+        drop(a);
+        assert_eq!(
+            test_failpoints::claim_batch_releases() - before,
+            1,
+            "{place:?}"
+        );
+        assert!(
+            !refused(&db, "UPDATE t SET v = 11 WHERE id = 1"),
+            "{place:?}"
+        );
     }
 }
 

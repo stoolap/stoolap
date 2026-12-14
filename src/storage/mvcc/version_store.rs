@@ -11272,16 +11272,20 @@ impl TransactionVersionStore {
                     self.parent_store.release_row_claim(row_id, self.txn_id);
                 }
             } else {
-                let mut row_ids: Vec<i64> = Vec::with_capacity(write_set.len());
+                // At least the rows no hold keeps go now
+                let unheld = (write_set.len()).saturating_sub(held.map_or(0, |held| held.len()));
+                let mut row_ids: Vec<i64> = Vec::with_capacity(unheld);
                 row_ids.extend(
                     (write_set.drain())
                         .map(|(row_id, _)| row_id)
                         .filter(|&row_id| held.is_none_or(|held| !held.contains_key(row_id))),
                 );
-                // Sort by row_id to ensure deterministic locking order
-                row_ids.sort_unstable();
-                self.parent_store
-                    .release_row_claims_batch(&row_ids, self.txn_id);
+                if !row_ids.is_empty() {
+                    // Sort by row_id to ensure deterministic locking order
+                    row_ids.sort_unstable();
+                    self.parent_store
+                        .release_row_claims_batch(&row_ids, self.txn_id);
+                }
             }
         }
         // The rows are the parent store's now, where a lowering sees them
@@ -12014,8 +12018,12 @@ impl TransactionVersionStore {
     }
 
     /// Rollback - discard local changes and release claims
-    pub fn rollback(&self) {
+    pub fn rollback(&mut self) {
         self.release_all_claims();
+        // The drop after it has no claim left to let go
+        if let Some(write_set) = self.write_set.as_mut() {
+            write_set.clear();
+        }
     }
 
     /// Retain claims for surviving cold tombstones as well as local versions.
@@ -12145,14 +12153,27 @@ impl TransactionVersionStore {
 
     /// Release all row claims held by this transaction
     pub(crate) fn release_all_claims(&self) {
-        self.release_held_claims();
         // A commit drained the set as it let its claims go
         let Some(write_set) = self.write_set.as_ref().filter(|set| !set.is_empty()) else {
-            return;
+            return self.release_held_claims();
         };
+        let held = self.held.lock().take().filter(|held| !held.is_empty());
         // OPTIMIZATION: Collect row_ids first, then batch release
         // Avoids holding write_set iterator while accessing parent_store
-        let mut row_ids: Vec<i64> = write_set.keys().collect();
+        let mut row_ids: Vec<i64> = match &held {
+            None => write_set.keys().collect(),
+            // A row both held and written goes once
+            Some(held) => {
+                let mut row_ids = Vec::with_capacity(held.len().max(write_set.len()));
+                row_ids.extend(held.keys());
+                row_ids.extend(
+                    write_set
+                        .keys()
+                        .filter(|&row_id| !held.contains_key(row_id)),
+                );
+                row_ids
+            }
+        };
         // Sort by row_id to ensure deterministic locking order
         row_ids.sort_unstable();
         self.parent_store
