@@ -1025,7 +1025,7 @@ fn a_rollback_lets_its_held_and_written_rows_go_once() {
     for place in PLACES {
         // Held and written rows: all of them, or rows 1 and 2 held and rows
         // 2 and 3 written
-        for (held, written, rows) in [("id > 0", "id > 0", 3), ("id < 3", "id > 1", 2)] {
+        for (held, written) in [("id > 0", "id > 0"), ("id < 3", "id > 1")] {
             let (db, _dir) = open(place);
             let mut a = db.begin().unwrap();
             a.execute(&format!("UPDATE t SET v = v WHERE {held}"), ())
@@ -1036,16 +1036,15 @@ fn a_rollback_lets_its_held_and_written_rows_go_once() {
             let named = test_failpoints::claim_batch_rows();
             a.rollback().unwrap();
             drop(a);
-            // The rollback names each row once; the drop after it lets the
-            // written rows go again, as with no row held
+            // The rollback names each row once, the drop after it none
             assert_eq!(
                 test_failpoints::claim_batch_releases() - batches,
-                2,
+                1,
                 "{place:?} {held}"
             );
             assert_eq!(
                 test_failpoints::claim_batch_rows() - named,
-                3 + rows,
+                3,
                 "{place:?} {held}"
             );
             for id in 1..=3 {
@@ -1068,8 +1067,8 @@ fn a_table_rolled_back_in_an_open_transaction_keeps_its_conflicts() {
                 let (db, _dir) = open(place);
                 let mut txn = db.engine().begin_transaction().unwrap();
                 let mut table = txn.get_table("t").unwrap();
-                let mut set = |_: i64, mut row: Row| {
-                    row.set(column, Value::Integer(11)).unwrap();
+                let mut set = |row_id: i64, mut row: Row| {
+                    row.set(column, Value::Integer(10 + row_id)).unwrap();
                     Ok((row, true))
                 };
                 table.update_by_row_ids(&[1], &mut set).unwrap();
@@ -1081,10 +1080,19 @@ fn a_table_rolled_back_in_an_open_transaction_keeps_its_conflicts() {
                 // The claim is let go; the row's write still stands
                 db.execute(&format!("UPDATE t SET {at} = 22 WHERE id = 1"), ())
                     .unwrap();
+                // A row written after the rollback is claimed, and let go
+                // when the transaction ends
+                let mut table = txn.get_table("t").unwrap();
+                table.update_by_row_ids(&[2], &mut set).unwrap();
+                drop(table);
                 let committed = txn.commit();
                 let case = format!("{place:?} {at} closed {closed}: {committed:?}");
                 assert!(
                     matches!(committed, Err(Error::WriteConflict { .. })),
+                    "{case}"
+                );
+                assert!(
+                    !refused(&db, &format!("UPDATE t SET {at} = 32 WHERE id = 2")),
                     "{case}"
                 );
                 let found: Vec<i64> = db
