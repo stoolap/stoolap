@@ -2334,7 +2334,9 @@ impl Executor {
             {
                 let predicate = simplified.as_ref().unwrap_or(where_expr);
                 let params = classification.where_has_parameters.then(|| ctx.params());
-                self.semantic_source_answer(source, stmt, predicate, params, stamp, ctx)?
+                // Filtered at once where a miss below reads ahead
+                let whole = read_ahead;
+                self.semantic_source_answer(source, stmt, predicate, params, stamp, ctx, whole)?
             }
             _ => None,
         };
@@ -3522,13 +3524,14 @@ impl Executor {
         let output_columns = || {
             CompactArc::new(self.get_output_column_names(&stmt.columns, &all_columns, Some(alias)))
         };
+        // A statement's own read, which a miss reads ahead
         match self.semantic_cache_answer(
             table_name,
             &all_columns,
             predicate,
             params,
             stamp,
-            ctx.deadline_of_call(),
+            (ctx.deadline_of_call(), true),
             output_columns,
         )? {
             Some((result, _)) => Ok(EarlySemantic::Hit(result)),
@@ -3602,7 +3605,9 @@ impl Executor {
 
     /// The cached answer to `stmt`, a SELECT * of `source` filtered by
     /// `where_expr`, shaped as the table scan shapes the answers it takes
-    /// from the cache; None on a miss
+    /// from the cache; None on a miss. `whole`: its reader reads every row,
+    /// as [`Self::semantic_cache_answer`] takes it
+    #[allow(clippy::too_many_arguments)]
     fn semantic_source_answer(
         &self,
         source: &SimpleTableSource,
@@ -3611,6 +3616,7 @@ impl Executor {
         params: Option<&[Value]>,
         stamp: super::semantic_cache::CacheStamp,
         ctx: &ExecutionContext,
+        whole: bool,
     ) -> Result<Option<SelectOutput>> {
         let table_name = &source.name.value_lower;
         let table = self.prepared_table(table_name, ctx, None)?;
@@ -3625,7 +3631,7 @@ impl Executor {
             where_expr,
             params,
             stamp,
-            ctx.deadline_of_call(),
+            (ctx.deadline_of_call(), whole),
             output_columns,
         )?
         else {
@@ -3644,7 +3650,9 @@ impl Executor {
     /// cache reads as `where_expr`, shown under `output_columns`; `params`
     /// are the values of one holding parameters, which the cache reads as
     /// the literals they are written as; the rows are charged to `deadline`
-    /// as they are given
+    /// as they are given. A wider answer is filtered as it is read, unless
+    /// `whole`: a reader of every row, which a miss reads ahead, is told of
+    /// the filter's error before the answer returns, as the miss tells it
     #[allow(clippy::too_many_arguments)]
     pub(super) fn semantic_cache_answer(
         &self,
@@ -3653,7 +3661,7 @@ impl Executor {
         where_expr: &Expression,
         params: Option<&[Value]>,
         stamp: super::semantic_cache::CacheStamp,
-        deadline: Deadline,
+        (deadline, whole): (Deadline, bool),
         output_columns: impl FnOnce() -> CompactArc<Vec<String>>,
     ) -> Result<Option<CachedAnswer>> {
         use super::semantic_cache::{CacheLookupResult, SemanticCache};
@@ -3687,11 +3695,15 @@ impl Executor {
                 columns,
             } => {
                 // Judged as read, so a reader that stops early judges no
-                // row past its last
+                // row past its last; a reader of every row, at once
                 let filter = SemanticCache::filter_program(&filter, &columns)?;
                 let columns = output_columns();
                 let result =
                     NarrowedResult::new(CompactArc::clone(&columns), rows, filter, deadline);
+                let result = match whole {
+                    true => result.judged()?,
+                    false => result,
+                };
                 Ok(Some((Box::new(result), columns)))
             }
             CacheLookupResult::Miss => Ok(None),

@@ -433,7 +433,10 @@ pub(crate) struct NarrowedResult {
     next: usize,
     /// The row given
     current: Option<usize>,
-    /// The call's deadline, charged each row judged and checked at the end
+    /// The rows kept, once every row was judged: given by position
+    kept: Option<Vec<usize>>,
+    /// The call's deadline, charged each row judged or given and checked at
+    /// the end
     deadline: Deadline,
     /// Closed, or stopped at an error: no more rows
     closed: bool,
@@ -456,10 +459,27 @@ impl NarrowedResult {
             vm: ExprVM::new(),
             next: 0,
             current: None,
+            kept: None,
             deadline,
             closed: false,
             error: None,
         }
+    }
+
+    /// Every row judged before one is given: a reader of them all is told of
+    /// the filter's error, or of the deadline, here
+    pub(crate) fn judged(mut self) -> Result<Self> {
+        let mut kept = Vec::new();
+        while self.next() {
+            kept.push(self.next - 1);
+        }
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        self.kept = Some(kept);
+        self.next = 0;
+        self.closed = false;
+        Ok(self)
     }
 
     fn stop(&mut self, error: crate::core::Error) -> bool {
@@ -483,7 +503,15 @@ impl QueryResult for NarrowedResult {
         if self.closed {
             return false;
         }
-        while self.next < self.rows.len() {
+        if let Some(&at) = self.kept.as_ref().and_then(|kept| kept.get(self.next)) {
+            if let Err(error) = self.deadline.charge(DeadlineSite::Result, 1) {
+                return self.stop(error);
+            }
+            self.next += 1;
+            self.current = Some(at);
+            return true;
+        }
+        while self.kept.is_none() && self.next < self.rows.len() {
             if let Err(error) = self.deadline.charge(DeadlineSite::Result, 1) {
                 return self.stop(error);
             }

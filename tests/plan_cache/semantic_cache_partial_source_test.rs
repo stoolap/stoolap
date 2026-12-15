@@ -211,6 +211,63 @@ fn pruned_aggregate_and_window_sources_are_not_read_ahead_when_sealed() {
     check_pruned_source(&format!("file://{}", dir.path().display()), true);
 }
 
+/// A statement that reads its whole narrowed answer stops its call at the
+/// filter's error, hit or miss: a write after it in the same call is not made
+fn check_whole_narrowed_reads(dsn: &str, seal: bool) {
+    let db = Database::open(dsn).unwrap();
+    db.execute("CREATE TABLE t (v INTEGER, note TEXT)", ())
+        .unwrap();
+    db.execute("CREATE TABLE effects (v INTEGER)", ()).unwrap();
+    db.execute(
+        "INSERT INTO t SELECT value, CASE WHEN value = 300 THEN 'bad' \
+         ELSE CAST(value AS TEXT) END FROM generate_series(1, 1000)",
+        (),
+    )
+    .unwrap();
+    if seal {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    let call = "SELECT * FROM t WHERE note <> '' AND CAST(note AS INTEGER) = 1; \
+                INSERT INTO effects VALUES (1)";
+    let subsumed = || db.semantic_cache_stats().unwrap().subsumption_hits;
+    let mut errors = Vec::new();
+    for warm in [false, true] {
+        db.clear_semantic_cache().unwrap();
+        if warm {
+            let wide = db.query("SELECT * FROM t WHERE note <> ''", ()).unwrap();
+            assert_eq!(wide.count(), 1000);
+        }
+        let before = subsumed();
+        let stopped = db.execute(call, ());
+        assert_eq!(
+            subsumed(),
+            before + u64::from(warm),
+            "warm {warm}, file {seal}"
+        );
+        match stopped {
+            Err(error) => errors.push(error.to_string()),
+            Ok(_) => panic!("warm {warm}, file {seal}: the call ran past the CAST"),
+        }
+        let effects: i64 = db.query_one("SELECT COUNT(*) FROM effects", ()).unwrap();
+        assert_eq!(effects, 0, "warm {warm}, file {seal}: the INSERT was made");
+    }
+    assert_eq!(
+        errors[0], errors[1],
+        "file {seal}: a hit's error is a miss's"
+    );
+}
+
+#[test]
+fn a_whole_narrowed_hit_stops_its_call_at_the_filter_error() {
+    check_whole_narrowed_reads("memory://semantic_whole_narrowed", false);
+}
+
+#[test]
+fn a_whole_narrowed_sealed_hit_stops_its_call_at_the_filter_error() {
+    let dir = tempfile::tempdir().unwrap();
+    check_whole_narrowed_reads(&format!("file://{}", dir.path().display()), true);
+}
+
 #[test]
 fn partial_sources_can_use_a_cached_answer() {
     let db = Database::open("memory://semantic_partial_source_hit").unwrap();

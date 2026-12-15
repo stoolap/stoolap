@@ -344,6 +344,27 @@ mod deadline {
     }
 
     #[test]
+    fn a_deadline_passed_within_a_whole_narrowed_hit_stops_the_query() {
+        let _guard = FailpointGuard::new();
+        for file in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = table("deadline_narrowed_hit", file, 1_000, &dir);
+            assert_eq!(ids(&db, "SELECT * FROM t WHERE v <= 9").len(), 9);
+            let before = hits(&db);
+            // The statement reads every row: they are judged before it returns
+            pass_deadline_at_here(DeadlineSite::Result);
+            let stopped = db.query_with_timeout("SELECT * FROM t WHERE v <= 3", (), 60_000);
+            keep_deadlines();
+            assert!(
+                matches!(stopped, Err(Error::QueryCancelled)),
+                "file {file}: the query is stopped: {:?}",
+                stopped.err()
+            );
+            assert_eq!(hits(&db), before + 1, "file {file}: a hit");
+        }
+    }
+
+    #[test]
     fn a_deadline_passed_after_the_query_stops_the_rows_read_ahead() {
         let _guard = FailpointGuard::new();
         for file in [false, true] {
