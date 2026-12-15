@@ -19,6 +19,8 @@ use std::sync::{Mutex, MutexGuard};
 use stoolap::test_failpoints::{prepared_exists_counts, prepared_scalar_runs, random_draws};
 use stoolap::{Database, Params, Value};
 
+use super::limit_subquery_volatile_test::both;
+
 // The counters are process-wide
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -129,24 +131,6 @@ fn a_correlated_member_block_keeps_the_same_where_read_for_equal_offsets() {
             }
         }
     }
-}
-
-/// A memory database and one in a sealed file, each opened over `setup`
-fn both(name: &str, setup: &[&str], dir: &tempfile::TempDir) -> [Database; 2] {
-    let file = format!(
-        "file://{}/{name}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
-        dir.path().display()
-    );
-    [format!("memory://{name}"), file].map(|dsn| {
-        let db = Database::open(&dsn).unwrap();
-        for sql in setup {
-            db.execute(sql, ()).unwrap();
-        }
-        if dsn.starts_with("file") {
-            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-        }
-        db
-    })
 }
 
 /// The one column of each row `sql` gives, or the error it raises
@@ -664,6 +648,17 @@ fn a_table_function_block_generates_the_rows_its_limit_keeps() {
     let _guard = serial();
     let db = setup("block_order_function");
     let series = "generate_series(1, 10000001)";
+    // A computed count, a volatile one too, keeps the rows generated bound
+    let counts = [
+        "LIMIT 1 OFFSET 2",
+        "LIMIT 1 OFFSET 2 + 0",
+        "LIMIT 1 + 0 OFFSET 2",
+        "LIMIT 1 OFFSET CAST(RANDOM() * 0 AS INTEGER) + 2",
+    ];
+    for counts in counts {
+        let sql = scalar(&format!("SELECT value FROM {series} {counts}"));
+        assert_eq!(column(&db, &sql, 1, ()), [Some(3); 4], "{sql}");
+    }
     for (sql, want) in [
         (
             scalar(&format!("SELECT value FROM {series} LIMIT 1 OFFSET 2")),

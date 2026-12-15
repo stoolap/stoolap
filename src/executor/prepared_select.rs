@@ -7385,24 +7385,26 @@ impl Builder<'_> {
             ),
             Some(entry) => {
                 // Without a WHERE, an ORDER BY or a DISTINCT ON a table
-                // function's first rows are the answer; a computed count is
-                // read by the cut alone, once per call
-                let plain = |count: Option<&Expression>| {
-                    matches!(
-                        count,
-                        None | Some(Expression::IntegerLiteral(_) | Expression::Parameter(_))
-                    )
-                };
+                // function's first rows are the answer, read once per run;
+                // a count drawing a new value per call is read once by the
+                // block run as a statement
+                let first_rows = sq.limit.is_some()
+                    && sq.where_clause.is_none()
+                    && sq.order_by.is_empty()
+                    && sq.distinct_on.is_empty();
+                if first_rows
+                    && matches!(entry, Expression::FunctionTableSource(_))
+                    && [sq.limit.as_deref(), sq.offset.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|count| volatile(count, registry))
+                {
+                    return self.statement_block(sq, outer, parent, form);
+                }
                 let counts = || {
                     sq.limit
                         .clone()
-                        .filter(|_| {
-                            sq.where_clause.is_none()
-                                && sq.order_by.is_empty()
-                                && sq.distinct_on.is_empty()
-                                && plain(sq.limit.as_deref())
-                                && plain(sq.offset.as_deref())
-                        })
+                        .filter(|_| first_rows)
                         .map(|limit| (limit, sq.offset.clone()))
                 };
                 match self.entry_read(entry, sq.where_clause.as_deref(), counts, outer)? {

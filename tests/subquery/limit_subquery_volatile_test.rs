@@ -196,7 +196,7 @@ fn offset_preserves_the_first_operand_before_the_quantified_set() {
 }
 
 /// A memory database and one in a sealed file, each opened over `setup`
-fn both(name: &str, setup: &[&str], dir: &tempfile::TempDir) -> [Database; 2] {
+pub(crate) fn both(name: &str, setup: &[&str], dir: &tempfile::TempDir) -> [Database; 2] {
     let file = format!(
         "file://{}/{name}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
         dir.path().display()
@@ -232,7 +232,7 @@ fn a_scalar_block_reads_equal_offset_spellings_alike() {
         "INSERT INTO t VALUES (1), (2), (3)",
     ];
     for db in both("scalar_offset_spellings", &setup, &dir) {
-        let mut seen = Vec::new();
+        // Three candidates' WHERE, then the first kept row's projection
         for (count, params) in [
             ("$1", vec![Value::Integer(1)]),
             ("$1 + 0", vec![Value::Integer(1)]),
@@ -242,9 +242,10 @@ fn a_scalar_block_reads_equal_offset_spellings_alike() {
                 "SELECT (SELECT NEXT_COUNT() FROM t WHERE NEXT_COUNT() + id <= 6 OFFSET {count})"
             );
             let (rows, calls) = counted(&db, &sql, params);
-            seen.push((rows.expect_err(&sql).to_string(), calls));
+            let error = rows.expect_err(&sql).to_string();
+            assert!(error.contains("more than one row"), "{sql}: {error}");
+            assert_eq!(calls, 4, "{sql}");
         }
-        assert!(seen.iter().all(|s| *s == seen[0]), "{seen:?}");
     }
 }
 
@@ -290,6 +291,9 @@ fn a_member_block_computes_volatile_members_alike_for_equal_offsets() {
             let (rows, calls) = counted(&db, &sql, vec![Value::Integer(1)]);
             (rows.unwrap(), calls)
         };
-        assert_eq!(read("$1 + 0"), read("$1"));
+        // Each member is computed as the test takes it: 1 for t = 1, 2 for t = 2
+        for count in ["$1", "$1 + 0"] {
+            assert_eq!(read(count), (vec![Some(1), Some(2)], 2), "{count}");
+        }
     }
 }
