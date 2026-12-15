@@ -13514,6 +13514,31 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_read_of_ids_charges_the_versions_a_chain_passes() {
+        // The head, of transaction 5, is unseen by transaction 3: reaching
+        // the version of transaction 1 passes one version, the last of a beat
+        let checker = Arc::new(TestVisibilityChecker::new());
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "test_table".to_string(),
+            test_schema(),
+            checker,
+        ));
+        store.add_version(100, RowVersion::new(1, Row::from(vec![Value::from(1)])));
+        store.add_version(100, RowVersion::new(5, Row::from(vec![Value::from(5)])));
+        let mut ids = crate::core::RowIdVec::new();
+        ids.push(100);
+        let mut read = store.hot_ids(ids).unwrap();
+        read.unpaid = CHARGE_BEAT - 1;
+        let mut out = RowVec::new();
+        let deadline = Deadline::after_ms(3_600_000);
+        let schema = test_schema();
+        read.fill(3.into(), &schema, &mut out, 1, deadline, |_| Ok(true))
+            .unwrap();
+        assert_eq!(out.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [100]);
+        assert_eq!(read.unpaid, 0);
+    }
+
+    #[test]
     fn test_version_store_visibility() {
         let checker = Arc::new(TestVisibilityChecker::new());
         let store =

@@ -19,14 +19,10 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc;
 use std::time::Duration;
 
-use stoolap::core::{Result, Value};
 use stoolap::executor::DeadlineSite;
-use stoolap::functions::scalar::SleepFunction;
-use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
 use stoolap::test_failpoints::{
     after_hot_ids_step, hot_index_rows_read, keep_deadlines, pass_deadline_at_here,
     prepared_strategy_runs_here, reset_scan_paths, scan_paths_taken, FailpointGuard,
@@ -313,67 +309,4 @@ fn a_long_run_from_the_least_to_the_greatest_row_id_reads_its_rows() {
     reset_scan_paths();
     assert_eq!(ids(&db, sql), vec![i64::MIN + 1, i64::MAX]);
     assert!(scan_paths_taken().contains(&"index_streamed"));
-}
-
-static CHURNED: AtomicBool = AtomicBool::new(false);
-static CHURN_DB: Mutex<Option<Database>> = Mutex::new(None);
-
-/// On its first call, commits 5,000 updates of the row with id 1 of `p`
-/// from another thread; 1 on every call
-#[derive(Default)]
-struct Churn;
-
-impl ScalarFunction for Churn {
-    fn name(&self) -> &str {
-        "CHURN"
-    }
-
-    fn info(&self) -> FunctionInfo {
-        FunctionInfo {
-            name: "CHURN".into(),
-            ..SleepFunction.info()
-        }
-    }
-
-    fn evaluate(&self, _args: &[Value]) -> Result<Value> {
-        if !CHURNED.swap(true, Ordering::SeqCst) {
-            let db = CHURN_DB.lock().unwrap().clone().unwrap();
-            std::thread::spawn(move || {
-                for n in 0..5000 {
-                    let sql = "UPDATE p SET note = $1 WHERE id = 1";
-                    db.execute(sql, (n.to_string(),)).unwrap();
-                }
-            })
-            .join()
-            .unwrap();
-        }
-        Ok(Value::Integer(1))
-    }
-
-    fn clone_box(&self) -> Box<dyn ScalarFunction> {
-        Box::new(Self)
-    }
-}
-
-#[test]
-fn a_lazy_read_under_a_deadline_passes_versions_committed_after_it_began() {
-    // The joined side's root holds versions of its first row the statement
-    // does not see, committed after it began and before the side opened:
-    // the timed read passes them to the one it sees
-    let _ = global_registry().register_scalar::<Churn>();
-    let db = open("memory://limited_index_read_long_chain", 50);
-    *CHURN_DB.lock().unwrap() = Some(db.clone());
-    let sql = "WITH r AS (SELECT * FROM b WHERE v > 0 AND CHURN() > 0), \
-               y AS (SELECT * FROM p WHERE v > 0) \
-               SELECT y.id, y.note FROM y INNER JOIN r ON y.id = r.id LIMIT 50";
-    reset_scan_paths();
-    let rows: Vec<(i64, String)> = (db.query_with_timeout(sql, (), 60_000).unwrap())
-        .map(|row| {
-            let row = row.unwrap();
-            (row.get::<i64>(0).unwrap(), row.get::<String>(1).unwrap())
-        })
-        .collect();
-    assert!(CHURNED.load(Ordering::SeqCst));
-    assert!(scan_paths_taken().contains(&"index_streamed"));
-    assert!(rows.contains(&(1, "1".to_string())), "{rows:?}");
 }
