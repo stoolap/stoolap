@@ -230,7 +230,6 @@ fn check_whole_narrowed_reads(dsn: &str, seal: bool) {
     let call = "SELECT * FROM t WHERE note <> '' AND CAST(note AS INTEGER) = 1; \
                 INSERT INTO effects VALUES (1)";
     let subsumed = || db.semantic_cache_stats().unwrap().subsumption_hits;
-    let mut errors = Vec::new();
     for warm in [false, true] {
         db.clear_semantic_cache().unwrap();
         if warm {
@@ -244,17 +243,14 @@ fn check_whole_narrowed_reads(dsn: &str, seal: bool) {
             before + u64::from(warm),
             "warm {warm}, file {seal}"
         );
-        match stopped {
-            Err(error) => errors.push(error.to_string()),
-            Ok(_) => panic!("warm {warm}, file {seal}: the call ran past the CAST"),
-        }
+        assert_eq!(
+            stopped.map(|_| ()).map_err(|error| error.to_string()),
+            Err("type error: cannot cast TEXT 'bad' to INTEGER".to_string()),
+            "warm {warm}, file {seal}"
+        );
         let effects: i64 = db.query_one("SELECT COUNT(*) FROM effects", ()).unwrap();
         assert_eq!(effects, 0, "warm {warm}, file {seal}: the INSERT was made");
     }
-    assert_eq!(
-        errors[0], errors[1],
-        "file {seal}: a hit's error is a miss's"
-    );
 }
 
 #[test]
