@@ -2207,7 +2207,6 @@ impl Executor {
         let semantic_stamp = match (in_family, stmt.table_expr.as_deref()) {
             (true, Some(Expression::TableSource(source)))
                 if !self.active_transaction.is_open()
-                    && !compiled.is_some_and(|plan| plan.collect_where)
                     && Self::semantic_source(
                         ctx,
                         &source.name.value_lower,

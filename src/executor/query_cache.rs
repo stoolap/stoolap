@@ -283,8 +283,9 @@ impl std::fmt::Debug for CompiledInsert {
 #[derive(Debug, Default)]
 pub struct NestedPlan {
     plan: RwLock<CompiledExecution>,
-    /// A member block with an OFFSET chooses its rows before testing them.
-    pub(crate) collect_where: bool,
+    /// A subquery block run as a statement: it collects the rows past a
+    /// positive OFFSET of its own before handing any on
+    pub(crate) collects_offset: bool,
     /// A SELECT's derived FROM's, then its later set operation branches',
     /// then its CTEs'; a DML statement's CTEs'; or the one statement an
     /// INSERT, a CREATE TABLE or an EXPLAIN ANALYZE runs. Made when one first runs
@@ -308,9 +309,9 @@ pub struct NestedPlan {
 pub(crate) type HeldMerge = (u64, Option<Arc<SelectStatement>>);
 
 impl NestedPlan {
-    pub(crate) fn collecting_where(collect_where: bool) -> Self {
+    pub(crate) fn collecting_offset(collects_offset: bool) -> Self {
         Self {
-            collect_where,
+            collects_offset,
             ..Self::default()
         }
     }

@@ -725,9 +725,9 @@ fn grouped_with_subquery(sq: &SelectStatement) -> bool {
 }
 
 /// A block's DISTINCT ON, ORDER BY, LIMIT or OFFSET only a statement reads:
-/// any of them on a grouped block, a count not a literal or a parameter, a
-/// DISTINCT ON position, an ORDER BY or DISTINCT ON key holding a subquery,
-/// or a key reading a volatile SELECT alias
+/// any of them on a grouped block, a count holding a subquery, a DISTINCT ON
+/// position, an ORDER BY or DISTINCT ON key holding a subquery, or a key
+/// reading a volatile SELECT alias
 fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
     if sq.order_by.is_empty()
         && sq.distinct_on.is_empty()
@@ -739,14 +739,9 @@ fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
     if grouped_block(sq) {
         return true;
     }
+    // The block's cut reads any other count's value once per call
     let counts = [sq.limit.as_deref(), sq.offset.as_deref()];
-    let literal = |count: &Expression| {
-        matches!(
-            count,
-            Expression::IntegerLiteral(_) | Expression::Parameter(_)
-        )
-    };
-    if !counts.into_iter().flatten().all(literal) {
+    if counts.into_iter().flatten().any(mentions_subquery) {
         return true;
     }
     let volatile_aliases: SmallVec<[&str; 1]> = sq
@@ -6766,19 +6761,11 @@ impl Builder<'_> {
             Form::Exists(_) => StatementForm::Exists,
             Form::Members { read_as, test, .. } => StatementForm::Members(read_as, test),
         };
-        let collect_where = !uncorrelated
-            && matches!(
-                form,
-                StatementForm::Members(_, MemberTest::In | MemberTest::Quantified(..))
-            )
-            && sq.offset.is_some()
-            && sq.limit.is_none()
-            && sq.order_by.is_empty();
         let block = StatementBlock {
             run: StatementRun {
                 statement,
                 classification: std::sync::OnceLock::new(),
-                compiled: NestedPlan::collecting_where(collect_where),
+                compiled: NestedPlan::collecting_offset(sq.offset.is_some()),
             },
             form,
             windowed: windowed_block(sq),
@@ -7398,7 +7385,14 @@ impl Builder<'_> {
             ),
             Some(entry) => {
                 // Without a WHERE, an ORDER BY or a DISTINCT ON a table
-                // function's first rows are the answer
+                // function's first rows are the answer; a computed count is
+                // read by the cut alone, once per call
+                let plain = |count: Option<&Expression>| {
+                    matches!(
+                        count,
+                        None | Some(Expression::IntegerLiteral(_) | Expression::Parameter(_))
+                    )
+                };
                 let counts = || {
                     sq.limit
                         .clone()
@@ -7406,6 +7400,8 @@ impl Builder<'_> {
                             sq.where_clause.is_none()
                                 && sq.order_by.is_empty()
                                 && sq.distinct_on.is_empty()
+                                && plain(sq.limit.as_deref())
+                                && plain(sq.offset.as_deref())
                         })
                         .map(|limit| (limit, sq.offset.clone()))
                 };
@@ -14949,14 +14945,17 @@ impl Executor {
         // A DISTINCT over such an output flows too, each row checked as it
         // passes. An OFFSET without a LIMIT skips the rows the WHERE passes
         // before any item is computed for them, so a later row's error comes
-        // when that row is read, and one among the skipped rows at the first next
-        let collect_where = plan.is_some_and(|plan| plan.collect_where);
+        // when that row is read, and one among the skipped rows at the first
+        // next. A subquery block run as a statement collects past a positive
+        // OFFSET, as every OFFSET did before
+        let collects_offset = plan.is_some_and(|plan| plan.collects_offset);
         let flowing = runner.failed_slots.is_none()
-            && !collect_where
             && (distinct.is_some()
                 || stmt.order_by.is_empty()
                     && limit.is_none()
-                    && (offset == 0 || !runner.needs_member_set(&prepared.where_.whole.program)));
+                    && (offset == 0
+                        || !collects_offset
+                            && !runner.needs_member_set(&prepared.where_.whole.program)));
         // Computed items that ask no block flow through the shared projection
         let items = (flowing && !projection.whole_row && projection.columns.is_none())
             .then(|| prepared.output_items())
@@ -15000,8 +14999,7 @@ impl Executor {
             && !stmt.order_by.is_empty()
             && distinct.is_none()
             && !prepared.asks_blocks();
-        let stream = !collect_where && (distinct.is_some() || flows);
-        let take = match (sorts || sorts_all, stream) {
+        let take = match (sorts || sorts_all, distinct.is_some() || flows) {
             (true, _) => Take::Collected,
             (false, true) => Take::Stream,
             (false, false) => Take::Kept,

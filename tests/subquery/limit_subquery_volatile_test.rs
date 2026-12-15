@@ -194,3 +194,102 @@ fn offset_preserves_the_first_operand_before_the_quantified_set() {
         assert_eq!(CALLS.load(Ordering::Relaxed), 3, "{dsn}");
     }
 }
+
+/// A memory database and one in a sealed file, each opened over `setup`
+fn both(name: &str, setup: &[&str], dir: &tempfile::TempDir) -> [Database; 2] {
+    let file = format!(
+        "file://{}/{name}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    );
+    [format!("memory://{name}"), file].map(|dsn| {
+        let db = Database::open(&dsn).unwrap();
+        for sql in setup {
+            db.execute(sql, ()).unwrap();
+        }
+        if dsn.starts_with("file") {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        db
+    })
+}
+
+/// The first column of each row `sql` gives, or its error, with the calls
+/// of the counter it made from zero
+fn counted(db: &Database, sql: &str, params: Vec<Value>) -> (Result<Vec<Option<i64>>>, i64) {
+    CALLS.store(0, Ordering::Relaxed);
+    let rows = db
+        .query(sql, params)
+        .and_then(|rows| rows.map(|row| row?.get::<Option<i64>>(0)).collect());
+    (rows, CALLS.load(Ordering::Relaxed))
+}
+
+#[test]
+fn a_scalar_block_reads_equal_offset_spellings_alike() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+    ];
+    for db in both("scalar_offset_spellings", &setup, &dir) {
+        let mut seen = Vec::new();
+        for (count, params) in [
+            ("$1", vec![Value::Integer(1)]),
+            ("$1 + 0", vec![Value::Integer(1)]),
+            ("0 + 1", vec![]),
+        ] {
+            let sql = format!(
+                "SELECT (SELECT NEXT_COUNT() FROM t WHERE NEXT_COUNT() + id <= 6 OFFSET {count})"
+            );
+            let (rows, calls) = counted(&db, &sql, params);
+            seen.push((rows.expect_err(&sql).to_string(), calls));
+        }
+        assert!(seen.iter().all(|s| *s == seen[0]), "{seen:?}");
+    }
+}
+
+#[test]
+fn a_volatile_count_is_read_once_before_any_where() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1)",
+        "INSERT INTO u VALUES (1), (2), (3)",
+    ];
+    for db in both("volatile_count", &setup, &dir) {
+        // The count takes the first call, so the first row's WHERE sees 2
+        for sql in [
+            "SELECT (SELECT u.id FROM u WHERE NEXT_COUNT() >= 2 LIMIT 1 OFFSET NEXT_COUNT() - 1)",
+            "SELECT (SELECT u.id FROM u WHERE u.id >= o.id AND NEXT_COUNT() >= 2 \
+             LIMIT 1 OFFSET NEXT_COUNT() - 1) FROM o",
+        ] {
+            let (rows, calls) = counted(&db, sql, vec![]);
+            assert_eq!((rows.unwrap(), calls), (vec![Some(1)], 2), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_member_block_computes_volatile_members_alike_for_equal_offsets() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+        "INSERT INTO u VALUES (1), (2), (3)",
+    ];
+    for db in both("volatile_members", &setup, &dir) {
+        let read = |count: &str| {
+            let sql = format!(
+                "SELECT id FROM t WHERE id IN \
+                 (SELECT NEXT_COUNT() FROM u WHERE u.id >= t.id OFFSET {count})"
+            );
+            let (rows, calls) = counted(&db, &sql, vec![Value::Integer(1)]);
+            (rows.unwrap(), calls)
+        };
+        assert_eq!(read("$1 + 0"), read("$1"));
+    }
+}
