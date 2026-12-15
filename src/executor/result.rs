@@ -25,6 +25,11 @@ use super::expression::{ExecuteContext, ExprVM, Program, RowFilter};
 use super::projection::Projection;
 use crate::common::deadline::{Deadline, DeadlineSite};
 
+pub(crate) fn discard_rows(result: &mut dyn QueryResult) -> Result<()> {
+    while result.next() {}
+    result.last_error().map_or(Ok(()), Err)
+}
+
 /// Execution result for DML operations (INSERT, UPDATE, DELETE)
 ///
 /// This result type tracks the number of rows affected and the last insert ID

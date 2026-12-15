@@ -596,6 +596,8 @@ What may be run again depends on what failed:
 - **A COMMIT.** The transaction is rolled back. A COMMIT after it finds no transaction and returns without writing anything, so retrying the COMMIT alone loses the work: begin a new transaction and run its reads and writes again.
 - **A string of several statements.** They run one by one, and outside a transaction each commits on its own: the ones before the failed statement are kept. Running the whole string again runs them twice.
 
+The engine reads each intermediate result to the end before starting the next statement, without keeping its rows. An error while reading an intermediate result stops the call. Only the final result is returned to the caller and can still report errors as it is read.
+
 ## Thread Safety
 
 `Database` is `Send + Sync`. Clone to share across threads. Each clone has its own executor with independent transaction state but shares the same storage engine.

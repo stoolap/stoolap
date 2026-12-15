@@ -201,6 +201,99 @@ fn an_error_within_the_rows_read_ahead_comes_from_the_query_and_keeps_nothing() 
     assert!(db.query(sql, ()).is_err(), "and again: nothing was kept");
 }
 
+const LONG_CAST: &str = "SELECT * FROM t WHERE CAST(note AS INTEGER) > 0";
+const LONG_CAST_ERROR: &str = "type error: cannot cast TEXT 'bad' to INTEGER";
+const LONG_CAST_ROWS: i64 = 12_000;
+
+fn late_cast_table(name: &str, file: bool, dir: &tempfile::TempDir) -> Database {
+    let db = table(name, file, LONG_CAST_ROWS, dir);
+    db.execute("UPDATE t SET note = 'bad' WHERE id = 12000", ())
+        .unwrap();
+    db.execute("CREATE TABLE effects (v INTEGER)", ()).unwrap();
+    if file {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    db
+}
+
+#[test]
+fn a_cast_error_past_read_ahead_stops_the_next_statement() {
+    for file in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = late_cast_table("program_cast", file, &dir);
+        let call = format!("{LONG_CAST}; INSERT INTO effects VALUES (1)");
+        let stopped = db.execute(&call, ());
+        let effects: i64 = db.query_one("SELECT COUNT(*) FROM effects", ()).unwrap();
+        assert_eq!(
+            (
+                stopped.map_err(|error| error.to_string()).err().as_deref(),
+                effects
+            ),
+            (Some(LONG_CAST_ERROR), 0),
+            "file {file}"
+        );
+    }
+}
+
+#[test]
+fn a_cast_error_past_read_ahead_stops_a_named_program() {
+    for file in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = late_cast_table("named_program_cast", file, &dir);
+        let call = format!("{LONG_CAST}; INSERT INTO effects VALUES (:effect)");
+        let stopped = db.execute_named(&call, stoolap::named_params! { effect: 1 });
+        let effects: i64 = db.query_one("SELECT COUNT(*) FROM effects", ()).unwrap();
+        assert_eq!(
+            (
+                stopped.map_err(|error| error.to_string()).err().as_deref(),
+                effects
+            ),
+            (Some(LONG_CAST_ERROR), 0),
+            "file {file}"
+        );
+    }
+}
+
+#[test]
+fn a_cast_error_stops_the_next_statement_in_a_transaction() {
+    for file in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = late_cast_table("transaction_program_cast", file, &dir);
+        let mut tx = db.begin().unwrap();
+        let call = format!("{LONG_CAST}; INSERT INTO effects VALUES (1)");
+        let stopped = tx.execute(&call, ());
+        let effects: i64 = tx.query_one("SELECT COUNT(*) FROM effects", ()).unwrap();
+        assert_eq!(
+            (
+                stopped.map_err(|error| error.to_string()).err().as_deref(),
+                effects
+            ),
+            (Some(LONG_CAST_ERROR), 0),
+            "file {file}"
+        );
+    }
+}
+
+#[test]
+fn a_final_select_still_reports_its_late_error_when_read() {
+    for file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = late_cast_table("final_program_cast", file, &dir);
+        let program = format!("SELECT 1; {LONG_CAST}");
+        for sql in [LONG_CAST, &program] {
+            let mut rows = db.query(sql, ()).unwrap();
+            for _ in 1..LONG_CAST_ROWS {
+                rows.next().unwrap().unwrap();
+            }
+            match rows.next() {
+                Some(Err(error)) => assert_eq!(error.to_string(), LONG_CAST_ERROR),
+                _ => panic!("expected a CAST error at row {LONG_CAST_ROWS}, file {file}: {sql}"),
+            }
+            assert!(rows.next().is_none());
+        }
+    }
+}
+
 #[test]
 fn a_closed_answer_past_the_entry_rows_gives_no_more_rows() {
     for file in [false, true] {
@@ -248,6 +341,30 @@ mod deadline {
         let before = hits(&db);
         assert_eq!(ids(&db, sql).len(), 1000);
         assert_eq!(hits(&db), before, "nothing was kept");
+    }
+
+    #[test]
+    fn a_deadline_after_read_ahead_stops_the_next_statement() {
+        let _guard = FailpointGuard::new();
+        for file in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = table("program_deadline", file, LONG_CAST_ROWS, &dir);
+            db.execute("CREATE TABLE effects (v INTEGER)", ()).unwrap();
+            // Buffered rows are charged by the scanner, read-ahead and replay.
+            pass_deadline_after_here(DeadlineSite::Result, 3 * (ENTRY_ROWS as usize + 1) + 1);
+            let stopped = db.query_with_timeout(
+                "SELECT * FROM t WHERE v > 0; INSERT INTO effects VALUES (1)",
+                (),
+                60_000,
+            );
+            keep_deadlines();
+            let effects: i64 = db.query_one("SELECT COUNT(*) FROM effects", ()).unwrap();
+            assert!(
+                matches!(stopped, Err(Error::QueryCancelled)) && effects == 0,
+                "file {file}: error {:?}, effects {effects}",
+                stopped.err()
+            );
+        }
     }
 
     #[test]
