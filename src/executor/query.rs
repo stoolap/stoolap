@@ -819,7 +819,7 @@ use super::utils::{
     flatten_and_predicates, flip_operator, for_each_qualified_star_column,
     get_table_alias_from_expr, index_join_residual, infix_to_operator, item_name,
     may_key_on_expressions, needed_columns, order_by_names_an_alias, qualified, qualified_index,
-    shown_name, split_qualified, strip_table_qualifier, substitute_filter_column,
+    shown_name, split_qualified, strip_table_qualifier, substitute_filter_column, takes_join_key,
     visit_column_refs, where_without_aggregates,
 };
 use super::volatility::{expression_volatility, statement_constant};
@@ -5826,7 +5826,17 @@ impl Executor {
                     let build_left = self.limit_hash_builds_left(sides, shares);
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::limit_hash_built(build_left);
-                    let small_probe = limit > 0 && counts.offset == 0 && pairs == LimitHash::Keyed;
+                    // The probe is read ahead only where it streams through
+                    // a hash key: else the join may stop at its first row
+                    let small_probe = limit > 0
+                        && counts.offset == 0
+                        && pairs == LimitHash::Keyed
+                        && match (on_condition, left_alias.as_deref(), right_alias.as_deref()) {
+                            (Some(cond), Some(left), Some(right)) => {
+                                takes_join_key(cond, [left, right])
+                            }
+                            _ => false,
+                        };
                     Some((
                         limit.saturating_add(counts.offset),
                         build_left,

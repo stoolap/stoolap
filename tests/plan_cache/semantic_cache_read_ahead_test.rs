@@ -479,6 +479,43 @@ mod deadline {
         }
     }
 
+    /// A limited join that takes no hash key from its ON stops at its first
+    /// joined row within a budget of result rows its probe's 1,499 would
+    /// pass; a join the plan reads whole does not
+    #[test]
+    fn a_limited_join_that_hashes_on_no_key_stops_without_reading_its_probe_ahead() {
+        let _guard = FailpointGuard::new();
+        for file in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = table("limited_join_no_key_probe", file, ENTRY_ROWS, &dir);
+            let rich = "SELECT * FROM t WHERE note = '1'";
+            assert_eq!(ids(&db, rich), vec![1]);
+            for (on, stops) in [
+                ("y.id = r.id OR y.v = r.v", true),
+                ("y.id + 0 = r.id + 0", true),
+                ("y.id <= r.id", false),
+            ] {
+                let sql = format!(
+                    "WITH young AS (SELECT * FROM t WHERE v < 1500), \
+                          rich AS (SELECT * FROM t WHERE note = '1') \
+                     SELECT y.id FROM young y INNER JOIN rich r ON {on} LIMIT 1"
+                );
+                db.prepare(&sql).unwrap();
+                pass_deadline_after_here(DeadlineSite::Result, 100);
+                let read = db.query_with_timeout(&sql, (), 60_000).and_then(|rows| {
+                    rows.map(|row| row.map(|_| ()))
+                        .collect::<Result<Vec<_>, _>>()
+                });
+                keep_deadlines();
+                match (read, stops) {
+                    (Ok(rows), true) => assert_eq!(rows.len(), 1, "file {file}, {on}"),
+                    (Err(Error::QueryCancelled), false) => {}
+                    (read, _) => panic!("file {file}, {on}: {read:?}"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_deadline_within_the_rows_read_ahead_comes_from_the_query_and_keeps_nothing() {
         let _guard = FailpointGuard::new();
