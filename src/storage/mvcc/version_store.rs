@@ -4693,11 +4693,24 @@ impl VersionStore {
     where
         F: FnMut(i64, Row) -> bool,
     {
+        self.for_each_visible_with_charge(row_ids, reader, deadline, &mut 0, callback)
+    }
+
+    /// [`Self::for_each_visible`] with the unpaid chain work of earlier chunks.
+    pub(crate) fn for_each_visible_with_charge(
+        &self,
+        row_ids: &[i64],
+        reader: Reader<'_>,
+        deadline: Deadline,
+        unpaid: &mut usize,
+        callback: impl FnMut(i64, Row) -> bool,
+    ) -> crate::core::Result<()> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::note_read("vs.for_each_visible");
+        let meter = (deadline, unpaid);
         match deadline.is_none() {
-            true => self.each_visible::<false>(row_ids, reader, deadline, callback),
-            false => self.each_visible_timed(row_ids, reader, deadline, callback),
+            true => self.each_visible::<false>(row_ids, reader, meter, callback),
+            false => self.each_visible_timed(row_ids, reader, meter, callback),
         }
     }
 
@@ -4708,7 +4721,7 @@ impl VersionStore {
         &self,
         row_ids: &[i64],
         reader: Reader<'_>,
-        deadline: Deadline,
+        (deadline, unpaid): Meter<'_>,
         mut callback: impl FnMut(i64, Row) -> bool,
     ) -> crate::core::Result<()> {
         if self.closed.load(Ordering::Acquire) || row_ids.is_empty() {
@@ -4725,17 +4738,16 @@ impl VersionStore {
         let versions = self.versions.read();
         let arena_guard = self.arena.read_guard();
         let store = (&*versions, arena_guard.meta(), arena_guard.data());
-        let mut unpaid = 0usize;
         if TIMED {
             for ids in row_ids.chunks(CHARGE_BEAT) {
                 deadline.charge(DeadlineSite::StorageRead, ids.len())?;
-                let each = (&mut callback, (deadline, &mut unpaid));
+                let each = (&mut callback, (deadline, &mut *unpaid));
                 if !each_visible_of::<_, true>(ids, store, &checker, txn_id, each)? {
                     break;
                 }
             }
         } else {
-            let each = (&mut callback, (deadline, &mut unpaid));
+            let each = (&mut callback, (deadline, unpaid));
             each_visible_of::<_, false>(row_ids, store, &checker, txn_id, each)?;
         }
         Ok(())
@@ -4748,10 +4760,10 @@ impl VersionStore {
         &self,
         row_ids: &[i64],
         reader: Reader<'_>,
-        deadline: Deadline,
+        meter: Meter<'_>,
         callback: impl FnMut(i64, Row) -> bool,
     ) -> crate::core::Result<()> {
-        self.each_visible::<true>(row_ids, reader, deadline, callback)
+        self.each_visible::<true>(row_ids, reader, meter, callback)
     }
 
     /// [`Self::get_visible_versions_batch`] charging `deadline` a run of ids
@@ -4765,7 +4777,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<RowVec> {
         let mut rows = RowVec::with_capacity(row_ids.len().min(4096));
-        self.each_visible_timed(row_ids, reader, deadline, |row_id, row| {
+        self.each_visible_timed(row_ids, reader, (deadline, &mut 0), |row_id, row| {
             rows.push((row_id, row));
             true
         })?;

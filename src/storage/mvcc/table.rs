@@ -2940,7 +2940,7 @@ impl MVCCTable {
             IndexPlan::Read {
                 index,
                 read: Read::Range,
-            } => {
+            } if index.index_type() == IndexType::BTree => {
                 if let Some(rows) =
                     self.walk_range_with_limit(&**index, filter, limit, offset, deadline)?
                 {
@@ -3009,18 +3009,20 @@ impl MVCCTable {
         let mut batch: Vec<i64> = Vec::with_capacity(64);
         let mut room = 64usize;
         let mut failed = None;
+        let mut unpaid = 0;
         // The rows of a batch of ids, false once `limit` rows are read
-        let read = |batch: &[i64], rows: &mut RowVec, skipped: &mut usize| -> Result<bool> {
+        let mut read = |batch: &[i64], rows: &mut RowVec, skipped: &mut usize| -> Result<bool> {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::hot_index_rows_add(batch.len());
             // Room for the batch's rows before the version locks are taken
             let wanted = batch.len().min(limit - rows.len());
             rows.reserve(wanted);
             let capacity = rows.capacity();
-            self.version_store.for_each_visible(
+            self.version_store.for_each_visible_with_charge(
                 batch,
                 self.reader(),
                 deadline,
+                &mut unpaid,
                 |row_id, row| {
                     let row = self.normalize_row_to_schema(row, schema);
                     if !filter.evaluate_fast(&row) {

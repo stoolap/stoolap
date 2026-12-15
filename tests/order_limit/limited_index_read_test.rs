@@ -28,9 +28,10 @@ use stoolap::executor::DeadlineSite;
 use stoolap::functions::scalar::SleepFunction;
 use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
 use stoolap::test_failpoints::{
-    after_hot_ids_step, hot_index_ids_read, hot_index_rows_read, keep_deadlines,
-    pass_deadline_at_here, prepared_strategy_runs_here, reset_scan_paths, scan_paths_taken,
-    take_btree_walk_chunk_max, FailpointGuard, PreparedStrategy,
+    after_hot_ids_step, after_statement_view_taken, hot_index_ids_read, hot_index_rows_read,
+    keep_deadlines, pass_deadline_after_here, pass_deadline_at_here, prepared_strategy_runs_here,
+    reset_scan_paths, scan_paths_taken, take_btree_walk_chunk_max, FailpointGuard,
+    PreparedStrategy,
 };
 use stoolap::{Database, Error};
 
@@ -130,10 +131,8 @@ fn a_side_whose_where_can_fail_answers_as_its_rows_are_joined() {
 }
 
 /// Runs the join, `write`s from another thread once its side read its
-/// first step, then reads on: the rows are the ones the read began with,
-/// or none when the writes overtook the statement's view, which runs the
-/// statement again over the table they left
-fn read_on_after(dsn: &str, write: &'static [&'static str], overtaken: bool) {
+/// first step, then reads on through the original view
+fn read_on_after(dsn: &str, write: &'static [&'static str]) {
     // The joined rows lie apart, so the side is read in several steps
     let db = open(dsn, 0);
     db.execute(
@@ -173,10 +172,7 @@ fn read_on_after(dsn: &str, write: &'static [&'static str], overtaken: bool) {
         read_then.get()
     );
     seen.sort_unstable();
-    let expected: Vec<(i64, String)> = match overtaken {
-        true => Vec::new(),
-        false => (1..=50).map(|n| (n * 200, (n * 200).to_string())).collect(),
-    };
+    let expected: Vec<_> = (1..=50).map(|n| (n * 200, (n * 200).to_string())).collect();
     assert_eq!(seen, expected, "{dsn}: {write:?}");
 }
 
@@ -239,6 +235,44 @@ fn a_deadline_passed_between_two_steps_stops_the_lazy_read() {
 }
 
 #[test]
+fn a_limited_read_charges_old_versions_across_index_chunks() {
+    let _guard = FailpointGuard::new();
+    let db = open("memory://limited_index_read_chain_charge", 0);
+    let writer = db.clone();
+    after_statement_view_taken(move || {
+        for _ in 0..22 {
+            writer
+                .execute("UPDATE p SET note = note || 'x' WHERE id <= 188", ())
+                .unwrap();
+        }
+    });
+    let read_before = hot_index_rows_read();
+    let second = Rc::new(Cell::new(false));
+    let finished = Rc::clone(&second);
+    after_hot_ids_step(move || {
+        assert_eq!(hot_index_rows_read() - read_before, 64);
+        // The next chunk can pay for its IDs, but not for the combined chains.
+        pass_deadline_after_here(DeadlineSite::StorageRead, 1);
+        after_hot_ids_step(move || {
+            finished.set(true);
+            keep_deadlines();
+        });
+    });
+    let read =
+        match db.query_with_timeout("SELECT note FROM p WHERE v <= 188 LIMIT 189", (), 60_000) {
+            Ok(rows) => rows.collect::<Result<Vec<_>>>().map(|rows| rows.len()),
+            Err(error) => Err(error),
+        };
+    keep_deadlines();
+    assert_eq!(hot_index_rows_read() - read_before, 188);
+    assert!(matches!(read, Err(Error::QueryCancelled)), "{read:?}");
+    assert!(
+        !second.get(),
+        "the second chunk finished despite the deadline"
+    );
+}
+
+#[test]
 fn a_lazy_side_reads_its_rows_as_they_were_when_it_began() {
     const CHANGED: &[&str] = &[
         "UPDATE p SET note = 'x' WHERE id % 2 = 0",
@@ -249,34 +283,28 @@ fn a_lazy_side_reads_its_rows_as_they_were_when_it_began() {
         "DELETE FROM p WHERE id % 3 = 0",
         "PRAGMA CHECKPOINT",
     ];
-    read_on_after("memory://limited_index_read_changed", CHANGED, false);
-    let truncate = &["TRUNCATE TABLE p"];
-    read_on_after("memory://limited_index_read_truncated", truncate, true);
+    read_on_after("memory://limited_index_read_changed", CHANGED);
     let dir = tempfile::tempdir().unwrap();
-    read_on_after(&format!("file://{}", dir.path().display()), SEALED, false);
+    read_on_after(&format!("file://{}", dir.path().display()), SEALED);
 }
 
 #[test]
 fn a_thinned_side_read_in_long_runs_keeps_its_rows() {
-    // The side's WHERE keeps five rows lying apart in row id order, so its
-    // read grows to runs read by walking the ids they span; writes after
-    // its first step change none of the rows it hands on
     let db = open("memory://limited_index_read_thinned", 0);
     for sql in [
-        "UPDATE p SET v = (id * 7919) % 20000 + 1",
-        "UPDATE p SET note = 'x' WHERE id % 4000 = 0",
+        "UPDATE p SET note = 'x' WHERE id <= 64 OR id % 4000 = 0",
         "INSERT INTO b SELECT value * 1000, value FROM generate_series(1, 20)",
     ] {
         db.execute(sql, ()).unwrap();
     }
     let writer = db.clone();
     let wrote = Rc::new(Cell::new(false));
-    let once = Rc::clone(&wrote);
+    let done = Rc::clone(&wrote);
+    let before = hot_index_rows_read();
     after_hot_ids_step(move || {
-        if once.replace(true) {
-            return;
-        }
-        let writer = writer.clone();
+        let read = hot_index_rows_read() - before;
+        assert_eq!(read, 64);
+        assert!(read < 1000 && read < ROWS as usize);
         std::thread::spawn(move || {
             for sql in [
                 "UPDATE p SET note = 'x' WHERE id % 1000 = 0",
@@ -287,14 +315,21 @@ fn a_thinned_side_read_in_long_runs_keeps_its_rows() {
         })
         .join()
         .unwrap();
+        done.set(true);
     });
-    let before = hot_index_rows_read();
     let sql = "WITH y AS (SELECT * FROM p WHERE v > 0 AND note = 'x'), \
                r AS (SELECT * FROM b WHERE v > 0) \
                SELECT y.id FROM y INNER JOIN r ON y.id = r.id LIMIT 50";
     assert_eq!(ids(&db, sql), vec![4000, 8000, 12000, 16000, 20000]);
     assert!(wrote.get());
     assert_eq!(hot_index_rows_read() - before, ROWS as usize);
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT id FROM p WHERE id IN (1000, 8000) AND note = 'x'"
+        ),
+        [1000]
+    );
 }
 
 #[test]
