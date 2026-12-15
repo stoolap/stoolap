@@ -4977,6 +4977,18 @@ struct PreparedSubquery {
     runs: BlockRuns,
 }
 
+/// What reads a block's cut rows, which decides how many it needs
+#[derive(Clone, Copy)]
+enum CutReader {
+    /// Needs the first row alone
+    Exists,
+    /// A second row fails it, so a cut with neither LIMIT nor order stops
+    /// there, as the block without an OFFSET does
+    Scalar,
+    /// Needs every row
+    Members,
+}
+
 /// A block's LIMIT and OFFSET over the rows its WHERE passes, in the order
 /// of its ORDER BY; an EXISTS keeps no keys, its answer the count alone
 #[derive(Debug)]
@@ -17365,7 +17377,9 @@ impl<'a> PreparedRunner<'a> {
         crate::test_failpoints::prepared_exists_probed();
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
-            return Ok(!self.cut_rows(index, order, None, Some(1))?.is_empty());
+            return Ok(!self
+                .cut_rows(index, order, None, CutReader::Exists)?
+                .is_empty());
         }
         let mut vm = self.blocks[index].vm.borrow_mut();
         let params = self.blocks[index].buffer.borrow();
@@ -18152,7 +18166,7 @@ impl PreparedRunner<'_> {
         site: &HoleSet,
     ) -> Result<Value> {
         self.fill(index, &mut self.blocks[index].vm.borrow_mut(), caller, site)?;
-        let rows = self.cut_rows(index, order, Some(projection), Some(2))?;
+        let rows = self.cut_rows(index, order, Some(projection), CutReader::Scalar)?;
         let mut vm = self.blocks[index].vm.borrow_mut();
         let params = self.blocks[index].buffer.borrow();
         let mut value = None;
@@ -18169,15 +18183,14 @@ impl PreparedRunner<'_> {
     /// The rows block `index` answers from for the buffer filled, with
     /// their key values: those its WHERE passes in its ORDER BY, a tie in
     /// the order read, the first of each DISTINCT ON key, past its OFFSET
-    /// and up to its LIMIT, and to the `most` its reader asks: one for an
-    /// EXISTS, two for a scalar, which a second fails. A candidate's error is
-    /// the block's
+    /// and up to its LIMIT, or as few as its reader needs. A candidate's error
+    /// is the block's
     fn cut_rows(
         &self,
         index: usize,
         order: &BlockOrder,
         item: Option<&SharedProgram>,
-        most: Option<usize>,
+        reader: CutReader,
     ) -> Result<Vec<(SmallVec<[Value; 2]>, Row)>> {
         self.ctx.charge(DeadlineSite::Block, 1)?;
         let sq = &self.prepared.subqueries[index];
@@ -18201,8 +18214,11 @@ impl PreparedRunner<'_> {
         if keep == 0 {
             return Ok(Vec::new());
         }
-        if let Some(most) = most {
-            keep = keep.min(offset.saturating_add(most));
+        let unordered = limit.is_none() && order.keys.is_empty() && order.distinct.is_empty();
+        match reader {
+            CutReader::Exists => keep = keep.min(offset.saturating_add(1)),
+            CutReader::Scalar if unordered => keep = keep.min(offset.saturating_add(2)),
+            CutReader::Scalar | CutReader::Members => {}
         }
         let pushed = slots_failed.is_empty() && self.bind_pushdown(index, &params);
         let decided = pushed && sq.pushed_whole;
@@ -19016,7 +19032,8 @@ impl PreparedRunner<'_> {
         }
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
-            let rows = self.cut_rows(index, order, Some(&members.projection), None)?;
+            let rows =
+                self.cut_rows(index, order, Some(&members.projection), CutReader::Members)?;
             let mut vm = self.blocks[index].vm.borrow_mut();
             let params = self.blocks[index].buffer.borrow();
             let mut fold = MemberFold::new(members.test);
@@ -19138,7 +19155,8 @@ impl PreparedRunner<'_> {
         }
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
-            let rows = self.cut_rows(index, order, Some(&members.projection), None)?;
+            let rows =
+                self.cut_rows(index, order, Some(&members.projection), CutReader::Members)?;
             let mut vm = self.blocks[index].vm.borrow_mut();
             let params = self.blocks[index].buffer.borrow();
             let (mut values, mut failed) = (Vec::with_capacity(rows.len() * members.width()), None);

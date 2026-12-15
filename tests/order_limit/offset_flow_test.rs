@@ -108,9 +108,14 @@ fn an_item_failing_on_a_skipped_row_does_not_fail_the_read() {
 fn a_where_error_among_the_skipped_rows_fails_the_read() {
     each("skipped_error", |db, file| {
         let sql = "SELECT id FROM t WHERE CAST(note AS INTEGER) >= 0 OFFSET 16000";
-        let (read, error) = read_until_error(db, sql);
-        assert!(read.is_empty(), "file {file}: {} rows", read.len());
-        assert_eq!(error.as_deref(), Some(CAST_ERROR), "file {file}");
+        // The read opens; its first row is the error
+        let mut rows = db
+            .query(sql, ())
+            .unwrap_or_else(|e| panic!("file {file}: opening failed: {e}"));
+        let first = rows
+            .next()
+            .map(|row| row.map(|_| ()).map_err(|e| e.to_string()));
+        assert_eq!(first, Some(Err(CAST_ERROR.to_string())), "file {file}");
     });
 }
 
@@ -198,26 +203,59 @@ fn an_offset_subquery_stops_as_one_without_it() {
             [1],
             "file {file}"
         );
+        // With a LIMIT or an order the block reads as before: the third row's
+        // error, never a cut at two rows
+        let failing = "SELECT v FROM t WHERE v >= 14998 AND CAST(note AS INTEGER) >= 0";
+        for sql in [
+            format!("SELECT ({failing} LIMIT 100)"),
+            format!("SELECT ({failing} LIMIT 100 OFFSET 1)"),
+            format!("SELECT ({failing} ORDER BY v OFFSET 1)"),
+            format!("SELECT ({failing} ORDER BY v LIMIT 100 OFFSET 1)"),
+        ] {
+            let scalar = ints(db, &sql).map_err(|e| e.to_string());
+            assert_eq!(scalar, Err(CAST_ERROR.to_string()), "{sql}, file {file}");
+        }
+        // An EXISTS stops at its first row past the OFFSET, LIMIT or none
+        for sql in [
+            format!("SELECT EXISTS ({failing} LIMIT 100)"),
+            format!("SELECT EXISTS ({failing} LIMIT 100 OFFSET 1)"),
+        ] {
+            let exists: Result<bool> = db.query_one(&sql, ());
+            assert!(matches!(exists, Ok(true)), "{sql}, file {file}: {exists:?}");
+        }
     });
 }
 
 #[test]
 fn a_cached_offset_read_gives_the_rows_of_a_missed_one() {
     each("cache", |db, file| {
-        for sql in [
-            "SELECT id FROM t WHERE v <= 500 OFFSET 5",
-            "SELECT * FROM t WHERE v <= 500 OFFSET 5",
-        ] {
-            db.clear_semantic_cache().unwrap();
-            let missed = ints(db, sql).unwrap();
-            assert_eq!(missed, (6..=500).collect::<Vec<_>>(), "{sql}, file {file}");
-            assert_eq!(ints(db, sql).unwrap(), missed, "{sql}, file {file}");
-            // Narrowed from a wider answer the cache keeps
-            db.clear_semantic_cache().unwrap();
-            let wide = db.query("SELECT * FROM t WHERE v <= 1000", ()).unwrap();
-            assert_eq!(wide.count(), 1000, "file {file}");
-            assert_eq!(ints(db, sql).unwrap(), missed, "{sql}, file {file}");
+        let expected: Vec<i64> = (6..=500).collect();
+        let stats = || {
+            let stats = db.semantic_cache_stats().unwrap();
+            (stats.exact_hits, stats.subsumption_hits, stats.misses)
+        };
+        // A `SELECT *` is kept: missed, then an exact hit, then narrowed from
+        // a wider answer the cache keeps
+        let star = "SELECT * FROM t WHERE v <= 500 OFFSET 5";
+        db.clear_semantic_cache().unwrap();
+        let (exact, narrowed, missed) = stats();
+        assert_eq!(ints(db, star).unwrap(), expected, "file {file}");
+        assert_eq!(stats(), (exact, narrowed, missed + 1), "file {file}");
+        assert_eq!(ints(db, star).unwrap(), expected, "file {file}");
+        assert_eq!(stats(), (exact + 1, narrowed, missed + 1), "file {file}");
+        db.clear_semantic_cache().unwrap();
+        let wide = db.query("SELECT * FROM t WHERE v <= 1000", ()).unwrap();
+        assert_eq!(wide.count(), 1000, "file {file}");
+        let (exact, narrowed, missed) = stats();
+        assert_eq!(ints(db, star).unwrap(), expected, "file {file}");
+        assert_eq!(stats(), (exact, narrowed + 1, missed), "file {file}");
+        // A column list never reaches the cache: each read is the prepared one
+        let columns = "SELECT id FROM t WHERE v <= 500 OFFSET 5";
+        let before = stats();
+        for _ in 0..2 {
+            assert_eq!(ints(db, columns).unwrap(), expected, "file {file}");
         }
+        assert_eq!(stats(), before, "file {file}");
     });
 }
 
