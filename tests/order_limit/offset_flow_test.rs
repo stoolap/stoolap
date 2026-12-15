@@ -277,6 +277,9 @@ fn a_whole_read_inside_a_statement_raises_the_where_error_first() {
         ] {
             db.execute(sql, ()).unwrap();
         }
+        if file {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
         let failing = "SELECT CAST(a AS INTEGER) AS x FROM p WHERE CAST(b AS INTEGER) > 0 OFFSET 1";
         let where_error = Err("type error: cannot cast TEXT 'bad_where' to INTEGER".to_string());
         for sql in [
