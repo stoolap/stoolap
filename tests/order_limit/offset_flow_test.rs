@@ -292,13 +292,26 @@ fn a_whole_read_inside_a_statement_raises_the_where_error_first() {
             .map(|_| ())
             .map_err(|e| e.to_string());
         assert_eq!(created, where_error, "file {file}");
-        db.execute("BEGIN", ()).unwrap();
-        let inserted = db
-            .execute(&format!("INSERT INTO q {failing}"), ())
-            .map(|_| ())
-            .map_err(|e| e.to_string());
-        db.execute("ROLLBACK", ()).unwrap();
-        assert_eq!(inserted, where_error, "file {file}");
+        let insert = format!("INSERT INTO q {failing}");
+        for prepared in [false, true] {
+            db.execute("BEGIN", ()).unwrap();
+            let inserted = match prepared {
+                false => db.execute(&insert, ()),
+                true => db.prepare(&insert).and_then(|p| p.execute(())),
+            };
+            db.execute("ROLLBACK", ()).unwrap();
+            let inserted = inserted.map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(inserted, where_error, "prepared {prepared}, file {file}");
+        }
+        // The statement itself still skips its rows as they come
+        let item_error = Err("type error: cannot cast TEXT 'bad_item' to INTEGER".to_string());
+        for sql in [
+            failing.to_string(),
+            format!("WITH d(y) AS (SELECT 1) {failing}"),
+        ] {
+            let read = ints(db, &sql).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(read, item_error, "{sql}, file {file}");
+        }
     });
 }
 
