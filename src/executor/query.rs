@@ -2012,6 +2012,18 @@ impl Executor {
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
     ) -> Result<Box<dyn QueryResult>> {
+        self.select_for_consumer(stmt, ctx, plan_classification, compiled, true)
+    }
+
+    /// A consumer that may stop early can use a hit, but must not read ahead on a miss.
+    pub(crate) fn select_for_consumer(
+        &self,
+        stmt: &SelectStatement,
+        ctx: &ExecutionContext,
+        plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
+        compiled: Option<&NestedPlan>,
+        read_ahead: bool,
+    ) -> Result<Box<dyn QueryResult>> {
         ctx.check_deadline()?;
 
         where_without_aggregates(stmt.where_clause.as_deref())?;
@@ -2038,13 +2050,19 @@ impl Executor {
         if let Some(ordered) = self.ordered_plan(stmt, ctx, compiled) {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::join_order_ran();
-            return self.select_with_plan(&ordered.order.stmt, ctx, None, Some(&ordered.plan));
+            return self.select_for_consumer(
+                &ordered.order.stmt,
+                ctx,
+                None,
+                Some(&ordered.plan),
+                read_ahead,
+            );
         }
 
         // A FROM subquery that only names columns and filters is read as
         // its table, under every path the table's statement takes
         if let Some(merged) = self.held_merge(stmt, ctx, compiled) {
-            return self.select_with_plan(&merged, ctx, None, compiled);
+            return self.select_for_consumer(&merged, ctx, None, compiled, read_ahead);
         }
 
         // Check for CTEs (WITH clause). A statement with one keeps every
@@ -2072,10 +2090,10 @@ impl Executor {
                 && !grouped()
                 && !self.run_keeps_join_plan(slot, stmt, with, ctx)
             {
-                return self.execute_select_with_ctes(stmt, ctx, compiled);
+                return self.execute_select_with_ctes(stmt, ctx, compiled, read_ahead);
             }
             if let Some(inlined) = self.try_inline_ctes(stmt, with) {
-                return self.select_with_plan(&inlined, ctx, None, compiled);
+                return self.select_for_consumer(&inlined, ctx, None, compiled, read_ahead);
             }
             let snapshot = match ctx.statement_snapshot() {
                 Some(_) => None,
@@ -2085,7 +2103,14 @@ impl Executor {
             return self.run_over_cut_ctes(stmt, with, compiled, ctx, |ctes| {
                 let ctx = ctx.with_cte_data(ctes.data());
                 let at = (reads_blocks, false);
-                self.select_rows_with_plan(stmt, &ctx, at, plan_classification, compiled)
+                self.select_rows_with_plan(
+                    stmt,
+                    &ctx,
+                    at,
+                    plan_classification,
+                    compiled,
+                    read_ahead,
+                )
             });
         }
         self.select_rows_with_plan(
@@ -2094,6 +2119,7 @@ impl Executor {
             (reads_blocks, false),
             plan_classification,
             compiled,
+            read_ahead,
         )
     }
 
@@ -2106,6 +2132,7 @@ impl Executor {
         (reads_blocks, spelled): (bool, bool),
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
+        read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
         // The subquery is read once, before any path reads a row, with the
         // CTEs of the statement bound
@@ -2140,7 +2167,14 @@ impl Executor {
                     .is_ok_and(|again| again.is_none()),
                 "a statement's rowid spelled twice"
             );
-            return self.select_rows_with_plan(&spelled, ctx, (false, true), None, compiled);
+            return self.select_rows_with_plan(
+                &spelled,
+                ctx,
+                (false, true),
+                None,
+                compiled,
+                read_ahead,
+            );
         }
 
         // A statement of the prepared family runs on that path and no other,
@@ -2314,11 +2348,12 @@ impl Executor {
             // An answer kept for the cache is the WHERE's whole one, read
             // ahead up to the rows an entry keeps; the caller then skips the
             // OFFSET's rows
+            let semantic_stamp = semantic_stamp.filter(|_| read_ahead);
             let offset = if semantic_stamp.is_some() { 0 } else { offset };
             let (result, columns, applied, visible, layout, distinct) =
                 self.execute_prepared_select(stmt, ctx, compiled, limit, offset)?;
             let result = match (semantic_stamp, stmt.where_clause.as_deref()) {
-                (Some((source, stamp)), Some(where_expr)) => {
+                (Some((source, stamp)), Some(where_expr)) if !distinct => {
                     let limit = self.semantic_cache.max_rows();
                     match Self::semantic_read_ahead(result, limit, ctx.deadline_of_call())? {
                         // A longer answer is not kept, and comes as it is read

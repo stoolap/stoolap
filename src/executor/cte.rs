@@ -206,11 +206,12 @@ impl Executor {
         stmt: &SelectStatement,
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
+        read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
         // Get the WITH clause
         let with_clause = match &stmt.with {
             Some(with) => with,
-            None => return self.select_with_plan(stmt, ctx, None, plan),
+            None => return self.select_for_consumer(stmt, ctx, None, plan, read_ahead),
         };
 
         // CTE INLINING OPTIMIZATION:
@@ -220,11 +221,11 @@ impl Executor {
         // This is similar to PostgreSQL 12+'s CTE inlining behavior
         if let Some(inlined_stmt) = self.try_inline_ctes(stmt, with_clause) {
             // Execute the rewritten query (without WITH clause or with fewer CTEs)
-            return self.select_with_plan(&inlined_stmt, ctx, None, plan);
+            return self.select_for_consumer(&inlined_stmt, ctx, None, plan, read_ahead);
         }
 
         self.run_over_cut_ctes(stmt, with_clause, plan, ctx, |cte_registry| {
-            self.execute_main_query_with_ctes(stmt, ctx, cte_registry, plan)
+            self.execute_main_query_with_ctes(stmt, ctx, cte_registry, plan, read_ahead)
         })
     }
 
@@ -555,6 +556,7 @@ impl Executor {
         ctx: &ExecutionContext,
         cte_registry: &mut CteRegistry,
         plan: Option<&NestedPlan>,
+        read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
         // Create a context with CTE data so subqueries can access CTEs
         let ctx_with_ctes = ctx.with_cte_data(cte_registry.data());
@@ -579,7 +581,7 @@ impl Executor {
             prepared: None,
         };
 
-        self.select_with_plan(&stmt_without_with, &ctx_with_ctes, None, plan)
+        self.select_for_consumer(&stmt_without_with, &ctx_with_ctes, None, plan, read_ahead)
     }
 
     /// Extract the base CTE/table name for registry lookup (ignores aliases)

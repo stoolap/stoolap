@@ -99,8 +99,10 @@ impl Executor {
             // Execute the right side query with incremented depth (part of same logical query)
             let set_ctx = ctx.with_incremented_query_depth();
             let branch = plan.and_then(|plan| plan.branch(stmt, index));
+            let reads_whole = limit.is_none() || set_op.operation != SetOperationType::UnionAll;
+            // The output names come from the left branch.
             let right_result =
-                self.execute_select_with_plan(&set_op.right, &set_ctx, None, branch)?;
+                self.select_for_consumer(&set_op.right, &set_ctx, None, branch, reads_whole)?;
 
             // Validate column count matches (SQL standard requirement)
             let right_col_count = right_result.columns().len();
