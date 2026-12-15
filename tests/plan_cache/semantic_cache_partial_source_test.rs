@@ -158,6 +158,59 @@ fn a_narrowed_sealed_hit_judges_no_row_past_a_partial_reader() {
     check_narrowed_hits(&format!("file://{}", dir.path().display()), true);
 }
 
+fn check_pruned_source(dsn: &str, seal: bool) {
+    let db = open(dsn, seal);
+    let outcomes = [
+        (
+            format!("SELECT COUNT(*) FROM {DERIVED} WHERE FALSE"),
+            &[vec![0]][..],
+        ),
+        (
+            format!("SELECT ROW_NUMBER() OVER () FROM {DERIVED} WHERE FALSE"),
+            &[][..],
+        ),
+        (
+            format!("SELECT COUNT(*) FROM {DERIVED} WHERE FALSE GROUP BY note"),
+            &[][..],
+        ),
+        (
+            format!("SELECT COUNT(*), (SELECT 1) FROM {DERIVED} WHERE FALSE"),
+            &[vec![0, 1]][..],
+        ),
+    ];
+    let failures: Vec<_> = outcomes
+        .into_iter()
+        .filter_map(|(sql, expected)| {
+            let answer = db.query(&sql, ()).and_then(|rows| {
+                let width = rows.columns().len();
+                rows.map(|row| {
+                    let row = row?;
+                    (0..width)
+                        .map(|i| row.get::<i64>(i))
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()
+            });
+            (answer.as_deref().ok() != Some(expected)).then(|| format!("{sql}: {answer:?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn pruned_aggregate_and_window_sources_are_not_read_ahead() {
+    check_pruned_source(
+        "memory://semantic_pruned_aggregate_and_window_sources",
+        false,
+    );
+}
+
+#[test]
+fn pruned_aggregate_and_window_sources_are_not_read_ahead_when_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    check_pruned_source(&format!("file://{}", dir.path().display()), true);
+}
+
 #[test]
 fn partial_sources_can_use_a_cached_answer() {
     let db = Database::open("memory://semantic_partial_source_hit").unwrap();

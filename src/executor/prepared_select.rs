@@ -4498,6 +4498,7 @@ pub(crate) struct RowsRead<'p> {
     /// The windows run over the groups
     windowed: bool,
     constant_where: bool,
+    pruned: Option<bool>,
     source_values: Option<&'p [Box<[SharedProgram]>]>,
     /// The output asks the statement's blocks, which the run answers
     blocks: bool,
@@ -4516,16 +4517,18 @@ impl RowsRead<'_> {
         ctx: &ExecutionContext,
         registry: &FunctionRegistry,
     ) -> bool {
-        // Every value of a VALUES list is evaluated, as the general path does
-        self.constant_where
-            && !matches!(
-                stmt.table_expr.as_deref(),
-                Some(Expression::ValuesSource(_))
-            )
-            && stmt
-                .where_clause
-                .as_deref()
-                .is_some_and(|w| true_for_no_row(w, ctx, registry))
+        self.pruned.unwrap_or_else(|| {
+            // Every value of a VALUES list is evaluated, as the general path does
+            self.constant_where
+                && !matches!(
+                    stmt.table_expr.as_deref(),
+                    Some(Expression::ValuesSource(_))
+                )
+                && stmt
+                    .where_clause
+                    .as_deref()
+                    .is_some_and(|w| true_for_no_row(w, ctx, registry))
+        })
     }
 
     /// The scan the plan chose
@@ -4756,6 +4759,7 @@ impl PreparedSelect {
             windows: Some(&self.windows),
             windowed: self.windowed,
             constant_where: self.constant_where,
+            pruned: None,
             source_values: self.source_values.as_deref(),
             blocks: false,
             distinct_grouped: self.distinct_grouped,
@@ -9830,6 +9834,7 @@ enum GroupedSource {
 pub(crate) struct GroupedRun<'s> {
     pub(crate) held: Arc<PreparedGrouped>,
     source: Option<(StatementSource<'s>, SmartString)>,
+    pruned: Option<bool>,
 }
 
 impl GroupedRun<'_> {
@@ -10555,6 +10560,7 @@ impl PreparedGrouped {
             windows: Some(&self.windows),
             windowed: self.classification.has_window_functions,
             constant_where: self.constant_where,
+            pruned: None,
             source_values: self.source_values.as_deref(),
             blocks: true,
             distinct_grouped: false,
@@ -10614,12 +10620,17 @@ impl Executor {
             return Ok(Some(GroupedRun {
                 held: Arc::clone(held),
                 source: None,
+                pruned: None,
             }));
         }
         let inner_ctx = ctx.with_incremented_query_depth();
         // A grouped statement reads every row as it runs
         let read = (None, true);
-        let (source, scope_name) = self.read_source(stmt, plan, ctx, &inner_ctx, read)?;
+        let OpenedSource {
+            source,
+            scope_name,
+            pruned,
+        } = self.read_source(stmt, plan, ctx, &inner_ctx, read)?;
         let scope_name = scope_name.cloned().unwrap_or_default();
         let columns = source.as_ref().and_then(StatementSource::columns);
         if let Some(held) = held.filter(|p| {
@@ -10629,6 +10640,7 @@ impl Executor {
             return Ok(Some(GroupedRun {
                 held,
                 source: source.map(|source| (source, scope_name)),
+                pruned,
             }));
         }
         let (schema, kind) = match (columns, base_table) {
@@ -10672,6 +10684,7 @@ impl Executor {
         Ok(Some(GroupedRun {
             held: prepared,
             source: source.map(|source| (source, scope_name)),
+            pruned,
         }))
     }
 
@@ -13848,9 +13861,10 @@ impl Executor {
         ctx: &'s ExecutionContext,
         inner_ctx: &ExecutionContext,
         (first, whole): (Option<usize>, bool),
-    ) -> Result<(Option<StatementSource<'s>>, Option<&'s SmartString>)> {
+    ) -> Result<OpenedSource<'s>> {
         let named = |alias: &'s Option<Identifier>| alias.as_ref().map(|alias| &alias.value_lower);
-        Ok(match stmt.table_expr.as_deref() {
+        let mut pruned = None;
+        let (source, scope_name) = match stmt.table_expr.as_deref() {
             Some(Expression::TableSource(ts)) => {
                 let name = &ts.name.value_lower;
                 let source = match (self.named(ctx, name)?, &ts.as_of) {
@@ -13873,7 +13887,15 @@ impl Executor {
             }
             Some(Expression::SubquerySource(ss)) => {
                 let plan = plan.and_then(|plan| plan.from(stmt));
-                let result = self.execute_derived(ss, inner_ctx, plan, whole)?;
+                let registry = global_registry();
+                if whole && PreparedSelect::constant_where(stmt, registry) {
+                    pruned = stmt
+                        .where_clause
+                        .as_deref()
+                        .map(|w| true_for_no_row(w, ctx, registry));
+                }
+                let result =
+                    self.execute_derived(ss, inner_ctx, plan, whole && pruned != Some(true))?;
                 let columns = result.columns().to_vec();
                 (
                     Some(StatementSource::Stream(columns, result)),
@@ -13894,14 +13916,15 @@ impl Executor {
                     .map_or(&function.function.value_lower, |alias| &alias.value_lower);
                 if source_values(stmt.table_expr.as_deref()).is_some() {
                     let columns = Self::tvf_columns(function)?;
-                    return Ok((
+                    (
                         Some(StatementSource::Function(columns, function)),
                         Some(scope),
-                    ));
+                    )
+                } else {
+                    let (rows, columns) =
+                        self.tvf_rows(function, None, stmt.where_clause.as_deref(), first, ctx)?;
+                    (Some(StatementSource::Stream(columns, rows)), Some(scope))
                 }
-                let (rows, columns) =
-                    self.tvf_rows(function, None, stmt.where_clause.as_deref(), first, ctx)?;
-                (Some(StatementSource::Stream(columns, rows)), Some(scope))
             }
             None => {
                 let mut row = RowVec::with_capacity(1);
@@ -13909,6 +13932,11 @@ impl Executor {
                 (Some(StatementSource::Rows(Vec::new(), row)), None)
             }
             _ => return Err(Error::internal("a prepared statement without one table")),
+        };
+        Ok(OpenedSource {
+            source,
+            scope_name,
+            pruned,
         })
     }
 
@@ -14042,9 +14070,10 @@ impl Executor {
         let Some((source, _)) = grouped.source else {
             return Ok(None);
         };
-        let prepared = held
+        let mut prepared = held
             .rows_read()
             .ok_or_else(|| Error::internal("a grouped statement without its source's read"))?;
+        prepared.pruned = grouped.pruned;
         if source.columns().is_none() {
             return Err(Error::internal(
                 "a grouped statement read its table as rows",
@@ -14556,7 +14585,7 @@ impl Executor {
     /// `limit` rows past `offset` passed, and both are applied here
     pub(crate) fn execute_prepared_select(
         &self,
-        stmt: &SelectStatement,
+        (stmt, classification): (&SelectStatement, &QueryClassification),
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
         limit: Option<usize>,
@@ -14566,13 +14595,22 @@ impl Executor {
         // Without a WHERE or an ORDER BY the first rows are the answer,
         // unless the statement aggregates them or computes windows over them,
         // which reads every row of its source as it runs
-        let whole = PreparedSelect::aggregates(stmt) || PreparedSelect::computes_windows(stmt);
+        let whole = classification.has_aggregation
+            || classification.has_window_functions
+            || stmt
+                .distinct_on
+                .iter()
+                .any(QueryClassification::expression_has_window_function);
         let first = limit
             .filter(|_| stmt.where_clause.is_none() && stmt.order_by.is_empty())
             .filter(|_| !whole)
             .map(|limit| limit.saturating_add(offset));
         let read = (first, whole);
-        let (source, scope_name) = self.read_source(stmt, plan, ctx, &inner_ctx, read)?;
+        let OpenedSource {
+            source,
+            scope_name,
+            pruned,
+        } = self.read_source(stmt, plan, ctx, &inner_ctx, read)?;
         let compiled = plan.map(NestedPlan::slot);
         let source = match (source, stmt.table_expr.as_deref()) {
             (Some(source), _) => source,
@@ -14681,6 +14719,8 @@ impl Executor {
         // The window step computes the SELECT list over every row the read
         // passes, unless the statement aggregates them; the finishing steps
         // follow it
+        let mut rows_read = prepared.rows_read();
+        rows_read.pruned = pruned;
         if prepared.windowed && !prepared.aggregated {
             let computed = prepared.computed.as_ref().unwrap_or(stmt);
             let bound = (!stmt.set_operations.is_empty()).then_some(limit);
@@ -14690,7 +14730,7 @@ impl Executor {
             let (names, rows, order) = match source {
                 StatementSource::Table(table) => {
                     let names = read_names(table.schema(), prepared.where_.widen);
-                    let run = (&runner, prepared.rows_read());
+                    let run = (&runner, rows_read);
                     let plan = window;
                     match self.window_table_rows(computed, ctx, run, &*table, (&names, plan))? {
                         WindowRows::Answer(result) => {
@@ -14702,7 +14742,7 @@ impl Executor {
                     }
                 }
                 source => {
-                    let run = (&runner, prepared.rows_read());
+                    let run = (&runner, rows_read);
                     let (names, rows) = self.window_source_rows(computed, ctx, run, source)?;
                     (names, rows, (None, None))
                 }
@@ -14741,7 +14781,7 @@ impl Executor {
                 StatementSource::Table(table) => read_names(table.schema(), prepared.where_.widen),
                 other => CompactArc::new(other.columns().unwrap_or_default().to_vec()),
             };
-            let run = (&runner, prepared.rows_read());
+            let run = (&runner, rows_read);
             let computed = prepared.computed.as_ref().unwrap_or(stmt);
             let bound = (!stmt.set_operations.is_empty()).then_some(limit);
             let computed = &*bounded_branch(computed, bound);
@@ -14784,7 +14824,7 @@ impl Executor {
             target.is_none_or(|target| rows.len() < target)
         };
         // A WHERE that keeps no row reads no row
-        let keeps_none = prepared.keeps_no_row(stmt, ctx, global_registry());
+        let keeps_none = rows_read.keeps_no_row(stmt, ctx, global_registry());
         // A DISTINCT of one column answers with the values the table keeps
         let column = stmt
             .distinct
@@ -15198,6 +15238,13 @@ impl SourceRow for &Row {
     fn into_row(self) -> Row {
         self.clone()
     }
+}
+
+struct OpenedSource<'s> {
+    source: Option<StatementSource<'s>>,
+    scope_name: Option<&'s SmartString>,
+    /// The WHERE's pruning decision, if needed before opening the source.
+    pruned: Option<bool>,
 }
 
 /// What a prepared statement reads its rows from

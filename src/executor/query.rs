@@ -2353,8 +2353,8 @@ impl Executor {
             // OFFSET's rows
             let semantic_stamp = semantic_stamp.filter(|_| read_ahead);
             let offset = if semantic_stamp.is_some() { 0 } else { offset };
-            let (result, columns, applied, visible, layout, distinct) =
-                self.execute_prepared_select(stmt, ctx, compiled, limit, offset)?;
+            let (result, columns, applied, visible, layout, distinct) = self
+                .execute_prepared_select((stmt, &classification), ctx, compiled, limit, offset)?;
             let result = match (semantic_stamp, stmt.where_clause.as_deref()) {
                 (Some((source, stamp)), Some(where_expr)) if !distinct => {
                     let limit = self.semantic_cache.max_rows();
