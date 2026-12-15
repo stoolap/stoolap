@@ -670,8 +670,8 @@ pub struct ProjectionResult {
     transaction_id: Option<u64>,
     /// Pending error from a program, reported by `last_error`
     pending_error: Option<crate::core::Error>,
-    /// The output is the input's first columns: each row keeps them in its
-    /// own storage instead of a copy
+    /// The output is the input's first columns, written as `prefix_row`
+    /// writes them
     prefix: bool,
 }
 
@@ -717,8 +717,11 @@ impl QueryResult for ProjectionResult {
 
         if self.inner.next() {
             if self.prefix {
-                let columns = self.projection.column_indices().unwrap_or_default();
-                self.current_row = self.inner.take_row().take_columns(columns);
+                prefix_row(
+                    &mut *self.inner,
+                    self.projection.width(),
+                    &mut self.current_row,
+                );
                 return true;
             }
             let source_row = self.inner.row();
@@ -1781,6 +1784,27 @@ impl QueryResult for AliasedResult {
     }
 }
 
+/// The first `keep` values of `inner`'s current row, written as `out`. An
+/// owned row at most twice as wide is taken and cut in place: a caller
+/// keeping the rows keeps at most twice their values. A shared, a wider
+/// or a shorter row has its prefix copied into `out`'s own storage, kept
+/// across the rows a caller reads in place
+fn prefix_row(inner: &mut dyn QueryResult, keep: usize, out: &mut Row) {
+    let row = inner.row();
+    if !row.is_shared() && row.len() >= keep && row.len() <= keep.saturating_mul(2) {
+        let mut row = inner.take_row();
+        row.truncate(keep);
+        *out = row;
+        return;
+    }
+    out.reserve_inline(keep);
+    out.clear_inline();
+    let row = inner.row();
+    for i in 0..keep {
+        out.push_inline(row.get(i).cloned().unwrap_or(Value::null_unknown()));
+    }
+}
+
 /// Projected result that removes extra columns (e.g., ORDER BY columns not in SELECT)
 ///
 /// This result type projects rows to only include the first N columns,
@@ -1818,22 +1842,7 @@ impl QueryResult for ProjectedResult {
 
     fn next(&mut self) -> bool {
         if self.inner.next() {
-            let full_row = self.inner.row();
-            if !full_row.is_shared() && full_row.len() >= self.keep_columns {
-                // Owned row: take it and truncate in place, no clones
-                let mut row = self.inner.take_row();
-                row.truncate(self.keep_columns);
-                self.current_row = row;
-            } else {
-                // Shared (or short) row: clone only the kept prefix
-                self.current_row.reserve_inline(self.keep_columns);
-                self.current_row.clear_inline();
-                let full_row = self.inner.row();
-                for i in 0..self.keep_columns {
-                    self.current_row
-                        .push_inline(full_row.get(i).cloned().unwrap_or(Value::null_unknown()));
-                }
-            }
+            prefix_row(&mut *self.inner, self.keep_columns, &mut self.current_row);
             true
         } else {
             false
