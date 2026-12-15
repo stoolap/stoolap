@@ -10617,8 +10617,9 @@ impl Executor {
             }));
         }
         let inner_ctx = ctx.with_incremented_query_depth();
-        // A grouped statement reads every row
-        let (source, scope_name) = self.read_source(stmt, plan, ctx, &inner_ctx, None)?;
+        // A grouped statement reads every row as it runs
+        let read = (None, true);
+        let (source, scope_name) = self.read_source(stmt, plan, ctx, &inner_ctx, read)?;
         let scope_name = scope_name.cloned().unwrap_or_default();
         let columns = source.as_ref().and_then(StatementSource::columns);
         if let Some(held) = held.filter(|p| {
@@ -12001,7 +12002,8 @@ impl Executor {
     /// as `run` reads a prepared statement's rows: from the `offset`-th up
     /// to `limit` of them, with the table's layout. A side read whole is
     /// answered by the semantic cache as a `SELECT *` by its WHERE is, and
-    /// kept there when the cache misses
+    /// kept there when the cache misses and the join reads every row of it,
+    /// `read_whole`
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn join_side_rows(
         &self,
@@ -12009,7 +12011,7 @@ impl Executor {
         run: &PreparedRunner<'_>,
         (side, where_): (usize, &PreparedWhere),
         (name, alias): (&str, &str),
-        (ctx, conditions): (&ExecutionContext, Option<&Expression>),
+        (ctx, conditions, read_whole): (&ExecutionContext, Option<&Expression>, bool),
         extra: Option<&Expression>,
         limit: Option<usize>,
         offset: usize,
@@ -12072,10 +12074,11 @@ impl Executor {
             limit,
             offset,
         )?;
-        // A first seal after the check above may have let the scan leave
-        // unread columns out; volumes go away only with a commit the stamp
-        // predates, so a table still without them gave whole rows
-        if where_.needed.is_some() && table.narrows_scans() {
+        // A side the join may stop reading is not read ahead. A first seal
+        // after the check above may have let the scan leave unread columns
+        // out; volumes go away only with a commit the stamp predates, so a
+        // table still without them gave whole rows
+        if !read_whole || (where_.needed.is_some() && table.narrows_scans()) {
             return Ok((result, token));
         }
         let limit = self.semantic_cache.max_rows();
@@ -13405,11 +13408,13 @@ impl Executor {
         run: &StatementRun,
         ctx: &ExecutionContext,
     ) -> Result<(Vec<String>, RowVec)> {
+        // Read whole below
         let result = self.execute_source_statement(
             &run.statement,
             ctx,
             Some(&run.classification),
             Some(&run.compiled),
+            true,
         )?;
         let columns = result.columns().to_vec();
         Ok((
@@ -13834,14 +13839,15 @@ impl Executor {
     /// table under its own plan in `plan`, a table function's rows read once,
     /// or without FROM the one row without columns.
     /// A table function generates at most `first` rows when the caller
-    /// needs no more
+    /// needs no more; a derived table reads its answer ahead for the
+    /// semantic cache only when the caller reads `whole` the rows
     fn read_source<'s>(
         &self,
         stmt: &'s SelectStatement,
         plan: Option<&NestedPlan>,
         ctx: &'s ExecutionContext,
         inner_ctx: &ExecutionContext,
-        first: Option<usize>,
+        (first, whole): (Option<usize>, bool),
     ) -> Result<(Option<StatementSource<'s>>, Option<&'s SmartString>)> {
         let named = |alias: &'s Option<Identifier>| alias.as_ref().map(|alias| &alias.value_lower);
         Ok(match stmt.table_expr.as_deref() {
@@ -13867,7 +13873,7 @@ impl Executor {
             }
             Some(Expression::SubquerySource(ss)) => {
                 let plan = plan.and_then(|plan| plan.from(stmt));
-                let result = self.execute_derived(ss, inner_ctx, plan)?;
+                let result = self.execute_derived(ss, inner_ctx, plan, whole)?;
                 let columns = result.columns().to_vec();
                 (
                     Some(StatementSource::Stream(columns, result)),
@@ -14558,13 +14564,15 @@ impl Executor {
     ) -> Result<PreparedOutput> {
         let inner_ctx = ctx.with_incremented_query_depth();
         // Without a WHERE or an ORDER BY the first rows are the answer,
-        // unless the statement aggregates them or computes windows over them
+        // unless the statement aggregates them or computes windows over them,
+        // which reads every row of its source as it runs
+        let whole = PreparedSelect::aggregates(stmt) || PreparedSelect::computes_windows(stmt);
         let first = limit
             .filter(|_| stmt.where_clause.is_none() && stmt.order_by.is_empty())
-            .filter(|_| !PreparedSelect::aggregates(stmt))
-            .filter(|_| !PreparedSelect::computes_windows(stmt))
+            .filter(|_| !whole)
             .map(|limit| limit.saturating_add(offset));
-        let (source, scope_name) = self.read_source(stmt, plan, ctx, &inner_ctx, first)?;
+        let read = (first, whole);
+        let (source, scope_name) = self.read_source(stmt, plan, ctx, &inner_ctx, read)?;
         let compiled = plan.map(NestedPlan::slot);
         let source = match (source, stmt.table_expr.as_deref()) {
             (Some(source), _) => source,
@@ -19420,7 +19428,7 @@ impl PreparedRunner<'_> {
         let ctx = self
             .ctx
             .with_slot_params(self.blocks[index].buffer.borrow().clone());
-        self.executor.execute_select_for_consumer(
+        self.executor.execute_select_with_plan(
             &block.run.statement,
             &ctx,
             Some(&block.run.classification),
@@ -19434,11 +19442,13 @@ impl PreparedRunner<'_> {
         crate::test_failpoints::prepared_strategy_ran(
             crate::test_failpoints::PreparedStrategy::Statement,
         );
+        // Read whole below
         let mut result = self.executor.execute_select_with_plan(
             &run.statement,
             &self.ctx,
             Some(&run.classification),
             Some(&run.compiled),
+            true,
         )?;
         let mut values = Vec::new();
         while result.next() {

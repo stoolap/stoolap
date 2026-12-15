@@ -77,7 +77,7 @@ SELECT * FROM products WHERE price > 100;
 | Setting | Default | Description |
 |---------|---------|-------------|
 | Entries per table | 64 | Maximum cached queries per table |
-| Rows per entry | 10,000 | A read the cache may keep reads its answer ahead up to 10,001 rows: an answer within 10,000 rows is kept, whatever the table's size; a longer one is returned as it is read and not kept, and an error past its first 10,001 rows comes while its rows are read, not from the query call |
+| Rows per entry | 10,000 | A read the cache may keep reads its answer ahead up to 10,001 rows: an answer within 10,000 rows is kept, whatever the table's size; a longer one is returned as it is read and not kept, and an error past its first 10,001 rows comes while its rows are read, not from the query call. A query's own answer is read ahead even when the application reads only its first rows; a subquery, view, derived table or join side the query may stop reading early is not read ahead, so it is kept only when the query reads it whole, and an entry already kept still answers it |
 | Rows in all | 1,000,000 | Past it, the least recently used entries of any table go, the one written to included |
 | TTL | 5 minutes | Time-to-live for cached results |
 | Eviction | LRU | Least-recently-used eviction policy |

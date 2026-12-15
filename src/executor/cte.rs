@@ -359,7 +359,8 @@ impl Executor {
         // Execute as a normal SELECT and materialize
         // Create context with CTE data so tables can resolve CTE references
         let ctx_with_ctes = ctx.with_cte_data(cte_registry.data());
-        let result = self.execute_source_statement(stmt, &ctx_with_ctes, None, plan)?;
+        // Read whole below
+        let result = self.execute_source_statement(stmt, &ctx_with_ctes, None, plan, true)?;
         let columns = result.columns().to_vec();
         let rows = Self::materialize_result(result, ctx.deadline_of_call())?;
 
@@ -427,7 +428,8 @@ impl Executor {
         // Taken first, so the body's plans are laid out for the whole body
         let branches = plan.map_or(&[][..], |plan| plan.branches(stmt));
         let anchor_ctx = ctx.with_cte_data(cte_registry.data());
-        let result = self.execute_source_statement(&anchor_stmt, &anchor_ctx, None, plan)?;
+        // Read whole below
+        let result = self.execute_source_statement(&anchor_stmt, &anchor_ctx, None, plan, true)?;
         let anchor_columns = result.columns().to_vec();
 
         // Apply column aliases if provided (for recursive CTE column naming)

@@ -448,6 +448,9 @@ struct SideRead<'a> {
     bare: Option<&'a NestedPlan>,
     /// A side that is a join keeps both columns of a pair it merges
     apart: bool,
+    /// The join reads every row of the side before its first row, so the
+    /// side's answer may be read ahead for the semantic cache
+    whole: bool,
 }
 
 /// A WHERE asked of joined rows, bound to what the statement's run holds
@@ -1938,18 +1941,9 @@ impl Executor {
 
     /// `execute_select` with the cached plan's classification slot, so
     /// repeated executions skip the AST hash and the global
-    /// classification-cache mutex after the first resolution.
+    /// classification-cache mutex after the first resolution. `read_ahead`
+    /// as [`Self::select_for_consumer`] takes it
     pub(crate) fn execute_select_with_plan(
-        &self,
-        stmt: &SelectStatement,
-        ctx: &ExecutionContext,
-        plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
-        compiled: Option<&NestedPlan>,
-    ) -> Result<Box<dyn QueryResult>> {
-        self.execute_select_for_consumer(stmt, ctx, plan_classification, compiled, true)
-    }
-
-    pub(super) fn execute_select_for_consumer(
         &self,
         stmt: &SelectStatement,
         ctx: &ExecutionContext,
@@ -1984,8 +1978,10 @@ impl Executor {
         ctx: &ExecutionContext,
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
+        read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
-        let result = self.select_with_plan(stmt, ctx, plan_classification, compiled)?;
+        let result =
+            self.select_for_consumer(stmt, ctx, plan_classification, compiled, read_ahead)?;
         if !result
             .columns()
             .iter()
@@ -2008,26 +2004,21 @@ impl Executor {
         source: &SubqueryTableSource,
         ctx: &ExecutionContext,
         compiled: Option<&NestedPlan>,
+        read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
+        let stmt = &source.subquery;
         match source.keeps_names {
-            true => self.select_with_plan(&source.subquery, ctx, None, compiled),
-            false => self.execute_source_statement(&source.subquery, ctx, None, compiled),
+            true => self.select_for_consumer(stmt, ctx, None, compiled, read_ahead),
+            false => self.execute_source_statement(stmt, ctx, None, compiled, read_ahead),
         }
     }
 
     /// `execute_select_with_plan` with each column under its internal name,
-    /// which its caller shows as a statement's output or a source's columns
-    pub(crate) fn select_with_plan(
-        &self,
-        stmt: &SelectStatement,
-        ctx: &ExecutionContext,
-        plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
-        compiled: Option<&NestedPlan>,
-    ) -> Result<Box<dyn QueryResult>> {
-        self.select_for_consumer(stmt, ctx, plan_classification, compiled, true)
-    }
-
-    /// A consumer that may stop early can use a hit, but must not read ahead on a miss.
+    /// which its caller shows as a statement's output or a source's columns.
+    /// A miss reads the answer ahead for the semantic cache only when
+    /// `read_ahead`: the caller reads every row of it, so no row read ahead
+    /// is one it would not read. A consumer that may stop early can still
+    /// use a hit
     pub(crate) fn select_for_consumer(
         &self,
         stmt: &SelectStatement,
@@ -4459,6 +4450,7 @@ impl Executor {
             plan: side_plan(0),
             bare: bare_plan(0),
             apart,
+            whole: false,
         };
         let right_read = SideRead {
             filter: match (sourced[1], reads_plain[1]) {
@@ -4470,6 +4462,7 @@ impl Executor {
             plan: side_plan(1),
             bare: bare_plan(1),
             apart,
+            whole: false,
         };
         let where_blocks = statement_run.and_then(|run| run.site(false));
         let pair_blocks = statement_run.and_then(|run| run.site(true));
@@ -4674,6 +4667,10 @@ impl Executor {
             };
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::join_side_ran();
+            let right_read = SideRead {
+                whole: true,
+                ..right_read
+            };
             let (right_result, right_cols, _, _) = self.read_join_side(
                 &join_source.right,
                 ctx,
@@ -4966,7 +4963,13 @@ impl Executor {
                     })
                 };
 
-                // Execute outer side with limit optimization for true early termination
+                // Execute outer side with limit optimization for true early
+                // termination; without a limit the join below collects every
+                // joined row, reading the outer side whole
+                let outer_read = SideRead {
+                    whole: join_limit.is_none(),
+                    ..outer_read
+                };
                 #[cfg(any(test, feature = "test-failpoints"))]
                 crate::test_failpoints::join_side_ran();
                 let (outer_result, outer_cols, outer_bounded, outer_token) = self.read_join_side(
@@ -5787,6 +5790,16 @@ impl Executor {
                     true => (build_limit, None),
                     false => (None, build_limit),
                 };
+                // The build side is read whole below, the probe side as it
+                // streams
+                let left_read = SideRead {
+                    whole: build_left,
+                    ..left_read
+                };
+                let right_read = SideRead {
+                    whole: !build_left,
+                    ..right_read
+                };
                 let limit = limit as u64;
                 // Execute both sides
                 #[cfg(any(test, feature = "test-failpoints"))]
@@ -6061,6 +6074,10 @@ impl Executor {
                     |expr: &Expression, read: SideRead<'_>, keys: Option<&Expression>| {
                         #[cfg(any(test, feature = "test-failpoints"))]
                         crate::test_failpoints::join_side_ran();
+                        let read = SideRead {
+                            whole: true,
+                            ..read
+                        };
                         let (result, columns, _, _) =
                             self.read_join_side(expr, side_ctx, read, keys, None, 0)?;
                         Ok::<_, Error>((Self::materialize_result_arc(result, deadline)?, columns))
@@ -6529,13 +6546,15 @@ impl Executor {
             _ => unreachable!("parse_view_statement validates this is a SELECT"),
         };
 
-        // Execute the view's query with incremented depth, under its own plan
+        // Execute the view's query with incremented depth, under its own plan;
+        // its reader may stop early, as CREATE VIEW reads no row of it
         let nested_ctx = ctx.with_incremented_view_depth();
         let result = self.execute_source_statement(
             view_select,
             &nested_ctx,
             Some(&view_plan.classification),
             Some(&view_plan.compiled),
+            false,
         )?;
         let columns = match view_def.columns() {
             Some(columns) => columns,
@@ -6839,7 +6858,7 @@ impl Executor {
             };
             let alias = ts.alias.as_ref().unwrap_or(&ts.name).value.as_str();
             let table = (ts.name.value_lower.as_str(), alias);
-            let read = (ctx, side.filter);
+            let read = (ctx, side.filter, side.whole);
             let side = (index, where_);
             let (result, token) =
                 self.join_side_rows(run.blocks, run.run, side, table, read, extra, limit, offset)?;
@@ -6878,7 +6897,8 @@ impl Executor {
                 (result, columns, false, None)
             }
             (None, Some((ss, plan))) => {
-                let (result, columns) = self.derived_side_rows(ss, ctx, filter, plan)?;
+                let (result, columns) =
+                    self.derived_side_rows(ss, ctx, filter, plan, side.whole)?;
                 (result, columns, false, None)
             }
             // A held statement is one statement: the side's with its own
@@ -6992,7 +7012,7 @@ impl Executor {
         ));
         let mut select_all = Self::select_all_of(source.clone(), filter);
         select_all.limit = Some(Box::new(super::dml::answer_parameter(cut.params().len())));
-        let result = self.execute_source_statement(&select_all, &cut, None, Some(plan))?;
+        let result = self.execute_source_statement(&select_all, &cut, None, Some(plan), false)?;
         let columns: Vec<String> = (result.columns().iter())
             .map(|c| match alias {
                 Some(alias) => qualified(alias, bare_name(c)),
@@ -7039,16 +7059,19 @@ impl Executor {
     }
 
     /// A derived table's rows and its columns qualified by its alias, those
-    /// `filter` passes, its statement run under `plan` when it holds one
+    /// `filter` passes, its statement run under `plan` when it holds one,
+    /// read ahead for the semantic cache when the join reads it `whole`
     fn derived_side_rows(
         &self,
         ss: &SubqueryTableSource,
         ctx: &ExecutionContext,
         filter: Option<&Expression>,
         plan: Option<&NestedPlan>,
+        whole: bool,
     ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
         let subquery_ctx = ctx.with_incremented_query_depth();
-        let result = self.execute_source_statement(&ss.subquery, &subquery_ctx, None, plan)?;
+        let result =
+            self.execute_source_statement(&ss.subquery, &subquery_ctx, None, plan, whole)?;
         let columns = result.columns().to_vec();
 
         // Prefix column names with subquery alias (required for proper ON condition resolution)

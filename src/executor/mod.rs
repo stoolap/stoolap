@@ -1232,7 +1232,8 @@ impl Executor {
                     }
                 }
                 let compiled = compiled.or(tree_plan.as_deref());
-                self.execute_select_with_plan(stmt, ctx, plan_classification, compiled)
+                // The statement's caller reads its answer
+                self.execute_select_with_plan(stmt, ctx, plan_classification, compiled, true)
             }
 
             // Transaction control

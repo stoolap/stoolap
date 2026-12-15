@@ -45,6 +45,7 @@ mod semantic_cache_clear_test;
 mod semantic_cache_cross_handle_test;
 mod semantic_cache_join_seal_test;
 mod semantic_cache_join_side_test;
+mod semantic_cache_partial_source_test;
 mod semantic_cache_read_ahead_test;
 mod semantic_cache_set_operation_test;
 mod semantic_cache_stamp_order_test;
