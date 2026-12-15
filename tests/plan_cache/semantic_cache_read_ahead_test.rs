@@ -226,7 +226,8 @@ mod deadline {
     use super::*;
     use stoolap::executor::DeadlineSite;
     use stoolap::test_failpoints::{
-        keep_deadlines, pass_deadline_after_here, pass_deadline_at_here, FailpointGuard,
+        keep_deadlines, pass_deadline_after_here, pass_deadline_at_here, pass_deadline_checks_here,
+        FailpointGuard,
     };
     use stoolap::Error;
 
@@ -255,15 +256,58 @@ mod deadline {
         let dir = tempfile::tempdir().unwrap();
         let db = table("deadline_past", false, 40_000, &dir);
         let sql = "SELECT * FROM t WHERE v <= 30000";
-        pass_deadline_after_here(DeadlineSite::Result, 2 * ENTRY_ROWS as usize + 10);
-        let rows = db.query_with_timeout(sql, (), 60_000).unwrap();
+        let mut rows = db.query_with_timeout(sql, (), 60_000).unwrap();
+        // The rows read ahead, then the rest of the read past its deadline
+        for _ in 0..=ENTRY_ROWS {
+            rows.next().unwrap().unwrap();
+        }
+        pass_deadline_at_here(DeadlineSite::Result);
         let read: Vec<_> = rows.collect();
         keep_deadlines();
         assert!(
             matches!(read.last(), Some(Err(Error::QueryCancelled))),
             "the read ends at its deadline"
         );
-        assert!(read.len() < 30_000, "{} rows read", read.len());
+        assert!(
+            read.len() < 100,
+            "{} rows read past those read ahead",
+            read.len()
+        );
+    }
+
+    #[test]
+    fn a_deadline_passed_within_a_short_hit_ends_its_read() {
+        let _guard = FailpointGuard::new();
+        for file in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = table("deadline_short_hit", file, 1_000, &dir);
+            // An exact hit, then a narrowed one, of three rows each
+            for (warm, sql) in [
+                (
+                    "SELECT * FROM t WHERE v <= 3",
+                    "SELECT * FROM t WHERE v <= 3",
+                ),
+                (
+                    "SELECT * FROM t WHERE v <= 9",
+                    "SELECT * FROM t WHERE v <= 3",
+                ),
+            ] {
+                db.clear_semantic_cache().unwrap();
+                assert!(db.query(warm, ()).unwrap().count() > 0);
+                let before = hits(&db);
+                let mut answer = db.query_with_timeout(sql, (), 60_000).unwrap();
+                assert_eq!(hits(&db), before + 1, "{warm}, file {file}: a hit");
+                assert!(answer.next().unwrap().is_ok());
+                pass_deadline_checks_here();
+                let read: Vec<_> = answer.collect();
+                keep_deadlines();
+                assert!(
+                    matches!(read.last(), Some(Err(Error::QueryCancelled))),
+                    "{warm}, file {file}: the hit ends at its deadline, {} read",
+                    read.len()
+                );
+            }
+        }
     }
 
     #[test]

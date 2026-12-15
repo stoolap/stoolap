@@ -791,8 +791,8 @@ use super::query_cache::{CachedPlanRef, CompiledExecution, NestedPlan};
 use super::query_classification::{get_classification, QueryClassification};
 use super::result::{
     AliasedResult, DistinctOnResult, DistinctResult, ExecResult, ExecutorResult, FilteredResult,
-    LimitedResult, OrderLimitPath, OrderedResult, PrefixedResult, ProjectedResult, RadixOrderSpec,
-    TopNResult,
+    LimitedResult, NarrowedResult, OrderLimitPath, OrderedResult, PrefixedResult, ProjectedResult,
+    RadixOrderSpec, TopNResult,
 };
 use super::row_count::{row_counts, rows_needed, static_row_counts, RowCounts};
 use super::utils::compute_join_projection;
@@ -3686,20 +3686,13 @@ impl Executor {
                 filter,
                 columns,
             } => {
-                let filtered: RowVec = SemanticCache::filter_rows(
-                    (*rows).clone(),
-                    &filter,
-                    &columns,
-                    global_registry(),
-                )?
-                .into_iter()
-                .enumerate()
-                .map(|(i, row)| (i as i64, row))
-                .collect();
+                // Judged as read, so a reader that stops early judges no
+                // row past its last
+                let filter = SemanticCache::filter_program(&filter, &columns)?;
                 let columns = output_columns();
                 let result =
-                    ExecutorResult::with_arc_columns(CompactArc::clone(&columns), filtered);
-                Ok(Some((Box::new(result.with_deadline(deadline)), columns)))
+                    NarrowedResult::new(CompactArc::clone(&columns), rows, filter, deadline);
+                Ok(Some((Box::new(result), columns)))
             }
             CacheLookupResult::Miss => Ok(None),
         }

@@ -92,6 +92,75 @@ fn partial_sources_do_not_read_past_their_sealed_answer() {
     check_partial_sources(&format!("file://{}", dir.path().display()), true);
 }
 
+/// A wider answer kept for `t`, which a narrower WHERE's partial readers
+/// then filter: no row past their last is judged
+fn check_narrowed_hits(dsn: &str, seal: bool) {
+    let db = Database::open(dsn).unwrap();
+    db.execute("CREATE TABLE t (v INTEGER, note TEXT)", ())
+        .unwrap();
+    db.execute(
+        "INSERT INTO t SELECT value, CASE WHEN value = 300 THEN 'bad' \
+         ELSE CAST(value AS TEXT) END FROM generate_series(1, 110000)",
+        (),
+    )
+    .unwrap();
+    if seal {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    assert_eq!(
+        db.query("SELECT * FROM t WHERE v <= 1000", ())
+            .unwrap()
+            .count(),
+        1000
+    );
+    let subsumed = || db.semantic_cache_stats().unwrap().subsumption_hits;
+    let narrow = "SELECT * FROM t WHERE v <= 1000 AND CAST(note AS INTEGER) <= 1000";
+    for (sql, rows) in [
+        (format!("SELECT 0, '0' UNION ALL {narrow} LIMIT 2"), 2),
+        (
+            format!("SELECT EXISTS (WITH c AS (SELECT 1) SELECT * FROM ({narrow} OFFSET 0) d)"),
+            1,
+        ),
+        (format!("SELECT * FROM ({narrow} OFFSET 0) d LIMIT 1"), 1),
+    ] {
+        let before = subsumed();
+        let answer = db
+            .query(&sql, ())
+            .and_then(|rows| rows.collect::<Result<Vec<_>>>());
+        assert!(
+            matches!(&answer, Ok(read) if read.len() == rows),
+            "{sql}, file {seal}: {:?}",
+            answer.map(|read| read.len())
+        );
+        assert_eq!(subsumed(), before + 1, "{sql}, file {seal}: a narrowed hit");
+    }
+    // A reader of the whole narrowed answer gets the rows the table gives
+    let sql = "SELECT * FROM t WHERE v <= 1000 AND v % 7 = 0";
+    let before = subsumed();
+    let ids = |sql: &str| -> Vec<i64> {
+        db.query(sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect()
+    };
+    let hit = ids(sql);
+    assert_eq!(subsumed(), before + 1, "file {seal}: a narrowed hit");
+    db.clear_semantic_cache().unwrap();
+    assert_eq!(hit, ids(sql), "file {seal}");
+    assert_eq!(hit.len(), 142);
+}
+
+#[test]
+fn a_narrowed_hit_judges_no_row_past_a_partial_reader() {
+    check_narrowed_hits("memory://semantic_narrowed_hits", false);
+}
+
+#[test]
+fn a_narrowed_sealed_hit_judges_no_row_past_a_partial_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    check_narrowed_hits(&format!("file://{}", dir.path().display()), true);
+}
+
 #[test]
 fn partial_sources_can_use_a_cached_answer() {
     let db = Database::open("memory://semantic_partial_source_hit").unwrap();

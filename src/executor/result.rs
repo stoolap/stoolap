@@ -21,7 +21,7 @@ use crate::common::{HashedMap, KeyHasher, KeyMap};
 use crate::core::{Result, Row, RowVec, Value};
 use crate::storage::traits::QueryResult;
 
-use super::expression::RowFilter;
+use super::expression::{ExecuteContext, ExprVM, Program, RowFilter};
 use super::projection::Projection;
 use crate::common::deadline::{Deadline, DeadlineSite};
 
@@ -227,6 +227,18 @@ impl ExecutorResult {
         self.deadline = deadline;
         self
     }
+
+    /// No more rows: those given within a charge's beat still end at the
+    /// deadline
+    #[cold]
+    #[inline(never)]
+    fn end(&mut self) -> bool {
+        if self.deadline.check().is_err() {
+            self.cancelled = true;
+            self.closed = true;
+        }
+        false
+    }
 }
 
 impl QueryResult for ExecutorResult {
@@ -258,7 +270,7 @@ impl QueryResult for ExecutorResult {
             self.current_index = Some(next_index);
             true
         } else {
-            false
+            self.end()
         }
     }
 
@@ -309,12 +321,14 @@ impl QueryResult for ExecutorResult {
 
 /// The rows `held`, already read from `inner`, then the rest of `inner`
 pub(crate) struct PrefixedResult {
-    /// The rows read ahead, charged to the call's deadline as they are given
-    held: ExecutorResult,
+    /// The rows read ahead, charged to the call's deadline as they are
+    /// given; dropped once given or closed
+    held: Option<ExecutorResult>,
     inner: Box<dyn QueryResult>,
-    in_inner: bool,
     /// Closed, or stopped at the deadline: no more rows
     closed: bool,
+    /// The rows read ahead stopped at their deadline
+    cancelled: bool,
     /// `inner`'s estimate before the rows were read ahead
     estimate: Option<usize>,
 }
@@ -326,11 +340,16 @@ impl PrefixedResult {
         estimate: Option<usize>,
         deadline: Deadline,
     ) -> Self {
+        // The rows' columns are `inner`'s, never asked of `held`
+        static NO_COLUMNS: std::sync::OnceLock<CompactArc<Vec<String>>> =
+            std::sync::OnceLock::new();
+        let columns = NO_COLUMNS.get_or_init(|| CompactArc::new(Vec::new()));
+        let held = ExecutorResult::with_arc_columns(CompactArc::clone(columns), held);
         Self {
-            held: ExecutorResult::new(Vec::new(), held).with_deadline(deadline),
+            held: Some(held.with_deadline(deadline)),
             inner,
-            in_inner: false,
             closed: false,
+            cancelled: false,
             estimate,
         }
     }
@@ -349,37 +368,37 @@ impl QueryResult for PrefixedResult {
         if self.closed {
             return false;
         }
-        if !self.in_inner {
-            if self.held.next() {
+        if let Some(held) = &mut self.held {
+            if held.next() {
                 return true;
             }
-            if self.held.cancelled {
-                self.closed = true;
+            self.cancelled = held.cancelled;
+            self.closed = self.cancelled;
+            self.held = None;
+            if self.cancelled {
                 return false;
             }
-            self.in_inner = true;
-            self.held.rows = RowStorage::Owned(RowVec::new());
         }
         self.inner.next()
     }
 
     fn row(&self) -> &Row {
-        match self.in_inner {
-            false => self.held.row(),
-            true => self.inner.row(),
+        match &self.held {
+            Some(held) => held.row(),
+            None => self.inner.row(),
         }
     }
 
     fn take_row(&mut self) -> Row {
-        match self.in_inner {
-            false => self.held.take_row(),
-            true => self.inner.take_row(),
+        match &mut self.held {
+            Some(held) => held.take_row(),
+            None => self.inner.take_row(),
         }
     }
 
     fn close(&mut self) -> Result<()> {
         self.closed = true;
-        self.held.rows = RowStorage::Owned(RowVec::new());
+        self.held = None;
         self.inner.close()
     }
 
@@ -388,10 +407,117 @@ impl QueryResult for PrefixedResult {
     }
 
     fn last_error(&mut self) -> Option<crate::core::Error> {
-        match self.held.cancelled {
+        match self.cancelled {
             true => Some(crate::core::Error::QueryCancelled),
             false => self.inner.last_error(),
         }
+    }
+}
+
+/// The rows of a cached answer that `filter` keeps, judged as they are
+/// read: a reader that stops early judges no row past its last
+pub(crate) struct NarrowedResult {
+    columns: CompactArc<Vec<String>>,
+    rows: CompactArc<Vec<Row>>,
+    filter: Program,
+    vm: ExprVM,
+    /// The next row to judge
+    next: usize,
+    /// The row given
+    current: Option<usize>,
+    /// The call's deadline, charged each row judged and checked at the end
+    deadline: Deadline,
+    /// Closed, or stopped at an error: no more rows
+    closed: bool,
+    error: Option<crate::core::Error>,
+}
+
+impl NarrowedResult {
+    /// The `rows` that `filter`, compiled over their columns, keeps, shown
+    /// as `columns`
+    pub(crate) fn new(
+        columns: CompactArc<Vec<String>>,
+        rows: CompactArc<Vec<Row>>,
+        filter: Program,
+        deadline: Deadline,
+    ) -> Self {
+        Self {
+            columns,
+            rows,
+            filter,
+            vm: ExprVM::new(),
+            next: 0,
+            current: None,
+            deadline,
+            closed: false,
+            error: None,
+        }
+    }
+
+    fn stop(&mut self, error: crate::core::Error) -> bool {
+        self.error = Some(error);
+        self.closed = true;
+        false
+    }
+}
+
+impl QueryResult for NarrowedResult {
+    fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    fn columns_arc(&self) -> Option<CompactArc<Vec<String>>> {
+        Some(CompactArc::clone(&self.columns))
+    }
+
+    fn next(&mut self) -> bool {
+        self.current = None;
+        if self.closed {
+            return false;
+        }
+        while self.next < self.rows.len() {
+            if let Err(error) = self.deadline.charge(DeadlineSite::Result, 1) {
+                return self.stop(error);
+            }
+            let row = &self.rows[self.next];
+            self.next += 1;
+            match self
+                .vm
+                .execute_bool_checked(&self.filter, &ExecuteContext::new(row))
+            {
+                Ok(true) => {
+                    self.current = Some(self.next - 1);
+                    return true;
+                }
+                Ok(false) => {}
+                Err(error) => return self.stop(error),
+            }
+        }
+        self.closed = true;
+        match self.deadline.check() {
+            Ok(()) => false,
+            Err(error) => self.stop(error),
+        }
+    }
+
+    fn row(&self) -> &Row {
+        match self.current {
+            Some(i) => &self.rows[i],
+            None => panic!("row() called without successful next()"),
+        }
+    }
+
+    fn take_row(&mut self) -> Row {
+        self.row().clone()
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.closed = true;
+        Ok(())
+    }
+
+    fn last_error(&mut self) -> Option<crate::core::Error> {
+        self.error.take()
     }
 }
 
