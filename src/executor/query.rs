@@ -5790,14 +5790,15 @@ impl Executor {
                     true => (build_limit, None),
                     false => (None, build_limit),
                 };
-                // The build side is read whole below, the probe side as it
-                // streams
+                // The build side is read whole below unless cut at the
+                // limit, the probe side as it streams
+                let whole = build_limit.is_none();
                 let left_read = SideRead {
-                    whole: build_left,
+                    whole: whole && build_left,
                     ..left_read
                 };
                 let right_read = SideRead {
-                    whole: !build_left,
+                    whole: whole && !build_left,
                     ..right_read
                 };
                 let limit = limit as u64;

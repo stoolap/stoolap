@@ -56,6 +56,10 @@ fn check_partial_sources(dsn: &str, seal: bool) {
     ));
     one(&format!("WITH c AS ({FILTERED}) SELECT * FROM c LIMIT 1"));
     one("SELECT t.note FROM t CROSS JOIN q WHERE CAST(t.note AS INTEGER) <= 1000 LIMIT 1");
+    // The derived side is the build side, read only to the limit
+    one(&format!(
+        "SELECT d.note FROM (SELECT * FROM q OFFSET 0) a CROSS JOIN {DERIVED} LIMIT 1"
+    ));
     db.execute(&format!("CREATE VIEW v AS {FILTERED}"), ())
         .unwrap();
     one("SELECT * FROM v LIMIT 1");
