@@ -78,8 +78,8 @@ use super::query::{
 use super::query_cache::{CompiledExecution, NestedPlan, PlanValidity};
 use super::query_classification::{get_classification, QueryClassification};
 use super::result::{
-    AliasedResult, DistinctResult, DistinctRows, ExecutorResult, FilteredResult, ProjectionResult,
-    ScannerResult,
+    AliasedResult, DistinctResult, DistinctRows, ExecutorResult, FilteredResult, LimitedResult,
+    ProjectionResult, ScannerResult,
 };
 use super::utils::{
     bare_name, build_column_index_map, combine_predicates_with_and, expr_names_rowid,
@@ -14926,9 +14926,12 @@ impl Executor {
         // the call's deadline; a run whose failed slot only the runner raises
         // is collected
         let projection = &prepared.projection;
-        // A DISTINCT over such an output flows too, each row checked as it passes
+        // A DISTINCT over such an output flows too, each row checked as it
+        // passes. An OFFSET without a LIMIT skips the rows the WHERE passes
+        // before any item is computed for them, so a later row's error comes
+        // when that row is read, and one among the skipped rows at the first
         let flowing = runner.failed_slots.is_none()
-            && (distinct.is_some() || stmt.order_by.is_empty() && limit.is_none() && offset == 0);
+            && (distinct.is_some() || stmt.order_by.is_empty() && limit.is_none());
         // Computed items that ask no block flow through the shared projection
         let items = (flowing && !projection.whole_row && projection.columns.is_none())
             .then(|| prepared.output_items())
@@ -15018,6 +15021,9 @@ impl Executor {
                     }
                     rows = Box::new(FilteredResult::from_filter(rows, filter));
                 }
+                if offset > 0 {
+                    rows = Box::new(LimitedResult::with_offset(rows, offset));
+                }
                 if let Some(columns) = projection
                     .columns
                     .as_ref()
@@ -15041,7 +15047,7 @@ impl Executor {
                 return Ok((
                     rows,
                     CompactArc::clone(&output_columns),
-                    false,
+                    offset > 0,
                     prepared.visible,
                     prepared.layout.clone(),
                     distinct_flows,
@@ -17359,7 +17365,7 @@ impl<'a> PreparedRunner<'a> {
         crate::test_failpoints::prepared_exists_probed();
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
-            return Ok(!self.cut_rows(index, order, None, true)?.is_empty());
+            return Ok(!self.cut_rows(index, order, None, Some(1))?.is_empty());
         }
         let mut vm = self.blocks[index].vm.borrow_mut();
         let params = self.blocks[index].buffer.borrow();
@@ -18146,7 +18152,7 @@ impl PreparedRunner<'_> {
         site: &HoleSet,
     ) -> Result<Value> {
         self.fill(index, &mut self.blocks[index].vm.borrow_mut(), caller, site)?;
-        let rows = self.cut_rows(index, order, Some(projection), false)?;
+        let rows = self.cut_rows(index, order, Some(projection), Some(2))?;
         let mut vm = self.blocks[index].vm.borrow_mut();
         let params = self.blocks[index].buffer.borrow();
         let mut value = None;
@@ -18163,14 +18169,15 @@ impl PreparedRunner<'_> {
     /// The rows block `index` answers from for the buffer filled, with
     /// their key values: those its WHERE passes in its ORDER BY, a tie in
     /// the order read, the first of each DISTINCT ON key, past its OFFSET
-    /// and up to its LIMIT, or the first of them for an `exists`. A
-    /// candidate's error is the block's
+    /// and up to its LIMIT, and to the `most` its reader asks: one for an
+    /// EXISTS, two for a scalar, which a second fails. A candidate's error is
+    /// the block's
     fn cut_rows(
         &self,
         index: usize,
         order: &BlockOrder,
         item: Option<&SharedProgram>,
-        exists: bool,
+        most: Option<usize>,
     ) -> Result<Vec<(SmallVec<[Value; 2]>, Row)>> {
         self.ctx.charge(DeadlineSite::Block, 1)?;
         let sq = &self.prepared.subqueries[index];
@@ -18194,8 +18201,8 @@ impl PreparedRunner<'_> {
         if keep == 0 {
             return Ok(Vec::new());
         }
-        if exists {
-            keep = keep.min(offset.saturating_add(1));
+        if let Some(most) = most {
+            keep = keep.min(offset.saturating_add(most));
         }
         let pushed = slots_failed.is_empty() && self.bind_pushdown(index, &params);
         let decided = pushed && sq.pushed_whole;
@@ -19009,7 +19016,7 @@ impl PreparedRunner<'_> {
         }
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
-            let rows = self.cut_rows(index, order, Some(&members.projection), false)?;
+            let rows = self.cut_rows(index, order, Some(&members.projection), None)?;
             let mut vm = self.blocks[index].vm.borrow_mut();
             let params = self.blocks[index].buffer.borrow();
             let mut fold = MemberFold::new(members.test);
@@ -19131,7 +19138,7 @@ impl PreparedRunner<'_> {
         }
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
-            let rows = self.cut_rows(index, order, Some(&members.projection), false)?;
+            let rows = self.cut_rows(index, order, Some(&members.projection), None)?;
             let mut vm = self.blocks[index].vm.borrow_mut();
             let params = self.blocks[index].buffer.borrow();
             let (mut values, mut failed) = (Vec::with_capacity(rows.len() * members.width()), None);

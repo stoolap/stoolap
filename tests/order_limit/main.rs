@@ -25,6 +25,7 @@ mod join_top_rows_test;
 mod limit_volatile_once_test;
 mod non_number_order_test;
 mod offset_before_limit_test;
+mod offset_flow_test;
 mod order_by_alias_binding_test;
 mod order_by_hidden_column_test;
 mod order_by_hidden_derived_column_test;
