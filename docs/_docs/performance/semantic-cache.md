@@ -53,6 +53,8 @@ Queries are cached per table with these components:
 - Selected columns
 - Predicate structure
 
+Constant comparisons in cache keys use the same SQL comparison rules as the query. For example, `DATE '2024-01-01'` and `TIMESTAMP '2024-01-01 00:00:00'` compare as the same instant, not as different strings.
+
 ### Automatic Invalidation
 
 The cache is automatically invalidated when data changes:

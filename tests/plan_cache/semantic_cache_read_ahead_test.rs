@@ -60,6 +60,57 @@ fn hits(db: &Database) -> u64 {
     db.semantic_cache_stats().unwrap().hits
 }
 
+const DATE_AT_MIDNIGHT: &str = "DATE '2024-01-01' = TIMESTAMP '2024-01-01 00:00:00'";
+
+#[test]
+fn a_constant_comparison_does_not_change_a_limited_join_probe_cache_key() {
+    for file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = table("constant_comparison_join_probe", file, ENTRY_ROWS, &dir);
+        let sql = format!(
+            "WITH probe AS (SELECT * FROM t WHERE v < 2 OR {DATE_AT_MIDNIGHT}), \
+                  build AS (SELECT * FROM t WHERE v < 2) \
+             SELECT p.id FROM probe p INNER JOIN build b ON p.id = b.id LIMIT 2"
+        );
+        let before = db.semantic_cache_stats().unwrap();
+        let rows = ids(&db, &sql);
+        let after = db.semantic_cache_stats().unwrap();
+        assert_eq!(
+            rows,
+            [1],
+            "file {file}, exact hits {}, misses {}",
+            after.exact_hits - before.exact_hits,
+            after.misses - before.misses
+        );
+    }
+}
+
+#[test]
+fn a_constant_comparison_does_not_change_the_cache_key_between_statements() {
+    for file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = table("constant_comparison_two_statements", file, 3, &dir);
+        assert_eq!(
+            ids(
+                &db,
+                &format!("SELECT * FROM t WHERE v < 2 OR {DATE_AT_MIDNIGHT}")
+            ),
+            [1, 2, 3],
+            "file {file}"
+        );
+        let before = db.semantic_cache_stats().unwrap();
+        let rows = ids(&db, "SELECT * FROM t WHERE v < 2");
+        let after = db.semantic_cache_stats().unwrap();
+        assert_eq!(
+            rows,
+            [1],
+            "file {file}, exact hits {}, misses {}",
+            after.exact_hits - before.exact_hits,
+            after.misses - before.misses
+        );
+    }
+}
+
 #[test]
 fn a_small_safe_probe_of_a_limited_hash_join_is_kept() {
     let dir = tempfile::tempdir().unwrap();
