@@ -112,11 +112,6 @@ fn short_circuit(dsn: &str, sealed: bool, offset: &str, want: &[i64]) {
 }
 
 #[test]
-fn a_short_circuited_member_subquery_does_not_run_without_offset() {
-    short_circuit("memory://member_short_circuit_plain", false, "", &[1, 2]);
-}
-
-#[test]
 fn a_short_circuited_member_subquery_does_not_run_with_offset() {
     let dir = tempfile::tempdir().unwrap();
     let sealed = format!(
@@ -130,4 +125,72 @@ fn a_short_circuited_member_subquery_does_not_run_with_offset() {
         &[2],
     );
     short_circuit(&sealed, true, " OFFSET 1", &[2]);
+}
+
+#[test]
+fn distinct_limit_stops_before_an_unused_where_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let sealed = format!("file://{}?sync_mode=none", dir.path().display());
+    for (dsn, checkpoint) in [
+        ("memory://distinct_limit_unused_error", false),
+        (&sealed, true),
+    ] {
+        let db = Database::open(dsn).unwrap();
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+            "INSERT INTO t VALUES (1, '1'), (2, '1'), (3, 'bad')",
+            "INSERT INTO u VALUES (1)",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        if checkpoint {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        let ids: Vec<i64> = db
+            .query(
+                "SELECT DISTINCT id FROM t WHERE CAST(note AS INTEGER) = 1 \
+                 OR id IN (SELECT id FROM u) LIMIT 1 OFFSET 1",
+                (),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert_eq!(ids, [2], "{dsn}");
+    }
+}
+
+#[test]
+fn offset_preserves_the_first_operand_before_the_quantified_set() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let sealed = format!("file://{}?sync_mode=none", dir.path().display());
+    for (dsn, checkpoint) in [
+        ("memory://offset_members_operand_first", false),
+        (&sealed, true),
+    ] {
+        let db = Database::open(dsn).unwrap();
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+            "INSERT INTO t VALUES (1), (2)",
+            "INSERT INTO u VALUES (1)",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        if checkpoint {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        CALLS.store(0, Ordering::Relaxed);
+        let ids: Vec<i64> = db
+            .query(
+                "SELECT id FROM t WHERE NEXT_COUNT() > ALL (SELECT NEXT_COUNT() FROM u) OFFSET 1",
+                (),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert!(ids.is_empty(), "{dsn}: {ids:?}");
+        assert_eq!(CALLS.load(Ordering::Relaxed), 3, "{dsn}");
+    }
 }

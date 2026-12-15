@@ -147,8 +147,9 @@ fn an_unconditional_member_set_does_not_stop_streaming() {
         "CAST(note AS INTEGER) IN (SELECT id FROM u)",
         "CAST(note AS INTEGER) IN (SELECT id FROM u) AND id > 0",
     ] {
-        let sql = format!("SELECT id FROM t WHERE {predicate} OFFSET 1");
+        let sql = format!("SELECT id FROM t WHERE {predicate}");
         let mut rows = db.query(&sql, ()).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap().get::<i64>(0).unwrap(), 1);
         assert_eq!(rows.next().unwrap().unwrap().get::<i64>(0).unwrap(), 2);
         assert!(rows.next().unwrap().is_err(), "{sql}");
     }

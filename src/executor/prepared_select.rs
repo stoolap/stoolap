@@ -14953,7 +14953,10 @@ impl Executor {
         let collect_where = plan.is_some_and(|plan| plan.collect_where);
         let flowing = runner.failed_slots.is_none()
             && !collect_where
-            && (distinct.is_some() || stmt.order_by.is_empty() && limit.is_none());
+            && (distinct.is_some()
+                || stmt.order_by.is_empty()
+                    && limit.is_none()
+                    && (offset == 0 || !runner.needs_member_set(&prepared.where_.whole.program)));
         // Computed items that ask no block flow through the shared projection
         let items = (flowing && !projection.whole_row && projection.columns.is_none())
             .then(|| prepared.output_items())
@@ -18734,25 +18737,11 @@ impl PreparedRunner<'_> {
         if !program.has_subqueries() {
             return Some(self.bound_now(program, false));
         }
-        // Honor jumps over unread sets before binding any member test.
-        let mut skipped_until = 0;
-        for (at, op) in program.ops().iter().enumerate() {
-            match op {
-                Op::And(to)
-                | Op::Or(to)
-                | Op::CaseWhen(to)
-                | Op::CaseThen(to)
-                | Op::JumpIfNotNull(to) => skipped_until = skipped_until.max(*to as usize),
-                Op::ExecScalarSubquery(_) | Op::ExecExists(_) if self.known_op(op).is_none() => {
-                    return None;
-                }
-                Op::ExecInSubquery(_) | Op::ExecQuantified(..)
-                    if at < skipped_until && !self.knows(op) =>
-                {
-                    return None;
-                }
-                _ => {}
-            }
+        if program.ops().iter().any(|op| {
+            matches!(op, Op::ExecScalarSubquery(_) | Op::ExecExists(_))
+                && self.known_op(op).is_none()
+        }) {
+            return None;
         }
         for op in program.ops() {
             if let Op::ExecInSubquery(index) | Op::ExecQuantified(index, ..) = op {
@@ -18761,6 +18750,14 @@ impl PreparedRunner<'_> {
         }
         let bound = self.bound_now(program, program.ops().iter().any(|op| self.asks_block(op)));
         (!bound.has_subqueries()).then_some(bound)
+    }
+
+    /// Whether binding would need a set the row evaluator has not read yet.
+    fn needs_member_set(&self, program: &SharedProgram) -> bool {
+        program.has_subqueries()
+            && program.ops().iter().any(|op| {
+                matches!(op, Op::ExecInSubquery(_) | Op::ExecQuantified(..)) && !self.knows(op)
+            })
     }
 
     /// `program` bound as [`Self::bound_program`] binds it, once the values
