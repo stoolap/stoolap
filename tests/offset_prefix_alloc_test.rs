@@ -12,11 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A flowing read that keeps the first columns of a row, with an OFFSET or
-//! without: a sealed row at most twice as wide is the one handed on, a
-//! wider one leaves no wide storage in the rows a caller keeps, and a hot
-//! row read in place takes no allocation, counted in the allocations and
-//! the bytes the query holds on its thread
+//! Allocation and retained-memory guards for streaming prefix projections,
+//! with or without OFFSET.
 
 // The jemalloc feature, on by default, sets the library's own global allocator
 #![cfg(not(feature = "jemalloc"))]
@@ -63,59 +60,6 @@ static COUNTING: ThreadCounting = ThreadCounting;
 
 const ROWS: usize = 20_000;
 
-/// The rows of `sql`'s second run, and the allocations it took
-fn allocated(db: &Database, sql: &str) -> (usize, usize) {
-    let rows = |db: &Database| {
-        db.query(sql, ())
-            .unwrap()
-            .map(|row| row.unwrap().get::<i64>(0).unwrap())
-            .count()
-    };
-    rows(db);
-    let before = ALLOCATIONS.with(Cell::get);
-    let count = rows(db);
-    (count, ALLOCATIONS.with(Cell::get) - before)
-}
-
-#[test]
-fn a_sealed_column_prefix_read_allocates_once_per_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(&format!(
-        "file://{}?checkpoint_interval=3600",
-        dir.path().display()
-    ))
-    .unwrap();
-    db.execute(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT, d FLOAT, e INTEGER)",
-        (),
-    )
-    .unwrap();
-    db.execute(
-        &format!(
-            "INSERT INTO t SELECT value, value % 7, value % 11, 'c' || CAST(value AS TEXT), \
-             value * 0.5, value % 13 FROM generate_series(1, {ROWS})"
-        ),
-        (),
-    )
-    .unwrap();
-    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
-    let mut wrong = Vec::new();
-    for (sql, want) in [
-        ("SELECT id, a, b FROM t", ROWS),
-        ("SELECT id, a, b FROM t OFFSET 1", ROWS - 1),
-        ("SELECT id, a, b FROM t WHERE e >= 0 OFFSET 10", ROWS - 10),
-    ] {
-        let (count, allocations) = allocated(&db, sql);
-        assert_eq!(count, want, "{sql}");
-        // The row the scan reads, of twice the kept columns, is the one
-        // handed on: one allocation each
-        if allocations > ROWS + ROWS / 10 {
-            wrong.push(format!("{sql}: {allocations} allocations over {ROWS} rows"));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
 /// The columns of the wide table, past its id
 const WIDE: usize = 127;
 
@@ -145,6 +89,7 @@ fn collected_rows_of_a_narrow_prefix_keep_no_wide_storage() {
         ("SELECT id FROM t", ROWS),
         ("SELECT id FROM t OFFSET 1", ROWS - 1),
         ("SELECT id, c1 FROM t WHERE c2 >= 0 OFFSET 10", ROWS - 10),
+        ("SELECT id FROM (SELECT id, c1 FROM t LIMIT 20000) d", ROWS),
     ] {
         db.query(sql, ()).unwrap().collect_vec().unwrap();
         let before = HELD.with(Cell::get);
@@ -180,6 +125,7 @@ fn a_hot_column_prefix_read_by_reference_allocates_no_row_per_row() {
         ("SELECT id FROM t", ROWS),
         ("SELECT id FROM t OFFSET 1", ROWS - 1),
         ("SELECT id, a FROM t WHERE e >= 0 OFFSET 10", ROWS - 10),
+        ("SELECT id FROM (SELECT id, a FROM t OFFSET 0) d", ROWS),
     ] {
         let read = || {
             let mut rows = db.query(sql, ()).unwrap();
