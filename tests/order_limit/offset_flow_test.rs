@@ -263,6 +263,45 @@ fn a_nested_offset_reads_its_rows_before_handing_one_on() {
     });
 }
 
+/// A statement read whole by something other than its caller, a CTE, a
+/// CREATE TABLE AS or an INSERT in a transaction, reads every row its WHERE
+/// passes before any item is computed, so the WHERE error of a later row
+/// comes before the item error of a kept one
+#[test]
+fn a_whole_read_inside_a_statement_raises_the_where_error_first() {
+    each("whole_inside", |db, file| {
+        for sql in [
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, a TEXT, b TEXT)",
+            "INSERT INTO p VALUES (1, '1', '1'), (2, 'bad_item', '1'), (3, '3', 'bad_where')",
+            "CREATE TABLE q (x INTEGER)",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        let failing = "SELECT CAST(a AS INTEGER) AS x FROM p WHERE CAST(b AS INTEGER) > 0 OFFSET 1";
+        let where_error = Err("type error: cannot cast TEXT 'bad_where' to INTEGER".to_string());
+        for sql in [
+            format!("WITH c(x) AS ({failing}) SELECT x FROM c"),
+            format!("WITH c AS ({failing}) SELECT x FROM c UNION ALL SELECT x FROM c"),
+            format!("WITH RECURSIVE c(x) AS ({failing}) SELECT x FROM c"),
+        ] {
+            let read = ints(db, &sql).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(read, where_error, "{sql}, file {file}");
+        }
+        let created = db
+            .execute(&format!("CREATE TABLE z AS {failing}"), ())
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        assert_eq!(created, where_error, "file {file}");
+        db.execute("BEGIN", ()).unwrap();
+        let inserted = db
+            .execute(&format!("INSERT INTO q {failing}"), ())
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        db.execute("ROLLBACK", ()).unwrap();
+        assert_eq!(inserted, where_error, "file {file}");
+    });
+}
+
 #[test]
 fn a_cached_offset_read_gives_the_rows_of_a_missed_one() {
     each("cache", |db, file| {

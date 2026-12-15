@@ -496,7 +496,7 @@ A SELECT of one shape is prepared once per cached plan instead of rebuilt for ev
 
 `EXPLAIN` shows `Prepared: yes` for such a statement, or `Prepared: no (reason)` for a WHERE, SELECT list or `ORDER BY` with a subquery that does not fit.
 
-The first-use rules below describe row-by-row evaluation. A prepared scan, including a join side, can bind uncorrelated `IN`, `ANY` and `ALL` sets before it reads the first row, even if no row reaches the test. A prepared `SELECT` without `DISTINCT`, `LIMIT` or `ORDER BY` and with a positive `OFFSET` uses this streaming path only as the statement itself, its rows read whole by the caller. It reads every row its `WHERE` passes before handing one on when it is a subquery, a derived table, a view, a CTE or the source of an `INSERT` outside an explicit transaction, when its `WHERE` still needs an unread set, and when a `SELECT` item calls a volatile function such as `RANDOM()`. The index and scan shortcuts below still apply.
+The first-use rules below describe row-by-row evaluation. A prepared scan, including a join side, can bind uncorrelated `IN`, `ANY` and `ALL` sets before it reads the first row, even if no row reaches the test. A prepared `SELECT` without `DISTINCT`, `LIMIT` or `ORDER BY` and with a positive `OFFSET` uses this streaming path only as the statement itself, or the one an `EXPLAIN ANALYZE` runs. It reads every row its `WHERE` passes before computing an item or handing a row on when it is a subquery, a derived table, a view, a CTE, or the query of a `CREATE TABLE ... AS` or an `INSERT`, when its `WHERE` still needs an unread set, and when a `SELECT` item calls a volatile function such as `RANDOM()`. The index and scan shortcuts below still apply.
 
 For a prepared statement:
 

@@ -1198,7 +1198,7 @@ impl Executor {
             };
             let source = plan.and_then(NestedPlan::source).or(tree_plan.as_deref());
             // Streamed rows stop at the first row that fails to insert
-            let whole = !should_auto_commit;
+            let whole = super::query::CacheReadAhead::for_consumer(!should_auto_commit);
             let mut select_result =
                 self.execute_select_with_plan(select_stmt, ctx, None, source, whole)?;
             if !should_auto_commit {
@@ -2199,7 +2199,7 @@ impl Executor {
         // Check if this is INSERT ... SELECT
         if let Some(ref select_stmt) = stmt.select {
             // Streamed rows stop at the first row that fails to insert
-            let whole = !should_auto_commit;
+            let whole = super::query::CacheReadAhead::for_consumer(!should_auto_commit);
             let mut select_result =
                 self.execute_select_with_plan(select_stmt, ctx, None, plan.source(), whole)?;
             if !should_auto_commit {

@@ -456,6 +456,9 @@ pub(crate) enum CacheReadAhead {
     Off,
     Whole,
     SmallProbe,
+    /// Whole, and the statement the caller runs itself, whose OFFSET skips
+    /// its rows as they come
+    Statement,
 }
 
 impl CacheReadAhead {
@@ -465,6 +468,10 @@ impl CacheReadAhead {
         } else {
             Self::Off
         }
+    }
+
+    pub(crate) fn whole(self) -> bool {
+        matches!(self, Self::Whole | Self::Statement)
     }
 }
 
@@ -1964,9 +1971,8 @@ impl Executor {
         ctx: &ExecutionContext,
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
-        read_ahead: bool,
+        read_ahead: CacheReadAhead,
     ) -> Result<Box<dyn QueryResult>> {
-        let read_ahead = CacheReadAhead::for_consumer(read_ahead);
         let result =
             self.select_for_consumer(stmt, ctx, plan_classification, compiled, read_ahead)?;
         // A column read through a FROM entry shows as `entry.name`
@@ -2350,7 +2356,7 @@ impl Executor {
                 let predicate = simplified.as_ref().unwrap_or(where_expr);
                 let params = classification.where_has_parameters.then(|| ctx.params());
                 // Filtered at once where a miss below reads ahead
-                let whole = read_ahead == CacheReadAhead::Whole;
+                let whole = read_ahead.whole();
                 self.semantic_source_answer(source, stmt, predicate, params, stamp, ctx, whole)?
             }
             _ => None,
@@ -2368,15 +2374,15 @@ impl Executor {
             // An answer kept for the cache is the WHERE's whole one, read
             // ahead up to the rows an entry keeps; the caller then skips the
             // OFFSET's rows
-            let whole = read_ahead == CacheReadAhead::Whole;
+            let whole = read_ahead.whole();
             let offset = if whole && semantic_stamp.is_some() {
                 0
             } else {
                 offset
             };
-            // Only the statement whose caller reads every row skips an
-            // OFFSET's rows as they come
-            let skips = (offset, whole && ctx.query_depth == 0);
+            // Only the statement the caller runs itself skips an OFFSET's
+            // rows as they come
+            let skips = (offset, read_ahead == CacheReadAhead::Statement);
             let (result, columns, applied, visible, layout, distinct) =
                 self.execute_prepared_select((stmt, &classification), ctx, compiled, limit, skips)?;
             let result = match (semantic_stamp, stmt.where_clause.as_deref()) {

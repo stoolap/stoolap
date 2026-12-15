@@ -19545,7 +19545,7 @@ impl PreparedRunner<'_> {
             &ctx,
             Some(&block.run.classification),
             Some(&block.run.compiled),
-            read_ahead,
+            super::query::CacheReadAhead::for_consumer(read_ahead),
         )
     }
 
@@ -19560,7 +19560,7 @@ impl PreparedRunner<'_> {
             &self.ctx,
             Some(&run.classification),
             Some(&run.compiled),
-            true,
+            super::query::CacheReadAhead::Whole,
         )?;
         let mut values = Vec::new();
         while result.next() {
