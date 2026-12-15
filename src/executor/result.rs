@@ -323,9 +323,9 @@ pub(crate) struct PrefixedResult {
     /// given; dropped once given or closed
     held: Option<ExecutorResult>,
     inner: Box<dyn QueryResult>,
-    /// Closed, or stopped at the deadline: no more rows
+    deadline: Deadline,
+    /// Closed, exhausted, or stopped at the deadline: no more rows
     closed: bool,
-    /// The rows read ahead stopped at their deadline
     cancelled: bool,
     /// `inner`'s estimate before the rows were read ahead
     estimate: Option<usize>,
@@ -346,6 +346,7 @@ impl PrefixedResult {
         Self {
             held: Some(held.with_deadline(deadline)),
             inner,
+            deadline,
             closed: false,
             cancelled: false,
             estimate,
@@ -377,7 +378,16 @@ impl QueryResult for PrefixedResult {
                 return false;
             }
         }
-        self.inner.next()
+        if self.inner.next() {
+            if self.deadline.charge(DeadlineSite::Result, 1).is_ok() {
+                return true;
+            }
+            self.cancelled = true;
+        } else {
+            self.cancelled = self.deadline.check().is_err();
+        }
+        self.closed = true;
+        false
     }
 
     fn row(&self) -> &Row {

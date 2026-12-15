@@ -226,8 +226,8 @@ mod deadline {
     use super::*;
     use stoolap::executor::DeadlineSite;
     use stoolap::test_failpoints::{
-        keep_deadlines, pass_deadline_after_here, pass_deadline_at_here, pass_deadline_checks_here,
-        FailpointGuard,
+        keep_deadlines, key_read_paths_taken, pass_deadline_after_here, pass_deadline_at_here,
+        pass_deadline_checks_here, reset_key_read_paths, FailpointGuard,
     };
     use stoolap::Error;
 
@@ -273,6 +273,39 @@ mod deadline {
             "{} rows read past those read ahead",
             read.len()
         );
+    }
+
+    #[test]
+    fn a_deadline_stops_the_materialized_tail_of_a_pk_member_read() {
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = table("deadline_pk_tail", false, 12_000, &dir);
+        let keys = (1..=12_000)
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT * FROM t WHERE id IN ({keys})");
+
+        for consumed in [ENTRY_ROWS + 2, 12_000] {
+            reset_key_read_paths();
+            let mut rows = db.query_with_timeout(&sql, (), 60_000).unwrap();
+            assert!(key_read_paths_taken().contains(&"key_members"));
+            for _ in 0..consumed {
+                rows.next().unwrap().unwrap();
+            }
+            if consumed == 12_000 {
+                pass_deadline_checks_here();
+            } else {
+                pass_deadline_at_here(DeadlineSite::Result);
+            }
+            let next = rows.next();
+            keep_deadlines();
+            assert!(
+                matches!(next, Some(Err(Error::QueryCancelled))),
+                "deadline after {consumed} rows"
+            );
+            assert!(rows.next().is_none());
+        }
     }
 
     #[test]

@@ -140,3 +140,41 @@ fn a_full_read_inside_a_limited_union_all_right_branch_can_still_cache() {
     assert_eq!(ints(&db, read), [2, 3]);
     assert_eq!(hits(), before + 1);
 }
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_limited_union_all_does_not_advance_a_narrowed_hit_past_its_last_row() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{
+        count_deadline_charges, deadline_charges, keep_deadlines, FailpointGuard,
+    };
+
+    let _guard = FailpointGuard::new();
+    let db = Database::open("memory://semantic_limited_union_all_narrowed").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, '1'), (2, 'bad')", ())
+        .unwrap();
+    assert_eq!(ints(&db, "SELECT * FROM t WHERE id >= 1"), [1, 2]);
+
+    let before = db.semantic_cache_stats().unwrap().subsumption_hits;
+    count_deadline_charges(DeadlineSite::Result);
+    let result = db.query_with_timeout(
+        "SELECT 0, '0' UNION ALL SELECT * FROM t \
+         WHERE id >= 1 AND CAST(note AS INTEGER) = 1 LIMIT 2",
+        (),
+        60_000,
+    );
+    let charges = deadline_charges();
+    keep_deadlines();
+    let rows: Vec<i64> = result
+        .unwrap()
+        .map(|row| row.unwrap().get(0).unwrap())
+        .collect();
+    assert_eq!(rows, [0, 1]);
+    assert_eq!(
+        db.semantic_cache_stats().unwrap().subsumption_hits,
+        before + 1
+    );
+    assert_eq!(charges, 1, "only the first row is judged by the hit");
+}

@@ -143,7 +143,7 @@ impl Executor {
                             let mut right_result = right_result;
                             let mut count = 0;
                             let mut row_id = result_rows.len() as i64;
-                            while right_result.next() && count < needed {
+                            while count < needed && right_result.next() {
                                 deadline.charge(DeadlineSite::SetOp, 1)?;
                                 result_rows.push((row_id, right_result.take_row()));
                                 row_id += 1;
