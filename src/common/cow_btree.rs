@@ -1000,6 +1000,19 @@ impl<V: Clone> CowBTree<V> {
         }
     }
 
+    /// The keys and values of the leaf that holds `key` or would hold it
+    #[inline]
+    pub fn leaf_of(&self, key: i64) -> Option<(&[i64], &[V])> {
+        let mut node = self.root.as_ref()?;
+        while !node.is_leaf() {
+            node = match node.search(key) {
+                Ok(i) => node.child(i + 1),
+                Err(i) => node.child(i),
+            };
+        }
+        Some((node.keys(), node.values()))
+    }
+
     /// Get a mutable reference to a value. Triggers COW if needed.
     #[inline]
     pub fn get_mut(&mut self, key: i64) -> Option<&mut V> {

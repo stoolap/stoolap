@@ -170,6 +170,21 @@ pub trait Index: Send + Sync {
     /// Vector of matching index entries
     fn find_with_operator(&self, op: Operator, values: &[Value]) -> Result<Vec<IndexEntry>>;
 
+    /// Appends to `buffer` the row ids `find_with_operator` names for `op`
+    /// and `value`, in its order; false when it fails
+    fn get_row_ids_with_operator_into(
+        &self,
+        op: Operator,
+        value: &Value,
+        buffer: &mut Vec<i64>,
+    ) -> bool {
+        let Ok(entries) = self.find_with_operator(op, std::slice::from_ref(value)) else {
+            return false;
+        };
+        buffer.extend(entries.iter().map(|entry| entry.row_id));
+        true
+    }
+
     /// The buffers `remove_batch_ids` uses for calls of up to `batch_rows`
     /// rows, made before the seal's fence. None when the index cannot remove
     /// by row id.

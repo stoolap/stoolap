@@ -459,6 +459,8 @@ pub(crate) enum CacheReadAhead {
     /// Whole, and the statement the caller runs itself, whose OFFSET skips
     /// its rows as they come
     Statement,
+    /// Off, for a side a join with a limit may stop reading early
+    FirstRows,
 }
 
 impl CacheReadAhead {
@@ -472,6 +474,11 @@ impl CacheReadAhead {
 
     pub(crate) fn whole(self) -> bool {
         matches!(self, Self::Whole | Self::Statement)
+    }
+
+    /// Whether the reader is a join side the join may stop reading early
+    pub(crate) fn first_rows(self) -> bool {
+        matches!(self, Self::FirstRows | Self::SmallProbe)
     }
 }
 
@@ -2381,8 +2388,13 @@ impl Executor {
                 offset
             };
             // Only the statement the caller runs itself skips an OFFSET's
-            // rows as they come
-            let skips = (offset, read_ahead == CacheReadAhead::Statement);
+            // rows as they come; a join's side it may stop reading early
+            // reads an index's rows as they are asked for
+            let skips = (
+                offset,
+                read_ahead == CacheReadAhead::Statement,
+                read_ahead.first_rows(),
+            );
             let (result, columns, applied, visible, layout, distinct) =
                 self.execute_prepared_select((stmt, &classification), ctx, compiled, limit, skips)?;
             let result = match (semantic_stamp, stmt.where_clause.as_deref()) {
@@ -5031,9 +5043,13 @@ impl Executor {
 
                 // Execute outer side with limit optimization for true early
                 // termination; without a limit the join below collects every
-                // joined row, reading the outer side whole
+                // joined row, reading the outer side whole. The blocks are
+                // asked the outer side's rows, which a read in steps only bounds
                 let outer_read = SideRead {
-                    read_ahead: CacheReadAhead::for_consumer(join_limit.is_none()),
+                    read_ahead: match (outer_limit, &blocks_run) {
+                        (Some(_), None) => CacheReadAhead::FirstRows,
+                        _ => CacheReadAhead::for_consumer(join_limit.is_none()),
+                    },
                     ..outer_read
                 };
                 #[cfg(any(test, feature = "test-failpoints"))]
@@ -5877,8 +5893,10 @@ impl Executor {
                 let policy = |build: bool| {
                     if !build && small_probe {
                         CacheReadAhead::SmallProbe
+                    } else if build && build_limit.is_none() {
+                        CacheReadAhead::Whole
                     } else {
-                        CacheReadAhead::for_consumer(build && build_limit.is_none())
+                        CacheReadAhead::FirstRows
                     }
                 };
                 let left_read = SideRead {
@@ -6947,7 +6965,12 @@ impl Executor {
             };
             let alias = ts.alias.as_ref().unwrap_or(&ts.name).value.as_str();
             let table = (ts.name.value_lower.as_str(), alias);
-            let read = (ctx, side.filter, side.read_ahead == CacheReadAhead::Whole);
+            let read = (
+                ctx,
+                side.filter,
+                side.read_ahead == CacheReadAhead::Whole,
+                side.read_ahead.first_rows(),
+            );
             let side = (index, where_);
             let (result, token) =
                 self.join_side_rows(run.blocks, run.run, side, table, read, extra, limit, offset)?;
@@ -7165,13 +7188,17 @@ impl Executor {
         read_ahead: CacheReadAhead,
     ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
         let stmt = &ss.subquery;
+        // A side with a filter is read whole below; a probe the cache keeps
+        // no answer of is still one the join may stop reading early
         let read_ahead = match read_ahead {
+            CacheReadAhead::SmallProbe | CacheReadAhead::FirstRows if filter.is_some() => {
+                CacheReadAhead::Off
+            }
             CacheReadAhead::SmallProbe
-                if filter.is_some()
-                    || !matches!(stmt.table_expr.as_deref(), Some(Expression::TableSource(_)))
+                if !matches!(stmt.table_expr.as_deref(), Some(Expression::TableSource(_)))
                     || !super::derived_merge::merges_inner(stmt) =>
             {
-                CacheReadAhead::Off
+                CacheReadAhead::FirstRows
             }
             other => other,
         };

@@ -914,6 +914,19 @@ pub trait Table: Send + Sync + AsTable {
         }
     }
 
+    /// `scan_access` for a reader that may stop early: a table may read the
+    /// rows of an index's ids as they are asked for instead of at once
+    fn scan_access_streamed(
+        &self,
+        access: ScanAccess<'_>,
+        column_indices: &[usize],
+        needed: Option<&[bool]>,
+        where_expr: Option<&dyn Expression>,
+        deadline: Deadline,
+    ) -> Result<Box<dyn Scanner>> {
+        self.scan_access(access, column_indices, needed, where_expr, deadline)
+    }
+
     /// Whether a scan can leave the columns the caller does not read
     /// unmaterialized: see `scan_needed`
     fn narrows_scans(&self) -> bool {

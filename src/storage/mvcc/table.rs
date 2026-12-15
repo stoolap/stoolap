@@ -1733,13 +1733,9 @@ impl MVCCTable {
                 Some(row_ids)
             }
             Operator::Gt | Operator::Gte | Operator::Lt | Operator::Lte => {
-                // Use find_with_operator for range queries
-                let entries = index
-                    .find_with_operator(operator, std::slice::from_ref(value))
-                    .ok()?;
-                let mut row_ids = RowIdVec::with_capacity(entries.len());
-                for entry in entries {
-                    row_ids.push(entry.row_id);
+                let mut row_ids = RowIdVec::new();
+                if !index.get_row_ids_with_operator_into(operator, value, &mut row_ids) {
+                    return None;
                 }
                 if let Some(history) = history {
                     let (lower, upper) = operator_bounds(operator, value);
@@ -3663,6 +3659,8 @@ impl MVCCTable {
             row_ids.extend(self.local_ids_missing_from(plan, filter, &row_ids));
         }
         let mut rows = RowVec::with_capacity(row_ids.len());
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::hot_index_rows_add(row_ids.len());
         self.fetch_rows_charged(&row_ids, filter, &mut rows, deadline)?;
         Ok(Some(rows))
     }
@@ -4667,6 +4665,51 @@ impl Table for MVCCTable {
         }
         read_by(false);
         self.scan_every(schema, column_indices, where_expr, deadline)
+    }
+
+    fn scan_access_streamed(
+        &self,
+        access: ScanAccess<'_>,
+        column_indices: &[usize],
+        needed: Option<&[bool]>,
+        where_expr: Option<&dyn Expression>,
+        deadline: Deadline,
+    ) -> Result<Box<dyn Scanner>> {
+        // Through a statement view the rows of an index's ids are read
+        // from the root taken now, as the reader asks for them; a filter
+        // that can fail is asked of every row first, as `scan_access` does
+        let lazy = match (access, where_expr, self.view.as_ref()) {
+            (ScanAccess::Index(plan), Some(filter), Some(view))
+                if !matches!(plan, IndexPlan::Key)
+                    && !filter.can_fail()
+                    && !self.local().has_local_changes() =>
+            {
+                Some((plan, filter, view))
+            }
+            _ => None,
+        };
+        let Some((plan, filter, view)) = lazy else {
+            return self.scan_access(access, column_indices, needed, where_expr, deadline);
+        };
+        let schema = self.cached_schema.clone();
+        let Some(row_ids) = self.read_indexes(plan, filter) else {
+            read_by(false);
+            return self.scan_every(schema, column_indices, where_expr, deadline);
+        };
+        crate::executor::prepared_select::ScanPath::IndexStreamed.taken();
+        let Some(ids) = self.version_store.hot_ids(row_ids) else {
+            return Ok(Box::new(MVCCScanner::empty(column_indices.to_vec())));
+        };
+        self.check_read()?;
+        Ok(Box::new(HotScanner::of_ids(
+            ids,
+            self.reader(),
+            view.clone(),
+            filter,
+            schema,
+            column_indices,
+            deadline,
+        )))
     }
 
     fn collect_access_rows(
