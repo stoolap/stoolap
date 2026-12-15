@@ -224,7 +224,7 @@ fn counted(db: &Database, sql: &str, params: Vec<Value>) -> (Result<Vec<Option<i
 }
 
 #[test]
-fn a_scalar_block_reads_equal_offset_spellings_alike() {
+fn a_scalar_block_raises_its_row_error_for_every_offset_spelling() {
     let _guard = counter();
     let dir = tempfile::tempdir().unwrap();
     let setup = [
@@ -232,11 +232,13 @@ fn a_scalar_block_reads_equal_offset_spellings_alike() {
         "INSERT INTO t VALUES (1), (2), (3)",
     ];
     for db in both("scalar_offset_spellings", &setup, &dir) {
-        // Three candidates' WHERE, then the first kept row's projection
-        for (count, params) in [
-            ("$1", vec![Value::Integer(1)]),
-            ("$1 + 0", vec![Value::Integer(1)]),
-            ("0 + 1", vec![]),
+        // The cut reads three candidates' WHERE, then the first kept row's
+        // projection; a computed count runs the block as a statement, whose
+        // calls interleave
+        for (count, params, want) in [
+            ("$1", vec![Value::Integer(1)], 4),
+            ("$1 + 0", vec![Value::Integer(1)], 5),
+            ("0 + 1", vec![], 5),
         ] {
             let sql = format!(
                 "SELECT (SELECT NEXT_COUNT() FROM t WHERE NEXT_COUNT() + id <= 6 OFFSET {count})"
@@ -244,7 +246,7 @@ fn a_scalar_block_reads_equal_offset_spellings_alike() {
             let (rows, calls) = counted(&db, &sql, params);
             let error = rows.expect_err(&sql).to_string();
             assert!(error.contains("more than one row"), "{sql}: {error}");
-            assert_eq!(calls, 4, "{sql}");
+            assert_eq!(calls, want, "{sql}");
         }
     }
 }
@@ -273,7 +275,7 @@ fn a_volatile_count_is_read_once_before_any_where() {
 }
 
 #[test]
-fn a_member_block_computes_volatile_members_alike_for_equal_offsets() {
+fn a_member_block_computes_volatile_members_as_the_test_takes_them() {
     let _guard = counter();
     let dir = tempfile::tempdir().unwrap();
     let setup = [
@@ -283,17 +285,40 @@ fn a_member_block_computes_volatile_members_alike_for_equal_offsets() {
         "INSERT INTO u VALUES (1), (2), (3)",
     ];
     for db in both("volatile_members", &setup, &dir) {
-        let read = |count: &str| {
-            let sql = format!(
-                "SELECT id FROM t WHERE id IN \
-                 (SELECT NEXT_COUNT() FROM u WHERE u.id >= t.id OFFSET {count})"
-            );
-            let (rows, calls) = counted(&db, &sql, vec![Value::Integer(1)]);
-            (rows.unwrap(), calls)
-        };
+        let sql = "SELECT id FROM t WHERE id IN \
+                   (SELECT NEXT_COUNT() FROM u WHERE u.id >= t.id OFFSET $1)";
+        let (rows, calls) = counted(&db, sql, vec![Value::Integer(1)]);
         // Each member is computed as the test takes it: 1 for t = 1, 2 for t = 2
-        for count in ["$1", "$1 + 0"] {
-            assert_eq!(read(count), (vec![Some(1), Some(2)], 2), "{count}");
-        }
+        assert_eq!((rows.unwrap(), calls), (vec![Some(1), Some(2)], 2));
+    }
+}
+
+#[test]
+fn a_computed_offset_two_levels_out_computes_members_as_the_test_takes_them() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1), (2)",
+        "INSERT INTO u VALUES (1), (2), (3)",
+        "INSERT INTO v VALUES (1)",
+    ];
+    for db in both("two_levels_computed_offset", &setup, &dir) {
+        let sql = "SELECT (SELECT o.id IN (SELECT NEXT_COUNT() FROM u \
+                   WHERE u.id + 0 >= o.id OFFSET 0 + 0) FROM v) FROM o ORDER BY o.id";
+        CALLS.store(0, Ordering::Relaxed);
+        let answers: Vec<Option<bool>> = db
+            .query(sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        // The first member settles each row: 1 for o = 1, 2 for o = 2
+        assert_eq!(
+            (answers, CALLS.load(Ordering::Relaxed)),
+            (vec![Some(true), Some(true)], 2),
+            "{sql}"
+        );
     }
 }

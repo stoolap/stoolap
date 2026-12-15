@@ -110,6 +110,11 @@ fn a_correlated_member_block_keeps_the_same_where_read_for_equal_offsets() {
                         ("$1".to_string(), vec![Value::Integer(offset)]),
                         ("$1 + 0".to_string(), vec![Value::Integer(offset)]),
                     ] {
+                        // A computed OFFSET of 0 runs the block as a
+                        // statement, which flows and stops at its member
+                        if bad && offset == 0 && count == "$1 + 0" {
+                            continue;
+                        }
                         let sql = format!(
                             "SELECT o.id {test} (SELECT i.id FROM i \
                              WHERE CAST(i.note AS INTEGER) = o.id OFFSET {count}) FROM o"
@@ -158,7 +163,6 @@ fn equal_count_spellings_compute_members_as_the_test_takes_them() {
                 ("OFFSET $1", vec![Value::Integer(0)]),
                 ("OFFSET $1 + 0", vec![Value::Integer(0)]),
                 ("LIMIT $1", vec![Value::Integer(5)]),
-                ("LIMIT $1 + 0", vec![Value::Integer(5)]),
             ] {
                 let sql = format!(
                     "SELECT o.id {test} (SELECT CAST(i.note AS INTEGER) FROM i \
@@ -641,6 +645,35 @@ fn an_exists_reads_no_row_past_the_first_its_offset_leaves() {
     }
     let sql = format!("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE {fails} OFFSET 2)");
     assert!(error(&db, &sql).contains("ABS"), "{sql}");
+}
+
+#[test]
+fn a_computed_count_runs_its_block_as_a_statement() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+        "INSERT INTO u VALUES (1), (2)",
+    ];
+    let series = "generate_series(1, 10000001)";
+    for db in both("computed_count_statement", &setup, &dir) {
+        // The table function keeps the bound of its LIMIT
+        let sql = format!("SELECT EXISTS (SELECT value FROM {series} ORDER BY value LIMIT 1 + 0)");
+        assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
+        let sql = format!(
+            "SELECT (SELECT value FROM {series} WHERE value = t.id LIMIT 1 + 0) FROM t ORDER BY id"
+        );
+        assert_eq!(column(&db, &sql, 0, ()), [Some(1), Some(2)], "{sql}");
+        // An EXISTS still binds the SELECT list it does not compute
+        let sql = "SELECT id FROM t WHERE EXISTS (SELECT u.missing FROM u LIMIT 1 + 0)";
+        let message = error(&db, sql);
+        assert!(message.contains("missing"), "{sql}: {message}");
+        // No row asked for, so no WHERE runs
+        let sql = "SELECT (SELECT id FROM u WHERE id = CAST('bad' AS INTEGER) LIMIT $1 + 0)";
+        assert_eq!(column(&db, sql, 0, (0,)), [None], "{sql}");
+    }
 }
 
 #[test]

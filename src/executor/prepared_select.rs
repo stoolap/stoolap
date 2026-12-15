@@ -725,9 +725,9 @@ fn grouped_with_subquery(sq: &SelectStatement) -> bool {
 }
 
 /// A block's DISTINCT ON, ORDER BY, LIMIT or OFFSET only a statement reads:
-/// any of them on a grouped block, a count holding a subquery, a DISTINCT ON
-/// position, an ORDER BY or DISTINCT ON key holding a subquery, or a key
-/// reading a volatile SELECT alias
+/// any of them on a grouped block, a count not a literal or a parameter, a
+/// DISTINCT ON position, an ORDER BY or DISTINCT ON key holding a subquery,
+/// or a key reading a volatile SELECT alias
 fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
     if sq.order_by.is_empty()
         && sq.distinct_on.is_empty()
@@ -739,9 +739,14 @@ fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
     if grouped_block(sq) {
         return true;
     }
-    // The block's cut reads any other count's value once per call
     let counts = [sq.limit.as_deref(), sq.offset.as_deref()];
-    if counts.into_iter().flatten().any(mentions_subquery) {
+    let literal = |count: &Expression| {
+        matches!(
+            count,
+            Expression::IntegerLiteral(_) | Expression::Parameter(_)
+        )
+    };
+    if !counts.into_iter().flatten().all(literal) {
         return true;
     }
     let volatile_aliases: SmallVec<[&str; 1]> = sq
@@ -7385,26 +7390,15 @@ impl Builder<'_> {
             ),
             Some(entry) => {
                 // Without a WHERE, an ORDER BY or a DISTINCT ON a table
-                // function's first rows are the answer, read once per run;
-                // a count drawing a new value per call is read once by the
-                // block run as a statement
-                let first_rows = sq.limit.is_some()
-                    && sq.where_clause.is_none()
-                    && sq.order_by.is_empty()
-                    && sq.distinct_on.is_empty();
-                if first_rows
-                    && matches!(entry, Expression::FunctionTableSource(_))
-                    && [sq.limit.as_deref(), sq.offset.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .any(|count| volatile(count, registry))
-                {
-                    return self.statement_block(sq, outer, parent, form);
-                }
+                // function's first rows are the answer
                 let counts = || {
                     sq.limit
                         .clone()
-                        .filter(|_| first_rows)
+                        .filter(|_| {
+                            sq.where_clause.is_none()
+                                && sq.order_by.is_empty()
+                                && sq.distinct_on.is_empty()
+                        })
                         .map(|limit| (limit, sq.offset.clone()))
                 };
                 match self.entry_read(entry, sq.where_clause.as_deref(), counts, outer)? {
