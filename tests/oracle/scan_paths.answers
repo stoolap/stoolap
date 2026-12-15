@@ -1,8 +1,10 @@
 401	b9334d9ebce8b1a4	hot: SELECT id FROM s WHERE g + 0 > 97 ORDER BY b
 401	b9334d9ebce8b1a4	hot: SELECT id FROM s WHERE g > 97
+401	b9334d9ebce8b1a4	hot: SELECT id FROM s WHERE g > 97 LIMIT 500
 201	dc35cbb077c80c25	hot: SELECT id, b FROM s WHERE g + 0 = 3
 7	75845e274d25998f	hot: WITH y AS (SELECT * FROM s WHERE g > 97), r AS (SELECT * FROM s WHERE id <= 300) SELECT y.id FROM y INNER JOIN r ON y.id = r.id LIMIT 10
 401	b9334d9ebce8b1a4	sealed: SELECT id FROM s WHERE g + 0 > 97 ORDER BY b
 401	b9334d9ebce8b1a4	sealed: SELECT id FROM s WHERE g > 97
+401	b9334d9ebce8b1a4	sealed: SELECT id FROM s WHERE g > 97 LIMIT 500
 201	dc35cbb077c80c25	sealed: SELECT id, b FROM s WHERE g + 0 = 3
 7	75845e274d25998f	sealed: WITH y AS (SELECT * FROM s WHERE g > 97), r AS (SELECT * FROM s WHERE id <= 300) SELECT y.id FROM y INNER JOIN r ON y.id = r.id LIMIT 10

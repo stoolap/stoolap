@@ -19,14 +19,18 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use stoolap::core::{Result, Value};
 use stoolap::executor::DeadlineSite;
+use stoolap::functions::scalar::SleepFunction;
+use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
 use stoolap::test_failpoints::{
-    after_hot_ids_step, hot_index_rows_read, keep_deadlines, pass_deadline_at_here,
-    prepared_strategy_runs_here, reset_scan_paths, scan_paths_taken, FailpointGuard,
-    PreparedStrategy,
+    after_hot_ids_step, hot_index_ids_read, hot_index_rows_read, keep_deadlines,
+    pass_deadline_at_here, prepared_strategy_runs_here, reset_scan_paths, scan_paths_taken,
+    take_btree_walk_chunk_max, FailpointGuard, PreparedStrategy,
 };
 use stoolap::{Database, Error};
 
@@ -309,4 +313,128 @@ fn a_long_run_from_the_least_to_the_greatest_row_id_reads_its_rows() {
     reset_scan_paths();
     assert_eq!(ids(&db, sql), vec![i64::MIN + 1, i64::MAX]);
     assert!(scan_paths_taken().contains(&"index_streamed"));
+}
+
+/// The rows of `sql` in the order it answers them
+fn ordered(db: &Database, sql: &str) -> Vec<i64> {
+    let rows = db.query(sql, ()).unwrap();
+    rows.map(|row| row.unwrap().get::<i64>(0).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_limited_read_walks_its_range_no_further_than_its_limit() {
+    let db = open("memory://limited_index_read_walked", 0);
+    for (range, first) in [("v > 0", 1), ("v > 10000", 10001), ("v <= 2000", 1)] {
+        let sql = format!("SELECT id FROM p WHERE {range} LIMIT 50");
+        reset_scan_paths();
+        take_btree_walk_chunk_max();
+        let (ids_before, rows_before) = (hot_index_ids_read(), hot_index_rows_read());
+        assert_eq!(ordered(&db, &sql), (first..first + 50).collect::<Vec<_>>());
+        // No range collected whole; one chunk of ids and its rows read
+        assert_eq!(hot_index_ids_read() - ids_before, 0, "{range}");
+        assert_eq!(hot_index_rows_read() - rows_before, 64, "{range}");
+        assert_eq!(take_btree_walk_chunk_max().0, 64, "{range}");
+        assert!(scan_paths_taken().contains(&"index_walked"), "{range}");
+        let plan: Vec<String> = (db.query(&format!("EXPLAIN ANALYZE {sql}"), ()).unwrap())
+            .map(|row| row.unwrap().get::<String>(0).unwrap())
+            .collect();
+        assert!(
+            plan.iter().any(|line| line.contains("index_walked")),
+            "{range}: {plan:?}"
+        );
+    }
+}
+
+#[test]
+fn a_limited_read_whose_where_keeps_few_rows_gives_its_walk_up() {
+    // Five of the range's rows pass: past 960 ids walked, the range is
+    // read as before, collected whole
+    let db = open("memory://limited_index_read_thinned_walk", 0);
+    db.execute("UPDATE p SET note = 'x' WHERE id % 4000 = 0", ())
+        .unwrap();
+    reset_scan_paths();
+    let before = hot_index_rows_read();
+    let sql = "SELECT id FROM p WHERE v > 0 AND note = 'x' LIMIT 50";
+    assert_eq!(ordered(&db, sql), vec![4000, 8000, 12000, 16000, 20000]);
+    assert!(!scan_paths_taken().contains(&"index_walked"));
+    assert_eq!(hot_index_rows_read() - before, 64 + 128 + 256 + 512);
+}
+
+#[test]
+fn a_limited_read_of_one_value_held_by_every_row_takes_one_chunk() {
+    let db = open("memory://limited_index_read_one_value", 0);
+    db.execute("UPDATE p SET v = 1", ()).unwrap();
+    take_btree_walk_chunk_max();
+    let before = hot_index_rows_read();
+    let answer = ordered(&db, "SELECT id FROM p WHERE v >= 1 LIMIT 50");
+    assert_eq!(answer, (1..=50).collect::<Vec<_>>());
+    assert_eq!(take_btree_walk_chunk_max().0, 64);
+    assert_eq!(hot_index_rows_read() - before, 64);
+}
+
+#[test]
+fn a_row_moved_along_the_range_between_two_chunks_is_read_once() {
+    // The first row's key moves past the first chunk once it is read: the
+    // walk would meet it again, so the read starts over from the index
+    let db = open("memory://limited_index_read_moved", 0);
+    let writer = db.clone();
+    let moved = Rc::new(Cell::new(false));
+    let done = Rc::clone(&moved);
+    after_hot_ids_step(move || {
+        std::thread::spawn(move || {
+            writer
+                .execute("UPDATE p SET v = 100 WHERE id = 1", ())
+                .unwrap();
+        })
+        .join()
+        .unwrap();
+        done.set(true);
+    });
+    reset_scan_paths();
+    let mut answer = ordered(&db, "SELECT id FROM p WHERE v > 0 LIMIT 150");
+    assert!(moved.get());
+    assert!(!scan_paths_taken().contains(&"index_walked"));
+    answer.sort_unstable();
+    assert_eq!(answer, (1..=150).collect::<Vec<_>>());
+}
+
+static CALLS: AtomicI64 = AtomicI64::new(0);
+
+#[derive(Default)]
+struct WalkCount;
+
+impl ScalarFunction for WalkCount {
+    fn name(&self) -> &str {
+        "WALK_COUNT"
+    }
+
+    fn info(&self) -> FunctionInfo {
+        FunctionInfo {
+            name: "WALK_COUNT".into(),
+            ..SleepFunction.info()
+        }
+    }
+
+    fn evaluate(&self, _args: &[Value]) -> Result<Value> {
+        Ok(Value::Integer(CALLS.fetch_add(1, Ordering::Relaxed) + 1))
+    }
+
+    fn clone_box(&self) -> Box<dyn ScalarFunction> {
+        Box::new(Self)
+    }
+}
+
+#[test]
+fn a_function_called_per_row_counts_the_rows_a_walked_read_hands_on() {
+    let _ = global_registry().register_scalar::<WalkCount>();
+    let db = open("memory://limited_index_read_counted", 0);
+    let before = CALLS.load(Ordering::Relaxed);
+    let answer = ordered(
+        &db,
+        "SELECT id FROM p WHERE v > 0 AND WALK_COUNT() > 0 LIMIT 50",
+    );
+    assert_eq!(answer, (1..=50).collect::<Vec<_>>());
+    // As at b8769a6a: once per row handed on
+    assert_eq!(CALLS.load(Ordering::Relaxed) - before, 50);
 }

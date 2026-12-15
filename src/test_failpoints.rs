@@ -4870,8 +4870,9 @@ thread_local! {
     static HOT_IDS_STEPPED_HOOK: HookSlot = RefCell::new(None);
 }
 
-/// Run once on this thread when a scan reading the rows of an index's ids
-/// has read its first step, with the store's locks let go
+/// Run once on this thread when a scan reading the rows of an index's ids,
+/// or a LIMIT read walking an index's range, has read its first step, with
+/// the store's and the index's locks let go
 pub fn after_hot_ids_step(hook: impl FnOnce() + 'static) {
     HOT_IDS_STEPPED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }

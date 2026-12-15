@@ -2937,6 +2937,17 @@ impl MVCCTable {
                 }
                 return Ok(rows);
             }
+            IndexPlan::Read {
+                index,
+                read: Read::Range,
+            } => {
+                if let Some(rows) =
+                    self.walk_range_with_limit(&**index, filter, limit, offset, deadline)?
+                {
+                    crate::executor::prepared_select::ScanPath::IndexWalked.taken();
+                    return Ok(Some(rows));
+                }
+            }
             _ => {}
         }
         let Some(row_ids) = self.read_indexes(plan, filter) else {
@@ -2954,6 +2965,121 @@ impl MVCCTable {
             read_by(true);
         }
         Ok(rows)
+    }
+
+    /// The fewest ids a LIMIT read walks before it may give up a thinned walk
+    const THINNED_WALK: usize = 960;
+
+    /// [`Self::access_rows_with_limit`] for a range of one column `index`
+    /// reads, walked in chunks of ids whose rows are read before the next
+    /// chunk is taken, stopping once `limit` rows past `offset` are read.
+    /// None, the rows read dropped, when it cannot walk: no statement view,
+    /// local changes, a filter that can fail, an index that does not walk,
+    /// a filter that keeps too few of the rows walked, or a commit that
+    /// took a key out of the range while it walked
+    fn walk_range_with_limit(
+        &self,
+        index: &dyn Index,
+        filter: &dyn Expression,
+        limit: usize,
+        offset: usize,
+        deadline: Deadline,
+    ) -> Result<Option<RowVec>> {
+        let Some(view) = self.view.as_ref() else {
+            return Ok(None);
+        };
+        if limit == 0 || filter.can_fail() || self.local().has_local_changes() {
+            return Ok(None);
+        }
+        let Some(epoch) = self.committed_candidate_epoch() else {
+            return Ok(None);
+        };
+        let mut scope = SmallVec::new();
+        index_plan::conjuncts(filter, &self.cached_schema, &mut scope);
+        let (lower, upper) = column_bounds(index.column_names()[0].as_str(), &scope);
+        if lower.is_none() && upper.is_none() {
+            return Ok(None);
+        }
+        // NULL, the first key, is below no value
+        let null = Value::Null(DataType::Null);
+        let walked_lower = lower.or(Some((&null, false)));
+        let schema = &self.cached_schema;
+        let mut rows = RowVec::with_capacity(limit.min(64));
+        let mut skipped = 0usize;
+        let mut batch: Vec<i64> = Vec::with_capacity(64);
+        let mut room = 64usize;
+        let mut failed = None;
+        // The rows of a batch of ids, false once `limit` rows are read
+        let read = |batch: &[i64], rows: &mut RowVec, skipped: &mut usize| -> Result<bool> {
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::hot_index_rows_add(batch.len());
+            // Room for the batch's rows before the version locks are taken
+            let wanted = batch.len().min(limit - rows.len());
+            rows.reserve(wanted);
+            let capacity = rows.capacity();
+            self.version_store.for_each_visible(
+                batch,
+                self.reader(),
+                deadline,
+                |row_id, row| {
+                    let row = self.normalize_row_to_schema(row, schema);
+                    if !filter.evaluate_fast(&row) {
+                        return true;
+                    }
+                    if *skipped < offset {
+                        *skipped += 1;
+                        return true;
+                    }
+                    rows.push((row_id, row));
+                    rows.len() < limit
+                },
+            )?;
+            debug_assert_eq!(rows.capacity(), capacity);
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::hot_ids_stepped();
+            Ok(rows.len() < limit)
+        };
+        // A walk whose filter kept under half the rows it read gives up
+        // past `Self::THINNED_WALK` ids: a key walked costs more than one
+        // collected
+        let (mut walked, mut thinned) = (0usize, false);
+        let walks = index.walk_prefix_ordered(&[], walked_lower, upper, true, &mut |row_id, _| {
+            batch.push(row_id);
+            if batch.len() < room {
+                return true;
+            }
+            walked += batch.len();
+            let more = read(&batch, &mut rows, &mut skipped).unwrap_or_else(|error| {
+                failed = Some(error);
+                false
+            });
+            batch.clear();
+            room = (room * 2).min(CHARGE_BEAT);
+            thinned = more && walked >= Self::THINNED_WALK && (rows.len() + skipped) * 2 < walked;
+            more && !thinned
+        });
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        if !walks || thinned {
+            return Ok(None);
+        }
+        if !batch.is_empty() && rows.len() < limit {
+            read(&batch, &mut rows, &mut skipped)?;
+        }
+        // A key taken out of the range while it walked may have moved a row
+        // to a key walked later, or one passed
+        let history = HistoryProbe::new(&self.version_store, view);
+        let mut removed = false;
+        history.add_to(
+            index,
+            &|key| key.first().is_some_and(|first| within(first, lower, upper)),
+            &mut |_| removed = true,
+        );
+        if removed || history.declined() || self.committed_candidate_epoch() != Some(epoch) {
+            return Ok(None);
+        }
+        Ok(Some(rows))
     }
 
     /// Up to `limit` visible rows past `offset` that `filter` keeps, read

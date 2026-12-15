@@ -5880,6 +5880,8 @@ pub(crate) enum ScanPath {
     ParallelFilter,
     /// The rows an index plan names, each read as the reader asks for it
     IndexStreamed,
+    /// The rows of an index's range walked in chunks until a LIMIT is read
+    IndexWalked,
 }
 
 impl ScanPath {
@@ -5896,17 +5898,19 @@ impl ScanPath {
             ScanPath::Index => "index",
             ScanPath::ParallelFilter => "parallel_filter",
             ScanPath::IndexStreamed => "index_streamed",
+            ScanPath::IndexWalked => "index_walked",
         }
     }
 }
 
 #[cfg(any(test, feature = "test-failpoints"))]
 impl ScanPath {
-    pub(crate) const ALL: [ScanPath; 4] = [
+    pub(crate) const ALL: [ScanPath; 5] = [
         ScanPath::Seq,
         ScanPath::Index,
         ScanPath::ParallelFilter,
         ScanPath::IndexStreamed,
+        ScanPath::IndexWalked,
     ];
 }
 

@@ -49,11 +49,16 @@ const CASES: &[(&str, &str, &str)] = &[
         "WITH y AS (SELECT * FROM s WHERE g + 0 > 97), r AS (SELECT * FROM s WHERE id <= 300) \
          SELECT y.id FROM y INNER JOIN r ON y.id = r.id LIMIT 10",
     ),
+    (
+        "index_walked",
+        "SELECT id FROM s WHERE g > 97 LIMIT 500",
+        "SELECT id FROM s WHERE g + 0 > 97 LIMIT 500",
+    ),
 ];
 
 /// Paths only a table without sealed rows takes; a sealed one answers
 /// their cases on another
-const HOT_ONLY: &[&str] = &["index_streamed"];
+const HOT_ONLY: &[&str] = &["index_streamed", "index_walked"];
 
 fn open(dsn: &str, sealed: bool) -> Database {
     let db = Database::open(dsn).unwrap();
