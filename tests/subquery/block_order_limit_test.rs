@@ -218,6 +218,11 @@ fn a_member_block_run_as_a_statement_collects_past_a_positive_offset() {
             );
             assert_eq!(answer(&db, &sql, vec![]), want, "{sql}");
         }
+        // A derived table holding the OFFSET reads every candidate's WHERE
+        // before handing a row to the test
+        let sql = "SELECT o.id IN (SELECT d.id FROM (SELECT i.id FROM i \
+                   WHERE CAST(i.note AS INTEGER) = o.id OFFSET 1) d) FROM o";
+        assert_eq!(answer(&db, sql, vec![]), cast, "{sql}");
     }
 }
 

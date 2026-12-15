@@ -322,3 +322,24 @@ fn a_computed_offset_two_levels_out_computes_members_as_the_test_takes_them() {
         );
     }
 }
+
+#[test]
+fn an_offset_read_drawing_per_call_reads_every_where_before_its_items() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+    ];
+    for db in both("offset_draws_per_call", &setup, &dir) {
+        // The WHERE draws 1, 2, 3 and passes every row; the two kept rows'
+        // items draw 4 and 5
+        let sql = "SELECT NEXT_COUNT() FROM t WHERE NEXT_COUNT() + id <= 6 OFFSET 1";
+        let (rows, calls) = counted(&db, sql, vec![]);
+        assert_eq!((rows.unwrap(), calls), (vec![Some(4), Some(5)], 5), "{sql}");
+        let sql = "SELECT NEXT_COUNT() FROM \
+                   (SELECT id FROM t WHERE NEXT_COUNT() + id <= 6) d OFFSET 1";
+        let (rows, calls) = counted(&db, sql, vec![]);
+        assert_eq!((rows.unwrap(), calls), (vec![Some(4), Some(5)], 5), "{sql}");
+    }
+}

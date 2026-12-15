@@ -6770,7 +6770,7 @@ impl Builder<'_> {
             run: StatementRun {
                 statement,
                 classification: std::sync::OnceLock::new(),
-                compiled: NestedPlan::collecting_offset(sq.offset.is_some()),
+                compiled: NestedPlan::default(),
             },
             form,
             windowed: windowed_block(sq),
@@ -14602,7 +14602,7 @@ impl Executor {
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
         limit: Option<usize>,
-        offset: usize,
+        (offset, read_whole): (usize, bool),
     ) -> Result<PreparedOutput> {
         let inner_ctx = ctx.with_incremented_query_depth();
         // Without a WHERE or an ORDER BY the first rows are the answer,
@@ -14942,16 +14942,17 @@ impl Executor {
         // passes. An OFFSET without a LIMIT skips the rows the WHERE passes
         // before any item is computed for them, so a later row's error comes
         // when that row is read, and one among the skipped rows at the first
-        // next. A subquery block run as a statement collects past a positive
-        // OFFSET, as every OFFSET did before
-        let collects_offset = plan.is_some_and(|plan| plan.collects_offset);
+        // next. Only a statement its caller reads whole does so, and none
+        // with an item drawing a new value per call, which the WHERE of a
+        // later row would otherwise draw before it
         let flowing = runner.failed_slots.is_none()
             && (distinct.is_some()
                 || stmt.order_by.is_empty()
                     && limit.is_none()
                     && (offset == 0
-                        || !collects_offset
-                            && !runner.needs_member_set(&prepared.where_.whole.program)));
+                        || read_whole
+                            && !runner.needs_member_set(&prepared.where_.whole.program)
+                            && !stmt.columns.iter().any(|c| volatile(c, global_registry()))));
         // Computed items that ask no block flow through the shared projection
         let items = (flowing && !projection.whole_row && projection.columns.is_none())
             .then(|| prepared.output_items())

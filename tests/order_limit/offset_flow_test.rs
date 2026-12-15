@@ -226,6 +226,43 @@ fn an_offset_subquery_stops_as_one_without_it() {
     });
 }
 
+/// An OFFSET a statement holds below its top reads every row before handing
+/// one on, so the later row's error comes whatever reads the rows
+#[test]
+fn a_nested_offset_reads_its_rows_before_handing_one_on() {
+    each("nested", |db, file| {
+        let failing = "SELECT id FROM t WHERE CAST(note AS INTEGER) >= 0 OFFSET 1";
+        // A view's query runs as it is made, before its table holds a row
+        for sql in [
+            "CREATE TABLE s (id INTEGER PRIMARY KEY, note TEXT)",
+            "CREATE VIEW w AS SELECT id FROM s WHERE CAST(note AS INTEGER) >= 0 OFFSET 1",
+            "INSERT INTO s SELECT id, note FROM t",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        db.execute("CREATE TABLE k (id INTEGER PRIMARY KEY)", ())
+            .unwrap();
+        db.execute("INSERT INTO k VALUES (3)", ()).unwrap();
+        for sql in [
+            format!("SELECT id FROM ({failing}) d LIMIT 1"),
+            format!("SELECT id FROM (SELECT id FROM ({failing}) d) e LIMIT 1"),
+            "SELECT id FROM w LIMIT 1".to_string(),
+            format!("WITH c AS ({failing}) SELECT id FROM c LIMIT 1"),
+            format!("SELECT id FROM ({failing}) d UNION ALL SELECT 0 LIMIT 2"),
+            format!("SELECT 0 UNION ALL SELECT id FROM ({failing}) d LIMIT 2"),
+            format!("SELECT d.id FROM ({failing}) d JOIN k ON k.id = d.id LIMIT 1"),
+        ] {
+            let read = ints(db, &sql).map_err(|e| e.to_string());
+            assert_eq!(read, Err(CAST_ERROR.to_string()), "{sql}, file {file}");
+        }
+        // The second row breaks k's key after the error the read comes to
+        let insert = db
+            .execute(&format!("INSERT INTO k {failing}"), ())
+            .map_err(|e| e.to_string());
+        assert_eq!(insert, Err(CAST_ERROR.to_string()), "file {file}");
+    });
+}
+
 #[test]
 fn a_cached_offset_read_gives_the_rows_of_a_missed_one() {
     each("cache", |db, file| {
