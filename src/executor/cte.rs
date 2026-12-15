@@ -41,6 +41,7 @@ use crate::parser::token::{Position, Token, TokenType};
 use crate::storage::traits::QueryResult;
 
 use super::context::ExecutionContext;
+use super::query::CacheReadAhead;
 use super::query_cache::NestedPlan;
 use super::query_classification::get_classification;
 use super::result::ExecutorResult;
@@ -206,7 +207,7 @@ impl Executor {
         stmt: &SelectStatement,
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
-        read_ahead: bool,
+        read_ahead: CacheReadAhead,
     ) -> Result<Box<dyn QueryResult>> {
         // Get the WITH clause
         let with_clause = match &stmt.with {
@@ -360,7 +361,8 @@ impl Executor {
         // Create context with CTE data so tables can resolve CTE references
         let ctx_with_ctes = ctx.with_cte_data(cte_registry.data());
         // Read whole below
-        let result = self.execute_source_statement(stmt, &ctx_with_ctes, None, plan, true)?;
+        let result =
+            self.execute_source_statement(stmt, &ctx_with_ctes, None, plan, CacheReadAhead::Whole)?;
         let columns = result.columns().to_vec();
         let rows = Self::materialize_result(result, ctx.deadline_of_call())?;
 
@@ -429,7 +431,13 @@ impl Executor {
         let branches = plan.map_or(&[][..], |plan| plan.branches(stmt));
         let anchor_ctx = ctx.with_cte_data(cte_registry.data());
         // Read whole below
-        let result = self.execute_source_statement(&anchor_stmt, &anchor_ctx, None, plan, true)?;
+        let result = self.execute_source_statement(
+            &anchor_stmt,
+            &anchor_ctx,
+            None,
+            plan,
+            CacheReadAhead::Whole,
+        )?;
         let anchor_columns = result.columns().to_vec();
 
         // Apply column aliases if provided (for recursive CTE column naming)
@@ -558,7 +566,7 @@ impl Executor {
         ctx: &ExecutionContext,
         cte_registry: &mut CteRegistry,
         plan: Option<&NestedPlan>,
-        read_ahead: bool,
+        read_ahead: CacheReadAhead,
     ) -> Result<Box<dyn QueryResult>> {
         // Create a context with CTE data so subqueries can access CTEs
         let ctx_with_ctes = ctx.with_cte_data(cte_registry.data());

@@ -77,10 +77,12 @@ SELECT * FROM products WHERE price > 100;
 | Setting | Default | Description |
 |---------|---------|-------------|
 | Entries per table | 64 | Maximum cached queries per table |
-| Rows per entry | 10,000 | A read the cache may keep reads its answer ahead up to 10,001 rows: an answer within 10,000 rows is kept, whatever the table's size; a longer one is returned as it is read and not kept, and an error past its first 10,001 rows comes while its rows are read, not from the query call. A query's own answer is read ahead even when the application reads only its first rows; a subquery, view, derived table or join side the query may stop reading early is not read ahead, so it is kept only when the query reads it whole, and an entry already kept still answers it |
+| Rows per entry | 10,000 | A read the cache may keep reads its answer ahead up to 10,001 rows: an answer within 10,000 rows is kept, whatever the table's size; a longer one is returned as it is read and not kept, and an error past its first 10,001 rows comes while its rows are read, not from the query call. A query's own answer is read ahead even when the application reads only its first rows. A subquery, view, derived table or join side the query may stop reading early normally does not read ahead, but can use an existing entry. |
 | Rows in all | 1,000,000 | Past it, the least recently used entries of any table go, the one written to included |
 | TTL | 5 minutes | Time-to-live for cached results |
 | Eviction | LRU | Least-recently-used eviction policy |
+
+One exception is a derived table on the probe side of an equality hash join when the outer query has a `LIMIT` of 1 to 100 and its `OFFSET` is zero or omitted. A plain `SELECT *` from one table can read ahead on a miss if its `WHERE` cannot fail on any row and the table's estimated row count is at most 10,000. This limits the extra work on a miss; the entry still depends on the actual answer size. The extra rows are read before the first joined row is returned and count toward the statement timeout.
 
 ## When Semantic Caching Helps
 

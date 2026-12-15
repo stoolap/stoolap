@@ -13428,7 +13428,7 @@ impl Executor {
             ctx,
             Some(&run.classification),
             Some(&run.compiled),
-            true,
+            super::query::CacheReadAhead::Whole,
         )?;
         let columns = result.columns().to_vec();
         Ok((
