@@ -1238,7 +1238,8 @@ impl Executor {
                 }
                 let compiled = compiled.or(tree_plan.as_deref());
                 // The statement's caller reads its answer
-                self.execute_select_with_plan(stmt, ctx, plan_classification, compiled, true)
+                let read_ahead = query::CacheReadAhead::Statement;
+                self.execute_select_with_plan(stmt, ctx, plan_classification, compiled, read_ahead)
             }
 
             // Transaction control

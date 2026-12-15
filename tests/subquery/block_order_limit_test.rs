@@ -17,7 +17,9 @@
 use std::sync::{Mutex, MutexGuard};
 
 use stoolap::test_failpoints::{prepared_exists_counts, prepared_scalar_runs, random_draws};
-use stoolap::{Database, Params};
+use stoolap::{Database, Params, Value};
+
+use super::limit_subquery_volatile_test::both;
 
 // The counters are process-wide
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -70,6 +72,182 @@ fn prepared_line(db: &Database, sql: &str) -> String {
 
 fn scalar(block: &str) -> String {
     format!("SELECT id, ({block}) FROM t ORDER BY id")
+}
+
+#[test]
+fn a_correlated_member_block_keeps_the_same_where_read_for_equal_offsets() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let file = format!(
+        "file://{}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    );
+    for dsn in ["memory://correlated_member_equal_offsets", &file] {
+        let db = Database::open(dsn).unwrap();
+        for sql in [
+            "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE i (id INTEGER PRIMARY KEY, note TEXT)",
+            "INSERT INTO o VALUES (2)",
+            "INSERT INTO i VALUES (1, '2'), (2, '2'), (3, 'bad')",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        if dsn == file {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        for bad in [true, false] {
+            if !bad {
+                db.execute("UPDATE i SET note = '0' WHERE id = 3", ())
+                    .unwrap();
+                if dsn == file {
+                    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+                }
+            }
+            for test in ["IN", "= ANY", "<= ALL"] {
+                for offset in [1, 0] {
+                    for (count, params) in [
+                        (offset.to_string(), vec![]),
+                        ("$1".to_string(), vec![Value::Integer(offset)]),
+                        ("$1 + 0".to_string(), vec![Value::Integer(offset)]),
+                    ] {
+                        // A computed OFFSET of 0 runs the block as a
+                        // statement, which flows and stops at its member
+                        if bad && offset == 0 && count == "$1 + 0" {
+                            continue;
+                        }
+                        let sql = format!(
+                            "SELECT o.id {test} (SELECT i.id FROM i \
+                             WHERE CAST(i.note AS INTEGER) = o.id OFFSET {count}) FROM o"
+                        );
+                        let result: stoolap::core::Result<Vec<bool>> = db
+                            .query(&sql, params)
+                            .and_then(|rows| rows.map(|row| row?.get::<bool>(0)).collect());
+                        if bad {
+                            assert_eq!(
+                                result.expect_err(&sql).to_string(),
+                                "type error: cannot cast TEXT 'bad' to INTEGER",
+                                "{sql}, offset {offset}"
+                            );
+                        } else {
+                            assert_eq!(result.unwrap(), [test != "<= ALL" || offset == 1], "{sql}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The one column of each row `sql` gives, or the error it raises
+fn answer(db: &Database, sql: &str, params: Vec<Value>) -> Result<Vec<Option<bool>>, String> {
+    db.query(sql, params)
+        .and_then(|rows| rows.map(|row| row?.get::<Option<bool>>(0)).collect())
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn equal_count_spellings_compute_members_as_the_test_takes_them() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE i (id INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO o VALUES (1)",
+        "INSERT INTO i VALUES (1, '1'), (2, 'bad')",
+    ];
+    for db in both("member_count_spellings", &setup, &dir) {
+        for (test, want) in [("IN", true), ("= ANY", true), ("<> ALL", false)] {
+            for (count, params) in [
+                ("OFFSET 0", vec![]),
+                ("OFFSET 1 - 1", vec![]),
+                ("OFFSET $1", vec![Value::Integer(0)]),
+                ("OFFSET $1 + 0", vec![Value::Integer(0)]),
+                ("LIMIT $1", vec![Value::Integer(5)]),
+            ] {
+                let sql = format!(
+                    "SELECT o.id {test} (SELECT CAST(i.note AS INTEGER) FROM i \
+                     WHERE i.id + 0 >= o.id {count}) FROM o"
+                );
+                assert_eq!(answer(&db, &sql, params), Ok(vec![Some(want)]), "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_member_block_run_as_a_statement_collects_past_a_positive_offset() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE i (id INTEGER PRIMARY KEY, note TEXT)",
+        "INSERT INTO o VALUES (2)",
+        "INSERT INTO i VALUES (1, '2'), (2, '2'), (3, 'bad')",
+    ];
+    let cast = Err("type error: cannot cast TEXT 'bad' to INTEGER".to_string());
+    for db in both("member_statement_offset", &setup, &dir) {
+        let block = |head: &str, count: &str| {
+            format!(
+                "SELECT o.id IN (SELECT {head} FROM i \
+                 WHERE CAST(i.note AS INTEGER) = o.id {count}) FROM o"
+            )
+        };
+        // A count holding a subquery reads the WHERE of every candidate,
+        // as the parameter's spelling does
+        let sql = block("i.id", "OFFSET (SELECT 1)");
+        assert_eq!(answer(&db, &sql, vec![]), cast, "{sql}");
+        let sql = block("i.id", "OFFSET $1");
+        assert_eq!(answer(&db, &sql, vec![Value::Integer(1)]), cast, "{sql}");
+        // With no row to skip it flows, and the deciding member ends it
+        let sql = block("i.id", "OFFSET (SELECT 0)");
+        assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
+        // A DISTINCT block, an EXISTS and a derived table read as before an
+        // OFFSET flowed
+        let sql = block("DISTINCT i.id", "OFFSET 1");
+        assert_eq!(answer(&db, &sql, vec![]), cast, "{sql}");
+        let sql = "SELECT EXISTS (SELECT i.id FROM i \
+                   WHERE CAST(i.note AS INTEGER) = o.id OFFSET (SELECT 1)) FROM o";
+        assert_eq!(answer(&db, sql, vec![]), cast, "{sql}");
+        for (count, want) in [
+            ("OFFSET 1", cast.clone()),
+            ("OFFSET 0", Ok(vec![Some(true)])),
+        ] {
+            let sql = format!(
+                "SELECT o.id IN (SELECT d.id FROM (SELECT i.id, i.note, o.id AS w FROM i) d \
+                 WHERE CAST(d.note AS INTEGER) = d.w {count}) FROM o"
+            );
+            assert_eq!(answer(&db, &sql, vec![]), want, "{sql}");
+        }
+        // A derived table holding the OFFSET reads every candidate's WHERE
+        // before handing a row to the test
+        let sql = "SELECT o.id IN (SELECT d.id FROM (SELECT i.id FROM i \
+                   WHERE CAST(i.note AS INTEGER) = o.id OFFSET 1) d) FROM o";
+        assert_eq!(answer(&db, sql, vec![]), cast, "{sql}");
+    }
+}
+
+#[test]
+fn an_unconditional_member_set_does_not_stop_streaming() {
+    let _guard = serial();
+    let db = Database::open("memory://unconditional_member_can_stream").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1, '1'), (2, '1'), (3, 'bad')",
+        "INSERT INTO u VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    for predicate in [
+        "CAST(note AS INTEGER) IN (SELECT id FROM u)",
+        "CAST(note AS INTEGER) IN (SELECT id FROM u) AND id > 0",
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {predicate}");
+        let mut rows = db.query(&sql, ()).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap().get::<i64>(0).unwrap(), 1);
+        assert_eq!(rows.next().unwrap().unwrap().get::<i64>(0).unwrap(), 2);
+        assert!(rows.next().unwrap().is_err(), "{sql}");
+    }
 }
 
 #[test]
@@ -475,10 +653,50 @@ fn an_exists_reads_no_row_past_the_first_its_offset_leaves() {
 }
 
 #[test]
+fn a_computed_count_runs_its_block_as_a_statement() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+        "INSERT INTO u VALUES (1), (2)",
+    ];
+    let series = "generate_series(1, 10000001)";
+    for db in both("computed_count_statement", &setup, &dir) {
+        // The table function keeps the bound of its LIMIT
+        let sql = format!("SELECT EXISTS (SELECT value FROM {series} ORDER BY value LIMIT 1 + 0)");
+        assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
+        let sql = format!(
+            "SELECT (SELECT value FROM {series} WHERE value = t.id LIMIT 1 + 0) FROM t ORDER BY id"
+        );
+        assert_eq!(column(&db, &sql, 0, ()), [Some(1), Some(2)], "{sql}");
+        // An EXISTS still binds the SELECT list it does not compute
+        let sql = "SELECT id FROM t WHERE EXISTS (SELECT u.missing FROM u LIMIT 1 + 0)";
+        let message = error(&db, sql);
+        assert!(message.contains("missing"), "{sql}: {message}");
+        // No row asked for, so no WHERE runs
+        let sql = "SELECT (SELECT id FROM u WHERE id = CAST('bad' AS INTEGER) LIMIT $1 + 0)";
+        assert_eq!(column(&db, sql, 0, (0,)), [None], "{sql}");
+    }
+}
+
+#[test]
 fn a_table_function_block_generates_the_rows_its_limit_keeps() {
     let _guard = serial();
     let db = setup("block_order_function");
     let series = "generate_series(1, 10000001)";
+    // A computed count, a volatile one too, keeps the rows generated bound
+    let counts = [
+        "LIMIT 1 OFFSET 2",
+        "LIMIT 1 OFFSET 2 + 0",
+        "LIMIT 1 + 0 OFFSET 2",
+        "LIMIT 1 OFFSET CAST(RANDOM() * 0 AS INTEGER) + 2",
+    ];
+    for counts in counts {
+        let sql = scalar(&format!("SELECT value FROM {series} {counts}"));
+        assert_eq!(column(&db, &sql, 1, ()), [Some(3); 4], "{sql}");
+    }
     for (sql, want) in [
         (
             scalar(&format!("SELECT value FROM {series} LIMIT 1 OFFSET 2")),

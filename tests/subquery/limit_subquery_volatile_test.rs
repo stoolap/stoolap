@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A LIMIT and an OFFSET spelled alike keep their own counts, also in a
-//! statement the executor rebuilds after reading them. The only test of
-//! this binary: it registers a function process-wide
+//! Evaluation order around LIMIT, OFFSET and subqueries.
 
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, MutexGuard, Once};
 
 use stoolap::core::{Result, Value};
 use stoolap::functions::scalar::SleepFunction;
@@ -24,6 +23,15 @@ use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
 use stoolap::Database;
 
 static CALLS: AtomicI64 = AtomicI64::new(0);
+static SERIAL: Mutex<()> = Mutex::new(());
+static REGISTER: Once = Once::new();
+
+fn counter() -> MutexGuard<'static, ()> {
+    let guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    REGISTER.call_once(|| global_registry().register_scalar::<NextCount>().unwrap());
+    CALLS.store(0, Ordering::Relaxed);
+    guard
+}
 
 #[derive(Default)]
 struct NextCount;
@@ -51,7 +59,7 @@ impl ScalarFunction for NextCount {
 
 #[test]
 fn a_limit_and_an_offset_spelled_alike_keep_their_own_counts() {
-    global_registry().register_scalar::<NextCount>().unwrap();
+    let _guard = counter();
     let db = Database::open("memory://limit_subquery_volatile").unwrap();
     db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
         .unwrap();
@@ -68,4 +76,270 @@ fn a_limit_and_an_offset_spelled_alike_keep_their_own_counts() {
         .collect();
     assert_eq!(CALLS.load(Ordering::Relaxed), 2, "each count read once");
     assert_eq!(ids, [3], "LIMIT 1 OFFSET 2");
+}
+
+fn short_circuit(dsn: &str, sealed: bool, offset: &str, want: &[i64]) {
+    let _guard = counter();
+    let db = Database::open(dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+        "INSERT INTO u VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    if sealed {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    let member = "id IN (SELECT NEXT_COUNT() + 1000 FROM u)";
+    for predicate in [
+        format!("NEXT_COUNT() <= 2 OR {member}"),
+        format!("NOT (NEXT_COUNT() > 2 AND {member})"),
+        format!("CASE WHEN NEXT_COUNT() <= 2 THEN TRUE ELSE {member} END"),
+        format!("COALESCE(NEXT_COUNT() <= 2, {member})"),
+    ] {
+        CALLS.store(0, Ordering::Relaxed);
+        let sql = format!("SELECT id FROM t WHERE {predicate}{offset}");
+        let ids: Vec<i64> = db
+            .query(&sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert_eq!(ids, want, "{sql}");
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2, "{sql}");
+    }
+}
+
+#[test]
+fn a_short_circuited_member_subquery_does_not_run_with_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let sealed = format!(
+        "file://{}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    );
+    short_circuit(
+        "memory://member_short_circuit_offset",
+        false,
+        " OFFSET 1",
+        &[2],
+    );
+    short_circuit(&sealed, true, " OFFSET 1", &[2]);
+}
+
+#[test]
+fn distinct_limit_stops_before_an_unused_where_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let sealed = format!("file://{}?sync_mode=none", dir.path().display());
+    for (dsn, checkpoint) in [
+        ("memory://distinct_limit_unused_error", false),
+        (&sealed, true),
+    ] {
+        let db = Database::open(dsn).unwrap();
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+            "INSERT INTO t VALUES (1, '1'), (2, '1'), (3, 'bad')",
+            "INSERT INTO u VALUES (1)",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        if checkpoint {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        let ids: Vec<i64> = db
+            .query(
+                "SELECT DISTINCT id FROM t WHERE CAST(note AS INTEGER) = 1 \
+                 OR id IN (SELECT id FROM u) LIMIT 1 OFFSET 1",
+                (),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert_eq!(ids, [2], "{dsn}");
+    }
+}
+
+#[test]
+fn offset_preserves_the_first_operand_before_the_quantified_set() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let sealed = format!("file://{}?sync_mode=none", dir.path().display());
+    for (dsn, checkpoint) in [
+        ("memory://offset_members_operand_first", false),
+        (&sealed, true),
+    ] {
+        let db = Database::open(dsn).unwrap();
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+            "INSERT INTO t VALUES (1), (2)",
+            "INSERT INTO u VALUES (1)",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        if checkpoint {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        CALLS.store(0, Ordering::Relaxed);
+        let ids: Vec<i64> = db
+            .query(
+                "SELECT id FROM t WHERE NEXT_COUNT() > ALL (SELECT NEXT_COUNT() FROM u) OFFSET 1",
+                (),
+            )
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert!(ids.is_empty(), "{dsn}: {ids:?}");
+        assert_eq!(CALLS.load(Ordering::Relaxed), 3, "{dsn}");
+    }
+}
+
+/// A memory database and one in a sealed file, each opened over `setup`
+pub(crate) fn both(name: &str, setup: &[&str], dir: &tempfile::TempDir) -> [Database; 2] {
+    let file = format!(
+        "file://{}/{name}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    );
+    [format!("memory://{name}"), file].map(|dsn| {
+        let db = Database::open(&dsn).unwrap();
+        for sql in setup {
+            db.execute(sql, ()).unwrap();
+        }
+        if dsn.starts_with("file") {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        db
+    })
+}
+
+/// The first column of each row `sql` gives, or its error, with the calls
+/// of the counter it made from zero
+fn counted(db: &Database, sql: &str, params: Vec<Value>) -> (Result<Vec<Option<i64>>>, i64) {
+    CALLS.store(0, Ordering::Relaxed);
+    let rows = db
+        .query(sql, params)
+        .and_then(|rows| rows.map(|row| row?.get::<Option<i64>>(0)).collect());
+    (rows, CALLS.load(Ordering::Relaxed))
+}
+
+#[test]
+fn a_scalar_block_raises_its_row_error_for_every_offset_spelling() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+    ];
+    for db in both("scalar_offset_spellings", &setup, &dir) {
+        // The cut reads three candidates' WHERE, then the first kept row's
+        // projection; a computed count runs the block as a statement, whose
+        // calls interleave
+        for (count, params, want) in [
+            ("$1", vec![Value::Integer(1)], 4),
+            ("$1 + 0", vec![Value::Integer(1)], 5),
+            ("0 + 1", vec![], 5),
+        ] {
+            let sql = format!(
+                "SELECT (SELECT NEXT_COUNT() FROM t WHERE NEXT_COUNT() + id <= 6 OFFSET {count})"
+            );
+            let (rows, calls) = counted(&db, &sql, params);
+            let error = rows.expect_err(&sql).to_string();
+            assert!(error.contains("more than one row"), "{sql}: {error}");
+            assert_eq!(calls, want, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_volatile_count_is_read_once_before_any_where() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1)",
+        "INSERT INTO u VALUES (1), (2), (3)",
+    ];
+    for db in both("volatile_count", &setup, &dir) {
+        // The count takes the first call, so the first row's WHERE sees 2
+        for sql in [
+            "SELECT (SELECT u.id FROM u WHERE NEXT_COUNT() >= 2 LIMIT 1 OFFSET NEXT_COUNT() - 1)",
+            "SELECT (SELECT u.id FROM u WHERE u.id >= o.id AND NEXT_COUNT() >= 2 \
+             LIMIT 1 OFFSET NEXT_COUNT() - 1) FROM o",
+        ] {
+            let (rows, calls) = counted(&db, sql, vec![]);
+            assert_eq!((rows.unwrap(), calls), (vec![Some(1)], 2), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_member_block_computes_volatile_members_as_the_test_takes_them() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+        "INSERT INTO u VALUES (1), (2), (3)",
+    ];
+    for db in both("volatile_members", &setup, &dir) {
+        let sql = "SELECT id FROM t WHERE id IN \
+                   (SELECT NEXT_COUNT() FROM u WHERE u.id >= t.id OFFSET $1)";
+        let (rows, calls) = counted(&db, sql, vec![Value::Integer(1)]);
+        // Each member is computed as the test takes it: 1 for t = 1, 2 for t = 2
+        assert_eq!((rows.unwrap(), calls), (vec![Some(1), Some(2)], 2));
+    }
+}
+
+#[test]
+fn a_computed_offset_two_levels_out_computes_members_as_the_test_takes_them() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1), (2)",
+        "INSERT INTO u VALUES (1), (2), (3)",
+        "INSERT INTO v VALUES (1)",
+    ];
+    for db in both("two_levels_computed_offset", &setup, &dir) {
+        let sql = "SELECT (SELECT o.id IN (SELECT NEXT_COUNT() FROM u \
+                   WHERE u.id + 0 >= o.id OFFSET 0 + 0) FROM v) FROM o ORDER BY o.id";
+        CALLS.store(0, Ordering::Relaxed);
+        let answers: Vec<Option<bool>> = db
+            .query(sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        // The first member settles each row: 1 for o = 1, 2 for o = 2
+        assert_eq!(
+            (answers, CALLS.load(Ordering::Relaxed)),
+            (vec![Some(true), Some(true)], 2),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn an_offset_read_drawing_per_call_reads_every_where_before_its_items() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+    ];
+    for db in both("offset_draws_per_call", &setup, &dir) {
+        // The WHERE draws 1, 2, 3 and passes every row; the two kept rows'
+        // items draw 4 and 5
+        let sql = "SELECT NEXT_COUNT() FROM t WHERE NEXT_COUNT() + id <= 6 OFFSET 1";
+        let (rows, calls) = counted(&db, sql, vec![]);
+        assert_eq!((rows.unwrap(), calls), (vec![Some(4), Some(5)], 5), "{sql}");
+        let sql = "SELECT NEXT_COUNT() FROM \
+                   (SELECT id FROM t WHERE NEXT_COUNT() + id <= 6) d OFFSET 1";
+        let (rows, calls) = counted(&db, sql, vec![]);
+        assert_eq!((rows.unwrap(), calls), (vec![Some(4), Some(5)], 5), "{sql}");
+    }
 }

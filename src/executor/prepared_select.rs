@@ -78,8 +78,8 @@ use super::query::{
 use super::query_cache::{CompiledExecution, NestedPlan, PlanValidity};
 use super::query_classification::{get_classification, QueryClassification};
 use super::result::{
-    AliasedResult, DistinctResult, DistinctRows, ExecutorResult, FilteredResult, ProjectionResult,
-    ScannerResult,
+    AliasedResult, DistinctResult, DistinctRows, ExecutorResult, FilteredResult, LimitedResult,
+    ProjectionResult, ScannerResult,
 };
 use super::utils::{
     bare_name, build_column_index_map, combine_predicates_with_and, expr_names_rowid,
@@ -4989,6 +4989,18 @@ struct PreparedSubquery {
     /// which choose between group items holding one column
     hole_written: Vec<(usize, Expression)>,
     runs: BlockRuns,
+}
+
+/// What reads a block's cut rows, which decides how many it needs
+#[derive(Clone, Copy)]
+enum CutReader {
+    /// Needs the first row alone
+    Exists,
+    /// A second row fails it, so a cut with neither LIMIT nor order stops
+    /// there, as the block without an OFFSET does
+    Scalar,
+    /// Needs every row
+    Members,
 }
 
 /// A block's LIMIT and OFFSET over the rows its WHERE passes, in the order
@@ -14610,7 +14622,7 @@ impl Executor {
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
         limit: Option<usize>,
-        offset: usize,
+        (offset, read_whole): (usize, bool),
     ) -> Result<PreparedOutput> {
         let inner_ctx = ctx.with_incremented_query_depth();
         // Without a WHERE or an ORDER BY the first rows are the answer,
@@ -14946,9 +14958,21 @@ impl Executor {
         // the call's deadline; a run whose failed slot only the runner raises
         // is collected
         let projection = &prepared.projection;
-        // A DISTINCT over such an output flows too, each row checked as it passes
+        // A DISTINCT over such an output flows too, each row checked as it
+        // passes. An OFFSET without a LIMIT skips the rows the WHERE passes
+        // before any item is computed for them, so a later row's error comes
+        // when that row is read, and one among the skipped rows at the first
+        // next. Only a statement its caller reads whole does so, and none
+        // with an item drawing a new value per call, which the WHERE of a
+        // later row would otherwise draw before it
         let flowing = runner.failed_slots.is_none()
-            && (distinct.is_some() || stmt.order_by.is_empty() && limit.is_none() && offset == 0);
+            && (distinct.is_some()
+                || stmt.order_by.is_empty()
+                    && limit.is_none()
+                    && (offset == 0
+                        || read_whole
+                            && !runner.needs_member_set(&prepared.where_.whole.program)
+                            && !stmt.columns.iter().any(|c| volatile(c, global_registry()))));
         // Computed items that ask no block flow through the shared projection
         let items = (flowing && !projection.whole_row && projection.columns.is_none())
             .then(|| prepared.output_items())
@@ -15038,6 +15062,9 @@ impl Executor {
                     }
                     rows = Box::new(FilteredResult::from_filter(rows, filter));
                 }
+                if offset > 0 {
+                    rows = Box::new(LimitedResult::with_offset(rows, offset));
+                }
                 if let Some(columns) = projection
                     .columns
                     .as_ref()
@@ -15061,7 +15088,7 @@ impl Executor {
                 return Ok((
                     rows,
                     CompactArc::clone(&output_columns),
-                    false,
+                    offset > 0,
                     prepared.visible,
                     prepared.layout.clone(),
                     distinct_flows,
@@ -17379,7 +17406,9 @@ impl<'a> PreparedRunner<'a> {
         crate::test_failpoints::prepared_exists_probed();
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
-            return Ok(!self.cut_rows(index, order, None, true)?.is_empty());
+            return Ok(!self
+                .cut_rows(index, order, None, CutReader::Exists)?
+                .is_empty());
         }
         let mut vm = self.blocks[index].vm.borrow_mut();
         let params = self.blocks[index].buffer.borrow();
@@ -18166,7 +18195,7 @@ impl PreparedRunner<'_> {
         site: &HoleSet,
     ) -> Result<Value> {
         self.fill(index, &mut self.blocks[index].vm.borrow_mut(), caller, site)?;
-        let rows = self.cut_rows(index, order, Some(projection), false)?;
+        let rows = self.cut_rows(index, order, Some(projection), CutReader::Scalar)?;
         let mut vm = self.blocks[index].vm.borrow_mut();
         let params = self.blocks[index].buffer.borrow();
         let mut value = None;
@@ -18183,14 +18212,14 @@ impl PreparedRunner<'_> {
     /// The rows block `index` answers from for the buffer filled, with
     /// their key values: those its WHERE passes in its ORDER BY, a tie in
     /// the order read, the first of each DISTINCT ON key, past its OFFSET
-    /// and up to its LIMIT, or the first of them for an `exists`. A
-    /// candidate's error is the block's
+    /// and up to its LIMIT, or as few as its reader needs. A candidate's error
+    /// is the block's
     fn cut_rows(
         &self,
         index: usize,
         order: &BlockOrder,
         item: Option<&SharedProgram>,
-        exists: bool,
+        reader: CutReader,
     ) -> Result<Vec<(SmallVec<[Value; 2]>, Row)>> {
         self.ctx.charge(DeadlineSite::Block, 1)?;
         let sq = &self.prepared.subqueries[index];
@@ -18214,8 +18243,11 @@ impl PreparedRunner<'_> {
         if keep == 0 {
             return Ok(Vec::new());
         }
-        if exists {
-            keep = keep.min(offset.saturating_add(1));
+        let unordered = limit.is_none() && order.keys.is_empty() && order.distinct.is_empty();
+        match reader {
+            CutReader::Exists => keep = keep.min(offset.saturating_add(1)),
+            CutReader::Scalar if unordered => keep = keep.min(offset.saturating_add(2)),
+            CutReader::Scalar | CutReader::Members => {}
         }
         let pushed = slots_failed.is_empty() && self.bind_pushdown(index, &params);
         let decided = pushed && sq.pushed_whole;
@@ -18717,11 +18749,13 @@ impl PreparedRunner<'_> {
     /// when it asks another block, a read fails or a candidate failed,
     /// whose error stays with the row that needs it
     pub(crate) fn bound_program(&self, program: &SharedProgram) -> Option<SharedProgram> {
-        let unknown_value = program.ops().iter().any(|op| {
+        if !program.has_subqueries() {
+            return Some(self.bound_now(program, false));
+        }
+        if program.ops().iter().any(|op| {
             matches!(op, Op::ExecScalarSubquery(_) | Op::ExecExists(_))
                 && self.known_op(op).is_none()
-        });
-        if unknown_value {
+        }) {
             return None;
         }
         for op in program.ops() {
@@ -18731,6 +18765,14 @@ impl PreparedRunner<'_> {
         }
         let bound = self.bound_now(program, program.ops().iter().any(|op| self.asks_block(op)));
         (!bound.has_subqueries()).then_some(bound)
+    }
+
+    /// Whether binding would need a set the row evaluator has not read yet.
+    fn needs_member_set(&self, program: &SharedProgram) -> bool {
+        program.has_subqueries()
+            && program.ops().iter().any(|op| {
+                matches!(op, Op::ExecInSubquery(_) | Op::ExecQuantified(..)) && !self.knows(op)
+            })
     }
 
     /// `program` bound as [`Self::bound_program`] binds it, once the values
@@ -19029,7 +19071,8 @@ impl PreparedRunner<'_> {
         }
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
-            let rows = self.cut_rows(index, order, Some(&members.projection), false)?;
+            let rows =
+                self.cut_rows(index, order, Some(&members.projection), CutReader::Members)?;
             let mut vm = self.blocks[index].vm.borrow_mut();
             let params = self.blocks[index].buffer.borrow();
             let mut fold = MemberFold::new(members.test);
@@ -19151,7 +19194,8 @@ impl PreparedRunner<'_> {
         }
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
-            let rows = self.cut_rows(index, order, Some(&members.projection), false)?;
+            let rows =
+                self.cut_rows(index, order, Some(&members.projection), CutReader::Members)?;
             let mut vm = self.blocks[index].vm.borrow_mut();
             let params = self.blocks[index].buffer.borrow();
             let (mut values, mut failed) = (Vec::with_capacity(rows.len() * members.width()), None);
@@ -19501,7 +19545,7 @@ impl PreparedRunner<'_> {
             &ctx,
             Some(&block.run.classification),
             Some(&block.run.compiled),
-            read_ahead,
+            super::query::CacheReadAhead::for_consumer(read_ahead),
         )
     }
 
@@ -19516,7 +19560,7 @@ impl PreparedRunner<'_> {
             &self.ctx,
             Some(&run.classification),
             Some(&run.compiled),
-            true,
+            super::query::CacheReadAhead::Whole,
         )?;
         let mut values = Vec::new();
         while result.next() {

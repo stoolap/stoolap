@@ -1933,6 +1933,11 @@ impl Scanner for VolumeScanner {
         self.has_current = false;
         // The side walk's reader and reservation go with the scanner's use
         self.side = None;
+        // The scan ends, and the statement's view goes with it: the result
+        // over the scanner may live on after its close
+        self.matching_indices = None;
+        self.current_idx = self.end_idx;
+        self.view = None;
         Ok(())
     }
 
@@ -1967,6 +1972,8 @@ pub struct MergingScanner {
     sources: Vec<Box<dyn Scanner>>,
     /// Index of the current active source
     current_source: usize,
+    /// The error the scan stopped on, kept when a close lets go of the sources
+    error: Option<Error>,
 }
 
 impl MergingScanner {
@@ -1978,6 +1985,7 @@ impl MergingScanner {
         Self {
             sources,
             current_source: 0,
+            error: None,
         }
     }
 }
@@ -2014,18 +2022,28 @@ impl Scanner for MergingScanner {
     }
 
     fn err(&self) -> Option<&Error> {
-        if self.current_source < self.sources.len() {
-            self.sources[self.current_source].err()
-        } else {
-            None
+        match self.sources.get(self.current_source) {
+            Some(source) => source.err(),
+            None => self.error.as_ref(),
         }
     }
 
     fn close(&mut self) -> Result<()> {
-        for source in &mut self.sources {
-            source.close()?;
+        if self.error.is_none() {
+            self.error = self.err().cloned();
         }
-        Ok(())
+        let mut closed = Ok(());
+        for source in &mut self.sources {
+            let result = source.close();
+            if closed.is_ok() {
+                closed = result;
+            }
+        }
+        // The sources go with the close, and with them the volumes and the
+        // statement's view they hold: the result over the scanner may live on
+        self.sources.clear();
+        self.current_source = 0;
+        closed
     }
 
     fn take_row(&mut self) -> Row {
@@ -2267,6 +2285,97 @@ mod tests {
         }
         assert_eq!(ids, vec![1, 2, 4, 5]); // rows 0,1 from first, rows 3,4 from second
         assert!(merger.err().is_none());
+    }
+
+    #[test]
+    fn a_closed_scanner_gives_no_more_rows_and_lets_go_of_its_volume() {
+        let vol = make_test_volume();
+        let mut scanner = VolumeScanner::new(Arc::clone(&vol), vec![0], None).unwrap();
+        assert!(scanner.next());
+        scanner.close().unwrap();
+        assert!(!scanner.next(), "a volume scan gave a row after close");
+
+        let mut merger = MergingScanner::new(vec![
+            Box::new(VolumeScanner::new(Arc::clone(&vol), vec![0], None).unwrap()),
+            Box::new(VolumeScanner::new(Arc::clone(&vol), vec![0], None).unwrap()),
+        ]);
+        assert!(merger.next());
+        merger.close().unwrap();
+        assert!(!merger.next(), "a merging scan gave a row after close");
+        assert_eq!(
+            Arc::strong_count(&vol),
+            2,
+            "the closed merging scan still holds its volumes"
+        );
+        drop(scanner);
+    }
+
+    /// A source whose scan fails at once when `fails`, and whose close
+    /// fails when `close_fails`; `closed` records its close
+    struct Failing {
+        fails: Option<Error>,
+        close_fails: bool,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+        row: Row,
+    }
+
+    impl Scanner for Failing {
+        fn next(&mut self) -> bool {
+            false
+        }
+        fn row(&self) -> &Row {
+            &self.row
+        }
+        fn err(&self) -> Option<&Error> {
+            self.fails.as_ref()
+        }
+        fn close(&mut self) -> Result<()> {
+            self.closed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            match self.close_fails {
+                true => Err(Error::internal("close failed")),
+                false => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_merging_scan_keeps_the_error_its_scan_stopped_on() {
+        let closed = [(); 2].map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let mut merger = MergingScanner::new(vec![
+            Box::new(Failing {
+                fails: Some(Error::internal("scan failed")),
+                close_fails: true,
+                closed: Arc::clone(&closed[0]),
+                row: Row::new(),
+            }),
+            Box::new(Failing {
+                fails: None,
+                close_fails: false,
+                closed: Arc::clone(&closed[1]),
+                row: Row::new(),
+            }),
+        ]);
+        let scan_error = |merger: &MergingScanner| merger.err().map(|e| e.to_string());
+        assert!(!merger.next());
+        let stopped_on = scan_error(&merger);
+        assert!(stopped_on
+            .as_deref()
+            .is_some_and(|e| e.contains("scan failed")));
+
+        let close = merger.close().expect_err("the first source's close fails");
+        assert!(close.to_string().contains("close failed"), "{close}");
+        assert!(
+            closed
+                .iter()
+                .all(|c| c.load(std::sync::atomic::Ordering::Relaxed)),
+            "a source was dropped without its close"
+        );
+        assert_eq!(scan_error(&merger), stopped_on, "the close lost the error");
+
+        merger.close().unwrap();
+        assert_eq!(scan_error(&merger), stopped_on, "a second close lost it");
+        assert!(!merger.next());
     }
 
     #[test]
