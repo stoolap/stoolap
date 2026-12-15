@@ -60,6 +60,138 @@ fn hits(db: &Database) -> u64 {
     db.semantic_cache_stats().unwrap().hits
 }
 
+const DATE_AT_MIDNIGHT: &str = "DATE '2024-01-01' = TIMESTAMP '2024-01-01 00:00:00'";
+
+#[test]
+fn a_constant_comparison_does_not_change_a_limited_join_probe_cache_key() {
+    for file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = table("constant_comparison_join_probe", file, ENTRY_ROWS, &dir);
+        let sql = format!(
+            "WITH probe AS (SELECT * FROM t WHERE v < 2 OR {DATE_AT_MIDNIGHT}), \
+                  build AS (SELECT * FROM t WHERE v < 2) \
+             SELECT p.id FROM probe p INNER JOIN build b ON p.id = b.id LIMIT 2"
+        );
+        let before = db.semantic_cache_stats().unwrap();
+        let rows = ids(&db, &sql);
+        let after = db.semantic_cache_stats().unwrap();
+        assert_eq!(
+            rows,
+            [1],
+            "file {file}, exact hits {}, misses {}",
+            after.exact_hits - before.exact_hits,
+            after.misses - before.misses
+        );
+    }
+}
+
+#[test]
+fn a_constant_comparison_does_not_change_the_cache_key_between_statements() {
+    for file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = table("constant_comparison_two_statements", file, 3, &dir);
+        assert_eq!(
+            ids(
+                &db,
+                &format!("SELECT * FROM t WHERE v < 2 OR {DATE_AT_MIDNIGHT}")
+            ),
+            [1, 2, 3],
+            "file {file}"
+        );
+        let before = db.semantic_cache_stats().unwrap();
+        let rows = ids(&db, "SELECT * FROM t WHERE v < 2");
+        let after = db.semantic_cache_stats().unwrap();
+        assert_eq!(
+            rows,
+            [1],
+            "file {file}, exact hits {}, misses {}",
+            after.exact_hits - before.exact_hits,
+            after.misses - before.misses
+        );
+    }
+}
+
+#[test]
+fn a_small_safe_probe_of_a_limited_hash_join_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = table("small_safe_join_probe", false, ENTRY_ROWS, &dir);
+    db.execute("CREATE INDEX t_by_v ON t(v)", ()).unwrap();
+    let stmt = db
+        .prepare(
+            "WITH young AS (SELECT * FROM t WHERE v < 1500), \
+                  rich AS (SELECT * FROM t WHERE note > '0') \
+             SELECT y.id, r.id FROM young y INNER JOIN rich r ON y.id = r.id LIMIT 50",
+        )
+        .unwrap();
+    let read = || {
+        let rows = stmt.query(()).unwrap();
+        assert_eq!(
+            rows.map(|row| {
+                let row = row.unwrap();
+                let id = row.get::<i64>(0).unwrap();
+                assert_eq!(row.get::<i64>(1).unwrap(), id);
+                assert!((1..1500).contains(&id));
+                id
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+            50
+        );
+    };
+    read();
+    let before = db.semantic_cache_stats().unwrap();
+    read();
+    let after = db.semantic_cache_stats().unwrap();
+    assert_eq!(
+        (
+            after.exact_hits - before.exact_hits,
+            after.misses - before.misses
+        ),
+        (2, 0)
+    );
+}
+
+#[test]
+fn a_limited_hash_join_does_not_read_a_fallible_or_large_probe_ahead() {
+    for file in [false, true] {
+        for (rows, predicate) in [
+            (ENTRY_ROWS, "v < 1500 AND CAST(note AS INTEGER) >= 1"),
+            (ENTRY_ROWS + 1, "v < 1500"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = table("limited_hash_join_probe_guard", file, rows, &dir);
+            db.execute("UPDATE t SET note = 'bad' WHERE id = 1200", ())
+                .unwrap();
+            let sql = format!(
+                "WITH young AS (SELECT * FROM t WHERE {predicate}), \
+                      rich AS (SELECT * FROM t WHERE note > '0' AND v < 2000) \
+                 SELECT y.id FROM young y INNER JOIN rich r ON y.id = r.id LIMIT 50"
+            );
+            let stmt = db.prepare(&sql).unwrap();
+            let read = || {
+                let count = stmt
+                    .query(())
+                    .unwrap()
+                    .try_fold(0, |n, row| row.map(|_| n + 1))
+                    .unwrap();
+                assert_eq!(count, 50, "file {file}, {predicate}");
+            };
+            read();
+            let before = db.semantic_cache_stats().unwrap();
+            read();
+            let after = db.semantic_cache_stats().unwrap();
+            assert_eq!(
+                (
+                    after.exact_hits - before.exact_hits,
+                    after.misses - before.misses
+                ),
+                (1, 1),
+                "file {file}, {predicate}"
+            );
+        }
+    }
+}
+
 #[test]
 fn answers_within_the_entry_rows_are_kept_and_a_longer_one_comes_whole() {
     for file in [false, true] {
@@ -323,6 +455,66 @@ mod deadline {
         pass_deadline_checks_here, reset_key_read_paths, FailpointGuard,
     };
     use stoolap::Error;
+
+    #[test]
+    fn a_deadline_in_small_safe_join_probe_read_ahead_stops_the_call() {
+        let _guard = FailpointGuard::new();
+        for file in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = table("small_safe_join_probe_deadline", file, ENTRY_ROWS, &dir);
+            let rich = "SELECT * FROM t WHERE note = '1'";
+            assert_eq!(ids(&db, rich), vec![1]);
+            let sql = "WITH young AS (SELECT * FROM t WHERE v < 1500), \
+                            rich AS (SELECT * FROM t WHERE note = '1') \
+                       SELECT y.id FROM young y INNER JOIN rich r ON y.id = r.id LIMIT 1";
+            db.prepare(sql).unwrap();
+            pass_deadline_after_here(DeadlineSite::Result, 100);
+            let stopped = db.query_with_timeout(sql, (), 60_000);
+            keep_deadlines();
+            assert!(
+                matches!(stopped, Err(Error::QueryCancelled)),
+                "file {file}: {:?}",
+                stopped.err()
+            );
+        }
+    }
+
+    /// A limited join that takes no hash key from its ON stops at its first
+    /// joined row within a budget of result rows its probe's 1,499 would
+    /// pass; a join the plan reads whole does not
+    #[test]
+    fn a_limited_join_that_hashes_on_no_key_stops_without_reading_its_probe_ahead() {
+        let _guard = FailpointGuard::new();
+        for file in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = table("limited_join_no_key_probe", file, ENTRY_ROWS, &dir);
+            let rich = "SELECT * FROM t WHERE note = '1'";
+            assert_eq!(ids(&db, rich), vec![1]);
+            for (on, stops) in [
+                ("y.id = r.id OR y.v = r.v", true),
+                ("y.id + 0 = r.id + 0", true),
+                ("y.id <= r.id", false),
+            ] {
+                let sql = format!(
+                    "WITH young AS (SELECT * FROM t WHERE v < 1500), \
+                          rich AS (SELECT * FROM t WHERE note = '1') \
+                     SELECT y.id FROM young y INNER JOIN rich r ON {on} LIMIT 1"
+                );
+                db.prepare(&sql).unwrap();
+                pass_deadline_after_here(DeadlineSite::Result, 100);
+                let read = db.query_with_timeout(&sql, (), 60_000).and_then(|rows| {
+                    rows.map(|row| row.map(|_| ()))
+                        .collect::<Result<Vec<_>, _>>()
+                });
+                keep_deadlines();
+                match (read, stops) {
+                    (Ok(rows), true) => assert_eq!(rows.len(), 1, "file {file}, {on}"),
+                    (Err(Error::QueryCancelled), false) => {}
+                    (read, _) => panic!("file {file}, {on}: {read:?}"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_deadline_within_the_rows_read_ahead_comes_from_the_query_and_keeps_nothing() {

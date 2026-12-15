@@ -448,9 +448,24 @@ struct SideRead<'a> {
     bare: Option<&'a NestedPlan>,
     /// A side that is a join keeps both columns of a pair it merges
     apart: bool,
-    /// The join reads every row of the side before its first row, so the
-    /// side's answer may be read ahead for the semantic cache
-    whole: bool,
+    read_ahead: CacheReadAhead,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheReadAhead {
+    Off,
+    Whole,
+    SmallProbe,
+}
+
+impl CacheReadAhead {
+    pub(crate) fn for_consumer(whole: bool) -> Self {
+        if whole {
+            Self::Whole
+        } else {
+            Self::Off
+        }
+    }
 }
 
 /// A WHERE asked of joined rows, bound to what the statement's run holds
@@ -804,7 +819,7 @@ use super::utils::{
     flatten_and_predicates, flip_operator, for_each_qualified_star_column,
     get_table_alias_from_expr, index_join_residual, infix_to_operator, item_name,
     may_key_on_expressions, needed_columns, order_by_names_an_alias, qualified, qualified_index,
-    shown_name, split_qualified, strip_table_qualifier, substitute_filter_column,
+    shown_name, split_qualified, strip_table_qualifier, substitute_filter_column, takes_join_key,
     visit_column_refs, where_without_aggregates,
 };
 use super::volatility::{expression_volatility, statement_constant};
@@ -1951,6 +1966,7 @@ impl Executor {
         compiled: Option<&NestedPlan>,
         read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
+        let read_ahead = CacheReadAhead::for_consumer(read_ahead);
         let result =
             self.select_for_consumer(stmt, ctx, plan_classification, compiled, read_ahead)?;
         // A column read through a FROM entry shows as `entry.name`
@@ -1978,7 +1994,7 @@ impl Executor {
         ctx: &ExecutionContext,
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
-        read_ahead: bool,
+        read_ahead: CacheReadAhead,
     ) -> Result<Box<dyn QueryResult>> {
         let result =
             self.select_for_consumer(stmt, ctx, plan_classification, compiled, read_ahead)?;
@@ -2007,6 +2023,7 @@ impl Executor {
         read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
         let stmt = &source.subquery;
+        let read_ahead = CacheReadAhead::for_consumer(read_ahead);
         match source.keeps_names {
             true => self.select_for_consumer(stmt, ctx, None, compiled, read_ahead),
             false => self.execute_source_statement(stmt, ctx, None, compiled, read_ahead),
@@ -2015,17 +2032,15 @@ impl Executor {
 
     /// `execute_select_with_plan` with each column under its internal name,
     /// which its caller shows as a statement's output or a source's columns.
-    /// A miss reads the answer ahead for the semantic cache only when
-    /// `read_ahead`: the caller reads every row of it, so no row read ahead
-    /// is one it would not read. A consumer that may stop early can still
-    /// use a hit
+    /// A miss reads ahead for a whole reader or a qualifying small probe.
+    /// A reader that stops early can still use a hit.
     pub(crate) fn select_for_consumer(
         &self,
         stmt: &SelectStatement,
         ctx: &ExecutionContext,
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
-        read_ahead: bool,
+        read_ahead: CacheReadAhead,
     ) -> Result<Box<dyn QueryResult>> {
         ctx.check_deadline()?;
 
@@ -2135,7 +2150,7 @@ impl Executor {
         (reads_blocks, spelled): (bool, bool),
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
-        read_ahead: bool,
+        read_ahead: CacheReadAhead,
     ) -> Result<Box<dyn QueryResult>> {
         // The subquery is read once, before any path reads a row, with the
         // CTEs of the statement bound
@@ -2335,7 +2350,7 @@ impl Executor {
                 let predicate = simplified.as_ref().unwrap_or(where_expr);
                 let params = classification.where_has_parameters.then(|| ctx.params());
                 // Filtered at once where a miss below reads ahead
-                let whole = read_ahead;
+                let whole = read_ahead == CacheReadAhead::Whole;
                 self.semantic_source_answer(source, stmt, predicate, params, stamp, ctx, whole)?
             }
             _ => None,
@@ -2353,15 +2368,24 @@ impl Executor {
             // An answer kept for the cache is the WHERE's whole one, read
             // ahead up to the rows an entry keeps; the caller then skips the
             // OFFSET's rows
-            let semantic_stamp = semantic_stamp.filter(|_| read_ahead);
-            let offset = if semantic_stamp.is_some() { 0 } else { offset };
+            let whole = read_ahead == CacheReadAhead::Whole;
+            let offset = if whole && semantic_stamp.is_some() {
+                0
+            } else {
+                offset
+            };
             // Only the statement whose caller reads every row skips an
             // OFFSET's rows as they come
-            let skips = (offset, read_ahead && ctx.query_depth == 0);
+            let skips = (offset, whole && ctx.query_depth == 0);
             let (result, columns, applied, visible, layout, distinct) =
                 self.execute_prepared_select((stmt, &classification), ctx, compiled, limit, skips)?;
             let result = match (semantic_stamp, stmt.where_clause.as_deref()) {
-                (Some((source, stamp)), Some(where_expr)) if !distinct => {
+                (Some((source, stamp)), Some(where_expr))
+                    if !distinct
+                        && (whole
+                            || (read_ahead == CacheReadAhead::SmallProbe
+                                && self.small_probe_can_read_ahead(source, where_expr, stamp))) =>
+                {
                     let limit = self.semantic_cache.max_rows();
                     match Self::semantic_read_ahead(result, limit, ctx.deadline_of_call())? {
                         // A longer answer is not kept, and comes as it is read
@@ -3513,8 +3537,8 @@ impl Executor {
                 .try_simplify(where_expr)
                 .map(Arc::new),
         };
-        let Some((stamp, all_columns)) =
-            self.semantic_cache_stamp(table_name, None, |store| store.schema().column_names_arc())
+        let Some((stamp, schema)) =
+            self.semantic_cache_stamp(table_name, None, |store| store.schema())
         else {
             return Ok(EarlySemantic::Miss(miss));
         };
@@ -3525,12 +3549,16 @@ impl Executor {
         let predicate = miss.simplified.as_deref().unwrap_or(where_expr);
         let params = classification.where_has_parameters.then(|| ctx.params());
         let output_columns = || {
-            CompactArc::new(self.get_output_column_names(&stmt.columns, &all_columns, Some(alias)))
+            CompactArc::new(self.get_output_column_names(
+                &stmt.columns,
+                schema.column_names_owned(),
+                Some(alias),
+            ))
         };
         // A statement's own read, which a miss reads ahead
         match self.semantic_cache_answer(
             table_name,
-            &all_columns,
+            (&schema, alias),
             predicate,
             params,
             stamp,
@@ -3575,6 +3603,30 @@ impl Executor {
     ) -> Option<super::semantic_cache::CacheStamp> {
         self.semantic_cache_stamp(table_name, ctx.statement_view(), |_| ())
             .map(|(stamp, ())| stamp)
+    }
+
+    fn small_probe_can_read_ahead(
+        &self,
+        source: &SimpleTableSource,
+        predicate: &Expression,
+        stamp: super::semantic_cache::CacheStamp,
+    ) -> bool {
+        let table = &source.name.value_lower;
+        // This bounds speculative work on a partial read, not cache admission.
+        if self
+            .engine
+            .row_count_hint(table)
+            .is_none_or(|rows| rows > self.semantic_cache.max_rows())
+        {
+            return false;
+        }
+        let scope = source.alias.as_ref().unwrap_or(&source.name);
+        self.engine.get_table_schema(table).is_ok_and(|schema| {
+            self.engine.schema_epoch() == stamp.schema
+                && super::derived_merge::typed_filter_cannot_fail(predicate, &schema, &|name| {
+                    name.value_lower == scope.value_lower
+                })
+        })
     }
 
     /// Keeps `rows`, the answer over the columns `columns` of `table_name`
@@ -3630,7 +3682,7 @@ impl Executor {
         };
         let Some((result, columns)) = self.semantic_cache_answer(
             table_name,
-            &all_columns,
+            (table.schema(), alias),
             where_expr,
             params,
             stamp,
@@ -3649,7 +3701,7 @@ impl Executor {
         Ok(Some((result, columns, false, shape)))
     }
 
-    /// The cached rows of `table_name` over `all_columns` whose WHERE the
+    /// The cached rows of `table_name` over `schema` whose WHERE the
     /// cache reads as `where_expr`, shown under `output_columns`; `params`
     /// are the values of one holding parameters, which the cache reads as
     /// the literals they are written as; the rows are charged to `deadline`
@@ -3660,14 +3712,18 @@ impl Executor {
     pub(super) fn semantic_cache_answer(
         &self,
         table_name: &str,
-        all_columns: &[String],
+        (schema, alias): (&Schema, &str),
         where_expr: &Expression,
         params: Option<&[Value]>,
         stamp: super::semantic_cache::CacheStamp,
         (deadline, whole): (Deadline, bool),
         output_columns: impl FnOnce() -> CompactArc<Vec<String>>,
     ) -> Result<Option<CachedAnswer>> {
-        use super::semantic_cache::{CacheLookupResult, SemanticCache};
+        use super::semantic_cache::CacheLookupResult;
+        if self.engine.schema_epoch() != stamp.schema {
+            return Ok(None);
+        }
+        let all_columns = schema.column_names_owned();
         let bound;
         let where_expr = match params {
             Some(params) => {
@@ -3692,14 +3748,10 @@ impl Executor {
                     ExecutorResult::with_arc_columns_shared_rows(CompactArc::clone(&columns), rows);
                 Ok(Some((Box::new(result.with_deadline(deadline)), columns)))
             }
-            CacheLookupResult::SubsumptionHit {
-                rows,
-                filter,
-                columns,
-            } => {
+            CacheLookupResult::SubsumptionHit { rows, filter, .. } => {
                 // Judged as read, so a reader that stops early judges no
                 // row past its last; a reader of every row, at once
-                let filter = SemanticCache::filter_program(&filter, &columns)?;
+                let filter = super::prepared_select::narrowing_filter(&filter, schema, alias)?;
                 let columns = output_columns();
                 let result =
                     NarrowedResult::new(CompactArc::clone(&columns), rows, filter, deadline);
@@ -4458,7 +4510,7 @@ impl Executor {
             plan: side_plan(0),
             bare: bare_plan(0),
             apart,
-            whole: false,
+            read_ahead: CacheReadAhead::Off,
         };
         let right_read = SideRead {
             filter: match (sourced[1], reads_plain[1]) {
@@ -4470,7 +4522,7 @@ impl Executor {
             plan: side_plan(1),
             bare: bare_plan(1),
             apart,
-            whole: false,
+            read_ahead: CacheReadAhead::Off,
         };
         let where_blocks = statement_run.and_then(|run| run.site(false));
         let pair_blocks = statement_run.and_then(|run| run.site(true));
@@ -4676,7 +4728,7 @@ impl Executor {
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::join_side_ran();
             let right_read = SideRead {
-                whole: true,
+                read_ahead: CacheReadAhead::Whole,
                 ..right_read
             };
             let (right_result, right_cols, _, _) = self.read_join_side(
@@ -4975,7 +5027,7 @@ impl Executor {
                 // termination; without a limit the join below collects every
                 // joined row, reading the outer side whole
                 let outer_read = SideRead {
-                    whole: join_limit.is_none(),
+                    read_ahead: CacheReadAhead::for_consumer(join_limit.is_none()),
                     ..outer_read
                 };
                 #[cfg(any(test, feature = "test-failpoints"))]
@@ -5781,7 +5833,23 @@ impl Executor {
                     let build_left = self.limit_hash_builds_left(sides, shares);
                     #[cfg(feature = "test-failpoints")]
                     crate::test_failpoints::limit_hash_built(build_left);
-                    Some((limit.saturating_add(counts.offset), build_left, pairs))
+                    // The probe is read ahead only where it streams through
+                    // a hash key: else the join may stop at its first row
+                    let small_probe = limit > 0
+                        && counts.offset == 0
+                        && pairs == LimitHash::Keyed
+                        && match (on_condition, left_alias.as_deref(), right_alias.as_deref()) {
+                            (Some(cond), Some(left), Some(right)) => {
+                                takes_join_key(cond, [left, right])
+                            }
+                            _ => false,
+                        };
+                    Some((
+                        limit.saturating_add(counts.offset),
+                        build_left,
+                        pairs,
+                        small_probe,
+                    ))
                 }),
                 None => None,
             };
@@ -5789,7 +5857,7 @@ impl Executor {
             // Use streaming path if eligible; sides it ran but could not join
             // by hash go on to the standard path
             let streamed = 'streaming: {
-                let Some((limit, build_left, pairs)) = streaming else {
+                let Some((limit, build_left, pairs, small_probe)) = streaming else {
                     break 'streaming None;
                 };
                 // Every pair joining, the build side reads no more than the limit
@@ -5800,13 +5868,19 @@ impl Executor {
                 };
                 // The build side is read whole below unless cut at the
                 // limit, the probe side as it streams
-                let whole = build_limit.is_none();
+                let policy = |build: bool| {
+                    if !build && small_probe {
+                        CacheReadAhead::SmallProbe
+                    } else {
+                        CacheReadAhead::for_consumer(build && build_limit.is_none())
+                    }
+                };
                 let left_read = SideRead {
-                    whole: whole && build_left,
+                    read_ahead: policy(build_left),
                     ..left_read
                 };
                 let right_read = SideRead {
-                    whole: whole && !build_left,
+                    read_ahead: policy(!build_left),
                     ..right_read
                 };
                 let limit = limit as u64;
@@ -6084,7 +6158,7 @@ impl Executor {
                         #[cfg(any(test, feature = "test-failpoints"))]
                         crate::test_failpoints::join_side_ran();
                         let read = SideRead {
-                            whole: true,
+                            read_ahead: CacheReadAhead::Whole,
                             ..read
                         };
                         let (result, columns, _, _) =
@@ -6563,7 +6637,7 @@ impl Executor {
             &nested_ctx,
             Some(&view_plan.classification),
             Some(&view_plan.compiled),
-            false,
+            CacheReadAhead::Off,
         )?;
         let columns = match view_def.columns() {
             Some(columns) => columns,
@@ -6867,7 +6941,7 @@ impl Executor {
             };
             let alias = ts.alias.as_ref().unwrap_or(&ts.name).value.as_str();
             let table = (ts.name.value_lower.as_str(), alias);
-            let read = (ctx, side.filter, side.whole);
+            let read = (ctx, side.filter, side.read_ahead == CacheReadAhead::Whole);
             let side = (index, where_);
             let (result, token) =
                 self.join_side_rows(run.blocks, run.run, side, table, read, extra, limit, offset)?;
@@ -6907,7 +6981,7 @@ impl Executor {
             }
             (None, Some((ss, plan))) => {
                 let (result, columns) =
-                    self.derived_side_rows(ss, ctx, filter, plan, side.whole)?;
+                    self.derived_side_rows(ss, ctx, filter, plan, side.read_ahead)?;
                 (result, columns, false, None)
             }
             // A held statement is one statement: the side's with its own
@@ -7021,7 +7095,13 @@ impl Executor {
         ));
         let mut select_all = Self::select_all_of(source.clone(), filter);
         select_all.limit = Some(Box::new(super::dml::answer_parameter(cut.params().len())));
-        let result = self.execute_source_statement(&select_all, &cut, None, Some(plan), false)?;
+        let result = self.execute_source_statement(
+            &select_all,
+            &cut,
+            None,
+            Some(plan),
+            CacheReadAhead::Off,
+        )?;
         let columns: Vec<String> = (result.columns().iter())
             .map(|c| match alias {
                 Some(alias) => qualified(alias, bare_name(c)),
@@ -7076,11 +7156,21 @@ impl Executor {
         ctx: &ExecutionContext,
         filter: Option<&Expression>,
         plan: Option<&NestedPlan>,
-        whole: bool,
+        read_ahead: CacheReadAhead,
     ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
+        let stmt = &ss.subquery;
+        let read_ahead = match read_ahead {
+            CacheReadAhead::SmallProbe
+                if filter.is_some()
+                    || !matches!(stmt.table_expr.as_deref(), Some(Expression::TableSource(_)))
+                    || !super::derived_merge::merges_inner(stmt) =>
+            {
+                CacheReadAhead::Off
+            }
+            other => other,
+        };
         let subquery_ctx = ctx.with_incremented_query_depth();
-        let result =
-            self.execute_source_statement(&ss.subquery, &subquery_ctx, None, plan, whole)?;
+        let result = self.execute_source_statement(stmt, &subquery_ctx, None, plan, read_ahead)?;
         let columns = result.columns().to_vec();
 
         // Prefix column names with subquery alias (required for proper ON condition resolution)

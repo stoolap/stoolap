@@ -28,6 +28,7 @@ use crate::storage::traits::QueryResult;
 use smallvec::SmallVec;
 
 use super::context::ExecutionContext;
+use super::query::CacheReadAhead;
 use super::query_cache::NestedPlan;
 use super::result::ExecutorResult;
 use super::utils::{hash_row, rows_equal};
@@ -101,8 +102,9 @@ impl Executor {
             let branch = plan.and_then(|plan| plan.branch(stmt, index));
             let reads_whole = limit.is_none() || set_op.operation != SetOperationType::UnionAll;
             // The output names come from the left branch.
+            let read_ahead = CacheReadAhead::for_consumer(reads_whole);
             let right_result =
-                self.select_for_consumer(&set_op.right, &set_ctx, None, branch, reads_whole)?;
+                self.select_for_consumer(&set_op.right, &set_ctx, None, branch, read_ahead)?;
 
             // Validate column count matches (SQL standard requirement)
             let right_col_count = right_result.columns().len();

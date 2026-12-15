@@ -2078,6 +2078,39 @@ pub(crate) fn join_keys(
     keys
 }
 
+/// Whether [`join_keys`] takes a key of a column of each side from
+/// `condition`, over the columns it names by the sides' aliases
+/// `[left, right]`, before either side is read. A bare or a bound column
+/// tells no side, and the answer is then false
+pub(crate) fn takes_join_key(condition: &Expression, [left, right]: [&str; 2]) -> bool {
+    let bound = std::cell::Cell::new(false);
+    let skip = |e: &Expression| {
+        let column = matches!(e, Expression::Column(_));
+        bound.set(bound.get() || column);
+        column
+    };
+    let mut sides: [Vec<String>; 2] = Default::default();
+    let mut bare = false;
+    let walked = visit_column_refs_outside(condition, &skip, &mut |name| {
+        match extract_column_name_with_qualifier(name) {
+            Some((Some(qualifier), column)) if qualifier.eq_ignore_ascii_case(left) => {
+                sides[0].push(qualified(&qualifier, &column))
+            }
+            Some((Some(qualifier), column)) if qualifier.eq_ignore_ascii_case(right) => {
+                sides[1].push(qualified(&qualifier, &column))
+            }
+            _ => bare = true,
+        }
+    });
+    if !walked || bare || bound.get() || left.eq_ignore_ascii_case(right) {
+        return false;
+    }
+    // A key of expressions is no hash key the streamed probe reads
+    let columns = |pair: KeyPair| matches!(pair, KeyPair::Columns(..));
+    let keys = join_keys(condition, &sides[0], &sides[1], &columns);
+    !keys.left.is_empty()
+}
+
 /// The kinds a key column holds: by the schema of a side that reads a base
 /// table, else by its rows
 pub fn column_kinds(rows: &[Row], columns: &[String], schema: Option<&Schema>, idx: usize) -> u8 {
