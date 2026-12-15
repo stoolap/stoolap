@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use stoolap::{Database, Result};
+use stoolap::{Database, Result, Value};
 
 const FILTERED: &str = "SELECT * FROM t WHERE CAST(note AS INTEGER) <= 1000";
 const DERIVED: &str = "(SELECT * FROM t WHERE CAST(note AS INTEGER) <= 1000 OFFSET 0) d";
@@ -115,39 +115,36 @@ fn check_narrowed_hits(dsn: &str, seal: bool) {
     );
     let subsumed = || db.semantic_cache_stats().unwrap().subsumption_hits;
     let narrow = "SELECT * FROM t WHERE v <= 1000 AND CAST(note AS INTEGER) <= 1000";
-    for (sql, rows) in [
-        (format!("SELECT 0, '0' UNION ALL {narrow} LIMIT 2"), 2),
+    for (sql, expected) in [
+        (
+            format!("SELECT 0, '0' UNION ALL {narrow} LIMIT 2"),
+            vec![Value::Integer(0), Value::Integer(1)],
+        ),
         (
             format!("SELECT EXISTS (WITH c AS (SELECT 1) SELECT * FROM ({narrow} OFFSET 0) d)"),
-            1,
+            vec![Value::Boolean(true)],
         ),
-        (format!("SELECT * FROM ({narrow} OFFSET 0) d LIMIT 1"), 1),
+        (
+            format!("SELECT * FROM ({narrow} OFFSET 0) d LIMIT 1"),
+            vec![Value::Integer(1)],
+        ),
+        // A reader of the whole narrowed answer
+        (
+            "SELECT * FROM t WHERE v <= 1000 AND v % 7 = 0".to_string(),
+            (1_i64..=142).map(|i| Value::Integer(i * 7)).collect(),
+        ),
     ] {
         let before = subsumed();
-        let answer = db
-            .query(&sql, ())
-            .and_then(|rows| rows.collect::<Result<Vec<_>>>());
-        assert!(
-            matches!(&answer, Ok(read) if read.len() == rows),
-            "{sql}, file {seal}: {:?}",
-            answer.map(|read| read.len())
-        );
+        let answer = db.query(&sql, ()).and_then(|rows| {
+            rows.map(|row| row.and_then(|row| row.get::<Value>(0)))
+                .collect::<Result<Vec<_>>>()
+        });
+        match answer {
+            Ok(read) => assert_eq!(read, expected, "{sql}, file {seal}"),
+            Err(error) => panic!("{sql}, file {seal}: {error:?}"),
+        }
         assert_eq!(subsumed(), before + 1, "{sql}, file {seal}: a narrowed hit");
     }
-    // A reader of the whole narrowed answer gets the rows the table gives
-    let sql = "SELECT * FROM t WHERE v <= 1000 AND v % 7 = 0";
-    let before = subsumed();
-    let ids = |sql: &str| -> Vec<i64> {
-        db.query(sql, ())
-            .unwrap()
-            .map(|row| row.unwrap().get::<i64>(0).unwrap())
-            .collect()
-    };
-    let hit = ids(sql);
-    assert_eq!(subsumed(), before + 1, "file {seal}: a narrowed hit");
-    db.clear_semantic_cache().unwrap();
-    assert_eq!(hit, ids(sql), "file {seal}");
-    assert_eq!(hit.len(), 142);
 }
 
 #[test]

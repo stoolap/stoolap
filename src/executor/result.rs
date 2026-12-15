@@ -233,10 +233,8 @@ impl ExecutorResult {
     #[cold]
     #[inline(never)]
     fn end(&mut self) -> bool {
-        if self.deadline.check().is_err() {
-            self.cancelled = true;
-            self.closed = true;
-        }
+        self.closed = true;
+        self.cancelled = self.deadline.check().is_err();
         false
     }
 }
@@ -505,10 +503,6 @@ impl QueryResult for NarrowedResult {
             Some(i) => &self.rows[i],
             None => panic!("row() called without successful next()"),
         }
-    }
-
-    fn take_row(&mut self) -> Row {
-        self.row().clone()
     }
 
     fn close(&mut self) -> Result<()> {
