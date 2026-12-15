@@ -1933,6 +1933,11 @@ impl Scanner for VolumeScanner {
         self.has_current = false;
         // The side walk's reader and reservation go with the scanner's use
         self.side = None;
+        // The scan ends, and the statement's view goes with it: the result
+        // over the scanner may live on after its close
+        self.matching_indices = None;
+        self.current_idx = self.end_idx;
+        self.view = None;
         Ok(())
     }
 
@@ -2022,10 +2027,15 @@ impl Scanner for MergingScanner {
     }
 
     fn close(&mut self) -> Result<()> {
-        for source in &mut self.sources {
-            source.close()?;
-        }
-        Ok(())
+        let closed = self
+            .sources
+            .iter_mut()
+            .try_for_each(|source| source.close());
+        // The sources go with the close, and with them the volumes and the
+        // statement's view they hold: the result over the scanner may live on
+        self.sources.clear();
+        self.current_source = 0;
+        closed
     }
 
     fn take_row(&mut self) -> Row {
@@ -2267,6 +2277,29 @@ mod tests {
         }
         assert_eq!(ids, vec![1, 2, 4, 5]); // rows 0,1 from first, rows 3,4 from second
         assert!(merger.err().is_none());
+    }
+
+    #[test]
+    fn a_closed_scanner_gives_no_more_rows_and_lets_go_of_its_volume() {
+        let vol = make_test_volume();
+        let mut scanner = VolumeScanner::new(Arc::clone(&vol), vec![0], None).unwrap();
+        assert!(scanner.next());
+        scanner.close().unwrap();
+        assert!(!scanner.next(), "a volume scan gave a row after close");
+
+        let mut merger = MergingScanner::new(vec![
+            Box::new(VolumeScanner::new(Arc::clone(&vol), vec![0], None).unwrap()),
+            Box::new(VolumeScanner::new(Arc::clone(&vol), vec![0], None).unwrap()),
+        ]);
+        assert!(merger.next());
+        merger.close().unwrap();
+        assert!(!merger.next(), "a merging scan gave a row after close");
+        assert_eq!(
+            Arc::strong_count(&vol),
+            2,
+            "the closed merging scan still holds its volumes"
+        );
+        drop(scanner);
     }
 
     #[test]

@@ -236,3 +236,37 @@ fn a_closed_scan_lets_go_of_its_view_while_its_result_lives() {
     assert!(released.get(), "the view was let go on close");
     drop(rows);
 }
+
+#[test]
+fn a_closed_sealed_scan_gives_no_more_rows_and_lets_go_of_its_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=3600",
+        dir.path().display()
+    ))
+    .unwrap();
+    fill(&db);
+    db.engine().seal_for_test().unwrap();
+    assert!(!db.engine().volume_stats().is_empty(), "t is sealed");
+    let executor = stoolap::Executor::new(std::sync::Arc::clone(db.engine()));
+    let mut wrong = Vec::new();
+    for sql in [
+        "SELECT id FROM t WHERE k + 0 >= 0",
+        "SELECT id FROM t WHERE k + 0 >= 0 OFFSET 1",
+    ] {
+        let mut result = executor.execute(sql).unwrap();
+        assert!(result.next(), "{sql}: a first row");
+        let released = Rc::new(Cell::new(false));
+        let seen = Rc::clone(&released);
+        on_last_view_lease_released(move || seen.set(true));
+        result.close().unwrap();
+        if !released.get() {
+            wrong.push(format!("{sql}: the view was kept after close"));
+        }
+        if result.next() {
+            wrong.push(format!("{sql}: a row after close"));
+        }
+        drop(result);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

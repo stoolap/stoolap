@@ -670,6 +670,9 @@ pub struct ProjectionResult {
     transaction_id: Option<u64>,
     /// Pending error from a program, reported by `last_error`
     pending_error: Option<crate::core::Error>,
+    /// The output is the input's first columns: each row keeps them in its
+    /// own storage instead of a copy
+    prefix: bool,
 }
 
 impl ProjectionResult {
@@ -679,7 +682,11 @@ impl ProjectionResult {
         projection: Projection,
         output_columns: Vec<String>,
     ) -> Self {
+        let prefix = projection
+            .column_indices()
+            .is_some_and(|columns| columns.iter().enumerate().all(|(i, &c)| i == c));
         Self {
+            prefix,
             current_row: Row::with_capacity(projection.width()),
             inner,
             projection,
@@ -709,6 +716,11 @@ impl QueryResult for ProjectionResult {
         use super::expression::ExecuteContext;
 
         if self.inner.next() {
+            if self.prefix {
+                let columns = self.projection.column_indices().unwrap_or_default();
+                self.current_row = self.inner.take_row().take_columns(columns);
+                return true;
+            }
             let source_row = self.inner.row();
             // Storage comes back only after a caller took the last row
             self.current_row.reserve_inline(self.projection.width());
