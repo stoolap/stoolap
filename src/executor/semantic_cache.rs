@@ -83,13 +83,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::common::{CompactArc, StringMap};
-use crate::core::{Error, Result, Row};
+use crate::core::Row;
 
 use crate::common::names::{eq_names, to_lowercase_cow};
-use crate::functions::FunctionRegistry;
 use crate::parser::ast::{Expression, InfixOperator};
 
-use super::expression::{CompileContext, ExecuteContext, ExprCompiler, ExprVM};
 use super::utils::{column_name_of, expressions_equivalent, extract_and_conditions};
 
 /// Maximum number of cached query results per table+column combination.
@@ -695,34 +693,6 @@ impl SemanticCache {
             .values()
             .map(|table_cache| table_cache.values().map(|v| v.len()).sum::<usize>())
             .sum()
-    }
-
-    /// Filter cached rows using a predicate
-    ///
-    /// This is used when a subsumption match is found to filter
-    /// the broader cached result down to the stricter query's result.
-    ///
-    /// CRITICAL: This function now returns Result to properly propagate compilation errors.
-    /// Previously, compilation failures silently returned unfiltered data which was incorrect.
-    pub fn filter_rows(
-        rows: Vec<Row>,
-        filter: &Expression,
-        columns: &[String],
-        _function_registry: &FunctionRegistry,
-    ) -> Result<Vec<Row>> {
-        let compile = CompileContext::with_global_registry(columns);
-        let program = ExprCompiler::new(&compile)
-            .compile(filter)
-            .map_err(|e| Error::internal(format!("Compile error: {}", e)))?;
-        let mut vm = ExprVM::new();
-
-        let mut result = Vec::with_capacity(rows.len());
-        for row in rows {
-            if vm.execute_bool_checked(&program, &ExecuteContext::new(&row))? {
-                result.push(row);
-            }
-        }
-        Ok(result)
     }
 
     // Private helpers
