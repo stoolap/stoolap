@@ -19,6 +19,8 @@ Traditional query caches require exact query matches. Semantic caching understan
 
 When Query A caches results, and Query B has a stricter predicate that is a subset of Query A's predicate, Stoolap can answer Query B by filtering the cached results.
 
+The filter uses the table's column types just as a scan does. For example, when `flag` is a `BOOLEAN`, `flag IS DISTINCT FROM 'junk'` compares against NULL because `'junk'` is not a valid boolean. A row with a NULL `flag` does not pass this filter.
+
 ### Example
 
 ```sql

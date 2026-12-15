@@ -3534,8 +3534,8 @@ impl Executor {
                 .try_simplify(where_expr)
                 .map(Arc::new),
         };
-        let Some((stamp, all_columns)) =
-            self.semantic_cache_stamp(table_name, None, |store| store.schema().column_names_arc())
+        let Some((stamp, schema)) =
+            self.semantic_cache_stamp(table_name, None, |store| store.schema())
         else {
             return Ok(EarlySemantic::Miss(miss));
         };
@@ -3546,12 +3546,16 @@ impl Executor {
         let predicate = miss.simplified.as_deref().unwrap_or(where_expr);
         let params = classification.where_has_parameters.then(|| ctx.params());
         let output_columns = || {
-            CompactArc::new(self.get_output_column_names(&stmt.columns, &all_columns, Some(alias)))
+            CompactArc::new(self.get_output_column_names(
+                &stmt.columns,
+                schema.column_names_owned(),
+                Some(alias),
+            ))
         };
         // A statement's own read, which a miss reads ahead
         match self.semantic_cache_answer(
             table_name,
-            &all_columns,
+            (&schema, alias),
             predicate,
             params,
             stamp,
@@ -3675,7 +3679,7 @@ impl Executor {
         };
         let Some((result, columns)) = self.semantic_cache_answer(
             table_name,
-            &all_columns,
+            (table.schema(), alias),
             where_expr,
             params,
             stamp,
@@ -3694,7 +3698,7 @@ impl Executor {
         Ok(Some((result, columns, false, shape)))
     }
 
-    /// The cached rows of `table_name` over `all_columns` whose WHERE the
+    /// The cached rows of `table_name` over `schema` whose WHERE the
     /// cache reads as `where_expr`, shown under `output_columns`; `params`
     /// are the values of one holding parameters, which the cache reads as
     /// the literals they are written as; the rows are charged to `deadline`
@@ -3705,14 +3709,18 @@ impl Executor {
     pub(super) fn semantic_cache_answer(
         &self,
         table_name: &str,
-        all_columns: &[String],
+        (schema, alias): (&Schema, &str),
         where_expr: &Expression,
         params: Option<&[Value]>,
         stamp: super::semantic_cache::CacheStamp,
         (deadline, whole): (Deadline, bool),
         output_columns: impl FnOnce() -> CompactArc<Vec<String>>,
     ) -> Result<Option<CachedAnswer>> {
-        use super::semantic_cache::{CacheLookupResult, SemanticCache};
+        use super::semantic_cache::CacheLookupResult;
+        if self.engine.schema_epoch() != stamp.schema {
+            return Ok(None);
+        }
+        let all_columns = schema.column_names_owned();
         let bound;
         let where_expr = match params {
             Some(params) => {
@@ -3737,14 +3745,10 @@ impl Executor {
                     ExecutorResult::with_arc_columns_shared_rows(CompactArc::clone(&columns), rows);
                 Ok(Some((Box::new(result.with_deadline(deadline)), columns)))
             }
-            CacheLookupResult::SubsumptionHit {
-                rows,
-                filter,
-                columns,
-            } => {
+            CacheLookupResult::SubsumptionHit { rows, filter, .. } => {
                 // Judged as read, so a reader that stops early judges no
                 // row past its last; a reader of every row, at once
-                let filter = SemanticCache::filter_program(&filter, &columns)?;
+                let filter = super::prepared_select::narrowing_filter(&filter, schema, alias)?;
                 let columns = output_columns();
                 let result =
                     NarrowedResult::new(CompactArc::clone(&columns), rows, filter, deadline);
