@@ -289,6 +289,23 @@ mod deadline {
                     read.len()
                 );
             }
+            // The 9,000 rows kept answer the same read and a narrower one
+            for sql in [
+                "SELECT * FROM t WHERE v <= 9000",
+                "SELECT * FROM t WHERE v <= 5000",
+            ] {
+                let before = hits(&db);
+                let answer = db.query_with_timeout(sql, (), 60_000).unwrap();
+                assert_eq!(hits(&db), before + 1, "{sql}, file {file}: a hit");
+                pass_deadline_at_here(DeadlineSite::Result);
+                let read: Vec<_> = answer.collect();
+                keep_deadlines();
+                assert!(
+                    matches!(read.first(), Some(Err(Error::QueryCancelled))),
+                    "{sql}, file {file}: the hit stops at its deadline, {} read",
+                    read.len()
+                );
+            }
         }
     }
 }

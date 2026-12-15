@@ -3490,6 +3490,7 @@ impl Executor {
             predicate,
             params,
             stamp,
+            ctx.deadline_of_call(),
             output_columns,
         )? {
             Some((result, _)) => Ok(EarlySemantic::Hit(result)),
@@ -3586,6 +3587,7 @@ impl Executor {
             where_expr,
             params,
             stamp,
+            ctx.deadline_of_call(),
             output_columns,
         )?
         else {
@@ -3603,7 +3605,9 @@ impl Executor {
     /// The cached rows of `table_name` over `all_columns` whose WHERE the
     /// cache reads as `where_expr`, shown under `output_columns`; `params`
     /// are the values of one holding parameters, which the cache reads as
-    /// the literals they are written as
+    /// the literals they are written as; the rows are charged to `deadline`
+    /// as they are given
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn semantic_cache_answer(
         &self,
         table_name: &str,
@@ -3611,6 +3615,7 @@ impl Executor {
         where_expr: &Expression,
         params: Option<&[Value]>,
         stamp: super::semantic_cache::CacheStamp,
+        deadline: Deadline,
         output_columns: impl FnOnce() -> CompactArc<Vec<String>>,
     ) -> Result<Option<CachedAnswer>> {
         use super::semantic_cache::{CacheLookupResult, SemanticCache};
@@ -3636,7 +3641,7 @@ impl Executor {
                 let columns = output_columns();
                 let result =
                     ExecutorResult::with_arc_columns_shared_rows(CompactArc::clone(&columns), rows);
-                Ok(Some((Box::new(result), columns)))
+                Ok(Some((Box::new(result.with_deadline(deadline)), columns)))
             }
             CacheLookupResult::SubsumptionHit {
                 rows,
@@ -3656,7 +3661,7 @@ impl Executor {
                 let columns = output_columns();
                 let result =
                     ExecutorResult::with_arc_columns(CompactArc::clone(&columns), filtered);
-                Ok(Some((Box::new(result), columns)))
+                Ok(Some((Box::new(result.with_deadline(deadline)), columns)))
             }
             CacheLookupResult::Miss => Ok(None),
         }

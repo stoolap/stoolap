@@ -12056,8 +12056,9 @@ impl Executor {
         let columns = table.schema().column_names_arc();
         let params = has_parameters.then(|| ctx.params());
         let shown = || CompactArc::clone(&columns);
+        let deadline = ctx.deadline_of_call();
         if let Some((result, _)) =
-            self.semantic_cache_answer(name, &columns, predicate, params, stamp, shown)?
+            self.semantic_cache_answer(name, &columns, predicate, params, stamp, deadline, shown)?
         {
             return Ok((result, table.layout_token()));
         }
