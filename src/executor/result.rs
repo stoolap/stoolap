@@ -161,6 +161,10 @@ pub struct ExecutorResult {
     closed: bool,
     /// Rows affected (0 for SELECT)
     affected: i64,
+    /// The call's deadline, charged each row, for rows read ahead for it
+    deadline: Deadline,
+    /// The rows stopped at their deadline
+    cancelled: bool,
 }
 
 impl ExecutorResult {
@@ -174,6 +178,8 @@ impl ExecutorResult {
             current_index: None,
             closed: false,
             affected: 0,
+            deadline: Deadline::NONE,
+            cancelled: false,
         }
     }
 
@@ -187,6 +193,8 @@ impl ExecutorResult {
             current_index: None,
             closed: false,
             affected: 0,
+            deadline: Deadline::NONE,
+            cancelled: false,
         }
     }
 
@@ -203,12 +211,21 @@ impl ExecutorResult {
             current_index: None,
             closed: false,
             affected: 0,
+            deadline: Deadline::NONE,
+            cancelled: false,
         }
     }
 
     /// Create with columns only (no rows yet)
     pub fn with_columns(columns: Vec<String>) -> Self {
         Self::new(columns, RowVec::new())
+    }
+
+    /// Stop the rows with a cancel error once `deadline` has passed, as the
+    /// read they came from would
+    pub(crate) fn with_deadline(mut self, deadline: Deadline) -> Self {
+        self.deadline = deadline;
+        self
     }
 }
 
@@ -233,6 +250,11 @@ impl QueryResult for ExecutorResult {
         };
 
         if next_index < self.len {
+            if self.deadline.charge(DeadlineSite::Result, 1).is_err() {
+                self.cancelled = true;
+                self.closed = true;
+                return false;
+            }
             self.current_index = Some(next_index);
             true
         } else {
@@ -262,6 +284,10 @@ impl QueryResult for ExecutorResult {
         Ok(())
     }
 
+    fn last_error(&mut self) -> Option<crate::core::Error> {
+        self.cancelled.then_some(crate::core::Error::QueryCancelled)
+    }
+
     fn rows_affected(&self) -> i64 {
         self.affected
     }
@@ -283,20 +309,29 @@ impl QueryResult for ExecutorResult {
 
 /// The rows `held`, already read from `inner`, then the rest of `inner`
 pub(crate) struct PrefixedResult {
-    held: RowVec,
-    /// The held row `next` moved to, until they run out
-    index: Option<usize>,
+    /// The rows read ahead, charged to the call's deadline as they are given
+    held: ExecutorResult,
     inner: Box<dyn QueryResult>,
     in_inner: bool,
+    /// Closed, or stopped at the deadline: no more rows
+    closed: bool,
+    /// `inner`'s estimate before the rows were read ahead
+    estimate: Option<usize>,
 }
 
 impl PrefixedResult {
-    pub(crate) fn new(held: RowVec, inner: Box<dyn QueryResult>) -> Self {
+    pub(crate) fn new(
+        held: RowVec,
+        inner: Box<dyn QueryResult>,
+        estimate: Option<usize>,
+        deadline: Deadline,
+    ) -> Self {
         Self {
-            held,
-            index: None,
+            held: ExecutorResult::new(Vec::new(), held).with_deadline(deadline),
             inner,
             in_inner: false,
+            closed: false,
+            estimate,
         }
     }
 }
@@ -311,50 +346,52 @@ impl QueryResult for PrefixedResult {
     }
 
     fn next(&mut self) -> bool {
+        if self.closed {
+            return false;
+        }
         if !self.in_inner {
-            let next = self.index.map_or(0, |i| i + 1);
-            if next < self.held.len() {
-                self.index = Some(next);
+            if self.held.next() {
                 return true;
             }
+            if self.held.cancelled {
+                self.closed = true;
+                return false;
+            }
             self.in_inner = true;
-            self.held = RowVec::new();
+            self.held.rows = RowStorage::Owned(RowVec::new());
         }
         self.inner.next()
     }
 
     fn row(&self) -> &Row {
-        match (self.in_inner, self.index) {
-            (false, Some(i)) => &self.held[i].1,
-            (false, None) => panic!("row() called without successful next()"),
-            (true, _) => self.inner.row(),
+        match self.in_inner {
+            false => self.held.row(),
+            true => self.inner.row(),
         }
     }
 
     fn take_row(&mut self) -> Row {
-        match (self.in_inner, self.index) {
-            (false, Some(i)) => std::mem::take(&mut self.held[i].1),
-            (false, None) => panic!("take_row() called without successful next()"),
-            (true, _) => self.inner.take_row(),
+        match self.in_inner {
+            false => self.held.take_row(),
+            true => self.inner.take_row(),
         }
     }
 
     fn close(&mut self) -> Result<()> {
-        self.in_inner = true;
-        self.held = RowVec::new();
+        self.closed = true;
+        self.held.rows = RowStorage::Owned(RowVec::new());
         self.inner.close()
     }
 
     fn estimated_count(&self) -> Option<usize> {
-        let held = match self.in_inner {
-            false => self.held.len(),
-            true => 0,
-        };
-        self.inner.estimated_count().map(|rest| rest + held)
+        self.estimate
     }
 
     fn last_error(&mut self) -> Option<crate::core::Error> {
-        self.inner.last_error()
+        match self.held.cancelled {
+            true => Some(crate::core::Error::QueryCancelled),
+            false => self.inner.last_error(),
+        }
     }
 }
 
@@ -2140,5 +2177,19 @@ mod tests {
         assert_eq!(result.exact_len(), Some(1));
         let taken = result.try_into_arc_rows().expect("the inner result's rows");
         assert!(CompactArc::ptr_eq(&taken, &rows), "the same shared rows");
+    }
+
+    #[test]
+    fn an_answer_read_ahead_past_the_limit_keeps_the_estimate_it_had() {
+        let rows = (0..11_500)
+            .map(|i| Row::from_values(vec![Value::Integer(i)]))
+            .collect();
+        let inner = crate::storage::traits::MemoryResult::with_rows(vec!["a".to_string()], rows);
+        let read =
+            super::super::Executor::semantic_read_ahead(Box::new(inner), 10_000, Deadline::NONE);
+        let Ok(super::super::query::ReadAhead::Over(result)) = read else {
+            panic!("11,500 rows go past 10,000");
+        };
+        assert_eq!(result.estimated_count(), Some(11_500));
     }
 }

@@ -203,19 +203,21 @@ fn an_error_within_the_rows_read_ahead_comes_from_the_query_and_keeps_nothing() 
 
 #[test]
 fn a_closed_answer_past_the_entry_rows_gives_no_more_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = table("close", false, ENTRY_ROWS + 2_000, &dir);
-    let executor = stoolap::Executor::new(std::sync::Arc::clone(db.engine()));
-    let ctx = stoolap::ExecutionContext::new();
-    let sql = format!("SELECT * FROM t WHERE v <= {PAST_ENTRY_ROWS}");
-    // Closed among the rows read ahead, then among those read after them
-    for read in [5, ENTRY_ROWS as usize + 5] {
-        let mut rows = executor.execute_with_context(&sql, &ctx).unwrap();
-        for _ in 0..read {
-            assert!(rows.next());
+    for file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = table("close", file, ENTRY_ROWS + 2_000, &dir);
+        let executor = stoolap::Executor::new(std::sync::Arc::clone(db.engine()));
+        let ctx = stoolap::ExecutionContext::new();
+        let sql = format!("SELECT * FROM t WHERE v <= {PAST_ENTRY_ROWS}");
+        // Closed among the rows read ahead, then among those read after them
+        for read in [5, ENTRY_ROWS as usize + 5] {
+            let mut rows = executor.execute_with_context(&sql, &ctx).unwrap();
+            for _ in 0..read {
+                assert!(rows.next());
+            }
+            rows.close().unwrap();
+            assert!(!rows.next(), "a row after close, {read} read, file {file}");
         }
-        rows.close().unwrap();
-        assert!(!rows.next(), "a row after close, {read} read");
     }
 }
 
@@ -223,7 +225,9 @@ fn a_closed_answer_past_the_entry_rows_gives_no_more_rows() {
 mod deadline {
     use super::*;
     use stoolap::executor::DeadlineSite;
-    use stoolap::test_failpoints::{keep_deadlines, pass_deadline_after_here, FailpointGuard};
+    use stoolap::test_failpoints::{
+        keep_deadlines, pass_deadline_after_here, pass_deadline_at_here, FailpointGuard,
+    };
     use stoolap::Error;
 
     #[test]
@@ -260,5 +264,31 @@ mod deadline {
             "the read ends at its deadline"
         );
         assert!(read.len() < 30_000, "{} rows read", read.len());
+    }
+
+    #[test]
+    fn a_deadline_passed_after_the_query_stops_the_rows_read_ahead() {
+        let _guard = FailpointGuard::new();
+        for file in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = table("deadline_after", file, 110_000, &dir);
+            // One kept, one past the rows an entry keeps
+            for rows in [9_000, PAST_ENTRY_ROWS] {
+                let sql = format!("SELECT * FROM t WHERE v <= {rows}");
+                let answer = db.query_with_timeout(&sql, (), 60_000).unwrap();
+                pass_deadline_at_here(DeadlineSite::Result);
+                let read: Vec<_> = answer.collect();
+                keep_deadlines();
+                assert!(
+                    matches!(read.last(), Some(Err(Error::QueryCancelled))),
+                    "{rows} rows, file {file}: the read ends at its deadline"
+                );
+                assert!(
+                    read.len() < 100,
+                    "{rows} rows, file {file}: {} read",
+                    read.len()
+                );
+            }
+        }
     }
 }

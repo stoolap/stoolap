@@ -12083,10 +12083,8 @@ impl Executor {
             ReadAhead::Over(result) => Ok((result, token)),
             ReadAhead::Fits(rows) => {
                 self.semantic_write(name, &columns, rows.rows(), predicate, params, stamp);
-                Ok((
-                    Box::new(ExecutorResult::with_arc_columns(columns, rows)),
-                    token,
-                ))
+                let rows = ExecutorResult::with_arc_columns(columns, rows);
+                Ok((Box::new(rows.with_deadline(ctx.deadline_of_call())), token))
             }
         }
     }

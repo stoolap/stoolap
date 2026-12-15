@@ -2338,7 +2338,8 @@ impl Executor {
                                 params,
                                 stamp,
                             );
-                            Box::new(ExecutorResult::with_arc_columns(columns.clone(), rows))
+                            let rows = ExecutorResult::with_arc_columns(columns.clone(), rows);
+                            Box::new(rows.with_deadline(ctx.deadline_of_call()))
                         }
                     }
                 }
@@ -7059,7 +7060,8 @@ impl Executor {
         limit: usize,
         deadline: Deadline,
     ) -> Result<ReadAhead> {
-        let capacity = result.estimated_count().unwrap_or(0).min(limit + 1);
+        let estimate = result.estimated_count();
+        let capacity = estimate.unwrap_or(0).min(limit + 1);
         let mut rows = RowVec::with_capacity(capacity);
         let mut row_id = 0i64;
         while result.next() {
@@ -7067,7 +7069,8 @@ impl Executor {
             rows.push((row_id, result.take_row()));
             row_id += 1;
             if rows.len() > limit {
-                return Ok(ReadAhead::Over(Box::new(PrefixedResult::new(rows, result))));
+                let result = PrefixedResult::new(rows, result, estimate, deadline);
+                return Ok(ReadAhead::Over(Box::new(result)));
             }
         }
         if let Some(err) = result.last_error() {

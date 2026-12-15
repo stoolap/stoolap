@@ -505,11 +505,13 @@ impl SemanticCache {
         column_key: u64,
     ) {
         let mut cache = self.cache.write();
-        let table_key = table_key.into_owned();
 
         // Navigate to nested entries: table -> columns -> entries
-        let table_cache = cache.entry(table_key.clone()).or_default();
-        let entries = table_cache.entry(column_key).or_default();
+        let mut no_entries = Vec::new();
+        let entries = cache
+            .get_mut(table_key.as_ref())
+            .and_then(|table_cache| table_cache.get_mut(&column_key))
+            .unwrap_or(&mut no_entries);
 
         // Evict expired entries and track row count reduction
         let mut rows_freed: usize = 0;
@@ -563,12 +565,12 @@ impl SemanticCache {
         // Add the new entry and update global count
         self.global_row_count
             .fetch_add(new_row_count as u64, Ordering::Relaxed);
-        cache
-            .entry(table_key)
-            .or_default()
-            .entry(column_key)
-            .or_default()
-            .push(entry);
+        if let Some(table_cache) = cache.get_mut(table_key.as_ref()) {
+            table_cache.entry(column_key).or_default().push(entry);
+            return;
+        }
+        let table_cache = cache.entry(table_key.into_owned()).or_default();
+        table_cache.entry(column_key).or_default().push(entry);
     }
 
     /// Evict entries across all tables using global LRU until rows_to_free rows are freed

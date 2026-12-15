@@ -108,15 +108,15 @@ Consider an analytics dashboard showing orders:
 ```sql
 -- Initial dashboard load: scan full table
 SELECT * FROM orders WHERE order_date >= '2024-01-01';
--- Caches 50,000 orders
+-- Caches 8,000 orders
 
 -- User filters to specific status: cache hit!
 SELECT * FROM orders WHERE order_date >= '2024-01-01' AND status = 'pending';
--- Filters cached results, returns 5,000 orders
+-- Filters cached results, returns 800 orders
 
 -- User narrows date range: cache hit!
 SELECT * FROM orders WHERE order_date >= '2024-06-01' AND status = 'pending';
--- Filters cached results, returns 1,000 orders
+-- Filters cached results, returns 200 orders
 
 -- User changes to different status: cache hit!
 SELECT * FROM orders WHERE order_date >= '2024-01-01' AND status = 'shipped';
