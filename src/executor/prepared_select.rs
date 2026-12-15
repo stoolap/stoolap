@@ -17913,7 +17913,7 @@ impl PreparedRunner<'_> {
         crate::test_failpoints::prepared_scalar_next();
         if let Answer::Statement(kept, block) = &sq.answer {
             let read = || {
-                let mut rows = self.block_statement(index, block, caller, site)?;
+                let mut rows = self.block_statement(index, block, caller, site, false)?;
                 let mut value = None;
                 while rows.next() {
                     if value.is_some() {
@@ -18260,7 +18260,7 @@ impl PreparedRunner<'_> {
             .ok_or_else(|| Error::internal("unknown prepared subquery"))?;
         if let Answer::Statement(kept, block) = &sq.answer {
             let read = || {
-                let mut rows = self.block_statement(index, block, caller, site)?;
+                let mut rows = self.block_statement(index, block, caller, site, false)?;
                 let exists = rows.next();
                 match rows.last_error() {
                     Some(e) => Err(e),
@@ -18420,7 +18420,7 @@ impl PreparedRunner<'_> {
                 let StatementForm::Members(read_as, test) = block.form else {
                     return Err(Error::internal("a block run for its members that has none"));
                 };
-                let mut rows = self.block_statement(index, block, caller, site)?;
+                let mut rows = self.block_statement(index, block, caller, site, true)?;
                 let mut values = Vec::new();
                 while rows.next() {
                     Member::of_row(rows.take_row(), row.len(), read_as).push_into(&mut values);
@@ -18468,7 +18468,7 @@ impl PreparedRunner<'_> {
                 };
                 return set.answer_values(tested);
             }
-            let mut rows = self.block_statement(index, block, caller, site)?;
+            let mut rows = self.block_statement(index, block, caller, site, false)?;
             let mut fold = MemberFold::new(test);
             while rows.next() {
                 let member = Member::of_row(rows.take_row(), tested.len(), read_as);
@@ -18591,7 +18591,7 @@ impl PreparedRunner<'_> {
         let width = sq.member_width();
         let answer = self.read_once(index, || {
             self.kept(kept, || {
-                let mut rows = self.block_statement(index, block, caller, site)?;
+                let mut rows = self.block_statement(index, block, caller, site, true)?;
                 let mut values = Vec::new();
                 while rows.next() {
                     Member::of_row(rows.take_row(), width, read_as).push_into(&mut values);
@@ -19410,6 +19410,7 @@ impl PreparedRunner<'_> {
         block: &StatementBlock,
         caller: &ExecuteContext,
         site: &HoleSet,
+        read_ahead: bool,
     ) -> Result<Box<dyn crate::storage::traits::QueryResult>> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::prepared_strategy_ran(
@@ -19419,11 +19420,12 @@ impl PreparedRunner<'_> {
         let ctx = self
             .ctx
             .with_slot_params(self.blocks[index].buffer.borrow().clone());
-        self.executor.execute_select_with_plan(
+        self.executor.execute_select_for_consumer(
             &block.run.statement,
             &ctx,
             Some(&block.run.classification),
             Some(&block.run.compiled),
+            read_ahead,
         )
     }
 

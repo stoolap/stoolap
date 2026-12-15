@@ -1946,7 +1946,19 @@ impl Executor {
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
     ) -> Result<Box<dyn QueryResult>> {
-        let result = self.select_with_plan(stmt, ctx, plan_classification, compiled)?;
+        self.execute_select_for_consumer(stmt, ctx, plan_classification, compiled, true)
+    }
+
+    pub(super) fn execute_select_for_consumer(
+        &self,
+        stmt: &SelectStatement,
+        ctx: &ExecutionContext,
+        plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
+        compiled: Option<&NestedPlan>,
+        read_ahead: bool,
+    ) -> Result<Box<dyn QueryResult>> {
+        let result =
+            self.select_for_consumer(stmt, ctx, plan_classification, compiled, read_ahead)?;
         // A column read through a FROM entry shows as `entry.name`
         if !result
             .columns()
