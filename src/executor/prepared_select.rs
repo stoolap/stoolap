@@ -64,7 +64,7 @@ use super::context::{
 use super::expr_key::ExprKey;
 use super::expression::{
     known_params, more_than_one_row, parameter_slot, CompareOp, CompileContext, CompileError,
-    ExecuteContext, ExprCompiler, ExprVM, HeldOnce, Op, QuantifiedMembers, RowComparison,
+    ExecuteContext, ExprCompiler, ExprVM, HeldOnce, Op, Program, QuantifiedMembers, RowComparison,
     RowFilter, RowMembers, RowTest, SharedProgram, SubqueryExecutor,
 };
 use super::operators::index_nested_loop::{crosses_inner_key, EQUALITY_CANDIDATE_CAP};
@@ -3346,6 +3346,20 @@ fn compare_as_scan(expr: &Expression, schema: &Schema, out: &mut KeyMap<usize, D
         compare_as_scan(child, schema, out);
         Ok(())
     });
+}
+
+/// Bind a cache hit's remaining WHERE to the same columns and comparison
+/// types as a prepared scan of the table.
+pub(super) fn narrowing_filter(expr: &Expression, schema: &Schema, alias: &str) -> Result<Program> {
+    let scope = ScopeTable::of(SmartString::from(alias), schema);
+    let chain = Chain { scopes: &[&scope] };
+    let bound = bind_own(&chain, expr, &|_| false)?;
+    let mut read_as = KeyMap::default();
+    compare_as_scan(&bound, schema, &mut read_as);
+    let compile = CompileContext::bound(global_registry()).with_read_as(&read_as);
+    ExprCompiler::new(&compile)
+        .compile(&bound)
+        .map_err(compile_error)
 }
 
 /// Whether a call anywhere in `expr` draws a new value each time it runs
@@ -12073,9 +12087,15 @@ impl Executor {
         let shown = || CompactArc::clone(&columns);
         // Filtered at once where a miss below reads ahead
         let deadline = (ctx.deadline_of_call(), read_whole);
-        if let Some((result, _)) =
-            self.semantic_cache_answer(name, &columns, predicate, params, stamp, deadline, shown)?
-        {
+        if let Some((result, _)) = self.semantic_cache_answer(
+            name,
+            (table.schema(), alias),
+            predicate,
+            params,
+            stamp,
+            deadline,
+            shown,
+        )? {
             return Ok((result, table.layout_token()));
         }
         let (result, token) = self.join_side_scan(
@@ -13428,7 +13448,7 @@ impl Executor {
             ctx,
             Some(&run.classification),
             Some(&run.compiled),
-            true,
+            super::query::CacheReadAhead::Whole,
         )?;
         let columns = result.columns().to_vec();
         Ok((

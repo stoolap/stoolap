@@ -30,6 +30,10 @@
 #![allow(clippy::only_used_in_recursion)]
 
 use crate::core::integer::{integer_neg, integer_op, IntegerOp};
+use crate::core::predicate::sql_compare_op;
+use crate::core::{Operator, Value};
+use crate::executor::expression::literal_value;
+use crate::executor::utils::{expressions_equivalent, infix_to_operator};
 use crate::parser::ast::{
     BooleanLiteral, Expression, InfixExpression, InfixOperator, IntegerLiteral, PrefixExpression,
     PrefixOperator,
@@ -411,47 +415,12 @@ impl ExpressionSimplifier {
 
     /// Check if expression is always TRUE
     fn is_always_true(&self, expr: &Expression) -> bool {
-        match expr {
-            Expression::BooleanLiteral(b) => b.value,
-            Expression::Infix(infix) => {
-                // 1 = 1 is always true. A column compared with itself is not:
-                // wherever the column is NULL the answer is unknown, and NULL
-                // = NULL is unknown too
-                infix.op_type == InfixOperator::Equal
-                    && Self::is_non_null_literal(&infix.left)
-                    && self.expr_equals(&infix.left, &infix.right)
-            }
-            _ => false,
-        }
+        matches!(expr, Expression::BooleanLiteral(b) if b.value)
     }
 
     /// Check if expression is always FALSE
     fn is_always_false(&self, expr: &Expression) -> bool {
-        match expr {
-            Expression::BooleanLiteral(b) => !b.value,
-            Expression::Infix(infix) => {
-                // 1 = 2 is always false
-                if infix.op_type == InfixOperator::Equal
-                    && let (Expression::IntegerLiteral(l), Expression::IntegerLiteral(r)) =
-                        (infix.left.as_ref(), infix.right.as_ref())
-                {
-                    return l.value != r.value;
-                }
-                false
-            }
-            _ => false,
-        }
-    }
-
-    /// Check if expression is a literal that can never be NULL
-    fn is_non_null_literal(expr: &Expression) -> bool {
-        matches!(
-            expr,
-            Expression::IntegerLiteral(_)
-                | Expression::FloatLiteral(_)
-                | Expression::StringLiteral(_)
-                | Expression::BooleanLiteral(_)
-        )
+        matches!(expr, Expression::BooleanLiteral(b) if !b.value)
     }
 
     /// Check if two expressions are structurally equal
@@ -463,7 +432,9 @@ impl ExpressionSimplifier {
             }
             (Expression::IntegerLiteral(a), Expression::IntegerLiteral(b)) => a.value == b.value,
             (Expression::FloatLiteral(a), Expression::FloatLiteral(b)) => a.value == b.value,
-            (Expression::StringLiteral(a), Expression::StringLiteral(b)) => a.value == b.value,
+            (Expression::StringLiteral(_), Expression::StringLiteral(_)) => {
+                expressions_equivalent(a, b)
+            }
             (Expression::BooleanLiteral(a), Expression::BooleanLiteral(b)) => a.value == b.value,
             (Expression::NullLiteral(_), Expression::NullLiteral(_)) => true,
             (Expression::Infix(a), Expression::Infix(b)) => {
@@ -485,45 +456,15 @@ impl ExpressionSimplifier {
         right: &Expression,
         op: InfixOperator,
     ) -> Option<bool> {
-        match (left, right) {
-            (Expression::IntegerLiteral(l), Expression::IntegerLiteral(r)) => Some(match op {
-                InfixOperator::Equal => l.value == r.value,
-                InfixOperator::NotEqual => l.value != r.value,
-                InfixOperator::LessThan => l.value < r.value,
-                InfixOperator::LessEqual => l.value <= r.value,
-                InfixOperator::GreaterThan => l.value > r.value,
-                InfixOperator::GreaterEqual => l.value >= r.value,
-                _ => return None,
-            }),
-            (Expression::FloatLiteral(l), Expression::FloatLiteral(r)) => {
-                use crate::core::value::{f64_eq, f64_ge, f64_gt, f64_le, f64_lt, f64_ne};
-                let (l, r) = (l.value, r.value);
-                Some(match op {
-                    InfixOperator::Equal => f64_eq(l, r),
-                    InfixOperator::NotEqual => f64_ne(l, r),
-                    InfixOperator::LessThan => f64_lt(l, r),
-                    InfixOperator::LessEqual => f64_le(l, r),
-                    InfixOperator::GreaterThan => f64_gt(l, r),
-                    InfixOperator::GreaterEqual => f64_ge(l, r),
-                    _ => return None,
-                })
-            }
-            (Expression::StringLiteral(l), Expression::StringLiteral(r)) => Some(match op {
-                InfixOperator::Equal => l.value == r.value,
-                InfixOperator::NotEqual => l.value != r.value,
-                InfixOperator::LessThan => l.value < r.value,
-                InfixOperator::LessEqual => l.value <= r.value,
-                InfixOperator::GreaterThan => l.value > r.value,
-                InfixOperator::GreaterEqual => l.value >= r.value,
-                _ => return None,
-            }),
-            (Expression::BooleanLiteral(l), Expression::BooleanLiteral(r)) => Some(match op {
-                InfixOperator::Equal => l.value == r.value,
-                InfixOperator::NotEqual => l.value != r.value,
-                _ => return None,
-            }),
-            _ => None,
+        let left = literal_value(left)?;
+        let right = literal_value(right)?;
+        let op = infix_to_operator(op)?;
+        if left.data_type() != right.data_type()
+            || (matches!(left, Value::Boolean(_)) && !matches!(op, Operator::Eq | Operator::Ne))
+        {
+            return None;
         }
+        sql_compare_op(&left, op, &right)
     }
 
     /// Try to evaluate arithmetic on constants
@@ -583,6 +524,13 @@ pub fn simplify_expression(expr: &Expression) -> Expression {
 mod tests {
     use super::*;
     use crate::parser::ast::{FloatLiteral, Identifier};
+    use crate::parser::{precedence::Precedence, Parser};
+
+    fn parse(sql: &str) -> Expression {
+        Parser::new(sql)
+            .parse_expression(Precedence::Lowest)
+            .unwrap()
+    }
 
     fn make_int_lit(value: i64) -> Expression {
         Expression::IntegerLiteral(IntegerLiteral {
@@ -663,6 +611,55 @@ mod tests {
             assert!(!lit.value);
         } else {
             panic!("Expected BooleanLiteral(false)");
+        }
+    }
+
+    #[test]
+    fn constant_timestamps_compare_as_instants() {
+        for (op, expected) in [
+            ("=", true),
+            ("<>", false),
+            ("<", false),
+            ("<=", true),
+            (">", false),
+            (">=", true),
+        ] {
+            let expr = parse(&format!(
+                "DATE '2024-01-01' {op} TIMESTAMP '2024-01-01 00:00:00'"
+            ));
+            assert_eq!(simplify_expression(&expr), make_bool_lit(expected), "{op}");
+        }
+    }
+
+    #[test]
+    fn mixed_literal_comparisons_keep_their_runtime_coercion() {
+        for (left, right) in [
+            ("DATE '2024-01-01'", "'2024-01-01 00:00:00'"),
+            ("TIMESTAMP '2024-01-01 00:00:00'", "TIME '00:00:00'"),
+            ("TIMESTAMP '2024-01-01 00:00:00'", "'junk'"),
+            ("1", "'01'"),
+            ("TRUE", "'yes'"),
+        ] {
+            for (a, b) in [(left, right), (right, left)] {
+                let expr = parse(&format!("{a} = {b}"));
+                assert_eq!(simplify_expression(&expr), expr, "{a} = {b}");
+            }
+        }
+        let expr = parse("NOT (DATE '2024-01-01' = '2024-01-01')");
+        assert_eq!(simplify_expression(&expr), expr);
+
+        let expr = parse("v = DATE '2024-01-01' OR v = '2024-01-01'");
+        assert_eq!(simplify_expression(&expr), expr);
+    }
+
+    #[test]
+    fn constant_temporal_membership_and_ranges_keep_their_operands() {
+        for sql in [
+            "DATE '2024-01-01' IN ('2024-01-01 00:00:00')",
+            "DATE '2024-01-01' BETWEEN '2024-01-01' AND TIMESTAMP '2024-01-02 00:00:00'",
+        ] {
+            let expr = parse(sql);
+            assert_eq!(simplify_expression(&expr), expr, "{sql}");
         }
     }
 

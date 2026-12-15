@@ -16,7 +16,7 @@
 //! merged into the statement that reads it, which then reads the table
 
 use crate::common::SmartString;
-use crate::core::DataType;
+use crate::core::{DataType, Schema};
 use crate::parser::ast::{
     AliasedExpression, Expression, GroupByModifier, Identifier, InfixExpression, InfixOperator,
     PrefixOperator, SelectStatement,
@@ -198,18 +198,9 @@ impl Executor {
         // The statement's WHERE compares the table's columns as it compared
         // the subquery's, which have no type: with literals of their type,
         // and with columns of the same type
-        let typed = |a: &Expression, b: &Expression| match (a, b) {
-            (Expression::Parameter(_), _) | (_, Expression::Parameter(_)) => false,
-            _ => match (is_column(a), is_column(b)) {
-                (true, true) => column_type(a).is_some_and(|t| column_type(b) == Some(t)),
-                (true, false) => column_type(a).is_some_and(|t| literal_fits(t, b)),
-                (false, true) => column_type(b).is_some_and(|t| literal_fits(t, a)),
-                (false, false) => true,
-            },
-        };
         let outer_where = match stmt.where_clause.as_deref() {
             Some(condition) => match read.map(condition)? {
-                mapped if cannot_fail(&mapped, &typed) => Some(mapped),
+                mapped if typed_filter_cannot_fail(&mapped, &schema, &own) => Some(mapped),
                 _ => return None,
             },
             None => None,
@@ -260,7 +251,7 @@ impl Executor {
 }
 
 /// Whether `inner` only names columns of one table and filters its rows
-fn merges_inner(inner: &SelectStatement) -> bool {
+pub(super) fn merges_inner(inner: &SelectStatement) -> bool {
     inner.with.is_none()
         && !inner.distinct
         && inner.distinct_on.is_empty()
@@ -302,6 +293,26 @@ fn named(expr: Expression, name: String) -> Expression {
             quoted: true,
         },
     })
+}
+
+/// A filter over table columns and literals that need no conversion.
+pub(super) fn typed_filter_cannot_fail(
+    condition: &Expression,
+    schema: &Schema,
+    own: &impl Fn(&Identifier) -> bool,
+) -> bool {
+    let column_type =
+        |expr: &Expression| named_column(expr, own).and_then(|name| schema.get_column_type(name));
+    let typed = |a: &Expression, b: &Expression| match (a, b) {
+        (Expression::Parameter(_), _) | (_, Expression::Parameter(_)) => false,
+        _ => match (is_column(a), is_column(b)) {
+            (true, true) => column_type(a).is_some_and(|t| column_type(b) == Some(t)),
+            (true, false) => column_type(a).is_some_and(|t| literal_fits(t, b)),
+            (false, true) => column_type(b).is_some_and(|t| literal_fits(t, a)),
+            (false, false) => true,
+        },
+    };
+    cannot_fail(condition, &typed)
 }
 
 /// Whether `condition` gives a truth value for every row without an error:

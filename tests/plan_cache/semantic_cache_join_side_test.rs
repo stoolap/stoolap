@@ -102,6 +102,95 @@ fn a_narrower_side_filter_is_answered_from_a_wider_one() {
     );
 }
 
+fn typed_table(name: &str, file: bool, dir: &tempfile::TempDir) -> Database {
+    let db = if file {
+        Database::open(&format!("file://{}", dir.path().display())).unwrap()
+    } else {
+        Database::open(&format!("memory://semantic_typed_{name}")).unwrap()
+    };
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, flag BOOLEAN, f FLOAT, ts TIMESTAMP, j JSON)",
+        (),
+    ).unwrap();
+    db.execute(
+        "INSERT INTO t VALUES (1, 1, NULL, 1.5, '2024-01-01 00:00:00', '{}')",
+        (),
+    )
+    .unwrap();
+    if file {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    db
+}
+
+fn ids(db: &Database, sql: &str) -> Vec<i64> {
+    db.query(sql, ())
+        .unwrap()
+        .map(|r| r.unwrap().get(0).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_build_narrowing_the_probe_entry_uses_the_boolean_type() {
+    let sql = "WITH p AS (SELECT * FROM t WHERE v < 2),
+                    b AS (SELECT * FROM t WHERE v < 2 AND flag IS DISTINCT FROM 'junk')
+               SELECT p.id FROM p JOIN b ON p.id = b.id LIMIT 1";
+    for file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = typed_table("join", file, &dir);
+        let rows = ids(&db, sql);
+        let stats = db.semantic_cache_stats().unwrap();
+        assert_eq!((stats.misses, stats.subsumption_hits), (1, 1));
+        assert!(rows.is_empty(), "file {file}: {rows:?}");
+    }
+}
+
+#[test]
+fn a_narrower_where_reads_constants_as_the_table_scan_does() {
+    for file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = typed_table("where", file, &dir);
+        assert_eq!(ids(&db, "SELECT * FROM t WHERE v < 2"), [1]);
+        for (predicate, passes) in [
+            ("flag IS DISTINCT FROM 'junk'", false),
+            ("t.flag IS NOT DISTINCT FROM 'junk'", true),
+            ("id IN ('1','3')", true),
+            ("f BETWEEN '1.4' AND '1.6'", true),
+            ("ts < '2024-01-02 00:00:00'", true),
+            ("j <> '[]'", false),
+            ("'1.5' = f", true),
+        ] {
+            let sql = format!("SELECT * FROM t WHERE v < 2 AND {predicate}");
+            let expected = if passes { vec![1] } else { vec![] };
+            let before = db.semantic_cache_stats().unwrap().subsumption_hits;
+            db.execute("BEGIN", ()).unwrap();
+            assert_eq!(ids(&db, &sql), expected, "uncached: {sql}");
+            db.execute("ROLLBACK", ()).unwrap();
+            let got = ids(&db, &sql);
+            assert_eq!(
+                db.semantic_cache_stats().unwrap().subsumption_hits,
+                before + 1,
+                "{sql}"
+            );
+            assert_eq!(got, expected, "file {file}: {sql}");
+        }
+        let stmt = db
+            .prepare("SELECT * FROM t WHERE v < 2 AND flag IS DISTINCT FROM $1")
+            .unwrap();
+        for (param, count) in [("junk", 0), ("true", 1), ("junk", 0)] {
+            let n = stmt
+                .query((param,))
+                .unwrap()
+                .try_fold(0, |n, row| row.map(|_| n + 1))
+                .unwrap();
+            assert_eq!(n, count, "{param}");
+        }
+        let before = db.semantic_cache_stats().unwrap();
+        assert_eq!(ids(&db, "SELECT * FROM t WHERE v < '2'"), [1]);
+        assert_eq!(db.semantic_cache_stats().unwrap().misses, before.misses + 1);
+    }
+}
+
 #[test]
 fn a_sealed_side_read_by_need_leaves_no_partial_rows_in_the_cache() {
     let dir = tempfile::tempdir().unwrap();
