@@ -1629,6 +1629,8 @@ pub(crate) struct HotIds {
     root: crate::common::CowBTree<VersionChainEntry>,
     ids: crate::core::RowIdVec,
     at: usize,
+    /// Versions passed in chains since the deadline was last charged
+    unpaid: usize,
 }
 
 /// The fewest ids of a run [`HotIds::fill`] takes from a walk over the keys
@@ -1688,9 +1690,11 @@ impl HotIds {
             let (least, most) = run.iter().fold((i64::MAX, i64::MIN), |(least, most), &id| {
                 (least.min(id), most.max(id))
             });
-            let span = (most as i128 - least as i128 + 1) as usize;
+            let span = usize::try_from(most as i128 - least as i128 + 1)
+                .ok()
+                .filter(|&span| run.len() >= WALKED_RUN && span <= run.len() * WALKED_SPAN);
             walked.clear();
-            if run.len() >= WALKED_RUN && span <= run.len() * WALKED_SPAN {
+            if let Some(span) = span {
                 walked.resize(span, None);
                 for (keys, chains) in self.root.range_chunks(least..=most) {
                     for (key, chain) in keys.iter().zip(chains) {
@@ -1706,9 +1710,13 @@ impl HotIds {
                 let Some(chain) = chain else {
                     continue;
                 };
-                let meter = (Deadline::NONE, &mut 0);
-                let Some(row) = seen_row::<_, false>(chain, &checker, txn_id, &mut last, meter)?
-                else {
+                // Each version a chain passes is charged as well
+                let meter = (deadline, &mut self.unpaid);
+                let row = match deadline.is_none() {
+                    true => seen_row::<_, false>(chain, &checker, txn_id, &mut last, meter)?,
+                    false => seen_row::<_, true>(chain, &checker, txn_id, &mut last, meter)?,
+                };
+                let Some(row) = row else {
                     continue;
                 };
                 // A row as long as the schema is asked before it is copied
@@ -6818,6 +6826,7 @@ impl VersionStore {
             root: self.snapshot_versions(),
             ids,
             at: 0,
+            unpaid: 0,
         })
     }
 
