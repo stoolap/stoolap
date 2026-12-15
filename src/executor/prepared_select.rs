@@ -6766,11 +6766,19 @@ impl Builder<'_> {
             Form::Exists(_) => StatementForm::Exists,
             Form::Members { read_as, test, .. } => StatementForm::Members(read_as, test),
         };
+        let collect_where = !uncorrelated
+            && matches!(
+                form,
+                StatementForm::Members(_, MemberTest::In | MemberTest::Quantified(..))
+            )
+            && sq.offset.is_some()
+            && sq.limit.is_none()
+            && sq.order_by.is_empty();
         let block = StatementBlock {
             run: StatementRun {
                 statement,
                 classification: std::sync::OnceLock::new(),
-                compiled: NestedPlan::default(),
+                compiled: NestedPlan::collecting_where(collect_where),
             },
             form,
             windowed: windowed_block(sq),
@@ -14941,8 +14949,10 @@ impl Executor {
         // A DISTINCT over such an output flows too, each row checked as it
         // passes. An OFFSET without a LIMIT skips the rows the WHERE passes
         // before any item is computed for them, so a later row's error comes
-        // when that row is read, and one among the skipped rows at the first
+        // when that row is read, and one among the skipped rows at the first next
+        let collect_where = plan.is_some_and(|plan| plan.collect_where);
         let flowing = runner.failed_slots.is_none()
+            && !collect_where
             && (distinct.is_some() || stmt.order_by.is_empty() && limit.is_none());
         // Computed items that ask no block flow through the shared projection
         let items = (flowing && !projection.whole_row && projection.columns.is_none())
@@ -14987,7 +14997,8 @@ impl Executor {
             && !stmt.order_by.is_empty()
             && distinct.is_none()
             && !prepared.asks_blocks();
-        let take = match (sorts || sorts_all, distinct.is_some() || flows) {
+        let stream = !collect_where && (distinct.is_some() || flows);
+        let take = match (sorts || sorts_all, stream) {
             (true, _) => Take::Collected,
             (false, true) => Take::Stream,
             (false, false) => Take::Kept,
@@ -18720,12 +18731,28 @@ impl PreparedRunner<'_> {
     /// when it asks another block, a read fails or a candidate failed,
     /// whose error stays with the row that needs it
     pub(crate) fn bound_program(&self, program: &SharedProgram) -> Option<SharedProgram> {
-        let unknown_value = program.ops().iter().any(|op| {
-            matches!(op, Op::ExecScalarSubquery(_) | Op::ExecExists(_))
-                && self.known_op(op).is_none()
-        });
-        if unknown_value {
-            return None;
+        if !program.has_subqueries() {
+            return Some(self.bound_now(program, false));
+        }
+        // Honor jumps over unread sets before binding any member test.
+        let mut skipped_until = 0;
+        for (at, op) in program.ops().iter().enumerate() {
+            match op {
+                Op::And(to)
+                | Op::Or(to)
+                | Op::CaseWhen(to)
+                | Op::CaseThen(to)
+                | Op::JumpIfNotNull(to) => skipped_until = skipped_until.max(*to as usize),
+                Op::ExecScalarSubquery(_) | Op::ExecExists(_) if self.known_op(op).is_none() => {
+                    return None;
+                }
+                Op::ExecInSubquery(_) | Op::ExecQuantified(..)
+                    if at < skipped_until && !self.knows(op) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
         }
         for op in program.ops() {
             if let Op::ExecInSubquery(index) | Op::ExecQuantified(index, ..) = op {

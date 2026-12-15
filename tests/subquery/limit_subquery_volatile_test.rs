@@ -12,11 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A LIMIT and an OFFSET spelled alike keep their own counts, also in a
-//! statement the executor rebuilds after reading them. The only test of
-//! this binary: it registers a function process-wide
+//! Evaluation order around LIMIT, OFFSET and subqueries.
 
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, MutexGuard, Once};
 
 use stoolap::core::{Result, Value};
 use stoolap::functions::scalar::SleepFunction;
@@ -24,6 +23,15 @@ use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
 use stoolap::Database;
 
 static CALLS: AtomicI64 = AtomicI64::new(0);
+static SERIAL: Mutex<()> = Mutex::new(());
+static REGISTER: Once = Once::new();
+
+fn counter() -> MutexGuard<'static, ()> {
+    let guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    REGISTER.call_once(|| global_registry().register_scalar::<NextCount>().unwrap());
+    CALLS.store(0, Ordering::Relaxed);
+    guard
+}
 
 #[derive(Default)]
 struct NextCount;
@@ -51,7 +59,7 @@ impl ScalarFunction for NextCount {
 
 #[test]
 fn a_limit_and_an_offset_spelled_alike_keep_their_own_counts() {
-    global_registry().register_scalar::<NextCount>().unwrap();
+    let _guard = counter();
     let db = Database::open("memory://limit_subquery_volatile").unwrap();
     db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
         .unwrap();
@@ -68,4 +76,58 @@ fn a_limit_and_an_offset_spelled_alike_keep_their_own_counts() {
         .collect();
     assert_eq!(CALLS.load(Ordering::Relaxed), 2, "each count read once");
     assert_eq!(ids, [3], "LIMIT 1 OFFSET 2");
+}
+
+fn short_circuit(dsn: &str, sealed: bool, offset: &str, want: &[i64]) {
+    let _guard = counter();
+    let db = Database::open(dsn).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+        "INSERT INTO u VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    if sealed {
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    let member = "id IN (SELECT NEXT_COUNT() + 1000 FROM u)";
+    for predicate in [
+        format!("NEXT_COUNT() <= 2 OR {member}"),
+        format!("NOT (NEXT_COUNT() > 2 AND {member})"),
+        format!("CASE WHEN NEXT_COUNT() <= 2 THEN TRUE ELSE {member} END"),
+        format!("COALESCE(NEXT_COUNT() <= 2, {member})"),
+    ] {
+        CALLS.store(0, Ordering::Relaxed);
+        let sql = format!("SELECT id FROM t WHERE {predicate}{offset}");
+        let ids: Vec<i64> = db
+            .query(&sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert_eq!(ids, want, "{sql}");
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2, "{sql}");
+    }
+}
+
+#[test]
+fn a_short_circuited_member_subquery_does_not_run_without_offset() {
+    short_circuit("memory://member_short_circuit_plain", false, "", &[1, 2]);
+}
+
+#[test]
+fn a_short_circuited_member_subquery_does_not_run_with_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let sealed = format!(
+        "file://{}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    );
+    short_circuit(
+        "memory://member_short_circuit_offset",
+        false,
+        " OFFSET 1",
+        &[2],
+    );
+    short_circuit(&sealed, true, " OFFSET 1", &[2]);
 }

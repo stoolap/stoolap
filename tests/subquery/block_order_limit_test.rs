@@ -17,7 +17,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 use stoolap::test_failpoints::{prepared_exists_counts, prepared_scalar_runs, random_draws};
-use stoolap::{Database, Params};
+use stoolap::{Database, Params, Value};
 
 // The counters are process-wide
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -70,6 +70,88 @@ fn prepared_line(db: &Database, sql: &str) -> String {
 
 fn scalar(block: &str) -> String {
     format!("SELECT id, ({block}) FROM t ORDER BY id")
+}
+
+#[test]
+fn a_correlated_member_block_keeps_the_same_where_read_for_equal_offsets() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let file = format!(
+        "file://{}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    );
+    for dsn in ["memory://correlated_member_equal_offsets", &file] {
+        let db = Database::open(dsn).unwrap();
+        for sql in [
+            "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE i (id INTEGER PRIMARY KEY, note TEXT)",
+            "INSERT INTO o VALUES (2)",
+            "INSERT INTO i VALUES (1, '2'), (2, '2'), (3, 'bad')",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        if dsn == file {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        for bad in [true, false] {
+            if !bad {
+                db.execute("UPDATE i SET note = '0' WHERE id = 3", ())
+                    .unwrap();
+                if dsn == file {
+                    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+                }
+            }
+            for test in ["IN", "= ANY", "<= ALL"] {
+                for offset in [1, 0] {
+                    for (count, params) in [
+                        (offset.to_string(), vec![]),
+                        ("$1".to_string(), vec![Value::Integer(offset)]),
+                        ("$1 + 0".to_string(), vec![Value::Integer(offset)]),
+                    ] {
+                        let sql = format!(
+                            "SELECT o.id {test} (SELECT i.id FROM i \
+                             WHERE CAST(i.note AS INTEGER) = o.id OFFSET {count}) FROM o"
+                        );
+                        let result: stoolap::core::Result<Vec<bool>> = db
+                            .query(&sql, params)
+                            .and_then(|rows| rows.map(|row| row?.get::<bool>(0)).collect());
+                        if bad {
+                            assert_eq!(
+                                result.expect_err(&sql).to_string(),
+                                "type error: cannot cast TEXT 'bad' to INTEGER",
+                                "{sql}, offset {offset}"
+                            );
+                        } else {
+                            assert_eq!(result.unwrap(), [test != "<= ALL" || offset == 1], "{sql}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unconditional_member_set_does_not_stop_streaming() {
+    let _guard = serial();
+    let db = Database::open("memory://unconditional_member_can_stream").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1, '1'), (2, '1'), (3, 'bad')",
+        "INSERT INTO u VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    for predicate in [
+        "CAST(note AS INTEGER) IN (SELECT id FROM u)",
+        "CAST(note AS INTEGER) IN (SELECT id FROM u) AND id > 0",
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {predicate} OFFSET 1");
+        let mut rows = db.query(&sql, ()).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap().get::<i64>(0).unwrap(), 2);
+        assert!(rows.next().unwrap().is_err(), "{sql}");
+    }
 }
 
 #[test]
