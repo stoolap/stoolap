@@ -1008,7 +1008,12 @@ impl Executor {
     ) -> Result<Box<dyn QueryResult>> {
         let mut last_result: Box<dyn QueryResult> = Box::new(ExecResult::empty());
         for (i, statement) in program.statements.iter().enumerate() {
-            last_result = self.run_statement(statement, ctx_of(i))?;
+            let mut result = self.run_statement(statement, ctx_of(i))?;
+            if i + 1 == program.statements.len() {
+                last_result = result;
+            } else {
+                result::discard_rows(&mut *result)?;
+            }
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::program_statement_done();
         }
@@ -1232,7 +1237,8 @@ impl Executor {
                     }
                 }
                 let compiled = compiled.or(tree_plan.as_deref());
-                self.execute_select_with_plan(stmt, ctx, plan_classification, compiled)
+                // The statement's caller reads its answer
+                self.execute_select_with_plan(stmt, ctx, plan_classification, compiled, true)
             }
 
             // Transaction control

@@ -37,6 +37,7 @@ use std::sync::Arc;
 use crate::api::params::{NamedParams, ParamVec};
 use crate::core::{Error, Result, Value};
 use crate::executor::context::ExecutionContext;
+use crate::executor::result::discard_rows;
 use crate::executor::{
     bind_named, bind_program, check_program_params, value_in, CachedPlanRef, Executor,
 };
@@ -324,10 +325,14 @@ impl Transaction {
         let mut last_result: Option<Box<dyn QueryResult>> = None;
         for (i, statement) in program.statements.iter().enumerate() {
             runs_in_transaction(statement)?;
-            let result = self
+            let mut result = self
                 .executor
                 .execute_checked_statement(statement, ctx_of(i))?;
-            last_result = Some(result);
+            if i + 1 == program.statements.len() {
+                last_result = Some(result);
+            } else {
+                discard_rows(&mut *result)?;
+            }
         }
         last_result.ok_or(Error::NoStatementsToExecute)
     }

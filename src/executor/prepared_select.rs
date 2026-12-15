@@ -73,7 +73,7 @@ use super::prepared_join::{JoinSide, JoinSides, Shelf, SideLeaf};
 use super::projection::{Item, Projection};
 use super::pushdown::{self, coerce_constant, read_as_column, scan_compares};
 use super::query::{
-    any_constant_term, has_constant_term, true_for_no_row, ColumnSource, OutputLayout,
+    any_constant_term, has_constant_term, true_for_no_row, ColumnSource, OutputLayout, ReadAhead,
 };
 use super::query_cache::{CompiledExecution, NestedPlan, PlanValidity};
 use super::query_classification::{get_classification, QueryClassification};
@@ -4498,6 +4498,7 @@ pub(crate) struct RowsRead<'p> {
     /// The windows run over the groups
     windowed: bool,
     constant_where: bool,
+    pruned: Option<bool>,
     source_values: Option<&'p [Box<[SharedProgram]>]>,
     /// The output asks the statement's blocks, which the run answers
     blocks: bool,
@@ -4516,16 +4517,18 @@ impl RowsRead<'_> {
         ctx: &ExecutionContext,
         registry: &FunctionRegistry,
     ) -> bool {
-        // Every value of a VALUES list is evaluated, as the general path does
-        self.constant_where
-            && !matches!(
-                stmt.table_expr.as_deref(),
-                Some(Expression::ValuesSource(_))
-            )
-            && stmt
-                .where_clause
-                .as_deref()
-                .is_some_and(|w| true_for_no_row(w, ctx, registry))
+        self.pruned.unwrap_or_else(|| {
+            // Every value of a VALUES list is evaluated, as the general path does
+            self.constant_where
+                && !matches!(
+                    stmt.table_expr.as_deref(),
+                    Some(Expression::ValuesSource(_))
+                )
+                && stmt
+                    .where_clause
+                    .as_deref()
+                    .is_some_and(|w| true_for_no_row(w, ctx, registry))
+        })
     }
 
     /// The scan the plan chose
@@ -4756,6 +4759,7 @@ impl PreparedSelect {
             windows: Some(&self.windows),
             windowed: self.windowed,
             constant_where: self.constant_where,
+            pruned: None,
             source_values: self.source_values.as_deref(),
             blocks: false,
             distinct_grouped: self.distinct_grouped,
@@ -9830,6 +9834,7 @@ enum GroupedSource {
 pub(crate) struct GroupedRun<'s> {
     pub(crate) held: Arc<PreparedGrouped>,
     source: Option<(StatementSource<'s>, SmartString)>,
+    pruned: Option<bool>,
 }
 
 impl GroupedRun<'_> {
@@ -10555,6 +10560,7 @@ impl PreparedGrouped {
             windows: Some(&self.windows),
             windowed: self.classification.has_window_functions,
             constant_where: self.constant_where,
+            pruned: None,
             source_values: self.source_values.as_deref(),
             blocks: true,
             distinct_grouped: false,
@@ -10614,11 +10620,17 @@ impl Executor {
             return Ok(Some(GroupedRun {
                 held: Arc::clone(held),
                 source: None,
+                pruned: None,
             }));
         }
         let inner_ctx = ctx.with_incremented_query_depth();
-        // A grouped statement reads every row
-        let (source, scope_name) = self.read_source(stmt, plan, ctx, &inner_ctx, None)?;
+        // A grouped statement reads every row as it runs
+        let read = (None, true);
+        let OpenedSource {
+            source,
+            scope_name,
+            pruned,
+        } = self.read_source(stmt, plan, ctx, &inner_ctx, read)?;
         let scope_name = scope_name.cloned().unwrap_or_default();
         let columns = source.as_ref().and_then(StatementSource::columns);
         if let Some(held) = held.filter(|p| {
@@ -10628,6 +10640,7 @@ impl Executor {
             return Ok(Some(GroupedRun {
                 held,
                 source: source.map(|source| (source, scope_name)),
+                pruned,
             }));
         }
         let (schema, kind) = match (columns, base_table) {
@@ -10671,6 +10684,7 @@ impl Executor {
         Ok(Some(GroupedRun {
             held: prepared,
             source: source.map(|source| (source, scope_name)),
+            pruned,
         }))
     }
 
@@ -12001,7 +12015,8 @@ impl Executor {
     /// as `run` reads a prepared statement's rows: from the `offset`-th up
     /// to `limit` of them, with the table's layout. A side read whole is
     /// answered by the semantic cache as a `SELECT *` by its WHERE is, and
-    /// kept there when the cache misses
+    /// kept there when the cache misses and the join reads every row of it,
+    /// `read_whole`
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn join_side_rows(
         &self,
@@ -12009,7 +12024,7 @@ impl Executor {
         run: &PreparedRunner<'_>,
         (side, where_): (usize, &PreparedWhere),
         (name, alias): (&str, &str),
-        (ctx, conditions): (&ExecutionContext, Option<&Expression>),
+        (ctx, conditions, read_whole): (&ExecutionContext, Option<&Expression>, bool),
         extra: Option<&Expression>,
         limit: Option<usize>,
         offset: usize,
@@ -12038,7 +12053,7 @@ impl Executor {
         // A row that leaves an unread column out, or carries its row id, is
         // no row of a `SELECT *`; the stamp is taken before the rows are read
         let whole_rows = !where_.widen && (where_.needed.is_none() || !table.narrows_scans());
-        let stamp = (whole_rows && Self::semantic_rows_fit(&*table))
+        let stamp = whole_rows
             .then(|| self.semantic_write_stamp(name, ctx))
             .flatten();
         let Some(stamp) = stamp else {
@@ -12056,8 +12071,10 @@ impl Executor {
         let columns = table.schema().column_names_arc();
         let params = has_parameters.then(|| ctx.params());
         let shown = || CompactArc::clone(&columns);
+        // Filtered at once where a miss below reads ahead
+        let deadline = (ctx.deadline_of_call(), read_whole);
         if let Some((result, _)) =
-            self.semantic_cache_answer(name, &columns, predicate, params, stamp, shown)?
+            self.semantic_cache_answer(name, &columns, predicate, params, stamp, deadline, shown)?
         {
             return Ok((result, table.layout_token()));
         }
@@ -12071,18 +12088,23 @@ impl Executor {
             limit,
             offset,
         )?;
-        // A first seal after the check above may have let the scan leave
-        // unread columns out; volumes go away only with a commit the stamp
-        // predates, so a table still without them gave whole rows
-        if where_.needed.is_some() && table.narrows_scans() {
+        // A side the join may stop reading is not read ahead. A first seal
+        // after the check above may have let the scan leave unread columns
+        // out; volumes go away only with a commit the stamp predates, so a
+        // table still without them gave whole rows
+        if !read_whole || (where_.needed.is_some() && table.narrows_scans()) {
             return Ok((result, token));
         }
-        let rows = Self::materialize_result(result, ctx.deadline_of_call())?;
-        self.semantic_write(name, &columns, rows.rows(), predicate, params, stamp);
-        Ok((
-            Box::new(ExecutorResult::with_arc_columns(columns, rows)),
-            token,
-        ))
+        let limit = self.semantic_cache.max_rows();
+        match Self::semantic_read_ahead(result, limit, ctx.deadline_of_call())? {
+            // A longer side is not kept, and comes as it is read
+            ReadAhead::Over(result) => Ok((result, token)),
+            ReadAhead::Fits(rows) => {
+                self.semantic_write(name, &columns, rows.rows(), predicate, params, stamp);
+                let rows = ExecutorResult::with_arc_columns(columns, rows);
+                Ok((Box::new(rows.with_deadline(ctx.deadline_of_call())), token))
+            }
+        }
     }
 
     /// Table `name` of side `side` of the join `held`, refused as changed
@@ -13400,11 +13422,13 @@ impl Executor {
         run: &StatementRun,
         ctx: &ExecutionContext,
     ) -> Result<(Vec<String>, RowVec)> {
+        // Read whole below
         let result = self.execute_source_statement(
             &run.statement,
             ctx,
             Some(&run.classification),
             Some(&run.compiled),
+            true,
         )?;
         let columns = result.columns().to_vec();
         Ok((
@@ -13829,17 +13853,19 @@ impl Executor {
     /// table under its own plan in `plan`, a table function's rows read once,
     /// or without FROM the one row without columns.
     /// A table function generates at most `first` rows when the caller
-    /// needs no more
+    /// needs no more; a derived table reads its answer ahead for the
+    /// semantic cache only when the caller reads `whole` the rows
     fn read_source<'s>(
         &self,
         stmt: &'s SelectStatement,
         plan: Option<&NestedPlan>,
         ctx: &'s ExecutionContext,
         inner_ctx: &ExecutionContext,
-        first: Option<usize>,
-    ) -> Result<(Option<StatementSource<'s>>, Option<&'s SmartString>)> {
+        (first, whole): (Option<usize>, bool),
+    ) -> Result<OpenedSource<'s>> {
         let named = |alias: &'s Option<Identifier>| alias.as_ref().map(|alias| &alias.value_lower);
-        Ok(match stmt.table_expr.as_deref() {
+        let mut pruned = None;
+        let (source, scope_name) = match stmt.table_expr.as_deref() {
             Some(Expression::TableSource(ts)) => {
                 let name = &ts.name.value_lower;
                 let source = match (self.named(ctx, name)?, &ts.as_of) {
@@ -13862,7 +13888,15 @@ impl Executor {
             }
             Some(Expression::SubquerySource(ss)) => {
                 let plan = plan.and_then(|plan| plan.from(stmt));
-                let result = self.execute_derived(ss, inner_ctx, plan)?;
+                let registry = global_registry();
+                if whole && PreparedSelect::constant_where(stmt, registry) {
+                    pruned = stmt
+                        .where_clause
+                        .as_deref()
+                        .map(|w| true_for_no_row(w, ctx, registry));
+                }
+                let result =
+                    self.execute_derived(ss, inner_ctx, plan, whole && pruned != Some(true))?;
                 let columns = result.columns().to_vec();
                 (
                     Some(StatementSource::Stream(columns, result)),
@@ -13883,14 +13917,15 @@ impl Executor {
                     .map_or(&function.function.value_lower, |alias| &alias.value_lower);
                 if source_values(stmt.table_expr.as_deref()).is_some() {
                     let columns = Self::tvf_columns(function)?;
-                    return Ok((
+                    (
                         Some(StatementSource::Function(columns, function)),
                         Some(scope),
-                    ));
+                    )
+                } else {
+                    let (rows, columns) =
+                        self.tvf_rows(function, None, stmt.where_clause.as_deref(), first, ctx)?;
+                    (Some(StatementSource::Stream(columns, rows)), Some(scope))
                 }
-                let (rows, columns) =
-                    self.tvf_rows(function, None, stmt.where_clause.as_deref(), first, ctx)?;
-                (Some(StatementSource::Stream(columns, rows)), Some(scope))
             }
             None => {
                 let mut row = RowVec::with_capacity(1);
@@ -13898,6 +13933,11 @@ impl Executor {
                 (Some(StatementSource::Rows(Vec::new(), row)), None)
             }
             _ => return Err(Error::internal("a prepared statement without one table")),
+        };
+        Ok(OpenedSource {
+            source,
+            scope_name,
+            pruned,
         })
     }
 
@@ -14031,9 +14071,10 @@ impl Executor {
         let Some((source, _)) = grouped.source else {
             return Ok(None);
         };
-        let prepared = held
+        let mut prepared = held
             .rows_read()
             .ok_or_else(|| Error::internal("a grouped statement without its source's read"))?;
+        prepared.pruned = grouped.pruned;
         if source.columns().is_none() {
             return Err(Error::internal(
                 "a grouped statement read its table as rows",
@@ -14545,7 +14586,7 @@ impl Executor {
     /// `limit` rows past `offset` passed, and both are applied here
     pub(crate) fn execute_prepared_select(
         &self,
-        stmt: &SelectStatement,
+        (stmt, classification): (&SelectStatement, &QueryClassification),
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
         limit: Option<usize>,
@@ -14553,13 +14594,24 @@ impl Executor {
     ) -> Result<PreparedOutput> {
         let inner_ctx = ctx.with_incremented_query_depth();
         // Without a WHERE or an ORDER BY the first rows are the answer,
-        // unless the statement aggregates them or computes windows over them
+        // unless the statement aggregates them or computes windows over them,
+        // which reads every row of its source as it runs
+        let whole = classification.has_aggregation
+            || classification.has_window_functions
+            || stmt
+                .distinct_on
+                .iter()
+                .any(QueryClassification::expression_has_window_function);
         let first = limit
             .filter(|_| stmt.where_clause.is_none() && stmt.order_by.is_empty())
-            .filter(|_| !PreparedSelect::aggregates(stmt))
-            .filter(|_| !PreparedSelect::computes_windows(stmt))
+            .filter(|_| !whole)
             .map(|limit| limit.saturating_add(offset));
-        let (source, scope_name) = self.read_source(stmt, plan, ctx, &inner_ctx, first)?;
+        let read = (first, whole);
+        let OpenedSource {
+            source,
+            scope_name,
+            pruned,
+        } = self.read_source(stmt, plan, ctx, &inner_ctx, read)?;
         let compiled = plan.map(NestedPlan::slot);
         let source = match (source, stmt.table_expr.as_deref()) {
             (Some(source), _) => source,
@@ -14668,6 +14720,8 @@ impl Executor {
         // The window step computes the SELECT list over every row the read
         // passes, unless the statement aggregates them; the finishing steps
         // follow it
+        let mut rows_read = prepared.rows_read();
+        rows_read.pruned = pruned;
         if prepared.windowed && !prepared.aggregated {
             let computed = prepared.computed.as_ref().unwrap_or(stmt);
             let bound = (!stmt.set_operations.is_empty()).then_some(limit);
@@ -14677,7 +14731,7 @@ impl Executor {
             let (names, rows, order) = match source {
                 StatementSource::Table(table) => {
                     let names = read_names(table.schema(), prepared.where_.widen);
-                    let run = (&runner, prepared.rows_read());
+                    let run = (&runner, rows_read);
                     let plan = window;
                     match self.window_table_rows(computed, ctx, run, &*table, (&names, plan))? {
                         WindowRows::Answer(result) => {
@@ -14689,7 +14743,7 @@ impl Executor {
                     }
                 }
                 source => {
-                    let run = (&runner, prepared.rows_read());
+                    let run = (&runner, rows_read);
                     let (names, rows) = self.window_source_rows(computed, ctx, run, source)?;
                     (names, rows, (None, None))
                 }
@@ -14728,7 +14782,7 @@ impl Executor {
                 StatementSource::Table(table) => read_names(table.schema(), prepared.where_.widen),
                 other => CompactArc::new(other.columns().unwrap_or_default().to_vec()),
             };
-            let run = (&runner, prepared.rows_read());
+            let run = (&runner, rows_read);
             let computed = prepared.computed.as_ref().unwrap_or(stmt);
             let bound = (!stmt.set_operations.is_empty()).then_some(limit);
             let computed = &*bounded_branch(computed, bound);
@@ -14771,7 +14825,7 @@ impl Executor {
             target.is_none_or(|target| rows.len() < target)
         };
         // A WHERE that keeps no row reads no row
-        let keeps_none = prepared.keeps_no_row(stmt, ctx, global_registry());
+        let keeps_none = rows_read.keeps_no_row(stmt, ctx, global_registry());
         // A DISTINCT of one column answers with the values the table keeps
         let column = stmt
             .distinct
@@ -15185,6 +15239,13 @@ impl SourceRow for &Row {
     fn into_row(self) -> Row {
         self.clone()
     }
+}
+
+struct OpenedSource<'s> {
+    source: Option<StatementSource<'s>>,
+    scope_name: Option<&'s SmartString>,
+    /// The WHERE's pruning decision, if needed before opening the source.
+    pruned: Option<bool>,
 }
 
 /// What a prepared statement reads its rows from
@@ -17908,7 +17969,7 @@ impl PreparedRunner<'_> {
         crate::test_failpoints::prepared_scalar_next();
         if let Answer::Statement(kept, block) = &sq.answer {
             let read = || {
-                let mut rows = self.block_statement(index, block, caller, site)?;
+                let mut rows = self.block_statement(index, block, caller, site, false)?;
                 let mut value = None;
                 while rows.next() {
                     if value.is_some() {
@@ -18255,7 +18316,7 @@ impl PreparedRunner<'_> {
             .ok_or_else(|| Error::internal("unknown prepared subquery"))?;
         if let Answer::Statement(kept, block) = &sq.answer {
             let read = || {
-                let mut rows = self.block_statement(index, block, caller, site)?;
+                let mut rows = self.block_statement(index, block, caller, site, false)?;
                 let exists = rows.next();
                 match rows.last_error() {
                     Some(e) => Err(e),
@@ -18415,7 +18476,7 @@ impl PreparedRunner<'_> {
                 let StatementForm::Members(read_as, test) = block.form else {
                     return Err(Error::internal("a block run for its members that has none"));
                 };
-                let mut rows = self.block_statement(index, block, caller, site)?;
+                let mut rows = self.block_statement(index, block, caller, site, true)?;
                 let mut values = Vec::new();
                 while rows.next() {
                     Member::of_row(rows.take_row(), row.len(), read_as).push_into(&mut values);
@@ -18463,7 +18524,7 @@ impl PreparedRunner<'_> {
                 };
                 return set.answer_values(tested);
             }
-            let mut rows = self.block_statement(index, block, caller, site)?;
+            let mut rows = self.block_statement(index, block, caller, site, false)?;
             let mut fold = MemberFold::new(test);
             while rows.next() {
                 let member = Member::of_row(rows.take_row(), tested.len(), read_as);
@@ -18586,7 +18647,7 @@ impl PreparedRunner<'_> {
         let width = sq.member_width();
         let answer = self.read_once(index, || {
             self.kept(kept, || {
-                let mut rows = self.block_statement(index, block, caller, site)?;
+                let mut rows = self.block_statement(index, block, caller, site, true)?;
                 let mut values = Vec::new();
                 while rows.next() {
                     Member::of_row(rows.take_row(), width, read_as).push_into(&mut values);
@@ -19405,6 +19466,7 @@ impl PreparedRunner<'_> {
         block: &StatementBlock,
         caller: &ExecuteContext,
         site: &HoleSet,
+        read_ahead: bool,
     ) -> Result<Box<dyn crate::storage::traits::QueryResult>> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::prepared_strategy_ran(
@@ -19419,6 +19481,7 @@ impl PreparedRunner<'_> {
             &ctx,
             Some(&block.run.classification),
             Some(&block.run.compiled),
+            read_ahead,
         )
     }
 
@@ -19427,11 +19490,13 @@ impl PreparedRunner<'_> {
         crate::test_failpoints::prepared_strategy_ran(
             crate::test_failpoints::PreparedStrategy::Statement,
         );
+        // Read whole below
         let mut result = self.executor.execute_select_with_plan(
             &run.statement,
             &self.ctx,
             Some(&run.classification),
             Some(&run.compiled),
+            true,
         )?;
         let mut values = Vec::new();
         while result.next() {

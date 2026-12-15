@@ -448,6 +448,9 @@ struct SideRead<'a> {
     bare: Option<&'a NestedPlan>,
     /// A side that is a join keeps both columns of a pair it merges
     apart: bool,
+    /// The join reads every row of the side before its first row, so the
+    /// side's answer may be read ahead for the semantic cache
+    whole: bool,
 }
 
 /// A WHERE asked of joined rows, bound to what the statement's run holds
@@ -746,6 +749,14 @@ pub(crate) enum EarlySemantic {
     NotTried,
 }
 
+/// An answer read ahead for the semantic cache
+pub(crate) enum ReadAhead {
+    /// The whole answer, within the cache's rows per entry
+    Fits(RowVec),
+    /// A longer answer: the rows read, then the rest of the same result
+    Over(Box<dyn QueryResult>),
+}
+
 use super::aggregation::{FeedInput, PartRun, RowSource};
 use super::context::{ExecutionContext, SemanticMiss, StatementSnapshot};
 use super::expr_key::ExprKey;
@@ -780,7 +791,8 @@ use super::query_cache::{CachedPlanRef, CompiledExecution, NestedPlan};
 use super::query_classification::{get_classification, QueryClassification};
 use super::result::{
     AliasedResult, DistinctOnResult, DistinctResult, ExecResult, ExecutorResult, FilteredResult,
-    LimitedResult, OrderLimitPath, OrderedResult, ProjectedResult, RadixOrderSpec, TopNResult,
+    LimitedResult, NarrowedResult, OrderLimitPath, OrderedResult, PrefixedResult, ProjectedResult,
+    RadixOrderSpec, TopNResult,
 };
 use super::row_count::{row_counts, rows_needed, static_row_counts, RowCounts};
 use super::utils::compute_join_projection;
@@ -1929,15 +1941,18 @@ impl Executor {
 
     /// `execute_select` with the cached plan's classification slot, so
     /// repeated executions skip the AST hash and the global
-    /// classification-cache mutex after the first resolution.
+    /// classification-cache mutex after the first resolution. `read_ahead`
+    /// as [`Self::select_for_consumer`] takes it
     pub(crate) fn execute_select_with_plan(
         &self,
         stmt: &SelectStatement,
         ctx: &ExecutionContext,
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
+        read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
-        let result = self.select_with_plan(stmt, ctx, plan_classification, compiled)?;
+        let result =
+            self.select_for_consumer(stmt, ctx, plan_classification, compiled, read_ahead)?;
         // A column read through a FROM entry shows as `entry.name`
         if !result
             .columns()
@@ -1963,8 +1978,10 @@ impl Executor {
         ctx: &ExecutionContext,
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
+        read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
-        let result = self.select_with_plan(stmt, ctx, plan_classification, compiled)?;
+        let result =
+            self.select_for_consumer(stmt, ctx, plan_classification, compiled, read_ahead)?;
         if !result
             .columns()
             .iter()
@@ -1987,21 +2004,28 @@ impl Executor {
         source: &SubqueryTableSource,
         ctx: &ExecutionContext,
         compiled: Option<&NestedPlan>,
+        read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
+        let stmt = &source.subquery;
         match source.keeps_names {
-            true => self.select_with_plan(&source.subquery, ctx, None, compiled),
-            false => self.execute_source_statement(&source.subquery, ctx, None, compiled),
+            true => self.select_for_consumer(stmt, ctx, None, compiled, read_ahead),
+            false => self.execute_source_statement(stmt, ctx, None, compiled, read_ahead),
         }
     }
 
     /// `execute_select_with_plan` with each column under its internal name,
-    /// which its caller shows as a statement's output or a source's columns
-    pub(crate) fn select_with_plan(
+    /// which its caller shows as a statement's output or a source's columns.
+    /// A miss reads the answer ahead for the semantic cache only when
+    /// `read_ahead`: the caller reads every row of it, so no row read ahead
+    /// is one it would not read. A consumer that may stop early can still
+    /// use a hit
+    pub(crate) fn select_for_consumer(
         &self,
         stmt: &SelectStatement,
         ctx: &ExecutionContext,
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
+        read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
         ctx.check_deadline()?;
 
@@ -2029,13 +2053,19 @@ impl Executor {
         if let Some(ordered) = self.ordered_plan(stmt, ctx, compiled) {
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::join_order_ran();
-            return self.select_with_plan(&ordered.order.stmt, ctx, None, Some(&ordered.plan));
+            return self.select_for_consumer(
+                &ordered.order.stmt,
+                ctx,
+                None,
+                Some(&ordered.plan),
+                read_ahead,
+            );
         }
 
         // A FROM subquery that only names columns and filters is read as
         // its table, under every path the table's statement takes
         if let Some(merged) = self.held_merge(stmt, ctx, compiled) {
-            return self.select_with_plan(&merged, ctx, None, compiled);
+            return self.select_for_consumer(&merged, ctx, None, compiled, read_ahead);
         }
 
         // Check for CTEs (WITH clause). A statement with one keeps every
@@ -2063,10 +2093,10 @@ impl Executor {
                 && !grouped()
                 && !self.run_keeps_join_plan(slot, stmt, with, ctx)
             {
-                return self.execute_select_with_ctes(stmt, ctx, compiled);
+                return self.execute_select_with_ctes(stmt, ctx, compiled, read_ahead);
             }
             if let Some(inlined) = self.try_inline_ctes(stmt, with) {
-                return self.select_with_plan(&inlined, ctx, None, compiled);
+                return self.select_for_consumer(&inlined, ctx, None, compiled, read_ahead);
             }
             let snapshot = match ctx.statement_snapshot() {
                 Some(_) => None,
@@ -2076,7 +2106,14 @@ impl Executor {
             return self.run_over_cut_ctes(stmt, with, compiled, ctx, |ctes| {
                 let ctx = ctx.with_cte_data(ctes.data());
                 let at = (reads_blocks, false);
-                self.select_rows_with_plan(stmt, &ctx, at, plan_classification, compiled)
+                self.select_rows_with_plan(
+                    stmt,
+                    &ctx,
+                    at,
+                    plan_classification,
+                    compiled,
+                    read_ahead,
+                )
             });
         }
         self.select_rows_with_plan(
@@ -2085,6 +2122,7 @@ impl Executor {
             (reads_blocks, false),
             plan_classification,
             compiled,
+            read_ahead,
         )
     }
 
@@ -2097,6 +2135,7 @@ impl Executor {
         (reads_blocks, spelled): (bool, bool),
         plan_classification: Option<&std::sync::OnceLock<Arc<QueryClassification>>>,
         compiled: Option<&NestedPlan>,
+        read_ahead: bool,
     ) -> Result<Box<dyn QueryResult>> {
         // The subquery is read once, before any path reads a row, with the
         // CTEs of the statement bound
@@ -2131,7 +2170,14 @@ impl Executor {
                     .is_ok_and(|again| again.is_none()),
                 "a statement's rowid spelled twice"
             );
-            return self.select_rows_with_plan(&spelled, ctx, (false, true), None, compiled);
+            return self.select_rows_with_plan(
+                &spelled,
+                ctx,
+                (false, true),
+                None,
+                compiled,
+                read_ahead,
+            );
         }
 
         // A statement of the prepared family runs on that path and no other,
@@ -2288,7 +2334,9 @@ impl Executor {
             {
                 let predicate = simplified.as_ref().unwrap_or(where_expr);
                 let params = classification.where_has_parameters.then(|| ctx.params());
-                self.semantic_source_answer(source, stmt, predicate, params, stamp, ctx)?
+                // Filtered at once where a miss below reads ahead
+                let whole = read_ahead;
+                self.semantic_source_answer(source, stmt, predicate, params, stamp, ctx, whole)?
             }
             _ => None,
         };
@@ -2303,33 +2351,37 @@ impl Executor {
                 (true, false) => (limit, offset),
             };
             // An answer kept for the cache is the WHERE's whole one, read
-            // only over a table small enough for the cache to take it; the
-            // caller then skips the OFFSET's rows
-            let semantic_stamp = semantic_stamp.filter(|(source, _)| {
-                self.prepared_table(&source.name.value_lower, ctx, None)
-                    .is_ok_and(|table| Self::semantic_rows_fit(&*table))
-            });
+            // ahead up to the rows an entry keeps; the caller then skips the
+            // OFFSET's rows
+            let semantic_stamp = semantic_stamp.filter(|_| read_ahead);
             let offset = if semantic_stamp.is_some() { 0 } else { offset };
-            let (result, columns, applied, visible, layout, distinct) =
-                self.execute_prepared_select(stmt, ctx, compiled, limit, offset)?;
+            let (result, columns, applied, visible, layout, distinct) = self
+                .execute_prepared_select((stmt, &classification), ctx, compiled, limit, offset)?;
             let result = match (semantic_stamp, stmt.where_clause.as_deref()) {
-                (Some((source, stamp)), Some(where_expr)) => {
-                    let rows = Self::materialize_result(result, ctx.deadline_of_call())?;
-                    let predicate = match ctx.semantic_miss(stmt) {
-                        Some(miss) => miss.simplified.as_deref().unwrap_or(where_expr),
-                        None => simplified.as_ref().unwrap_or(where_expr),
-                    };
-                    let table_name = &source.name.value_lower;
-                    let params = classification.where_has_parameters.then(|| ctx.params());
-                    self.semantic_write(
-                        table_name,
-                        &columns,
-                        rows.rows(),
-                        predicate,
-                        params,
-                        stamp,
-                    );
-                    Box::new(ExecutorResult::with_arc_columns(columns.clone(), rows))
+                (Some((source, stamp)), Some(where_expr)) if !distinct => {
+                    let limit = self.semantic_cache.max_rows();
+                    match Self::semantic_read_ahead(result, limit, ctx.deadline_of_call())? {
+                        // A longer answer is not kept, and comes as it is read
+                        ReadAhead::Over(result) => result,
+                        ReadAhead::Fits(rows) => {
+                            let predicate = match ctx.semantic_miss(stmt) {
+                                Some(miss) => miss.simplified.as_deref().unwrap_or(where_expr),
+                                None => simplified.as_ref().unwrap_or(where_expr),
+                            };
+                            let table_name = &source.name.value_lower;
+                            let params = classification.where_has_parameters.then(|| ctx.params());
+                            self.semantic_write(
+                                table_name,
+                                &columns,
+                                rows.rows(),
+                                predicate,
+                                params,
+                                stamp,
+                            );
+                            let rows = ExecutorResult::with_arc_columns(columns.clone(), rows);
+                            Box::new(rows.with_deadline(ctx.deadline_of_call()))
+                        }
+                    }
                 }
                 _ => result,
             };
@@ -3472,12 +3524,14 @@ impl Executor {
         let output_columns = || {
             CompactArc::new(self.get_output_column_names(&stmt.columns, &all_columns, Some(alias)))
         };
+        // A statement's own read, which a miss reads ahead
         match self.semantic_cache_answer(
             table_name,
             &all_columns,
             predicate,
             params,
             stamp,
+            (ctx.deadline_of_call(), true),
             output_columns,
         )? {
             Some((result, _)) => Ok(EarlySemantic::Hit(result)),
@@ -3506,13 +3560,6 @@ impl Executor {
             && Self::reads_cacheable_rows(ctx)
             && filter()
             && !ctx.has_cte_by_lower(table)
-    }
-
-    /// Whether `table`'s rows may fit a semantic cache entry, so collecting
-    /// an answer over it for the cache can pay off; an upper bound, so a
-    /// larger table's answers stream
-    pub(crate) fn semantic_rows_fit(table: &dyn crate::storage::traits::Table) -> bool {
-        table.row_count_hint() <= super::semantic_cache::DEFAULT_MAX_CACHED_ROWS
     }
 
     /// The stamp a semantic cache entry of `table_name` is written under,
@@ -3558,7 +3605,9 @@ impl Executor {
 
     /// The cached answer to `stmt`, a SELECT * of `source` filtered by
     /// `where_expr`, shaped as the table scan shapes the answers it takes
-    /// from the cache; None on a miss
+    /// from the cache; None on a miss. `whole`: its reader reads every row,
+    /// as [`Self::semantic_cache_answer`] takes it
+    #[allow(clippy::too_many_arguments)]
     fn semantic_source_answer(
         &self,
         source: &SimpleTableSource,
@@ -3567,6 +3616,7 @@ impl Executor {
         params: Option<&[Value]>,
         stamp: super::semantic_cache::CacheStamp,
         ctx: &ExecutionContext,
+        whole: bool,
     ) -> Result<Option<SelectOutput>> {
         let table_name = &source.name.value_lower;
         let table = self.prepared_table(table_name, ctx, None)?;
@@ -3581,6 +3631,7 @@ impl Executor {
             where_expr,
             params,
             stamp,
+            (ctx.deadline_of_call(), whole),
             output_columns,
         )?
         else {
@@ -3598,7 +3649,11 @@ impl Executor {
     /// The cached rows of `table_name` over `all_columns` whose WHERE the
     /// cache reads as `where_expr`, shown under `output_columns`; `params`
     /// are the values of one holding parameters, which the cache reads as
-    /// the literals they are written as
+    /// the literals they are written as; the rows are charged to `deadline`
+    /// as they are given. A wider answer is filtered as it is read, unless
+    /// `whole`: a reader of every row, which a miss reads ahead, is told of
+    /// the filter's error before the answer returns, as the miss tells it
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn semantic_cache_answer(
         &self,
         table_name: &str,
@@ -3606,6 +3661,7 @@ impl Executor {
         where_expr: &Expression,
         params: Option<&[Value]>,
         stamp: super::semantic_cache::CacheStamp,
+        (deadline, whole): (Deadline, bool),
         output_columns: impl FnOnce() -> CompactArc<Vec<String>>,
     ) -> Result<Option<CachedAnswer>> {
         use super::semantic_cache::{CacheLookupResult, SemanticCache};
@@ -3631,26 +3687,23 @@ impl Executor {
                 let columns = output_columns();
                 let result =
                     ExecutorResult::with_arc_columns_shared_rows(CompactArc::clone(&columns), rows);
-                Ok(Some((Box::new(result), columns)))
+                Ok(Some((Box::new(result.with_deadline(deadline)), columns)))
             }
             CacheLookupResult::SubsumptionHit {
                 rows,
                 filter,
                 columns,
             } => {
-                let filtered: RowVec = SemanticCache::filter_rows(
-                    (*rows).clone(),
-                    &filter,
-                    &columns,
-                    global_registry(),
-                )?
-                .into_iter()
-                .enumerate()
-                .map(|(i, row)| (i as i64, row))
-                .collect();
+                // Judged as read, so a reader that stops early judges no
+                // row past its last; a reader of every row, at once
+                let filter = SemanticCache::filter_program(&filter, &columns)?;
                 let columns = output_columns();
                 let result =
-                    ExecutorResult::with_arc_columns(CompactArc::clone(&columns), filtered);
+                    NarrowedResult::new(CompactArc::clone(&columns), rows, filter, deadline);
+                let result = match whole {
+                    true => result.judged()?,
+                    false => result,
+                };
                 Ok(Some((Box::new(result), columns)))
             }
             CacheLookupResult::Miss => Ok(None),
@@ -4402,6 +4455,7 @@ impl Executor {
             plan: side_plan(0),
             bare: bare_plan(0),
             apart,
+            whole: false,
         };
         let right_read = SideRead {
             filter: match (sourced[1], reads_plain[1]) {
@@ -4413,6 +4467,7 @@ impl Executor {
             plan: side_plan(1),
             bare: bare_plan(1),
             apart,
+            whole: false,
         };
         let where_blocks = statement_run.and_then(|run| run.site(false));
         let pair_blocks = statement_run.and_then(|run| run.site(true));
@@ -4617,6 +4672,10 @@ impl Executor {
             };
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::test_failpoints::join_side_ran();
+            let right_read = SideRead {
+                whole: true,
+                ..right_read
+            };
             let (right_result, right_cols, _, _) = self.read_join_side(
                 &join_source.right,
                 ctx,
@@ -4909,7 +4968,13 @@ impl Executor {
                     })
                 };
 
-                // Execute outer side with limit optimization for true early termination
+                // Execute outer side with limit optimization for true early
+                // termination; without a limit the join below collects every
+                // joined row, reading the outer side whole
+                let outer_read = SideRead {
+                    whole: join_limit.is_none(),
+                    ..outer_read
+                };
                 #[cfg(any(test, feature = "test-failpoints"))]
                 crate::test_failpoints::join_side_ran();
                 let (outer_result, outer_cols, outer_bounded, outer_token) = self.read_join_side(
@@ -5730,6 +5795,17 @@ impl Executor {
                     true => (build_limit, None),
                     false => (None, build_limit),
                 };
+                // The build side is read whole below unless cut at the
+                // limit, the probe side as it streams
+                let whole = build_limit.is_none();
+                let left_read = SideRead {
+                    whole: whole && build_left,
+                    ..left_read
+                };
+                let right_read = SideRead {
+                    whole: whole && !build_left,
+                    ..right_read
+                };
                 let limit = limit as u64;
                 // Execute both sides
                 #[cfg(any(test, feature = "test-failpoints"))]
@@ -6004,6 +6080,10 @@ impl Executor {
                     |expr: &Expression, read: SideRead<'_>, keys: Option<&Expression>| {
                         #[cfg(any(test, feature = "test-failpoints"))]
                         crate::test_failpoints::join_side_ran();
+                        let read = SideRead {
+                            whole: true,
+                            ..read
+                        };
                         let (result, columns, _, _) =
                             self.read_join_side(expr, side_ctx, read, keys, None, 0)?;
                         Ok::<_, Error>((Self::materialize_result_arc(result, deadline)?, columns))
@@ -6472,13 +6552,15 @@ impl Executor {
             _ => unreachable!("parse_view_statement validates this is a SELECT"),
         };
 
-        // Execute the view's query with incremented depth, under its own plan
+        // Execute the view's query with incremented depth, under its own plan;
+        // its reader may stop early, as CREATE VIEW reads no row of it
         let nested_ctx = ctx.with_incremented_view_depth();
         let result = self.execute_source_statement(
             view_select,
             &nested_ctx,
             Some(&view_plan.classification),
             Some(&view_plan.compiled),
+            false,
         )?;
         let columns = match view_def.columns() {
             Some(columns) => columns,
@@ -6782,7 +6864,7 @@ impl Executor {
             };
             let alias = ts.alias.as_ref().unwrap_or(&ts.name).value.as_str();
             let table = (ts.name.value_lower.as_str(), alias);
-            let read = (ctx, side.filter);
+            let read = (ctx, side.filter, side.whole);
             let side = (index, where_);
             let (result, token) =
                 self.join_side_rows(run.blocks, run.run, side, table, read, extra, limit, offset)?;
@@ -6821,7 +6903,8 @@ impl Executor {
                 (result, columns, false, None)
             }
             (None, Some((ss, plan))) => {
-                let (result, columns) = self.derived_side_rows(ss, ctx, filter, plan)?;
+                let (result, columns) =
+                    self.derived_side_rows(ss, ctx, filter, plan, side.whole)?;
                 (result, columns, false, None)
             }
             // A held statement is one statement: the side's with its own
@@ -6935,7 +7018,7 @@ impl Executor {
         ));
         let mut select_all = Self::select_all_of(source.clone(), filter);
         select_all.limit = Some(Box::new(super::dml::answer_parameter(cut.params().len())));
-        let result = self.execute_source_statement(&select_all, &cut, None, Some(plan))?;
+        let result = self.execute_source_statement(&select_all, &cut, None, Some(plan), false)?;
         let columns: Vec<String> = (result.columns().iter())
             .map(|c| match alias {
                 Some(alias) => qualified(alias, bare_name(c)),
@@ -6982,16 +7065,19 @@ impl Executor {
     }
 
     /// A derived table's rows and its columns qualified by its alias, those
-    /// `filter` passes, its statement run under `plan` when it holds one
+    /// `filter` passes, its statement run under `plan` when it holds one,
+    /// read ahead for the semantic cache when the join reads it `whole`
     fn derived_side_rows(
         &self,
         ss: &SubqueryTableSource,
         ctx: &ExecutionContext,
         filter: Option<&Expression>,
         plan: Option<&NestedPlan>,
+        whole: bool,
     ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
         let subquery_ctx = ctx.with_incremented_query_depth();
-        let result = self.execute_source_statement(&ss.subquery, &subquery_ctx, None, plan)?;
+        let result =
+            self.execute_source_statement(&ss.subquery, &subquery_ctx, None, plan, whole)?;
         let columns = result.columns().to_vec();
 
         // Prefix column names with subquery alias (required for proper ON condition resolution)
@@ -7044,6 +7130,34 @@ impl Executor {
             return Err(err);
         }
         Ok(rows)
+    }
+
+    /// `result`'s rows when it ends within `limit` of them, so the semantic
+    /// cache may keep them; past that, the rows read and then the rest of
+    /// the same result. Each row read is charged to `deadline`, and an error
+    /// within the rows read is returned here
+    pub(crate) fn semantic_read_ahead(
+        mut result: Box<dyn QueryResult>,
+        limit: usize,
+        deadline: Deadline,
+    ) -> Result<ReadAhead> {
+        let estimate = result.estimated_count();
+        let capacity = estimate.unwrap_or(0).min(limit + 1);
+        let mut rows = RowVec::with_capacity(capacity);
+        let mut row_id = 0i64;
+        while result.next() {
+            deadline.charge(DeadlineSite::Result, 1)?;
+            rows.push((row_id, result.take_row()));
+            row_id += 1;
+            if rows.len() > limit {
+                let result = PrefixedResult::new(rows, result, estimate, deadline);
+                return Ok(ReadAhead::Over(Box::new(result)));
+            }
+        }
+        if let Some(err) = result.last_error() {
+            return Err(err);
+        }
+        Ok(ReadAhead::Fits(rows))
     }
 
     /// The inner table of a join: from the explicit transaction when one is
