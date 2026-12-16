@@ -104,75 +104,28 @@ fn distinct_limit_zero_refuses_a_name_two_columns_carry() {
 }
 
 #[test]
-fn a_zero_limit_join_computes_its_table_functions_arguments() {
-    let db = Database::open("memory://zero_limit_join_function_arguments").unwrap();
+fn a_zero_limit_join_binds_the_names_of_a_computed_side() {
+    let db = Database::open("memory://zero_limit_join_computed_side").unwrap();
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY)",
         "INSERT INTO t VALUES (1)",
     ] {
         db.execute(sql, ()).unwrap();
     }
-    let series = "generate_series(CAST('bad' AS INTEGER), 3) s";
-    let sources = [
-        format!("{series} CROSS JOIN t"),
-        format!("t CROSS JOIN {series}"),
-        format!("{series} INNER JOIN t ON t.id = s.value"),
-        format!("{series} CROSS JOIN t CROSS JOIN t t2"),
-    ];
-    for source in &sources {
-        for filter in ["FALSE", "FALSE AND s.value = (SELECT 1)", "s.value = 1"] {
-            let sql = format!("SELECT s.value FROM {source} WHERE {filter} LIMIT 0");
+    for side in [
+        "generate_series((SELECT 1), 3) s",
+        "(VALUES ((SELECT 1))) AS s(value)",
+    ] {
+        for join in [
+            format!("{side} CROSS JOIN t"),
+            format!("t CROSS JOIN {side}"),
+        ] {
+            let sql = format!("SELECT s.value FROM {join} WHERE s.missing = 1 LIMIT 0");
             let found = db
                 .query(&sql, ())
                 .and_then(|result| result.collect::<Result<Vec<_>, _>>());
-            assert!(found.unwrap_err().to_string().contains("bad"), "{sql}");
+            assert!(found.unwrap_err().to_string().contains("missing"), "{sql}");
         }
-    }
-    // Without a LIMIT the WHERE keeps no row, and the series is not made
-    let sql = format!("SELECT s.value FROM {series} CROSS JOIN t WHERE FALSE");
-    assert_eq!(rows(&db, &sql, ()), ["value"]);
-}
-
-#[test]
-fn zero_limit_skips_outer_filters_and_sort_keys_regardless_of_source() {
-    let db = Database::open("memory://zero_limit_source_shapes").unwrap();
-    for sql in [
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)",
-        "INSERT INTO t VALUES (1, 'bad')",
-        "CREATE VIEW v AS SELECT s FROM t",
-    ] {
-        db.execute(sql, ()).unwrap();
-    }
-    for source in [
-        "SELECT s FROM (SELECT s FROM t) d",
-        "SELECT s FROM v",
-        "WITH c AS (SELECT 'bad' AS s) SELECT s FROM c",
-        "WITH c(s) AS (SELECT 'bad' AS s) SELECT s FROM c",
-    ] {
-        for limit in ["0", "0 + 0", "(SELECT 0)", "0 OFFSET 0"] {
-            let sql = format!("{source} WHERE CAST(s AS INTEGER) > 0 ORDER BY s LIMIT {limit}");
-            assert_eq!(rows(&db, &sql, ()), ["s"], "{sql}");
-        }
-    }
-    for order in ["", " ORDER BY value"] {
-        for good in ["1", "(SELECT 1)"] {
-            let sql = format!("SELECT value FROM generate_series({good}, 20000000){order} LIMIT 0");
-            assert_eq!(rows(&db, &sql, ()), ["value"], "{sql}");
-        }
-        for bad in ["CAST('bad' AS INTEGER)", "(SELECT CAST('bad' AS INTEGER))"] {
-            let sql = format!("SELECT value FROM generate_series({bad}, 3){order} LIMIT 0");
-            let found = db
-                .query(&sql, ())
-                .and_then(|result| result.collect::<Result<Vec<_>, _>>());
-            assert!(found.unwrap_err().to_string().contains("bad"), "{sql}");
-        }
-    }
-    for suffix in ["WHERE missing = 1", "ORDER BY missing"] {
-        let sql = format!("SELECT s FROM (SELECT s FROM t) d {suffix} LIMIT 0");
-        let found = db
-            .query(&sql, ())
-            .and_then(|result| result.collect::<Result<Vec<_>, _>>());
-        assert!(found.unwrap_err().to_string().contains("missing"), "{sql}");
     }
 }
 

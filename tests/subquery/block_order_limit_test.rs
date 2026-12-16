@@ -110,11 +110,6 @@ fn a_correlated_member_block_keeps_the_same_where_read_for_equal_offsets() {
                         ("$1".to_string(), vec![Value::Integer(offset)]),
                         ("$1 + 0".to_string(), vec![Value::Integer(offset)]),
                     ] {
-                        // A computed OFFSET of 0 runs the block as a
-                        // statement, which flows and stops at its member
-                        if bad && offset == 0 && count == "$1 + 0" {
-                            continue;
-                        }
                         let sql = format!(
                             "SELECT o.id {test} (SELECT i.id FROM i \
                              WHERE CAST(i.note AS INTEGER) = o.id OFFSET {count}) FROM o"
@@ -961,7 +956,7 @@ fn an_exists_list_binds_names_without_compiling_nested_values() {
 }
 
 #[test]
-fn a_zero_limit_skips_where_and_sort_without_skipping_statement_values() {
+fn a_zero_limit_cut_skips_where_and_sort_for_every_count_spelling() {
     let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
     let setup = [
@@ -975,38 +970,38 @@ fn a_zero_limit_skips_where_and_sort_without_skipping_statement_values() {
             ("$1 + 0", vec![Value::Integer(0)]),
             ("(SELECT 0)", vec![]),
         ] {
+            let query = |sql: &str| {
+                db.query(sql, params.clone())
+                    .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            };
+            // The block's own cut answers no row; a subquery count runs it
+            // as a statement, which computes them
             for body in [
                 "SELECT id FROM t WHERE id = CAST('bad' AS INTEGER) ORDER BY id",
                 "SELECT id FROM t ORDER BY id = CAST('bad' AS INTEGER)",
                 "SELECT id FROM t ORDER BY CAST(s AS INTEGER)",
                 "SELECT id FROM t WHERE id = (SELECT CAST('bad' AS INTEGER)) ORDER BY id",
+                "SELECT c FROM (VALUES (1)) x(c) WHERE c = CAST('bad' AS INTEGER) ORDER BY c",
+                "SELECT c FROM (VALUES (1), (CAST('bad' AS INTEGER))) x(c)",
+            ] {
+                let sql = format!("SELECT ({body} LIMIT {count})");
+                if count == "(SELECT 0)" {
+                    assert!(
+                        query(&sql).unwrap_err().to_string().contains("bad"),
+                        "{sql}"
+                    );
+                } else {
+                    assert_eq!(column(&db, &sql, 0, params.clone()), [None], "{sql}");
+                }
+            }
+            // A block a statement runs computes them for every spelling
+            for body in [
                 "SELECT id FROM t ORDER BY (SELECT CAST('bad' AS INTEGER))",
                 "SELECT t.id FROM t JOIN t u ON t.id = u.id WHERE CAST(t.s AS INTEGER) + u.id > 0 ORDER BY t.id",
                 "SELECT t.id FROM t JOIN t u ON t.id = u.id ORDER BY CAST(t.s AS INTEGER)",
-                "SELECT c FROM (VALUES (1)) x(c) WHERE c = CAST('bad' AS INTEGER) ORDER BY c",
             ] {
-                let sql = format!("{body} LIMIT {count}");
-                assert!(column(&db, &sql, 0, params.clone()).is_empty(), "{sql}");
-                assert_eq!(column(&db, &format!("SELECT ({sql})"), 0, params.clone()), [None], "{sql}");
-            }
-            let values =
-                format!("SELECT c FROM (VALUES (1), (CAST('bad' AS INTEGER))) x(c) LIMIT {count}");
-            let query = |sql: &str| {
-                db.query(sql, params.clone())
-                    .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-            };
-            assert!(
-                query(&values).unwrap_err().to_string().contains("bad"),
-                "{values}"
-            );
-            let scalar = format!("SELECT ({values})");
-            if count == "(SELECT 0)" {
-                assert!(
-                    query(&scalar).unwrap_err().to_string().contains("bad"),
-                    "{scalar}"
-                );
-            } else {
-                assert_eq!(column(&db, &scalar, 0, params.clone()), [None], "{scalar}");
+                let sql = format!("SELECT ({body} LIMIT {count})");
+                assert!(query(&sql).unwrap_err().to_string().contains("bad"), "{sql}");
             }
             let offset = format!("SELECT (SELECT id FROM t WHERE id = CAST('bad' AS INTEGER) LIMIT {count} OFFSET 1)");
             assert!(
@@ -1210,78 +1205,6 @@ fn a_table_function_cut_stops_generation_at_the_deciding_row() {
         3,
         "only the two skipped rows and the match"
     );
-}
-
-#[test]
-fn a_join_of_a_join_that_keeps_no_row_reads_none_and_binds_its_filter() {
-    use stoolap::test_failpoints::tvf_rows;
-    let _guard = serial();
-    let dir = tempfile::tempdir().unwrap();
-    let setup = [
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
-        "CREATE TABLE r (id INTEGER PRIMARY KEY)",
-        "INSERT INTO t VALUES (1, 1)",
-        "INSERT INTO r VALUES (1)",
-    ];
-    let series = "generate_series(1, 20000000) s";
-    // The series on either side of the join the outer one reads as its left
-    let mut sources = Vec::new();
-    for (inner, outer) in [
-        ("CROSS JOIN", "CROSS JOIN"),
-        ("INNER JOIN", "LEFT JOIN"),
-        ("LEFT JOIN", "INNER JOIN"),
-    ] {
-        let on = |join: &str, condition: &str| match join {
-            "CROSS JOIN" => String::new(),
-            _ => format!(" ON {condition}"),
-        };
-        sources.push(format!(
-            "{series} {inner} t{} {outer} r{}",
-            on(inner, "t.id = s.value"),
-            on(outer, "r.id = t.id")
-        ));
-        sources.push(format!(
-            "t {inner} {series}{} {outer} r{}",
-            on(inner, "s.value = t.id"),
-            on(outer, "r.id = s.value")
-        ));
-    }
-    for db in both("join_of_join_no_rows", &setup, &dir) {
-        for source in &sources {
-            for tail in [
-                "WHERE s.value = 1 ORDER BY s.value LIMIT 0",
-                "WHERE s.value = 1 LIMIT 0",
-                "WHERE s.value = (SELECT 1) LIMIT 0",
-                "WHERE FALSE",
-            ] {
-                let sql = format!("SELECT s.value FROM {source} {tail}");
-                let before = tvf_rows();
-                let rows = db.query(&sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
-                assert_eq!(rows.columns(), ["value"], "{sql}");
-                assert_eq!(rows.count(), 0, "{sql}");
-                assert_eq!(tvf_rows() - before, 0, "{sql}");
-            }
-            for table in ["t", "r", "s"] {
-                for tail in [
-                    "LIMIT 0",
-                    "ORDER BY s.value LIMIT 0",
-                    "AND FALSE",
-                    "AND FALSE LIMIT 0",
-                ] {
-                    let sql =
-                        format!("SELECT s.value FROM {source} WHERE {table}.missing = 1 {tail}");
-                    let found = (db.query(&sql, ())).and_then(|rows| {
-                        rows.map(|row| row.map(|_| ()))
-                            .collect::<Result<Vec<_>, _>>()
-                    });
-                    assert!(
-                        matches!(&found, Err(e) if e.to_string().contains("missing")),
-                        "{sql}: {found:?}"
-                    );
-                }
-            }
-        }
-    }
 }
 
 #[test]

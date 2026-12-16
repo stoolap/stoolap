@@ -4470,13 +4470,6 @@ impl WhereParts {
 /// ORDER BY keys as output columns, each with its direction and NULLS order
 type OrderKeys = Vec<(Option<usize>, bool, Option<bool>)>;
 
-/// The output work that belongs to the SELECT list, not to its sort keys
-#[derive(Debug)]
-struct EagerItems {
-    slots: std::ops::Range<usize>,
-    end_block: usize,
-}
-
 /// One statement shape compiled against its tables' columns
 #[derive(Debug)]
 pub struct PreparedSelect {
@@ -4491,7 +4484,6 @@ pub struct PreparedSelect {
     projection: PreparedProjection,
     /// The uncorrelated member blocks the output reads, read before any row
     ahead: Vec<u16>,
-    select_items: EagerItems,
     output_columns: CompactArc<Vec<String>>,
     /// The output columns the statement shows; the sort's keys follow them
     visible: usize,
@@ -9500,7 +9492,6 @@ impl PreparedSelect {
         // the blocks; an uncorrelated value they read is a run slot, read once
         // before the statement reads a row
         let first_output_block = builder.subqueries.len();
-        let first_output_slot = builder.next_slot;
         let mut output = |expr: &Expression| -> Result<Option<Expression>> {
             if !mentions_subquery(expr) {
                 return Ok(None);
@@ -9513,10 +9504,6 @@ impl PreparedSelect {
             .iter()
             .map(|column| output(unaliased(column)))
             .collect::<Result<Vec<_>>>()?;
-        let select_items = EagerItems {
-            slots: first_output_slot..builder.next_slot,
-            end_block: builder.subqueries.len(),
-        };
         // A key that is a SELECT item holding subqueries reads that item,
         // so its blocks and run slots are the item's
         let repeats = |key: &Expression| {
@@ -9866,7 +9853,6 @@ impl PreparedSelect {
             where_,
             projection,
             ahead,
-            select_items,
             output_columns: CompactArc::new(output_columns),
             visible,
             layout,
@@ -11455,7 +11441,6 @@ pub(crate) struct JoinBlocks {
     /// The uncorrelated member blocks those read, read before the join
     /// reads a row; a value block they read is a run slot
     ahead: Vec<u16>,
-    select_items: EagerItems,
     /// The scope's names for the left side's columns, then the right side's
     pub(crate) left: Vec<String>,
     pub(crate) right: Vec<String>,
@@ -11848,7 +11833,6 @@ impl JoinBlocks {
         // before the join reads a row
         let mut run_slots = Vec::new();
         let first_output_block = builder.subqueries.len();
-        let first_output_slot = builder.next_slot;
         let select = output[0]
             .iter()
             .map(|expr| {
@@ -11860,10 +11844,6 @@ impl JoinBlocks {
                 .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
-        let select_items = EagerItems {
-            slots: first_output_slot..builder.next_slot,
-            end_block: builder.subqueries.len(),
-        };
         // A key reads the SELECT aliases from the projected row, after the
         // joined row's columns
         let keyed = output[1].iter().chain(output[2]).any(Option::is_some);
@@ -12045,7 +12025,6 @@ impl JoinBlocks {
             items,
             key_reads: [order_reads, distinct_reads],
             ahead,
-            select_items,
             left,
             right,
             all: CompactArc::clone(&scope.columns),
@@ -12207,7 +12186,6 @@ impl Executor {
         &'a self,
         held: &'a JoinBlocks,
         ctx: &'a ExecutionContext,
-        no_rows: bool,
     ) -> Result<Option<PreparedRunner<'a>>> {
         let (blocks, holes) = (&held.blocks, &held.joined);
         let inner_ctx = ctx.with_incremented_query_depth();
@@ -12224,7 +12202,8 @@ impl Executor {
             None,
             None,
         );
-        runner.start_output(&held.ahead, holes, no_rows.then_some(&held.select_items))?;
+        runner.fill_run_slots()?;
+        runner.read_ahead(&held.ahead, holes)?;
         Ok(Some(runner))
     }
 
@@ -12496,7 +12475,7 @@ impl Executor {
         (name, ctx): (&str, &ExecutionContext),
         (limit, offset): (Option<usize>, usize),
     ) -> Result<Option<(Box<dyn crate::storage::traits::QueryResult>, bool)>> {
-        let read = self.join_side_source_rows(held, side, (name, ctx), (limit, offset, false))?;
+        let read = self.join_side_source_rows(held, side, (name, ctx), (limit, offset))?;
         let Some((rows, columns, bounded)) = read else {
             return Ok(None);
         };
@@ -12526,17 +12505,15 @@ impl Executor {
 
     /// Side `side` of the join `held` prepared, read from its source before
     /// any of its conditions, a table function's from the `offset`-th up to
-    /// `limit` rows, narrowed by the range of the WHERE unless `unranged`,
-    /// its arguments then computed as a statement reading no row computes
-    /// them; with its columns and whether those were applied. Rows read for
-    /// this run move on as they are; a CTE's are shared
+    /// `limit` rows; with its columns and whether those were applied. Rows
+    /// read for this run move on as they are; a CTE's are shared
     #[allow(clippy::type_complexity)]
     pub(crate) fn join_side_source_rows(
         &self,
         held: &JoinBlocks,
         side: usize,
         (name, ctx): (&str, &ExecutionContext),
-        (limit, offset, unranged): (Option<usize>, usize, bool),
+        (limit, offset): (Option<usize>, usize),
     ) -> Result<
         Option<(
             std::result::Result<Vec<(i64, Row)>, SourceRows>,
@@ -12550,8 +12527,8 @@ impl Executor {
         let rows = match (source, limit) {
             (BlockSource::Function(function, range), Some(limit)) => {
                 let first = Some(limit.saturating_add(offset));
-                let range = range.as_deref().filter(|_| !unranged);
-                let (mut rows, columns) = self.tvf_rows(function, None, range, first, ctx)?;
+                let (mut rows, columns) =
+                    self.tvf_rows(function, None, range.as_deref(), first, ctx)?;
                 if !source_fits(&columns, schema) {
                     return Err(Error::SchemaChanged {
                         table: name.to_string(),
@@ -14177,9 +14154,8 @@ impl Executor {
                         Some(scope),
                     )
                 } else {
-                    let where_clause = stmt.where_clause.as_deref().filter(|_| first != Some(0));
                     let (rows, columns) =
-                        self.tvf_rows(function, None, where_clause, first, ctx)?;
+                        self.tvf_rows(function, None, stmt.where_clause.as_deref(), first, ctx)?;
                     (Some(StatementSource::Stream(columns, rows)), Some(scope))
                 }
             }
@@ -14847,7 +14823,7 @@ impl Executor {
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
         limit: Option<usize>,
-        (offset, read_whole, first_rows, no_rows): (usize, bool, bool, bool),
+        (offset, read_whole, first_rows): (usize, bool, bool),
     ) -> Result<PreparedOutput> {
         let inner_ctx = ctx.with_incremented_query_depth();
         // Without a WHERE or an ORDER BY the first rows are the answer,
@@ -14863,7 +14839,6 @@ impl Executor {
             .filter(|_| stmt.where_clause.is_none() && stmt.order_by.is_empty())
             .filter(|_| !whole)
             .map(|limit| limit.saturating_add(offset));
-        let first = if no_rows { Some(0) } else { first };
         let read = (first, whole);
         let OpenedSource {
             source,
@@ -14937,7 +14912,7 @@ impl Executor {
         // A subquery's probe is chosen by the statement's row count
         let source = match source {
             StatementSource::Stream(columns, mut result)
-                if !no_rows && !prepared.blocks.subqueries.is_empty() =>
+                if !prepared.blocks.subqueries.is_empty() =>
             {
                 let rows = result_rows(&mut *result).collect::<Result<_>>()?;
                 StatementSource::Rows(columns, rows)
@@ -14963,55 +14938,19 @@ impl Executor {
             statement_limit,
         );
         runner.first_rows = first_rows;
-        runner.start_output(
-            &prepared.ahead,
-            &prepared.holes,
-            no_rows.then_some(&prepared.select_items),
-        )?;
+        if !prepared.blocks.run_slots.is_empty() {
+            runner.fill_run_slots()?;
+        }
+        runner.read_ahead(&prepared.ahead, &prepared.holes)?;
         // A table function reads its rows once the blocks answer its arguments
         let source = match (source, prepared.source_values.as_deref()) {
             (StatementSource::Function(columns, function), Some([arguments])) => {
-                let where_clause = stmt.where_clause.as_deref().filter(|_| !no_rows);
+                let where_clause = stmt.where_clause.as_deref();
                 let rows = runner.function_rows(function, arguments, where_clause, first, ctx)?;
                 StatementSource::Stream(columns, rows)
             }
             (source, _) => source,
         };
-        if no_rows {
-            // A DISTINCT run as a grouping names its keys as its groups do
-            if prepared.distinct_grouped {
-                super::query::refuse_ambiguous_inputs(stmt, &prepared.columns, std::iter::empty())?;
-            }
-            if matches!(source, StatementSource::Values(..)) {
-                let programs = prepared
-                    .source_values
-                    .as_deref()
-                    .ok_or_else(|| Error::internal("a VALUES source read without its programs"))?;
-                for row in programs {
-                    ctx.charge(DeadlineSite::Scan, 1)?;
-                    runner.source_row(row)?;
-                }
-                ctx.check_deadline()?;
-            }
-            let (columns, visible, layout) = if prepared.distinct_grouped {
-                let names = self.get_output_column_names(
-                    &stmt.columns,
-                    &prepared.columns,
-                    Some(scope_name),
-                );
-                let visible = names.len();
-                (CompactArc::new(names), visible, None)
-            } else {
-                (
-                    CompactArc::clone(&prepared.output_columns),
-                    prepared.visible,
-                    prepared.layout.clone(),
-                )
-            };
-            let result =
-                ExecutorResult::with_arc_columns(CompactArc::clone(&columns), RowVec::new());
-            return Ok((Box::new(result), columns, true, visible, layout, false));
-        }
         // The window step computes the SELECT list over every row the read
         // passes, unless the statement aggregates them; the finishing steps
         // follow it
@@ -16699,33 +16638,10 @@ impl<'a> PreparedRunner<'a> {
         Ok(())
     }
 
-    fn start_output(
-        &mut self,
-        ahead: &[u16],
-        holes: &HoleSet,
-        only_items: Option<&EagerItems>,
-    ) -> Result<()> {
-        let ahead = match only_items {
-            Some(items) => {
-                self.fill_selected_slots(|slot| items.slots.contains(&slot))?;
-                &ahead[..ahead.partition_point(|&id| usize::from(id) < items.end_block)]
-            }
-            None => {
-                self.fill_run_slots()?;
-                ahead
-            }
-        };
-        self.read_ahead(ahead, holes)
-    }
-
-    fn fill_run_slots(&mut self) -> Result<()> {
-        self.fill_selected_slots(|_| true)
-    }
-
     /// The statement's run slots, each computed once over no row before the
     /// rows. A WHERE slot's error is kept for a row that reads the slot; any
     /// other's is the statement's
-    fn fill_selected_slots(&mut self, keep: impl Fn(usize) -> bool) -> Result<()> {
+    fn fill_run_slots(&mut self) -> Result<()> {
         if self.prepared.run_slots.is_empty() {
             return Ok(());
         }
@@ -16737,9 +16653,6 @@ impl<'a> PreparedRunner<'a> {
                 .exec_over(&empty, &self.base)
                 .with_subquery_executor(self);
             for (slot, program) in &self.prepared.run_slots {
-                if !keep(*slot) {
-                    continue;
-                }
                 let value = vm.execute(program, &exec);
                 let raised = value.is_err()
                     && !self.prepared.where_slots.contains(slot)
