@@ -653,7 +653,152 @@ fn an_exists_reads_no_row_past_the_first_its_offset_leaves() {
 }
 
 #[test]
-fn a_computed_count_runs_its_block_as_a_statement() {
+fn an_exists_list_binds_names_without_compiling_nested_values() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO u VALUES (1)",
+    ];
+    for db in both("exists_list_names_only", &setup, &dir) {
+        for (tail, params) in [
+            ("", vec![]),
+            ("LIMIT 1", vec![]),
+            ("LIMIT $1", vec![Value::Integer(1)]),
+            ("LIMIT $1 + 0", vec![Value::Integer(1)]),
+            ("LIMIT (SELECT 1)", vec![]),
+        ] {
+            for item in ["(SELECT nosuchfn(u.id))", "(SELECT 1, 2)", "u.*"] {
+                let sql = format!("SELECT EXISTS (SELECT {item} FROM u {tail}) FROM t");
+                assert_eq!(
+                    answer(&db, &sql, params.clone()),
+                    Ok(vec![Some(true)]),
+                    "{sql}"
+                );
+            }
+            for (item, name) in [
+                ("(SELECT u.missing)", "missing"),
+                (
+                    "(SELECT EXISTS (SELECT 1 FROM u v WHERE v.missing = 1))",
+                    "missing",
+                ),
+                ("(SELECT 1 FROM nosuch)", "nosuch"),
+                ("z.*", "'z'"),
+                ("t.*", "'t'"),
+            ] {
+                let sql = format!("SELECT EXISTS (SELECT {item} FROM u {tail}) FROM t");
+                let found = answer(&db, &sql, params.clone());
+                assert!(
+                    matches!(&found, Err(message) if message.contains(name)),
+                    "{sql}: {found:?}"
+                );
+            }
+        }
+        let sql = "SELECT EXISTS (SELECT (SELECT $2) FROM u LIMIT $1) FROM t";
+        assert!(answer(&db, sql, vec![Value::Integer(1)]).is_err());
+        assert_eq!(
+            answer(&db, sql, vec![Value::Integer(1), Value::Integer(42)]),
+            Ok(vec![Some(true)])
+        );
+    }
+}
+
+#[test]
+fn a_zero_limit_skips_where_and_sort_without_skipping_statement_values() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO t VALUES (1, 'bad')",
+    ];
+    for db in both("zero_limit_skips_filters_and_keys", &setup, &dir) {
+        for (count, params) in [
+            ("0", vec![]),
+            ("$1", vec![Value::Integer(0)]),
+            ("$1 + 0", vec![Value::Integer(0)]),
+            ("(SELECT 0)", vec![]),
+        ] {
+            for body in [
+                "SELECT id FROM t WHERE id = CAST('bad' AS INTEGER) ORDER BY id",
+                "SELECT id FROM t ORDER BY id = CAST('bad' AS INTEGER)",
+                "SELECT id FROM t ORDER BY CAST(s AS INTEGER)",
+                "SELECT id FROM t WHERE id = (SELECT CAST('bad' AS INTEGER)) ORDER BY id",
+                "SELECT id FROM t ORDER BY (SELECT CAST('bad' AS INTEGER))",
+                "SELECT t.id FROM t JOIN t u ON t.id = u.id WHERE CAST(t.s AS INTEGER) + u.id > 0 ORDER BY t.id",
+                "SELECT t.id FROM t JOIN t u ON t.id = u.id ORDER BY CAST(t.s AS INTEGER)",
+                "SELECT c FROM (VALUES (1)) x(c) WHERE c = CAST('bad' AS INTEGER) ORDER BY c",
+            ] {
+                let sql = format!("{body} LIMIT {count}");
+                assert!(column(&db, &sql, 0, params.clone()).is_empty(), "{sql}");
+                assert_eq!(column(&db, &format!("SELECT ({sql})"), 0, params.clone()), [None], "{sql}");
+            }
+            let values =
+                format!("SELECT c FROM (VALUES (1), (CAST('bad' AS INTEGER))) x(c) LIMIT {count}");
+            let query = |sql: &str| {
+                db.query(sql, params.clone())
+                    .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            };
+            assert!(
+                query(&values).unwrap_err().to_string().contains("bad"),
+                "{values}"
+            );
+            let scalar = format!("SELECT ({values})");
+            if count == "(SELECT 0)" {
+                assert!(
+                    query(&scalar).unwrap_err().to_string().contains("bad"),
+                    "{scalar}"
+                );
+            } else {
+                assert_eq!(column(&db, &scalar, 0, params.clone()), [None], "{scalar}");
+            }
+            let offset = format!("SELECT (SELECT id FROM t WHERE id = CAST('bad' AS INTEGER) LIMIT {count} OFFSET 1)");
+            assert!(
+                query(&offset).unwrap_err().to_string().contains("bad"),
+                "{offset}"
+            );
+        }
+        for sql in [
+            "SELECT COUNT(*) FROM t WHERE CAST(s AS INTEGER) > 0 LIMIT 0",
+            "SELECT id FROM t WHERE CAST(s AS INTEGER) > 0 UNION SELECT id FROM t LIMIT 0",
+            "SELECT ROW_NUMBER() OVER () FROM t WHERE CAST(s AS INTEGER) > 0 LIMIT 0",
+            "SELECT (SELECT CAST(s AS INTEGER) FROM t) FROM t LIMIT 0",
+        ] {
+            assert!(error(&db, sql).contains("bad"), "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_count_reading_a_row_aggregate_or_window_still_fails() {
+    let _guard = serial();
+    let db = setup("block_count_is_statement_constant");
+    for (sql, want) in [
+        (
+            "SELECT (SELECT id FROM u LIMIT id)",
+            "Column 'id' not found",
+        ),
+        (
+            "SELECT (SELECT id FROM u LIMIT t.id) FROM t",
+            "Column 't.id' not found",
+        ),
+        (
+            "SELECT (SELECT id FROM u LIMIT COUNT(*))",
+            "COUNT is not allowed",
+        ),
+        (
+            "SELECT (SELECT id FROM u LIMIT ROW_NUMBER() OVER ())",
+            "ROW_NUMBER is allowed only",
+        ),
+    ] {
+        let found = error(&db, sql);
+        assert!(found.contains(want), "{sql}: {found}");
+    }
+}
+
+#[test]
+fn a_subquery_count_runs_its_block_as_a_statement() {
     let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
     let setup = [
@@ -663,20 +808,21 @@ fn a_computed_count_runs_its_block_as_a_statement() {
         "INSERT INTO u VALUES (1), (2)",
     ];
     let series = "generate_series(1, 10000001)";
-    for db in both("computed_count_statement", &setup, &dir) {
+    for db in both("subquery_count_statement", &setup, &dir) {
         // The table function keeps the bound of its LIMIT
-        let sql = format!("SELECT EXISTS (SELECT value FROM {series} ORDER BY value LIMIT 1 + 0)");
+        let sql =
+            format!("SELECT EXISTS (SELECT value FROM {series} ORDER BY value LIMIT (SELECT 1))");
         assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
         let sql = format!(
-            "SELECT (SELECT value FROM {series} WHERE value = t.id LIMIT 1 + 0) FROM t ORDER BY id"
+            "SELECT (SELECT value FROM {series} WHERE value = t.id LIMIT (SELECT 1)) FROM t ORDER BY id"
         );
         assert_eq!(column(&db, &sql, 0, ()), [Some(1), Some(2)], "{sql}");
         // An EXISTS still binds the SELECT list it does not compute
-        let sql = "SELECT id FROM t WHERE EXISTS (SELECT u.missing FROM u LIMIT 1 + 0)";
+        let sql = "SELECT id FROM t WHERE EXISTS (SELECT u.missing FROM u LIMIT (SELECT 1))";
         let message = error(&db, sql);
         assert!(message.contains("missing"), "{sql}: {message}");
         // No row asked for, so no WHERE runs
-        let sql = "SELECT (SELECT id FROM u WHERE id = CAST('bad' AS INTEGER) LIMIT $1 + 0)";
+        let sql = "SELECT (SELECT id FROM u WHERE id = CAST('bad' AS INTEGER) LIMIT (SELECT $1))";
         assert_eq!(column(&db, sql, 0, (0,)), [None], "{sql}");
     }
 }
@@ -1079,17 +1225,17 @@ fn a_block_key_s_subquery_answers_whatever_it_reads() {
              LIMIT 1 + 0) ORDER BY id",
             vec![2],
         ),
-        // The same key one statement deeper, in a block a computed LIMIT sends
+        // The same key one statement deeper, in a block whose LIMIT runs a subquery
         (
             "SELECT id FROM t WHERE a IN (SELECT (SELECT x AS z FROM u \
-             ORDER BY (SELECT z + u.x) DESC LIMIT 1 + 0) FROM v LIMIT 1 + 0) ORDER BY id",
+             ORDER BY (SELECT z + u.x) DESC LIMIT (SELECT 1)) FROM v LIMIT (SELECT 1)) ORDER BY id",
             vec![2],
         ),
         // The same key inside a named window of a derived table
         (
             "SELECT id FROM t WHERE a IN (SELECT r FROM (SELECT RANK() OVER w AS r FROM v \
              WINDOW w AS (ORDER BY (SELECT x AS z FROM u ORDER BY (SELECT z + u.x) DESC \
-             LIMIT 1 + 0))) d LIMIT 1 + 0) ORDER BY id",
+             LIMIT (SELECT 1)))) d LIMIT (SELECT 1)) ORDER BY id",
             vec![1],
         ),
         // An EXISTS computes no key: u.id * 9223372036854775807 overflows for 2

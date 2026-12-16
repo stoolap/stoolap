@@ -232,13 +232,12 @@ fn a_scalar_block_raises_its_row_error_for_every_offset_spelling() {
         "INSERT INTO t VALUES (1), (2), (3)",
     ];
     for db in both("scalar_offset_spellings", &setup, &dir) {
-        // The cut reads three candidates' WHERE, then the first kept row's
-        // projection; a computed count runs the block as a statement, whose
-        // calls interleave
-        for (count, params, want) in [
-            ("$1", vec![Value::Integer(1)], 4),
-            ("$1 + 0", vec![Value::Integer(1)], 5),
-            ("0 + 1", vec![], 5),
+        // The cut reads three candidates' WHERE, then the first kept row's projection.
+        for (count, params) in [
+            ("1", vec![]),
+            ("$1", vec![Value::Integer(1)]),
+            ("$1 + 0", vec![Value::Integer(1)]),
+            ("0 + 1", vec![]),
         ] {
             let sql = format!(
                 "SELECT (SELECT NEXT_COUNT() FROM t WHERE NEXT_COUNT() + id <= 6 OFFSET {count})"
@@ -246,7 +245,7 @@ fn a_scalar_block_raises_its_row_error_for_every_offset_spelling() {
             let (rows, calls) = counted(&db, &sql, params);
             let error = rows.expect_err(&sql).to_string();
             assert!(error.contains("more than one row"), "{sql}: {error}");
-            assert_eq!(calls, want, "{sql}");
+            assert_eq!(calls, 4, "{sql}");
         }
     }
 }
@@ -319,6 +318,11 @@ fn member_blocks_two_levels_out_compute_only_the_deciding_members() {
             (
                 "(SELECT NEXT_COUNT() WHERE u.id + 0 > 0)",
                 "OFFSET $1",
+                vec![Value::Integer(0)],
+            ),
+            (
+                "(SELECT NEXT_COUNT() WHERE u.id + 0 > 0)",
+                "OFFSET $1 + 0",
                 vec![Value::Integer(0)],
             ),
         ] {

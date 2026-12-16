@@ -726,7 +726,7 @@ fn grouped_with_subquery(sq: &SelectStatement) -> bool {
 }
 
 /// A block's DISTINCT ON, ORDER BY, LIMIT or OFFSET only a statement reads:
-/// any of them on a grouped block, a count not a literal or a parameter, a
+/// any of them on a grouped block, a count that is not statement constant, a
 /// DISTINCT ON position, an ORDER BY or DISTINCT ON key holding a subquery,
 /// or a key reading a volatile SELECT alias
 fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
@@ -741,13 +741,11 @@ fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
         return true;
     }
     let counts = [sq.limit.as_deref(), sq.offset.as_deref()];
-    let literal = |count: &Expression| {
-        matches!(
-            count,
-            Expression::IntegerLiteral(_) | Expression::Parameter(_)
-        )
-    };
-    if !counts.into_iter().flatten().all(literal) {
+    if !counts
+        .into_iter()
+        .flatten()
+        .all(|count| statement_constant(count, registry))
+    {
         return true;
     }
     let volatile_aliases: SmallVec<[&str; 1]> = sq
@@ -1953,16 +1951,27 @@ struct Level<'s> {
     scopes: Vec<&'s ScopeTable>,
     inside: usize,
     aliases: Vec<SmartString>,
-    check: bool,
+    check: Check,
 }
 
 /// Which clauses of a walked statement raise a name no scope has, since
-/// the statement runs without them: none, its ORDER BY, or all of them
+/// the statement runs without them
 #[derive(Clone, Copy, PartialEq)]
 enum Check {
     Off,
     Order,
     All,
+    /// The whole expression is unused, so nested EXISTS filters bind too
+    Names,
+}
+
+impl Check {
+    fn rows(self) -> Self {
+        match self {
+            Self::Order => Self::Off,
+            other => other,
+        }
+    }
 }
 
 /// A statement a block runs whole, its names bound as a block's are: the
@@ -2032,7 +2041,7 @@ impl StatementWalk<'_> {
     ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
         // Its own CTEs are read by it and the statements inside it alone
         let mark = self.ctes.len();
-        let walked = self.statement_in_scope(stmt, enclosing, inside, check);
+        let walked = self.statement_in_scope(stmt, enclosing, inside, (check, false));
         self.ctes.truncate(mark);
         walked
     }
@@ -2086,7 +2095,7 @@ impl StatementWalk<'_> {
         stmt: &SelectStatement,
         enclosing: &[&ScopeTable],
         inside: usize,
-        check: Check,
+        (check, unused_items): (Check, bool),
     ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
         let with = match &stmt.with {
             Some(with) => Some(self.with_clause(with, enclosing, inside, check)?),
@@ -2115,16 +2124,24 @@ impl StatementWalk<'_> {
             scopes: scopes.clone(),
             inside: inside + 1,
             aliases: Vec::new(),
-            check: check != Check::Off,
+            check: match (unused_items, check) {
+                (true, _) => Check::Names,
+                (false, Check::Order) => Check::All,
+                (false, check) => check,
+            },
         };
         let level = Level {
             scopes,
             inside: inside + 1,
             aliases,
-            check: check == Check::All,
+            check: check.rows(),
         };
         let sorted = Level {
-            check: check != Check::Off,
+            check: if check == Check::Order {
+                Check::All
+            } else {
+                check
+            },
             ..level.clone()
         };
         // A count is read before any row: no row is in its scope, an
@@ -2240,15 +2257,12 @@ impl StatementWalk<'_> {
         (check, joined): (Check, bool),
     ) -> Result<(Option<Expression>, ScopeTable)> {
         // A FROM runs with its statement unless no clause of it does
-        let check = match check {
-            Check::All => Check::All,
-            _ => Check::Off,
-        };
+        let check = check.rows();
         let beside = Level {
             scopes: enclosing.to_vec(),
             inside,
             aliases: Vec::new(),
-            check: check == Check::All,
+            check,
         };
         let untyped = |name: Option<&SmartString>, columns: &[String]| {
             let schema = untyped_schema(name.map_or("", |n| n.as_str()), columns);
@@ -2270,7 +2284,12 @@ impl StatementWalk<'_> {
                     Named::Cte((columns, _)) => untyped(Some(&name), columns),
                     Named::View(view) => untyped(
                         Some(&name),
-                        &view_names(self.executor, &view, self.ctx, self.runs)?,
+                        &view_names(
+                            self.executor,
+                            &view,
+                            self.ctx,
+                            self.runs && check != Check::Names,
+                        )?,
                     ),
                     Named::Table => {
                         let schema =
@@ -2360,7 +2379,7 @@ impl StatementWalk<'_> {
                             scopes,
                             inside: inside + 1,
                             aliases: Vec::new(),
-                            check: check == Check::All,
+                            check,
                         };
                         Some(Box::new(self.expr(on, &level)?))
                     }
@@ -2390,9 +2409,8 @@ impl StatementWalk<'_> {
         };
         let beyond = |depth: usize| depth.checked_sub(level.inside).map(|d| d + 1);
         let nested = |exists: bool| match (level.check, exists) {
-            (false, _) => Check::Off,
-            (true, true) => Check::Order,
-            (true, false) => Check::All,
+            (Check::All, true) => Check::Order,
+            (check, _) => check,
         };
         match expr {
             Expression::Identifier(id) => {
@@ -2417,7 +2435,7 @@ impl StatementWalk<'_> {
                     },
                     // An alias of a statement around it is read at its run
                     Err(Error::ColumnNotFound(_)) if alias.is_some() => Ok(expr.clone()),
-                    Err(e) if level.check => Err(e),
+                    Err(e) if level.check != Check::Off => Err(e),
                     _ => Ok(expr.clone()),
                 }
             }
@@ -2436,7 +2454,7 @@ impl StatementWalk<'_> {
                         }
                     }
                     None => {
-                        if level.check {
+                        if level.check != Check::Off {
                             chain.qualified(qualifier, &q.name.value_lower, q.name.quoted, q)?;
                         }
                         Ok(expr.clone())
@@ -4364,6 +4382,13 @@ impl WhereParts {
 /// ORDER BY keys as output columns, each with its direction and NULLS order
 type OrderKeys = Vec<(Option<usize>, bool, Option<bool>)>;
 
+/// The output work that belongs to the SELECT list, not to its sort keys
+#[derive(Debug)]
+struct EagerItems {
+    slots: std::ops::Range<usize>,
+    end_block: usize,
+}
+
 /// One statement shape compiled against its tables' columns
 #[derive(Debug)]
 pub struct PreparedSelect {
@@ -4378,6 +4403,7 @@ pub struct PreparedSelect {
     projection: PreparedProjection,
     /// The uncorrelated member blocks the output reads, read before any row
     ahead: Vec<u16>,
+    select_items: EagerItems,
     output_columns: CompactArc<Vec<String>>,
     /// The output columns the statement shows; the sort's keys follow them
     visible: usize,
@@ -6735,7 +6761,8 @@ impl Builder<'_> {
             ctes: around,
         };
         // Its own CTEs stay in scope for the join's binding below
-        let walked = walk.statement_in_scope(sq, outer, 0, Check::All);
+        let walked =
+            walk.statement_in_scope(sq, outer, 0, (Check::All, dropped && !grouped_block(sq)));
         let ctes = std::mem::take(&mut walk.ctes);
         let (statement, _, own) = walked?;
         let width = form.width().unwrap_or(0);
@@ -7445,11 +7472,31 @@ impl Builder<'_> {
             // block's are checked where it groups
             Form::Exists(_) => {
                 if !grouped_block(sq) {
-                    let star = |item: &&Expression| {
-                        matches!(item, Expression::Star(_) | Expression::QualifiedStar(_))
+                    let items = Level {
+                        scopes: scopes.clone(),
+                        inside: scopes.len(),
+                        aliases: Vec::new(),
+                        check: Check::Names,
                     };
-                    for item in sq.columns.iter().filter(|item| !star(item)) {
-                        self.trial_rewrite(&chain, id, unaliased(item), &work.outer)?;
+                    let mut walk = StatementWalk {
+                        executor: self.executor,
+                        ctx: self.ctx,
+                        on: &mut |reach| {
+                            if let Reach::Param(Expression::Parameter(param)) = reach {
+                                self.max_param = self.max_param.max(param.index);
+                            }
+                            Ok(None)
+                        },
+                        runs: false,
+                        visible: Vec::new(),
+                        ctes: self.ctes.clone(),
+                    };
+                    for item in &sq.columns {
+                        if let Expression::QualifiedStar(star) = item {
+                            qualified_star_columns(star, &scope)?;
+                        } else {
+                            walk.expr(unaliased(item), &items)?;
+                        }
                     }
                 }
                 Vec::new()
@@ -9301,6 +9348,7 @@ impl PreparedSelect {
         // the blocks; an uncorrelated value they read is a run slot, read once
         // before the statement reads a row
         let first_output_block = builder.subqueries.len();
+        let first_output_slot = builder.next_slot;
         let mut output = |expr: &Expression| -> Result<Option<Expression>> {
             if !mentions_subquery(expr) {
                 return Ok(None);
@@ -9313,6 +9361,10 @@ impl PreparedSelect {
             .iter()
             .map(|column| output(unaliased(column)))
             .collect::<Result<Vec<_>>>()?;
+        let select_items = EagerItems {
+            slots: first_output_slot..builder.next_slot,
+            end_block: builder.subqueries.len(),
+        };
         // A key that is a SELECT item holding subqueries reads that item,
         // so its blocks and run slots are the item's
         let repeats = |key: &Expression| {
@@ -9662,6 +9714,7 @@ impl PreparedSelect {
             where_,
             projection,
             ahead,
+            select_items,
             output_columns: CompactArc::new(output_columns),
             visible,
             layout,
@@ -11250,6 +11303,7 @@ pub(crate) struct JoinBlocks {
     /// The uncorrelated member blocks those read, read before the join
     /// reads a row; a value block they read is a run slot
     ahead: Vec<u16>,
+    select_items: EagerItems,
     /// The scope's names for the left side's columns, then the right side's
     pub(crate) left: Vec<String>,
     pub(crate) right: Vec<String>,
@@ -11642,6 +11696,7 @@ impl JoinBlocks {
         // before the join reads a row
         let mut run_slots = Vec::new();
         let first_output_block = builder.subqueries.len();
+        let first_output_slot = builder.next_slot;
         let select = output[0]
             .iter()
             .map(|expr| {
@@ -11653,6 +11708,10 @@ impl JoinBlocks {
                 .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
+        let select_items = EagerItems {
+            slots: first_output_slot..builder.next_slot,
+            end_block: builder.subqueries.len(),
+        };
         // A key reads the SELECT aliases from the projected row, after the
         // joined row's columns
         let keyed = output[1].iter().chain(output[2]).any(Option::is_some);
@@ -11834,6 +11893,7 @@ impl JoinBlocks {
             items,
             key_reads: [order_reads, distinct_reads],
             ahead,
+            select_items,
             left,
             right,
             all: CompactArc::clone(&scope.columns),
@@ -11995,6 +12055,7 @@ impl Executor {
         &'a self,
         held: &'a JoinBlocks,
         ctx: &'a ExecutionContext,
+        no_rows: bool,
     ) -> Result<Option<PreparedRunner<'a>>> {
         let (blocks, holes) = (&held.blocks, &held.joined);
         let inner_ctx = ctx.with_incremented_query_depth();
@@ -12011,8 +12072,7 @@ impl Executor {
             None,
             None,
         );
-        runner.fill_run_slots()?;
-        runner.read_ahead(&held.ahead, holes)?;
+        runner.start_output(&held.ahead, holes, no_rows.then_some(&held.select_items))?;
         Ok(Some(runner))
     }
 
@@ -14632,7 +14692,7 @@ impl Executor {
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
         limit: Option<usize>,
-        (offset, read_whole, first_rows): (usize, bool, bool),
+        (offset, read_whole, first_rows, no_rows): (usize, bool, bool, bool),
     ) -> Result<PreparedOutput> {
         let inner_ctx = ctx.with_incremented_query_depth();
         // Without a WHERE or an ORDER BY the first rows are the answer,
@@ -14721,7 +14781,7 @@ impl Executor {
         // A subquery's probe is chosen by the statement's row count
         let source = match source {
             StatementSource::Stream(columns, mut result)
-                if !prepared.blocks.subqueries.is_empty() =>
+                if !no_rows && !prepared.blocks.subqueries.is_empty() =>
             {
                 let rows = result_rows(&mut *result).collect::<Result<_>>()?;
                 StatementSource::Rows(columns, rows)
@@ -14747,10 +14807,35 @@ impl Executor {
             statement_limit,
         );
         runner.first_rows = first_rows;
-        if !prepared.blocks.run_slots.is_empty() {
-            runner.fill_run_slots()?;
+        runner.start_output(
+            &prepared.ahead,
+            &prepared.holes,
+            no_rows.then_some(&prepared.select_items),
+        )?;
+        if no_rows {
+            if matches!(source, StatementSource::Values(..)) {
+                let programs = prepared
+                    .source_values
+                    .as_deref()
+                    .ok_or_else(|| Error::internal("a VALUES source read without its programs"))?;
+                for row in programs {
+                    ctx.charge(DeadlineSite::Scan, 1)?;
+                    runner.source_row(row)?;
+                }
+                ctx.check_deadline()?;
+            }
+            let columns = CompactArc::clone(&prepared.output_columns);
+            let result =
+                ExecutorResult::with_arc_columns(CompactArc::clone(&columns), RowVec::new());
+            return Ok((
+                Box::new(result),
+                columns,
+                true,
+                prepared.visible,
+                prepared.layout.clone(),
+                false,
+            ));
         }
-        runner.read_ahead(&prepared.ahead, &prepared.holes)?;
         // A table function reads its rows once the blocks answer its arguments
         let source = match (source, prepared.source_values.as_deref()) {
             (StatementSource::Function(columns, function), Some([arguments])) => {
@@ -16414,10 +16499,33 @@ impl<'a> PreparedRunner<'a> {
         Ok(())
     }
 
+    fn start_output(
+        &mut self,
+        ahead: &[u16],
+        holes: &HoleSet,
+        only_items: Option<&EagerItems>,
+    ) -> Result<()> {
+        let ahead = match only_items {
+            Some(items) => {
+                self.fill_selected_slots(|slot| items.slots.contains(&slot))?;
+                &ahead[..ahead.partition_point(|&id| usize::from(id) < items.end_block)]
+            }
+            None => {
+                self.fill_run_slots()?;
+                ahead
+            }
+        };
+        self.read_ahead(ahead, holes)
+    }
+
+    fn fill_run_slots(&mut self) -> Result<()> {
+        self.fill_selected_slots(|_| true)
+    }
+
     /// The statement's run slots, each computed once over no row before the
     /// rows. A WHERE slot's error is kept for a row that reads the slot; any
     /// other's is the statement's
-    fn fill_run_slots(&mut self) -> Result<()> {
+    fn fill_selected_slots(&mut self, keep: impl Fn(usize) -> bool) -> Result<()> {
         if self.prepared.run_slots.is_empty() {
             return Ok(());
         }
@@ -16429,6 +16537,9 @@ impl<'a> PreparedRunner<'a> {
                 .exec_over(&empty, &self.base)
                 .with_subquery_executor(self);
             for (slot, program) in &self.prepared.run_slots {
+                if !keep(*slot) {
+                    continue;
+                }
                 let value = vm.execute(program, &exec);
                 let raised = value.is_err()
                     && !self.prepared.where_slots.contains(slot)

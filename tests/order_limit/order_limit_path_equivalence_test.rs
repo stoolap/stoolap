@@ -311,7 +311,7 @@ const CASES: &[Case] = &[
         "SELECT t.id, (SELECT x FROM u WHERE u.k = t.a ORDER BY x DESC, u.id LIMIT 1 OFFSET 1) \
          AS y FROM t ORDER BY t.id",
         "SELECT t.id, (SELECT x FROM u WHERE u.k = t.a ORDER BY x DESC, u.id \
-         LIMIT 1 + 0 OFFSET 1) AS y FROM t ORDER BY t.id",
+         LIMIT (SELECT 1) OFFSET 1) AS y FROM t ORDER BY t.id",
         None,
     ),
     case(
@@ -320,7 +320,7 @@ const CASES: &[Case] = &[
         "SELECT t.id, (SELECT value FROM generate_series(1, 1000) WHERE value = t.id \
          ORDER BY value LIMIT 1) AS y FROM t WHERE t.id <= 3 ORDER BY t.id",
         "SELECT t.id, (SELECT value FROM generate_series(1, 1000) WHERE value = t.id \
-         ORDER BY value LIMIT 1 + 0) AS y FROM t WHERE t.id <= 3 ORDER BY t.id",
+         ORDER BY value LIMIT (SELECT 1)) AS y FROM t WHERE t.id <= 3 ORDER BY t.id",
         None,
     ),
     // A call whose pushed conditions are its whole WHERE reads its first

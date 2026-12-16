@@ -2273,6 +2273,21 @@ impl Executor {
         // The LIMIT and OFFSET are read before any path reads a row, a grouped
         // statement's source included
         let RowCounts { limit, offset } = row_counts(stmt, ctx)?;
+        let no_rows = limit == Some(0)
+            && offset == 0
+            && stmt.set_operations.is_empty()
+            && matches!(
+                stmt.table_expr.as_deref(),
+                Some(
+                    Expression::TableSource(_)
+                        | Expression::JoinSource(_)
+                        | Expression::ValuesSource(_)
+                )
+            )
+            && !classification.has_group_by
+            && !classification.has_having
+            && !classification.has_aggregation
+            && !classification.has_window_functions;
 
         // A join prepares its grouped blocks once it has laid out its rows
         let grouped_join =
@@ -2348,7 +2363,7 @@ impl Executor {
         // The WHERE as the cache reads and keeps it, simplified by the
         // statement's start or here
         let simplified = match (semantic_stamp, stmt.where_clause.as_deref()) {
-            (Some(_), Some(where_expr)) if ctx.semantic_miss(stmt).is_none() => {
+            (Some(_), Some(where_expr)) if !no_rows && ctx.semantic_miss(stmt).is_none() => {
                 ExpressionSimplifier::new().try_simplify(where_expr)
             }
             _ => None,
@@ -2358,7 +2373,9 @@ impl Executor {
         // keeps a point of its own, which the stamp may predate
         let cached = match (in_family, semantic_stamp, stmt.where_clause.as_deref()) {
             (true, Some((source, stamp)), Some(where_expr))
-                if ctx.semantic_miss(stmt).is_none() && Self::reads_cacheable_rows(ctx) =>
+                if !no_rows
+                    && ctx.semantic_miss(stmt).is_none()
+                    && Self::reads_cacheable_rows(ctx) =>
             {
                 let predicate = simplified.as_ref().unwrap_or(where_expr);
                 let params = classification.where_has_parameters.then(|| ctx.params());
@@ -2394,12 +2411,14 @@ impl Executor {
                 offset,
                 read_ahead == CacheReadAhead::Statement,
                 read_ahead.first_rows(),
+                no_rows,
             );
             let (result, columns, applied, visible, layout, distinct) =
                 self.execute_prepared_select((stmt, &classification), ctx, compiled, limit, skips)?;
             let result = match (semantic_stamp, stmt.where_clause.as_deref()) {
                 (Some((source, stamp)), Some(where_expr))
-                    if !distinct
+                    if !no_rows
+                        && !distinct
                         && (whole
                             || (read_ahead == CacheReadAhead::SmallProbe
                                 && self.small_probe_can_read_ahead(source, where_expr, stamp))) =>
@@ -2440,7 +2459,7 @@ impl Executor {
         } else if let Some(grouped) = grouped {
             self.execute_prepared_grouped(grouped, branch, ctx)?
         } else {
-            self.execute_select_internal(branch, ctx, branch_classification, compiled)?
+            self.execute_select_internal(branch, ctx, branch_classification, compiled, no_rows)?
         };
         self.finish_select(
             (stmt, ctx, compiled),
@@ -3137,6 +3156,7 @@ impl Executor {
         ctx: &ExecutionContext,
         classification: &std::sync::Arc<QueryClassification>,
         compiled: Option<&NestedPlan>,
+        no_rows: bool,
     ) -> SelectResult {
         // Get table source
         let table_expr = match &stmt.table_expr {
@@ -3151,7 +3171,14 @@ impl Executor {
         match table_expr {
             Expression::JoinSource(join_source) => {
                 let slot = compiled.map(NestedPlan::slot);
-                self.execute_join_source(join_source, stmt, ctx, classification, slot, false)
+                self.execute_join_source(
+                    join_source,
+                    stmt,
+                    ctx,
+                    classification,
+                    slot,
+                    (false, no_rows),
+                )
             }
             _ => Err(Error::internal(
                 "a statement over one source ran without its plan",
@@ -3802,7 +3829,7 @@ impl Executor {
         ctx: &ExecutionContext,
         classification: &std::sync::Arc<QueryClassification>,
         compiled: Option<&parking_lot::RwLock<CompiledExecution>>,
-        apart: bool,
+        (apart, no_rows): (bool, bool),
     ) -> SelectResult {
         let reduction = std::cell::Cell::new(None);
         let mut window: Option<(LeftWindow, bool)> = None;
@@ -3824,7 +3851,7 @@ impl Executor {
                 run_ctx,
                 classification,
                 compiled,
-                (sent, apart),
+                (sent, apart, no_rows),
                 &reduction,
             )?;
             let Some(pass) = reduction.take() else {
@@ -4370,7 +4397,7 @@ impl Executor {
         ctx: &ExecutionContext,
         classification: &std::sync::Arc<QueryClassification>,
         compiled: Option<&parking_lot::RwLock<CompiledExecution>>,
-        (left_window, apart): (Option<(LeftWindow, bool)>, bool),
+        (left_window, apart, no_rows): (Option<(LeftWindow, bool)>, bool, bool),
         reduction: &std::cell::Cell<Option<ReductionPass>>,
     ) -> SelectResult {
         // classification is passed from caller to avoid redundant cache lookups
@@ -4499,7 +4526,7 @@ impl Executor {
         let side_plan = |side: usize| plan.as_deref().map(|plan| plan.side_plan(side));
         let bare_plan = |side: usize| plan.as_deref().map(|plan| plan.bare_side_plan(side));
         let blocks_run = match blocks.as_deref() {
-            Some(blocks) => Some(self.join_runner(blocks, ctx)?.ok_or_else(|| {
+            Some(blocks) => Some(self.join_runner(blocks, ctx, no_rows)?.ok_or_else(|| {
                 Error::internal("a table's columns changed while the statement prepared")
             })?),
             None => None,
@@ -4560,10 +4587,11 @@ impl Executor {
         };
         // A WHERE that keeps no row joins no rows whatever the join type; the
         // sides run with no rows only to name their columns
-        let never = where_for_join
-            .as_ref()
-            .filter(|_| !classification.where_has_subqueries)
-            .is_some_and(|w| true_for_no_row(w, ctx, global_registry()));
+        let never = no_rows
+            || where_for_join
+                .as_ref()
+                .filter(|_| !classification.where_has_subqueries)
+                .is_some_and(|w| true_for_no_row(w, ctx, global_registry()));
 
         let shape = JoinShape {
             stmt,
@@ -6752,8 +6780,14 @@ impl Executor {
     ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
         let select_all = Self::joined_side_statement(join, filter);
         let classification = get_classification(&select_all);
-        let (result, columns, _, _) =
-            self.execute_join_source(join, &select_all, ctx, &classification, compiled, apart)?;
+        let (result, columns, _, _) = self.execute_join_source(
+            join,
+            &select_all,
+            ctx,
+            &classification,
+            compiled,
+            (apart, false),
+        )?;
         Ok((result, columns.to_vec()))
     }
 
