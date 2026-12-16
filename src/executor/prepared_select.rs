@@ -90,7 +90,7 @@ use super::utils::{
     strip_table_qualifier, value_to_expression, visit_column_refs, visit_column_refs_outside,
     where_without_aggregates, QUALIFIER_SEP,
 };
-use super::volatility::{expression_volatility, statement_draws_per_call};
+use super::volatility::{expression_volatility, statement_constant, statement_draws_per_call};
 use super::window::{
     HeldWindow, WindowOutput, WindowPreGroupedState, WindowPreSortedState, WindowRows,
 };
@@ -5007,6 +5007,8 @@ enum CutReader {
 /// of its ORDER BY; an EXISTS keeps no keys, its answer the count alone
 #[derive(Debug)]
 struct BlockOrder {
+    /// Bound WHERE terms for a table function's per-call range hint
+    function_filter: Option<Box<Expression>>,
     /// Each key over the block's row, its direction and its NULLS clause;
     /// no program for a key that is the SELECT item, whose value it keeps
     keys: Vec<(Option<SharedProgram>, bool, Option<bool>)>,
@@ -5275,13 +5277,8 @@ enum BlockSource {
     ),
     /// A table read AS OF
     AsOf(SmartString, Box<AsOfClause>),
-    /// A table function, with the WHERE's conjuncts that narrow its range,
-    /// and the LIMIT and OFFSET of a block whose first rows are its answer
-    Function(
-        Box<FunctionTableSource>,
-        Option<Box<Expression>>,
-        Option<BlockCounts>,
-    ),
+    /// A table function, with the WHERE's conjuncts that narrow its range
+    Function(Box<FunctionTableSource>, Option<Box<Expression>>),
 }
 
 impl BlockSource {
@@ -5291,9 +5288,6 @@ impl BlockSource {
         !matches!(self, Self::Cte(_))
     }
 }
-
-/// A block's LIMIT and OFFSET
-type BlockCounts = (Box<Expression>, Option<Box<Expression>>);
 
 /// A source a block's FROM names and its columns
 type NamedSource = (BlockSource, Vec<String>);
@@ -7252,12 +7246,11 @@ impl Builder<'_> {
     }
 
     /// How `entry` is read under the scopes `outer`, a table function's range
-    /// narrowed by `where_clause` and its first rows cut by `counts`
+    /// narrowed by `where_clause`
     fn entry_read(
         &mut self,
         entry: &Expression,
         where_clause: Option<&Expression>,
-        counts: impl FnOnce() -> Option<BlockCounts>,
         outer: &[&ScopeTable],
     ) -> Result<FromEntry> {
         let executor = self.executor;
@@ -7338,7 +7331,7 @@ impl Builder<'_> {
                 let range = function_range(where_clause, name);
                 FromEntry::Source(
                     Some(name.clone()),
-                    BlockSource::Function(function.clone(), range, counts()),
+                    BlockSource::Function(function.clone(), range),
                     Executor::tvf_columns(function)?,
                 )
             }
@@ -7413,28 +7406,14 @@ impl Builder<'_> {
                 CompactArc::new(Schema::new("", Vec::new())),
                 ScopeTable::unnamed(),
             ),
-            Some(entry) => {
-                // Without a WHERE, an ORDER BY or a DISTINCT ON a table
-                // function's first rows are the answer
-                let counts = || {
-                    sq.limit
-                        .clone()
-                        .filter(|_| {
-                            sq.where_clause.is_none()
-                                && sq.order_by.is_empty()
-                                && sq.distinct_on.is_empty()
-                        })
-                        .map(|limit| (limit, sq.offset.clone()))
-                };
-                match self.entry_read(entry, sq.where_clause.as_deref(), counts, outer)? {
-                    FromEntry::Statement => return self.statement_block(sq, outer, parent, form),
-                    FromEntry::Table(table, name, schema) => {
-                        let scope = ScopeTable::of_table(name, &schema, names_rowid(sq))?;
-                        (Some(table), None, schema, scope)
-                    }
-                    FromEntry::Source(name, source, columns) => over_source(name, source, columns),
+            Some(entry) => match self.entry_read(entry, sq.where_clause.as_deref(), outer)? {
+                FromEntry::Statement => return self.statement_block(sq, outer, parent, form),
+                FromEntry::Table(table, name, schema) => {
+                    let scope = ScopeTable::of_table(name, &schema, names_rowid(sq))?;
+                    (Some(table), None, schema, scope)
                 }
-            }
+                FromEntry::Source(name, source, columns) => over_source(name, source, columns),
+            },
         };
         // A star stands for its source's columns, which then count
         let starred = match form.width() {
@@ -7742,6 +7721,10 @@ impl Builder<'_> {
             }
             None => None,
         };
+        let function_filter = (cut && matches!(source, Some(BlockSource::Function(..))))
+            .then(|| conjunction(candidates.iter().chain(&filter).cloned().collect()))
+            .flatten()
+            .map(Box::new);
         let candidates = compile(&candidates)?;
         for key in &bound_only {
             compile_with(&own, key)?;
@@ -7752,6 +7735,7 @@ impl Builder<'_> {
                     count.as_deref().map(|c| compile_with(&own, c)).transpose()
                 };
                 Some(Box::new(BlockOrder {
+                    function_filter,
                     item: match row_keys.is_empty() {
                         true => order_keys.iter().position(|(key, ..)| key.is_none()),
                         false => None,
@@ -11566,7 +11550,7 @@ impl JoinBlocks {
             if !rows_sides[i] || matches!(entry, Expression::JoinSource(_)) {
                 continue;
             }
-            side_sources[i] = match builder.entry_read(entry, side_filters[i], || None, &[])? {
+            side_sources[i] = match builder.entry_read(entry, side_filters[i], &[])? {
                 FromEntry::Source(_, BlockSource::View(..) | BlockSource::Derived(..), _) => {
                     Some(SideSource::Stream)
                 }
@@ -12349,7 +12333,7 @@ impl Executor {
             return Ok(None);
         };
         let rows = match (source, limit) {
-            (BlockSource::Function(function, range, _), Some(limit)) => {
+            (BlockSource::Function(function, range), Some(limit)) => {
                 let first = Some(limit.saturating_add(offset));
                 let (mut rows, columns) =
                     self.tvf_rows(function, None, range.as_deref(), first, ctx)?;
@@ -13553,16 +13537,9 @@ impl Executor {
                 }
                 (Self::values_columns(values), rows)
             }
-            BlockSource::Function(function, range, counts) => {
-                // A count the block cannot read is its error, raised when it runs
-                let first = counts.as_ref().and_then(|(limit, offset)| {
-                    use super::row_count::row_count;
-                    let limit = row_count(limit, ctx, "LIMIT").ok()?;
-                    let offset = offset.as_deref().map(|o| row_count(o, ctx, "OFFSET"));
-                    Some(limit.saturating_add(offset.transpose().ok()?.unwrap_or(0)))
-                });
+            BlockSource::Function(function, range) => {
                 let (mut rows, columns) =
-                    self.tvf_rows(function, None, range.as_deref(), first, ctx)?;
+                    self.tvf_rows(function, None, range.as_deref(), None, ctx)?;
                 let rows = result_rows(&mut *rows).collect::<Result<RowVec>>()?;
                 (columns, rows)
             }
@@ -15775,13 +15752,21 @@ enum BlockInput {
     Rows(SourceRows),
     /// The same, read when a call first needs them
     Lazy(std::cell::OnceCell<SourceRows>),
+    /// A cut table function's arguments, evaluated on first use
+    Function(Box<FunctionInput>),
+}
+
+#[derive(Default)]
+struct FunctionInput {
+    arguments: OnceCell<Result<Vec<Value>>>,
+    short_rows: OnceCell<SourceRows>,
 }
 
 impl BlockInput {
     fn table(&self) -> Option<&dyn Table> {
         match self {
             Self::Table(table) => Some(&**table),
-            Self::Rows(_) | Self::Lazy(_) => None,
+            Self::Rows(_) | Self::Lazy(_) | Self::Function(_) => None,
         }
     }
 
@@ -15790,6 +15775,7 @@ impl BlockInput {
             Self::Table(table) => table.row_count_hint(),
             Self::Rows(rows) => rows.len(),
             Self::Lazy(rows) => rows.get().map_or(1, |rows| rows.len()),
+            Self::Function(_) => 1,
         }
     }
 }
@@ -15984,6 +15970,14 @@ impl<'a> PreparedRunner<'a> {
         let mut tables = BlockTables::with_capacity(prepared.subqueries.len());
         for sq in &prepared.subqueries {
             if let Some(source) = &sq.source {
+                if matches!(source, BlockSource::Function(..))
+                    && sq.order.as_ref().is_some_and(|order| {
+                        order.limit.is_some() || matches!(sq.answer, Answer::Exists(_))
+                    })
+                {
+                    tables.push(Some(BlockInput::Function(Box::default())));
+                    continue;
+                }
                 let input = match source.lazy() {
                     true => match executor.source_holds(source)? {
                         true => BlockInput::Lazy(std::cell::OnceCell::new()),
@@ -16071,11 +16065,98 @@ impl<'a> PreparedRunner<'a> {
                 rows: CompactArc::clone(self.lazy_rows(index, read)?),
                 at: None,
             })),
+            Some(BlockInput::Function(args)) => self.block_function_scan(index, args, None),
             None => Ok(Box::new(OneRow {
                 row: Row::new(),
                 read: false,
             })),
         }
+    }
+
+    /// A cut table function opens a stream for this call over its kept arguments
+    fn block_function_scan(
+        &self,
+        index: usize,
+        input: &FunctionInput,
+        first: Option<usize>,
+    ) -> Result<Box<dyn Scanner>> {
+        if let Some(rows) = input.short_rows.get() {
+            return Ok(Box::new(PointRows {
+                rows: CompactArc::clone(rows),
+                at: None,
+            }));
+        }
+        let sq = &self.prepared.subqueries[index];
+        let Some(BlockSource::Function(function, ..)) = &sq.source else {
+            return Err(Error::internal("a function scan has no table function"));
+        };
+        let filter = sq.order.as_ref().and_then(|o| o.function_filter.as_deref());
+        let registry = global_registry();
+        let params = self.blocks[index].buffer.borrow();
+        let failed = self.blocks[index].failed.borrow();
+        let empty = Row::new();
+        let exec = self.exec_over(&empty, &params).with_failed(&failed);
+        let mut vm = ExprVM::new();
+        let mut value = |expr: &Expression| match expr {
+            Expression::Parameter(param) if param.index > 0 => {
+                exec.param_ref(param.index - 1).ok().cloned()
+            }
+            expr => extract_literal_value(expr).or_else(|| {
+                let program = compile_with(&CompileContext::bound(registry), expr).ok()?;
+                vm.execute(&program, &exec).ok()
+            }),
+        };
+        if filter.is_some_and(|filter| {
+            super::query::any_constant_term(filter, registry, &mut |expr| {
+                matches!(value(expr), Some(Value::Boolean(false) | Value::Null(_)))
+            })
+        }) {
+            return Ok(Box::new(PointRows {
+                rows: RowVec::new(),
+                at: None,
+            }));
+        }
+        let mut compares_bound = false;
+        let range = filter.and_then(|filter| {
+            Executor::tvf_range_hint(
+                filter,
+                |expr| bound_column(expr) == Some(0),
+                |expr| {
+                    if !statement_constant(expr, registry) {
+                        return None;
+                    }
+                    compares_bound = true;
+                    value(expr)
+                },
+            )
+        });
+        let first_read = input.arguments.get().is_none();
+        let read_arguments = || {
+            input
+                .arguments
+                .get_or_init(|| Executor::tvf_arguments(function, &self.ctx))
+                .clone()
+        };
+        let (mut rows, _) = Executor::evaluate_tvf_with_range(
+            function,
+            Some(&read_arguments),
+            &self.ctx,
+            first,
+            range,
+        )?;
+        // A short series without a range hint costs less to share than to reopen
+        if first_read
+            && !sq.uncorrelated()
+            && !compares_bound
+            && !filter.is_some_and(|filter| super::query::has_constant_term(filter, registry))
+            && rows.remaining().is_some_and(|n| n <= 128)
+        {
+            let rows = CompactArc::new(result_rows(&mut rows).collect::<Result<Vec<_>>>()?);
+            let _ = input.short_rows.set(CompactArc::clone(&rows));
+            return Ok(Box::new(PointRows { rows, at: None }));
+        }
+        super::result::OrderLimitPath::PreparedFunctionCut.taken();
+        Ok(Box::new(SourceScanner::new(Box::new(rows))))
     }
 
     /// The rows of block `index`'s source, read on the first call that needs them
@@ -18313,7 +18394,8 @@ impl PreparedRunner<'_> {
         if !order.keys.is_empty() && (limit.is_some() || offset > 0) {
             super::result::OrderLimitPath::PreparedBlockCut.taken();
         }
-        let mut keep = limit.map_or(usize::MAX, |limit| limit.saturating_add(offset));
+        let requested = limit.map(|limit| limit.saturating_add(offset));
+        let mut keep = requested.unwrap_or(usize::MAX);
         if keep == 0 {
             return Ok(Vec::new());
         }
@@ -18329,13 +18411,21 @@ impl PreparedRunner<'_> {
             true => self.top_rows(index, order, keep)?,
             false => None,
         };
-        let mut scanner = match top {
-            Some(rows) => self.widened_block(index, Box::new(PointRows { rows, at: None })),
-            None if pushed => {
+        let mut scanner = match (top, &self.tables[index]) {
+            (Some(rows), _) => self.widened_block(index, Box::new(PointRows { rows, at: None })),
+            (None, Some(BlockInput::Function(args))) => {
+                let first = requested.filter(|_| {
+                    order.function_filter.is_none()
+                        && order.keys.is_empty()
+                        && order.distinct.is_empty()
+                });
+                self.block_function_scan(index, args, first)?
+            }
+            (None, _) if pushed => {
                 let bound = self.blocks[index].bound.borrow();
                 self.point_or_scan(index, bound.as_ref().map(BoundPushdown::expr))?
             }
-            None => self.scan(index, None)?,
+            (None, _) => self.scan(index, None)?,
         };
         let (mut kept, mut all) = (Vec::new(), Vec::new());
         // The worst row held on top, which a better one replaces

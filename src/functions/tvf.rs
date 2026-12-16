@@ -30,6 +30,11 @@ pub trait TvfRows: Send {
     /// Writes the next row into `row`, which holds the row before it or is
     /// empty; false past the last row
     fn next_into(&mut self, row: &mut Row) -> Result<bool>;
+
+    /// The number of rows left, when known without generating them
+    fn remaining(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Rows a function made before they are read, given in order
@@ -150,7 +155,7 @@ impl GenerateSeriesFunction {
         }
 
         // The length is known, so a series past the cap fails before it is read
-        let count = ((stop as i128 - start as i128) / step as i128).unsigned_abs() + 1;
+        let count = integer_series_rows(start, stop, step);
         if count > MAX_TVF_ROWS as u128 {
             Self::stops_at(MAX_TVF_ROWS, limit)?;
         }
@@ -369,6 +374,11 @@ struct Series {
     limit: Option<usize>,
 }
 
+/// The length of an integer series whose first row is in range
+fn integer_series_rows(start: i64, stop: i64, step: i64) -> u128 {
+    ((stop as i128 - start as i128) / step as i128).unsigned_abs() + 1
+}
+
 impl Series {
     fn boxed(steps: Steps, limit: Option<usize>) -> Box<dyn TvfRows> {
         Box::new(Self {
@@ -380,6 +390,18 @@ impl Series {
 }
 
 impl TvfRows for Series {
+    fn remaining(&self) -> Option<usize> {
+        let Steps::Integer { next, stop, step } = self.steps else {
+            return None;
+        };
+        let Some(next) = next.filter(|&next| if step > 0 { next <= stop } else { next >= stop })
+        else {
+            return Some(0);
+        };
+        let limit = self.limit.unwrap_or(MAX_TVF_ROWS).saturating_sub(self.made);
+        Some(integer_series_rows(next, stop, step).min(limit as u128) as usize)
+    }
+
     fn next_into(&mut self, row: &mut Row) -> Result<bool> {
         let Some(value) = self.steps.next_value() else {
             return Ok(false);

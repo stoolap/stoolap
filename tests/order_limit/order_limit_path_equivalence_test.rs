@@ -314,6 +314,15 @@ const CASES: &[Case] = &[
          LIMIT 1 + 0 OFFSET 1) AS y FROM t ORDER BY t.id",
         None,
     ),
+    case(
+        "sealed",
+        "prepared_function_cut",
+        "SELECT t.id, (SELECT value FROM generate_series(1, 1000) WHERE value = t.id \
+         ORDER BY value LIMIT 1) AS y FROM t WHERE t.id <= 3 ORDER BY t.id",
+        "SELECT t.id, (SELECT value FROM generate_series(1, 1000) WHERE value = t.id \
+         ORDER BY value LIMIT 1 + 0) AS y FROM t WHERE t.id <= 3 ORDER BY t.id",
+        None,
+    ),
     // A call whose pushed conditions are its whole WHERE reads its first
     // rows by the one key from the table, NULL keys and a NULL outer value
     // among them

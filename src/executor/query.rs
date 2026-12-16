@@ -847,7 +847,7 @@ use crate::storage::volume::side_index::{resolve_known, Domain, Resolved};
 
 /// A table function's rows as a result: each made when it is read, into
 /// the row the one before it left, and charged against the deadline
-struct FunctionRows {
+pub(super) struct FunctionRows {
     columns: Vec<String>,
     /// None once the result is closed
     made: Option<Box<dyn crate::functions::tvf::TvfRows>>,
@@ -871,6 +871,10 @@ impl FunctionRows {
             unpaid: 0,
             error: None,
         }
+    }
+
+    pub(super) fn remaining(&self) -> Option<usize> {
+        self.made.as_ref()?.remaining()
     }
 }
 
@@ -3200,45 +3204,48 @@ impl Executor {
             } else {
                 SmartString::from("value")
             };
-            Self::tvf_range_hint(where_clause, &col_name, ctx)
+            Self::tvf_range_hint(
+                where_clause,
+                |expr| Self::is_tvf_column(expr, &col_name),
+                |expr| {
+                    if !statement_constant(expr, global_registry()) {
+                        return None;
+                    }
+                    super::expression::evaluate_once(expr, Some(ctx)).ok()
+                },
+            )
         });
 
-        Self::evaluate_tvf_with_range(tvf_source, arguments, ctx, limit, range_hint)
+        let (rows, columns) =
+            Self::evaluate_tvf_with_range(tvf_source, arguments, ctx, limit, range_hint)?;
+        Ok((Box::new(rows), columns))
     }
 
     /// The integers the conjuncts of `filter` on the TVF's column allow it to
     /// generate. A hint: the filter runs on every row generated, so a conjunct
     /// the keys cannot answer narrows nothing; None when none can
-    fn tvf_range_hint(
+    pub(super) fn tvf_range_hint(
         filter: &Expression,
-        col_name: &str,
-        ctx: &ExecutionContext,
+        is_column: impl Fn(&Expression) -> bool,
+        mut constant: impl FnMut(&Expression) -> Option<Value>,
     ) -> Option<Resolved> {
-        let constant = |expr: &Expression| {
-            if !statement_constant(expr, global_registry()) {
-                return None;
-            }
-            super::expression::evaluate_once(expr, Some(ctx)).ok()
-        };
-        let mut comparisons = Vec::new();
+        let mut comparisons = smallvec::SmallVec::<[_; 2]>::new();
         for conjunct in extract_and_conditions(filter) {
             match conjunct {
                 Expression::Infix(infix) => {
                     let Some(op) = infix_to_operator(infix.op_type) else {
                         continue;
                     };
-                    let (op, value) = if Self::is_tvf_column(&infix.left, col_name) {
+                    let (op, value) = if is_column(&infix.left) {
                         (op, &*infix.right)
-                    } else if Self::is_tvf_column(&infix.right, col_name) {
+                    } else if is_column(&infix.right) {
                         (flip_operator(op), &*infix.left)
                     } else {
                         continue;
                     };
                     comparisons.extend(constant(value).map(|value| (op, value)));
                 }
-                Expression::Between(between)
-                    if !between.not && Self::is_tvf_column(&between.expr, col_name) =>
-                {
+                Expression::Between(between) if !between.not && is_column(&between.expr) => {
                     let (gte, lte) = (crate::core::Operator::Gte, crate::core::Operator::Lte);
                     comparisons.extend(constant(&between.lower).map(|v| (gte, v)));
                     comparisons.extend(constant(&between.upper).map(|v| (lte, v)));
@@ -3301,25 +3308,18 @@ impl Executor {
 
     /// The rows of `tvf_source` over the values `arguments` computes, or
     /// over its arguments as written
-    fn evaluate_tvf_with_range(
+    pub(super) fn evaluate_tvf_with_range(
         tvf_source: &FunctionTableSource,
         arguments: Option<&dyn Fn() -> Result<Vec<Value>>>,
         ctx: &ExecutionContext,
         limit: Option<usize>,
         range_hint: Option<Resolved>,
-    ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
+    ) -> Result<(FunctionRows, Vec<String>)> {
         let tvf = Self::tvf_of(tvf_source)?;
 
         let mut arg_values = match arguments {
             Some(compute) => compute()?,
-            None => {
-                // Evaluate arguments to Values
-                let mut values = Vec::with_capacity(tvf_source.arguments.len());
-                for arg in &tvf_source.arguments {
-                    values.push(super::expression::evaluate_once(arg, Some(ctx))?);
-                }
-                values
-            }
+            None => Self::tvf_arguments(tvf_source, ctx)?,
         };
 
         if let Some(range) = range_hint {
@@ -3336,7 +3336,18 @@ impl Executor {
         let made = tvf.generate(&arg_values, limit)?;
         let columns = Self::tvf_source_columns(tvf_source, &*tvf);
         let rows = FunctionRows::new(columns.clone(), made, ctx.deadline_of_call());
-        Ok((Box::new(rows), columns))
+        Ok((rows, columns))
+    }
+
+    pub(super) fn tvf_arguments(
+        tvf_source: &FunctionTableSource,
+        ctx: &ExecutionContext,
+    ) -> Result<Vec<Value>> {
+        tvf_source
+            .arguments
+            .iter()
+            .map(|arg| super::expression::evaluate_once(arg, Some(ctx)))
+            .collect()
     }
 
     /// Execute SELECT without FROM (expressions only)

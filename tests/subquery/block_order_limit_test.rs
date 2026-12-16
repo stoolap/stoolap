@@ -717,6 +717,160 @@ fn a_table_function_block_generates_the_rows_its_limit_keeps() {
 }
 
 #[test]
+fn a_table_function_cut_uses_its_counts_and_the_calls_range() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO t VALUES (9999999, 9999999), (10000000, 10000000), (10000001, NULL)",
+    ];
+    let series = "generate_series(1, 10000001)";
+    for db in both("cut_function_range", &setup, &dir) {
+        for (count, params) in [
+            ("1", vec![]),
+            ("$1", vec![Value::Integer(1)]),
+            ("$1 + 0", vec![Value::Integer(1)]),
+            ("(SELECT 1)", vec![]),
+        ] {
+            let sql =
+                format!("SELECT EXISTS (SELECT value FROM {series} ORDER BY value LIMIT {count})");
+            assert_eq!(
+                answer(&db, &sql, params.clone()),
+                Ok(vec![Some(true)]),
+                "{sql}"
+            );
+            for (filter, last) in [
+                ("value = t.id", Some(10000001)),
+                ("t.x <= s.value AND t.x IS NOT NULL", None),
+                ("s.value BETWEEN t.x AND t.x + 1 AND t.x IS NOT NULL", None),
+            ] {
+                let sql = format!("SELECT (SELECT value FROM {series} s WHERE {filter} LIMIT {count}) FROM t ORDER BY id");
+                assert_eq!(
+                    column(&db, &sql, 0, params.clone()),
+                    [Some(9999999), Some(10000000), last],
+                    "{sql}"
+                );
+            }
+            let sql = format!("SELECT x IN (SELECT value FROM {series} WHERE value = t.x AND t.x IS NOT NULL LIMIT {count}) FROM t ORDER BY id");
+            assert_eq!(
+                answer(&db, &sql, params.clone()),
+                Ok(vec![Some(true), Some(true), Some(false)]),
+                "{sql}"
+            );
+            let sql = format!(
+                "SELECT EXISTS (SELECT value FROM {series} WHERE value % 7 = 3 LIMIT {count})"
+            );
+            assert!(
+                answer(&db, &sql, params).unwrap_err().contains("10000000"),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_table_function_cut_checks_the_series_cap_before_exists_stops() {
+    let _guard = serial();
+    let db = setup("cut_function_exists_cap");
+    for (tail, count) in [
+        ("OFFSET", 1),
+        ("ORDER BY value OFFSET", 0),
+        ("LIMIT", 10000001),
+        ("LIMIT 10000000 OFFSET", 1),
+    ] {
+        let literal = count.to_string();
+        for (expr, params) in [
+            (literal.as_str(), vec![]),
+            ("$1", vec![Value::Integer(count)]),
+            ("$1 + 0", vec![Value::Integer(count)]),
+        ] {
+            let sql = format!(
+                "SELECT EXISTS (SELECT value FROM generate_series(1, 10000001) {tail} {expr})"
+            );
+            assert!(
+                matches!(answer(&db, &sql, params), Err(message) if message.contains("10000000")),
+                "{sql} must exceed the series cap"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_table_function_cut_stops_generation_at_the_deciding_row() {
+    use stoolap::test_failpoints::tvf_rows;
+    let db = Database::open("memory://cut_function_stops_generation").unwrap();
+    let sql = "SELECT EXISTS (SELECT value FROM generate_series(1, 5000000) \
+               WHERE value % 7 = 3 LIMIT 1)";
+    let before = tvf_rows();
+    assert_eq!(answer(&db, sql, vec![]), Ok(vec![Some(true)]));
+    assert_eq!(
+        tvf_rows() - before,
+        3,
+        "only the two skipped rows and the match"
+    );
+}
+
+#[test]
+fn a_failed_slot_raises_its_error_before_a_table_function_cut() {
+    use stoolap::test_failpoints::tvf_rows;
+
+    let db = Database::open("memory://cut_function_failed_slot").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'bad')", ()).unwrap();
+    let before = tvf_rows();
+    let sql = "SELECT (SELECT value FROM generate_series(1, 1000) \
+               WHERE value = CAST(t.note AS INTEGER) LIMIT 1) FROM t";
+    assert_eq!(
+        error(&db, sql),
+        "type error: cannot cast TEXT 'bad' to INTEGER"
+    );
+    assert_eq!(tvf_rows() - before, 0, "the failed bound is not used");
+}
+
+#[test]
+fn a_table_function_cut_evaluates_its_arguments_at_first_need() {
+    let _guard = serial();
+    let db = setup("cut_function_arguments");
+    let block = "SELECT value FROM generate_series(1, 10 + CAST(RANDOM() * 0 AS INTEGER)) \
+                 WHERE value > t.id LIMIT 1";
+    let before = random_draws();
+    let skipped = format!("SELECT CASE WHEN t.id > 9 THEN ({block}) END FROM t ORDER BY id");
+    assert_eq!(column(&db, &skipped, 0, ()), [None; 4]);
+    assert_eq!(random_draws() - before, 0);
+    assert_eq!(
+        column(&db, &scalar(block), 1, ()),
+        [Some(2), Some(3), Some(4), Some(5)]
+    );
+    assert_eq!(random_draws() - before, 1);
+}
+
+#[test]
+fn the_deadline_stops_a_table_function_cut_while_it_generates_rows() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{keep_deadlines, pass_deadline_at_here, tvf_rows};
+    use stoolap::{Error, ExecutionContext, Executor};
+
+    let db = Database::open("memory://cut_function_deadline").unwrap();
+    let executor = Executor::new(std::sync::Arc::clone(db.engine()));
+    let mut ctx = ExecutionContext::new();
+    ctx.set_timeout_ms(60_000);
+    let sql = "SELECT EXISTS (SELECT value FROM generate_series(1, 5000000) \
+               WHERE value % 9000 = 8999 LIMIT 1)";
+    let before = tvf_rows();
+    pass_deadline_at_here(DeadlineSite::Tvf);
+    let stopped = executor
+        .execute_with_context(sql, &ctx)
+        .and_then(|mut rows| {
+            while rows.next() {}
+            rows.last_error().map_or(Ok(()), Err)
+        });
+    keep_deadlines();
+    assert!(matches!(stopped, Err(Error::QueryCancelled)), "{stopped:?}");
+    assert_eq!(tvf_rows() - before, 4095);
+}
+
+#[test]
 fn an_order_by_that_chooses_no_row_is_still_bound() {
     let _guard = serial();
     let db = setup("block_order_unused");
