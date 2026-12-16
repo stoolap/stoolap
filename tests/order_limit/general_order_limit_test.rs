@@ -104,6 +104,36 @@ fn distinct_limit_zero_refuses_a_name_two_columns_carry() {
 }
 
 #[test]
+fn a_zero_limit_join_computes_its_table_functions_arguments() {
+    let db = Database::open("memory://zero_limit_join_function_arguments").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let series = "generate_series(CAST('bad' AS INTEGER), 3) s";
+    let sources = [
+        format!("{series} CROSS JOIN t"),
+        format!("t CROSS JOIN {series}"),
+        format!("{series} INNER JOIN t ON t.id = s.value"),
+        format!("{series} CROSS JOIN t CROSS JOIN t t2"),
+    ];
+    for source in &sources {
+        for filter in ["FALSE", "FALSE AND s.value = (SELECT 1)", "s.value = 1"] {
+            let sql = format!("SELECT s.value FROM {source} WHERE {filter} LIMIT 0");
+            let found = db
+                .query(&sql, ())
+                .and_then(|result| result.collect::<Result<Vec<_>, _>>());
+            assert!(found.unwrap_err().to_string().contains("bad"), "{sql}");
+        }
+    }
+    // Without a LIMIT the WHERE keeps no row, and the series is not made
+    let sql = format!("SELECT s.value FROM {series} CROSS JOIN t WHERE FALSE");
+    assert_eq!(rows(&db, &sql, ()), ["value"]);
+}
+
+#[test]
 fn zero_limit_skips_outer_filters_and_sort_keys_regardless_of_source() {
     let db = Database::open("memory://zero_limit_source_shapes").unwrap();
     for sql in [

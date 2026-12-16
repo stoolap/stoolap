@@ -4669,14 +4669,15 @@ impl Executor {
                                 run.blocks.side_fits(i, &schema)?;
                             }
                             // Any other is read as the general path reads it, none of
-                            // its conditions asked: a derived table to its last row
+                            // its conditions asked: a derived table to its last row,
+                            // a table function's arguments computed under a LIMIT 0
                             _ => {
                                 let name = get_table_alias_from_expr(entry).unwrap_or_default();
                                 let read = self.join_side_source_rows(
                                     run.blocks,
                                     i,
                                     (name.as_str(), ctx),
-                                    (Some(0), 0),
+                                    (Some(0), 0, no_rows),
                                 )?;
                                 if read.is_none() {
                                     // A joined side binds its filter, as below

@@ -12496,7 +12496,7 @@ impl Executor {
         (name, ctx): (&str, &ExecutionContext),
         (limit, offset): (Option<usize>, usize),
     ) -> Result<Option<(Box<dyn crate::storage::traits::QueryResult>, bool)>> {
-        let read = self.join_side_source_rows(held, side, (name, ctx), (limit, offset))?;
+        let read = self.join_side_source_rows(held, side, (name, ctx), (limit, offset, false))?;
         let Some((rows, columns, bounded)) = read else {
             return Ok(None);
         };
@@ -12526,15 +12526,17 @@ impl Executor {
 
     /// Side `side` of the join `held` prepared, read from its source before
     /// any of its conditions, a table function's from the `offset`-th up to
-    /// `limit` rows; with its columns and whether those were applied. Rows
-    /// read for this run move on as they are; a CTE's are shared
+    /// `limit` rows, narrowed by the range of the WHERE unless `unranged`,
+    /// its arguments then computed as a statement reading no row computes
+    /// them; with its columns and whether those were applied. Rows read for
+    /// this run move on as they are; a CTE's are shared
     #[allow(clippy::type_complexity)]
     pub(crate) fn join_side_source_rows(
         &self,
         held: &JoinBlocks,
         side: usize,
         (name, ctx): (&str, &ExecutionContext),
-        (limit, offset): (Option<usize>, usize),
+        (limit, offset, unranged): (Option<usize>, usize, bool),
     ) -> Result<
         Option<(
             std::result::Result<Vec<(i64, Row)>, SourceRows>,
@@ -12548,8 +12550,8 @@ impl Executor {
         let rows = match (source, limit) {
             (BlockSource::Function(function, range), Some(limit)) => {
                 let first = Some(limit.saturating_add(offset));
-                let (mut rows, columns) =
-                    self.tvf_rows(function, None, range.as_deref(), first, ctx)?;
+                let range = range.as_deref().filter(|_| !unranged);
+                let (mut rows, columns) = self.tvf_rows(function, None, range, first, ctx)?;
                 if !source_fits(&columns, schema) {
                     return Err(Error::SchemaChanged {
                         table: name.to_string(),
