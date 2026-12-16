@@ -759,6 +759,32 @@ fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
             .distinct_on
             .iter()
             .any(|key| matches!(key, Expression::IntegerLiteral(_)) || mentions_subquery(key))
+        || function_order_reads_drawing_item(sq, registry)
+}
+
+/// An ORDER BY without a count over a table function whose expression key
+/// names an item that draws a value itself: a statement reads the function
+/// over each call's range, which the block reads whole. The name counts even
+/// where a source column of the same name binds it
+fn function_order_reads_drawing_item(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
+    if sq.limit.is_some()
+        || sq.offset.is_some()
+        || !matches!(
+            sq.table_expr.as_deref(),
+            Some(Expression::FunctionTableSource(_))
+        )
+    {
+        return false;
+    }
+    let draws = |name: &str| {
+        sq.columns.iter().any(|column| {
+            matches!(column, Expression::Aliased(item)
+                if item.alias.value_lower == name && volatile(&item.expression, registry))
+        })
+    };
+    sq.order_by
+        .iter()
+        .any(|ob| !order_by_names_an_alias(&ob.expression, sq) && names_any(&ob.expression, &draws))
 }
 
 /// A key that chooses rows and needs a volatile item, which the cut would
@@ -16452,7 +16478,9 @@ impl<'a> PreparedRunner<'a> {
             if let Some(source) = &sq.source {
                 if matches!(source, BlockSource::Function(..))
                     && sq.order.as_ref().is_some_and(|order| {
-                        order.limit.is_some() || matches!(sq.answer, Answer::Exists(_))
+                        order.limit.is_some()
+                            || order.offset.is_some()
+                            || matches!(sq.answer, Answer::Exists(_))
                     })
                 {
                     tables.push(Some(BlockInput::Function(Box::default())));

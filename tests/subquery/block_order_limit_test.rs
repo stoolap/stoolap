@@ -1543,6 +1543,78 @@ fn a_table_function_cut_uses_its_counts_and_the_calls_range() {
 }
 
 #[test]
+fn a_table_function_block_without_a_limit_reads_each_calls_range() {
+    use stoolap::test_failpoints::tvf_rows;
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (7), (8)",
+    ];
+    let series = "generate_series(1, 10000001) s";
+    for db in both("function_offset_range", &setup, &dir) {
+        // An OFFSET alone still narrows the series to the call's row
+        for (offset, params, kept) in [
+            ("0", vec![], true),
+            ("$1", vec![Value::Integer(0)], true),
+            ("0 + 0", vec![], true),
+            ("$1 + 0", vec![Value::Integer(0)], true),
+            ("1", vec![], false),
+            ("$1 + 0", vec![Value::Integer(1)], false),
+        ] {
+            let block = |order: &str| {
+                format!("SELECT s.value FROM {series} WHERE s.value = t.id {order} OFFSET {offset}")
+            };
+            let want = match kept {
+                true => vec![Some(7), Some(8)],
+                false => vec![None, None],
+            };
+            for order in ["", "ORDER BY s.value"] {
+                let sql = format!("SELECT ({}) FROM t ORDER BY id", block(order));
+                assert_eq!(column(&db, &sql, 0, params.clone()), want, "{sql}");
+            }
+            for (test, all) in [("IN", false), ("= ANY", false), (">= ALL", true)] {
+                let sql = format!("SELECT id {test} ({}) FROM t ORDER BY id", block(""));
+                let want = Some(kept || all);
+                assert_eq!(
+                    answer(&db, &sql, params.clone()),
+                    Ok(vec![want; 2]),
+                    "{sql}"
+                );
+            }
+        }
+        // An ORDER BY over a volatile item, with no count, runs as a statement
+        // that narrows the series
+        let block = format!(
+            "SELECT s.value + CAST(RANDOM() * 0 AS INTEGER) AS r FROM {series} \
+             WHERE s.value = t.id ORDER BY r + 0"
+        );
+        let sql = format!("SELECT ({block}) FROM t ORDER BY id");
+        assert_eq!(column(&db, &sql, 0, ()), [Some(7), Some(8)], "{sql}");
+        for site in ["EXISTS", "id IN", "id = ANY", "id >= ALL"] {
+            let sql = format!("SELECT {site} ({block}) FROM t ORDER BY id");
+            assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true); 2]), "{sql}");
+        }
+        // So does one whose alias a column of the series also names
+        let sql = format!(
+            "SELECT (SELECT CAST(RANDOM() * 0 AS INTEGER) AS value FROM {series} \
+             WHERE s.value = t.id ORDER BY value + 0) FROM t ORDER BY id"
+        );
+        assert_eq!(column(&db, &sql, 0, ()), [Some(0), Some(0)], "{sql}");
+        // A draw inside the item's own subquery does not, so the key is not run
+        let sql = "SELECT (SELECT (SELECT CAST(RANDOM() * 0 AS INTEGER)) AS r \
+                   FROM generate_series(1, 1) s ORDER BY CAST(r || 'bad' AS INTEGER))";
+        assert_eq!(column(&db, sql, 0, ()), [Some(0)], "{sql}");
+        // Calls whose range leaves the series as written make each row once
+        let sql = "SELECT (SELECT value FROM generate_series(1, 1000) s \
+                   WHERE s.value % 500 = t.id OFFSET 1) FROM t ORDER BY id";
+        let before = tvf_rows();
+        assert_eq!(column(&db, sql, 0, ()), [Some(507), Some(508)], "{sql}");
+        assert_eq!(tvf_rows() - before, 1000, "{sql}");
+    }
+}
+
+#[test]
 fn a_table_function_cut_checks_the_series_cap_before_exists_stops() {
     let _guard = serial();
     let db = setup("cut_function_exists_cap");
