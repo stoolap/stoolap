@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A join's table function side registered again with its columns in
-//! another order fails as a changed schema, never reading a column by its
-//! old position. The only test of this binary: it registers a function
-//! process-wide
+//! A table function read by a join side or by a subquery's LIMIT cut,
+//! registered again with its columns in another order, fails as a changed
+//! schema, never reading a column by its old position. The only test of
+//! this binary: it registers a function process-wide
 
 use std::sync::Arc;
 
@@ -50,7 +50,7 @@ impl TableValuedFunction for MyRows {
 }
 
 #[test]
-fn a_table_function_side_registered_again_reads_no_column_by_its_old_place() {
+fn a_table_function_registered_again_reads_no_column_by_its_old_place() {
     global_registry()
         .register_tvf("MY_ROWS", Arc::new(|| Box::new(MyRows(false))))
         .unwrap();
@@ -61,9 +61,18 @@ fn a_table_function_side_registered_again_reads_no_column_by_its_old_place() {
     ] {
         db.execute(sql, ()).unwrap();
     }
-    let sql = "SELECT s.n FROM MY_ROWS() AS s JOIN t ON t.id = s.n LIMIT 1";
-    let statement = db.prepare(sql).unwrap();
-    let run = || -> std::result::Result<Vec<i64>, String> {
+    // A join side, then subqueries whose table function is cut by their
+    // LIMIT, each answering 1 while `n` is read from its own column
+    let sqls = [
+        "SELECT s.n FROM MY_ROWS() AS s JOIN t ON t.id = s.n LIMIT 1",
+        "SELECT (SELECT n FROM MY_ROWS() LIMIT 1) FROM t",
+        "SELECT (SELECT n FROM MY_ROWS() WHERE n = t.id LIMIT 1) FROM t",
+        "SELECT (SELECT n FROM MY_ROWS() WHERE n <> t.id + 5 LIMIT 1) FROM t",
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM MY_ROWS() WHERE n = 1 LIMIT 1) THEN 1 END FROM t",
+        "SELECT CASE WHEN t.id IN (SELECT n FROM MY_ROWS() LIMIT 1) THEN 1 END FROM t",
+    ];
+    let statements: Vec<_> = sqls.iter().map(|sql| db.prepare(sql).unwrap()).collect();
+    let run = |statement: &stoolap::Statement| -> std::result::Result<Vec<i64>, String> {
         let rows = statement.query(()).map_err(|e| e.to_string())?;
         rows.map(|row| {
             row.map_err(|e| e.to_string())?
@@ -72,14 +81,16 @@ fn a_table_function_side_registered_again_reads_no_column_by_its_old_place() {
         })
         .collect()
     };
-    let first = run();
+    let first: Vec<_> = statements.iter().map(run).collect();
     global_registry()
         .register_tvf("MY_ROWS", Arc::new(|| Box::new(MyRows(true))))
         .unwrap();
-    let again = run();
-    let changed = again.as_ref().is_err_and(|e| e.contains("schema changed"));
-    assert!(
-        first == Ok(vec![1]) && changed,
-        "{sql}: {first:?}, then with its columns swapped {again:?}"
-    );
+    for ((sql, statement), first) in sqls.iter().zip(&statements).zip(first) {
+        let again = run(statement);
+        let changed = again.as_ref().is_err_and(|e| e.contains("schema changed"));
+        assert!(
+            first == Ok(vec![1]) && changed,
+            "{sql}: {first:?}, then with its columns swapped {again:?}"
+        );
+    }
 }

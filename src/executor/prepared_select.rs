@@ -15881,7 +15881,9 @@ impl MadeScanner {
         }
     }
 
-    /// Whether row `at` is made: by another call already, or from the stream
+    /// Whether row `at` is made: by another call already, or from the stream.
+    /// Kept out of [`Scanner::next`], whose rows already made take no frame
+    #[inline(never)]
     fn make(&mut self, at: usize) -> bool {
         // Without this call's handle the shared rows grow without a copy
         self.rows = Arc::clone(&NO_MADE_ROWS);
@@ -16249,12 +16251,6 @@ impl<'a> PreparedRunner<'a> {
         input: &FunctionInput,
         first: Option<usize>,
     ) -> Result<Box<dyn Scanner>> {
-        if let Some((count, made)) = input.made.get()
-            && *count == first
-        {
-            super::result::OrderLimitPath::PreparedFunctionCut.taken();
-            return Ok(Box::new(MadeScanner::new(made)));
-        }
         let sq = &self.prepared.subqueries[index];
         let Some(BlockSource::Function(function, ..)) = &sq.source else {
             return Err(Error::internal("a function scan has no table function"));
@@ -16285,41 +16281,52 @@ impl<'a> PreparedRunner<'a> {
                 at: None,
             }));
         }
-        let mut compares_bound = false;
         let range = filter.and_then(|filter| {
             Executor::tvf_range_hint(
                 filter,
                 |expr| bound_column(expr) == Some(0),
-                |expr| {
-                    if !statement_constant(expr, registry) {
-                        return None;
-                    }
-                    compares_bound = true;
-                    value(expr)
-                },
+                |expr| statement_constant(expr, registry).then(|| value(expr))?,
             )
         });
+        // Calls whose range is not narrowed read one stream: each row is
+        // made once, by the first call that reaches it
+        let shares = range.is_none()
+            && !sq.uncorrelated()
+            && !filter.is_some_and(|filter| super::query::has_constant_term(filter, registry));
+        if shares
+            && let Some((count, made)) = input.made.get()
+            && *count == first
+        {
+            super::result::OrderLimitPath::PreparedFunctionCut.taken();
+            // A stream that ended without an error has made all its rows
+            let ended = made.lock();
+            if ended.rest.is_none() && ended.error.is_none() {
+                let rows = Arc::clone(&ended.rows);
+                return Ok(Box::new(PointRows { rows, at: None }));
+            }
+            drop(ended);
+            return Ok(Box::new(MadeScanner::new(made)));
+        }
         let read_arguments = || {
             input
                 .arguments
                 .get_or_init(|| Executor::tvf_arguments(function, &self.ctx))
                 .clone()
         };
-        let (rows, _) = Executor::evaluate_tvf_with_range(
+        let (rows, columns) = Executor::evaluate_tvf_with_range(
             function,
             Some(&read_arguments),
             &self.ctx,
             first,
             range,
         )?;
+        if !source_fits(&columns, &sq.schema) {
+            return Err(Error::SchemaChanged {
+                table: function.function.value.to_string(),
+            });
+        }
         super::result::OrderLimitPath::PreparedFunctionCut.taken();
-        // Calls whose range reads no outer row read one stream: each row is
-        // made once, by the first call that reaches it
-        if input.made.get().is_none()
-            && !sq.uncorrelated()
-            && !compares_bound
-            && !filter.is_some_and(|filter| super::query::has_constant_term(filter, registry))
-        {
+        if shares && input.made.get().is_none() {
             let made = Arc::new(parking_lot::Mutex::new(MadeRows {
                 rows: Arc::new(Vec::new()),
                 rest: Some(rows),

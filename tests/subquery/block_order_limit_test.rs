@@ -1014,6 +1014,67 @@ fn table_function_calls_without_a_range_make_each_row_once_per_run() {
 }
 
 #[test]
+fn table_function_calls_whose_comparison_narrows_nothing_share_their_rows() {
+    use stoolap::test_failpoints::tvf_rows;
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)",
+        "INSERT INTO t SELECT value, NULL, CAST(value AS TEXT) FROM generate_series(1, 200)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER, note TEXT)",
+        "INSERT INTO u VALUES (1, NULL, '0'), (2, 90000, 'a'), (3, NULL, '7')",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY, x INTEGER, note TEXT)",
+        "INSERT INTO v VALUES (1, 90000, 'a'), (2, NULL, '0'), (3, NULL, '7')",
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO w VALUES (1, 15000000), (2, 3)",
+    ];
+    let made = |db: &Database, sql: &str| {
+        let before = tvf_rows();
+        let rows = db
+            .query(sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<Option<i64>>(0).unwrap())
+            .collect::<Vec<_>>();
+        (rows, tvf_rows() - before)
+    };
+    let block = |filter: &str| {
+        format!(
+            "SELECT (SELECT value FROM generate_series(1, 100000) s \
+             WHERE {filter} LIMIT 1) FROM t ORDER BY id"
+        )
+    };
+    for db in both("function_unnarrowed_shared", &setup, &dir) {
+        // `<>`, a NULL and a text value give no range: every call reads the
+        // rows of one stream
+        let sql = "SELECT (SELECT value FROM generate_series(1, 100000) s \
+                   WHERE s.value <> t.id ORDER BY s.value DESC LIMIT 1) FROM t ORDER BY id";
+        assert_eq!(made(&db, sql), (vec![Some(100000); 200], 100000), "{sql}");
+        let sql = block("s.value = t.n");
+        assert_eq!(made(&db, &sql), (vec![None; 200], 100000), "{sql}");
+        let sql = block("s.value = t.note");
+        let want = (1..=200).map(Some).collect::<Vec<_>>();
+        assert_eq!(made(&db, &sql), (want, 200), "{sql}");
+        // A call with a range, after a call without one or before, reads
+        // its own narrowed stream; calls without one read the shared rows
+        for (table, want) in [("u", [1, 90000, 7]), ("v", [90000, 1, 7])] {
+            let sql = format!(
+                "SELECT (SELECT value FROM generate_series(1, 100000) s \
+                 WHERE s.value >= CASE WHEN {table}.x IS NULL THEN {table}.note \
+                 ELSE {table}.x END LIMIT 1) FROM {table} ORDER BY id"
+            );
+            assert_eq!(made(&db, &sql), (want.map(Some).to_vec(), 8), "{sql}");
+        }
+        // Narrowed calls keep a series past the row cap within it; a call
+        // without a range over it raises the cap's error
+        let sql = "SELECT (SELECT value FROM generate_series(1, 20000000) s \
+                   WHERE s.value = w.x LIMIT 1) FROM w ORDER BY id";
+        assert_eq!(made(&db, sql), (vec![Some(15000000), Some(3)], 2), "{sql}");
+        let sql = "SELECT (SELECT value FROM generate_series(1, 20000000) s \
+                   WHERE s.value = u.x LIMIT 1) FROM u ORDER BY id";
+        assert!(error(&db, sql).contains("more than 10000000 rows"), "{sql}");
+    }
+}
+
+#[test]
 fn a_failed_slot_raises_its_error_before_a_table_function_cut() {
     use stoolap::test_failpoints::tvf_rows;
 
