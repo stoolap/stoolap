@@ -3288,7 +3288,7 @@ impl Executor {
 
     /// Evaluate a TVF with optional range clamping on start/stop args.
     /// The table-valued function a TVF source calls
-    fn tvf_of(
+    pub(super) fn tvf_of(
         tvf_source: &FunctionTableSource,
     ) -> Result<Box<dyn crate::functions::tvf::TableValuedFunction>> {
         let func_name = &tvf_source.function.value;
@@ -3337,7 +3337,16 @@ impl Executor {
             Some(compute) => compute()?,
             None => Self::tvf_arguments(tvf_source, ctx)?,
         };
+        Self::narrow_tvf_arguments(&*tvf, &mut arg_values, range_hint);
+        Self::generate_tvf(tvf_source, &*tvf, &arg_values, ctx, limit)
+    }
 
+    /// `args` narrowed by `tvf` to the range of `range_hint`
+    pub(super) fn narrow_tvf_arguments(
+        tvf: &dyn crate::functions::tvf::TableValuedFunction,
+        args: &mut Vec<Value>,
+        range_hint: Option<Resolved>,
+    ) {
         if let Some(range) = range_hint {
             // An empty range narrows past both ends
             let (low, high) = match range {
@@ -3346,11 +3355,20 @@ impl Executor {
                 Resolved::Empty => (i64::MAX, i64::MIN),
                 Resolved::Fallback => (i64::MIN, i64::MAX),
             };
-            tvf.narrow(&mut arg_values, low, high);
+            tvf.narrow(args, low, high);
         }
+    }
 
-        let made = tvf.generate(&arg_values, limit)?;
-        let columns = Self::tvf_source_columns(tvf_source, &*tvf);
+    /// The rows and columns `tvf` makes for `tvf_source` over `args`
+    pub(super) fn generate_tvf(
+        tvf_source: &FunctionTableSource,
+        tvf: &dyn crate::functions::tvf::TableValuedFunction,
+        args: &[Value],
+        ctx: &ExecutionContext,
+        limit: Option<usize>,
+    ) -> Result<(FunctionRows, Vec<String>)> {
+        let made = tvf.generate(args, limit)?;
+        let columns = Self::tvf_source_columns(tvf_source, tvf);
         let rows = FunctionRows::new(columns.clone(), made, ctx.deadline_of_call());
         Ok((rows, columns))
     }

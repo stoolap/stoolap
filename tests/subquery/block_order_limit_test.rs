@@ -1183,6 +1183,135 @@ fn table_function_calls_whose_comparison_narrows_nothing_share_their_rows() {
     }
 }
 
+/// The integers 1 to 100,000 in `value`, with no narrowing of its own
+struct WholeRows;
+
+impl stoolap::functions::tvf::TableValuedFunction for WholeRows {
+    fn name(&self) -> &str {
+        "WHOLE_ROWS"
+    }
+
+    fn column_names(&self) -> Vec<String> {
+        vec!["value".into()]
+    }
+
+    fn generate(
+        &self,
+        _args: &[stoolap::core::Value],
+        _limit: Option<usize>,
+    ) -> stoolap::core::Result<Box<dyn stoolap::functions::tvf::TvfRows>> {
+        let rows = (1..=100_000)
+            .map(|i| stoolap::core::Row::from_values(vec![Value::Integer(i)]))
+            .collect();
+        Ok(Box::new(stoolap::functions::tvf::HeldRows::new(rows)))
+    }
+}
+
+#[test]
+fn table_function_calls_whose_range_leaves_the_arguments_share_their_rows() {
+    use stoolap::test_failpoints::tvf_rows;
+    let _guard = serial();
+    stoolap::functions::global_registry()
+        .register_tvf("WHOLE_ROWS", std::sync::Arc::new(|| Box::new(WholeRows)))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t SELECT value FROM generate_series(1, 200)",
+    ];
+    let made = |db: &Database, sql: &str| {
+        let before = tvf_rows();
+        let rows = db
+            .query(sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<Option<i64>>(0).unwrap())
+            .collect::<Vec<_>>();
+        (rows, tvf_rows() - before)
+    };
+    let block = |series: &str, filter: &str| {
+        format!("SELECT (SELECT value FROM {series} s WHERE {filter} LIMIT 1) FROM t ORDER BY id")
+    };
+    for db in both("function_range_shared", &setup, &dir) {
+        // Each call's key gives a range the series cannot narrow to: every
+        // call reads the rows of one stream
+        for series in [
+            "generate_series(1, 199999, 2)",
+            "generate_series(199999, 1, -2)",
+            "generate_series(0.5, 99999.5, 1.0)",
+            "generate_series(TIMESTAMP '2000-01-01 00:00:00', \
+             TIMESTAMP '2000-01-02 03:46:39', INTERVAL '1 second')",
+            "WHOLE_ROWS()",
+        ] {
+            let sql = block(series, "s.value = t.id * 2 + 200000");
+            assert_eq!(made(&db, &sql), (vec![None; 200], 100000), "{sql}");
+        }
+        // A range past an end leaves it where it is
+        let sql = "SELECT (SELECT value FROM generate_series(1, 100000) s \
+                   WHERE s.value >= t.id - 300 ORDER BY s.value DESC LIMIT 1) FROM t ORDER BY id";
+        assert_eq!(made(&db, sql), (vec![Some(100000); 200], 100000), "{sql}");
+        // A unit step narrows each call to its key
+        let sql = block("generate_series(1, 100000)", "s.value = t.id * 2");
+        let want = (1..=200).map(|id| Some(id * 2)).collect::<Vec<_>>();
+        assert_eq!(made(&db, &sql), (want, 200), "{sql}");
+    }
+}
+
+/// `value` 1 for an INTEGER argument and 1, 2 for a FLOAT one; the range
+/// [1, 1] narrows the FLOAT 1.0 to the INTEGER 1
+struct TypedRows;
+
+impl stoolap::functions::tvf::TableValuedFunction for TypedRows {
+    fn name(&self) -> &str {
+        "TYPED_ROWS"
+    }
+
+    fn column_names(&self) -> Vec<String> {
+        vec!["value".into()]
+    }
+
+    fn generate(
+        &self,
+        args: &[stoolap::core::Value],
+        _limit: Option<usize>,
+    ) -> stoolap::core::Result<Box<dyn stoolap::functions::tvf::TvfRows>> {
+        let last = if matches!(args, [Value::Float(_)]) {
+            2
+        } else {
+            1
+        };
+        let rows = (1..=last)
+            .map(|i| stoolap::core::Row::from_values(vec![Value::Integer(i)]))
+            .collect();
+        Ok(Box::new(stoolap::functions::tvf::HeldRows::new(rows)))
+    }
+
+    fn narrow(&self, args: &mut Vec<Value>, low: i64, high: i64) {
+        if (low, high) == (1, 1) && matches!(args.as_slice(), [Value::Float(f)] if *f == 1.0) {
+            args[0] = Value::Integer(1);
+        }
+    }
+}
+
+#[test]
+fn a_table_function_call_whose_range_changes_an_argument_type_makes_its_own_rows() {
+    let _guard = serial();
+    stoolap::functions::global_registry()
+        .register_tvf("TYPED_ROWS", std::sync::Arc::new(|| Box::new(TypedRows)))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+    ];
+    // The narrowed 1 equals the written 1.0 in SQL, but its rows differ:
+    // the call for 2 must not read the stream the call for 1 made
+    let sql = "SELECT (SELECT value FROM TYPED_ROWS(1.0) s WHERE s.value = t.id LIMIT 1) \
+               FROM t ORDER BY id";
+    for db in both("function_range_typed", &setup, &dir) {
+        assert_eq!(column(&db, sql, 0, ()), [Some(1), Some(2)], "{sql}");
+    }
+}
+
 #[test]
 fn a_failed_slot_raises_its_error_before_a_table_function_cut() {
     use stoolap::test_failpoints::tvf_rows;

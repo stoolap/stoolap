@@ -16338,6 +16338,12 @@ impl<'a> PreparedRunner<'a> {
                 matches!(value(expr), Some(Value::Boolean(false) | Value::Null(_)))
             })
         }) {
+            // The function's columns are checked as on a call that reads it
+            if !source_fits(&Executor::tvf_columns(function)?, &sq.schema) {
+                return Err(Error::SchemaChanged {
+                    table: function.function.value.to_string(),
+                });
+            }
             return Ok(Box::new(PointRows {
                 rows: RowVec::new(),
                 at: None,
@@ -16350,9 +16356,37 @@ impl<'a> PreparedRunner<'a> {
                 |expr| statement_constant(expr, registry).then(|| value(expr))?,
             )
         });
-        // Calls whose range is not narrowed read one stream: each row is
-        // made once, by the first call that reaches it
-        let shares = range.is_none()
+        let read_arguments = || {
+            input
+                .arguments
+                .get_or_init(|| Executor::tvf_arguments(function, &self.ctx))
+                .clone()
+        };
+        // The function and this call's arguments narrowed to its range, and
+        // whether the range moved them
+        let mut narrowed = None;
+        if let Some(range) = range {
+            let tvf = Executor::tvf_of(function)?;
+            let mut arguments = read_arguments()?;
+            Executor::narrow_tvf_arguments(&*tvf, &mut arguments, Some(range));
+            let written = input
+                .arguments
+                .get()
+                .and_then(|written| written.as_ref().ok());
+            // Stored identity, not SQL equality: 1.0 and 1 are equal in SQL,
+            // yet a function may give them different rows
+            let narrows = !written.is_some_and(|written| {
+                written.len() == arguments.len()
+                    && written
+                        .iter()
+                        .zip(&arguments)
+                        .all(|(written, narrowed)| written.stored_identical(narrowed))
+            });
+            narrowed = Some((tvf, arguments, narrows));
+        }
+        // Calls whose range leaves the arguments as written read one stream:
+        // each row is made once, by the first call that reaches it
+        let shares = !narrowed.as_ref().is_some_and(|(.., narrows)| *narrows)
             && !sq.uncorrelated()
             && !filter.is_some_and(|filter| super::query::has_constant_term(filter, registry));
         if shares
@@ -16369,19 +16403,12 @@ impl<'a> PreparedRunner<'a> {
             drop(ended);
             return Ok(Box::new(MadeScanner::new(made)));
         }
-        let read_arguments = || {
-            input
-                .arguments
-                .get_or_init(|| Executor::tvf_arguments(function, &self.ctx))
-                .clone()
+        let (tvf, arguments) = match narrowed {
+            Some((tvf, arguments, _)) => (tvf, arguments),
+            None => (Executor::tvf_of(function)?, read_arguments()?),
         };
-        let (rows, columns) = Executor::evaluate_tvf_with_range(
-            function,
-            Some(&read_arguments),
-            &self.ctx,
-            first,
-            range,
-        )?;
+        let (rows, columns) =
+            Executor::generate_tvf(function, &*tvf, &arguments, &self.ctx, first)?;
         if !source_fits(&columns, &sq.schema) {
             return Err(Error::SchemaChanged {
                 table: function.function.value.to_string(),
