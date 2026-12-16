@@ -811,6 +811,63 @@ fn a_table_function_cut_stops_generation_at_the_deciding_row() {
 }
 
 #[test]
+fn table_function_calls_without_a_range_make_each_row_once_per_run() {
+    use stoolap::test_failpoints::tvf_rows;
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO t SELECT value, value FROM generate_series(1, 200)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO u VALUES (1, 5), (2, 2), (3, 9), (4, 20), (5, 3)",
+    ];
+    let made = |db: &Database, sql: &str, params: Vec<Value>| {
+        let before = tvf_rows();
+        let rows = db
+            .query(sql, params)
+            .unwrap()
+            .map(|row| row.unwrap().get::<Option<i64>>(0).unwrap())
+            .collect::<Vec<_>>();
+        (rows, tvf_rows() - before)
+    };
+    let found = |skip: i64| -> Vec<Option<i64>> {
+        (1..=200)
+            .map(|id| Some(if id % 50 == 0 { 50 } else { id % 50 } + skip))
+            .collect()
+    };
+    for db in both("function_made_once", &setup, &dir) {
+        // Each outer row reads deeper than the one before; the deepest reads 50
+        for (count, params) in [("1", vec![]), ("$1", vec![Value::Integer(1)])] {
+            for (offset, deepest) in [("", 50), (" OFFSET 1", 100)] {
+                let sql = format!(
+                    "SELECT (SELECT value FROM generate_series(1, 100000) s \
+                     WHERE s.value % 50 = t.id % 50 LIMIT {count}{offset}) FROM t ORDER BY id"
+                );
+                let skip = if offset.is_empty() { 0 } else { 50 };
+                assert_eq!(
+                    made(&db, &sql, params.clone()),
+                    (found(skip), deepest),
+                    "{sql}"
+                );
+            }
+        }
+        // A deep call after a short one reads the rows made, then makes more;
+        // one past the end ends the series, and a short call after it reads
+        let sql = "SELECT (SELECT value FROM generate_series(1, 10) s \
+                   WHERE s.value + 0 = u.x LIMIT 1) FROM u ORDER BY id";
+        let want = vec![Some(5), Some(2), Some(9), None, Some(3)];
+        assert_eq!(made(&db, sql, vec![]), (want, 10), "{sql}");
+        // A short series is made only as deep as the deepest call reads
+        let sql = "SELECT (SELECT value FROM generate_series(1, 100) s \
+                   WHERE s.value + 0 = u.x LIMIT 1) FROM u ORDER BY id";
+        let want = vec![Some(5), Some(2), Some(9), Some(20), Some(3)];
+        assert_eq!(made(&db, sql, vec![]), (want, 20), "{sql}");
+        let sql = "SELECT (SELECT value FROM generate_series(1, 0, 1) s \
+                   WHERE s.value + 0 = u.x LIMIT 1) FROM u ORDER BY id";
+        assert_eq!(made(&db, sql, vec![]), (vec![None; 5], 0), "{sql}");
+    }
+}
+
+#[test]
 fn a_failed_slot_raises_its_error_before_a_table_function_cut() {
     use stoolap::test_failpoints::tvf_rows;
 

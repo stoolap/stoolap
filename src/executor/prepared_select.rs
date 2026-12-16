@@ -73,7 +73,8 @@ use super::prepared_join::{JoinSide, JoinSides, Shelf, SideLeaf};
 use super::projection::{Item, Projection};
 use super::pushdown::{self, coerce_constant, read_as_column, scan_compares};
 use super::query::{
-    any_constant_term, has_constant_term, true_for_no_row, ColumnSource, OutputLayout, ReadAhead,
+    any_constant_term, has_constant_term, true_for_no_row, ColumnSource, FunctionRows,
+    OutputLayout, ReadAhead,
 };
 use super::query_cache::{CompiledExecution, NestedPlan, PlanValidity};
 use super::query_classification::{get_classification, QueryClassification};
@@ -15759,7 +15760,90 @@ enum BlockInput {
 #[derive(Default)]
 struct FunctionInput {
     arguments: OnceCell<Result<Vec<Value>>>,
-    short_rows: OnceCell<SourceRows>,
+    /// The rows made so far for calls whose range reads no outer row, and
+    /// the count the stream was opened with
+    made: OnceCell<(Option<usize>, Arc<parking_lot::Mutex<MadeRows>>)>,
+}
+
+/// A table function's rows its calls in one run have read so far, and the
+/// stream past them; each row is made once, by the first call that reaches it
+struct MadeRows {
+    rows: Arc<Vec<(i64, Row)>>,
+    /// None once the stream ended
+    rest: Option<FunctionRows>,
+    error: Option<Error>,
+}
+
+/// The rows held while a [`MadeScanner`] extends the shared ones in place
+static NO_MADE_ROWS: std::sync::LazyLock<Arc<Vec<(i64, Row)>>> =
+    std::sync::LazyLock::new(|| Arc::new(Vec::new()));
+
+/// One call's read of [`MadeRows`]: the rows made, then the stream
+struct MadeScanner {
+    made: Arc<parking_lot::Mutex<MadeRows>>,
+    rows: Arc<Vec<(i64, Row)>>,
+    at: Option<usize>,
+    err: Option<Error>,
+}
+
+impl MadeScanner {
+    fn new(made: &Arc<parking_lot::Mutex<MadeRows>>) -> Self {
+        Self {
+            rows: Arc::clone(&made.lock().rows),
+            made: Arc::clone(made),
+            at: None,
+            err: None,
+        }
+    }
+
+    /// Whether row `at` is made: by another call already, or from the stream
+    fn make(&mut self, at: usize) -> bool {
+        // Without this call's handle the shared rows grow without a copy
+        self.rows = Arc::clone(&NO_MADE_ROWS);
+        let mut made = self.made.lock();
+        let MadeRows { rows, rest, error } = &mut *made;
+        if at >= rows.len()
+            && let Some(stream) = rest
+        {
+            if stream.next() {
+                let id = rows.len() as i64;
+                Arc::make_mut(rows).push((id, stream.take_row()));
+            } else {
+                *error = stream.last_error();
+                *rest = None;
+            }
+        }
+        self.rows = Arc::clone(rows);
+        if at < self.rows.len() {
+            return true;
+        }
+        self.err = error.clone();
+        false
+    }
+}
+
+impl Scanner for MadeScanner {
+    fn next(&mut self) -> bool {
+        let at = self.at.map_or(0, |at| at + 1);
+        self.at = Some(at);
+        at < self.rows.len() || self.make(at)
+    }
+
+    fn row(&self) -> &Row {
+        &self.rows[self.at.unwrap_or(0)].1
+    }
+
+    fn current_row_id(&self) -> i64 {
+        self.rows[self.at.unwrap_or(0)].0
+    }
+
+    fn err(&self) -> Option<&Error> {
+        self.err.as_ref()
+    }
+
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl BlockInput {
@@ -16080,11 +16164,11 @@ impl<'a> PreparedRunner<'a> {
         input: &FunctionInput,
         first: Option<usize>,
     ) -> Result<Box<dyn Scanner>> {
-        if let Some(rows) = input.short_rows.get() {
-            return Ok(Box::new(PointRows {
-                rows: CompactArc::clone(rows),
-                at: None,
-            }));
+        if let Some((count, made)) = input.made.get()
+            && *count == first
+        {
+            super::result::OrderLimitPath::PreparedFunctionCut.taken();
+            return Ok(Box::new(MadeScanner::new(made)));
         }
         let sq = &self.prepared.subqueries[index];
         let Some(BlockSource::Function(function, ..)) = &sq.source else {
@@ -16130,32 +16214,35 @@ impl<'a> PreparedRunner<'a> {
                 },
             )
         });
-        let first_read = input.arguments.get().is_none();
         let read_arguments = || {
             input
                 .arguments
                 .get_or_init(|| Executor::tvf_arguments(function, &self.ctx))
                 .clone()
         };
-        let (mut rows, _) = Executor::evaluate_tvf_with_range(
+        let (rows, _) = Executor::evaluate_tvf_with_range(
             function,
             Some(&read_arguments),
             &self.ctx,
             first,
             range,
         )?;
-        // A short series without a range hint costs less to share than to reopen
-        if first_read
+        super::result::OrderLimitPath::PreparedFunctionCut.taken();
+        // Calls whose range reads no outer row read one stream: each row is
+        // made once, by the first call that reaches it
+        if input.made.get().is_none()
             && !sq.uncorrelated()
             && !compares_bound
             && !filter.is_some_and(|filter| super::query::has_constant_term(filter, registry))
-            && rows.remaining().is_some_and(|n| n <= 128)
         {
-            let rows = CompactArc::new(result_rows(&mut rows).collect::<Result<Vec<_>>>()?);
-            let _ = input.short_rows.set(CompactArc::clone(&rows));
-            return Ok(Box::new(PointRows { rows, at: None }));
+            let made = Arc::new(parking_lot::Mutex::new(MadeRows {
+                rows: Arc::new(Vec::new()),
+                rest: Some(rows),
+                error: None,
+            }));
+            let _ = input.made.set((first, Arc::clone(&made)));
+            return Ok(Box::new(MadeScanner::new(&made)));
         }
-        super::result::OrderLimitPath::PreparedFunctionCut.taken();
         Ok(Box::new(SourceScanner::new(Box::new(rows))))
     }
 

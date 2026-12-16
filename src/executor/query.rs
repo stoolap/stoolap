@@ -872,10 +872,6 @@ impl FunctionRows {
             error: None,
         }
     }
-
-    pub(super) fn remaining(&self) -> Option<usize> {
-        self.made.as_ref()?.remaining()
-    }
 }
 
 impl QueryResult for FunctionRows {

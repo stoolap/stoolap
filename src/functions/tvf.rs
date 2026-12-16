@@ -30,11 +30,6 @@ pub trait TvfRows: Send {
     /// Writes the next row into `row`, which holds the row before it or is
     /// empty; false past the last row
     fn next_into(&mut self, row: &mut Row) -> Result<bool>;
-
-    /// The number of rows left, when known without generating them
-    fn remaining(&self) -> Option<usize> {
-        None
-    }
 }
 
 /// Rows a function made before they are read, given in order
@@ -390,18 +385,6 @@ impl Series {
 }
 
 impl TvfRows for Series {
-    fn remaining(&self) -> Option<usize> {
-        let Steps::Integer { next, stop, step } = self.steps else {
-            return None;
-        };
-        let Some(next) = next.filter(|&next| if step > 0 { next <= stop } else { next >= stop })
-        else {
-            return Some(0);
-        };
-        let limit = self.limit.unwrap_or(MAX_TVF_ROWS).saturating_sub(self.made);
-        Some(integer_series_rows(next, stop, step).min(limit as u128) as usize)
-    }
-
     fn next_into(&mut self, row: &mut Row) -> Result<bool> {
         let Some(value) = self.steps.next_value() else {
             return Ok(false);
