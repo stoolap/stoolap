@@ -7832,10 +7832,12 @@ impl Builder<'_> {
             grouping,
             order,
             parent,
-            // One reading none of its parent's row answers once per parent row
+            // Sharing requires no reads of the caller's row and no per-call draws
             runs: match (correlated, parent) {
                 (false, _) => BlockRuns::Once,
-                (true, Some(_)) if holes.is_empty() => BlockRuns::PerParentRow,
+                (true, Some(_)) if holes.is_empty() && !statement_draws_per_call(sq, registry) => {
+                    BlockRuns::PerParentRow
+                }
                 (true, _) => BlockRuns::PerCall,
             },
             holes,

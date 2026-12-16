@@ -294,7 +294,7 @@ fn a_member_block_computes_volatile_members_as_the_test_takes_them() {
 }
 
 #[test]
-fn a_computed_offset_two_levels_out_computes_members_as_the_test_takes_them() {
+fn member_blocks_two_levels_out_compute_only_the_deciding_members() {
     let _guard = counter();
     let dir = tempfile::tempdir().unwrap();
     let setup = [
@@ -305,21 +305,151 @@ fn a_computed_offset_two_levels_out_computes_members_as_the_test_takes_them() {
         "INSERT INTO u VALUES (1), (2), (3)",
         "INSERT INTO v VALUES (1)",
     ];
-    for db in both("two_levels_computed_offset", &setup, &dir) {
-        let sql = "SELECT (SELECT o.id IN (SELECT NEXT_COUNT() FROM u \
-                   WHERE u.id + 0 >= o.id OFFSET 0 + 0) FROM v) FROM o ORDER BY o.id";
-        CALLS.store(0, Ordering::Relaxed);
-        let answers: Vec<Option<bool>> = db
-            .query(sql, ())
-            .unwrap()
-            .map(|row| row.unwrap().get(0).unwrap())
-            .collect();
-        // The first member settles each row: 1 for o = 1, 2 for o = 2
-        assert_eq!(
-            (answers, CALLS.load(Ordering::Relaxed)),
-            (vec![Some(true), Some(true)], 2),
-            "{sql}"
-        );
+    for db in both("two_levels_volatile_members", &setup, &dir) {
+        for (item, count, params) in [
+            ("NEXT_COUNT()", "OFFSET 0", vec![]),
+            ("NEXT_COUNT()", "OFFSET $1", vec![Value::Integer(0)]),
+            ("NEXT_COUNT()", "OFFSET $1 + 0", vec![Value::Integer(0)]),
+            ("NEXT_COUNT()", "", vec![]),
+            (
+                "(SELECT NEXT_COUNT() WHERE u.id + 0 > 0)",
+                "OFFSET 0",
+                vec![],
+            ),
+            (
+                "(SELECT NEXT_COUNT() WHERE u.id + 0 > 0)",
+                "OFFSET $1",
+                vec![Value::Integer(0)],
+            ),
+        ] {
+            for (op, want) in [("IN", true), ("= ANY", true), ("<> ALL", false)] {
+                let sql = format!(
+                    "SELECT (SELECT o.id {op} (SELECT {item} FROM u \
+                     WHERE u.id + 0 >= o.id {count}) FROM v) FROM o ORDER BY o.id"
+                );
+                CALLS.store(0, Ordering::Relaxed);
+                let answers: Vec<Option<bool>> = db
+                    .query(&sql, params.clone())
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                    .map(|row| row.unwrap().get(0).unwrap())
+                    .collect();
+                assert_eq!(answers, [Some(want); 2], "{sql}");
+                assert_eq!(CALLS.load(Ordering::Relaxed), 2, "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn volatile_members_two_levels_out_are_read_again_for_each_test() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1)",
+        "INSERT INTO u VALUES (1), (2), (3)",
+        "INSERT INTO v VALUES (1), (2)",
+    ];
+    for db in both("two_levels_repeated_member_tests", &setup, &dir) {
+        for (tested, found, draws) in [("o.id", None, 4), ("o.id + 2 * (v.id - 1)", Some(2), 3)] {
+            for (count, params) in [
+                ("OFFSET 0", vec![]),
+                ("OFFSET $1", vec![Value::Integer(0)]),
+                ("OFFSET $1 + 0", vec![Value::Integer(0)]),
+                ("", vec![]),
+            ] {
+                let sql = format!(
+                    "SELECT (SELECT v.id FROM v WHERE CASE WHEN {tested} IN \
+                     (SELECT NEXT_COUNT() FROM u WHERE u.id + 0 >= o.id {count}) \
+                     THEN v.id = 2 ELSE FALSE END) FROM o"
+                );
+                let (rows, calls) = counted(&db, &sql, params);
+                assert_eq!((rows.unwrap(), calls), (vec![found], draws), "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn volatile_scalar_and_exists_blocks_two_levels_out_are_read_for_each_row() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1)",
+        "INSERT INTO u VALUES (1)",
+        "INSERT INTO v VALUES (1), (2)",
+    ];
+    for db in both("two_levels_volatile_scalar_exists", &setup, &dir) {
+        for (count, params) in [
+            ("LIMIT 1", vec![]),
+            ("LIMIT $1", vec![Value::Integer(1)]),
+            ("LIMIT 1 + 0", vec![]),
+            ("", vec![]),
+        ] {
+            let scalar = format!(
+                "SELECT (SELECT v.id FROM v WHERE CASE WHEN (SELECT NEXT_COUNT() FROM u \
+                 WHERE u.id + 0 = o.id {count}) = v.id THEN v.id = 2 ELSE FALSE END) FROM o"
+            );
+            let exists = format!(
+                "SELECT (SELECT v.id FROM v WHERE CASE WHEN EXISTS (SELECT 1 FROM u \
+                 WHERE u.id + 0 = o.id AND NEXT_COUNT() = 1 {count}) THEN FALSE \
+                 ELSE v.id = 2 END) FROM o"
+            );
+            for sql in [scalar, exists] {
+                let (rows, calls) = counted(&db, &sql, params.clone());
+                assert_eq!((rows.unwrap(), calls), (vec![Some(2)], 2), "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "test-failpoints")]
+fn a_deterministic_member_set_is_still_shared_by_the_parents_rows() {
+    use stoolap::test_failpoints::in_subquery_runs;
+
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1), (2)",
+        "INSERT INTO u VALUES (1), (2), (3)",
+        "INSERT INTO v VALUES (1), (2)",
+    ];
+    for db in both("two_levels_shared_members", &setup, &dir) {
+        for (item, runs, count) in [
+            ("u.id", "once per row of", 2),
+            ("NEXT_COUNT()", "per call", 4),
+        ] {
+            CALLS.store(0, Ordering::Relaxed);
+            let before = in_subquery_runs();
+            let lines: Vec<String> = db
+                .query(
+                    &format!(
+                        "EXPLAIN ANALYZE SELECT (SELECT v.id FROM v WHERE CASE WHEN v.id IN \
+                         (SELECT {item} FROM u WHERE u.id + 0 >= o.id OFFSET 0) \
+                         THEN v.id = 2 ELSE FALSE END) FROM o"
+                    ),
+                    (),
+                )
+                .unwrap()
+                .map(|row| row.unwrap().get(0).unwrap())
+                .collect();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains(&format!("IN over u, {runs}"))),
+                "{lines:?}"
+            );
+            assert_eq!(in_subquery_runs() - before, count, "{lines:?}");
+        }
     }
 }
 
