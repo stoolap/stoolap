@@ -141,6 +141,107 @@ fn answer(db: &Database, sql: &str, params: Vec<Value>) -> Result<Vec<Option<boo
 }
 
 #[test]
+fn volatile_aliases_do_not_run_keys_that_choose_no_rows() {
+    let _guard = serial();
+    let db = Database::open("memory://volatile_alias_unread_keys").unwrap();
+    db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)", ())
+        .unwrap();
+    db.execute("INSERT INTO u VALUES (1, 'bad')", ()).unwrap();
+    for draw in ["RANDOM() < 2", "(SELECT RANDOM() < 2)"] {
+        for (alias, key) in [
+            ("s", "CAST(s AS INTEGER)"),
+            ("r", "CAST(r || s AS INTEGER)"),
+        ] {
+            for count in ["", "LIMIT 0", "LIMIT $1", "LIMIT 0 + 0", "LIMIT $1 + 0"] {
+                let empty = !count.is_empty();
+                let values = if count.contains('$') {
+                    vec![Value::Integer(0)]
+                } else {
+                    vec![]
+                };
+                let block = format!("SELECT {draw} AS {alias} FROM u ORDER BY {key} {count}");
+                for sql in [
+                    format!("SELECT ({block}) IS NOT NULL"),
+                    format!("SELECT TRUE IN ({block})"),
+                ] {
+                    assert_eq!(
+                        answer(&db, &sql, values.clone()),
+                        Ok(vec![Some(!empty)]),
+                        "{sql}"
+                    );
+                }
+                if empty {
+                    let sql = format!("SELECT (SELECT DISTINCT ON ({key}) {draw} AS {alias} FROM u {count}) IS NULL");
+                    assert_eq!(answer(&db, &sql, values), Ok(vec![Some(true)]), "{sql}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_volatile_key_statement_skips_only_a_zero_limit_with_no_rows_to_skip() {
+    let _guard = serial();
+    let db = Database::open("memory://volatile_key_statement_zero_rows").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
+        "CREATE TABLE o (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO u VALUES (1, 'bad')",
+        "INSERT INTO o VALUES (1, 'outer bad')",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let block = "SELECT (SELECT RANDOM() < 2) AS r FROM u \
+                 WHERE u.id = CAST(o.s AS INTEGER) ORDER BY CAST(r || u.s AS INTEGER)";
+    let sql = format!("SELECT ({block} LIMIT $1) IS NULL FROM o");
+    assert_eq!(
+        answer(&db, &sql, vec![Value::Integer(0)]),
+        Ok(vec![Some(true)])
+    );
+    assert_eq!(
+        answer(&db, &sql, vec![Value::Integer(1)]),
+        Err("type error: cannot cast TEXT 'outer bad' to INTEGER".into())
+    );
+
+    for block in [
+        "SELECT (SELECT RANDOM() < 2) AS r FROM u ORDER BY CAST(r || s AS INTEGER) LIMIT 0 OFFSET 5",
+        "SELECT (SELECT RANDOM() < 2) AS r FROM u ORDER BY CAST(r || s AS INTEGER) LIMIT (SELECT 0)",
+        "SELECT (SELECT RANDOM() < 2) AS r FROM u ORDER BY CAST(r || (SELECT s) AS INTEGER) LIMIT 0",
+        "SELECT (SELECT RANDOM() < 2) AS r FROM u GROUP BY id ORDER BY CAST(r || MIN(s) AS INTEGER) LIMIT 0",
+        "SELECT ROW_NUMBER() OVER () + RANDOM() AS r FROM u ORDER BY CAST(r || s AS INTEGER) LIMIT 0",
+        "SELECT (SELECT RANDOM() < 2) AS r FROM u CROSS JOIN o ORDER BY CAST(r || u.s AS INTEGER) LIMIT 0",
+    ] {
+        let sql = format!("SELECT ({block})");
+        assert!(error(&db, &sql).contains("bad' to INTEGER"), "{sql}");
+    }
+    let missing = "SELECT (SELECT (SELECT RANDOM()) AS r FROM u \
+                   ORDER BY CAST(r || missing AS INTEGER) LIMIT 0)";
+    assert!(error(&db, missing).contains("column 'missing' not found"));
+}
+
+#[test]
+fn keys_that_select_rows_read_the_bound_volatile_alias() {
+    let _guard = serial();
+    let db = Database::open("memory://volatile_key_selects_rows").unwrap();
+    db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)", ())
+        .unwrap();
+    db.execute("INSERT INTO u VALUES (1, 'z'), (2, 'a')", ())
+        .unwrap();
+    let _counter = counter();
+    for (alias, key) in [("s", "s"), ("r", "r + 0")] {
+        for limit in ["1", "0 + 1"] {
+            let sql = format!(
+                "SELECT (SELECT (SELECT NEXT_COUNT() WHERE u.id > 0) AS {alias} \
+                               FROM u ORDER BY {key} DESC LIMIT {limit})"
+            );
+            let (rows, calls) = counted(&db, &sql, vec![]);
+            assert_eq!(rows.unwrap(), [Some(2)], "{sql}");
+            assert_eq!(calls, 2, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn equal_count_spellings_compute_members_as_the_test_takes_them() {
     let _guard = serial();
     let dir = tempfile::tempdir().unwrap();

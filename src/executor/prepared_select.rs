@@ -692,7 +692,9 @@ fn statement_form_block(
     counts_rows: bool,
     registry: &FunctionRegistry,
 ) -> bool {
-    clause_block(sq, counts_rows) || statement_order(sq, registry)
+    clause_block(sq, counts_rows)
+        || statement_order(sq, registry)
+        || volatile_alias_keys(sq, registry, None)
 }
 
 /// A block a statement runs for its clauses: one `clause_form` names, or
@@ -730,8 +732,7 @@ fn grouped_with_subquery(sq: &SelectStatement) -> bool {
 
 /// A block's DISTINCT ON, ORDER BY, LIMIT or OFFSET only a statement reads:
 /// any of them on a grouped block, a count that is not statement constant, a
-/// DISTINCT ON position, an ORDER BY or DISTINCT ON key holding a subquery,
-/// or a key reading a volatile SELECT alias
+/// DISTINCT ON position, or an ORDER BY or DISTINCT ON key holding a subquery
 fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
     if sq.order_by.is_empty()
         && sq.distinct_on.is_empty()
@@ -751,25 +752,49 @@ fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
     {
         return true;
     }
-    let volatile_aliases: SmallVec<[&str; 1]> = sq
-        .columns
+    sq.order_by
         .iter()
-        .filter_map(|column| match column {
-            Expression::Aliased(item) if expression_draws_per_call(&item.expression, registry) => {
-                Some(item.alias.value_lower.as_str())
+        .any(|key| mentions_subquery(&key.expression))
+        || sq
+            .distinct_on
+            .iter()
+            .any(|key| matches!(key, Expression::IntegerLiteral(_)) || mentions_subquery(key))
+}
+
+/// A key that chooses rows and needs a volatile item, which the cut would
+/// evaluate again for an expression key or for a DISTINCT ON alias
+fn volatile_alias_keys(
+    sq: &SelectStatement,
+    registry: &FunctionRegistry,
+    columns: Option<&[String]>,
+) -> bool {
+    if (sq.order_by.is_empty() || (sq.limit.is_none() && sq.offset.is_none()))
+        && sq.distinct_on.is_empty()
+    {
+        return false;
+    }
+    let aliases = Executor::build_alias_map_excluding(&sq.columns, columns);
+    let reads = |key: &Expression| {
+        !aliases.is_empty()
+            && names_any(key, &|name| {
+                aliases
+                    .get(name)
+                    .is_some_and(|item| expression_draws_per_call(item, registry))
+            })
+    };
+    sq.order_by
+        .iter()
+        .any(|ob| !order_by_names_an_alias(&ob.expression, sq) && reads(&ob.expression))
+        || sq.distinct_on.iter().any(|key| {
+            if order_by_names_an_alias(key, sq) {
+                expression_draws_per_call(
+                    &bound_key(key, sq, columns.unwrap_or_default()),
+                    registry,
+                )
+            } else {
+                reads(key)
             }
-            _ => None,
         })
-        .collect();
-    let reads_volatile_alias =
-        |key: &Expression| names_any(key, &|name| volatile_aliases.contains(&name));
-    let position = |key: &Expression| matches!(key, Expression::IntegerLiteral(_));
-    sq.order_by.iter().map(|ob| &ob.expression).any(|key| {
-        mentions_subquery(key) || (!order_by_names_an_alias(key, sq) && reads_volatile_alias(key))
-    }) || sq
-        .distinct_on
-        .iter()
-        .any(|key| position(key) || mentions_subquery(key) || reads_volatile_alias(key))
 }
 
 /// What a block's SELECT list may hold
@@ -5593,6 +5618,8 @@ enum Answer {
 struct StatementBlock {
     run: StatementRun,
     form: StatementForm,
+    /// Runs as a statement solely to reuse the value of a volatile item
+    volatile_key: bool,
     /// Whether it computes a window function
     windowed: bool,
     /// The values each of its rows gives, its stars counted; 0 for an EXISTS
@@ -6885,6 +6912,7 @@ impl Builder<'_> {
         outer: &[&ScopeTable],
         parent: Option<u16>,
         form: Form<'_>,
+        volatile_key: bool,
     ) -> Result<(u16, Vec<Delegated>, bool)> {
         let id = u16::try_from(self.subqueries.len())
             .map_err(|_| Error::internal("too many prepared subqueries"))?;
@@ -7005,6 +7033,7 @@ impl Builder<'_> {
                 compiled: NestedPlan::default(),
             },
             form,
+            volatile_key,
             windowed: windowed_block(sq),
             width,
         };
@@ -7591,12 +7620,11 @@ impl Builder<'_> {
                 }
         );
         let registry = global_registry();
-        if statement_form_block(sq, counts_rows, registry) {
-            return self.statement_block(sq, outer, parent, form);
+        if clause_block(sq, counts_rows) || statement_order(sq, registry) {
+            return self.statement_block(sq, outer, parent, form, false);
         }
         // EXISTS, value and grouped blocks pick candidates by their correlation equalities
         let picks = grouped_block(sq) || !matches!(form, Form::Scalar);
-        let registry = global_registry();
         // A source's columns have no type, as a statement's own source's
         let over_source = |name: Option<SmartString>, source: BlockSource, columns: Vec<String>| {
             let schema = CompactArc::new(untyped_schema(
@@ -7610,7 +7638,7 @@ impl Builder<'_> {
             // A join runs with the block as one statement: for each call when
             // it reads an enclosing scope, else once per run
             Some(Expression::JoinSource(_)) => {
-                return self.statement_block(sq, outer, parent, form);
+                return self.statement_block(sq, outer, parent, form, false);
             }
             // A block without FROM reads one row without columns, under no name
             None => (
@@ -7620,7 +7648,9 @@ impl Builder<'_> {
                 ScopeTable::unnamed(),
             ),
             Some(entry) => match self.entry_read(entry, sq.where_clause.as_deref(), outer)? {
-                FromEntry::Statement => return self.statement_block(sq, outer, parent, form),
+                FromEntry::Statement => {
+                    return self.statement_block(sq, outer, parent, form, false);
+                }
                 FromEntry::Table(table, name, schema) => {
                     let scope = ScopeTable::of_table(name, &schema, names_rowid(sq))?;
                     (Some(table), None, schema, scope)
@@ -7628,6 +7658,9 @@ impl Builder<'_> {
                 FromEntry::Source(name, source, columns) => over_source(name, source, columns),
             },
         };
+        if volatile_alias_keys(sq, registry, Some(&scope.lower)) {
+            return self.statement_block(sq, outer, parent, form, true);
+        }
         // A star stands for its source's columns, which then count
         let starred = match form.width() {
             Some(width) => {
@@ -20101,6 +20134,22 @@ impl PreparedRunner<'_> {
         site: &HoleSet,
         read_ahead: bool,
     ) -> Result<Box<dyn crate::storage::traits::QueryResult>> {
+        let statement = &block.run.statement;
+        if block.volatile_key && statement.limit.is_some() {
+            let kept = &self.blocks[index].counts;
+            let counts = match kept.get() {
+                Some(&counts) => counts,
+                None => {
+                    let counts = super::row_count::row_counts(statement, &self.ctx)?;
+                    let counts = (counts.limit, counts.offset);
+                    let _ = kept.set(counts);
+                    counts
+                }
+            };
+            if counts == (Some(0), 0) {
+                return Ok(Box::new(super::result::ExecResult::empty()));
+            }
+        }
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::prepared_strategy_ran(
             crate::test_failpoints::PreparedStrategy::BlockStatement,
@@ -20110,7 +20159,7 @@ impl PreparedRunner<'_> {
             .ctx
             .with_slot_params(self.blocks[index].buffer.borrow().clone());
         self.executor.execute_select_with_plan(
-            &block.run.statement,
+            statement,
             &ctx,
             Some(&block.run.classification),
             Some(&block.run.compiled),
