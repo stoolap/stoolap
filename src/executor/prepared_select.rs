@@ -6634,6 +6634,29 @@ impl Builder<'_> {
         Ok((holes, hole_exprs, hole_written))
     }
 
+    /// Each slot the statement `stmt` a block runs reads, in it or in a
+    /// statement nested in it, zero-based
+    fn statement_slots(&self, stmt: &SelectStatement) -> Result<SmallVec<[usize; 4]>> {
+        let mut read = SmallVec::new();
+        StatementWalk {
+            executor: self.executor,
+            ctx: self.ctx,
+            on: &mut |reach| match reach {
+                Reach::Param(Expression::Parameter(p)) if p.index > 0 => {
+                    read.push(p.index - 1);
+                    Ok(None)
+                }
+                Reach::Outer(expr, ..) => Ok(Some(expr.clone())),
+                Reach::Param(_) | Reach::OuterStar(..) => Ok(None),
+            },
+            runs: false,
+            visible: Vec::new(),
+            ctes: self.ctes.clone(),
+        }
+        .statement(stmt, &[], 0, Check::Off)?;
+        Ok(read)
+    }
+
     /// Whether the derived table `stmt` of a block, which sees the scopes
     /// `outer`, binds a name in one of them, and the names its rows have
     fn reads_enclosing(
@@ -7007,6 +7030,16 @@ impl Builder<'_> {
             }
             false => statement,
         };
+        // A value only what its run drops reads is no slot of the block's,
+        // so that alone does not run it again for each row
+        if dropped {
+            let read = self.statement_slots(&statement)?;
+            work.outer.retain(|_, slot| read.contains(slot));
+            work.holes.retain(|(slot, _)| read.contains(slot));
+            work.written.retain(|(slot, _)| read.contains(slot));
+            work.delegated.retain(|(slot, ..)| read.contains(slot));
+            work.reads_parent = !work.holes.is_empty();
+        }
         let (identity, signature, _) = block_identity(sq, form);
         // One that binds nothing beyond itself keeps its answer across
         // statements while the tables it reads, all known, stay as they were

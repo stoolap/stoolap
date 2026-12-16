@@ -836,6 +836,70 @@ fn an_exists_shares_only_when_its_used_expressions_do_not_draw() {
 }
 
 #[test]
+fn an_exists_reads_the_outer_row_only_through_what_its_run_computes() {
+    let _guard = serial();
+    let _counter = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+        "INSERT INTO u VALUES (1)",
+        "INSERT INTO v VALUES (1)",
+    ];
+    for db in both("exists_reads_what_it_runs", &setup, &dir) {
+        for limit in ["1", "0 + 1", "(SELECT 1)"] {
+            let r = "(SELECT RANDOM()) AS r";
+            let once = "WHERE NEXT_COUNT() = 1";
+            let joined = "FROM u JOIN v w ON w.id = u.id";
+            let blocks = [
+                // Only the ORDER BY it drops reads t
+                format!("SELECT {r} FROM u {once} ORDER BY r + t.id LIMIT {limit}"),
+                format!("SELECT {r} {joined} {once} ORDER BY r + t.id LIMIT {limit}"),
+                // Only an item it does not compute reads t
+                format!("SELECT DISTINCT ON (r) {r}, t.id FROM u {once} LIMIT {limit}"),
+                // A nested block reads t through its parent
+                format!(
+                    "SELECT 1 FROM v WHERE EXISTS \
+                     (SELECT {r} FROM u {once} ORDER BY r + t.id LIMIT {limit})"
+                ),
+            ];
+            for block in blocks {
+                let sql = format!("SELECT t.id FROM t WHERE EXISTS ({block}) ORDER BY t.id");
+                let (rows, calls) = counted(&db, &sql, vec![]);
+                assert_eq!(rows.unwrap(), [Some(1), Some(2)], "{sql}");
+                assert_eq!(calls, 1, "{sql}");
+            }
+            // A run that reads t runs for each row
+            for block in [
+                format!("SELECT {r} FROM u WHERE u.id + 1 = t.id ORDER BY r LIMIT {limit}"),
+                format!("SELECT {r} FROM u {once} AND t.id > 0 ORDER BY r LIMIT {limit}"),
+            ] {
+                let sql = format!("SELECT t.id FROM t WHERE EXISTS ({block}) ORDER BY t.id");
+                let (rows, calls) = counted(&db, &sql, vec![]);
+                let (wanted, calls_wanted) = match block.contains("NEXT_COUNT") {
+                    true => (vec![Some(1)], 2),
+                    false => (vec![Some(2)], 0),
+                };
+                assert_eq!(rows.unwrap(), wanted, "{sql}");
+                assert_eq!(calls, calls_wanted, "{sql}");
+            }
+            // A name nothing binds fails though the run drops it
+            for block in [
+                format!("SELECT {r} FROM u ORDER BY r + missing LIMIT {limit}"),
+                format!("SELECT {r} {joined} ORDER BY r + missing LIMIT {limit}"),
+                format!("SELECT DISTINCT ON (r) {r}, missing FROM u LIMIT {limit}"),
+            ] {
+                let sql = format!("SELECT t.id FROM t WHERE EXISTS ({block})");
+                let error = counted(&db, &sql, vec![]).0.unwrap_err().to_string();
+                assert!(error.contains("missing"), "{sql}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
 fn an_exists_distinct_on_key_over_a_drawing_item_draws_for_each_call() {
     let _guard = serial();
     let _counter = counter();
