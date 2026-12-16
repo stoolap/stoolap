@@ -1671,6 +1671,24 @@ fn a_table_function_block_without_a_limit_reads_each_calls_range() {
 }
 
 #[test]
+fn a_table_function_block_with_a_volatile_distinct_key_keeps_the_calls_range() {
+    let _guard = serial();
+    let db = setup("function_distinct_alias_range");
+    let block = "SELECT DISTINCT ON (value + 0) s.value + CAST(RANDOM() * 0 AS INTEGER) AS value \
+                 FROM generate_series(1, 10000001) s WHERE s.value = t.id";
+    let sql = format!("SELECT ({block}) FROM t ORDER BY id");
+    assert_eq!(
+        column(&db, &sql, 0, ()),
+        [Some(1), Some(2), Some(3), Some(4)],
+        "{sql}"
+    );
+    for site in ["id IN", "id = ANY", "id = ALL"] {
+        let sql = format!("SELECT {site} ({block}) FROM t ORDER BY id");
+        assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true); 4]), "{sql}");
+    }
+}
+
+#[test]
 fn a_table_function_cut_checks_the_series_cap_before_exists_stops() {
     let _guard = serial();
     let db = setup("cut_function_exists_cap");

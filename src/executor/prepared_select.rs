@@ -694,7 +694,7 @@ fn statement_form_block(
     registry: &FunctionRegistry,
 ) -> bool {
     clause_block(sq, counts_rows)
-        || statement_order(sq, registry, exists)
+        || statement_order(sq, registry)
         || volatile_alias_keys(sq, registry, None, exists)
 }
 
@@ -734,7 +734,7 @@ fn grouped_with_subquery(sq: &SelectStatement) -> bool {
 /// A block's DISTINCT ON, ORDER BY, LIMIT or OFFSET only a statement reads:
 /// any of them on a grouped block, a count that is not statement constant, a
 /// DISTINCT ON position, or an ORDER BY or DISTINCT ON key holding a subquery
-fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry, exists: bool) -> bool {
+fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
     if sq.order_by.is_empty()
         && sq.distinct_on.is_empty()
         && sq.limit.is_none()
@@ -760,17 +760,13 @@ fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry, exists: bo
             .distinct_on
             .iter()
             .any(|key| matches!(key, Expression::IntegerLiteral(_)) || mentions_subquery(key))
-        || function_keys_read_drawing_item(sq, registry, exists)
+        || function_keys_read_drawing_item(sq, registry)
 }
 
 /// A key that sent an uncounted table function to the statement path,
 /// where its range is narrowed per call, even when a source column shadows
-/// the alias. Check DISTINCT ON for EXISTS before its alias check skips it
-fn function_keys_read_drawing_item(
-    sq: &SelectStatement,
-    registry: &FunctionRegistry,
-    exists: bool,
-) -> bool {
+/// the alias
+fn function_keys_read_drawing_item(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
     if sq.limit.is_some()
         || sq.offset.is_some()
         || !matches!(
@@ -789,7 +785,7 @@ fn function_keys_read_drawing_item(
     sq.order_by
         .iter()
         .any(|ob| !order_by_names_an_alias(&ob.expression, sq) && names_any(&ob.expression, &draws))
-        || (exists && sq.distinct_on.iter().any(|key| names_any(key, &draws)))
+        || sq.distinct_on.iter().any(|key| names_any(key, &draws))
 }
 
 /// A key that chooses rows and needs a volatile item, which the cut would
@@ -7731,7 +7727,7 @@ impl Builder<'_> {
         );
         let exists = matches!(form, Form::Exists(_));
         let registry = global_registry();
-        if clause_block(sq, counts_rows) || statement_order(sq, registry, exists) {
+        if clause_block(sq, counts_rows) || statement_order(sq, registry) {
             return self.statement_block(sq, outer, parent, form, false);
         }
         // EXISTS, value and grouped blocks pick candidates by their correlation equalities
