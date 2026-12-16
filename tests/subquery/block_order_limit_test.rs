@@ -653,13 +653,100 @@ fn an_exists_reads_no_row_past_the_first_its_offset_leaves() {
 }
 
 #[test]
+fn a_deferred_nested_error_does_not_skip_the_cut_blocks_filter() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1, 'bad')",
+        "INSERT INTO u VALUES (1), (2)",
+    ];
+    for db in both("cut_checks_filter_with_deferred_error", &setup, &dir) {
+        for inner_limit in ["LIMIT 0", "LIMIT 0 + 0", ""] {
+            let nested = format!(
+                "NOT EXISTS (SELECT 1 FROM u w WHERE w.id = CAST(t.s AS INTEGER) {inner_limit})"
+            );
+            let part = if inner_limit.is_empty() {
+                format!("(v.id = 2 OR {nested})")
+            } else {
+                nested
+            };
+            let body = format!("SELECT v.id FROM u v WHERE v.id = 2 AND {part} ORDER BY v.id");
+            let sql = format!("SELECT ({body} LIMIT 1) FROM t");
+            assert_eq!(column(&db, &sql, 0, ()), [Some(2)], "{sql}");
+            for (sql, want) in [
+                (format!("SELECT EXISTS ({body} OFFSET 1) FROM t"), false),
+                (format!("SELECT 2 IN ({body} LIMIT 1) FROM t"), true),
+                (format!("SELECT 2 = ALL ({body} LIMIT 1) FROM t"), true),
+            ] {
+                assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(want)]), "{sql}");
+            }
+        }
+        let reached = "SELECT (SELECT v.id FROM u v WHERE v.id = 2 AND NOT EXISTS \
+                       (SELECT 1 FROM u w WHERE w.id = CAST(t.s AS INTEGER)) LIMIT 1) FROM t";
+        assert!(error(&db, reached).contains("bad"), "{reached}");
+    }
+}
+
+#[test]
+fn an_exists_shares_only_when_its_used_expressions_do_not_draw() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1), (2)",
+        "INSERT INTO v VALUES (1), (2), (3)",
+        "INSERT INTO u VALUES (10), (11)",
+    ];
+    for db in both("exists_shares_when_draw_is_unused", &setup, &dir) {
+        for (item, condition, order, probes, draws) in [
+            ("RANDOM()", "", "", 2, 0),
+            ("1", "", " ORDER BY RANDOM()", 2, 0),
+            ("RANDOM() AS r", "r < 2 AND ", "", 6, 12),
+        ] {
+            for limit in ["", " LIMIT 1"] {
+                let sql = format!(
+                    "SELECT (SELECT COUNT(*) FROM v WHERE EXISTS \
+                     (SELECT {item} FROM u WHERE {condition}u.id + 0 < o.id{order}{limit})) \
+                     FROM o ORDER BY o.id"
+                );
+                let before = (prepared_exists_counts().0, random_draws());
+                assert_eq!(column(&db, &sql, 0, ()), [Some(0), Some(0)], "{sql}");
+                assert_eq!(prepared_exists_counts().0 - before.0, probes, "{sql}");
+                assert_eq!(random_draws() - before.1, draws, "{sql}");
+            }
+        }
+        for (block, wanted, draws) in [
+            (
+                "SELECT RANDOM() AS r FROM u WHERE u.id + 0 > o.id GROUP BY r",
+                3,
+                12,
+            ),
+            (
+                "SELECT COUNT(RANDOM()) AS r FROM u WHERE u.id + 0 > o.id HAVING r < 0",
+                0,
+                12,
+            ),
+        ] {
+            let sql = format!("SELECT (SELECT COUNT(*) FROM v WHERE EXISTS ({block})) FROM o");
+            let before = random_draws();
+            assert_eq!(column(&db, &sql, 0, ()), [Some(wanted); 2], "{sql}");
+            assert_eq!(random_draws() - before, draws, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn an_exists_list_binds_names_without_compiling_nested_values() {
     let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
     let setup = [
-        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
         "CREATE TABLE u (id INTEGER PRIMARY KEY)",
-        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (1, 2)",
         "INSERT INTO u VALUES (1)",
     ];
     for db in both("exists_list_names_only", &setup, &dir) {
@@ -686,13 +773,32 @@ fn an_exists_list_binds_names_without_compiling_nested_values() {
                 ),
                 ("(SELECT 1 FROM nosuch)", "nosuch"),
                 ("z.*", "'z'"),
-                ("t.*", "'t'"),
             ] {
                 let sql = format!("SELECT EXISTS (SELECT {item} FROM u {tail}) FROM t");
                 let found = answer(&db, &sql, params.clone());
                 assert!(
                     matches!(&found, Err(message) if message.contains(name)),
                     "{sql}: {found:?}"
+                );
+            }
+        }
+        for (tail, params, wanted) in [
+            ("", vec![], true),
+            ("LIMIT 0", vec![], false),
+            ("LIMIT 1", vec![], true),
+            ("ORDER BY 2 LIMIT 1", vec![], true),
+            ("LIMIT $1", vec![Value::Integer(1)], true),
+            ("LIMIT $1 + 0", vec![Value::Integer(0)], false),
+        ] {
+            let exists = format!("EXISTS (SELECT t.* FROM u {tail})");
+            for sql in [
+                format!("SELECT {exists} FROM t"),
+                format!("SELECT (SELECT {exists} FROM u v LIMIT 1) FROM t"),
+            ] {
+                assert_eq!(
+                    answer(&db, &sql, params.clone()),
+                    Ok(vec![Some(wanted)]),
+                    "{sql}"
                 );
             }
         }
@@ -944,6 +1050,7 @@ fn a_table_function_cut_checks_the_series_cap_before_exists_stops() {
 #[test]
 fn a_table_function_cut_stops_generation_at_the_deciding_row() {
     use stoolap::test_failpoints::tvf_rows;
+    let _guard = serial();
     let db = Database::open("memory://cut_function_stops_generation").unwrap();
     let sql = "SELECT EXISTS (SELECT value FROM generate_series(1, 5000000) \
                WHERE value % 7 = 3 LIMIT 1)";
@@ -959,6 +1066,7 @@ fn a_table_function_cut_stops_generation_at_the_deciding_row() {
 #[test]
 fn table_function_calls_without_a_range_make_each_row_once_per_run() {
     use stoolap::test_failpoints::tvf_rows;
+    let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
     let setup = [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
@@ -1016,6 +1124,7 @@ fn table_function_calls_without_a_range_make_each_row_once_per_run() {
 #[test]
 fn table_function_calls_whose_comparison_narrows_nothing_share_their_rows() {
     use stoolap::test_failpoints::tvf_rows;
+    let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
     let setup = [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)",
@@ -1078,6 +1187,7 @@ fn table_function_calls_whose_comparison_narrows_nothing_share_their_rows() {
 fn a_failed_slot_raises_its_error_before_a_table_function_cut() {
     use stoolap::test_failpoints::tvf_rows;
 
+    let _guard = serial();
     let db = Database::open("memory://cut_function_failed_slot").unwrap();
     db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)", ())
         .unwrap();
@@ -1115,6 +1225,7 @@ fn the_deadline_stops_a_table_function_cut_while_it_generates_rows() {
     use stoolap::test_failpoints::{keep_deadlines, pass_deadline_at_here, tvf_rows};
     use stoolap::{Error, ExecutionContext, Executor};
 
+    let _guard = serial();
     let db = Database::open("memory://cut_function_deadline").unwrap();
     let executor = Executor::new(std::sync::Arc::clone(db.engine()));
     let mut ctx = ExecutionContext::new();
@@ -1241,6 +1352,7 @@ fn a_block_in_a_key_that_chooses_no_row_is_not_kept_to_run() {
 
 #[test]
 fn a_grouped_distinct_on_block_keeps_a_group_whose_aggregate_is_null() {
+    let _guard = serial();
     let db = Database::open("memory://block_order_limit_grouped_distinct_on_null").unwrap();
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
@@ -1263,6 +1375,7 @@ fn a_grouped_distinct_on_block_keeps_a_group_whose_aggregate_is_null() {
 
 #[test]
 fn a_block_key_s_subquery_answers_whatever_it_reads() {
+    let _guard = serial();
     let db = Database::open("memory://block_order_limit_unchosen_alias").unwrap();
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
@@ -1364,6 +1477,7 @@ fn alias_tables(name: &str) -> [(Database, tempfile::TempDir); 2] {
 
 #[test]
 fn a_block_s_select_alias_is_read_bare_inside_its_subqueries() {
+    let _guard = serial();
     for (db, _dir) in alias_tables("block_order_limit_bare_alias") {
         let sql = "SELECT id FROM t WHERE a IN (SELECT SUM(x) OVER (ORDER BY id) AS z FROM u \
                    WHERE u.id <= t.id ORDER BY (SELECT z) DESC LIMIT 1) ORDER BY id";
@@ -1378,6 +1492,7 @@ fn a_block_s_select_alias_is_read_bare_inside_its_subqueries() {
 
 #[test]
 fn a_qualified_name_reads_its_table_s_column_never_a_select_alias() {
+    let _guard = serial();
     for (db, _dir) in alias_tables("block_order_limit_qualified_alias") {
         for sql in [
             "SELECT id FROM t WHERE a IN (SELECT MAX(x) AS z FROM u WHERE u.id <= t.id \
@@ -1394,6 +1509,7 @@ fn a_qualified_name_reads_its_table_s_column_never_a_select_alias() {
 
 #[test]
 fn a_select_alias_is_read_ahead_of_a_column_farther_out() {
+    let _guard = serial();
     let db = Database::open("memory://block_order_limit_alias_ahead").unwrap();
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, z INTEGER)",

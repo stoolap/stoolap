@@ -91,7 +91,9 @@ use super::utils::{
     strip_table_qualifier, value_to_expression, visit_column_refs, visit_column_refs_outside,
     where_without_aggregates, QUALIFIER_SEP,
 };
-use super::volatility::{expression_volatility, statement_constant, statement_draws_per_call};
+use super::volatility::{
+    exists_draws_per_call, expression_volatility, statement_constant, statement_draws_per_call,
+};
 use super::window::{
     HeldWindow, WindowOutput, WindowPreGroupedState, WindowPreSortedState, WindowRows,
 };
@@ -2904,13 +2906,24 @@ fn qualified_star_columns(
     star: &QualifiedStarExpression,
     own: &ScopeTable,
 ) -> Result<std::ops::Range<usize>> {
+    qualified_star_in(star, &[own])
+}
+
+fn qualified_star_in(
+    star: &QualifiedStarExpression,
+    scopes: &[&ScopeTable],
+) -> Result<std::ops::Range<usize>> {
     let qualifier = star.qualifier.to_lowercase();
-    let (_, start) = own
-        .tables
+    scopes
         .iter()
-        .find(|(name, _)| name.as_deref() == Some(qualifier.as_str()))
-        .ok_or_else(|| Error::invalid_argument(unknown_qualifier(&star.qualifier)))?;
-    Ok(own.shown(own.table(*start).1))
+        .find_map(|scope| {
+            let (_, start) = scope
+                .tables
+                .iter()
+                .find(|(name, _)| name.as_deref() == Some(qualifier.as_str()))?;
+            Some(scope.shown(scope.table(*start).1))
+        })
+        .ok_or_else(|| Error::invalid_argument(unknown_qualifier(&star.qualifier)))
 }
 
 /// The names of `view`'s columns, recorded when it was created; a view
@@ -3638,6 +3651,10 @@ fn check_block_positions(sq: &SelectStatement, columns: usize) -> Result<()> {
             _ => 1,
         })
         .sum();
+    check_block_position_width(sq, width)
+}
+
+fn check_block_position_width(sq: &SelectStatement, width: usize) -> Result<()> {
     match crate::parser::scope::order_position_outside(sq, Some(width)) {
         Some(position) => Err(Error::invalid_argument(
             crate::parser::scope::order_position_message(position.value),
@@ -7466,6 +7483,7 @@ impl Builder<'_> {
         scopes.extend_from_slice(outer);
         let chain = Chain { scopes: &scopes };
         let mut work = Rewritten::default();
+        let mut exists_width = None;
         // The SELECT values a member is read from: one, or a row's
         let values = match form {
             // An EXISTS computes no value, but its names resolve: a grouped
@@ -7491,13 +7509,20 @@ impl Builder<'_> {
                         visible: Vec::new(),
                         ctes: self.ctes.clone(),
                     };
+                    let mut width = 0;
                     for item in &sq.columns {
-                        if let Expression::QualifiedStar(star) = item {
-                            qualified_star_columns(star, &scope)?;
-                        } else {
-                            walk.expr(unaliased(item), &items)?;
-                        }
+                        width += match item {
+                            Expression::QualifiedStar(star) => {
+                                qualified_star_in(star, &scopes)?.len()
+                            }
+                            Expression::Star(_) => star_width(&scope, scope.columns.len()),
+                            _ => {
+                                walk.expr(unaliased(item), &items)?;
+                                1
+                            }
+                        };
                     }
+                    exists_width = Some(width);
                 }
                 Vec::new()
             }
@@ -7561,7 +7586,10 @@ impl Builder<'_> {
         // the member reads
         let mut row_keys = vec![None; if values.len() > 1 { values.len() } else { 0 }];
         let mut repeats = Vec::new();
-        check_block_positions(sq, star_width(&scope, scope.columns.len()))?;
+        match exists_width {
+            Some(width) => check_block_position_width(sq, width)?,
+            None => check_block_positions(sq, star_width(&scope, scope.columns.len()))?,
+        }
         for ob in &sq.order_by {
             // A key naming one of a row's values, by its alias, its position or
             // as written, sorts by that value as a single item's does
@@ -7827,6 +7855,38 @@ impl Builder<'_> {
         let (holes, hole_exprs, hole_written) = self.compiled_holes(outer, parent, &work)?;
         let correlated = work.reads_parent || !work.delegated.is_empty();
         let mut grouping = grouping;
+        let runs = match (correlated, parent) {
+            (false, _) => BlockRuns::Once,
+            (true, Some(_)) if holes.is_empty() => {
+                let draws = if exists {
+                    let group_items = if grouping.is_some() {
+                        group_by_expressions(self.executor, sq, &scope.columns)?
+                    } else {
+                        Vec::new()
+                    };
+                    let having = sq
+                        .having
+                        .as_deref()
+                        .map(|having| grouped_having(self.executor, sq, having))
+                        .transpose()?;
+                    let used_items = where_clause
+                        .as_deref()
+                        .into_iter()
+                        .chain(&group_items)
+                        .chain(&having)
+                        .chain(&distinct_keys);
+                    exists_draws_per_call(sq, registry, used_items)
+                } else {
+                    statement_draws_per_call(sq, registry)
+                };
+                if draws {
+                    BlockRuns::PerCall
+                } else {
+                    BlockRuns::PerParentRow
+                }
+            }
+            (true, _) => BlockRuns::PerCall,
+        };
         if let Some(grouping) = grouping.as_mut() {
             // Without FROM it groups its one row here, as its correlated form does
             if table.is_some()
@@ -7864,14 +7924,7 @@ impl Builder<'_> {
             grouping,
             order,
             parent,
-            // Sharing requires no reads of the caller's row and no per-call draws
-            runs: match (correlated, parent) {
-                (false, _) => BlockRuns::Once,
-                (true, Some(_)) if holes.is_empty() && !statement_draws_per_call(sq, registry) => {
-                    BlockRuns::PerParentRow
-                }
-                (true, _) => BlockRuns::PerCall,
-            },
+            runs,
             holes,
             hole_exprs,
             hole_written,
@@ -14023,8 +14076,9 @@ impl Executor {
                         Some(scope),
                     )
                 } else {
+                    let where_clause = stmt.where_clause.as_deref().filter(|_| first != Some(0));
                     let (rows, columns) =
-                        self.tvf_rows(function, None, stmt.where_clause.as_deref(), first, ctx)?;
+                        self.tvf_rows(function, None, where_clause, first, ctx)?;
                     (Some(StatementSource::Stream(columns, rows)), Some(scope))
                 }
             }
@@ -14708,6 +14762,7 @@ impl Executor {
             .filter(|_| stmt.where_clause.is_none() && stmt.order_by.is_empty())
             .filter(|_| !whole)
             .map(|limit| limit.saturating_add(offset));
+        let first = if no_rows { Some(0) } else { first };
         let read = (first, whole);
         let OpenedSource {
             source,
@@ -14812,6 +14867,15 @@ impl Executor {
             &prepared.holes,
             no_rows.then_some(&prepared.select_items),
         )?;
+        // A table function reads its rows once the blocks answer its arguments
+        let source = match (source, prepared.source_values.as_deref()) {
+            (StatementSource::Function(columns, function), Some([arguments])) => {
+                let where_clause = stmt.where_clause.as_deref().filter(|_| !no_rows);
+                let rows = runner.function_rows(function, arguments, where_clause, first, ctx)?;
+                StatementSource::Stream(columns, rows)
+            }
+            (source, _) => source,
+        };
         if no_rows {
             if matches!(source, StatementSource::Values(..)) {
                 let programs = prepared
@@ -14824,27 +14888,25 @@ impl Executor {
                 }
                 ctx.check_deadline()?;
             }
-            let columns = CompactArc::clone(&prepared.output_columns);
+            let (columns, visible, layout) = if prepared.distinct_grouped {
+                let names = self.get_output_column_names(
+                    &stmt.columns,
+                    &prepared.columns,
+                    Some(scope_name),
+                );
+                let visible = names.len();
+                (CompactArc::new(names), visible, None)
+            } else {
+                (
+                    CompactArc::clone(&prepared.output_columns),
+                    prepared.visible,
+                    prepared.layout.clone(),
+                )
+            };
             let result =
                 ExecutorResult::with_arc_columns(CompactArc::clone(&columns), RowVec::new());
-            return Ok((
-                Box::new(result),
-                columns,
-                true,
-                prepared.visible,
-                prepared.layout.clone(),
-                false,
-            ));
+            return Ok((Box::new(result), columns, true, visible, layout, false));
         }
-        // A table function reads its rows once the blocks answer its arguments
-        let source = match (source, prepared.source_values.as_deref()) {
-            (StatementSource::Function(columns, function), Some([arguments])) => {
-                let where_clause = stmt.where_clause.as_deref();
-                let rows = runner.function_rows(function, arguments, where_clause, first, ctx)?;
-                StatementSource::Stream(columns, rows)
-            }
-            (source, _) => source,
-        };
         // The window step computes the SELECT list over every row the read
         // passes, unless the statement aggregates them; the finishing steps
         // follow it
@@ -18646,7 +18708,10 @@ impl PreparedRunner<'_> {
                 {
                     continue;
                 }
-                if !self.passes_rest(sq, &mut vm, &exec, &slots_failed)? {
+                // fill already checked the failed slots this cut reads itself.
+                if let Some(filter) = &sq.filter
+                    && !vm.execute_bool_checked(filter, &exec)?
+                {
                     continue;
                 }
             }

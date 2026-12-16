@@ -2276,14 +2276,7 @@ impl Executor {
         let no_rows = limit == Some(0)
             && offset == 0
             && stmt.set_operations.is_empty()
-            && matches!(
-                stmt.table_expr.as_deref(),
-                Some(
-                    Expression::TableSource(_)
-                        | Expression::JoinSource(_)
-                        | Expression::ValuesSource(_)
-                )
-            )
+            && stmt.table_expr.is_some()
             && !classification.has_group_by
             && !classification.has_having
             && !classification.has_aggregation

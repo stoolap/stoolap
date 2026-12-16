@@ -45,6 +45,77 @@ fn rows(db: &Database, sql: &str, params: impl Params) -> Vec<String> {
     out
 }
 
+#[test]
+fn distinct_limit_zero_reports_the_projected_columns() {
+    let db = Database::open("memory://distinct_limit_zero_columns").unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10, 20), (2, 10, 20)", ())
+        .unwrap();
+
+    let body = "SELECT DISTINCT a AS x, b FROM t ORDER BY 1 LIMIT";
+    assert_eq!(rows(&db, &format!("{body} 0"), ()), ["x, b"]);
+    for limit in ["$1", "$1 + 0"] {
+        let sql = format!("{body} {limit}");
+        assert_eq!(rows(&db, &sql, (0,)), ["x, b"]);
+        let returned = db.query(&sql, (1,)).unwrap();
+        assert_eq!(returned.columns(), ["x", "b"]);
+        let returned = returned.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].get::<i64>(0).unwrap(), 10);
+        assert_eq!(returned[0].get::<i64>(1).unwrap(), 20);
+    }
+    db.execute(&format!("CREATE TABLE copied AS {body} 0"), ())
+        .unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM copied", ()), ["x, b"]);
+}
+
+#[test]
+fn zero_limit_skips_outer_filters_and_sort_keys_regardless_of_source() {
+    let db = Database::open("memory://zero_limit_source_shapes").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO t VALUES (1, 'bad')",
+        "CREATE VIEW v AS SELECT s FROM t",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    for source in [
+        "SELECT s FROM (SELECT s FROM t) d",
+        "SELECT s FROM v",
+        "WITH c AS (SELECT 'bad' AS s) SELECT s FROM c",
+        "WITH c(s) AS (SELECT 'bad' AS s) SELECT s FROM c",
+    ] {
+        for limit in ["0", "0 + 0", "(SELECT 0)", "0 OFFSET 0"] {
+            let sql = format!("{source} WHERE CAST(s AS INTEGER) > 0 ORDER BY s LIMIT {limit}");
+            assert_eq!(rows(&db, &sql, ()), ["s"], "{sql}");
+        }
+    }
+    for order in ["", " ORDER BY value"] {
+        for good in ["1", "(SELECT 1)"] {
+            let sql = format!("SELECT value FROM generate_series({good}, 20000000){order} LIMIT 0");
+            assert_eq!(rows(&db, &sql, ()), ["value"], "{sql}");
+        }
+        for bad in ["CAST('bad' AS INTEGER)", "(SELECT CAST('bad' AS INTEGER))"] {
+            let sql = format!("SELECT value FROM generate_series({bad}, 3){order} LIMIT 0");
+            let found = db
+                .query(&sql, ())
+                .and_then(|result| result.collect::<Result<Vec<_>, _>>());
+            assert!(found.unwrap_err().to_string().contains("bad"), "{sql}");
+        }
+    }
+    for suffix in ["WHERE missing = 1", "ORDER BY missing"] {
+        let sql = format!("SELECT s FROM (SELECT s FROM t) d {suffix} LIMIT 0");
+        let found = db
+            .query(&sql, ())
+            .and_then(|result| result.collect::<Result<Vec<_>, _>>());
+        assert!(found.unwrap_err().to_string().contains("missing"), "{sql}");
+    }
+}
+
 /// Each statement against its rows without the LIMIT and OFFSET, cut to
 /// them: every ORDER BY ends in `id`, so the sort has one answer
 fn check(db: &Database, phase: &str, wrong: &mut Vec<String>) {
