@@ -6579,7 +6579,6 @@ impl Builder<'_> {
         id: u16,
         work: &Rewritten,
     ) -> Result<()> {
-        check_block_positions(sq, star_width(own, own.columns.len()))?;
         let mut scopes = Vec::with_capacity(outer.len() + 1);
         scopes.push(own);
         scopes.extend_from_slice(outer);
@@ -6887,9 +6886,6 @@ impl Builder<'_> {
         self.max_param = self.max_param.max(max_param);
         let joined = own.tables.len() > 1;
         if joined {
-            if dropped {
-                check_block_positions(sq, star_width(&own, own.columns.len()))?;
-            }
             let around = std::mem::replace(&mut self.ctes, ctes);
             let bound =
                 self.bind_join_block(sq, &own, outer, id, &work, matches!(form, Form::Exists(_)));

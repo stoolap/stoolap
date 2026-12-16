@@ -772,9 +772,9 @@ fn an_exists_star_of_an_enclosing_table_binds_at_any_depth() {
     let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
     let setup = [
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
         "CREATE TABLE u (id INTEGER PRIMARY KEY)",
-        "INSERT INTO t VALUES (1, 2), (2, 4)",
+        "INSERT INTO t VALUES (1, 2, 3), (2, 4, 6)",
         "INSERT INTO u VALUES (1), (2)",
     ];
     let nested = "EXISTS (SELECT t.* FROM u v)";
@@ -803,6 +803,12 @@ fn an_exists_star_of_an_enclosing_table_binds_at_any_depth() {
             ("SELECT DISTINCT t.* FROM u OFFSET 1".into(), false),
             ("SELECT DISTINCT t.*, u.id FROM u OFFSET 1".into(), true),
             ("SELECT t.* FROM u ORDER BY 2 LIMIT 1".into(), true),
+            // Its positions count the star's columns, not its FROM's
+            ("SELECT t.* FROM u ORDER BY 3 LIMIT (SELECT 1)".into(), true),
+            (
+                "SELECT t.* FROM u CROSS JOIN u w ORDER BY 3 LIMIT 1".into(),
+                true,
+            ),
         ] {
             let sql = format!("SELECT EXISTS ({block}) FROM t");
             assert_eq!(
@@ -813,8 +819,16 @@ fn an_exists_star_of_an_enclosing_table_binds_at_any_depth() {
         }
         for (sql, name) in [
             (
-                "SELECT EXISTS (SELECT t.* FROM u ORDER BY 3 LIMIT 1) FROM t",
-                "3",
+                "SELECT EXISTS (SELECT t.* FROM u ORDER BY 4 LIMIT 1) FROM t",
+                "4",
+            ),
+            (
+                "SELECT EXISTS (SELECT t.* FROM u ORDER BY 4 LIMIT (SELECT 1)) FROM t",
+                "4",
+            ),
+            (
+                "SELECT EXISTS (SELECT t.* FROM u CROSS JOIN u w ORDER BY 4 LIMIT 1) FROM t",
+                "4",
             ),
             (
                 "SELECT EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT zz.* FROM u v)) FROM t",
