@@ -14976,6 +14976,10 @@ impl Executor {
             (source, _) => source,
         };
         if no_rows {
+            // A DISTINCT run as a grouping names its keys as its groups do
+            if prepared.distinct_grouped {
+                super::query::refuse_ambiguous_inputs(stmt, &prepared.columns, std::iter::empty())?;
+            }
             if matches!(source, StatementSource::Values(..)) {
                 let programs = prepared
                     .source_values

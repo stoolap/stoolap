@@ -15,7 +15,7 @@
 //! An ORDER BY with a LIMIT answers the rows the whole sort puts at those
 //! places, whatever its keys compute, over a table, a derived table and a view
 
-use stoolap::{Database, Params};
+use stoolap::{Database, Params, Value};
 
 fn setup(db: &Database) {
     for sql in [
@@ -71,6 +71,36 @@ fn distinct_limit_zero_reports_the_projected_columns() {
     db.execute(&format!("CREATE TABLE copied AS {body} 0"), ())
         .unwrap();
     assert_eq!(rows(&db, "SELECT * FROM copied", ()), ["x, b"]);
+}
+
+#[test]
+fn distinct_limit_zero_refuses_a_name_two_columns_carry() {
+    let db = Database::open("memory://distinct_limit_zero_ambiguous").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2)", ()).unwrap();
+    let block = "SELECT DISTINCT x, id FROM (SELECT id, 10 AS x, 20 AS x FROM t) s ORDER BY 1";
+    for (limit, params) in [
+        ("0", vec![]),
+        ("$1", vec![Value::Integer(0)]),
+        ("1", vec![]),
+    ] {
+        for sql in [
+            format!("{block} LIMIT {limit}"),
+            format!("SELECT * FROM ({block} LIMIT {limit}) d"),
+            format!("SELECT EXISTS ({block} LIMIT {limit})"),
+        ] {
+            let found = db
+                .query(&sql, params.clone())
+                .and_then(|result| result.collect::<Result<Vec<_>, _>>());
+            assert!(
+                found.is_err_and(|e| e.to_string().contains("ambiguous")),
+                "{sql}"
+            );
+        }
+    }
+    let sql = "SELECT DISTINCT * FROM (SELECT id, 10 AS x, 20 AS x FROM t) s ORDER BY 1 LIMIT 0";
+    assert_eq!(rows(&db, sql, ()), ["id, x, x"]);
 }
 
 #[test]
