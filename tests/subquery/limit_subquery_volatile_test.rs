@@ -26,7 +26,7 @@ static CALLS: AtomicI64 = AtomicI64::new(0);
 static SERIAL: Mutex<()> = Mutex::new(());
 static REGISTER: Once = Once::new();
 
-fn counter() -> MutexGuard<'static, ()> {
+pub(crate) fn counter() -> MutexGuard<'static, ()> {
     let guard = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     REGISTER.call_once(|| global_registry().register_scalar::<NextCount>().unwrap());
     CALLS.store(0, Ordering::Relaxed);
@@ -215,7 +215,11 @@ pub(crate) fn both(name: &str, setup: &[&str], dir: &tempfile::TempDir) -> [Data
 
 /// The first column of each row `sql` gives, or its error, with the calls
 /// of the counter it made from zero
-fn counted(db: &Database, sql: &str, params: Vec<Value>) -> (Result<Vec<Option<i64>>>, i64) {
+pub(crate) fn counted(
+    db: &Database,
+    sql: &str,
+    params: Vec<Value>,
+) -> (Result<Vec<Option<i64>>>, i64) {
     CALLS.store(0, Ordering::Relaxed);
     let rows = db
         .query(sql, params)

@@ -1943,6 +1943,9 @@ type Reads = u32;
 enum Reach<'x> {
     Outer(&'x Expression, usize, usize),
     Param(&'x Expression),
+    /// An EXISTS's star of a table beyond its statement, which stands as
+    /// NULLs
+    OuterStar,
 }
 
 /// One statement level of a [`StatementWalk`]: its scope, then those it
@@ -2003,28 +2006,29 @@ impl StatementWalk<'_> {
         &mut self,
         sq: &SelectStatement,
         level: &Level<'_>,
-        check: Check,
+        (check, exists): (Check, bool),
     ) -> Result<SelectStatement> {
         let mark = self.visible.len();
         let owner = level.scopes.len();
         self.visible
             .extend(level.aliases.iter().map(|alias| (alias.clone(), owner)));
-        let walked = self.statement(sq, &level.scopes, level.inside, check);
+        let walked = self.statement_of(sq, &level.scopes, level.inside, check, exists);
         self.visible.truncate(mark);
         Ok(walked?.0)
     }
 
     /// Each subquery of `expr`, walked over the scopes `enclosing`
     fn subqueries_of(&mut self, expr: &Expression, enclosing: &[&ScopeTable]) -> Result<()> {
-        let block = |walk: &mut Self, sq: &SelectStatement| {
-            walk.statement(sq, enclosing, 0, Check::All).map(drop)
+        let block = |walk: &mut Self, sq: &SelectStatement, exists: bool| {
+            walk.statement_of(sq, enclosing, 0, Check::All, exists)
+                .map(drop)
         };
         match expr {
-            Expression::ScalarSubquery(sq) => block(self, &sq.subquery),
-            Expression::Exists(exists) => block(self, &exists.subquery),
+            Expression::ScalarSubquery(sq) => block(self, &sq.subquery, false),
+            Expression::Exists(exists) => block(self, &exists.subquery, true),
             Expression::AllAny(all_any) => {
                 self.subqueries_of(&all_any.left, enclosing)?;
-                block(self, &all_any.subquery)
+                block(self, &all_any.subquery, false)
             }
             other => for_each_child(other, &mut |child| self.subqueries_of(child, enclosing)),
         }
@@ -2041,9 +2045,22 @@ impl StatementWalk<'_> {
         inside: usize,
         check: Check,
     ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
+        self.statement_of(stmt, enclosing, inside, check, false)
+    }
+
+    /// [`Self::statement`], of an EXISTS when `exists`
+    #[allow(clippy::type_complexity)]
+    fn statement_of(
+        &mut self,
+        stmt: &SelectStatement,
+        enclosing: &[&ScopeTable],
+        inside: usize,
+        check: Check,
+        exists: bool,
+    ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
         // Its own CTEs are read by it and the statements inside it alone
         let mark = self.ctes.len();
-        let walked = self.statement_in_scope(stmt, enclosing, inside, (check, false));
+        let walked = self.statement_in_scope(stmt, enclosing, inside, (check, false, exists));
         self.ctes.truncate(mark);
         walked
     }
@@ -2090,14 +2107,15 @@ impl StatementWalk<'_> {
         })
     }
 
-    /// [`Self::statement`] with the CTEs it reads in scope
+    /// [`Self::statement`] with the CTEs it reads in scope, of an EXISTS
+    /// when `exists`
     #[allow(clippy::type_complexity)]
     fn statement_in_scope(
         &mut self,
         stmt: &SelectStatement,
         enclosing: &[&ScopeTable],
         inside: usize,
-        (check, unused_items): (Check, bool),
+        (check, unused_items, exists): (Check, bool, bool),
     ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
         let with = match &stmt.with {
             Some(with) => Some(self.with_clause(with, enclosing, inside, check)?),
@@ -2109,6 +2127,14 @@ impl StatementWalk<'_> {
             inside,
             (check, false),
         )?;
+        let outer_stars = match exists {
+            true => outer_stars_as_nulls(stmt, &own, enclosing)?,
+            false => None,
+        };
+        if outer_stars.is_some() {
+            (self.on)(Reach::OuterStar)?;
+        }
+        let stmt = outer_stars.as_ref().unwrap_or(stmt);
         let mut scopes = Vec::with_capacity(enclosing.len() + 1);
         scopes.push(&own);
         scopes.extend_from_slice(enclosing);
@@ -2469,15 +2495,19 @@ impl StatementWalk<'_> {
             }
             Expression::ScalarSubquery(sq) => Ok(Expression::ScalarSubquery(ScalarSubquery {
                 token: sq.token.clone(),
-                subquery: Box::new(self.nested(&sq.subquery, level, nested(false))?),
+                subquery: Box::new(self.nested(&sq.subquery, level, (nested(false), false))?),
             })),
             Expression::Exists(exists) => Ok(Expression::Exists(ExistsExpression {
                 token: exists.token.clone(),
-                subquery: Box::new(self.nested(&exists.subquery, level, nested(true))?),
+                subquery: Box::new(self.nested(&exists.subquery, level, (nested(true), true))?),
             })),
             Expression::AllAny(all_any) => Ok(Expression::AllAny(AllAnyExpression {
                 left: Box::new(self.expr(&all_any.left, level)?),
-                subquery: Box::new(self.nested(&all_any.subquery, level, nested(false))?),
+                subquery: Box::new(self.nested(
+                    &all_any.subquery,
+                    level,
+                    (nested(false), false),
+                )?),
                 ..all_any.clone()
             })),
             Expression::Aliased(aliased) => Ok(Expression::Aliased(AliasedExpression {
@@ -2924,6 +2954,47 @@ fn qualified_star_in(
             Some(scope.shown(scope.table(*start).1))
         })
         .ok_or_else(|| Error::invalid_argument(unknown_qualifier(&star.qualifier)))
+}
+
+/// The EXISTS block `stmt` over its FROM's scope `own` with each star of a
+/// table of the scopes `enclosing` as that many NULLs: its values are the
+/// same on every row of one run, so no answer tells them apart. None when
+/// it has no such star, or a set operation compares its rows with another's
+fn outer_stars_as_nulls(
+    stmt: &SelectStatement,
+    own: &ScopeTable,
+    enclosing: &[&ScopeTable],
+) -> Result<Option<SelectStatement>> {
+    fn outer<'s>(item: &'s Expression, own: &ScopeTable) -> Option<&'s QualifiedStarExpression> {
+        match item {
+            Expression::QualifiedStar(star) if qualified_star_columns(star, own).is_err() => {
+                Some(star)
+            }
+            _ => None,
+        }
+    }
+    let outer = |item| outer(item, own);
+    if !stmt.set_operations.is_empty() || !stmt.columns.iter().any(|item| outer(item).is_some()) {
+        return Ok(None);
+    }
+    let mut columns = Vec::with_capacity(stmt.columns.len());
+    for item in &stmt.columns {
+        match outer(item) {
+            Some(star) => {
+                let width = qualified_star_in(star, enclosing)?.len();
+                columns.extend((0..width).map(|_| {
+                    Expression::NullLiteral(NullLiteral {
+                        token: star.token.clone(),
+                    })
+                }));
+            }
+            None => columns.push(item.clone()),
+        }
+    }
+    Ok(Some(SelectStatement {
+        columns,
+        ..stmt.clone()
+    }))
 }
 
 /// The names of `view`'s columns, recorded when it was created; a view
@@ -6478,6 +6549,11 @@ impl Builder<'_> {
                     reads = true;
                     Ok(Some(expr.clone()))
                 }
+                // Its run as written would not find the star's table
+                Reach::OuterStar => {
+                    reads = true;
+                    Ok(None)
+                }
                 Reach::Param(Expression::Parameter(p)) => {
                     max_param = max_param.max(p.index);
                     Ok(None)
@@ -6531,7 +6607,8 @@ impl Builder<'_> {
     /// The error of a subquery in a SELECT item of the grouped EXISTS block
     /// `sq`, which its run drops, reading a column of `own` outside its
     /// groups, as running the item would raise; one in an aggregate call or
-    /// in a GROUP BY item reads the rows before they group
+    /// in a GROUP BY item reads the rows before they group. A name no scope
+    /// has fails at any depth, as in an item of a block not grouped
     fn check_dropped_items(
         &self,
         sq: &SelectStatement,
@@ -6552,12 +6629,14 @@ impl Builder<'_> {
         scopes.push(own);
         scopes.extend_from_slice(outer);
         let held = held_columns(sq, &Chain { scopes: &scopes });
+        // Whether the block walked reads the groups, not the rows
+        let grouped = Cell::new(true);
         let mut on = |reach: Reach<'_>| match reach {
-            Reach::Outer(expr, 1, index) if !held.contains(&Some(index)) => {
+            Reach::Outer(expr, 1, index) if grouped.get() && !held.contains(&Some(index)) => {
                 Err(ungrouped_column(&reference_name(expr)))
             }
             Reach::Outer(expr, ..) => Ok(Some(expr.clone())),
-            Reach::Param(_) => Ok(None),
+            Reach::Param(_) | Reach::OuterStar => Ok(None),
         };
         let mut walk = StatementWalk {
             executor: self.executor,
@@ -6567,30 +6646,47 @@ impl Builder<'_> {
             visible: Vec::new(),
             ctes: self.ctes.clone(),
         };
-        fn after_grouping(
+        // Each block of `expr` with whether it is an EXISTS and reads the
+        // groups
+        fn blocks(
             expr: &Expression,
             registry: &FunctionRegistry,
             group_keys: &[ExprKey],
-            found: &mut impl FnMut(&SelectStatement) -> Result<()>,
+            grouped: bool,
+            found: &mut impl FnMut(&SelectStatement, bool, bool) -> Result<()>,
         ) -> Result<()> {
             match expr {
-                Expression::FunctionCall(call) if registry.is_aggregate(&call.function) => Ok(()),
-                _ if group_keys.contains(&ExprKey::of(expr)) => Ok(()),
-                Expression::ScalarSubquery(block) => found(&block.subquery),
-                Expression::Exists(block) => found(&block.subquery),
+                Expression::FunctionCall(call)
+                    if grouped && registry.is_aggregate(&call.function) =>
+                {
+                    blocks(expr, registry, group_keys, false, found)
+                }
+                _ if grouped && group_keys.contains(&ExprKey::of(expr)) => {
+                    blocks(expr, registry, group_keys, false, found)
+                }
+                Expression::ScalarSubquery(block) => found(&block.subquery, false, grouped),
+                Expression::Exists(block) => found(&block.subquery, true, grouped),
                 Expression::AllAny(block) => {
-                    after_grouping(&block.left, registry, group_keys, found)?;
-                    found(&block.subquery)
+                    blocks(&block.left, registry, group_keys, grouped, found)?;
+                    found(&block.subquery, false, grouped)
                 }
                 other => for_each_child(other, &mut |child| {
-                    after_grouping(child, registry, group_keys, found)
+                    blocks(child, registry, group_keys, grouped, found)
                 }),
             }
         }
         for item in &sq.columns {
-            after_grouping(unaliased(item), registry, &group_keys, &mut |block| {
-                walk.statement(block, &scopes, 0, Check::All).map(drop)
-            })?;
+            blocks(
+                unaliased(item),
+                registry,
+                &group_keys,
+                true,
+                &mut |block, exists, reads| {
+                    grouped.set(reads);
+                    walk.statement_of(block, &scopes, 0, Check::Names, exists)
+                        .map(drop)
+                },
+            )?;
         }
         Ok(())
     }
@@ -6772,14 +6868,16 @@ impl Builder<'_> {
                     params.push(usize::MAX);
                     Ok(None)
                 }
+                Reach::OuterStar => Ok(None),
             },
             runs,
             visible: Vec::new(),
             ctes: around,
         };
         // Its own CTEs stay in scope for the join's binding below
-        let walked =
-            walk.statement_in_scope(sq, outer, 0, (Check::All, dropped && !grouped_block(sq)));
+        let exists = matches!(form, Form::Exists(_));
+        let unused_items = dropped && !grouped_block(sq);
+        let walked = walk.statement_in_scope(sq, outer, 0, (Check::All, unused_items, exists));
         let ctes = std::mem::take(&mut walk.ctes);
         let (statement, _, own) = walked?;
         let width = form.width().unwrap_or(0);
@@ -7662,6 +7760,8 @@ impl Builder<'_> {
             }
         }
         let mut distinct_keys = Vec::new();
+        // The keys as written: a rewritten subquery no longer shows what it calls
+        let mut distinct_written = Vec::new();
         for key in &sq.distinct_on {
             // A bare alias reads its item, as an ORDER BY key does
             let item = match key {
@@ -7677,7 +7777,10 @@ impl Builder<'_> {
             };
             let key = item.unwrap_or_else(|| with_aliases(key, &sq.columns, &scope.columns));
             match cut {
-                true => distinct_keys.push(self.rewrite(&chain, Some(id), &key, &mut work)?),
+                true => {
+                    distinct_keys.push(self.rewrite(&chain, Some(id), &key, &mut work)?);
+                    distinct_written.push(key.into_owned());
+                }
                 false => bound_only.push(self.trial_rewrite(&chain, id, &key, &work.outer)?),
             }
         }
@@ -7874,7 +7977,7 @@ impl Builder<'_> {
                         .into_iter()
                         .chain(&group_items)
                         .chain(&having)
-                        .chain(&distinct_keys);
+                        .chain(&distinct_written);
                     exists_draws_per_call(sq, registry, used_items)
                 } else {
                     statement_draws_per_call(sq, registry)
@@ -12006,7 +12109,7 @@ impl Executor {
     ) -> Result<CompactArc<Schema>> {
         let mut on = |reach: Reach<'_>| match reach {
             Reach::Outer(..) => Err(Error::internal("a join side naming an enclosing column")),
-            Reach::Param(_) => Ok(None),
+            Reach::Param(_) | Reach::OuterStar => Ok(None),
         };
         let mut walk = StatementWalk {
             executor: self,
@@ -12925,7 +13028,7 @@ fn sides_read_within(
             }
             Ok(Some(expr.clone()))
         }
-        Reach::Param(_) => Ok(None),
+        Reach::Param(_) | Reach::OuterStar => Ok(None),
     };
     let mut walk = StatementWalk {
         executor,

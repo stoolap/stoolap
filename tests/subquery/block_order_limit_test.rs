@@ -19,7 +19,7 @@ use std::sync::{Mutex, MutexGuard};
 use stoolap::test_failpoints::{prepared_exists_counts, prepared_scalar_runs, random_draws};
 use stoolap::{Database, Params, Value};
 
-use super::limit_subquery_volatile_test::both;
+use super::limit_subquery_volatile_test::{both, counted, counter};
 
 // The counters are process-wide
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -735,6 +735,141 @@ fn an_exists_shares_only_when_its_used_expressions_do_not_draw() {
             let before = random_draws();
             assert_eq!(column(&db, &sql, 0, ()), [Some(wanted); 2], "{sql}");
             assert_eq!(random_draws() - before, draws, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn an_exists_distinct_on_key_over_a_drawing_item_draws_for_each_call() {
+    let _guard = serial();
+    let _counter = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1)",
+        "INSERT INTO v VALUES (1), (2)",
+        "INSERT INTO u VALUES (10), (11)",
+    ];
+    for db in both("exists_distinct_on_draws", &setup, &dir) {
+        // The first call sees TRUE twice, the second TRUE then FALSE
+        for key in ["r", "r IS TRUE"] {
+            let sql = format!(
+                "SELECT (SELECT COUNT(*) FROM v WHERE EXISTS \
+                 (SELECT DISTINCT ON ({key}) (SELECT NEXT_COUNT() <= 3 WHERE u.id + 0 > 0) AS r \
+                 FROM u WHERE u.id + 0 > o.id OFFSET 1)) FROM o"
+            );
+            let (rows, calls) = counted(&db, &sql, vec![]);
+            assert_eq!(rows.unwrap(), [Some(1)], "{sql}");
+            assert_eq!(calls, 4, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn an_exists_star_of_an_enclosing_table_binds_at_any_depth() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1, 2), (2, 4)",
+        "INSERT INTO u VALUES (1), (2)",
+    ];
+    let nested = "EXISTS (SELECT t.* FROM u v)";
+    for db in both("exists_outer_star_depth", &setup, &dir) {
+        for (block, wanted) in [
+            (format!("SELECT {nested} FROM u"), true),
+            (format!("SELECT {nested} FROM u LIMIT (SELECT 1)"), true),
+            (format!("SELECT 1 FROM u WHERE {nested}"), true),
+            (
+                format!("SELECT 1 FROM u GROUP BY u.id HAVING {nested}"),
+                true,
+            ),
+            (format!("SELECT 1 FROM u ORDER BY {nested} LIMIT 1"), true),
+            (format!("SELECT DISTINCT {nested} FROM u LIMIT 1"), true),
+            (
+                format!("SELECT 1 FROM u CROSS JOIN u w WHERE {nested}"),
+                true,
+            ),
+            (
+                format!("SELECT 1 FROM (SELECT {nested} AS q FROM u) d"),
+                true,
+            ),
+            ("SELECT t.* FROM u CROSS JOIN u w".into(), true),
+            ("SELECT t.* FROM u LIMIT (SELECT 1)".into(), true),
+            // The star is the same on each row of one run
+            ("SELECT DISTINCT t.* FROM u OFFSET 1".into(), false),
+            ("SELECT DISTINCT t.*, u.id FROM u OFFSET 1".into(), true),
+            ("SELECT t.* FROM u ORDER BY 2 LIMIT 1".into(), true),
+        ] {
+            let sql = format!("SELECT EXISTS ({block}) FROM t");
+            assert_eq!(
+                answer(&db, &sql, vec![]),
+                Ok(vec![Some(wanted); 2]),
+                "{sql}"
+            );
+        }
+        for (sql, name) in [
+            (
+                "SELECT EXISTS (SELECT t.* FROM u ORDER BY 3 LIMIT 1) FROM t",
+                "3",
+            ),
+            (
+                "SELECT EXISTS (SELECT 1 FROM u WHERE EXISTS (SELECT zz.* FROM u v)) FROM t",
+                "zz",
+            ),
+            (
+                "SELECT EXISTS (SELECT EXISTS (SELECT zz.* FROM u v) FROM u) FROM t",
+                "zz",
+            ),
+            ("SELECT (SELECT t.* FROM u LIMIT 1) FROM t", "'t'"),
+        ] {
+            let found = answer(&db, sql, vec![]);
+            assert!(
+                matches!(&found, Err(message) if message.contains(name)),
+                "{sql}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_grouped_exists_binds_the_names_of_its_items_nested_blocks() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER)",
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO u VALUES (10, 1), (11, 2)",
+    ];
+    let missing = "EXISTS (SELECT 1 FROM u v WHERE v.missing = 1)";
+    let reads_row = "EXISTS (SELECT 1 FROM u v WHERE v.id = u.x)";
+    for db in both("grouped_exists_item_names", &setup, &dir) {
+        for block in [
+            format!("SELECT (SELECT {missing}) FROM u GROUP BY u.id"),
+            format!("SELECT EXISTS (SELECT 1 FROM u w WHERE {missing}) FROM u GROUP BY u.id"),
+            format!("SELECT {missing}, COUNT(*) FROM u"),
+            format!("SELECT COUNT((SELECT {missing})) FROM u"),
+            format!("SELECT (SELECT {missing}) FROM u GROUP BY (SELECT {missing})"),
+        ] {
+            let sql = format!("SELECT EXISTS ({block}) FROM t");
+            let found = answer(&db, &sql, vec![]);
+            assert!(
+                matches!(&found, Err(message) if message.contains("missing")),
+                "{sql}: {found:?}"
+            );
+        }
+        // An aggregate's argument and a GROUP BY item read the rows
+        for block in [
+            format!("SELECT COUNT((SELECT {reads_row})) FROM u"),
+            format!("SELECT (SELECT {reads_row}) FROM u GROUP BY (SELECT {reads_row})"),
+            format!("SELECT (SELECT {reads_row}) FROM u GROUP BY u.x"),
+        ] {
+            let sql = format!("SELECT EXISTS ({block}) FROM t");
+            assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
         }
     }
 }

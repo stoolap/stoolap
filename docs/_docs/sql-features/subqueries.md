@@ -47,7 +47,7 @@ WHERE NOT EXISTS (
 #### EXISTS Optimization
 
 - EXISTS stops scanning as soon as it finds the first matching row
-- The values of the SELECT list in the EXISTS subquery are not computed. You can use `SELECT 1` or `SELECT *`. Names in the unused list still bind, including names inside another subquery, with or without a `LIMIT`. An ungrouped EXISTS that selects its own rows can name an enclosing table or alias with `t.*`. Binding those names does not compile or evaluate the unused expression
+- The values of the SELECT list in the EXISTS subquery are not computed. You can use `SELECT 1` or `SELECT *`. Names in the unused list still bind, including names inside another subquery, with or without a `LIMIT`, in a grouped EXISTS too. An ungrouped EXISTS that selects its own rows can name an enclosing table or alias with `t.*`, at any depth, such as an EXISTS inside another subquery's `WHERE`, join or derived table: the star shows the same values on every row of one run, so a `DISTINCT`, `OFFSET` or `ORDER BY` position over it answers as over any constant. Binding those names does not compile or evaluate the unused expression
 - EXISTS returns FALSE if the subquery returns no rows
 - A row whose WHERE fails with an error does not decide EXISTS when another row passes: in a [prepared subquery](#prepared-subqueries), EXISTS is TRUE when a row passes, else the first error a row raised is the statement's error, else FALSE. The equalities that correlate the subquery with the outer row (`u.k = t.k`) choose the rows its WHERE is asked of, so a row with another key, or a NULL one, raises no error for this outer row
 
