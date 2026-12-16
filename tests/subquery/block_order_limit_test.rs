@@ -900,6 +900,62 @@ fn an_exists_reads_the_outer_row_only_through_what_its_run_computes() {
 }
 
 #[test]
+fn an_exists_without_counts_binds_its_distinct_keys_without_running_them() {
+    let _guard = serial();
+    let _counter = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO t SELECT value FROM generate_series(1, 60)",
+        "INSERT INTO u VALUES (10, 'bad')",
+    ];
+    for db in both("exists_without_counts_distinct_keys", &setup, &dir) {
+        for (keys, item) in [
+            ("r", "(SELECT RANDOM() * 0 + t.id)"),
+            ("r + 0", "(SELECT RANDOM() * 0 + t.id)"),
+            ("CAST(r AS INTEGER)", "(SELECT RANDOM() * 0 + t.id)"),
+            ("r, t.id", "(SELECT u.id + CAST(RANDOM() * 0 AS INTEGER))"),
+        ] {
+            let sql = format!(
+                "SELECT COUNT(*) FROM t WHERE EXISTS (SELECT DISTINCT ON ({keys}) {item} AS r \
+                 FROM u WHERE NEXT_COUNT() = 1)"
+            );
+            let (rows, calls) = counted(&db, &sql, vec![]);
+            assert_eq!(rows.unwrap(), [Some(60)], "{sql}");
+            assert_eq!(calls, 1, "{sql}");
+        }
+        let block = "SELECT DISTINCT ON (CAST(s || r AS INTEGER)) (SELECT RANDOM()) AS r FROM u";
+        assert_eq!(
+            answer(&db, &format!("SELECT EXISTS ({block})"), vec![]),
+            Ok(vec![Some(true)])
+        );
+        for sql in [
+            format!("SELECT EXISTS ({block} LIMIT 1)"),
+            format!("SELECT EXISTS ({block} OFFSET 1)"),
+            format!("SELECT ({block})"),
+            format!("SELECT 1 IN ({block})"),
+            format!("SELECT 1 = ANY ({block})"),
+            format!("SELECT 1 = ALL ({block})"),
+        ] {
+            assert!(error(&db, &sql).contains("cannot cast TEXT 'bad"), "{sql}");
+        }
+        let sql = "SELECT EXISTS (SELECT DISTINCT ON (r + missing) (SELECT RANDOM()) AS r FROM u)";
+        assert!(error(&db, sql).contains("column 'missing' not found"));
+        for (key, alias) in [("r", "r"), ("r + 0", "r"), ("value", "value")] {
+            let sql = format!(
+                "SELECT COUNT(*) FROM t WHERE EXISTS (SELECT DISTINCT ON ({key}) RANDOM() AS {alias} \
+                 FROM generate_series(1, 10000001) s WHERE s.value = t.id)"
+            );
+            assert_eq!(column(&db, &sql, 0, ()), [Some(60)], "{sql}");
+        }
+        let sql = "SELECT EXISTS (SELECT DISTINCT ON (CAST(r || 'bad' AS INTEGER)) \
+                   (SELECT RANDOM()) AS r FROM generate_series(1, 2))";
+        assert_eq!(answer(&db, sql, vec![]), Ok(vec![Some(true)]));
+    }
+}
+
+#[test]
 fn an_exists_distinct_on_key_over_a_drawing_item_draws_for_each_call() {
     let _guard = serial();
     let _counter = counter();

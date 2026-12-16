@@ -487,7 +487,7 @@ impl<'a> Family<'a> {
             return Err("more than 32 scopes in a chain");
         }
         let registry = global_registry();
-        if statement_form_block(sq, counts_rows, registry) {
+        if statement_form_block(sq, counts_rows, false, registry) {
             return self.derived(sq);
         }
         let columns = || {
@@ -601,7 +601,7 @@ impl<'a> Family<'a> {
             return Err("more than 32 scopes in a chain");
         }
         let registry = global_registry();
-        if statement_form_block(sq, false, registry) {
+        if statement_form_block(sq, false, true, registry) {
             return self.derived(sq);
         }
         self.order(sq, scopes, true)?;
@@ -690,11 +690,12 @@ fn windowed_block(sq: &SelectStatement) -> bool {
 fn statement_form_block(
     sq: &SelectStatement,
     counts_rows: bool,
+    exists: bool,
     registry: &FunctionRegistry,
 ) -> bool {
     clause_block(sq, counts_rows)
-        || statement_order(sq, registry)
-        || volatile_alias_keys(sq, registry, None)
+        || statement_order(sq, registry, exists)
+        || volatile_alias_keys(sq, registry, None, exists)
 }
 
 /// A block a statement runs for its clauses: one `clause_form` names, or
@@ -733,7 +734,7 @@ fn grouped_with_subquery(sq: &SelectStatement) -> bool {
 /// A block's DISTINCT ON, ORDER BY, LIMIT or OFFSET only a statement reads:
 /// any of them on a grouped block, a count that is not statement constant, a
 /// DISTINCT ON position, or an ORDER BY or DISTINCT ON key holding a subquery
-fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
+fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry, exists: bool) -> bool {
     if sq.order_by.is_empty()
         && sq.distinct_on.is_empty()
         && sq.limit.is_none()
@@ -759,14 +760,17 @@ fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
             .distinct_on
             .iter()
             .any(|key| matches!(key, Expression::IntegerLiteral(_)) || mentions_subquery(key))
-        || function_order_reads_drawing_item(sq, registry)
+        || function_keys_read_drawing_item(sq, registry, exists)
 }
 
-/// An ORDER BY without a count over a table function whose expression key
-/// names an item that draws a value itself: a statement reads the function
-/// over each call's range, which the block reads whole. The name counts even
-/// where a source column of the same name binds it
-fn function_order_reads_drawing_item(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
+/// A key that sent an uncounted table function to the statement path,
+/// where its range is narrowed per call, even when a source column shadows
+/// the alias. Check DISTINCT ON for EXISTS before its alias check skips it
+fn function_keys_read_drawing_item(
+    sq: &SelectStatement,
+    registry: &FunctionRegistry,
+    exists: bool,
+) -> bool {
     if sq.limit.is_some()
         || sq.offset.is_some()
         || !matches!(
@@ -785,6 +789,7 @@ fn function_order_reads_drawing_item(sq: &SelectStatement, registry: &FunctionRe
     sq.order_by
         .iter()
         .any(|ob| !order_by_names_an_alias(&ob.expression, sq) && names_any(&ob.expression, &draws))
+        || (exists && sq.distinct_on.iter().any(|key| names_any(key, &draws)))
 }
 
 /// A key that chooses rows and needs a volatile item, which the cut would
@@ -793,9 +798,10 @@ fn volatile_alias_keys(
     sq: &SelectStatement,
     registry: &FunctionRegistry,
     columns: Option<&[String]>,
+    exists: bool,
 ) -> bool {
-    if (sq.order_by.is_empty() || (sq.limit.is_none() && sq.offset.is_none()))
-        && sq.distinct_on.is_empty()
+    let uncounted = sq.limit.is_none() && sq.offset.is_none();
+    if (uncounted && exists) || ((sq.order_by.is_empty() || uncounted) && sq.distinct_on.is_empty())
     {
         return false;
     }
@@ -7723,8 +7729,9 @@ impl Builder<'_> {
                     ..
                 }
         );
+        let exists = matches!(form, Form::Exists(_));
         let registry = global_registry();
-        if clause_block(sq, counts_rows) || statement_order(sq, registry) {
+        if clause_block(sq, counts_rows) || statement_order(sq, registry, exists) {
             return self.statement_block(sq, outer, parent, form, false);
         }
         // EXISTS, value and grouped blocks pick candidates by their correlation equalities
@@ -7762,7 +7769,7 @@ impl Builder<'_> {
                 FromEntry::Source(name, source, columns) => over_source(name, source, columns),
             },
         };
-        if volatile_alias_keys(sq, registry, Some(&scope.lower)) {
+        if volatile_alias_keys(sq, registry, Some(&scope.lower), exists) {
             return self.statement_block(sq, outer, parent, form, true);
         }
         // A star stands for its source's columns, which then count
@@ -7882,7 +7889,6 @@ impl Builder<'_> {
         // A LIMIT or OFFSET chooses the rows the block answers from, by its
         // ORDER BY, whose keys read the block's row and enclosing values as
         // its WHERE does; an EXISTS needs the count alone
-        let exists = matches!(form, Form::Exists(_));
         let cut =
             sq.limit.is_some() || sq.offset.is_some() || (!sq.distinct_on.is_empty() && !exists);
         let chooses = cut && !exists;
