@@ -1029,3 +1029,169 @@ fn a_select_alias_is_read_ahead_of_a_column_farther_out() {
         assert_eq!(ids, want, "{sql}");
     }
 }
+
+/// The first column of each row `sql` gives, written out, or its error
+fn written<P: Params>(db: &Database, sql: &str, params: P) -> Result<Vec<String>, String> {
+    db.query(sql, params)
+        .and_then(|rows| {
+            rows.map(|row| row?.get::<Value>(0).map(|value| value.to_string()))
+                .collect()
+        })
+        .map_err(|e| e.to_string())
+}
+
+const SPELLING_TABLES: [&str; 6] = [
+    "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+    "CREATE TABLE u (id INTEGER PRIMARY KEY, note TEXT)",
+    "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+    "INSERT INTO t VALUES (1), (2)",
+    "INSERT INTO u VALUES (1, '1'), (2, '2'), (3, 'bad')",
+    "INSERT INTO v VALUES (1)",
+];
+
+/// A count of `n` as a literal, a parameter, a computed parameter and a
+/// subquery, with the parameters each reads
+fn count_spellings(n: i64) -> [(String, Vec<Value>); 4] {
+    [
+        (n.to_string(), vec![]),
+        ("$1".to_string(), vec![Value::Integer(n)]),
+        ("$1 + 0".to_string(), vec![Value::Integer(n)]),
+        (format!("(SELECT {n})"), vec![]),
+    ]
+}
+
+#[test]
+fn an_exists_resolves_the_names_of_the_list_it_does_not_compute() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    for db in both("exists_list_names", &SPELLING_TABLES, &dir) {
+        let mut tails = vec![(String::new(), vec![])];
+        tails.extend(
+            count_spellings(1)
+                .into_iter()
+                .map(|(count, params)| (format!("LIMIT {count}"), params)),
+        );
+        for (tail, params) in tails {
+            for sql in [
+                format!("SELECT id FROM t WHERE EXISTS (SELECT u.missing FROM u {tail})"),
+                format!(
+                    "SELECT id FROM t WHERE EXISTS \
+                     (SELECT u.missing FROM u WHERE u.id = t.id {tail})"
+                ),
+                format!(
+                    "SELECT (SELECT EXISTS (SELECT u.missing FROM u WHERE u.id = t.id {tail}) \
+                     FROM v) FROM t"
+                ),
+                format!(
+                    "SELECT id FROM t WHERE EXISTS \
+                     (SELECT 1 FROM v WHERE EXISTS (SELECT u.missing FROM u {tail}))"
+                ),
+                format!("UPDATE t SET id = id WHERE EXISTS (SELECT u.missing FROM u {tail})"),
+                format!("DELETE FROM t WHERE EXISTS (SELECT u.missing FROM u {tail})"),
+            ] {
+                let message = match sql.starts_with("SELECT") {
+                    true => written(&db, &sql, params.clone()).expect_err(&sql),
+                    false => db
+                        .execute(&sql, params.clone())
+                        .expect_err(&sql)
+                        .to_string(),
+                };
+                assert_eq!(message, "column 'u.missing' not found", "{sql}");
+            }
+            // The values are not computed, and an enclosing name makes no
+            // block correlated
+            let sql = format!(
+                "SELECT id FROM t WHERE EXISTS \
+                 (SELECT 1 / 0, nosuchfn(u.id), CAST('bad' AS INTEGER), t.id FROM u {tail})"
+            );
+            assert_eq!(
+                written(&db, &sql, params.clone()),
+                Ok(vec!["1".into(), "2".into()])
+            );
+            if params.is_empty() && !tail.contains("SELECT") {
+                let plan = written(&db, &format!("EXPLAIN {sql}"), ()).unwrap();
+                assert!(
+                    plan.iter()
+                        .any(|line| line.ends_with("EXISTS over u, once per run")),
+                    "{sql}: {plan:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_limit_of_zero_computes_nothing_of_the_where() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let bad = "CAST('bad' AS INTEGER)";
+    for db in both("limit_zero_where", &SPELLING_TABLES, &dir) {
+        for (count, params) in count_spellings(0) {
+            for (sql, want) in [
+                (
+                    format!("SELECT (SELECT id FROM u WHERE id = {bad} LIMIT {count})"),
+                    vec!["NULL"],
+                ),
+                (
+                    format!(
+                        "SELECT id FROM t WHERE id IN \
+                         (SELECT id FROM u WHERE id = {bad} LIMIT {count})"
+                    ),
+                    Vec::<&str>::new(),
+                ),
+                (
+                    format!("SELECT EXISTS (SELECT id FROM u WHERE id = {bad} LIMIT {count})"),
+                    vec!["false"],
+                ),
+                (
+                    format!(
+                        "SELECT (SELECT id FROM u WHERE id = t.id + {bad} LIMIT {count}) \
+                         FROM t ORDER BY id"
+                    ),
+                    vec!["NULL", "NULL"],
+                ),
+                (
+                    format!(
+                        "SELECT (SELECT t.id IN (SELECT id FROM u \
+                         WHERE id = t.id + {bad} LIMIT {count}) FROM v) FROM t ORDER BY id"
+                    ),
+                    vec!["false", "false"],
+                ),
+            ] {
+                let want = want.into_iter().map(String::from).collect();
+                assert_eq!(written(&db, &sql, params.clone()), Ok(want), "{sql}");
+            }
+            // An OFFSET past no row reads the WHERE, as a statement's does
+            let sql = format!("SELECT (SELECT id FROM u WHERE id = {bad} LIMIT {count} OFFSET 1)");
+            assert_eq!(
+                written(&db, &sql, params.clone()),
+                Err("type error: cannot cast TEXT 'bad' to INTEGER".into()),
+                "{sql}"
+            );
+            // A bad OFFSET beside it is still the error
+            let sql = format!("SELECT (SELECT id FROM u WHERE id = {bad} LIMIT {count} OFFSET -1)");
+            assert_eq!(
+                written(&db, &sql, params.clone()),
+                Err("parse error: OFFSET must be non-negative, got -1".into()),
+                "{sql}"
+            );
+        }
+        // A row to read still reads the WHERE, and a bad count is its own error
+        for (count, params) in count_spellings(1) {
+            let sql = format!("SELECT (SELECT id FROM u WHERE id = {bad} LIMIT {count})");
+            assert_eq!(
+                written(&db, &sql, params),
+                Err("type error: cannot cast TEXT 'bad' to INTEGER".into()),
+                "{sql}"
+            );
+        }
+        for (count, params) in count_spellings(-1) {
+            let sql = format!("SELECT (SELECT id FROM u WHERE id = {bad} LIMIT {count})");
+            assert_eq!(
+                written(&db, &sql, params),
+                Err("parse error: LIMIT must be non-negative, got -1".into()),
+                "{sql}"
+            );
+        }
+    }
+}

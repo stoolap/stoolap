@@ -7461,7 +7461,19 @@ impl Builder<'_> {
         let mut work = Rewritten::default();
         // The SELECT values a member is read from: one, or a row's
         let values = match form {
-            Form::Exists(_) => Vec::new(),
+            // An EXISTS computes no value, but its names resolve: a grouped
+            // block's are checked where it groups
+            Form::Exists(_) => {
+                if !grouped_block(sq) {
+                    let star = |item: &&Expression| {
+                        matches!(item, Expression::Star(_) | Expression::QualifiedStar(_))
+                    };
+                    for item in sq.columns.iter().filter(|item| !star(item)) {
+                        self.trial_rewrite(&chain, id, unaliased(item), &work.outer)?;
+                    }
+                }
+                Vec::new()
+            }
             Form::Scalar | Form::Members { .. } => sq
                 .columns
                 .iter()
@@ -15947,6 +15959,8 @@ struct BlockState {
     point_rows: RefCell<RowVec>,
     /// The row ids an index count reads, kept for the next call
     count_ids: RefCell<Option<Box<CountIds>>>,
+    /// A cut block's LIMIT and OFFSET, read on its first call
+    counts: std::cell::OnceCell<(Option<usize>, usize)>,
 }
 
 /// The row ids of one index probe and the scratch it reads them with
@@ -16203,6 +16217,7 @@ impl<'a> PreparedRunner<'a> {
                     feed_vm: RefCell::new(None),
                     point_rows: RefCell::new(RowVec::new()),
                     count_ids: RefCell::new(None),
+                    counts: std::cell::OnceCell::new(),
                 })
                 .collect(),
             base,
@@ -17370,6 +17385,13 @@ impl<'a> PreparedRunner<'a> {
             params.clone_from(&self.blocks[parent as usize].buffer.borrow());
             failed.extend(self.blocks[parent as usize].failed.borrow().iter().cloned());
         }
+        // LIMIT 0 without an OFFSET answers no row and computes nothing of
+        // the WHERE, as a statement's does
+        if let Some(order) = &sq.order
+            && self.counts(index, order, vm, &params)? == (Some(0), 0)
+        {
+            return Ok(());
+        }
         let mut hole_ctx = self.exec_over(caller.row, &self.base);
         hole_ctx.row2 = caller.row2;
         for (slot, hole) in self.holes_of(index, site) {
@@ -18240,6 +18262,34 @@ impl PreparedRunner<'_> {
         Ok(value.unwrap_or_else(Value::null_unknown))
     }
 
+    /// Block `index`'s LIMIT, if any, and OFFSET, both checked. They read
+    /// literals and parameters only, which stand in the buffer before a
+    /// fill, so the run's first call reads them for every call
+    fn counts(
+        &self,
+        index: usize,
+        order: &BlockOrder,
+        vm: &mut ExprVM,
+        params: &[Value],
+    ) -> Result<(Option<usize>, usize)> {
+        let kept = &self.blocks[index].counts;
+        if let Some(&counts) = kept.get() {
+            return Ok(counts);
+        }
+        let empty = Row::new();
+        let none = self.exec_over(&empty, params);
+        let mut count = |program: &Option<SharedProgram>, clause| {
+            program
+                .as_ref()
+                .map(|program| super::row_count::count_of(vm.execute(program, &none)?, clause))
+                .transpose()
+        };
+        let limit = count(&order.limit, "LIMIT")?;
+        let counts = (limit, count(&order.offset, "OFFSET")?.unwrap_or(0));
+        let _ = kept.set(counts);
+        Ok(counts)
+    }
+
     /// The rows block `index` answers from for the buffer filled, with
     /// their key values: those its WHERE passes in its ORDER BY, a tie in
     /// the order read, the first of each DISTINCT ON key, past its OFFSET
@@ -18257,16 +18307,7 @@ impl PreparedRunner<'_> {
         let mut vm = self.blocks[index].vm.borrow_mut();
         let params = self.blocks[index].buffer.borrow();
         let slots_failed = self.blocks[index].failed.borrow();
-        let empty = Row::new();
-        let none = self.exec_over(&empty, &params);
-        let mut count = |program: &Option<SharedProgram>, clause| {
-            program
-                .as_ref()
-                .map(|program| super::row_count::count_of(vm.execute(program, &none)?, clause))
-                .transpose()
-        };
-        let limit = count(&order.limit, "LIMIT")?;
-        let offset = count(&order.offset, "OFFSET")?.unwrap_or(0);
+        let (limit, offset) = self.counts(index, order, &mut vm, &params)?;
         if !order.keys.is_empty() && (limit.is_some() || offset > 0) {
             super::result::OrderLimitPath::PreparedBlockCut.taken();
         }
