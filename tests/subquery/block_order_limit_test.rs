@@ -1383,6 +1383,17 @@ fn table_function_calls_whose_comparison_narrows_nothing_share_their_rows() {
         let sql = block("s.value = t.note");
         let want = (1..=200).map(Some).collect::<Vec<_>>();
         assert_eq!(made(&db, &sql), (want, 200), "{sql}");
+        // A term of the row before reads the shared rows once it holds; one
+        // that keeps no row makes none, and one that fails raises its error
+        let sql = "SELECT (SELECT value FROM generate_series(1, 199999, 2) s \
+                   WHERE t.id * 2 IS NOT NULL AND s.value = t.id * 2 LIMIT 1) FROM t ORDER BY id";
+        assert_eq!(made(&db, sql), (vec![None; 200], 100000), "{sql}");
+        for term in ["t.n IS NOT NULL", "t.n = 1"] {
+            let sql = block(&format!("{term} AND s.value = t.id"));
+            assert_eq!(made(&db, &sql), (vec![None; 200], 0), "{sql}");
+        }
+        let sql = block("CAST(t.note || 'x' AS INTEGER) > 0 AND s.value <> t.id");
+        assert!(error(&db, &sql).contains("cannot cast"), "{sql}");
         // A call with a range, after a call without one or before, reads
         // its own narrowed stream; calls without one read the shared rows
         for (table, want) in [("u", [1, 90000, 7]), ("v", [90000, 1, 7])] {

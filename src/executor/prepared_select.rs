@@ -16490,10 +16490,9 @@ impl<'a> PreparedRunner<'a> {
             narrowed = Some((tvf, arguments, narrows));
         }
         // Calls whose range leaves the arguments as written read one stream:
-        // each row is made once, by the first call that reaches it
-        let shares = !narrowed.as_ref().is_some_and(|(.., narrows)| *narrows)
-            && !sq.uncorrelated()
-            && !filter.is_some_and(|filter| super::query::has_constant_term(filter, registry));
+        // each row is made once, by the first call that reaches it. One whose
+        // constant term keeps no row returned above
+        let shares = !narrowed.as_ref().is_some_and(|(.., narrows)| *narrows) && !sq.uncorrelated();
         if shares
             && let Some((count, made)) = input.made.get()
             && *count == first
