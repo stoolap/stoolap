@@ -4642,9 +4642,12 @@ impl Executor {
                 value: false,
             });
             // Each read as the blocks check it, without the side's own filter
+            // but a joined side's, which its join binds and computes for no row
             let columns_of = |expr: &Expression, side: SideRead<'_>| {
                 let side = SideRead {
-                    filter: None,
+                    filter: side
+                        .filter
+                        .filter(|_| matches!(expr, Expression::JoinSource(_))),
                     ..side
                 };
                 self.read_join_side(expr, ctx, side, Some(&none), Some(0), 0)
@@ -4676,17 +4679,19 @@ impl Executor {
                                     (Some(0), 0),
                                 )?;
                                 if read.is_none() {
+                                    // A joined side binds its filter, as below
+                                    let joined = matches!(&**entry, Expression::JoinSource(_));
                                     let side = SideRead {
-                                        filter: None,
+                                        filter: side.filter.filter(|_| joined),
                                         run: None,
                                         apart: side.apart || rows_sides[i],
                                         ..side
                                     };
                                     // A table function generates no row, as the
-                                    // source read above takes one
-                                    let limit =
-                                        matches!(&**entry, Expression::FunctionTableSource(_))
-                                            .then_some(0);
+                                    // source read above takes one, nor a join
+                                    let limit = (joined
+                                        || matches!(&**entry, Expression::FunctionTableSource(_)))
+                                    .then_some(0);
                                     let (rows, ..) =
                                         self.read_join_side(entry, ctx, side, None, limit, 0)?;
                                     run.blocks.rows_fit(i, &name, rows.columns())?;
@@ -6780,14 +6785,15 @@ impl Executor {
     /// The rows of `join`, a side that is itself a join, each table's columns
     /// in turn: a SELECT * of it where `filter` holds, held in `compiled`
     /// when it has a plan. Read `apart`, a NATURAL or USING join in it keeps
-    /// both columns of a pair
+    /// both columns of a pair; read for `no_rows`, it binds `filter` and
+    /// reads no row
     fn joined_side_rows(
         &self,
         join: &JoinTableSource,
         ctx: &ExecutionContext,
         filter: Option<&Expression>,
         compiled: Option<&parking_lot::RwLock<CompiledExecution>>,
-        apart: bool,
+        (apart, no_rows): (bool, bool),
     ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
         let select_all = Self::joined_side_statement(join, filter);
         let classification = get_classification(&select_all);
@@ -6797,7 +6803,7 @@ impl Executor {
             ctx,
             &classification,
             compiled,
-            (apart, false),
+            (apart, no_rows),
         )?;
         Ok((result, columns.to_vec()))
     }
@@ -7056,8 +7062,10 @@ impl Executor {
         let fetched = match (nested, derived) {
             (Some((join, apart)), _) => {
                 let compiled = side.plan.map(NestedPlan::slot);
+                // Asked for no row, it reads none, its filter bound
+                let no_rows = limit == Some(0);
                 let (result, columns) =
-                    self.joined_side_rows(join, ctx, side.filter, compiled, apart)?;
+                    self.joined_side_rows(join, ctx, side.filter, compiled, (apart, no_rows))?;
                 (result, columns, false, None)
             }
             (None, Some((ss, plan))) => {

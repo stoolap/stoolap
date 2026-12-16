@@ -1213,6 +1213,78 @@ fn a_table_function_cut_stops_generation_at_the_deciding_row() {
 }
 
 #[test]
+fn a_join_of_a_join_that_keeps_no_row_reads_none_and_binds_its_filter() {
+    use stoolap::test_failpoints::tvf_rows;
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE TABLE r (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1, 1)",
+        "INSERT INTO r VALUES (1)",
+    ];
+    let series = "generate_series(1, 20000000) s";
+    // The series on either side of the join the outer one reads as its left
+    let mut sources = Vec::new();
+    for (inner, outer) in [
+        ("CROSS JOIN", "CROSS JOIN"),
+        ("INNER JOIN", "LEFT JOIN"),
+        ("LEFT JOIN", "INNER JOIN"),
+    ] {
+        let on = |join: &str, condition: &str| match join {
+            "CROSS JOIN" => String::new(),
+            _ => format!(" ON {condition}"),
+        };
+        sources.push(format!(
+            "{series} {inner} t{} {outer} r{}",
+            on(inner, "t.id = s.value"),
+            on(outer, "r.id = t.id")
+        ));
+        sources.push(format!(
+            "t {inner} {series}{} {outer} r{}",
+            on(inner, "s.value = t.id"),
+            on(outer, "r.id = s.value")
+        ));
+    }
+    for db in both("join_of_join_no_rows", &setup, &dir) {
+        for source in &sources {
+            for tail in [
+                "WHERE s.value = 1 ORDER BY s.value LIMIT 0",
+                "WHERE s.value = 1 LIMIT 0",
+                "WHERE s.value = (SELECT 1) LIMIT 0",
+                "WHERE FALSE",
+            ] {
+                let sql = format!("SELECT s.value FROM {source} {tail}");
+                let before = tvf_rows();
+                let rows = db.query(&sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                assert_eq!(rows.columns(), ["value"], "{sql}");
+                assert_eq!(rows.count(), 0, "{sql}");
+                assert_eq!(tvf_rows() - before, 0, "{sql}");
+            }
+            for table in ["t", "r", "s"] {
+                for tail in [
+                    "LIMIT 0",
+                    "ORDER BY s.value LIMIT 0",
+                    "AND FALSE",
+                    "AND FALSE LIMIT 0",
+                ] {
+                    let sql =
+                        format!("SELECT s.value FROM {source} WHERE {table}.missing = 1 {tail}");
+                    let found = (db.query(&sql, ())).and_then(|rows| {
+                        rows.map(|row| row.map(|_| ()))
+                            .collect::<Result<Vec<_>, _>>()
+                    });
+                    assert!(
+                        matches!(&found, Err(e) if e.to_string().contains("missing")),
+                        "{sql}: {found:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn table_function_calls_without_a_range_make_each_row_once_per_run() {
     use stoolap::test_failpoints::tvf_rows;
     let _guard = serial();
