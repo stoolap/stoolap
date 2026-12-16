@@ -1965,10 +1965,11 @@ type Reads = u32;
 
 /// What the walk over a statement a block runs whole meets: a name bound
 /// beyond the block, with the depth of its scope in the block's chain and
-/// its column there, or a parameter
+/// its column there, a parameter, or a SELECT alias a key's subquery reads
 enum Reach<'x> {
     Outer(&'x Expression, usize, usize),
     Param(&'x Expression),
+    DistinctAlias(&'x SmartString),
     /// An EXISTS's star of a table beyond its statement, which stands as
     /// NULLs: the depth of the star's scope in the block's chain, 0 for one
     /// inside the block, and its columns there
@@ -1984,6 +1985,7 @@ struct Level<'s> {
     inside: usize,
     aliases: Vec<SmartString>,
     check: Check,
+    distinct_key: bool,
 }
 
 /// Which clauses of a walked statement raise a name no scope has, since
@@ -2018,9 +2020,9 @@ struct StatementWalk<'w> {
     /// EXPLAIN runs nothing
     runs: bool,
     /// The SELECT aliases of the statements around the one walked, each with
-    /// the scope count of its statement, which a bare name reads ahead of a
-    /// column of a scope farther out, as the general binder does
-    visible: Vec<(SmartString, usize)>,
+    /// the scope count of its statement and whether its DISTINCT ON key is
+    /// being bound. A bare name reads it ahead of columns farther out
+    visible: Vec<(SmartString, usize, bool)>,
     /// The CTEs of the WITH clauses around the statement walked, innermost
     /// last, with their columns: a FROM reads them ahead of any other name
     ctes: Vec<(SmartString, Vec<String>)>,
@@ -2037,8 +2039,12 @@ impl StatementWalk<'_> {
     ) -> Result<SelectStatement> {
         let mark = self.visible.len();
         let owner = level.scopes.len();
-        self.visible
-            .extend(level.aliases.iter().map(|alias| (alias.clone(), owner)));
+        self.visible.extend(
+            level
+                .aliases
+                .iter()
+                .map(|alias| (alias.clone(), owner, level.distinct_key)),
+        );
         let walked = self.statement_of(sq, &level.scopes, level.inside, check, exists);
         self.visible.truncate(mark);
         Ok(walked?.0)
@@ -2188,6 +2194,7 @@ impl StatementWalk<'_> {
             scopes: scopes.clone(),
             inside: inside + 1,
             aliases: Vec::new(),
+            distinct_key: false,
             check: match (unused_items, check) {
                 (true, _) => Check::Names,
                 (false, Check::Order) => Check::All,
@@ -2199,6 +2206,7 @@ impl StatementWalk<'_> {
             inside: inside + 1,
             aliases,
             check: check.rows(),
+            distinct_key: false,
         };
         let sorted = Level {
             check: if check == Check::Order {
@@ -2264,7 +2272,18 @@ impl StatementWalk<'_> {
             },
         };
         let walked = SelectStatement {
-            distinct_on: all(self, &stmt.distinct_on)?,
+            distinct_on: if unused_items && !stmt.distinct_on.is_empty() {
+                let key_level = Level {
+                    distinct_key: true,
+                    ..level.clone()
+                };
+                stmt.distinct_on
+                    .iter()
+                    .map(|key| self.expr(key, &key_level))
+                    .collect::<Result<_>>()?
+            } else {
+                all(self, &stmt.distinct_on)?
+            },
             columns: stmt
                 .columns
                 .iter()
@@ -2327,6 +2346,7 @@ impl StatementWalk<'_> {
             inside,
             aliases: Vec::new(),
             check,
+            distinct_key: false,
         };
         let untyped = |name: Option<&SmartString>, columns: &[String]| {
             let schema = untyped_schema(name.map_or("", |n| n.as_str()), columns);
@@ -2444,6 +2464,7 @@ impl StatementWalk<'_> {
                             inside: inside + 1,
                             aliases: Vec::new(),
                             check,
+                            distinct_key: false,
                         };
                         Some(Box::new(self.expr(on, &level)?))
                     }
@@ -2487,10 +2508,12 @@ impl StatementWalk<'_> {
                     .visible
                     .iter()
                     .rev()
-                    .find(|(name, _)| *name == id.value_lower)
-                    .and_then(|(_, owner)| level.scopes.len().checked_sub(*owner));
+                    .find(|(name, ..)| *name == id.value_lower)
+                    .and_then(|(_, owner, key)| {
+                        level.scopes.len().checked_sub(*owner).map(|at| (at, *key))
+                    });
                 let near = Chain {
-                    scopes: alias.map_or(&level.scopes[..], |at| &level.scopes[..=at]),
+                    scopes: alias.map_or(&level.scopes[..], |(at, _)| &level.scopes[..=at]),
                 };
                 match near.bare(id) {
                     Ok(Some((depth, index))) => match beyond(depth) {
@@ -2498,7 +2521,12 @@ impl StatementWalk<'_> {
                         None => Ok(expr.clone()),
                     },
                     // An alias of a statement around it is read at its run
-                    Err(Error::ColumnNotFound(_)) if alias.is_some() => Ok(expr.clone()),
+                    Err(Error::ColumnNotFound(_)) if alias.is_some() => {
+                        if matches!(alias, Some((_, true))) {
+                            (self.on)(Reach::DistinctAlias(&id.value_lower))?;
+                        }
+                        Ok(expr.clone())
+                    }
                     Err(e) if level.check != Check::Off => Err(e),
                     _ => Ok(expr.clone()),
                 }
@@ -3595,6 +3623,7 @@ fn existence(
     executor: &Executor,
     stmt: SelectStatement,
     from_names: &[String],
+    nested_aliases: &[SmartString],
 ) -> Result<SelectStatement> {
     let grouped = !stmt.group_by.columns.is_empty()
         || stmt.having.is_some()
@@ -3638,7 +3667,7 @@ fn existence(
         .collect::<Result<Vec<_>>>()?;
     // A key over an item that draws reads the value its row drew once: the
     // list keeps the items the keys read, the others read 1
-    let read = distinct_items(&stmt, from_names);
+    let read = distinct_items(&stmt, from_names, nested_aliases);
     let keeps_items = !grouped
         && read
             .iter()
@@ -3836,7 +3865,11 @@ fn bound_key<'e>(
 
 /// The positions of the items of `stmt` its DISTINCT ON keys read, as
 /// [`bound_key`] binds them over `columns`
-fn distinct_items(stmt: &SelectStatement, columns: &[String]) -> SmallVec<[usize; 2]> {
+fn distinct_items(
+    stmt: &SelectStatement,
+    columns: &[String],
+    nested_aliases: &[SmartString],
+) -> SmallVec<[usize; 2]> {
     let alias_map = Executor::build_alias_map_excluding(&stmt.columns, Some(columns));
     let at = |expr: &Expression| {
         let at = stmt
@@ -3846,6 +3879,11 @@ fn distinct_items(stmt: &SelectStatement, columns: &[String]) -> SmallVec<[usize
         at.into_iter()
     };
     let mut read = SmallVec::<[usize; 2]>::new();
+    for name in nested_aliases {
+        if let Some(item) = alias_map.get(name.as_str()) {
+            read.extend(at(item));
+        }
+    }
     for key in &stmt.distinct_on {
         let bound = bound_key(key, stmt, columns);
         let mut items: SmallVec<[usize; 2]> = at(&bound).collect();
@@ -6647,7 +6685,7 @@ impl Builder<'_> {
                     Ok(None)
                 }
                 Reach::Outer(expr, ..) => Ok(Some(expr.clone())),
-                Reach::Param(_) | Reach::OuterStar(..) => Ok(None),
+                Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(_) => Ok(None),
             },
             runs: false,
             visible: Vec::new(),
@@ -6682,7 +6720,7 @@ impl Builder<'_> {
                     max_param = max_param.max(p.index);
                     Ok(None)
                 }
-                Reach::Param(_) => Ok(None),
+                Reach::Param(_) | Reach::DistinctAlias(_) => Ok(None),
             },
             runs: self.runs,
             visible: Vec::new(),
@@ -6759,7 +6797,7 @@ impl Builder<'_> {
                 Err(ungrouped_column(&reference_name(expr)))
             }
             Reach::Outer(expr, ..) => Ok(Some(expr.clone())),
-            Reach::Param(_) | Reach::OuterStar(..) => Ok(None),
+            Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(_) => Ok(None),
         };
         let mut walk = StatementWalk {
             executor: self.executor,
@@ -6973,6 +7011,7 @@ impl Builder<'_> {
         // The parameters it reads key its kept answer; one not positional
         // leaves it every parameter
         let mut params = SmallVec::<[usize; 2]>::new();
+        let mut nested_aliases = SmallVec::<[SmartString; 2]>::new();
         let (around, runs) = (self.ctes.clone(), self.runs);
         let mut walk = StatementWalk {
             executor,
@@ -6993,6 +7032,12 @@ impl Builder<'_> {
                     Ok(None)
                 }
                 Reach::OuterStar(..) => Ok(None),
+                Reach::DistinctAlias(alias) => {
+                    if !nested_aliases.contains(alias) {
+                        nested_aliases.push(alias.clone());
+                    }
+                    Ok(None)
+                }
             },
             runs,
             visible: Vec::new(),
@@ -7026,7 +7071,7 @@ impl Builder<'_> {
             true => {
                 self.bind_dropped_order(sq, &own, outer, id, &work)?;
                 self.check_dropped_items(sq, &own, outer)?;
-                existence(executor, statement, &own.lower)?
+                existence(executor, statement, &own.lower, &nested_aliases)?
             }
             false => statement,
         };
@@ -7729,6 +7774,7 @@ impl Builder<'_> {
                         inside: scopes.len(),
                         aliases: Vec::new(),
                         check: Check::Names,
+                        distinct_key: false,
                     };
                     let mut walk = StatementWalk {
                         executor: self.executor,
@@ -12232,7 +12278,7 @@ impl Executor {
     ) -> Result<CompactArc<Schema>> {
         let mut on = |reach: Reach<'_>| match reach {
             Reach::Outer(..) => Err(Error::internal("a join side naming an enclosing column")),
-            Reach::Param(_) | Reach::OuterStar(..) => Ok(None),
+            Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(_) => Ok(None),
         };
         let mut walk = StatementWalk {
             executor: self,
@@ -13160,7 +13206,7 @@ fn sides_read_within(
             }
             Ok(None)
         }
-        Reach::Param(_) | Reach::OuterStar(..) => Ok(None),
+        Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(_) => Ok(None),
     };
     let mut walk = StatementWalk {
         executor,

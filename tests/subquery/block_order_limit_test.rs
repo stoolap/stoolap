@@ -1025,6 +1025,68 @@ fn distinct_on_keys_over_one_drawing_item_read_one_draw_of_a_row() {
 }
 
 #[test]
+fn an_exists_distinct_key_keeps_the_alias_bound_inside_its_subquery() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE shadow (r INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1)",
+        "INSERT INTO u VALUES (10), (11)",
+        "INSERT INTO shadow VALUES (1)",
+    ];
+    for db in both("distinct_subquery_alias", &setup, &dir) {
+        for (offset, params) in [
+            ("1", vec![]),
+            ("$1", vec![Value::Integer(1)]),
+            ("$1 + 0", vec![Value::Integer(1)]),
+        ] {
+            for (keys, item, source, expected) in [
+                ("r, (SELECT r)", "u.id AS r", "u", true),
+                ("r, (SELECT (SELECT r))", "u.id AS r", "u", true),
+                (
+                    "r, (SELECT r FROM shadow)",
+                    "CAST('bad' AS INTEGER) AS r",
+                    "u",
+                    false,
+                ),
+                (
+                    "r, (SELECT r)",
+                    "CAST('bad' AS INTEGER) AS r",
+                    "(SELECT id, 1 AS r FROM u) u",
+                    false,
+                ),
+            ] {
+                let sql = format!(
+                    "SELECT EXISTS (SELECT DISTINCT ON ({keys}) RANDOM() < 2 AS r, {item} \
+                     FROM {source} OFFSET {offset}) FROM o"
+                );
+                assert_eq!(
+                    answer(&db, &sql, params.clone()),
+                    Ok(vec![Some(expected)]),
+                    "{sql}"
+                );
+            }
+            for clause in ["WHERE (SELECT z) = 1", "ORDER BY (SELECT z)"] {
+                let sql = format!(
+                    "SELECT EXISTS (SELECT DISTINCT ON (r, (SELECT 1)) RANDOM() < 2 AS r, \
+                     CAST('bad' AS INTEGER) AS z FROM u {clause} OFFSET {offset}) FROM o"
+                );
+                let error = answer(&db, &sql, params.clone()).unwrap_err();
+                assert!(error.contains("column 'z' not found"), "{sql}: {error}");
+            }
+            let sql = format!(
+                "SELECT EXISTS (SELECT DISTINCT ON (r, (SELECT r)) 1 AS r, u.id AS r \
+                 FROM u OFFSET {offset}) FROM o"
+            );
+            let error = answer(&db, &sql, params).unwrap_err();
+            assert!(error.contains("column 'r' not found"), "{sql}: {error}");
+        }
+    }
+}
+
+#[test]
 fn an_exists_star_of_an_enclosing_table_binds_at_any_depth() {
     let _guard = serial();
     let dir = tempfile::tempdir().unwrap();
