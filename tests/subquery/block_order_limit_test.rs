@@ -847,6 +847,15 @@ fn distinct_on_keys_over_one_drawing_item_read_one_draw_of_a_row() {
             let error = counted(&db, &sql, vec![]).0.unwrap_err().to_string();
             assert!(error.contains(wanted), "{sql}: {error}");
         }
+        // Of two items with one alias, a bare key reads the first, any other
+        // key the last; the one no key reads is not computed
+        for block in [
+            "SELECT DISTINCT ON (r, r) RANDOM() < 2 AS r, CAST('bad' AS INTEGER) AS r",
+            "SELECT DISTINCT ON (r IS TRUE) CAST('bad' AS INTEGER) AS r, RANDOM() < 2 AS r",
+        ] {
+            let sql = format!("SELECT EXISTS ({block} FROM u OFFSET 1) FROM o");
+            assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(false)]), "{sql}");
+        }
     }
 }
 

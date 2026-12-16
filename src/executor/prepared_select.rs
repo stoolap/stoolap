@@ -3793,19 +3793,29 @@ fn bound_key<'e>(
 /// [`bound_key`] binds them over `columns`
 fn distinct_items(stmt: &SelectStatement, columns: &[String]) -> SmallVec<[usize; 2]> {
     let alias_map = Executor::build_alias_map_excluding(&stmt.columns, Some(columns));
-    let mut read = SmallVec::new();
+    let at = |expr: &Expression| {
+        let at = stmt
+            .columns
+            .iter()
+            .position(|item| std::ptr::eq(expr, unaliased(item)));
+        at.into_iter()
+    };
+    let mut read = SmallVec::<[usize; 2]>::new();
     for key in &stmt.distinct_on {
         let bound = bound_key(key, stmt, columns);
-        for (at, item) in stmt.columns.iter().enumerate() {
-            let named = match item {
-                Expression::Aliased(a) => {
-                    let alias = a.alias.value_lower.as_str();
-                    alias_map.contains_key(alias) && names_any(key, &|name| name == alias)
+        let mut items: SmallVec<[usize; 2]> = at(&bound).collect();
+        // Any other key reads the item its alias names last, as `with_aliases`
+        // binds it
+        if items.is_empty() {
+            for (alias, item) in &alias_map {
+                if names_any(key, &|name| name == alias) {
+                    items.extend(at(item));
                 }
-                _ => false,
-            };
-            if (named || std::ptr::eq(&*bound, unaliased(item))) && !read.contains(&at) {
-                read.push(at);
+            }
+        }
+        for item in items {
+            if !read.contains(&item) {
+                read.push(item);
             }
         }
     }
