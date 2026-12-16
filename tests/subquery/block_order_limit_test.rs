@@ -763,6 +763,94 @@ fn an_exists_distinct_on_key_over_a_drawing_item_draws_for_each_call() {
 }
 
 #[test]
+fn distinct_on_keys_over_one_drawing_item_read_one_draw_of_a_row() {
+    let _guard = serial();
+    let _counter = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1)",
+        "INSERT INTO v VALUES (1), (2)",
+        "INSERT INTO u VALUES (10), (11)",
+    ];
+    let one = || vec![Value::Integer(1)];
+    for db in both("distinct_on_one_draw", &setup, &dir) {
+        // Each row draws once, so both keys read TRUE and its one group is
+        // skipped: drawn per key, the second call's keys differ. A block
+        // reading only the enclosing row draws once per call
+        for (item, draws) in [
+            ("(SELECT NEXT_COUNT() <= 6 WHERE u.id + 0 > 0) AS r", 4),
+            ("(SELECT NEXT_COUNT() <= 6 WHERE o.id + 0 > 0) AS r", 2),
+            ("NEXT_COUNT() <= 6 AS r", 4),
+        ] {
+            for keys in ["r, r IS TRUE", "{at}, r IS TRUE", "r IS TRUE, r"] {
+                for (offset, params) in [
+                    ("1", vec![]),
+                    ("$1", one()),
+                    ("$1 + 0", one()),
+                    ("(SELECT 1)", vec![]),
+                ] {
+                    let from = "FROM u WHERE u.id + 0 > o.id";
+                    // A joined block computes its unused items, as it always has
+                    let joined = "FROM u JOIN o w ON w.id + 0 > 0 WHERE u.id + 0 > o.id";
+                    let bad = "CAST('bad' AS INTEGER) AS z";
+                    let mut blocks = Vec::new();
+                    for (from, before, after, order) in [
+                        (from, "", "", ""),
+                        (from, "z, ", "", ""),
+                        (from, "", ", z", ""),
+                        (from, "", "", " ORDER BY CAST('bad' AS INTEGER)"),
+                        (joined, "", "", ""),
+                        (joined, "", "", " ORDER BY CAST('bad' AS INTEGER)"),
+                    ] {
+                        let at = if before.is_empty() { "1" } else { "2" };
+                        let keys = keys.replace("{at}", at);
+                        let before = before.replace('z', bad);
+                        let after = after.replace('z', bad);
+                        blocks.push(format!(
+                            "EXISTS (SELECT DISTINCT ON ({keys}) {before}{item}{after} \
+                             {from}{order} OFFSET {offset})"
+                        ));
+                    }
+                    for from in [from, joined] {
+                        let keys = keys.replace("{at}", "1");
+                        blocks.push(format!(
+                            "(SELECT DISTINCT ON ({keys}) {item} {from} OFFSET {offset}) \
+                             IS NOT NULL"
+                        ));
+                    }
+                    for block in blocks {
+                        let sql = format!("SELECT (SELECT COUNT(*) FROM v WHERE {block}) FROM o");
+                        let (rows, calls) = counted(&db, &sql, params.clone());
+                        assert_eq!(rows.unwrap(), [Some(0)], "{sql}");
+                        assert_eq!(calls, draws, "{sql}");
+                    }
+                }
+            }
+        }
+        let block = |item: &str, order: &str| {
+            format!(
+                "SELECT (SELECT COUNT(*) FROM v WHERE EXISTS (SELECT DISTINCT ON (r, r IS NULL) \
+                 {item} FROM u WHERE u.id + 0 > o.id{order} OFFSET 1)) FROM o"
+            )
+        };
+        for (sql, wanted) in [
+            (
+                block("CAST('bad' AS INTEGER) + NEXT_COUNT() AS r", ""),
+                "bad",
+            ),
+            (block("NEXT_COUNT() AS r, missing AS z", ""), "missing"),
+            (block("NEXT_COUNT() AS r", " ORDER BY missing"), "missing"),
+        ] {
+            let error = counted(&db, &sql, vec![]).0.unwrap_err().to_string();
+            assert!(error.contains(wanted), "{sql}: {error}");
+        }
+    }
+}
+
+#[test]
 fn an_exists_star_of_an_enclosing_table_binds_at_any_depth() {
     let _guard = serial();
     let dir = tempfile::tempdir().unwrap();

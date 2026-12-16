@@ -92,7 +92,8 @@ use super::utils::{
     where_without_aggregates, QUALIFIER_SEP,
 };
 use super::volatility::{
-    exists_draws_per_call, expression_volatility, statement_constant, statement_draws_per_call,
+    exists_draws_per_call, expression_draws_per_call, expression_volatility, statement_constant,
+    statement_draws_per_call,
 };
 use super::window::{
     HeldWindow, WindowOutput, WindowPreGroupedState, WindowPreSortedState, WindowRows,
@@ -754,7 +755,7 @@ fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
         .columns
         .iter()
         .filter_map(|column| match column {
-            Expression::Aliased(item) if volatile(&item.expression, registry) => {
+            Expression::Aliased(item) if expression_draws_per_call(&item.expression, registry) => {
                 Some(item.alias.value_lower.as_str())
             }
             _ => None,
@@ -3543,7 +3544,8 @@ fn written_slot(slot: usize, expr: &Expression) -> Expression {
 /// The EXISTS block `stmt`, run as a statement, asked only whether it has
 /// a row: one value per row it returns in place of its SELECT items, each
 /// alias or position that read an item reading its expression, no ORDER
-/// BY. What it drops is still bound, as the general path binds it
+/// BY; a DISTINCT ON key over an item that draws keeps that item in its
+/// place instead. What it drops is still bound, as the general path binds it
 fn existence(
     executor: &Executor,
     stmt: SelectStatement,
@@ -3589,7 +3591,37 @@ fn existence(
             }
         })
         .collect::<Result<Vec<_>>>()?;
+    // A key over an item that draws reads the value its row drew once: the
+    // list keeps the items the keys read, the others read 1
+    let read = distinct_items(&stmt, from_names);
+    let keeps_items = !grouped
+        && read
+            .iter()
+            .any(|&at| expression_draws_per_call(unaliased(&stmt.columns[at]), global_registry()));
     let token = |kind, text: &str| Token::new(kind, text, Position::default());
+    let one = || {
+        Expression::IntegerLiteral(IntegerLiteral {
+            token: token(TokenType::Integer, "1"),
+            value: 1,
+        })
+    };
+    if keeps_items {
+        let columns = stmt
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(at, item)| match read.contains(&at) {
+                true => item.clone(),
+                false => one(),
+            })
+            .collect();
+        return Ok(SelectStatement {
+            columns,
+            where_clause,
+            order_by: Vec::new(),
+            ..stmt
+        });
+    }
     let row = match grouped {
         true => Expression::FunctionCall(Box::new(FunctionCall {
             token: token(TokenType::Identifier, "COUNT"),
@@ -3601,10 +3633,7 @@ fn existence(
             order_by: Vec::new(),
             filter: None,
         })),
-        false => Expression::IntegerLiteral(IntegerLiteral {
-            token: token(TokenType::Integer, "1"),
-            value: 1,
-        }),
+        false => one(),
     };
     Ok(SelectStatement {
         columns: vec![row],
@@ -3758,6 +3787,29 @@ fn bound_key<'e>(
         _ => return with_aliases(key, &stmt.columns, columns),
     };
     std::borrow::Cow::Borrowed(item.map_or(key, unaliased))
+}
+
+/// The positions of the items of `stmt` its DISTINCT ON keys read, as
+/// [`bound_key`] binds them over `columns`
+fn distinct_items(stmt: &SelectStatement, columns: &[String]) -> SmallVec<[usize; 2]> {
+    let alias_map = Executor::build_alias_map_excluding(&stmt.columns, Some(columns));
+    let mut read = SmallVec::new();
+    for key in &stmt.distinct_on {
+        let bound = bound_key(key, stmt, columns);
+        for (at, item) in stmt.columns.iter().enumerate() {
+            let named = match item {
+                Expression::Aliased(a) => {
+                    let alias = a.alias.value_lower.as_str();
+                    alias_map.contains_key(alias) && names_any(key, &|name| name == alias)
+                }
+                _ => false,
+            };
+            if (named || std::ptr::eq(&*bound, unaliased(item))) && !read.contains(&at) {
+                read.push(at);
+            }
+        }
+    }
+    read
 }
 
 /// A block's WHERE with its SELECT aliases read as their expressions, as

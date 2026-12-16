@@ -60,6 +60,12 @@ pub(crate) fn exists_draws_per_call<'e>(
         || most(used_items.map(|expr| walk.expression(expr))) == Volatility::PerCall
 }
 
+/// Whether a call anywhere in `expr`, at any depth of the blocks nested in
+/// it, draws a new value each time `expr` runs
+pub(crate) fn expression_draws_per_call(expr: &Expression, registry: &FunctionRegistry) -> bool {
+    draws_walk(registry).expression(expr) == Volatility::PerCall
+}
+
 fn draws_walk(registry: &FunctionRegistry) -> Walk<'_> {
     Walk {
         registry,
