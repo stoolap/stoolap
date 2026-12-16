@@ -42,7 +42,23 @@ const CASES: &[(&str, &str, &str)] = &[
         "SELECT id FROM s WHERE g + 0 > 97 ORDER BY b",
         "SELECT id FROM s WHERE g > 97 ORDER BY b",
     ),
+    (
+        "index_streamed",
+        "WITH y AS (SELECT * FROM s WHERE g > 97), r AS (SELECT * FROM s WHERE id <= 300) \
+         SELECT y.id FROM y INNER JOIN r ON y.id = r.id LIMIT 10",
+        "WITH y AS (SELECT * FROM s WHERE g + 0 > 97), r AS (SELECT * FROM s WHERE id <= 300) \
+         SELECT y.id FROM y INNER JOIN r ON y.id = r.id LIMIT 10",
+    ),
+    (
+        "index_walked",
+        "SELECT id FROM s WHERE g > 97 LIMIT 500",
+        "SELECT id FROM s WHERE g + 0 > 97 LIMIT 500",
+    ),
 ];
+
+/// Paths only a table without sealed rows takes; a sealed one answers
+/// their cases on another
+const HOT_ONLY: &[&str] = &["index_streamed", "index_walked"];
 
 fn open(dsn: &str, sealed: bool) -> Database {
     let db = Database::open(dsn).unwrap();
@@ -95,7 +111,8 @@ fn every_scan_path_answers_as_its_twin_does() {
             for run in ["first", "held"] {
                 reset_scan_paths();
                 let got = answer(db, sql);
-                if !scan_paths_taken().contains(path) {
+                let elsewhere = *layout == "sealed" && HOT_ONLY.contains(path);
+                if !elsewhere && !scan_paths_taken().contains(path) {
                     wrong.push(format!(
                         "{layout} {run}: {sql} took {:?}",
                         scan_paths_taken()

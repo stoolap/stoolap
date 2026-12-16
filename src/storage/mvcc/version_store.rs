@@ -1622,6 +1622,121 @@ impl HotRows {
     }
 }
 
+/// The rows of a list of ids as the store held them when a read took its
+/// root, whatever commits, seals or truncates after, read in the ids' order
+pub(crate) struct HotIds {
+    store: Arc<VersionStore>,
+    root: crate::common::CowBTree<VersionChainEntry>,
+    ids: crate::core::RowIdVec,
+    at: usize,
+    /// Versions passed in chains since the deadline was last charged
+    unpaid: usize,
+}
+
+/// The fewest ids of a run [`HotIds::fill`] takes from a walk over the keys
+const WALKED_RUN: usize = 256;
+
+/// The most keys a walk passes per id of its run
+const WALKED_SPAN: usize = 32;
+
+impl HotIds {
+    /// The ids left to read: an upper bound of the rows read
+    pub(crate) fn held(&self) -> usize {
+        self.ids.len() - self.at
+    }
+
+    /// Adds to `out`, normalized to `schema`, the rows of the next ids that
+    /// `reader` sees and `keep` keeps, until `out` holds `rows` rows: false
+    /// once the ids ran out
+    pub(crate) fn fill(
+        &mut self,
+        reader: Reader<'_>,
+        schema: &Schema,
+        out: &mut RowVec,
+        rows: usize,
+        deadline: Deadline,
+        mut keep: impl FnMut(&Row) -> crate::core::Result<bool>,
+    ) -> crate::core::Result<bool> {
+        let Some(checker) = self.store.visibility_checker.as_ref() else {
+            return Ok(false);
+        };
+        let checker = reader.over(&**checker);
+        let txn_id = reader.txn_id;
+        // Only the root answers: the store's arena holds a row's newest
+        // version, which a commit after the root was taken may have changed
+        let mut last = (0i64, false);
+        // The leaf of the last id looked up: ids near each other share one
+        let mut leaf: (&[i64], &[VersionChainEntry]) = (&[], &[]);
+        let mut chain_of = |row_id: i64| {
+            let held = matches!(leaf.0, [first, .., last] if (*first..=*last).contains(&row_id));
+            if !held {
+                leaf = self.root.leaf_of(row_id).unwrap_or((&[], &[]));
+            }
+            let at = leaf.0.binary_search(&row_id).ok()?;
+            Some(&leaf.1[at])
+        };
+        // A long run whose ids lie close together takes its chains from one
+        // walk over the root's keys between its least and greatest id, a
+        // key walked costing far less than a lookup
+        let mut walked: Vec<Option<&VersionChainEntry>> = Vec::new();
+        // A run that `keep` thinned reads twice as many ids next
+        let mut wanted = 0;
+        while out.len() < rows && self.at < self.ids.len() {
+            wanted = (rows - out.len()).max(wanted * 2).min(CHARGE_BEAT);
+            let run = &self.ids[self.at..self.ids.len().min(self.at + wanted)];
+            deadline.charge(DeadlineSite::StorageRead, run.len())?;
+            #[cfg(feature = "test-failpoints")]
+            crate::test_failpoints::hot_index_rows_add(run.len());
+            let (least, most) = run.iter().fold((i64::MAX, i64::MIN), |(least, most), &id| {
+                (least.min(id), most.max(id))
+            });
+            let span = usize::try_from(most as i128 - least as i128 + 1)
+                .ok()
+                .filter(|&span| run.len() >= WALKED_RUN && span <= run.len() * WALKED_SPAN);
+            walked.clear();
+            if let Some(span) = span {
+                walked.resize(span, None);
+                for (keys, chains) in self.root.range_chunks(least..=most) {
+                    for (key, chain) in keys.iter().zip(chains) {
+                        walked[(key - least) as usize] = Some(chain);
+                    }
+                }
+            }
+            for &row_id in run {
+                let chain = match walked.is_empty() {
+                    true => chain_of(row_id),
+                    false => walked[(row_id - least) as usize],
+                };
+                let Some(chain) = chain else {
+                    continue;
+                };
+                // Each version a chain passes is charged as well
+                let meter = (deadline, &mut self.unpaid);
+                let row = match deadline.is_none() {
+                    true => seen_row::<_, false>(chain, &checker, txn_id, &mut last, meter)?,
+                    false => seen_row::<_, true>(chain, &checker, txn_id, &mut last, meter)?,
+                };
+                let Some(row) = row else {
+                    continue;
+                };
+                // A row as long as the schema is asked before it is copied
+                if row.len() == schema.columns.len() {
+                    if keep(row)? {
+                        out.push((row_id, row.clone()));
+                    }
+                    continue;
+                }
+                let row = crate::storage::mvcc::table::normalize_row_to_schema(row.clone(), schema);
+                if keep(&row)? {
+                    out.push((row_id, row));
+                }
+            }
+            self.at += run.len();
+        }
+        Ok(self.at < self.ids.len())
+    }
+}
+
 /// Who reads the store: the transaction, and the statement view its reads
 /// are held to when it has one
 #[derive(Clone, Copy)]
@@ -4578,11 +4693,24 @@ impl VersionStore {
     where
         F: FnMut(i64, Row) -> bool,
     {
+        self.for_each_visible_with_charge(row_ids, reader, deadline, &mut 0, callback)
+    }
+
+    /// [`Self::for_each_visible`] with the unpaid chain work of earlier chunks.
+    pub(crate) fn for_each_visible_with_charge(
+        &self,
+        row_ids: &[i64],
+        reader: Reader<'_>,
+        deadline: Deadline,
+        unpaid: &mut usize,
+        callback: impl FnMut(i64, Row) -> bool,
+    ) -> crate::core::Result<()> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::note_read("vs.for_each_visible");
+        let meter = (deadline, unpaid);
         match deadline.is_none() {
-            true => self.each_visible::<false>(row_ids, reader, deadline, callback),
-            false => self.each_visible_timed(row_ids, reader, deadline, callback),
+            true => self.each_visible::<false>(row_ids, reader, meter, callback),
+            false => self.each_visible_timed(row_ids, reader, meter, callback),
         }
     }
 
@@ -4593,7 +4721,7 @@ impl VersionStore {
         &self,
         row_ids: &[i64],
         reader: Reader<'_>,
-        deadline: Deadline,
+        (deadline, unpaid): Meter<'_>,
         mut callback: impl FnMut(i64, Row) -> bool,
     ) -> crate::core::Result<()> {
         if self.closed.load(Ordering::Acquire) || row_ids.is_empty() {
@@ -4610,17 +4738,16 @@ impl VersionStore {
         let versions = self.versions.read();
         let arena_guard = self.arena.read_guard();
         let store = (&*versions, arena_guard.meta(), arena_guard.data());
-        let mut unpaid = 0usize;
         if TIMED {
             for ids in row_ids.chunks(CHARGE_BEAT) {
                 deadline.charge(DeadlineSite::StorageRead, ids.len())?;
-                let each = (&mut callback, (deadline, &mut unpaid));
+                let each = (&mut callback, (deadline, &mut *unpaid));
                 if !each_visible_of::<_, true>(ids, store, &checker, txn_id, each)? {
                     break;
                 }
             }
         } else {
-            let each = (&mut callback, (deadline, &mut unpaid));
+            let each = (&mut callback, (deadline, unpaid));
             each_visible_of::<_, false>(row_ids, store, &checker, txn_id, each)?;
         }
         Ok(())
@@ -4633,10 +4760,10 @@ impl VersionStore {
         &self,
         row_ids: &[i64],
         reader: Reader<'_>,
-        deadline: Deadline,
+        meter: Meter<'_>,
         callback: impl FnMut(i64, Row) -> bool,
     ) -> crate::core::Result<()> {
-        self.each_visible::<true>(row_ids, reader, deadline, callback)
+        self.each_visible::<true>(row_ids, reader, meter, callback)
     }
 
     /// [`Self::get_visible_versions_batch`] charging `deadline` a run of ids
@@ -4650,7 +4777,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<RowVec> {
         let mut rows = RowVec::with_capacity(row_ids.len().min(4096));
-        self.each_visible_timed(row_ids, reader, deadline, |row_id, row| {
+        self.each_visible_timed(row_ids, reader, (deadline, &mut 0), |row_id, row| {
             rows.push((row_id, row));
             true
         })?;
@@ -6698,6 +6825,20 @@ impl VersionStore {
             leaves: versions.leaves(),
             last: (0, false),
             held: versions.len(),
+        })
+    }
+
+    /// The rows of `ids`, read later from the root taken now
+    pub(crate) fn hot_ids(self: &Arc<Self>, ids: crate::core::RowIdVec) -> Option<HotIds> {
+        if self.closed.load(Ordering::Acquire) || self.visibility_checker.is_none() {
+            return None;
+        }
+        Some(HotIds {
+            store: Arc::clone(self),
+            root: self.snapshot_versions(),
+            ids,
+            at: 0,
+            unpaid: 0,
         })
     }
 
@@ -13382,6 +13523,31 @@ mod tests {
         let visible = store.get_visible_version(100, 2.into());
         assert!(visible.is_some());
         assert_eq!(visible.unwrap().txn_id, 1);
+    }
+
+    #[test]
+    fn a_timed_read_of_ids_charges_the_versions_a_chain_passes() {
+        // The head, of transaction 5, is unseen by transaction 3: reaching
+        // the version of transaction 1 passes one version, the last of a beat
+        let checker = Arc::new(TestVisibilityChecker::new());
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "test_table".to_string(),
+            test_schema(),
+            checker,
+        ));
+        store.add_version(100, RowVersion::new(1, Row::from(vec![Value::from(1)])));
+        store.add_version(100, RowVersion::new(5, Row::from(vec![Value::from(5)])));
+        let mut ids = crate::core::RowIdVec::new();
+        ids.push(100);
+        let mut read = store.hot_ids(ids).unwrap();
+        read.unpaid = CHARGE_BEAT - 1;
+        let mut out = RowVec::new();
+        let deadline = Deadline::after_ms(3_600_000);
+        let schema = test_schema();
+        read.fill(3.into(), &schema, &mut out, 1, deadline, |_| Ok(true))
+            .unwrap();
+        assert_eq!(out.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [100]);
+        assert_eq!(read.unpaid, 0);
     }
 
     #[test]

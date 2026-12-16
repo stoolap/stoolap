@@ -1309,6 +1309,7 @@ thread_local! {
     static COUNT_BOUNDS_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WHERE_PUSHDOWNS_CONVERTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOT_INDEX_IDS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HOT_INDEX_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COLD_UPDATE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COLD_DELETE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITE_HOT_ID_GATHERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1396,6 +1397,15 @@ pub fn hot_index_ids_read() -> usize {
 
 pub(crate) fn hot_index_ids_add(n: usize) {
     HOT_INDEX_IDS_READ.with(|c| c.set(c.get() + n));
+}
+
+/// Ids of a hot index read whose rows a scan of it read on this thread
+pub fn hot_index_rows_read() -> usize {
+    HOT_INDEX_ROWS_READ.with(std::cell::Cell::get)
+}
+
+pub(crate) fn hot_index_rows_add(n: usize) {
+    HOT_INDEX_ROWS_READ.with(|c| c.set(c.get() + n));
 }
 
 /// Cold rows an UPDATE's filter walk read on this thread
@@ -4854,6 +4864,21 @@ pub fn after_hot_scan_checked(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn hot_scan_checked() {
     run_hook(&HOT_SCAN_CHECKED_HOOK);
+}
+
+thread_local! {
+    static HOT_IDS_STEPPED_HOOK: HookSlot = RefCell::new(None);
+}
+
+/// Run once on this thread when a scan reading the rows of an index's ids,
+/// or a LIMIT read walking an index's range, has read its first step, with
+/// the store's and the index's locks let go
+pub fn after_hot_ids_step(hook: impl FnOnce() + 'static) {
+    HOT_IDS_STEPPED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn hot_ids_stepped() {
+    run_hook(&HOT_IDS_STEPPED_HOOK);
 }
 
 thread_local! {

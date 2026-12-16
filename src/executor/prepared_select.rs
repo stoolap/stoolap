@@ -5878,6 +5878,10 @@ pub(crate) enum ScanPath {
     /// The rows read judged by the WHERE on the thread pool
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     ParallelFilter,
+    /// The rows an index plan names, each read as the reader asks for it
+    IndexStreamed,
+    /// The rows of an index's range walked in chunks until a LIMIT is read
+    IndexWalked,
 }
 
 impl ScanPath {
@@ -5893,14 +5897,21 @@ impl ScanPath {
             ScanPath::Seq => "seq",
             ScanPath::Index => "index",
             ScanPath::ParallelFilter => "parallel_filter",
+            ScanPath::IndexStreamed => "index_streamed",
+            ScanPath::IndexWalked => "index_walked",
         }
     }
 }
 
 #[cfg(any(test, feature = "test-failpoints"))]
 impl ScanPath {
-    pub(crate) const ALL: [ScanPath; 3] =
-        [ScanPath::Seq, ScanPath::Index, ScanPath::ParallelFilter];
+    pub(crate) const ALL: [ScanPath; 5] = [
+        ScanPath::Seq,
+        ScanPath::Index,
+        ScanPath::ParallelFilter,
+        ScanPath::IndexStreamed,
+        ScanPath::IndexWalked,
+    ];
 }
 
 #[cfg(any(test, feature = "test-failpoints"))]
@@ -12050,12 +12061,18 @@ impl Executor {
         run: &PreparedRunner<'_>,
         (side, where_): (usize, &PreparedWhere),
         (name, alias): (&str, &str),
-        (ctx, conditions, read_whole): (&ExecutionContext, Option<&Expression>, bool),
+        (ctx, conditions, read_whole, first_rows): (
+            &ExecutionContext,
+            Option<&Expression>,
+            bool,
+            bool,
+        ),
         extra: Option<&Expression>,
         limit: Option<usize>,
         offset: usize,
     ) -> Result<(Box<dyn crate::storage::traits::QueryResult>, LayoutToken)> {
         let whole = extra.is_none() && limit.is_none() && offset == 0;
+        let scan_ctx = (ctx, first_rows);
         let mut semantic = None;
         let cached = conditions.is_some_and(|conditions| {
             Self::semantic_source(ctx, name, None, whole && run.failed_slots.is_none(), || {
@@ -12069,7 +12086,7 @@ impl Executor {
                 run,
                 (side, where_),
                 (name, alias),
-                ctx,
+                scan_ctx,
                 extra,
                 limit,
                 offset,
@@ -12088,7 +12105,7 @@ impl Executor {
                 run,
                 (side, where_),
                 (name, alias),
-                ctx,
+                scan_ctx,
                 extra,
                 limit,
                 offset,
@@ -12115,7 +12132,7 @@ impl Executor {
             run,
             (side, where_),
             (name, alias),
-            ctx,
+            scan_ctx,
             extra,
             limit,
             offset,
@@ -12169,7 +12186,7 @@ impl Executor {
         run: &PreparedRunner<'_>,
         (side, where_): (usize, &PreparedWhere),
         (name, alias): (&str, &str),
-        ctx: &ExecutionContext,
+        (ctx, first_rows): (&ExecutionContext, bool),
         extra: Option<&Expression>,
         limit: Option<usize>,
         offset: usize,
@@ -12225,7 +12242,7 @@ impl Executor {
                 &*table,
                 ctx,
                 target,
-                stream,
+                (stream, first_rows),
                 &mut keep,
             )? {
                 Passing::Pruned | Passing::Read => {}
@@ -12630,7 +12647,7 @@ impl<'a> DmlRunner<'a> {
             table,
             ctx,
             None,
-            Take::Kept,
+            (Take::Kept, false),
             &mut each,
         )? {
             Passing::Pruned | Passing::Read => Ok(()),
@@ -14330,7 +14347,8 @@ impl Executor {
                 true
             };
             let read = (prepared.where_, prepared.scan());
-            match runner.passing_rows(read, None, table, ctx, None, Take::Collected, keep)? {
+            let take = (Take::Collected, false);
+            match runner.passing_rows(read, None, table, ctx, None, take, keep)? {
                 Passing::Pruned | Passing::Read => {}
                 Passing::Answers(answers) => rows = answers,
                 Passing::Scan(scan) => rows = runner.drain(scan, None)?,
@@ -14477,7 +14495,7 @@ impl Executor {
         };
         let read = |take, keep: &mut dyn FnMut(i64, u64, Row) -> bool| {
             let read = (prepared.where_, prepared.scan());
-            runner.passing_rows(read, None, table, ctx, None, take, keep)
+            runner.passing_rows(read, None, table, ctx, None, (take, false), keep)
         };
         let run = (runner, prepared);
         self.passed_input(stmt, ctx, run, (hold, hint), read, feed)
@@ -14554,7 +14572,7 @@ impl Executor {
                 &*table,
                 ctx,
                 target,
-                take,
+                (take, runner.first_rows),
                 &mut keep,
             ),
             StatementSource::Rows(_, rows) => runner.rows_passing(
@@ -14622,7 +14640,7 @@ impl Executor {
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
         limit: Option<usize>,
-        (offset, read_whole): (usize, bool),
+        (offset, read_whole, first_rows): (usize, bool, bool),
     ) -> Result<PreparedOutput> {
         let inner_ctx = ctx.with_incremented_query_depth();
         // Without a WHERE or an ORDER BY the first rows are the answer,
@@ -14736,6 +14754,7 @@ impl Executor {
             Some(statement_rows),
             statement_limit,
         );
+        runner.first_rows = first_rows;
         if !prepared.blocks.run_slots.is_empty() {
             runner.fill_run_slots()?;
         }
@@ -15872,6 +15891,9 @@ pub(crate) struct PreparedRunner<'a> {
     /// The WHERE's programs bound to the run, each once a row asks it, by
     /// [`WhereRest`]; boxed, as a larger runner costs a point query its move
     where_bound: OnceCell<Box<[OnceCell<RefCell<Bound>>; 4]>>,
+    /// The statement is a side a join with a limit may stop reading early,
+    /// so a scan it streams may read an index's rows as they are asked for
+    first_rows: bool,
 }
 
 /// A statement program bound to its run's parameters and run slots and to
@@ -16190,6 +16212,7 @@ impl<'a> PreparedRunner<'a> {
             ctx: inner_ctx,
             tables,
             where_bound: OnceCell::new(),
+            first_rows: false,
         }
     }
 
@@ -16882,7 +16905,7 @@ impl<'a> PreparedRunner<'a> {
                     table,
                     ctx,
                     None,
-                    Take::Collected,
+                    (Take::Collected, false),
                     keep,
                 )? {
                     Passing::Pruned | Passing::Read => passing,
@@ -16917,7 +16940,9 @@ impl<'a> PreparedRunner<'a> {
     /// scan's own answers up to it instead. The scan takes the `extra`
     /// conditions too, which `keep` still judges; as `take` asks, a scan
     /// that takes them and the WHERE whole is handed back instead. The scan
-    /// reads as the plan's `chosen` scan, or as the table chooses
+    /// reads as the plan's `chosen` scan, or as the table chooses; one
+    /// handed back to a reader that may stop early, `first_rows`, may read
+    /// an index's rows as they are asked for
     #[allow(clippy::too_many_arguments)]
     fn passing_rows(
         &self,
@@ -16926,7 +16951,7 @@ impl<'a> PreparedRunner<'a> {
         table: &dyn Table,
         ctx: &ExecutionContext,
         target: Option<usize>,
-        take: Take,
+        (take, first_rows): (Take, bool),
         mut keep: impl FnMut(i64, u64, Row) -> bool,
     ) -> Result<Passing> {
         let stream = take != Take::Kept;
@@ -17050,8 +17075,14 @@ impl<'a> PreparedRunner<'a> {
                             }
                             let all: Vec<usize> = (0..table.schema().columns.len()).collect();
                             let deadline = ctx.deadline_of_call();
-                            let scan = table.scan_access(access, &all, needed, filter, deadline)?;
                             let stream = stream && !where_.widen;
+                            let scan = match first_rows && stream {
+                                true => table
+                                    .scan_access_streamed(access, &all, needed, filter, deadline)?,
+                                false => {
+                                    table.scan_access(access, &all, needed, filter, deadline)?
+                                }
+                            };
                             if stream && scanned_whole && extra_whole {
                                 return Ok(Passing::Scan(scan));
                             }

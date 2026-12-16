@@ -23,6 +23,7 @@ mod general_order_limit_test;
 mod index_keys_order_test;
 mod join_top_rows_test;
 mod limit_volatile_once_test;
+mod limited_index_read_test;
 mod non_number_order_test;
 mod offset_before_limit_test;
 mod offset_flow_test;

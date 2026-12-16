@@ -6977,6 +6977,24 @@ impl Table for SegmentedTable {
         self.scan_cold_and_hot(column_indices, needed, where_expr, access, deadline)
     }
 
+    fn scan_access_streamed(
+        &self,
+        access: ScanAccess<'_>,
+        column_indices: &[usize],
+        needed: Option<&[bool]>,
+        where_expr: Option<&dyn Expression>,
+        deadline: Deadline,
+    ) -> Result<Box<dyn Scanner>> {
+        // With volumes the merged read keeps its own path
+        let unsealed = self.unsealed(|hot| {
+            hot.scan_access_streamed(access, column_indices, None, where_expr, deadline)
+        });
+        match unsealed {
+            Some(result) => result,
+            None => self.scan_access(access, column_indices, needed, where_expr, deadline),
+        }
+    }
+
     fn narrows_scans(&self) -> bool {
         self.segment_mgr.has_segments()
     }

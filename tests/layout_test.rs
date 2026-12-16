@@ -28,6 +28,7 @@ const OWN_BINARIES: &[&str] = &[
     "ffi_test.rs",
     "heap_profile_test.rs",
     "layout_test.rs",
+    "limited_index_truncate_rerun_test.rs",
     "metamorphic_test.rs",
     "upsert_commit_rerun_test.rs",
 ];

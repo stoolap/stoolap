@@ -24,7 +24,7 @@ use crate::core::{Result, Row, RowVec, Schema};
 use crate::storage::expression::Expression;
 use crate::storage::mvcc::registry::StatementView;
 use crate::storage::mvcc::table::normalize_row_to_schema;
-use crate::storage::mvcc::version_store::{HotRows, Reader, ScanFilter};
+use crate::storage::mvcc::version_store::{HotIds, HotRows, Reader, ScanFilter};
 use crate::storage::traits::Scanner;
 
 /// MVCC Scanner for iterating over versioned rows
@@ -168,7 +168,7 @@ const MAX_STEP_ROWS: usize = 4096;
 /// further
 pub(crate) struct HotScanner {
     /// The rows taken and the view that reads them, let go on close
-    source: Option<(HotRows, StatementView)>,
+    source: Option<(HotSource, StatementView)>,
     txn_id: i64,
     filter: Option<ScanFilter>,
     deadline: Deadline,
@@ -187,6 +187,13 @@ pub(crate) struct HotScanner {
     error: Option<crate::core::Error>,
 }
 
+/// What a hot scan reads: every row in id order, or the rows of an index
+/// read's ids in their order
+enum HotSource {
+    Rows(HotRows),
+    Ids(HotIds),
+}
+
 impl HotScanner {
     /// A scan of `source` through `view`, its filter read as `schema`, the
     /// schema of the rows taken
@@ -201,6 +208,56 @@ impl HotScanner {
     ) -> Self {
         // A step stops at the end of a leaf, so it may read a leaf more
         let rows = RowVec::with_capacity((MAX_STEP_ROWS + MAX_KEYS).min(source.held()));
+        let source = HotSource::Rows(source);
+        Self::over(
+            source,
+            rows,
+            reader,
+            view,
+            filter,
+            schema,
+            column_indices,
+            deadline,
+        )
+    }
+
+    /// A scan of the rows of `ids`, read as [`Self::new`] reads its rows,
+    /// each normalized to `schema` before `filter` is asked of it
+    pub(crate) fn of_ids(
+        ids: HotIds,
+        reader: Reader<'_>,
+        view: StatementView,
+        filter: &dyn Expression,
+        schema: CompactArc<Schema>,
+        column_indices: &[usize],
+        deadline: Deadline,
+    ) -> Self {
+        let rows = RowVec::with_capacity(FIRST_STEP_ROWS.min(ids.held()));
+        let source = HotSource::Ids(ids);
+        let filter = Some(filter);
+        Self::over(
+            source,
+            rows,
+            reader,
+            view,
+            filter,
+            schema,
+            column_indices,
+            deadline,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn over(
+        source: HotSource,
+        rows: RowVec,
+        reader: Reader<'_>,
+        view: StatementView,
+        filter: Option<&dyn Expression>,
+        schema: CompactArc<Schema>,
+        column_indices: &[usize],
+        deadline: Deadline,
+    ) -> Self {
         Self {
             source: Some((source, view)),
             txn_id: reader.txn_id,
@@ -231,15 +288,29 @@ impl HotScanner {
             view: Some(view),
         };
         let deadline = self.deadline;
-        let more = match &self.filter {
-            None => source.fill(reader, &mut self.rows, self.step, deadline, |_| {
+        let (rows, step) = (&mut self.rows, self.step);
+        let more = match (source, &self.filter) {
+            (HotSource::Rows(source), None) => source.fill(reader, rows, step, deadline, |_| {
                 stepped();
                 Ok(true)
             })?,
-            Some(filter) => source.fill(reader, &mut self.rows, self.step, deadline, |row| {
-                stepped();
-                filter.passes(row)
-            })?,
+            (HotSource::Rows(source), Some(filter)) => {
+                source.fill(reader, rows, step, deadline, |row| {
+                    stepped();
+                    filter.passes(row)
+                })?
+            }
+            (HotSource::Ids(ids), filter) => {
+                let more = ids.fill(reader, &self.schema, rows, step, deadline, |row| {
+                    stepped();
+                    filter
+                        .as_ref()
+                        .map_or(Ok(true), |filter| filter.passes(row))
+                })?;
+                #[cfg(feature = "test-failpoints")]
+                crate::test_failpoints::hot_ids_stepped();
+                more
+            }
         };
         self.finished = !more;
         self.step = (self.step * 2).min(MAX_STEP_ROWS);
@@ -317,7 +388,10 @@ impl Scanner for HotScanner {
 
     fn estimated_count(&self) -> Option<usize> {
         match (&self.filter, &self.source) {
-            (None, Some((source, _))) => Some(source.held()),
+            (None, Some((HotSource::Rows(source), _))) => Some(source.held()),
+            // The rows of the step and the ids left, an upper bound of the
+            // rows; before the first row, the ids read
+            (_, Some((HotSource::Ids(ids), _))) => Some(self.rows.len() + ids.held()),
             _ => None,
         }
     }

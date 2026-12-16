@@ -198,23 +198,22 @@ impl BTreeIndex {
     }
 
     /// Internal method to find row IDs matching an operator
-    fn find_with_op(&self, op: Operator, value: &Value) -> Option<Vec<i64>> {
+    fn find_with_op(&self, op: Operator, value: &Value, results: &mut Vec<i64>) -> bool {
         let sorted_values = self.sorted_values.read();
-        let mut results = Vec::new();
         // The rows of every key from `from` up while `keep` holds for it
         let mut collect = |from: Bound<&Value>, keep: &dyn Fn(&Value) -> bool| {
             sorted_values.walk(from, true, &mut |key, rows| {
                 if !keep(key) {
                     return false;
                 }
-                rows.copy_into(&mut results);
+                rows.copy_into(results);
                 true
             })
         };
         match op {
             Operator::Eq | Operator::In => {
                 if let Some(rows) = sorted_values.get(value) {
-                    rows.copy_into(&mut results);
+                    rows.copy_into(results);
                 }
             }
             // NULL, the first key, is below no value
@@ -228,13 +227,13 @@ impl BTreeIndex {
             Operator::Gte => collect(Bound::Included(value), &|_| true),
             Operator::IsNull => {
                 if let Some(rows) = sorted_values.get(&NULL) {
-                    rows.copy_into(&mut results);
+                    rows.copy_into(results);
                 }
             }
             Operator::IsNotNull => collect(Bound::Excluded(&NULL), &|_| true),
-            _ => return None,
+            _ => return false,
         }
-        Some(results)
+        true
     }
 }
 
@@ -473,9 +472,13 @@ impl Index for BTreeIndex {
         }
 
         let value = &values[0];
-        let row_ids = self.find_with_op(op, value).ok_or_else(|| {
-            Error::internal(format!("btree index does not support operator {:?}", op))
-        })?;
+        let mut row_ids = Vec::new();
+        if !self.find_with_op(op, value, &mut row_ids) {
+            return Err(Error::internal(format!(
+                "btree index does not support operator {:?}",
+                op
+            )));
+        }
 
         Ok(row_ids
             .into_iter()
@@ -484,6 +487,15 @@ impl Index for BTreeIndex {
                 ref_id: row_id,
             })
             .collect())
+    }
+
+    fn get_row_ids_with_operator_into(
+        &self,
+        op: Operator,
+        value: &Value,
+        buffer: &mut Vec<i64>,
+    ) -> bool {
+        !self.closed.load(AtomicOrdering::Acquire) && self.find_with_op(op, value, buffer)
     }
 
     fn get_row_ids_equal_into(&self, values: &[Value], buffer: &mut Vec<i64>) {
