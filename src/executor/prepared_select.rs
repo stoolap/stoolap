@@ -11990,23 +11990,11 @@ impl JoinBlocks {
             let Some(filter) = filter else {
                 continue;
             };
-            // A condition whose subquery reads the other side is the joined row's
-            let mut parts = Vec::new();
-            conjuncts(filter, &mut parts);
-            let mut own = Vec::new();
-            for part in parts {
-                let other = 2 >> i;
-                match mentions_subquery(part)
-                    && sides_read_within(executor, ctx, part, &scope, left_width)? & other != 0
-                {
-                    true => {
-                        crossed = true;
-                        moved.push(part.clone())
-                    }
-                    false => own.push(part.clone()),
-                }
-            }
-            let Some(filter) = conjunction(own) else {
+            let (own, crossing) =
+                crossing_parts(executor, ctx, i, filter, &scope, left_width, true)?;
+            crossed |= !crossing.is_empty();
+            moved.extend(crossing);
+            let Some(filter) = own else {
                 continue;
             };
             let filter = &*written[i].insert(filter);
@@ -13212,14 +13200,74 @@ pub(crate) fn mentions_subquery(expr: &Expression) -> bool {
     }
 }
 
+/// The conditions `filter` of side `side` (0 the left, 1 the right) of the
+/// joined row `scope`, the left side its first `left_width` columns: the
+/// parts the side keeps, and those whose subquery reads the other side,
+/// which the joined row asks. A view a subquery names runs only when `runs`
+fn crossing_parts(
+    executor: &Executor,
+    ctx: &ExecutionContext,
+    side: usize,
+    filter: &Expression,
+    scope: &ScopeTable,
+    left_width: usize,
+    runs: bool,
+) -> Result<(Option<Expression>, Vec<Expression>)> {
+    let mut parts = Vec::new();
+    conjuncts(filter, &mut parts);
+    let (mut kept, mut moved) = (Vec::new(), Vec::new());
+    let other = 2 >> side;
+    for part in parts {
+        match mentions_subquery(part)
+            && sides_read_within(executor, ctx, part, scope, left_width, runs)? & other != 0
+        {
+            true => moved.push(part.clone()),
+            false => kept.push(part.clone()),
+        }
+    }
+    Ok((conjunction(kept), moved))
+}
+
+/// [`crossing_parts`] of a join's WHERE split by `split` over the joined row
+/// of `join`'s `sides`, as EXPLAIN shows it: no view runs. The moved parts
+/// join the third part, the joined row's. None when the sides' columns are
+/// not known or a name does not bind
+pub(crate) fn explain_crossing_parts(
+    executor: &Executor,
+    ctx: &ExecutionContext,
+    join: &JoinTableSource,
+    sides: &JoinSides,
+    split: &[Option<Expression>; 3],
+) -> Option<[Option<Expression>; 3]> {
+    let [left, right] = side_scopes(join, sides).ok()??;
+    let left_width = left.columns.len();
+    let scope = ScopeTable::joined(join, left, right).by_position();
+    let mut own = [None, None];
+    let mut moved = Vec::new();
+    for (i, filter) in split[..2].iter().enumerate() {
+        let Some(filter) = filter else {
+            continue;
+        };
+        let (kept, crossing) =
+            crossing_parts(executor, ctx, i, filter, &scope, left_width, false).ok()?;
+        own[i] = kept;
+        moved.extend(crossing);
+    }
+    let [l, r] = own;
+    let joined = conjunction(split[2].iter().cloned().chain(moved).collect());
+    Some([l, r, joined])
+}
+
 /// The sides of the joined row `scope`, the left one its first `left_width`
-/// columns, that a subquery of `expr` reads: bit 0 the left, bit 1 the right
+/// columns, that a subquery of `expr` reads: bit 0 the left, bit 1 the right.
+/// A view a subquery names runs only when `runs`
 fn sides_read_within(
     executor: &Executor,
     ctx: &ExecutionContext,
     expr: &Expression,
     scope: &ScopeTable,
     left_width: usize,
+    runs: bool,
 ) -> Result<u8> {
     let mut read = 0;
     let mut on = |reach: Reach<'_>| match reach {
@@ -13244,7 +13292,7 @@ fn sides_read_within(
         executor,
         ctx,
         on: &mut on,
-        runs: true,
+        runs,
         visible: Vec::new(),
         ctes: Vec::new(),
     };
