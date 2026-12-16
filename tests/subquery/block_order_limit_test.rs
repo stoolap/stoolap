@@ -942,6 +942,60 @@ fn an_exists_star_of_an_enclosing_table_binds_at_any_depth() {
 }
 
 #[test]
+fn a_join_filter_over_an_exists_star_stays_where_the_star_is_bound() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE l (id INTEGER PRIMARY KEY, a INTEGER)",
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, b INTEGER)",
+        "CREATE TABLE z (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE s (id INTEGER PRIMARY KEY)",
+        "INSERT INTO l VALUES (1, 10), (2, 20), (3, 30)",
+        "INSERT INTO r VALUES (1, 100), (2, 200)",
+        "INSERT INTO z VALUES (1), (2), (3)",
+        "INSERT INTO s VALUES (1)",
+    ];
+    let ids = |db: &Database, sql: &str| -> Result<Vec<i64>, String> {
+        let rows = db.query(sql, ()).map_err(|e| e.to_string())?;
+        rows.map(|row| row.and_then(|row| row.get::<i64>(0)))
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())
+    };
+    let join = "l JOIN r ON l.id = r.id";
+    let three = "l JOIN r ON l.id = r.id JOIN z ON z.id = l.id";
+    for db in both("exists_star_join_side", &setup, &dir) {
+        for tail in ["", " LIMIT 1", " LIMIT (SELECT 1)"] {
+            let exists = |items: &str| format!("EXISTS (SELECT {items} FROM s{tail})");
+            for (from, test, wanted) in [
+                (join, exists("r.*"), vec![1, 2]),
+                (join, exists("l.*"), vec![1, 2]),
+                (join, exists("l.*, r.*"), vec![1, 2]),
+                (join, exists("r.*, s.id"), vec![1, 2]),
+                ("l LEFT JOIN r ON l.id = r.id", exists("r.*"), vec![1, 2, 3]),
+                ("l LEFT JOIN r ON l.id = r.id", exists("l.*"), vec![1, 2, 3]),
+                (three, exists("r.*"), vec![1, 2]),
+                (three, exists("z.*"), vec![1, 2]),
+                (three, exists("l.*, z.*"), vec![1, 2]),
+                (
+                    join,
+                    format!("EXISTS (SELECT 1 FROM s WHERE {})", exists("r.*")),
+                    vec![1, 2],
+                ),
+            ] {
+                let sql = format!("SELECT l.id FROM {from} WHERE {test} ORDER BY l.id");
+                assert_eq!(ids(&db, &sql), Ok(wanted), "{sql}");
+            }
+            let sql = format!("SELECT l.id FROM {join} WHERE {}", exists("q.*"));
+            let found = ids(&db, &sql);
+            assert!(
+                matches!(&found, Err(message) if message.contains("'q'")),
+                "{sql}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_grouped_exists_binds_the_names_of_its_items_nested_blocks() {
     let _guard = serial();
     let dir = tempfile::tempdir().unwrap();

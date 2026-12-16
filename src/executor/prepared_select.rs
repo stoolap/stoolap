@@ -1945,8 +1945,9 @@ enum Reach<'x> {
     Outer(&'x Expression, usize, usize),
     Param(&'x Expression),
     /// An EXISTS's star of a table beyond its statement, which stands as
-    /// NULLs
-    OuterStar,
+    /// NULLs: the depth of the star's scope in the block's chain, 0 for one
+    /// inside the block, and its columns there
+    OuterStar(usize, std::ops::Range<usize>),
 }
 
 /// One statement level of a [`StatementWalk`]: its scope, then those it
@@ -2133,7 +2134,16 @@ impl StatementWalk<'_> {
             false => None,
         };
         if outer_stars.is_some() {
-            (self.on)(Reach::OuterStar)?;
+            for item in &stmt.columns {
+                let Expression::QualifiedStar(star) = item else {
+                    continue;
+                };
+                if qualified_star_columns(star, &own).is_ok() {
+                    continue;
+                }
+                let (at, columns) = qualified_star_at(star, enclosing)?;
+                (self.on)(Reach::OuterStar((at + 1).saturating_sub(inside), columns))?;
+            }
         }
         let stmt = outer_stars.as_ref().unwrap_or(stmt);
         let mut scopes = Vec::with_capacity(enclosing.len() + 1);
@@ -2944,15 +2954,25 @@ fn qualified_star_in(
     star: &QualifiedStarExpression,
     scopes: &[&ScopeTable],
 ) -> Result<std::ops::Range<usize>> {
+    qualified_star_at(star, scopes).map(|(_, columns)| columns)
+}
+
+/// [`qualified_star_in`] with the position in `scopes` of the scope that has
+/// the star's table
+fn qualified_star_at(
+    star: &QualifiedStarExpression,
+    scopes: &[&ScopeTable],
+) -> Result<(usize, std::ops::Range<usize>)> {
     let qualifier = star.qualifier.to_lowercase();
     scopes
         .iter()
-        .find_map(|scope| {
+        .enumerate()
+        .find_map(|(at, scope)| {
             let (_, start) = scope
                 .tables
                 .iter()
                 .find(|(name, _)| name.as_deref() == Some(qualifier.as_str()))?;
-            Some(scope.shown(scope.table(*start).1))
+            Some((at, scope.shown(scope.table(*start).1)))
         })
         .ok_or_else(|| Error::invalid_argument(unknown_qualifier(&star.qualifier)))
 }
@@ -6604,7 +6624,7 @@ impl Builder<'_> {
                     Ok(Some(expr.clone()))
                 }
                 // Its run as written would not find the star's table
-                Reach::OuterStar => {
+                Reach::OuterStar(..) => {
                     reads = true;
                     Ok(None)
                 }
@@ -6689,7 +6709,7 @@ impl Builder<'_> {
                 Err(ungrouped_column(&reference_name(expr)))
             }
             Reach::Outer(expr, ..) => Ok(Some(expr.clone())),
-            Reach::Param(_) | Reach::OuterStar => Ok(None),
+            Reach::Param(_) | Reach::OuterStar(..) => Ok(None),
         };
         let mut walk = StatementWalk {
             executor: self.executor,
@@ -6921,7 +6941,7 @@ impl Builder<'_> {
                     params.push(usize::MAX);
                     Ok(None)
                 }
-                Reach::OuterStar => Ok(None),
+                Reach::OuterStar(..) => Ok(None),
             },
             runs,
             visible: Vec::new(),
@@ -12146,7 +12166,7 @@ impl Executor {
     ) -> Result<CompactArc<Schema>> {
         let mut on = |reach: Reach<'_>| match reach {
             Reach::Outer(..) => Err(Error::internal("a join side naming an enclosing column")),
-            Reach::Param(_) | Reach::OuterStar => Ok(None),
+            Reach::Param(_) | Reach::OuterStar(..) => Ok(None),
         };
         let mut walk = StatementWalk {
             executor: self,
@@ -13065,7 +13085,16 @@ fn sides_read_within(
             }
             Ok(Some(expr.clone()))
         }
-        Reach::Param(_) | Reach::OuterStar => Ok(None),
+        Reach::OuterStar(1, columns) => {
+            if columns.start < left_width {
+                read |= 1;
+            }
+            if columns.end > left_width {
+                read |= 2;
+            }
+            Ok(None)
+        }
+        Reach::Param(_) | Reach::OuterStar(..) => Ok(None),
     };
     let mut walk = StatementWalk {
         executor,
