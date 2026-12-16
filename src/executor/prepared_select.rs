@@ -5686,6 +5686,9 @@ struct StatementBlock {
     form: StatementForm,
     /// Runs as a statement solely to reuse the value of a volatile item
     volatile_key: bool,
+    /// The error binding its clauses raised when prepared, which a run
+    /// that skips them for a zero LIMIT raises in its place
+    unbound: Option<Error>,
     /// Whether it computes a window function
     windowed: bool,
     /// The values each of its rows gives, its stars counted; 0 for an EXISTS
@@ -6880,11 +6883,11 @@ impl Builder<'_> {
         Ok(())
     }
 
-    /// Bind the block `sq` over a join as a block over one table is bound
-    /// when prepared, computing nothing: its clauses over its FROM's scope
-    /// `own` read by position, its grouping and keys checked as `grouping`
-    /// checks them. A window function, a bare name two of its tables have, or
-    /// a grouped block's subquery binds when the block runs
+    /// Bind the block `sq` (a join, or one table as a statement) as a block
+    /// over one table is bound when prepared, computing nothing: its clauses
+    /// over its FROM's scope `own` by position, grouping and keys checked as
+    /// `grouping` checks them, a one-table EXISTS without its SELECT list. A
+    /// window, a bare name two tables have or a grouped subquery binds later
     fn bind_join_block(
         &mut self,
         sq: &SelectStatement,
@@ -6940,7 +6943,7 @@ impl Builder<'_> {
         if !grouped {
             bound.extend(keys.iter().cloned());
         }
-        if !grouped && !windowed {
+        if !grouped && !windowed && !(exists && own.tables.len() < 2) {
             bound.extend(items.iter().map(|item| (*item).clone()));
         }
         for expr in &bound {
@@ -7083,12 +7086,17 @@ impl Builder<'_> {
         }
         self.max_param = self.max_param.max(max_param);
         let joined = own.tables.len() > 1;
-        if joined {
+        // A run skipped for a zero LIMIT raises the error binding now keeps
+        let skips = volatile_key && sq.limit.is_some();
+        let mut unbound = None;
+        if joined || skips {
             let around = std::mem::replace(&mut self.ctes, ctes);
-            let bound =
-                self.bind_join_block(sq, &own, outer, id, &work, matches!(form, Form::Exists(_)));
+            let bound = self.bind_join_block(sq, &own, outer, id, &work, exists);
             self.ctes = around;
-            bound?;
+            match joined {
+                true => bound?,
+                false => unbound = bound.err(),
+            }
         }
         let statement = match dropped {
             // A join's run names its columns, so it binds what it reads
@@ -7140,6 +7148,7 @@ impl Builder<'_> {
             },
             form,
             volatile_key,
+            unbound,
             windowed: windowed_block(sq),
             width,
         };
@@ -20304,6 +20313,9 @@ impl PreparedRunner<'_> {
                 }
             };
             if counts == (Some(0), 0) {
+                if let Some(e) = &block.unbound {
+                    return Err(e.clone());
+                }
                 return Ok(Box::new(super::result::ExecResult::empty()));
             }
         }

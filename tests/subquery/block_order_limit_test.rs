@@ -220,6 +220,109 @@ fn a_volatile_key_statement_skips_only_a_zero_limit_with_no_rows_to_skip() {
 }
 
 #[test]
+fn a_volatile_key_statement_skipped_for_a_zero_limit_raises_its_compile_error() {
+    let _guard = serial();
+    let db = Database::open("memory://volatile_key_statement_compile_error").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE e (id INTEGER PRIMARY KEY)",
+        "INSERT INTO u VALUES (1, 'a'), (2, 'b')",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let unknown = "Function not found: NOSUCHFN";
+    let aggregate = "aggregate function SUM is not allowed";
+    // Each block with `{w}` for a further WHERE condition, `{c}` for its
+    // count, whether an EXISTS keeps the place it is in, and its error
+    let mut blocks = Vec::new();
+    for item in ["RANDOM()", "(SELECT RANDOM())"] {
+        blocks.extend([
+            (format!("SELECT {item} AS r FROM u WHERE TRUE{{w}} ORDER BY nosuchfn(r) {{c}}"), false, unknown),
+            (format!("SELECT {item} AS r FROM u WHERE nosuchfn(u.id) = 1{{w}} ORDER BY r + 0 {{c}}"), true, unknown),
+            (format!("SELECT {item} AS r FROM u WHERE (SELECT nosuchfn(u.id)) = 1{{w}} ORDER BY r + 0 {{c}}"), true, unknown),
+            (format!("SELECT DISTINCT ON (nosuchfn(r)) {item} AS r FROM u WHERE TRUE{{w}} {{c}}"), true, unknown),
+            (format!("SELECT {item} AS r FROM u WHERE TRUE{{w}} ORDER BY SUM(r) {{c}}"), false, aggregate),
+            (format!("SELECT DISTINCT ON (SUM(r)) {item} AS r FROM u WHERE TRUE{{w}} {{c}}"), true, aggregate),
+        ]);
+    }
+    blocks.push((
+        "SELECT RANDOM() + nosuchfn(1) AS r FROM u WHERE TRUE{w} ORDER BY r + 0 {c}".into(),
+        false,
+        unknown,
+    ));
+    let mut asked = 0;
+    for (block, in_exists, message) in &blocks {
+        for count in ["LIMIT 0", "LIMIT $1", "LIMIT 0 + 0", "LIMIT $1 + 0"] {
+            let params = || match count.contains('$') {
+                true => vec![Value::Integer(0)],
+                false => vec![],
+            };
+            let own = block.replace("{w}", "").replace("{c}", count);
+            let correlated = block
+                .replace("{w}", " AND u.id >= t.id")
+                .replace("{c}", count);
+            let mut forms = vec![
+                format!("SELECT ({own})"),
+                format!("SELECT 5 IN ({own})"),
+                format!("SELECT 5 = ANY ({own})"),
+                format!("SELECT ({correlated}) FROM t"),
+            ];
+            if *in_exists {
+                forms.push(format!("SELECT EXISTS ({own})"));
+            }
+            for sql in forms {
+                asked += 1;
+                let got = db
+                    .query(&sql, params())
+                    .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+                    .map(drop)
+                    .map_err(|e| e.to_string());
+                assert!(
+                    got.as_ref().is_err_and(|e| e.contains(message)),
+                    "{sql}: {got:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(asked, 240, "every case asked");
+
+    // A block no outer row calls raises nothing, as its run would not; one
+    // that reads no outer row runs once, also where no row reaches it
+    let empty = "SELECT (SELECT RANDOM() AS r FROM u WHERE nosuchfn(u.id) >= e.id \
+                 ORDER BY r + 0 LIMIT 0) FROM e";
+    assert_eq!(db.query(empty, ()).unwrap().count(), 0);
+    let unreached = "SELECT CASE WHEN FALSE THEN \
+                     (SELECT RANDOM() AS r FROM u ORDER BY nosuchfn(r) LIMIT 0) END";
+    assert!(error(&db, unreached).contains(unknown), "{unreached}");
+    // A value is still not computed
+    for block in [
+        "SELECT RANDOM() AS r FROM u ORDER BY ABS(r, 1, 2) LIMIT 0",
+        "SELECT RANDOM() AS r FROM u WHERE CAST(s AS INTEGER) = 1 ORDER BY r + 0 LIMIT 0",
+    ] {
+        let sql = format!("SELECT ({block}) IS NULL");
+        assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
+    }
+
+    // One plan gives the error for each count its run skips, and its run's
+    // own error for another
+    let sql = "SELECT (SELECT RANDOM() AS r FROM u ORDER BY nosuchfn(r) LIMIT $1)";
+    let stmt = db.prepare(sql).unwrap();
+    for count in [0, 1, 0] {
+        let got = stmt
+            .query([Value::Integer(count)])
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+            .map(drop)
+            .map_err(|e| e.to_string());
+        assert!(
+            got.as_ref().is_err_and(|e| e.contains(unknown)),
+            "{count}: {got:?}"
+        );
+    }
+}
+
+#[test]
 fn keys_that_select_rows_read_the_bound_volatile_alias() {
     let _guard = serial();
     let db = Database::open("memory://volatile_key_selects_rows").unwrap();
