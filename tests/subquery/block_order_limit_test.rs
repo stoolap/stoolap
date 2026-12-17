@@ -2934,3 +2934,95 @@ fn a_row_valued_alias_of_a_volatile_key_exists_keeps_its_width() {
         }
     }
 }
+
+/// A zero for a count that reads `$1`, else no parameter
+fn zero_param(count: &str) -> Vec<Value> {
+    match count.contains('$') {
+        true => vec![Value::Integer(0)],
+        false => vec![],
+    }
+}
+
+#[test]
+fn a_volatile_key_reads_the_item_its_same_named_alias_names() {
+    let _guard = serial();
+    let db = Database::open("memory://volatile_key_same_named_alias").unwrap();
+    db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO u VALUES (1), (2)", ()).unwrap();
+    // A bare name reads the first item so named, one in an expression the last
+    let shapes = [
+        ("RANDOM() < 2 AS r, {q} AS r", "r, {w} = r"),
+        ("RANDOM() < 2 AS r, {q} AS r", "1, {w} = r"),
+        ("RANDOM() < 2 AS r, {q} AS r", "{w} = r, r"),
+        ("{q} AS r, RANDOM() < 2 AS r", "2, NOT r"),
+        ("{q} AS r, RANDOM() < 2 AS r", "NOT r, u.id"),
+    ];
+    let rows = [
+        ("(1, 2)", "(u.id, 2)"),
+        ("(SELECT 1, 2)", "(u.id, 2)"),
+        ("(RANDOM() < 2, 2)", "(TRUE, 2)"),
+        ("(SELECT RANDOM() < 2, 2)", "(TRUE, 2)"),
+    ];
+    for (items, keys) in shapes {
+        for (q, w) in rows {
+            let keys = keys.replace("{w}", w);
+            let apart = keys.contains("u.id");
+            for (count, want) in [
+                ("LIMIT 1", true),
+                ("LIMIT 1 + 0", true),
+                ("OFFSET 1", apart),
+                ("LIMIT 0", false),
+                ("LIMIT 1 - 1", false),
+                ("LIMIT $1", false),
+                ("LIMIT $1 + 0", false),
+            ] {
+                let sql = format!(
+                    "SELECT EXISTS (SELECT DISTINCT ON ({keys}) {} FROM u {count})",
+                    items.replace("{q}", q)
+                );
+                let got = answer(&db, &sql, zero_param(count));
+                assert_eq!(got, Ok(vec![Some(want)]), "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_drawing_row_alias_is_drawn_once_per_row_for_all_its_keys() {
+    let _guard = serial();
+    let db = Database::open("memory://volatile_key_drawing_row").unwrap();
+    db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO u VALUES (1), (2)", ()).unwrap();
+    let _counter = counter();
+    for q in ["(NEXT_COUNT() <= 2, 2)", "(SELECT NEXT_COUNT() <= 2, 2)"] {
+        for keys in [
+            "q = (TRUE, 2), q = (FALSE, 2)",
+            "q = (TRUE, 2), (FALSE, 2) = q",
+            "q IS NOT DISTINCT FROM (TRUE, 2), u.id = 0",
+        ] {
+            for (count, want) in [
+                ("OFFSET 1", 0),
+                ("LIMIT 1", 1),
+                ("LIMIT 1 + 0", 1),
+                ("LIMIT 0", 0),
+                ("LIMIT 1 - 1", 0),
+                ("LIMIT $1", 0),
+                ("LIMIT $1 + 0", 0),
+            ] {
+                let sql = format!(
+                    "SELECT CASE WHEN EXISTS (SELECT DISTINCT ON ({keys}) {q} AS q \
+                     FROM u {count}) THEN 1 ELSE 0 END"
+                );
+                let (rows, calls) = counted(&db, &sql, zero_param(count));
+                assert_eq!(rows.unwrap(), [Some(want)], "{sql}");
+                // OFFSET 1 reads both rows, each drawing once
+                match count {
+                    "OFFSET 1" => assert_eq!(calls, 2, "{sql}"),
+                    _ => assert!(calls <= 2, "{sql}: {calls} calls"),
+                }
+            }
+        }
+    }
+}
