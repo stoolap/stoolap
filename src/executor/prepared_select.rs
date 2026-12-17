@@ -1214,6 +1214,25 @@ fn unaliased(expr: &Expression) -> &Expression {
     }
 }
 
+/// The SELECT item `item` with a value holding a subquery read as NULL,
+/// under its alias
+fn null_block_item(item: &Expression) -> Expression {
+    if !mentions_subquery(unaliased(item)) {
+        return item.clone();
+    }
+    let null = Expression::NullLiteral(NullLiteral {
+        token: super::utils::dummy_token("NULL", TokenType::Keyword),
+    });
+    match item {
+        Expression::Aliased(aliased) => Expression::Aliased(AliasedExpression {
+            token: aliased.token.clone(),
+            expression: Box::new(null),
+            alias: aliased.alias.clone(),
+        }),
+        _ => null,
+    }
+}
+
 impl Executor {
     /// Whether `stmt` belongs to the prepared family, or why not. Decided
     /// from its syntax and the catalog only, before anything is bound
@@ -6481,6 +6500,8 @@ struct Builder<'e> {
     /// Whether a view whose query only its run can name may run here; an
     /// EXPLAIN runs nothing
     runs: bool,
+    /// Whether the blocks prepared now are only tried, and dropped again
+    trying: bool,
 }
 
 /// A value a block reads from a scope beyond its parent: its slot, the
@@ -6885,9 +6906,9 @@ impl Builder<'_> {
 
     /// Bind the block `sq` (a join, or one table as a statement) as a block
     /// over one table is bound when prepared, computing nothing: its clauses
-    /// over its FROM's scope `own` by position, grouping and keys checked as
-    /// `grouping` checks them, a one-table EXISTS without its SELECT list. A
-    /// window, a bare name two tables have or a grouped subquery binds later
+    /// over `own` by position, grouping and keys as `grouping` checks them; a
+    /// one-table EXISTS's items only where read, its ORDER BY unless `dropped`.
+    /// A window, a bare name two tables have or a grouped subquery binds later
     fn bind_join_block(
         &mut self,
         sq: &SelectStatement,
@@ -6895,7 +6916,7 @@ impl Builder<'_> {
         outer: &[&ScopeTable],
         id: u16,
         work: &Rewritten,
-        exists: bool,
+        (exists, dropped): (bool, bool),
     ) -> Result<()> {
         let clauses = sq
             .columns
@@ -6926,25 +6947,62 @@ impl Builder<'_> {
             .filter(|c| !matches!(c, Expression::Star(_) | Expression::QualifiedStar(_)))
             .map(unaliased)
             .collect();
-        let named = |expr: &Expression| with_aliases(expr, &sq.columns, &scope.lower).into_owned();
+        // Over one table a key or WHERE reads a subquery item as NULL, bound once below
+        let single = own.tables.len() < 2;
+        let nulled =
+            (single && items.iter().any(|item| mentions_subquery(item))).then(|| SelectStatement {
+                columns: sq.columns.iter().map(null_block_item).collect(),
+                ..sq.clone()
+            });
+        let keyed = nulled.as_ref().unwrap_or(sq);
+        let named =
+            |expr: &Expression| with_aliases(expr, &keyed.columns, &scope.lower).into_owned();
         let mut bound: Vec<Expression> =
             sq.where_clause.as_deref().map(named).into_iter().collect();
-        // A grouped block's keys read its groups, bound with its items
+        // A grouped block's keys read its groups; one-table EXISTS ORDER BY, no positions
+        let order_key = |key: &Expression| match exists && single {
+            true => named(key),
+            false => bound_key(key, keyed, &scope.lower).into_owned(),
+        };
+        let order_by = match exists && single && dropped {
+            true => &[][..],
+            false => &sq.order_by[..],
+        };
         let keys: Vec<Expression> = match windowed {
             true => Vec::new(),
-            false => sq
-                .order_by
+            false => order_by
                 .iter()
-                .map(|ob| &ob.expression)
-                .chain(&sq.distinct_on)
-                .map(|key| bound_key(key, sq, &scope.lower).into_owned())
+                .map(|ob| order_key(&ob.expression))
+                .chain(
+                    sq.distinct_on
+                        .iter()
+                        .map(|key| bound_key(key, keyed, &scope.lower).into_owned()),
+                )
                 .collect(),
         };
         if !grouped {
             bound.extend(keys.iter().cloned());
         }
-        if !grouped && !windowed && !(exists && own.tables.len() < 2) {
+        if !grouped && !windowed && !(exists && single) {
             bound.extend(items.iter().map(|item| (*item).clone()));
+        } else if !grouped && !windowed && nulled.is_some() {
+            // Those of an EXISTS its WHERE or DISTINCT ON reads
+            let read_alias = |c: &Expression| match c {
+                Expression::Aliased(a) => sq
+                    .where_clause
+                    .as_deref()
+                    .filter(|w| names_any(w, &|name| name == a.alias.value_lower.as_str()))
+                    .map(|_| a.alias.value_lower.clone()),
+                _ => None,
+            };
+            let read: SmallVec<[SmartString; 2]> =
+                sq.columns.iter().filter_map(read_alias).collect();
+            for at in distinct_items(sq, &scope.lower, &read) {
+                let item = unaliased(&sq.columns[at]);
+                if mentions_subquery(item) {
+                    bound.push(item.clone());
+                }
+            }
         }
         for expr in &bound {
             let expr = self.trial_rewrite(&chain, id, expr, &work.outer)?;
@@ -7009,6 +7067,8 @@ impl Builder<'_> {
         let id = u16::try_from(self.subqueries.len())
             .map_err(|_| Error::internal("too many prepared subqueries"))?;
         self.subqueries.push(None);
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::block_bound();
         let unnamed = ScopeTable::unnamed();
         let mut scopes = Vec::with_capacity(outer.len() + 1);
         scopes.push(&unnamed);
@@ -7087,11 +7147,15 @@ impl Builder<'_> {
         self.max_param = self.max_param.max(max_param);
         let joined = own.tables.len() > 1;
         // A run skipped for a zero LIMIT raises the error binding now keeps
-        let skips = volatile_key && sq.limit.is_some();
+        let skips = volatile_key
+            && !self.trying
+            && sq.limit.is_some()
+            && super::row_count::static_row_counts(sq)
+                .is_none_or(|counts| (counts.limit, counts.offset) == (Some(0), 0));
         let mut unbound = None;
         if joined || skips {
             let around = std::mem::replace(&mut self.ctes, ctes);
-            let bound = self.bind_join_block(sq, &own, outer, id, &work, exists);
+            let bound = self.bind_join_block(sq, &own, outer, id, &work, (exists, dropped));
             self.ctes = around;
             match joined {
                 true => bound?,
@@ -7374,7 +7438,9 @@ impl Builder<'_> {
             outer: outer.clone(),
             ..Rewritten::default()
         };
+        let trying = std::mem::replace(&mut self.trying, true);
         let rewritten = self.rewrite(chain, Some(id), expr, &mut trial);
+        self.trying = trying;
         self.next_slot = next_slot;
         self.subqueries.truncate(blocks);
         rewritten
@@ -7794,6 +7860,8 @@ impl Builder<'_> {
         let id = u16::try_from(self.subqueries.len())
             .map_err(|_| Error::internal("too many prepared subqueries"))?;
         self.subqueries.push(None);
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::block_bound();
 
         let mut scopes: Vec<&ScopeTable> = Vec::with_capacity(outer.len() + 1);
         scopes.push(&scope);
@@ -9707,6 +9775,7 @@ impl PreparedSelect {
             projected_reads: SmallVec::new(),
             ctes: Vec::new(),
             runs,
+            trying: false,
         };
         let mut work = Rewritten::default();
         let mut run_slots = Vec::new();
@@ -10349,6 +10418,7 @@ impl PreparedGrouped {
             projected_reads: SmallVec::new(),
             ctes: Vec::new(),
             runs: true,
+            trying: false,
         };
         let mut run_slots = Vec::new();
         fn rewrite(
@@ -11384,6 +11454,7 @@ impl PreparedDml {
             projected_reads: SmallVec::new(),
             ctes: Vec::new(),
             runs,
+            trying: false,
         };
         let mut work = Rewritten::default();
         // A value that reads no row is computed once per run, as a run slot
@@ -11962,6 +12033,7 @@ impl JoinBlocks {
             projected_reads: SmallVec::new(),
             ctes: Vec::new(),
             runs: true,
+            trying: false,
         };
         // A side read as rows from a source the blocks read, as a block's
         // FROM, or streamed; one they cannot read keeps its own conditions

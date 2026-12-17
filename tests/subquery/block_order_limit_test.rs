@@ -323,6 +323,118 @@ fn a_volatile_key_statement_skipped_for_a_zero_limit_raises_its_compile_error() 
 }
 
 #[test]
+fn a_volatile_key_exists_checks_no_item_its_where_and_distinct_on_do_not_read() {
+    let _guard = serial();
+    let db = Database::open("memory://volatile_key_exists_unused_item").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO u VALUES (1), (2)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let exists = |keys: &str, count: &str| {
+        format!("SELECT EXISTS (SELECT RANDOM() AS r, nosuchfn(id) AS q FROM u {keys} {count})")
+    };
+    for keys in ["ORDER BY r + 0, 2", "ORDER BY 2, r + 0"] {
+        for (count, params) in [
+            ("LIMIT $1", vec![Value::Integer(0)]),
+            ("LIMIT $1", vec![Value::Integer(1)]),
+            ("LIMIT 0", vec![]),
+            ("LIMIT 0 + 0", vec![]),
+        ] {
+            let found = params.first() == Some(&Value::Integer(1));
+            let sql = exists(keys, count);
+            assert_eq!(answer(&db, &sql, params), Ok(vec![Some(found)]), "{sql}");
+        }
+    }
+    let unknown = "Function not found: NOSUCHFN";
+    for keys in [
+        "ORDER BY r + 0, q",
+        "DISTINCT ON (r + 0, 2)",
+        "DISTINCT ON (r + 0, q)",
+        "WHERE q = 1 ORDER BY r + 0",
+    ] {
+        let sql = match keys.strip_prefix("DISTINCT ON ") {
+            Some(on) => format!(
+                "SELECT EXISTS (SELECT DISTINCT ON {on} RANDOM() AS r, nosuchfn(id) AS q \
+                 FROM u LIMIT 0)"
+            ),
+            None => exists(keys, "LIMIT 0"),
+        };
+        assert!(error(&db, &sql).contains(unknown), "{sql}");
+    }
+    let sql = "SELECT EXISTS (SELECT RANDOM() AS r, nosuchcol FROM u ORDER BY r + 0 LIMIT 0)";
+    assert!(error(&db, sql).contains("nosuchcol"), "{sql}");
+    // An item holding a subquery is checked where a key reads it
+    let nested = "(SELECT nosuchfn(1))";
+    for sql in [
+        format!("SELECT (SELECT {nested} AS r FROM u ORDER BY r + 0 LIMIT 0)"),
+        format!("SELECT EXISTS (SELECT DISTINCT ON (r + 0) {nested} AS r FROM u LIMIT 0)"),
+    ] {
+        assert!(error(&db, &sql).contains(unknown), "{sql}");
+    }
+}
+
+#[test]
+fn a_volatile_key_statement_binds_each_nested_block_once() {
+    use stoolap::test_failpoints::blocks_bound;
+    let _guard = serial();
+    let db = Database::open("memory://volatile_key_nested_bound").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO u VALUES (1), (2)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    // `{i}` is the block one level in, `{c}` its count
+    let levels = [
+        "(SELECT {i} AS r FROM u ORDER BY r + 0 {c})",
+        "(SELECT {i} AS r FROM u ORDER BY r + 0, r + 1 {c})",
+        "(SELECT DISTINCT ON (r + 0) {i} AS r FROM u {c})",
+    ];
+    let tops = [
+        "SELECT {i} IS NULL",
+        "SELECT EXISTS (SELECT {i} AS r FROM u WHERE r + 0 IS NULL ORDER BY r + 0 {c})",
+        "SELECT EXISTS (SELECT DISTINCT ON (r + 0) {i} AS r FROM u {c})",
+    ];
+    let bound = |level: &str, top: &str, depth: usize, count: &str| {
+        let mut block = "RANDOM()".to_string();
+        for _ in 0..depth {
+            block = level.replace("{i}", &block).replace("{c}", count);
+        }
+        let sql = top.replace("{i}", &block).replace("{c}", count);
+        let params = match count.contains('$') {
+            true => vec![Value::Integer(0)],
+            false => vec![],
+        };
+        let before = blocks_bound();
+        answer(&db, &sql, params).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        blocks_bound() - before
+    };
+    for level in levels {
+        for top in tops {
+            for count in ["LIMIT $1", "LIMIT 0", "LIMIT 0 + 0", "LIMIT 1 + 0"] {
+                let (four, eight) = (bound(level, top, 4, count), bound(level, top, 8, count));
+                assert!(
+                    eight <= 5 * four,
+                    "{level} in {top} with {count}: {four} blocks bound 4 deep, {eight} 8 deep"
+                );
+            }
+        }
+    }
+    // A block an EXISTS key its run drops reads binds once
+    for count in ["LIMIT $1", "LIMIT 0", "LIMIT 0 + 0"] {
+        for top in [
+            "SELECT EXISTS (SELECT RANDOM() AS r FROM u ORDER BY r + {k} {c})",
+            "SELECT EXISTS (SELECT RANDOM() AS r, {k} AS s FROM u ORDER BY r + 0, s + 0 {c})",
+        ] {
+            let keyed = |key: &str| bound("", &top.replace("{k}", key), 0, count);
+            assert_eq!(keyed("(SELECT 1)"), keyed("id") + 1, "{top} {count}");
+        }
+    }
+}
+
+#[test]
 fn keys_that_select_rows_read_the_bound_volatile_alias() {
     let _guard = serial();
     let db = Database::open("memory://volatile_key_selects_rows").unwrap();
