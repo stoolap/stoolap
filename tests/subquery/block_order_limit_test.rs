@@ -2827,3 +2827,110 @@ fn a_limit_of_zero_computes_nothing_of_the_where() {
         }
     }
 }
+
+#[test]
+fn a_row_valued_alias_of_a_volatile_key_exists_keeps_its_width() {
+    use stoolap::test_failpoints::blocks_bound;
+    let _guard = serial();
+    let db = Database::open("memory://volatile_key_row_alias").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO u VALUES (1, 'a')",
+        "CREATE TABLE p (a INTEGER, b INTEGER)",
+        "INSERT INTO p VALUES (1, 2)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let counts = [
+        ("LIMIT 1", true),
+        ("LIMIT 1 + 0", true),
+        ("OFFSET 1", false),
+        ("LIMIT 0", false),
+        ("LIMIT $1", false),
+        ("LIMIT 1 - 1", false),
+    ];
+    let params = |count: &str| match count.contains('$') {
+        true => vec![Value::Integer(0)],
+        false => vec![],
+    };
+    let shapes = [
+        "SELECT EXISTS (SELECT RANDOM() AS r, {q} AS q FROM u WHERE {test} ORDER BY r + 0 {c})",
+        "SELECT EXISTS (SELECT DISTINCT ON (r + 0, {test}) RANDOM() AS r, {q} AS q FROM u {c})",
+    ];
+    let items = [
+        "(SELECT 1, 2)",
+        "(SELECT * FROM p)",
+        "(SELECT * FROM p WHERE RANDOM() < 2)",
+        "(1, (SELECT 2))",
+    ];
+    for shape in shapes {
+        for item in items {
+            for (count, rows) in counts {
+                let sql = shape
+                    .replace("{q}", item)
+                    .replace("{test}", "(u.id, 2) = q")
+                    .replace("{c}", count);
+                assert_eq!(
+                    answer(&db, &sql, params(count)),
+                    Ok(vec![Some(rows)]),
+                    "{sql}"
+                );
+            }
+        }
+        // A block of the wrong width, or one that fails, is the error at any count
+        for (item, test, want) in [
+            (
+                "(SELECT 1, 2)",
+                "(u.id, 2, 3) = q",
+                "selects 2 values where its place takes 3",
+            ),
+            (
+                "(SELECT 1, 2)",
+                "u.id = q",
+                "selects 2 values where its place takes 1",
+            ),
+            (
+                "(SELECT * FROM p)",
+                "u.id = q",
+                "selects 2 values where its place takes 1",
+            ),
+            (
+                "(SELECT nosuchfn(1), 2)",
+                "(u.id, 2) = q",
+                "Function not found: NOSUCHFN",
+            ),
+        ] {
+            for (count, _) in counts {
+                let sql = shape
+                    .replace("{q}", item)
+                    .replace("{test}", test)
+                    .replace("{c}", count);
+                let got = answer(&db, &sql, params(count)).expect_err(&sql);
+                assert!(got.contains(want), "{sql}: {got}");
+            }
+        }
+    }
+    // A WHERE reading each level's row-valued alias twice binds its blocks linearly in the depth
+    for item in ["(SELECT {i}, 2)", "({i}, 2)"] {
+        let level = "EXISTS (SELECT RANDOM() AS r, {q} AS q FROM u \
+                     WHERE q = (TRUE, 2) OR q = (FALSE, 2) ORDER BY r + 0 {c})"
+            .replace("{q}", item);
+        for count in ["LIMIT 0", "LIMIT $1", "LIMIT 1 + 0"] {
+            let bound = |depth: usize| {
+                let mut block = "TRUE".to_string();
+                for _ in 0..depth {
+                    block = level.replace("{i}", &block).replace("{c}", count);
+                }
+                let sql = format!("SELECT {block}");
+                let before = blocks_bound();
+                answer(&db, &sql, params(count)).unwrap_or_else(|e| panic!("{sql}: {e}"));
+                blocks_bound() - before
+            };
+            let (three, six) = (bound(3), bound(6));
+            assert!(
+                six <= 3 * three,
+                "{item} {count}: {three} blocks bound 3 deep, {six} 6 deep"
+            );
+        }
+    }
+}

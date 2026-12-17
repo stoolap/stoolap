@@ -1214,23 +1214,82 @@ fn unaliased(expr: &Expression) -> &Expression {
     }
 }
 
-/// The SELECT item `item` with a value holding a subquery read as NULL,
-/// under its alias
-fn null_block_item(item: &Expression) -> Expression {
-    if !mentions_subquery(unaliased(item)) {
-        return item.clone();
-    }
-    let null = Expression::NullLiteral(NullLiteral {
+fn null_literal() -> Expression {
+    Expression::NullLiteral(NullLiteral {
         token: super::utils::dummy_token("NULL", TokenType::Keyword),
-    });
-    match item {
-        Expression::Aliased(aliased) => Expression::Aliased(AliasedExpression {
-            token: aliased.token.clone(),
-            expression: Box::new(null),
-            alias: aliased.alias.clone(),
-        }),
-        _ => null,
+    })
+}
+
+/// A block without FROM selecting `width` NULLs
+fn null_block(token: &Token, width: usize) -> SelectStatement {
+    SelectStatement {
+        token: token.clone(),
+        param_count: 0,
+        distinct: false,
+        distinct_on: Vec::new(),
+        columns: (0..width.max(1)).map(|_| null_literal()).collect(),
+        with: None,
+        table_expr: None,
+        where_clause: None,
+        group_by: GroupByClause::default(),
+        having: None,
+        window_defs: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        set_operations: Vec::new(),
+        prepared: None,
     }
+}
+
+/// `expr` with each subquery an EXISTS read as NULL and any other a block of
+/// as many NULLs as `width` says it selects, so a row or a member test of it
+/// keeps its width
+fn null_blocks(
+    expr: &Expression,
+    width: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
+) -> Result<Expression> {
+    match expr {
+        _ if !mentions_subquery(expr) => Ok(expr.clone()),
+        Expression::Exists(_) => Ok(null_literal()),
+        Expression::ScalarSubquery(block) => Ok(Expression::ScalarSubquery(ScalarSubquery {
+            token: block.token.clone(),
+            subquery: Box::new(null_block(&block.token, width(&block.subquery)?)),
+        })),
+        Expression::AllAny(all_any) => Ok(Expression::AllAny(AllAnyExpression {
+            token: all_any.token.clone(),
+            left: Box::new(null_blocks(&all_any.left, width)?),
+            operator: all_any.operator.clone(),
+            all_any_type: all_any.all_any_type,
+            subquery: Box::new(null_block(&all_any.token, width(&all_any.subquery)?)),
+        })),
+        other => rebuild(other, &mut |child| null_blocks(child, width)),
+    }
+}
+
+/// The SELECT item `item` bound whole: a row, or a block `selects` says
+/// selects more than one value, compared with as many NULLs
+fn read_whole(
+    item: &Expression,
+    selects: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
+) -> Result<Expression> {
+    let values = match item {
+        Expression::ScalarSubquery(block) => selects(&block.subquery)?,
+        other => width(other),
+    };
+    if values < 2 {
+        return Ok(item.clone());
+    }
+    Ok(Expression::Infix(InfixExpression {
+        token: super::utils::dummy_token("=", TokenType::Operator),
+        left: Box::new(Expression::ExpressionList(Box::new(ExpressionList {
+            token: super::utils::dummy_token("(", TokenType::Punctuator),
+            expressions: (0..values).map(|_| null_literal()).collect(),
+        }))),
+        operator: SmartString::from("="),
+        op_type: InfixOperator::Equal,
+        right: Box::new(item.clone()),
+    }))
 }
 
 impl Executor {
@@ -3664,13 +3723,14 @@ fn written_slot(slot: usize, expr: &Expression) -> Expression {
 /// The EXISTS block `stmt`, run as a statement, asked only whether it has
 /// a row: one value per row it returns in place of its SELECT items, each
 /// alias or position that read an item reading its expression, no ORDER
-/// BY; a DISTINCT ON key over an item that draws keeps that item in its
-/// place instead. What it drops is still bound, as the general path binds it
+/// BY; a DISTINCT ON key over an item that draws, not a row, keeps that
+/// item in its place. What it drops is still bound, as the general path does
 fn existence(
     executor: &Executor,
     stmt: SelectStatement,
     from_names: &[String],
     nested_aliases: &[SmartString],
+    selects: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
 ) -> Result<SelectStatement> {
     let grouped = !stmt.group_by.columns.is_empty()
         || stmt.having.is_some()
@@ -3727,18 +3787,54 @@ fn existence(
         })
     };
     if keeps_items {
+        // A row leaves the list for the keys reading it
+        let nested = Executor::build_alias_map_excluding(&stmt.columns, Some(from_names));
+        let nested: SmallVec<[&Expression; 2]> = (nested_aliases.iter())
+            .filter_map(|name| nested.get(name.as_str()).copied())
+            .collect();
+        let mut rows: SmallVec<[usize; 2]> = SmallVec::new();
+        for &at in &read {
+            let item = unaliased(&stmt.columns[at]);
+            let values = match item {
+                Expression::ScalarSubquery(block) => selects(&block.subquery)?,
+                other => width(other),
+            };
+            if values > 1 && !nested.iter().any(|read| std::ptr::eq(*read, item)) {
+                rows.push(at);
+            }
+        }
+        let written: Vec<Expression> = rows.iter().map(|&at| stmt.columns[at].clone()).collect();
+        let distinct_on = match rows.is_empty() {
+            true => stmt.distinct_on.clone(),
+            false => (stmt.distinct_on.iter())
+                .map(|key| {
+                    let bound = bound_key(key, &stmt, from_names);
+                    let item = rows
+                        .iter()
+                        .map(|&at| unaliased(&stmt.columns[at]))
+                        .find(|item| std::ptr::eq(*item, &*bound));
+                    match item {
+                        Some(item) => item.clone(),
+                        None => with_aliases(key, &written, from_names).into_owned(),
+                    }
+                })
+                .collect(),
+        };
         let columns = stmt
             .columns
             .iter()
             .enumerate()
-            .map(|(at, item)| match read.contains(&at) {
-                true => item.clone(),
-                false => one(),
-            })
+            .map(
+                |(at, item)| match read.contains(&at) && !rows.contains(&at) {
+                    true => item.clone(),
+                    false => one(),
+                },
+            )
             .collect();
         return Ok(SelectStatement {
             columns,
             where_clause,
+            distinct_on,
             order_by: Vec::new(),
             ..stmt
         });
@@ -6904,6 +7000,29 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// The values the block `sq`, nested in a clause over `scopes`, selects:
+    /// a star counts its source's columns
+    fn block_selects(&self, sq: &SelectStatement, scopes: &[&ScopeTable]) -> Result<usize> {
+        let star = |c: &Expression| matches!(c, Expression::Star(_) | Expression::QualifiedStar(_));
+        if !sq.columns.iter().any(star) {
+            return Ok(sq.columns.len());
+        }
+        let mut on = |reach: Reach<'_>| match reach {
+            Reach::Outer(expr, ..) => Ok(Some(expr.clone())),
+            _ => Ok(None),
+        };
+        let mut walk = StatementWalk {
+            executor: self.executor,
+            ctx: self.ctx,
+            on: &mut on,
+            runs: self.runs,
+            visible: Vec::new(),
+            ctes: self.ctes.clone(),
+        };
+        let (_, names, _) = walk.statement(sq, scopes, 0, Check::Off)?;
+        Ok(names.len())
+    }
+
     /// Bind the block `sq` (a join, or one table as a statement) as a block
     /// over one table is bound when prepared, computing nothing: its clauses
     /// over `own` by position, grouping and keys as `grouping` checks them; a
@@ -6947,30 +7066,24 @@ impl Builder<'_> {
             .filter(|c| !matches!(c, Expression::Star(_) | Expression::QualifiedStar(_)))
             .map(unaliased)
             .collect();
-        // Over one table a key or WHERE reads a subquery item as NULL, bound once below
+        // Over one table a key or WHERE reads a subquery item's blocks as NULLs, bound once below
         let single = own.tables.len() < 2;
+        let named_scopes: Vec<&ScopeTable> =
+            std::iter::once(own).chain(outer.iter().copied()).collect();
+        let mut selects = |block: &SelectStatement| self.block_selects(block, &named_scopes);
         // Only what bound_key reads: the items, and whether the source is one table
-        let nulled =
-            (single && items.iter().any(|item| mentions_subquery(item))).then(|| SelectStatement {
-                token: sq.token.clone(),
-                param_count: 0,
-                distinct: false,
-                distinct_on: Vec::new(),
-                columns: sq.columns.iter().map(null_block_item).collect(),
-                with: None,
+        let nulled = match single && items.iter().any(|item| mentions_subquery(item)) {
+            true => Some(SelectStatement {
+                columns: (sq.columns.iter())
+                    .map(|item| null_blocks(item, &mut selects))
+                    .collect::<Result<_>>()?,
                 table_expr: (sq.table_expr.as_deref())
                     .filter(|from| matches!(from, Expression::TableSource(_)))
                     .map(|from| Box::new(from.clone())),
-                where_clause: None,
-                group_by: GroupByClause::default(),
-                having: None,
-                window_defs: Vec::new(),
-                order_by: Vec::new(),
-                limit: None,
-                offset: None,
-                set_operations: Vec::new(),
-                prepared: None,
-            });
+                ..null_block(&sq.token, 0)
+            }),
+            false => None,
+        };
         let keyed = nulled.as_ref().unwrap_or(sq);
         let named =
             |expr: &Expression| with_aliases(expr, &keyed.columns, &scope.lower).into_owned();
@@ -7017,7 +7130,7 @@ impl Builder<'_> {
             for at in distinct_items(sq, &scope.lower, &read) {
                 let item = unaliased(&sq.columns[at]);
                 if mentions_subquery(item) {
-                    bound.push(item.clone());
+                    bound.push(read_whole(item, &mut selects)?);
                 }
             }
         }
@@ -7188,7 +7301,16 @@ impl Builder<'_> {
             true => {
                 self.bind_dropped_order(sq, &own, outer, id, &work)?;
                 self.check_dropped_items(sq, &own, outer)?;
-                existence(executor, statement, &own.lower, &nested_aliases)?
+                let scopes: Vec<&ScopeTable> =
+                    std::iter::once(&own).chain(outer.iter().copied()).collect();
+                let mut selects = |block: &SelectStatement| self.block_selects(block, &scopes);
+                existence(
+                    executor,
+                    statement,
+                    &own.lower,
+                    &nested_aliases,
+                    &mut selects,
+                )?
             }
             false => statement,
         };
