@@ -855,6 +855,37 @@ pub(super) struct FunctionRows {
     deadline: Deadline,
     unpaid: usize,
     error: Option<Error>,
+    /// The rows read, by which a sort's ties keep their order
+    read: i64,
+}
+
+impl crate::storage::traits::Scanner for FunctionRows {
+    fn next(&mut self) -> bool {
+        let made = QueryResult::next(self);
+        self.read += i64::from(made);
+        made
+    }
+
+    fn row(&self) -> &Row {
+        &self.row
+    }
+
+    fn take_row(&mut self) -> Row {
+        std::mem::take(&mut self.row)
+    }
+
+    fn current_row_id(&self) -> i64 {
+        self.read
+    }
+
+    fn err(&self) -> Option<&Error> {
+        self.error.as_ref()
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.made = None;
+        Ok(())
+    }
 }
 
 impl FunctionRows {
@@ -870,6 +901,7 @@ impl FunctionRows {
             deadline,
             unpaid: 0,
             error: None,
+            read: 0,
         }
     }
 }
@@ -879,6 +911,7 @@ impl QueryResult for FunctionRows {
         &self.columns
     }
 
+    #[inline]
     fn next(&mut self) -> bool {
         let Some(made) = self.made.as_mut() else {
             return false;

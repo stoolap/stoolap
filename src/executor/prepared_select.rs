@@ -6949,10 +6949,27 @@ impl Builder<'_> {
             .collect();
         // Over one table a key or WHERE reads a subquery item as NULL, bound once below
         let single = own.tables.len() < 2;
+        // Only what bound_key reads: the items, and whether the source is one table
         let nulled =
             (single && items.iter().any(|item| mentions_subquery(item))).then(|| SelectStatement {
+                token: sq.token.clone(),
+                param_count: 0,
+                distinct: false,
+                distinct_on: Vec::new(),
                 columns: sq.columns.iter().map(null_block_item).collect(),
-                ..sq.clone()
+                with: None,
+                table_expr: (sq.table_expr.as_deref())
+                    .filter(|from| matches!(from, Expression::TableSource(_)))
+                    .map(|from| Box::new(from.clone())),
+                where_clause: None,
+                group_by: GroupByClause::default(),
+                having: None,
+                window_defs: Vec::new(),
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                set_operations: Vec::new(),
+                prepared: None,
             });
         let keyed = nulled.as_ref().unwrap_or(sq);
         let named =
@@ -16358,9 +16375,9 @@ impl MadeScanner {
         if at >= rows.len()
             && let Some(stream) = rest
         {
-            if stream.next() {
+            if QueryResult::next(stream) {
                 let id = rows.len() as i64;
-                Arc::make_mut(rows).push((id, stream.take_row()));
+                Arc::make_mut(rows).push((id, QueryResult::take_row(stream)));
             } else {
                 *error = stream.last_error();
                 *rest = None;
@@ -16829,7 +16846,7 @@ impl<'a> PreparedRunner<'a> {
             let _ = input.made.set((first, Arc::clone(&made)));
             return Ok(Box::new(MadeScanner::new(&made)));
         }
-        Ok(Box::new(SourceScanner::new(Box::new(rows))))
+        Ok(Box::new(rows))
     }
 
     /// The rows of block `index`'s source, read on the first call that needs them
@@ -19171,13 +19188,9 @@ impl PreparedRunner<'_> {
                     .then(tie.cmp(&worst.tie))
                     .is_lt()
             {
-                let row = row.clone();
-                *worst = HeldRow {
-                    keys,
-                    tie,
-                    row,
-                    order,
-                };
+                worst.keys = keys;
+                worst.tie = tie;
+                worst.row.copy_from(row);
             }
         }
         if let Some(err) = scanner.err() {

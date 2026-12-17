@@ -2206,6 +2206,81 @@ fn a_table_function_call_whose_range_changes_an_argument_type_makes_its_own_rows
     }
 }
 
+/// The integers 1 to 50 in `value`, then an error
+struct FailingRows(i64);
+
+impl stoolap::functions::tvf::TvfRows for FailingRows {
+    fn next_into(&mut self, row: &mut stoolap::core::Row) -> stoolap::core::Result<bool> {
+        self.0 += 1;
+        if self.0 > 50 {
+            return Err(stoolap::core::Error::invalid_argument("row 51 fails"));
+        }
+        *row = stoolap::core::Row::from_values(vec![Value::Integer(self.0)]);
+        Ok(true)
+    }
+}
+
+impl stoolap::functions::tvf::TableValuedFunction for FailingRows {
+    fn name(&self) -> &str {
+        "FAILING_ROWS"
+    }
+
+    fn column_names(&self) -> Vec<String> {
+        vec!["value".into()]
+    }
+
+    fn generate(
+        &self,
+        _args: &[stoolap::core::Value],
+        _limit: Option<usize>,
+    ) -> stoolap::core::Result<Box<dyn stoolap::functions::tvf::TvfRows>> {
+        Ok(Box::new(FailingRows(0)))
+    }
+}
+
+#[test]
+fn a_table_function_block_of_its_own_rows_keeps_their_order_and_errors() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::test_failpoints::{keep_deadlines, pass_deadline_at_here};
+
+    let _guard = serial();
+    stoolap::functions::global_registry()
+        .register_tvf(
+            "FAILING_ROWS",
+            std::sync::Arc::new(|| Box::new(FailingRows(0))),
+        )
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2), (3), (4), (5)",
+    ];
+    for db in both("function_own_rows", &setup, &dir) {
+        // A tie goes to the series' first: the third multiple of 3 down from each bound
+        let sql = "SELECT (SELECT value FROM generate_series(100, 1, -1) s \
+                   WHERE s.value < t.id * 20 ORDER BY s.value % 3 LIMIT 1 OFFSET 2) \
+                   FROM t ORDER BY id";
+        let want = [12, 33, 51, 72, 93].map(Some);
+        assert_eq!(column(&db, sql, 0, ()), want, "{sql}");
+        // An error or a deadline in mid-stream reaches the caller
+        let sql = "SELECT t.id, (SELECT value FROM FAILING_ROWS() s \
+                   ORDER BY s.value DESC LIMIT 1) FROM t ORDER BY id";
+        assert!(error(&db, sql).contains("row 51 fails"), "{sql}");
+        let sql = "SELECT t.id, (SELECT value FROM generate_series(1, 1000000) s \
+                   ORDER BY s.value DESC LIMIT 1) FROM t ORDER BY id";
+        pass_deadline_at_here(DeadlineSite::Tvf);
+        let stopped = db.query_with_timeout(sql, (), 3_600_000).and_then(|rows| {
+            rows.map(|row| row.map(|_| ()))
+                .collect::<Result<Vec<_>, _>>()
+        });
+        keep_deadlines();
+        assert!(
+            matches!(stopped, Err(stoolap::Error::QueryCancelled)),
+            "{sql}: {stopped:?}"
+        );
+    }
+}
+
 #[test]
 fn a_failed_slot_raises_its_error_before_a_table_function_cut() {
     use stoolap::test_failpoints::tvf_rows;

@@ -312,6 +312,15 @@ impl Steps {
                 *next = current.checked_add(*step);
                 Some(Value::Integer(current))
             }
+            _ => self.next_other(),
+        }
+    }
+
+    /// The next FLOAT or TIMESTAMP value, kept out of the INTEGER path
+    #[inline(never)]
+    fn next_other(&mut self) -> Option<Value> {
+        match self {
+            Steps::Integer { .. } => None,
             Steps::Float {
                 start,
                 stop,
