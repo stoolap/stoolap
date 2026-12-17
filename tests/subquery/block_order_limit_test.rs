@@ -2997,10 +2997,11 @@ fn a_drawing_row_alias_is_drawn_once_per_row_for_all_its_keys() {
     db.execute("INSERT INTO u VALUES (1), (2)", ()).unwrap();
     let _counter = counter();
     for q in ["(NEXT_COUNT() <= 2, 2)", "(SELECT NEXT_COUNT() <= 2, 2)"] {
-        for keys in [
-            "q = (TRUE, 2), q = (FALSE, 2)",
-            "q = (TRUE, 2), (FALSE, 2) = q",
-            "q IS NOT DISTINCT FROM (TRUE, 2), u.id = 0",
+        // The keys, and the times a block with no outer name runs: once in each
+        for (keys, block_calls) in [
+            ("q = (TRUE, 2), q = (FALSE, 2)", 2),
+            ("q = (TRUE, 2), (FALSE, 2) = q", 2),
+            ("q IS NOT DISTINCT FROM (TRUE, 2), u.id = 0", 1),
         ] {
             for (count, want) in [
                 ("OFFSET 1", 0),
@@ -3017,12 +3018,85 @@ fn a_drawing_row_alias_is_drawn_once_per_row_for_all_its_keys() {
                 );
                 let (rows, calls) = counted(&db, &sql, zero_param(count));
                 assert_eq!(rows.unwrap(), [Some(want)], "{sql}");
-                // OFFSET 1 reads both rows, each drawing once
+                // OFFSET 1 reads both rows, a row drawing once for all its keys
+                let most = match q.starts_with("(SELECT") {
+                    true => block_calls,
+                    false => 2,
+                };
                 match count {
-                    "OFFSET 1" => assert_eq!(calls, 2, "{sql}"),
-                    _ => assert!(calls <= 2, "{sql}: {calls} calls"),
+                    "OFFSET 1" => assert_eq!(calls, most, "{sql}"),
+                    _ => assert!(calls <= most, "{sql}: {calls} calls"),
                 }
             }
+        }
+    }
+    // A block runs whole: once per statement with no outer name, else once per row
+    for (key, items, want_calls) in [
+        ("q = (TRUE, 2)", "(SELECT NEXT_COUNT() = 1, 2) AS q", 1),
+        (
+            "q = p",
+            "(SELECT NEXT_COUNT() <= 2, u.id) AS q, (TRUE, u.id) AS p",
+            2,
+        ),
+    ] {
+        let sql = format!(
+            "SELECT CASE WHEN EXISTS (SELECT DISTINCT ON ({key}) {items} \
+             FROM u OFFSET 1) THEN 1 ELSE 0 END"
+        );
+        let (rows, calls) = counted(&db, &sql, vec![]);
+        assert_eq!((rows.unwrap(), calls), (vec![Some(0)], want_calls), "{sql}");
+    }
+}
+
+#[test]
+fn a_volatile_key_item_read_only_on_some_rows_is_computed_in_its_key() {
+    let _guard = serial();
+    let db = Database::open("memory://volatile_key_conditional_item").unwrap();
+    db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)", ())
+        .unwrap();
+    db.execute("INSERT INTO u VALUES (1, 'bad'), (2, '2')", ())
+        .unwrap();
+    // The first row never reads `CAST(u.s ...)`, which fails on it
+    let cast = "CAST(u.s AS INTEGER)";
+    let shapes = [
+        (
+            "(RANDOM() < 2, {cast}) AS q",
+            "CASE WHEN u.id = 1 THEN FALSE ELSE q = (TRUE, 2) END",
+        ),
+        (
+            "{cast} + CAST(RANDOM() * 0 AS INTEGER) AS r",
+            "u.id = 1 OR r = 3",
+        ),
+        ("RANDOM() < 2 AS d, {cast} AS r", "d, u.id = 1 OR r = 3"),
+        ("RANDOM() < 2 AS d, {cast} AS r", "d, u.id = 2 AND r = 2"),
+        (
+            "RANDOM() < 2 AS d, {cast} AS r",
+            "d, COALESCE(u.id = 2, r = 2)",
+        ),
+        // A bare `r` reads the first item so named, not the last one
+        ("RANDOM() < 2 AS r, {cast} AS r", "r, u.id = 1 OR r = 3"),
+        (
+            "RANDOM() < 2 AS r, (RANDOM() < 2, {cast}) AS r",
+            "r, CASE WHEN u.id = 1 THEN FALSE ELSE r = (TRUE, 2) END",
+        ),
+        // A name its key's own subquery reads stays listed
+        (
+            "RANDOM() < 2 AS d, u.id AS r",
+            "d, u.id = 0 OR (SELECT r) = 2",
+        ),
+    ];
+    for (items, keys) in shapes {
+        for (count, params) in [
+            ("LIMIT 1", vec![]),
+            ("LIMIT 1 + 0", vec![]),
+            ("LIMIT $1", vec![Value::Integer(1)]),
+            ("OFFSET 1", vec![]),
+        ] {
+            let sql = format!(
+                "SELECT EXISTS (SELECT DISTINCT ON ({keys}) {} FROM u {count})",
+                items.replace("{cast}", cast)
+            );
+            assert_eq!(answer(&db, &sql, params), Ok(vec![Some(true)]), "{sql}");
         }
     }
 }

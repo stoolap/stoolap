@@ -890,67 +890,40 @@ fn width(expr: &Expression) -> usize {
     }
 }
 
-/// `expr` with each name of `rows` that a comparison holds against a row of
-/// as many values read as that row, outside its subqueries
-fn compared_rows(expr: &Expression, rows: &KeyMap<String, &Expression>) -> Result<Expression> {
-    let named = |side: &Expression, other: &Expression| match side {
-        Expression::Identifier(id) => (rows.get(id.value_lower.as_str()))
-            .filter(|row| width(other) > 1 && width(row) == width(other))
-            .map(|row| (*row).clone()),
-        _ => None,
-    };
+/// Whether `expr` reads a bare name passing `matches` on every row, outside
+/// its subqueries: not only in a CASE arm, the right side of AND or OR, or a
+/// COALESCE argument after the first, which a row may not run
+fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
+    let first = |expr: Option<&Expression>| expr.is_some_and(|e| reads_always(e, matches));
     match expr {
+        Expression::Identifier(id) => matches(&id.value_lower),
         Expression::Infix(infix)
-            if is_comparison(infix.op_type)
-                || matches!(
-                    infix.op_type,
-                    InfixOperator::IsDistinctFrom | InfixOperator::IsNotDistinctFrom
-                ) =>
+            if matches!(infix.op_type, InfixOperator::And | InfixOperator::Or) =>
         {
-            let left = named(&infix.left, &infix.right);
-            let right = named(&infix.right, &infix.left);
-            Ok(Expression::Infix(InfixExpression {
-                token: infix.token.clone(),
-                left: Box::new(left.map_or_else(|| compared_rows(&infix.left, rows), Ok)?),
-                operator: infix.operator.clone(),
-                op_type: infix.op_type,
-                right: Box::new(right.map_or_else(|| compared_rows(&infix.right, rows), Ok)?),
-            }))
+            reads_always(&infix.left, matches)
         }
-        Expression::ScalarSubquery(_) | Expression::Exists(_) | Expression::AllAny(_) => {
-            Ok(expr.clone())
+        Expression::Case(case) => {
+            first(case.value.as_deref()) || first(case.when_clauses.first().map(|w| &w.condition))
         }
-        other => rebuild(other, &mut |child| compared_rows(child, rows)),
+        Expression::FunctionCall(call) if call.function.eq_ignore_ascii_case("COALESCE") => {
+            first(call.arguments.first())
+        }
+        other => {
+            let mut found = false;
+            let _ = for_each_child(other, &mut |child| {
+                found |= reads_always(child, matches);
+                Ok(())
+            });
+            found
+        }
     }
 }
 
-/// The values of the row `expr` as written: a `(a, b)`, or a block with no
-/// FROM nor clause selecting them
+/// The values of the row `expr` as written, `(a, b)`
 fn row_values(expr: &Expression) -> Option<&[Expression]> {
     match expr {
         Expression::List(list) => Some(&list.elements),
         Expression::ExpressionList(list) => Some(&list.expressions),
-        Expression::ScalarSubquery(block) => {
-            let sq = &block.subquery;
-            let bare = sq.table_expr.is_none()
-                && sq.with.is_none()
-                && !sq.distinct
-                && sq.distinct_on.is_empty()
-                && sq.where_clause.is_none()
-                && sq.group_by.columns.is_empty()
-                && sq.having.is_none()
-                && sq.window_defs.is_empty()
-                && sq.order_by.is_empty()
-                && sq.limit.is_none()
-                && sq.offset.is_none()
-                && sq.set_operations.is_empty();
-            let plain = !(sq.columns.iter()).any(|c| {
-                matches!(c, Expression::Star(_) | Expression::QualifiedStar(_))
-                    || expression_contains_aggregate(c)
-                    || c.holds_window()
-            });
-            (bare && plain).then_some(&sq.columns[..])
-        }
         _ => None,
     }
 }
@@ -3788,8 +3761,8 @@ fn written_slot(slot: usize, expr: &Expression) -> Expression {
 /// The EXISTS block `stmt`, run as a statement, asked only whether it has
 /// a row: one value per row it returns in place of its SELECT items, each
 /// alias or position that read an item reading its expression, no ORDER
-/// BY; a DISTINCT ON key over an item that draws, not a row, keeps that
-/// item in its place. What it drops is still bound, as the general path does
+/// BY; with an item that draws, a value a key reads on every row keeps its
+/// place. What it drops is still bound, as the general path does
 fn existence(
     executor: &Executor,
     stmt: SelectStatement,
@@ -3852,13 +3825,27 @@ fn existence(
         })
     };
     if keeps_items {
-        // A row leaves the list for its keys; a drawing row's values stay, hidden
-        let nested = Executor::build_alias_map_excluding(&stmt.columns, Some(from_names));
+        // A value a key reads on every row stays listed; a drawing `(a, b)` so read, hidden
+        let aliased = Executor::build_alias_map_excluding(&stmt.columns, Some(from_names));
         let nested: SmallVec<[&Expression; 2]> = (nested_aliases.iter())
-            .filter_map(|name| nested.get(name.as_str()).copied())
+            .filter_map(|name| aliased.get(name.as_str()).copied())
             .collect();
-        // Its place, what a key reads, and a block's values compared with a row
-        let mut rows: SmallVec<[(usize, Expression, Option<Expression>); 2]> = SmallVec::new();
+        let bound: SmallVec<[_; 2]> = (stmt.distinct_on.iter())
+            .map(|key| bound_key(key, &stmt, from_names))
+            .collect();
+        let listed = |bound: &Expression| {
+            (stmt.columns.iter()).any(|item| std::ptr::eq(unaliased(item), bound))
+        };
+        // A key bound to an item reads only that one
+        let always = |item: &Expression| {
+            let named = |name: &str| aliased.get(name).is_some_and(|i| std::ptr::eq(*i, item));
+            (stmt.distinct_on.iter().zip(&bound)).any(|(key, bound)| match listed(bound) {
+                true => std::ptr::eq(&**bound, item),
+                false => reads_always(key, &named),
+            })
+        };
+        // Its place and what a key reads in its stead
+        let mut written: SmallVec<[(usize, Expression); 2]> = SmallVec::new();
         let mut parts = Vec::new();
         for &at in &read {
             let item = unaliased(&stmt.columns[at]);
@@ -3866,11 +3853,12 @@ fn existence(
                 Expression::ScalarSubquery(block) => selects(&block.subquery)?,
                 other => width(other),
             };
-            if values <= 1 || nested.iter().any(|read| std::ptr::eq(*read, item)) {
+            let kept = always(item);
+            if (values <= 1 && kept) || nested.iter().any(|read| std::ptr::eq(*read, item)) {
                 continue;
             }
-            let drawn = match row_values(item) {
-                Some(values) if expression_draws_per_call(item, global_registry()) => {
+            let read_as = match row_values(item) {
+                Some(values) if kept && expression_draws_per_call(item, global_registry()) => {
                     let names = values.iter().map(|value| {
                         let name = format!("\u{0}{at}.{}", parts.len());
                         let alias = Identifier::new(token(TokenType::Identifier, &name), &*name);
@@ -3881,61 +3869,45 @@ fn existence(
                         }));
                         Expression::Identifier(alias)
                     });
-                    Some(Expression::ExpressionList(Box::new(ExpressionList {
+                    Expression::ExpressionList(Box::new(ExpressionList {
                         token: token(TokenType::Punctuator, "("),
                         expressions: names.collect(),
-                    })))
+                    }))
                 }
-                _ => None,
+                _ => item.clone(),
             };
-            rows.push(match (item, drawn) {
-                (Expression::ScalarSubquery(_), drawn) => (at, item.clone(), drawn),
-                (_, drawn) => (at, drawn.unwrap_or_else(|| item.clone()), None),
-            });
+            written.push((at, read_as));
         }
-        let row_of = |expr: &Expression| {
-            let row = |row: &&(usize, Expression, Option<Expression>)| {
-                std::ptr::eq(unaliased(&stmt.columns[row.0]), expr)
-            };
-            rows.iter().find(row)
+        let written_of = |expr: &Expression| {
+            (written.iter()).find(|(at, _)| std::ptr::eq(unaliased(&stmt.columns[*at]), expr))
         };
-        // A name reads the item its alias names last, replaced only if a row
+        // A bare name reads the first item so named, one in an expression the last
         let mut aliases: KeyMap<String, &Expression> = KeyMap::default();
-        let mut compared: KeyMap<String, &Expression> = KeyMap::default();
-        for (name, item) in Executor::build_alias_map_excluding(&stmt.columns, Some(from_names)) {
-            if let Some((_, read_as, row)) = row_of(item) {
+        for (name, item) in &aliased {
+            if let Some((_, read_as)) = written_of(item) {
                 aliases.insert(name.clone(), read_as);
-                compared.extend(row.as_ref().map(|row| (name, row)));
             }
         }
-        let distinct_on = (stmt.distinct_on.iter())
-            .map(|key| {
-                let bound = bound_key(key, &stmt, from_names);
-                let listed =
-                    (stmt.columns.iter()).any(|item| std::ptr::eq(unaliased(item), &*bound));
-                match row_of(&bound) {
-                    Some(row) => Ok(row.1.clone()),
-                    None if listed || aliases.is_empty() => Ok(key.clone()),
-                    None if compared.is_empty() => Ok(Executor::substitute_aliases(key, &aliases)),
-                    None => Ok(Executor::substitute_aliases(
-                        &compared_rows(key, &compared)?,
-                        &aliases,
-                    )),
-                }
+        let distinct_on = (stmt.distinct_on.iter().zip(&bound))
+            .map(|(key, bound)| match written_of(bound) {
+                Some((_, read_as)) => read_as.clone(),
+                None if listed(bound) || aliases.is_empty() => key.clone(),
+                None => Executor::substitute_aliases(key, &aliases),
             })
-            .collect::<Result<_>>()?;
+            .collect();
         let columns = stmt
             .columns
             .iter()
             .enumerate()
             .map(
-                |(at, item)| match read.contains(&at) && !rows.iter().any(|row| row.0 == at) {
+                |(at, item)| match read.contains(&at) && !written.iter().any(|w| w.0 == at) {
                     true => item.clone(),
                     false => one(),
                 },
             )
             .chain(parts)
             .collect();
+        drop(bound);
         return Ok(SelectStatement {
             columns,
             where_clause,
