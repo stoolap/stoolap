@@ -73,7 +73,8 @@ use super::prepared_join::{JoinSide, JoinSides, Shelf, SideLeaf};
 use super::projection::{Item, Projection};
 use super::pushdown::{self, coerce_constant, read_as_column, scan_compares};
 use super::query::{
-    any_constant_term, has_constant_term, true_for_no_row, ColumnSource, OutputLayout, ReadAhead,
+    any_constant_term, has_constant_term, true_for_no_row, ColumnSource, FunctionRows,
+    OutputLayout, ReadAhead,
 };
 use super::query_cache::{CompiledExecution, NestedPlan, PlanValidity};
 use super::query_classification::{get_classification, QueryClassification};
@@ -90,7 +91,10 @@ use super::utils::{
     strip_table_qualifier, value_to_expression, visit_column_refs, visit_column_refs_outside,
     where_without_aggregates, QUALIFIER_SEP,
 };
-use super::volatility::{expression_volatility, statement_draws_per_call};
+use super::volatility::{
+    exists_draws_per_call, expression_draws_per_call, expression_volatility, statement_constant,
+    statement_draws_per_call,
+};
 use super::window::{
     HeldWindow, WindowOutput, WindowPreGroupedState, WindowPreSortedState, WindowRows,
 };
@@ -483,7 +487,7 @@ impl<'a> Family<'a> {
             return Err("more than 32 scopes in a chain");
         }
         let registry = global_registry();
-        if statement_form_block(sq, counts_rows, registry) {
+        if statement_form_block(sq, counts_rows, false, registry) {
             return self.derived(sq);
         }
         let columns = || {
@@ -597,7 +601,7 @@ impl<'a> Family<'a> {
             return Err("more than 32 scopes in a chain");
         }
         let registry = global_registry();
-        if statement_form_block(sq, false, registry) {
+        if statement_form_block(sq, false, true, registry) {
             return self.derived(sq);
         }
         self.order(sq, scopes, true)?;
@@ -686,9 +690,12 @@ fn windowed_block(sq: &SelectStatement) -> bool {
 fn statement_form_block(
     sq: &SelectStatement,
     counts_rows: bool,
+    exists: bool,
     registry: &FunctionRegistry,
 ) -> bool {
-    clause_block(sq, counts_rows) || statement_order(sq, registry)
+    clause_block(sq, counts_rows)
+        || statement_order(sq, registry)
+        || volatile_alias_keys(sq, registry, None, exists)
 }
 
 /// A block a statement runs for its clauses: one `clause_form` names, or
@@ -711,6 +718,33 @@ fn clause_form(sq: &SelectStatement, counts_rows: bool) -> bool {
         || !sq.window_defs.is_empty()
 }
 
+/// Whether the statement path drops an EXISTS block's ORDER BY
+fn exists_drops_order(sq: &SelectStatement) -> bool {
+    let star_position = sq
+        .columns
+        .iter()
+        .any(|c| matches!(c, Expression::Star(_) | Expression::QualifiedStar(_)))
+        && sq
+            .distinct_on
+            .iter()
+            .any(|key| matches!(key, Expression::IntegerLiteral(_)));
+    !clause_form(sq, false)
+        && !star_position
+        && !orders_by_merged_star_position(sq)
+        && !(grouped_block(sq)
+            && !sq.order_by.is_empty()
+            && (grouped_with_subquery(sq)
+                || sq
+                    .order_by
+                    .iter()
+                    .any(|ob| mentions_subquery(&ob.expression))))
+}
+
+/// Whether the EXISTS statement rewrites its SELECT list
+fn exists_rewrites_items(sq: &SelectStatement, drops_order: bool) -> bool {
+    drops_order && !matches!(sq.table_expr.as_deref(), Some(Expression::JoinSource(_)))
+}
+
 /// A grouped block whose SELECT list, HAVING or GROUP BY holds a subquery,
 /// which a block's aggregation does not run
 fn grouped_with_subquery(sq: &SelectStatement) -> bool {
@@ -725,9 +759,8 @@ fn grouped_with_subquery(sq: &SelectStatement) -> bool {
 }
 
 /// A block's DISTINCT ON, ORDER BY, LIMIT or OFFSET only a statement reads:
-/// any of them on a grouped block, a count not a literal or a parameter, a
-/// DISTINCT ON position, an ORDER BY or DISTINCT ON key holding a subquery,
-/// or a key reading a volatile SELECT alias
+/// any of them on a grouped block, a count that is not statement constant, a
+/// DISTINCT ON position, or an ORDER BY or DISTINCT ON key holding a subquery
 fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
     if sq.order_by.is_empty()
         && sq.distinct_on.is_empty()
@@ -740,34 +773,83 @@ fn statement_order(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
         return true;
     }
     let counts = [sq.limit.as_deref(), sq.offset.as_deref()];
-    let literal = |count: &Expression| {
-        matches!(
-            count,
-            Expression::IntegerLiteral(_) | Expression::Parameter(_)
-        )
-    };
-    if !counts.into_iter().flatten().all(literal) {
+    if !counts
+        .into_iter()
+        .flatten()
+        .all(|count| statement_constant(count, registry))
+    {
         return true;
     }
-    let volatile_aliases: SmallVec<[&str; 1]> = sq
-        .columns
+    sq.order_by
         .iter()
-        .filter_map(|column| match column {
-            Expression::Aliased(item) if volatile(&item.expression, registry) => {
-                Some(item.alias.value_lower.as_str())
-            }
-            _ => None,
+        .any(|key| mentions_subquery(&key.expression))
+        || sq
+            .distinct_on
+            .iter()
+            .any(|key| matches!(key, Expression::IntegerLiteral(_)) || mentions_subquery(key))
+        || function_keys_read_drawing_item(sq, registry)
+}
+
+/// A key that sent an uncounted table function to the statement path,
+/// where its range is narrowed per call, even when a source column shadows
+/// the alias
+fn function_keys_read_drawing_item(sq: &SelectStatement, registry: &FunctionRegistry) -> bool {
+    if sq.limit.is_some()
+        || sq.offset.is_some()
+        || !matches!(
+            sq.table_expr.as_deref(),
+            Some(Expression::FunctionTableSource(_))
+        )
+    {
+        return false;
+    }
+    let draws = |name: &str| {
+        sq.columns.iter().any(|column| {
+            matches!(column, Expression::Aliased(item)
+                if item.alias.value_lower == name && volatile(&item.expression, registry))
         })
-        .collect();
-    let reads_volatile_alias =
-        |key: &Expression| names_any(key, &|name| volatile_aliases.contains(&name));
-    let position = |key: &Expression| matches!(key, Expression::IntegerLiteral(_));
-    sq.order_by.iter().map(|ob| &ob.expression).any(|key| {
-        mentions_subquery(key) || (!order_by_names_an_alias(key, sq) && reads_volatile_alias(key))
-    }) || sq
-        .distinct_on
+    };
+    sq.order_by
         .iter()
-        .any(|key| position(key) || mentions_subquery(key) || reads_volatile_alias(key))
+        .any(|ob| !order_by_names_an_alias(&ob.expression, sq) && names_any(&ob.expression, &draws))
+        || sq.distinct_on.iter().any(|key| names_any(key, &draws))
+}
+
+/// A key that chooses rows and needs a volatile item, which the cut would
+/// evaluate again for an expression key or for a DISTINCT ON alias
+fn volatile_alias_keys(
+    sq: &SelectStatement,
+    registry: &FunctionRegistry,
+    columns: Option<&[String]>,
+    exists: bool,
+) -> bool {
+    let uncounted = sq.limit.is_none() && sq.offset.is_none();
+    if (uncounted && exists) || ((sq.order_by.is_empty() || uncounted) && sq.distinct_on.is_empty())
+    {
+        return false;
+    }
+    let aliases = Executor::build_alias_map_excluding(&sq.columns, columns);
+    let reads = |key: &Expression| {
+        !aliases.is_empty()
+            && names_any(key, &|name| {
+                aliases
+                    .get(name)
+                    .is_some_and(|item| expression_draws_per_call(item, registry))
+            })
+    };
+    sq.order_by
+        .iter()
+        .any(|ob| !order_by_names_an_alias(&ob.expression, sq) && reads(&ob.expression))
+        || sq.distinct_on.iter().any(|key| {
+            if order_by_names_an_alias(key, sq) {
+                expression_draws_per_call(
+                    &bound_key(key, sq, columns.unwrap_or_default()),
+                    registry,
+                )
+            } else {
+                reads(key)
+            }
+        })
 }
 
 /// What a block's SELECT list may hold
@@ -832,6 +914,88 @@ fn width(expr: &Expression) -> usize {
         Expression::List(list) => list.elements.len().max(1),
         Expression::ExpressionList(list) => list.expressions.len().max(1),
         _ => 1,
+    }
+}
+
+/// Whether `expr` reads a bare name passing `matches` on every row: only
+/// through places the compiled program always runs, a FROM-less block's
+/// item among them; any other form reads it on no row it can be sure of
+fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
+    use InfixOperator as I;
+    let read = |expr: &Expression| reads_always(expr, matches);
+    let first = |expr: Option<&Expression>| expr.is_some_and(read);
+    match expr {
+        Expression::Identifier(id) => matches(&id.value_lower),
+        Expression::Aliased(aliased) => read(&aliased.expression),
+        Expression::Prefix(prefix) => read(&prefix.right),
+        Expression::Cast(cast) => read(&cast.expr),
+        // A row is compared value by value, each one run
+        Expression::List(_) | Expression::ExpressionList(_) => {
+            row_values(expr).is_some_and(|values| values.iter().any(read))
+        }
+        Expression::Infix(infix) => match infix.op_type {
+            I::And | I::Or | I::Is | I::IsNot => read(&infix.left),
+            I::Equal
+            | I::NotEqual
+            | I::LessThan
+            | I::LessEqual
+            | I::GreaterThan
+            | I::GreaterEqual
+            | I::IsDistinctFrom
+            | I::IsNotDistinctFrom
+            | I::Add
+            | I::Subtract
+            | I::Multiply
+            | I::Divide
+            | I::Modulo
+            | I::Concat
+            | I::BitwiseAnd
+            | I::BitwiseOr
+            | I::BitwiseXor
+            | I::LeftShift
+            | I::RightShift
+            | I::Xor => read(&infix.left) || read(&infix.right),
+            _ => false,
+        },
+        Expression::Case(case) => {
+            first(case.value.as_deref()) || first(case.when_clauses.first().map(|w| &w.condition))
+        }
+        Expression::FunctionCall(call)
+            if call.is_distinct || call.filter.is_some() || !call.order_by.is_empty() =>
+        {
+            false
+        }
+        Expression::FunctionCall(call) => match call.function.to_uppercase().as_str() {
+            "COALESCE" => first(call.arguments.first()),
+            "GROUPING" => false,
+            "NULLIF" | "GREATEST" | "LEAST" => call.arguments.iter().any(read),
+            name if global_registry().is_scalar(name) => call.arguments.iter().any(read),
+            _ => false,
+        },
+        Expression::ScalarSubquery(block) => {
+            let s = &*block.subquery;
+            let whole = s.table_expr.is_none()
+                && s.with.is_none()
+                && s.where_clause.is_none()
+                && s.group_by.columns.is_empty()
+                && s.having.is_none()
+                && s.order_by.is_empty()
+                && s.limit.is_none()
+                && s.offset.is_none()
+                && s.set_operations.is_empty()
+                && s.prepared.is_none();
+            whole && s.columns.iter().any(read)
+        }
+        _ => false,
+    }
+}
+
+/// The values of the row `expr` as written, `(a, b)`
+fn row_values(expr: &Expression) -> Option<&[Expression]> {
+    match expr {
+        Expression::List(list) => Some(&list.elements),
+        Expression::ExpressionList(list) => Some(&list.expressions),
+        _ => None,
     }
 }
 
@@ -1157,6 +1321,84 @@ fn unaliased(expr: &Expression) -> &Expression {
         Expression::Aliased(aliased) => &aliased.expression,
         other => other,
     }
+}
+
+fn null_literal() -> Expression {
+    Expression::NullLiteral(NullLiteral {
+        token: super::utils::dummy_token("NULL", TokenType::Keyword),
+    })
+}
+
+/// A block without FROM selecting `width` NULLs
+fn null_block(token: &Token, width: usize) -> SelectStatement {
+    SelectStatement {
+        token: token.clone(),
+        param_count: 0,
+        distinct: false,
+        distinct_on: Vec::new(),
+        columns: (0..width.max(1)).map(|_| null_literal()).collect(),
+        with: None,
+        table_expr: None,
+        where_clause: None,
+        group_by: GroupByClause::default(),
+        having: None,
+        window_defs: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        set_operations: Vec::new(),
+        prepared: None,
+    }
+}
+
+/// `expr` with each subquery an EXISTS read as NULL and any other a block of
+/// as many NULLs as `width` says it selects, so a row or a member test of it
+/// keeps its width
+fn null_blocks(
+    expr: &Expression,
+    width: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
+) -> Result<Expression> {
+    match expr {
+        _ if !mentions_subquery(expr) => Ok(expr.clone()),
+        Expression::Exists(_) => Ok(null_literal()),
+        Expression::ScalarSubquery(block) => Ok(Expression::ScalarSubquery(ScalarSubquery {
+            token: block.token.clone(),
+            subquery: Box::new(null_block(&block.token, width(&block.subquery)?)),
+        })),
+        Expression::AllAny(all_any) => Ok(Expression::AllAny(AllAnyExpression {
+            token: all_any.token.clone(),
+            left: Box::new(null_blocks(&all_any.left, width)?),
+            operator: all_any.operator.clone(),
+            all_any_type: all_any.all_any_type,
+            subquery: Box::new(null_block(&all_any.token, width(&all_any.subquery)?)),
+        })),
+        other => rebuild(other, &mut |child| null_blocks(child, width)),
+    }
+}
+
+/// The SELECT item `item` bound whole: a row, or a block `selects` says
+/// selects more than one value, compared with as many NULLs
+fn read_whole(
+    item: &Expression,
+    selects: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
+) -> Result<Expression> {
+    let values = match item {
+        Expression::ScalarSubquery(block) => selects(&block.subquery)?,
+        other => width(other),
+    };
+    if values < 2 {
+        return Ok(item.clone());
+    }
+    Ok(Expression::Infix(InfixExpression {
+        token: super::utils::dummy_token("=", TokenType::Operator),
+        left: Box::new(Expression::ExpressionList(Box::new(ExpressionList {
+            token: super::utils::dummy_token("(", TokenType::Punctuator),
+            expressions: (0..values).map(|_| null_literal()).collect(),
+        }))),
+        operator: SmartString::from("="),
+        op_type: InfixOperator::Equal,
+        right: Box::new(item.clone()),
+    }))
 }
 
 impl Executor {
@@ -1938,10 +2180,16 @@ type Reads = u32;
 
 /// What the walk over a statement a block runs whole meets: a name bound
 /// beyond the block, with the depth of its scope in the block's chain and
-/// its column there, or a parameter
+/// its column there, a parameter, or a SELECT alias a key's subquery reads,
+/// with whether it computes it or binds its name only
 enum Reach<'x> {
     Outer(&'x Expression, usize, usize),
     Param(&'x Expression),
+    DistinctAlias(&'x SmartString, bool),
+    /// An EXISTS's star of a table beyond its statement, which stands as
+    /// NULLs: the depth of the star's scope in the block's chain, 0 for one
+    /// inside the block, and its columns there
+    OuterStar(usize, std::ops::Range<usize>),
 }
 
 /// One statement level of a [`StatementWalk`]: its scope, then those it
@@ -1952,16 +2200,28 @@ struct Level<'s> {
     scopes: Vec<&'s ScopeTable>,
     inside: usize,
     aliases: Vec<SmartString>,
-    check: bool,
+    check: Check,
+    distinct_key: bool,
 }
 
 /// Which clauses of a walked statement raise a name no scope has, since
-/// the statement runs without them: none, its ORDER BY, or all of them
+/// the statement runs without them
 #[derive(Clone, Copy, PartialEq)]
 enum Check {
     Off,
     Order,
     All,
+    /// The whole expression is unused, so nested EXISTS filters bind too
+    Names,
+}
+
+impl Check {
+    fn rows(self) -> Self {
+        match self {
+            Self::Order => Self::Off,
+            other => other,
+        }
+    }
 }
 
 /// A statement a block runs whole, its names bound as a block's are: the
@@ -1976,9 +2236,9 @@ struct StatementWalk<'w> {
     /// EXPLAIN runs nothing
     runs: bool,
     /// The SELECT aliases of the statements around the one walked, each with
-    /// the scope count of its statement, which a bare name reads ahead of a
-    /// column of a scope farther out, as the general binder does
-    visible: Vec<(SmartString, usize)>,
+    /// the scope count of its statement and whether its DISTINCT ON key is
+    /// being bound. A bare name reads it ahead of columns farther out
+    visible: Vec<(SmartString, usize, bool)>,
     /// The CTEs of the WITH clauses around the statement walked, innermost
     /// last, with their columns: a FROM reads them ahead of any other name
     ctes: Vec<(SmartString, Vec<String>)>,
@@ -1991,28 +2251,33 @@ impl StatementWalk<'_> {
         &mut self,
         sq: &SelectStatement,
         level: &Level<'_>,
-        check: Check,
+        (check, exists): (Check, bool),
     ) -> Result<SelectStatement> {
         let mark = self.visible.len();
         let owner = level.scopes.len();
-        self.visible
-            .extend(level.aliases.iter().map(|alias| (alias.clone(), owner)));
-        let walked = self.statement(sq, &level.scopes, level.inside, check);
+        self.visible.extend(
+            level
+                .aliases
+                .iter()
+                .map(|alias| (alias.clone(), owner, level.distinct_key)),
+        );
+        let walked = self.statement_of(sq, &level.scopes, level.inside, check, exists);
         self.visible.truncate(mark);
         Ok(walked?.0)
     }
 
     /// Each subquery of `expr`, walked over the scopes `enclosing`
     fn subqueries_of(&mut self, expr: &Expression, enclosing: &[&ScopeTable]) -> Result<()> {
-        let block = |walk: &mut Self, sq: &SelectStatement| {
-            walk.statement(sq, enclosing, 0, Check::All).map(drop)
+        let block = |walk: &mut Self, sq: &SelectStatement, exists: bool| {
+            walk.statement_of(sq, enclosing, 0, Check::All, exists)
+                .map(drop)
         };
         match expr {
-            Expression::ScalarSubquery(sq) => block(self, &sq.subquery),
-            Expression::Exists(exists) => block(self, &exists.subquery),
+            Expression::ScalarSubquery(sq) => block(self, &sq.subquery, false),
+            Expression::Exists(exists) => block(self, &exists.subquery, true),
             Expression::AllAny(all_any) => {
                 self.subqueries_of(&all_any.left, enclosing)?;
-                block(self, &all_any.subquery)
+                block(self, &all_any.subquery, false)
             }
             other => for_each_child(other, &mut |child| self.subqueries_of(child, enclosing)),
         }
@@ -2029,9 +2294,27 @@ impl StatementWalk<'_> {
         inside: usize,
         check: Check,
     ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
+        self.statement_of(stmt, enclosing, inside, check, false)
+    }
+
+    /// [`Self::statement`], of an EXISTS when `exists`
+    #[allow(clippy::type_complexity)]
+    fn statement_of(
+        &mut self,
+        stmt: &SelectStatement,
+        enclosing: &[&ScopeTable],
+        inside: usize,
+        check: Check,
+        exists: bool,
+    ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
         // Its own CTEs are read by it and the statements inside it alone
         let mark = self.ctes.len();
-        let walked = self.statement_in_scope(stmt, enclosing, inside, check);
+        // A nested DISTINCT ON can also compute items its keys read
+        let unused = exists
+            && stmt.distinct_on.is_empty()
+            && !grouped_block(stmt)
+            && exists_rewrites_items(stmt, exists_drops_order(stmt));
+        let walked = self.statement_in_scope(stmt, enclosing, inside, (check, unused, exists));
         self.ctes.truncate(mark);
         walked
     }
@@ -2078,14 +2361,15 @@ impl StatementWalk<'_> {
         })
     }
 
-    /// [`Self::statement`] with the CTEs it reads in scope
+    /// [`Self::statement`] with the CTEs it reads in scope, of an EXISTS
+    /// when `exists`
     #[allow(clippy::type_complexity)]
     fn statement_in_scope(
         &mut self,
         stmt: &SelectStatement,
         enclosing: &[&ScopeTable],
         inside: usize,
-        check: Check,
+        (check, unused_items, exists): (Check, bool, bool),
     ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
         let with = match &stmt.with {
             Some(with) => Some(self.with_clause(with, enclosing, inside, check)?),
@@ -2097,6 +2381,23 @@ impl StatementWalk<'_> {
             inside,
             (check, false),
         )?;
+        let outer_stars = match exists {
+            true => outer_stars_as_nulls(stmt, &own, enclosing)?,
+            false => None,
+        };
+        if outer_stars.is_some() {
+            for item in &stmt.columns {
+                let Expression::QualifiedStar(star) = item else {
+                    continue;
+                };
+                if qualified_star_columns(star, &own).is_ok() {
+                    continue;
+                }
+                let (at, columns) = qualified_star_at(star, enclosing)?;
+                (self.on)(Reach::OuterStar((at + 1).saturating_sub(inside), columns))?;
+            }
+        }
+        let stmt = outer_stars.as_ref().unwrap_or(stmt);
         let mut scopes = Vec::with_capacity(enclosing.len() + 1);
         scopes.push(&own);
         scopes.extend_from_slice(enclosing);
@@ -2114,16 +2415,38 @@ impl StatementWalk<'_> {
             scopes: scopes.clone(),
             inside: inside + 1,
             aliases: Vec::new(),
-            check: check != Check::Off,
+            distinct_key: false,
+            check: match (unused_items, check) {
+                (true, _) => Check::Names,
+                (false, Check::Order) => Check::All,
+                (false, check) => check,
+            },
+        };
+        // An item its WHERE or ORDER BY reads by its alias is computed
+        let computed = Level {
+            check: match check {
+                Check::Order => Check::All,
+                check => check,
+            },
+            ..items.clone()
+        };
+        let read_by_clause = match unused_items {
+            true => clause_read_items(stmt, &own.columns),
+            false => Vec::new(),
         };
         let level = Level {
             scopes,
             inside: inside + 1,
             aliases,
-            check: check == Check::All,
+            check: check.rows(),
+            distinct_key: false,
         };
         let sorted = Level {
-            check: check != Check::Off,
+            check: if check == Check::Order {
+                Check::All
+            } else {
+                check
+            },
             ..level.clone()
         };
         // A count is read before any row: no row is in its scope, an
@@ -2182,11 +2505,28 @@ impl StatementWalk<'_> {
             },
         };
         let walked = SelectStatement {
-            distinct_on: all(self, &stmt.distinct_on)?,
+            distinct_on: if unused_items && !stmt.distinct_on.is_empty() {
+                let key_level = Level {
+                    distinct_key: true,
+                    ..level.clone()
+                };
+                stmt.distinct_on
+                    .iter()
+                    .map(|key| self.expr(key, &key_level))
+                    .collect::<Result<_>>()?
+            } else {
+                all(self, &stmt.distinct_on)?
+            },
             columns: stmt
                 .columns
                 .iter()
-                .map(|e| self.item(e, &items))
+                .enumerate()
+                .map(
+                    |(at, e)| match read_by_clause.get(at).copied().unwrap_or(false) {
+                        true => self.item(e, &computed),
+                        false => self.item(e, &items),
+                    },
+                )
                 .collect::<Result<_>>()?,
             table_expr: table_expr.map(Box::new),
             where_clause: one(self, &stmt.where_clause)?,
@@ -2239,15 +2579,13 @@ impl StatementWalk<'_> {
         (check, joined): (Check, bool),
     ) -> Result<(Option<Expression>, ScopeTable)> {
         // A FROM runs with its statement unless no clause of it does
-        let check = match check {
-            Check::All => Check::All,
-            _ => Check::Off,
-        };
+        let check = check.rows();
         let beside = Level {
             scopes: enclosing.to_vec(),
             inside,
             aliases: Vec::new(),
-            check: check == Check::All,
+            check,
+            distinct_key: false,
         };
         let untyped = |name: Option<&SmartString>, columns: &[String]| {
             let schema = untyped_schema(name.map_or("", |n| n.as_str()), columns);
@@ -2269,7 +2607,12 @@ impl StatementWalk<'_> {
                     Named::Cte((columns, _)) => untyped(Some(&name), columns),
                     Named::View(view) => untyped(
                         Some(&name),
-                        &view_names(self.executor, &view, self.ctx, self.runs)?,
+                        &view_names(
+                            self.executor,
+                            &view,
+                            self.ctx,
+                            self.runs && check != Check::Names,
+                        )?,
                     ),
                     Named::Table => {
                         let schema =
@@ -2359,7 +2702,8 @@ impl StatementWalk<'_> {
                             scopes,
                             inside: inside + 1,
                             aliases: Vec::new(),
-                            check: check == Check::All,
+                            check,
+                            distinct_key: false,
                         };
                         Some(Box::new(self.expr(on, &level)?))
                     }
@@ -2389,9 +2733,8 @@ impl StatementWalk<'_> {
         };
         let beyond = |depth: usize| depth.checked_sub(level.inside).map(|d| d + 1);
         let nested = |exists: bool| match (level.check, exists) {
-            (false, _) => Check::Off,
-            (true, true) => Check::Order,
-            (true, false) => Check::All,
+            (Check::All, true) => Check::Order,
+            (check, _) => check,
         };
         match expr {
             Expression::Identifier(id) => {
@@ -2404,10 +2747,12 @@ impl StatementWalk<'_> {
                     .visible
                     .iter()
                     .rev()
-                    .find(|(name, _)| *name == id.value_lower)
-                    .and_then(|(_, owner)| level.scopes.len().checked_sub(*owner));
+                    .find(|(name, ..)| *name == id.value_lower)
+                    .and_then(|(_, owner, key)| {
+                        level.scopes.len().checked_sub(*owner).map(|at| (at, *key))
+                    });
                 let near = Chain {
-                    scopes: alias.map_or(&level.scopes[..], |at| &level.scopes[..=at]),
+                    scopes: alias.map_or(&level.scopes[..], |(at, _)| &level.scopes[..=at]),
                 };
                 match near.bare(id) {
                     Ok(Some((depth, index))) => match beyond(depth) {
@@ -2415,8 +2760,14 @@ impl StatementWalk<'_> {
                         None => Ok(expr.clone()),
                     },
                     // An alias of a statement around it is read at its run
-                    Err(Error::ColumnNotFound(_)) if alias.is_some() => Ok(expr.clone()),
-                    Err(e) if level.check => Err(e),
+                    Err(Error::ColumnNotFound(_)) if alias.is_some() => {
+                        if matches!(alias, Some((_, true))) {
+                            let computed = level.check != Check::Names;
+                            (self.on)(Reach::DistinctAlias(&id.value_lower, computed))?;
+                        }
+                        Ok(expr.clone())
+                    }
+                    Err(e) if level.check != Check::Off => Err(e),
                     _ => Ok(expr.clone()),
                 }
             }
@@ -2435,7 +2786,7 @@ impl StatementWalk<'_> {
                         }
                     }
                     None => {
-                        if level.check {
+                        if level.check != Check::Off {
                             chain.qualified(qualifier, &q.name.value_lower, q.name.quoted, q)?;
                         }
                         Ok(expr.clone())
@@ -2448,15 +2799,19 @@ impl StatementWalk<'_> {
             }
             Expression::ScalarSubquery(sq) => Ok(Expression::ScalarSubquery(ScalarSubquery {
                 token: sq.token.clone(),
-                subquery: Box::new(self.nested(&sq.subquery, level, nested(false))?),
+                subquery: Box::new(self.nested(&sq.subquery, level, (nested(false), false))?),
             })),
             Expression::Exists(exists) => Ok(Expression::Exists(ExistsExpression {
                 token: exists.token.clone(),
-                subquery: Box::new(self.nested(&exists.subquery, level, nested(true))?),
+                subquery: Box::new(self.nested(&exists.subquery, level, (nested(true), true))?),
             })),
             Expression::AllAny(all_any) => Ok(Expression::AllAny(AllAnyExpression {
                 left: Box::new(self.expr(&all_any.left, level)?),
-                subquery: Box::new(self.nested(&all_any.subquery, level, nested(false))?),
+                subquery: Box::new(self.nested(
+                    &all_any.subquery,
+                    level,
+                    (nested(false), false),
+                )?),
                 ..all_any.clone()
             })),
             Expression::Aliased(aliased) => Ok(Expression::Aliased(AliasedExpression {
@@ -2885,13 +3240,75 @@ fn qualified_star_columns(
     star: &QualifiedStarExpression,
     own: &ScopeTable,
 ) -> Result<std::ops::Range<usize>> {
+    qualified_star_in(star, &[own])
+}
+
+fn qualified_star_in(
+    star: &QualifiedStarExpression,
+    scopes: &[&ScopeTable],
+) -> Result<std::ops::Range<usize>> {
+    qualified_star_at(star, scopes).map(|(_, columns)| columns)
+}
+
+/// [`qualified_star_in`] with the position in `scopes` of the scope that has
+/// the star's table
+fn qualified_star_at(
+    star: &QualifiedStarExpression,
+    scopes: &[&ScopeTable],
+) -> Result<(usize, std::ops::Range<usize>)> {
     let qualifier = star.qualifier.to_lowercase();
-    let (_, start) = own
-        .tables
+    scopes
         .iter()
-        .find(|(name, _)| name.as_deref() == Some(qualifier.as_str()))
-        .ok_or_else(|| Error::invalid_argument(unknown_qualifier(&star.qualifier)))?;
-    Ok(own.shown(own.table(*start).1))
+        .enumerate()
+        .find_map(|(at, scope)| {
+            let (_, start) = scope
+                .tables
+                .iter()
+                .find(|(name, _)| name.as_deref() == Some(qualifier.as_str()))?;
+            Some((at, scope.shown(scope.table(*start).1)))
+        })
+        .ok_or_else(|| Error::invalid_argument(unknown_qualifier(&star.qualifier)))
+}
+
+/// The EXISTS block `stmt` over its FROM's scope `own` with each star of a
+/// table of the scopes `enclosing` as that many NULLs: its values are the
+/// same on every row of one run, so no answer tells them apart. None when
+/// it has no such star, or a set operation compares its rows with another's
+fn outer_stars_as_nulls(
+    stmt: &SelectStatement,
+    own: &ScopeTable,
+    enclosing: &[&ScopeTable],
+) -> Result<Option<SelectStatement>> {
+    fn outer<'s>(item: &'s Expression, own: &ScopeTable) -> Option<&'s QualifiedStarExpression> {
+        match item {
+            Expression::QualifiedStar(star) if qualified_star_columns(star, own).is_err() => {
+                Some(star)
+            }
+            _ => None,
+        }
+    }
+    let outer = |item| outer(item, own);
+    if !stmt.set_operations.is_empty() || !stmt.columns.iter().any(|item| outer(item).is_some()) {
+        return Ok(None);
+    }
+    let mut columns = Vec::with_capacity(stmt.columns.len());
+    for item in &stmt.columns {
+        match outer(item) {
+            Some(star) => {
+                let width = qualified_star_in(star, enclosing)?.len();
+                columns.extend((0..width).map(|_| {
+                    Expression::NullLiteral(NullLiteral {
+                        token: star.token.clone(),
+                    })
+                }));
+            }
+            None => columns.push(item.clone()),
+        }
+    }
+    Ok(Some(SelectStatement {
+        columns,
+        ..stmt.clone()
+    }))
 }
 
 /// The names of `view`'s columns, recorded when it was created; a view
@@ -3440,12 +3857,37 @@ fn written_slot(slot: usize, expr: &Expression) -> Expression {
 /// The EXISTS block `stmt`, run as a statement, asked only whether it has
 /// a row: one value per row it returns in place of its SELECT items, each
 /// alias or position that read an item reading its expression, no ORDER
-/// BY. What it drops is still bound, as the general path binds it
+/// BY; with an item that draws, a value a key reads on every row keeps its
+/// place. What it drops is still bound, as the general path does
 fn existence(
     executor: &Executor,
     stmt: SelectStatement,
     from_names: &[String],
+    (nested_aliases, named): (&[SmartString], &[SmartString]),
+    selects: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
 ) -> Result<SelectStatement> {
+    // A name a key's EXISTS list binds, which never computes it, binds to a NULL
+    let unlisted = |columns: &[Expression]| {
+        let aliased = Executor::build_alias_map_excluding(&stmt.columns, Some(from_names));
+        (named.iter())
+            .filter(|name| aliased.contains_key(name.as_str()) && !nested_aliases.contains(name))
+            .filter(|name| {
+                !(columns.iter()).any(
+                    |item| matches!(item, Expression::Aliased(a) if a.alias.value_lower == **name),
+                )
+            })
+            .map(|name| {
+                let token = Token::new(TokenType::Identifier, name, Position::default());
+                Expression::Aliased(AliasedExpression {
+                    token: token.clone(),
+                    expression: Box::new(Expression::NullLiteral(NullLiteral {
+                        token: Token::new(TokenType::Keyword, "NULL", Position::default()),
+                    })),
+                    alias: Identifier::new(token, name.as_str()),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
     let grouped = !stmt.group_by.columns.is_empty()
         || stmt.having.is_some()
         || stmt.columns.iter().any(expression_contains_aggregate);
@@ -3486,7 +3928,121 @@ fn existence(
             }
         })
         .collect::<Result<Vec<_>>>()?;
+    // A key over an item that draws reads the value its row drew once: the
+    // list keeps the items the keys read, the others read 1
+    let read = distinct_items(&stmt, from_names, nested_aliases);
+    let keeps_items = !grouped
+        && read
+            .iter()
+            .any(|&at| expression_draws_per_call(unaliased(&stmt.columns[at]), global_registry()));
     let token = |kind, text: &str| Token::new(kind, text, Position::default());
+    let one = || {
+        Expression::IntegerLiteral(IntegerLiteral {
+            token: token(TokenType::Integer, "1"),
+            value: 1,
+        })
+    };
+    if keeps_items {
+        // A value a key reads on every row stays listed; a drawing `(a, b)` so read, hidden
+        let aliased = Executor::build_alias_map_excluding(&stmt.columns, Some(from_names));
+        let bound: SmallVec<[_; 2]> = (stmt.distinct_on.iter())
+            .map(|key| bound_key(key, &stmt, from_names))
+            .collect();
+        let listed = |bound: &Expression| {
+            (stmt.columns.iter()).any(|item| std::ptr::eq(unaliased(item), bound))
+        };
+        // A key bound to an item reads only that one
+        let always = |item: &Expression| {
+            let named = |name: &str| aliased.get(name).is_some_and(|i| std::ptr::eq(*i, item));
+            (stmt.distinct_on.iter().zip(&bound)).any(|(key, bound)| match listed(bound) {
+                true => std::ptr::eq(&**bound, item),
+                false => reads_always(key, &named),
+            })
+        };
+        // Its place and what a key reads in its stead
+        let mut written: SmallVec<[(usize, Expression); 2]> = SmallVec::new();
+        let mut parts = Vec::new();
+        for &at in &read {
+            let item = unaliased(&stmt.columns[at]);
+            let values = match item {
+                Expression::ScalarSubquery(block) => selects(&block.subquery)?,
+                other => width(other),
+            };
+            let kept = always(item);
+            if values <= 1 && kept {
+                continue;
+            }
+            let read_as = match row_values(item) {
+                Some(values) if kept && expression_draws_per_call(item, global_registry()) => {
+                    let names = values.iter().map(|value| {
+                        let name = format!("\u{0}{at}.{}", parts.len());
+                        let alias = Identifier::new(token(TokenType::Identifier, &name), &*name);
+                        parts.push(Expression::Aliased(AliasedExpression {
+                            token: token(TokenType::Identifier, &name),
+                            expression: Box::new(unaliased(value).clone()),
+                            alias: alias.clone(),
+                        }));
+                        Expression::Identifier(alias)
+                    });
+                    Expression::ExpressionList(Box::new(ExpressionList {
+                        token: token(TokenType::Punctuator, "("),
+                        expressions: names.collect(),
+                    }))
+                }
+                _ => item.clone(),
+            };
+            written.push((at, read_as));
+        }
+        let written_of = |expr: &Expression| {
+            (written.iter()).find(|(at, _)| std::ptr::eq(unaliased(&stmt.columns[*at]), expr))
+        };
+        // A bare name reads the first item so named, one in an expression the last
+        let mut aliases: KeyMap<String, &Expression> = KeyMap::default();
+        for (name, item) in &aliased {
+            if let Some((_, read_as)) = written_of(item) {
+                aliases.insert(name.clone(), read_as);
+            }
+        }
+        let distinct_on = (stmt.distinct_on.iter().zip(&bound))
+            .map(|(key, bound)| match written_of(bound) {
+                Some((_, read_as)) => read_as.clone(),
+                None if listed(bound) || aliases.is_empty() => key.clone(),
+                None => Executor::substitute_aliases(key, &aliases),
+            })
+            .collect();
+        let mut columns: Vec<Expression> = stmt
+            .columns
+            .iter()
+            .enumerate()
+            .map(
+                |(at, item)| match read.contains(&at) && !written.iter().any(|w| w.0 == at) {
+                    true => item.clone(),
+                    false => one(),
+                },
+            )
+            .chain(parts)
+            .collect();
+        // Removing the last alias must not expose an earlier one to a subquery
+        for name in nested_aliases {
+            if let Some(last) = aliased.get(name.as_str())
+                && written_of(last).is_some()
+                && columns.iter().any(
+                    |kept| matches!(kept, Expression::Aliased(a) if a.alias.value_lower == *name),
+                )
+            {
+                return Err(Error::ColumnNotFound(name.to_string()));
+            }
+        }
+        columns.extend(unlisted(&columns));
+        drop(bound);
+        return Ok(SelectStatement {
+            columns,
+            where_clause,
+            distinct_on,
+            order_by: Vec::new(),
+            ..stmt
+        });
+    }
     let row = match grouped {
         true => Expression::FunctionCall(Box::new(FunctionCall {
             token: token(TokenType::Identifier, "COUNT"),
@@ -3498,13 +4054,12 @@ fn existence(
             order_by: Vec::new(),
             filter: None,
         })),
-        false => Expression::IntegerLiteral(IntegerLiteral {
-            token: token(TokenType::Integer, "1"),
-            value: 1,
-        }),
+        false => one(),
     };
+    let mut columns = vec![row];
+    columns.extend(unlisted(&columns));
     Ok(SelectStatement {
-        columns: vec![row],
+        columns,
         where_clause,
         group_by,
         having,
@@ -3619,6 +4174,10 @@ fn check_block_positions(sq: &SelectStatement, columns: usize) -> Result<()> {
             _ => 1,
         })
         .sum();
+    check_block_position_width(sq, width)
+}
+
+fn check_block_position_width(sq: &SelectStatement, width: usize) -> Result<()> {
     match crate::parser::scope::order_position_outside(sq, Some(width)) {
         Some(position) => Err(Error::invalid_argument(
             crate::parser::scope::order_position_message(position.value),
@@ -3653,6 +4212,48 @@ fn bound_key<'e>(
     std::borrow::Cow::Borrowed(item.map_or(key, unaliased))
 }
 
+/// The positions of the items of `stmt` its DISTINCT ON keys read, as
+/// [`bound_key`] binds them over `columns`
+fn distinct_items(
+    stmt: &SelectStatement,
+    columns: &[String],
+    nested_aliases: &[SmartString],
+) -> SmallVec<[usize; 2]> {
+    let alias_map = Executor::build_alias_map_excluding(&stmt.columns, Some(columns));
+    let at = |expr: &Expression| {
+        let at = stmt
+            .columns
+            .iter()
+            .position(|item| std::ptr::eq(expr, unaliased(item)));
+        at.into_iter()
+    };
+    let mut read = SmallVec::<[usize; 2]>::new();
+    for name in nested_aliases {
+        if let Some(item) = alias_map.get(name.as_str()) {
+            read.extend(at(item));
+        }
+    }
+    for key in &stmt.distinct_on {
+        let bound = bound_key(key, stmt, columns);
+        let mut items: SmallVec<[usize; 2]> = at(&bound).collect();
+        // Any other key reads the item its alias names last, as `with_aliases`
+        // binds it
+        if items.is_empty() {
+            for (alias, item) in &alias_map {
+                if names_any(key, &|name| name == alias) {
+                    items.extend(at(item));
+                }
+            }
+        }
+        for item in items {
+            if !read.contains(&item) {
+                read.push(item);
+            }
+        }
+    }
+    read
+}
+
 /// A block's WHERE with its SELECT aliases read as their expressions, as
 /// the general path reads them: not inside subqueries, and not where a
 /// column of the block's table has the alias's name
@@ -3666,6 +4267,50 @@ fn with_aliases<'e>(
         return std::borrow::Cow::Borrowed(where_clause);
     }
     std::borrow::Cow::Owned(Executor::substitute_aliases(where_clause, &alias_map))
+}
+
+/// Which items of an EXISTS block `stmt` its WHERE or ORDER BY reads by
+/// alias, bound over `columns` as [`with_aliases`] binds them
+fn clause_read_items(stmt: &SelectStatement, columns: &[String]) -> Vec<bool> {
+    fn visit<'e>(expr: &'e Expression, read: &mut impl FnMut(&'e Identifier, &'e Expression)) {
+        match expr {
+            Expression::Identifier(id) => read(id, expr),
+            Expression::FunctionCall(call) => {
+                for arg in &call.arguments {
+                    visit(arg, read);
+                }
+            }
+            other if Executor::alias_substitution_operands(other) => {
+                let _ = for_each_child(other, &mut |child| {
+                    visit(child, read);
+                    Ok(())
+                });
+            }
+            _ => {}
+        }
+    }
+    let alias_map = Executor::build_alias_map_excluding(&stmt.columns, Some(columns));
+    if alias_map.is_empty() {
+        return Vec::new();
+    }
+    let mut read = KeySet::default();
+    let clauses = stmt.order_by.iter().map(|o| &o.expression);
+    for expr in stmt.where_clause.as_deref().into_iter().chain(clauses) {
+        visit(expr, &mut |id, name| {
+            if let Some(&item) = alias_map.get(id.value_lower.as_str())
+                && item != name
+            {
+                read.insert(std::ptr::from_ref(item));
+            }
+        });
+    }
+    stmt.columns
+        .iter()
+        .map(|c| match c {
+            Expression::Aliased(a) => read.contains(&std::ptr::from_ref(a.expression.as_ref())),
+            _ => false,
+        })
+        .collect()
 }
 
 /// `having` of the grouped `stmt`, each bare name outside its subqueries
@@ -5007,6 +5652,8 @@ enum CutReader {
 /// of its ORDER BY; an EXISTS keeps no keys, its answer the count alone
 #[derive(Debug)]
 struct BlockOrder {
+    /// Bound WHERE terms for a table function's per-call range hint
+    function_filter: Option<Box<Expression>>,
     /// Each key over the block's row, its direction and its NULLS clause;
     /// no program for a key that is the SELECT item, whose value it keeps
     keys: Vec<(Option<SharedProgram>, bool, Option<bool>)>,
@@ -5275,13 +5922,8 @@ enum BlockSource {
     ),
     /// A table read AS OF
     AsOf(SmartString, Box<AsOfClause>),
-    /// A table function, with the WHERE's conjuncts that narrow its range,
-    /// and the LIMIT and OFFSET of a block whose first rows are its answer
-    Function(
-        Box<FunctionTableSource>,
-        Option<Box<Expression>>,
-        Option<BlockCounts>,
-    ),
+    /// A table function, with the WHERE's conjuncts that narrow its range
+    Function(Box<FunctionTableSource>, Option<Box<Expression>>),
 }
 
 impl BlockSource {
@@ -5291,9 +5933,6 @@ impl BlockSource {
         !matches!(self, Self::Cte(_))
     }
 }
-
-/// A block's LIMIT and OFFSET
-type BlockCounts = (Box<Expression>, Option<Box<Expression>>);
 
 /// A source a block's FROM names and its columns
 type NamedSource = (BlockSource, Vec<String>);
@@ -5410,6 +6049,11 @@ enum Answer {
 struct StatementBlock {
     run: StatementRun,
     form: StatementForm,
+    /// Runs as a statement solely to reuse the value of a volatile item
+    volatile_key: bool,
+    /// The error binding its clauses raised when prepared, which a run
+    /// that skips them for a zero LIMIT raises in its place
+    unbound: Option<Error>,
     /// Whether it computes a window function
     windowed: bool,
     /// The values each of its rows gives, its stars counted; 0 for an EXISTS
@@ -6202,6 +6846,8 @@ struct Builder<'e> {
     /// Whether a view whose query only its run can name may run here; an
     /// EXPLAIN runs nothing
     runs: bool,
+    /// Whether the blocks prepared now are only tried, and dropped again
+    trying: bool,
 }
 
 /// A value a block reads from a scope beyond its parent: its slot, the
@@ -6424,6 +7070,29 @@ impl Builder<'_> {
         Ok((holes, hole_exprs, hole_written))
     }
 
+    /// Each slot the statement `stmt` a block runs reads, in it or in a
+    /// statement nested in it, zero-based
+    fn statement_slots(&self, stmt: &SelectStatement) -> Result<SmallVec<[usize; 4]>> {
+        let mut read = SmallVec::new();
+        StatementWalk {
+            executor: self.executor,
+            ctx: self.ctx,
+            on: &mut |reach| match reach {
+                Reach::Param(Expression::Parameter(p)) if p.index > 0 => {
+                    read.push(p.index - 1);
+                    Ok(None)
+                }
+                Reach::Outer(expr, ..) => Ok(Some(expr.clone())),
+                Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(..) => Ok(None),
+            },
+            runs: false,
+            visible: Vec::new(),
+            ctes: self.ctes.clone(),
+        }
+        .statement(stmt, &[], 0, Check::Off)?;
+        Ok(read)
+    }
+
     /// Whether the derived table `stmt` of a block, which sees the scopes
     /// `outer`, binds a name in one of them, and the names its rows have
     fn reads_enclosing(
@@ -6440,11 +7109,16 @@ impl Builder<'_> {
                     reads = true;
                     Ok(Some(expr.clone()))
                 }
+                // Its run as written would not find the star's table
+                Reach::OuterStar(..) => {
+                    reads = true;
+                    Ok(None)
+                }
                 Reach::Param(Expression::Parameter(p)) => {
                     max_param = max_param.max(p.index);
                     Ok(None)
                 }
-                Reach::Param(_) => Ok(None),
+                Reach::Param(_) | Reach::DistinctAlias(..) => Ok(None),
             },
             runs: self.runs,
             visible: Vec::new(),
@@ -6465,7 +7139,6 @@ impl Builder<'_> {
         id: u16,
         work: &Rewritten,
     ) -> Result<()> {
-        check_block_positions(sq, star_width(own, own.columns.len()))?;
         let mut scopes = Vec::with_capacity(outer.len() + 1);
         scopes.push(own);
         scopes.extend_from_slice(outer);
@@ -6493,7 +7166,8 @@ impl Builder<'_> {
     /// The error of a subquery in a SELECT item of the grouped EXISTS block
     /// `sq`, which its run drops, reading a column of `own` outside its
     /// groups, as running the item would raise; one in an aggregate call or
-    /// in a GROUP BY item reads the rows before they group
+    /// in a GROUP BY item reads the rows before they group. A name no scope
+    /// has fails at any depth, as in an item of a block not grouped
     fn check_dropped_items(
         &self,
         sq: &SelectStatement,
@@ -6514,12 +7188,14 @@ impl Builder<'_> {
         scopes.push(own);
         scopes.extend_from_slice(outer);
         let held = held_columns(sq, &Chain { scopes: &scopes });
+        // Whether the block walked reads the groups, not the rows
+        let grouped = Cell::new(true);
         let mut on = |reach: Reach<'_>| match reach {
-            Reach::Outer(expr, 1, index) if !held.contains(&Some(index)) => {
+            Reach::Outer(expr, 1, index) if grouped.get() && !held.contains(&Some(index)) => {
                 Err(ungrouped_column(&reference_name(expr)))
             }
             Reach::Outer(expr, ..) => Ok(Some(expr.clone())),
-            Reach::Param(_) => Ok(None),
+            Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(..) => Ok(None),
         };
         let mut walk = StatementWalk {
             executor: self.executor,
@@ -6529,39 +7205,79 @@ impl Builder<'_> {
             visible: Vec::new(),
             ctes: self.ctes.clone(),
         };
-        fn after_grouping(
+        // Each block of `expr` with whether it is an EXISTS and reads the
+        // groups
+        fn blocks(
             expr: &Expression,
             registry: &FunctionRegistry,
             group_keys: &[ExprKey],
-            found: &mut impl FnMut(&SelectStatement) -> Result<()>,
+            grouped: bool,
+            found: &mut impl FnMut(&SelectStatement, bool, bool) -> Result<()>,
         ) -> Result<()> {
             match expr {
-                Expression::FunctionCall(call) if registry.is_aggregate(&call.function) => Ok(()),
-                _ if group_keys.contains(&ExprKey::of(expr)) => Ok(()),
-                Expression::ScalarSubquery(block) => found(&block.subquery),
-                Expression::Exists(block) => found(&block.subquery),
+                Expression::FunctionCall(call)
+                    if grouped && registry.is_aggregate(&call.function) =>
+                {
+                    blocks(expr, registry, group_keys, false, found)
+                }
+                _ if grouped && group_keys.contains(&ExprKey::of(expr)) => {
+                    blocks(expr, registry, group_keys, false, found)
+                }
+                Expression::ScalarSubquery(block) => found(&block.subquery, false, grouped),
+                Expression::Exists(block) => found(&block.subquery, true, grouped),
                 Expression::AllAny(block) => {
-                    after_grouping(&block.left, registry, group_keys, found)?;
-                    found(&block.subquery)
+                    blocks(&block.left, registry, group_keys, grouped, found)?;
+                    found(&block.subquery, false, grouped)
                 }
                 other => for_each_child(other, &mut |child| {
-                    after_grouping(child, registry, group_keys, found)
+                    blocks(child, registry, group_keys, grouped, found)
                 }),
             }
         }
         for item in &sq.columns {
-            after_grouping(unaliased(item), registry, &group_keys, &mut |block| {
-                walk.statement(block, &scopes, 0, Check::All).map(drop)
-            })?;
+            blocks(
+                unaliased(item),
+                registry,
+                &group_keys,
+                true,
+                &mut |block, exists, reads| {
+                    grouped.set(reads);
+                    walk.statement_of(block, &scopes, 0, Check::Names, exists)
+                        .map(drop)
+                },
+            )?;
         }
         Ok(())
     }
 
-    /// Bind the block `sq` over a join as a block over one table is bound
-    /// when prepared, computing nothing: its clauses over its FROM's scope
-    /// `own` read by position, its grouping and keys checked as `grouping`
-    /// checks them. A window function, a bare name two of its tables have, or
-    /// a grouped block's subquery binds when the block runs
+    /// The values the block `sq`, nested in a clause over `scopes`, selects:
+    /// a star counts its source's columns
+    fn block_selects(&self, sq: &SelectStatement, scopes: &[&ScopeTable]) -> Result<usize> {
+        let star = |c: &Expression| matches!(c, Expression::Star(_) | Expression::QualifiedStar(_));
+        if !sq.columns.iter().any(star) {
+            return Ok(sq.columns.len());
+        }
+        let mut on = |reach: Reach<'_>| match reach {
+            Reach::Outer(expr, ..) => Ok(Some(expr.clone())),
+            _ => Ok(None),
+        };
+        let mut walk = StatementWalk {
+            executor: self.executor,
+            ctx: self.ctx,
+            on: &mut on,
+            runs: self.runs,
+            visible: Vec::new(),
+            ctes: self.ctes.clone(),
+        };
+        let (_, names, _) = walk.statement(sq, scopes, 0, Check::Off)?;
+        Ok(names.len())
+    }
+
+    /// Bind the block `sq` (a join, or one table as a statement) as a block
+    /// over one table is bound when prepared, computing nothing: its clauses
+    /// over `own` by position, grouping and keys as `grouping` checks them; a
+    /// one-table EXISTS's items only where read, its ORDER BY unless `dropped`.
+    /// A window, a bare name two tables have or a grouped subquery binds later
     fn bind_join_block(
         &mut self,
         sq: &SelectStatement,
@@ -6569,7 +7285,7 @@ impl Builder<'_> {
         outer: &[&ScopeTable],
         id: u16,
         work: &Rewritten,
-        exists: bool,
+        (exists, dropped): (bool, bool),
     ) -> Result<()> {
         let clauses = sq
             .columns
@@ -6600,25 +7316,73 @@ impl Builder<'_> {
             .filter(|c| !matches!(c, Expression::Star(_) | Expression::QualifiedStar(_)))
             .map(unaliased)
             .collect();
-        let named = |expr: &Expression| with_aliases(expr, &sq.columns, &scope.lower).into_owned();
+        // Over one table a key or WHERE reads a subquery item's blocks as NULLs, bound once below
+        let single = own.tables.len() < 2;
+        let named_scopes: Vec<&ScopeTable> =
+            std::iter::once(own).chain(outer.iter().copied()).collect();
+        let mut selects = |block: &SelectStatement| self.block_selects(block, &named_scopes);
+        // Only what bound_key reads: the items, and whether the source is one table
+        let nulled = match single && items.iter().any(|item| mentions_subquery(item)) {
+            true => Some(SelectStatement {
+                columns: (sq.columns.iter())
+                    .map(|item| null_blocks(item, &mut selects))
+                    .collect::<Result<_>>()?,
+                table_expr: (sq.table_expr.as_deref())
+                    .filter(|from| matches!(from, Expression::TableSource(_)))
+                    .map(|from| Box::new(from.clone())),
+                ..null_block(&sq.token, 0)
+            }),
+            false => None,
+        };
+        let keyed = nulled.as_ref().unwrap_or(sq);
+        let named =
+            |expr: &Expression| with_aliases(expr, &keyed.columns, &scope.lower).into_owned();
         let mut bound: Vec<Expression> =
             sq.where_clause.as_deref().map(named).into_iter().collect();
-        // A grouped block's keys read its groups, bound with its items
+        // A grouped block's keys read its groups; one-table EXISTS ORDER BY, no positions
+        let order_key = |key: &Expression| match exists && single {
+            true => named(key),
+            false => bound_key(key, keyed, &scope.lower).into_owned(),
+        };
+        let order_by = match exists && single && dropped {
+            true => &[][..],
+            false => &sq.order_by[..],
+        };
         let keys: Vec<Expression> = match windowed {
             true => Vec::new(),
-            false => sq
-                .order_by
+            false => order_by
                 .iter()
-                .map(|ob| &ob.expression)
-                .chain(&sq.distinct_on)
-                .map(|key| bound_key(key, sq, &scope.lower).into_owned())
+                .map(|ob| order_key(&ob.expression))
+                .chain(
+                    sq.distinct_on
+                        .iter()
+                        .map(|key| bound_key(key, keyed, &scope.lower).into_owned()),
+                )
                 .collect(),
         };
         if !grouped {
             bound.extend(keys.iter().cloned());
         }
-        if !grouped && !windowed {
+        if !grouped && !windowed && !(exists && single) {
             bound.extend(items.iter().map(|item| (*item).clone()));
+        } else if !grouped && !windowed && nulled.is_some() {
+            // Those of an EXISTS its WHERE or DISTINCT ON reads
+            let read_alias = |c: &Expression| match c {
+                Expression::Aliased(a) => sq
+                    .where_clause
+                    .as_deref()
+                    .filter(|w| names_any(w, &|name| name == a.alias.value_lower.as_str()))
+                    .map(|_| a.alias.value_lower.clone()),
+                _ => None,
+            };
+            let read: SmallVec<[SmartString; 2]> =
+                sq.columns.iter().filter_map(read_alias).collect();
+            for at in distinct_items(sq, &scope.lower, &read) {
+                let item = unaliased(&sq.columns[at]);
+                if mentions_subquery(item) {
+                    bound.push(read_whole(item, &mut selects)?);
+                }
+            }
         }
         for expr in &bound {
             let expr = self.trial_rewrite(&chain, id, expr, &work.outer)?;
@@ -6678,10 +7442,13 @@ impl Builder<'_> {
         outer: &[&ScopeTable],
         parent: Option<u16>,
         form: Form<'_>,
+        volatile_key: bool,
     ) -> Result<(u16, Vec<Delegated>, bool)> {
         let id = u16::try_from(self.subqueries.len())
             .map_err(|_| Error::internal("too many prepared subqueries"))?;
         self.subqueries.push(None);
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::block_bound();
         let unnamed = ScopeTable::unnamed();
         let mut scopes = Vec::with_capacity(outer.len() + 1);
         scopes.push(&unnamed);
@@ -6689,32 +7456,15 @@ impl Builder<'_> {
         let chain = Chain { scopes: &scopes };
         let mut work = Rewritten::default();
         let (executor, ctx) = (self.executor, self.ctx);
-        // An EXISTS runs without its ORDER BY, which is still bound, and its
-        // SELECT list; one whose rows its items choose, by a window or the
-        // clauses `clause_form` names, runs as written, and so does one keyed
-        // by a position its run counts, reading a column, or one grouped and
-        // ordered whose subqueries only its run binds
-        let star = |c: &Expression| matches!(c, Expression::Star(_) | Expression::QualifiedStar(_));
-        let star_position = sq.columns.iter().any(star)
-            && sq
-                .distinct_on
-                .iter()
-                .any(|key| matches!(key, Expression::IntegerLiteral(_)));
-        let subquery_key = sq
-            .order_by
-            .iter()
-            .any(|ob| mentions_subquery(&ob.expression));
-        let dropped = matches!(form, Form::Exists(_))
-            && !clause_form(sq, false)
-            && !star_position
-            && !orders_by_merged_star_position(sq)
-            && !(grouped_block(sq)
-                && !sq.order_by.is_empty()
-                && (grouped_with_subquery(sq) || subquery_key));
+        let exists = matches!(form, Form::Exists(_));
+        let dropped = exists && exists_drops_order(sq);
+        let rewrites_items = exists_rewrites_items(sq, dropped);
         let mut max_param = 0;
         // The parameters it reads key its kept answer; one not positional
         // leaves it every parameter
         let mut params = SmallVec::<[usize; 2]>::new();
+        let mut nested_aliases = SmallVec::<[SmartString; 2]>::new();
+        let mut named_aliases = SmallVec::<[SmartString; 2]>::new();
         let (around, runs) = (self.ctes.clone(), self.runs);
         let mut walk = StatementWalk {
             executor,
@@ -6734,13 +7484,25 @@ impl Builder<'_> {
                     params.push(usize::MAX);
                     Ok(None)
                 }
+                Reach::OuterStar(..) => Ok(None),
+                Reach::DistinctAlias(alias, computed) => {
+                    let to = match computed {
+                        true => &mut nested_aliases,
+                        false => &mut named_aliases,
+                    };
+                    if !to.contains(alias) {
+                        to.push(alias.clone());
+                    }
+                    Ok(None)
+                }
             },
             runs,
             visible: Vec::new(),
             ctes: around,
         };
         // Its own CTEs stay in scope for the join's binding below
-        let walked = walk.statement_in_scope(sq, outer, 0, Check::All);
+        let unused_items = rewrites_items && !grouped_block(sq);
+        let walked = walk.statement_in_scope(sq, outer, 0, (Check::All, unused_items, exists));
         let ctes = std::mem::take(&mut walk.ctes);
         let (statement, _, own) = walked?;
         let width = form.width().unwrap_or(0);
@@ -6749,29 +7511,54 @@ impl Builder<'_> {
         }
         self.max_param = self.max_param.max(max_param);
         let joined = own.tables.len() > 1;
-        if joined {
-            if dropped {
-                check_block_positions(sq, star_width(&own, own.columns.len()))?;
-            }
+        // A run skipped for a zero LIMIT raises the error binding now keeps
+        let skips = volatile_key
+            && !self.trying
+            && sq.limit.is_some()
+            && super::row_count::static_row_counts(sq)
+                .is_none_or(|counts| (counts.limit, counts.offset) == (Some(0), 0));
+        let mut unbound = None;
+        if joined || skips {
             let around = std::mem::replace(&mut self.ctes, ctes);
-            let bound =
-                self.bind_join_block(sq, &own, outer, id, &work, matches!(form, Form::Exists(_)));
+            let bound = self.bind_join_block(sq, &own, outer, id, &work, (exists, dropped));
             self.ctes = around;
-            bound?;
+            match joined {
+                true => bound?,
+                false => unbound = bound.err(),
+            }
         }
         let statement = match dropped {
             // A join's run names its columns, so it binds what it reads
-            true if joined => SelectStatement {
+            true if !rewrites_items => SelectStatement {
                 order_by: Vec::new(),
                 ..statement
             },
             true => {
                 self.bind_dropped_order(sq, &own, outer, id, &work)?;
                 self.check_dropped_items(sq, &own, outer)?;
-                existence(executor, statement, &own.lower)?
+                let scopes: Vec<&ScopeTable> =
+                    std::iter::once(&own).chain(outer.iter().copied()).collect();
+                let mut selects = |block: &SelectStatement| self.block_selects(block, &scopes);
+                existence(
+                    executor,
+                    statement,
+                    &own.lower,
+                    (&nested_aliases, &named_aliases),
+                    &mut selects,
+                )?
             }
             false => statement,
         };
+        // A value only what its run drops reads is no slot of the block's,
+        // so that alone does not run it again for each row
+        if dropped {
+            let read = self.statement_slots(&statement)?;
+            work.outer.retain(|_, slot| read.contains(slot));
+            work.holes.retain(|(slot, _)| read.contains(slot));
+            work.written.retain(|(slot, _)| read.contains(slot));
+            work.delegated.retain(|(slot, ..)| read.contains(slot));
+            work.reads_parent = !work.holes.is_empty();
+        }
         let (identity, signature, _) = block_identity(sq, form);
         // One that binds nothing beyond itself keeps its answer across
         // statements while the tables it reads, all known, stay as they were
@@ -6798,6 +7585,8 @@ impl Builder<'_> {
                 compiled: NestedPlan::default(),
             },
             form,
+            volatile_key,
+            unbound,
             windowed: windowed_block(sq),
             width,
         };
@@ -7023,7 +7812,9 @@ impl Builder<'_> {
             outer: outer.clone(),
             ..Rewritten::default()
         };
+        let trying = std::mem::replace(&mut self.trying, true);
         let rewritten = self.rewrite(chain, Some(id), expr, &mut trial);
+        self.trying = trying;
         self.next_slot = next_slot;
         self.subqueries.truncate(blocks);
         rewritten
@@ -7252,12 +8043,11 @@ impl Builder<'_> {
     }
 
     /// How `entry` is read under the scopes `outer`, a table function's range
-    /// narrowed by `where_clause` and its first rows cut by `counts`
+    /// narrowed by `where_clause`
     fn entry_read(
         &mut self,
         entry: &Expression,
         where_clause: Option<&Expression>,
-        counts: impl FnOnce() -> Option<BlockCounts>,
         outer: &[&ScopeTable],
     ) -> Result<FromEntry> {
         let executor = self.executor;
@@ -7338,7 +8128,7 @@ impl Builder<'_> {
                 let range = function_range(where_clause, name);
                 FromEntry::Source(
                     Some(name.clone()),
-                    BlockSource::Function(function.clone(), range, counts()),
+                    BlockSource::Function(function.clone(), range),
                     Executor::tvf_columns(function)?,
                 )
             }
@@ -7384,13 +8174,13 @@ impl Builder<'_> {
                     ..
                 }
         );
+        let exists = matches!(form, Form::Exists(_));
         let registry = global_registry();
-        if statement_form_block(sq, counts_rows, registry) {
-            return self.statement_block(sq, outer, parent, form);
+        if clause_block(sq, counts_rows) || statement_order(sq, registry) {
+            return self.statement_block(sq, outer, parent, form, false);
         }
         // EXISTS, value and grouped blocks pick candidates by their correlation equalities
         let picks = grouped_block(sq) || !matches!(form, Form::Scalar);
-        let registry = global_registry();
         // A source's columns have no type, as a statement's own source's
         let over_source = |name: Option<SmartString>, source: BlockSource, columns: Vec<String>| {
             let schema = CompactArc::new(untyped_schema(
@@ -7404,7 +8194,7 @@ impl Builder<'_> {
             // A join runs with the block as one statement: for each call when
             // it reads an enclosing scope, else once per run
             Some(Expression::JoinSource(_)) => {
-                return self.statement_block(sq, outer, parent, form);
+                return self.statement_block(sq, outer, parent, form, false);
             }
             // A block without FROM reads one row without columns, under no name
             None => (
@@ -7413,29 +8203,20 @@ impl Builder<'_> {
                 CompactArc::new(Schema::new("", Vec::new())),
                 ScopeTable::unnamed(),
             ),
-            Some(entry) => {
-                // Without a WHERE, an ORDER BY or a DISTINCT ON a table
-                // function's first rows are the answer
-                let counts = || {
-                    sq.limit
-                        .clone()
-                        .filter(|_| {
-                            sq.where_clause.is_none()
-                                && sq.order_by.is_empty()
-                                && sq.distinct_on.is_empty()
-                        })
-                        .map(|limit| (limit, sq.offset.clone()))
-                };
-                match self.entry_read(entry, sq.where_clause.as_deref(), counts, outer)? {
-                    FromEntry::Statement => return self.statement_block(sq, outer, parent, form),
-                    FromEntry::Table(table, name, schema) => {
-                        let scope = ScopeTable::of_table(name, &schema, names_rowid(sq))?;
-                        (Some(table), None, schema, scope)
-                    }
-                    FromEntry::Source(name, source, columns) => over_source(name, source, columns),
+            Some(entry) => match self.entry_read(entry, sq.where_clause.as_deref(), outer)? {
+                FromEntry::Statement => {
+                    return self.statement_block(sq, outer, parent, form, false);
                 }
-            }
+                FromEntry::Table(table, name, schema) => {
+                    let scope = ScopeTable::of_table(name, &schema, names_rowid(sq))?;
+                    (Some(table), None, schema, scope)
+                }
+                FromEntry::Source(name, source, columns) => over_source(name, source, columns),
+            },
         };
+        if volatile_alias_keys(sq, registry, Some(&scope.lower), exists) {
+            return self.statement_block(sq, outer, parent, form, true);
+        }
         // A star stands for its source's columns, which then count
         let starred = match form.width() {
             Some(width) => {
@@ -7453,15 +8234,58 @@ impl Builder<'_> {
         let id = u16::try_from(self.subqueries.len())
             .map_err(|_| Error::internal("too many prepared subqueries"))?;
         self.subqueries.push(None);
+        #[cfg(feature = "test-failpoints")]
+        crate::test_failpoints::block_bound();
 
         let mut scopes: Vec<&ScopeTable> = Vec::with_capacity(outer.len() + 1);
         scopes.push(&scope);
         scopes.extend_from_slice(outer);
         let chain = Chain { scopes: &scopes };
         let mut work = Rewritten::default();
+        let mut exists_width = None;
         // The SELECT values a member is read from: one, or a row's
         let values = match form {
-            Form::Exists(_) => Vec::new(),
+            // An EXISTS computes no value, but its names resolve: a grouped
+            // block's are checked where it groups
+            Form::Exists(_) => {
+                if !grouped_block(sq) {
+                    let items = Level {
+                        scopes: scopes.clone(),
+                        inside: scopes.len(),
+                        aliases: Vec::new(),
+                        check: Check::Names,
+                        distinct_key: false,
+                    };
+                    let mut walk = StatementWalk {
+                        executor: self.executor,
+                        ctx: self.ctx,
+                        on: &mut |reach| {
+                            if let Reach::Param(Expression::Parameter(param)) = reach {
+                                self.max_param = self.max_param.max(param.index);
+                            }
+                            Ok(None)
+                        },
+                        runs: false,
+                        visible: Vec::new(),
+                        ctes: self.ctes.clone(),
+                    };
+                    let mut width = 0;
+                    for item in &sq.columns {
+                        width += match item {
+                            Expression::QualifiedStar(star) => {
+                                qualified_star_in(star, &scopes)?.len()
+                            }
+                            Expression::Star(_) => star_width(&scope, scope.columns.len()),
+                            _ => {
+                                walk.expr(unaliased(item), &items)?;
+                                1
+                            }
+                        };
+                    }
+                    exists_width = Some(width);
+                }
+                Vec::new()
+            }
             Form::Scalar | Form::Members { .. } => sq
                 .columns
                 .iter()
@@ -7512,7 +8336,6 @@ impl Builder<'_> {
         // A LIMIT or OFFSET chooses the rows the block answers from, by its
         // ORDER BY, whose keys read the block's row and enclosing values as
         // its WHERE does; an EXISTS needs the count alone
-        let exists = matches!(form, Form::Exists(_));
         let cut =
             sq.limit.is_some() || sq.offset.is_some() || (!sq.distinct_on.is_empty() && !exists);
         let chooses = cut && !exists;
@@ -7522,7 +8345,10 @@ impl Builder<'_> {
         // the member reads
         let mut row_keys = vec![None; if values.len() > 1 { values.len() } else { 0 }];
         let mut repeats = Vec::new();
-        check_block_positions(sq, star_width(&scope, scope.columns.len()))?;
+        match exists_width {
+            Some(width) => check_block_position_width(sq, width)?,
+            None => check_block_positions(sq, star_width(&scope, scope.columns.len()))?,
+        }
         for ob in &sq.order_by {
             // A key naming one of a row's values, by its alias, its position or
             // as written, sorts by that value as a single item's does
@@ -7595,6 +8421,8 @@ impl Builder<'_> {
             }
         }
         let mut distinct_keys = Vec::new();
+        // The keys as written: a rewritten subquery no longer shows what it calls
+        let mut distinct_written = Vec::new();
         for key in &sq.distinct_on {
             // A bare alias reads its item, as an ORDER BY key does
             let item = match key {
@@ -7610,7 +8438,10 @@ impl Builder<'_> {
             };
             let key = item.unwrap_or_else(|| with_aliases(key, &sq.columns, &scope.columns));
             match cut {
-                true => distinct_keys.push(self.rewrite(&chain, Some(id), &key, &mut work)?),
+                true => {
+                    distinct_keys.push(self.rewrite(&chain, Some(id), &key, &mut work)?);
+                    distinct_written.push(key.into_owned());
+                }
                 false => bound_only.push(self.trial_rewrite(&chain, id, &key, &work.outer)?),
             }
         }
@@ -7730,6 +8561,10 @@ impl Builder<'_> {
             }
             None => None,
         };
+        let function_filter = (cut && matches!(source, Some(BlockSource::Function(..))))
+            .then(|| conjunction(candidates.iter().chain(&filter).cloned().collect()))
+            .flatten()
+            .map(Box::new);
         let candidates = compile(&candidates)?;
         for key in &bound_only {
             compile_with(&own, key)?;
@@ -7740,6 +8575,7 @@ impl Builder<'_> {
                     count.as_deref().map(|c| compile_with(&own, c)).transpose()
                 };
                 Some(Box::new(BlockOrder {
+                    function_filter,
                     item: match row_keys.is_empty() {
                         true => order_keys.iter().position(|(key, ..)| key.is_none()),
                         false => None,
@@ -7783,6 +8619,38 @@ impl Builder<'_> {
         let (holes, hole_exprs, hole_written) = self.compiled_holes(outer, parent, &work)?;
         let correlated = work.reads_parent || !work.delegated.is_empty();
         let mut grouping = grouping;
+        let runs = match (correlated, parent) {
+            (false, _) => BlockRuns::Once,
+            (true, Some(_)) if holes.is_empty() => {
+                let draws = if exists {
+                    let group_items = if grouping.is_some() {
+                        group_by_expressions(self.executor, sq, &scope.columns)?
+                    } else {
+                        Vec::new()
+                    };
+                    let having = sq
+                        .having
+                        .as_deref()
+                        .map(|having| grouped_having(self.executor, sq, having))
+                        .transpose()?;
+                    let used_items = where_clause
+                        .as_deref()
+                        .into_iter()
+                        .chain(&group_items)
+                        .chain(&having)
+                        .chain(&distinct_written);
+                    exists_draws_per_call(sq, registry, used_items)
+                } else {
+                    statement_draws_per_call(sq, registry)
+                };
+                if draws {
+                    BlockRuns::PerCall
+                } else {
+                    BlockRuns::PerParentRow
+                }
+            }
+            (true, _) => BlockRuns::PerCall,
+        };
         if let Some(grouping) = grouping.as_mut() {
             // Without FROM it groups its one row here, as its correlated form does
             if table.is_some()
@@ -7820,12 +8688,7 @@ impl Builder<'_> {
             grouping,
             order,
             parent,
-            // One reading none of its parent's row answers once per parent row
-            runs: match (correlated, parent) {
-                (false, _) => BlockRuns::Once,
-                (true, Some(_)) if holes.is_empty() => BlockRuns::PerParentRow,
-                (true, _) => BlockRuns::PerCall,
-            },
+            runs,
             holes,
             hole_exprs,
             hole_written,
@@ -9286,6 +10149,7 @@ impl PreparedSelect {
             projected_reads: SmallVec::new(),
             ctes: Vec::new(),
             runs,
+            trying: false,
         };
         let mut work = Rewritten::default();
         let mut run_slots = Vec::new();
@@ -9928,6 +10792,7 @@ impl PreparedGrouped {
             projected_reads: SmallVec::new(),
             ctes: Vec::new(),
             runs: true,
+            trying: false,
         };
         let mut run_slots = Vec::new();
         fn rewrite(
@@ -10963,6 +11828,7 @@ impl PreparedDml {
             projected_reads: SmallVec::new(),
             ctes: Vec::new(),
             runs,
+            trying: false,
         };
         let mut work = Rewritten::default();
         // A value that reads no row is computed once per run, as a run slot
@@ -11541,6 +12407,7 @@ impl JoinBlocks {
             projected_reads: SmallVec::new(),
             ctes: Vec::new(),
             runs: true,
+            trying: false,
         };
         // A side read as rows from a source the blocks read, as a block's
         // FROM, or streamed; one they cannot read keeps its own conditions
@@ -11552,7 +12419,7 @@ impl JoinBlocks {
             if !rows_sides[i] || matches!(entry, Expression::JoinSource(_)) {
                 continue;
             }
-            side_sources[i] = match builder.entry_read(entry, side_filters[i], || None, &[])? {
+            side_sources[i] = match builder.entry_read(entry, side_filters[i], &[])? {
                 FromEntry::Source(_, BlockSource::View(..) | BlockSource::Derived(..), _) => {
                     Some(SideSource::Stream)
                 }
@@ -11574,23 +12441,11 @@ impl JoinBlocks {
             let Some(filter) = filter else {
                 continue;
             };
-            // A condition whose subquery reads the other side is the joined row's
-            let mut parts = Vec::new();
-            conjuncts(filter, &mut parts);
-            let mut own = Vec::new();
-            for part in parts {
-                let other = 2 >> i;
-                match mentions_subquery(part)
-                    && sides_read_within(executor, ctx, part, &scope, left_width)? & other != 0
-                {
-                    true => {
-                        crossed = true;
-                        moved.push(part.clone())
-                    }
-                    false => own.push(part.clone()),
-                }
-            }
-            let Some(filter) = conjunction(own) else {
+            let (own, crossing) =
+                crossing_parts(executor, ctx, i, filter, &scope, left_width, true)?;
+            crossed |= !crossing.is_empty();
+            moved.extend(crossing);
+            let Some(filter) = own else {
                 continue;
             };
             let filter = &*written[i].insert(filter);
@@ -11894,7 +12749,7 @@ impl Executor {
     ) -> Result<CompactArc<Schema>> {
         let mut on = |reach: Reach<'_>| match reach {
             Reach::Outer(..) => Err(Error::internal("a join side naming an enclosing column")),
-            Reach::Param(_) => Ok(None),
+            Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(..) => Ok(None),
         };
         let mut walk = StatementWalk {
             executor: self,
@@ -12335,7 +13190,7 @@ impl Executor {
             return Ok(None);
         };
         let rows = match (source, limit) {
-            (BlockSource::Function(function, range, _), Some(limit)) => {
+            (BlockSource::Function(function, range), Some(limit)) => {
                 let first = Some(limit.saturating_add(offset));
                 let (mut rows, columns) =
                     self.tvf_rows(function, None, range.as_deref(), first, ctx)?;
@@ -12796,14 +13651,74 @@ pub(crate) fn mentions_subquery(expr: &Expression) -> bool {
     }
 }
 
+/// The conditions `filter` of side `side` (0 the left, 1 the right) of the
+/// joined row `scope`, the left side its first `left_width` columns: the
+/// parts the side keeps, and those whose subquery reads the other side,
+/// which the joined row asks. A view a subquery names runs only when `runs`
+fn crossing_parts(
+    executor: &Executor,
+    ctx: &ExecutionContext,
+    side: usize,
+    filter: &Expression,
+    scope: &ScopeTable,
+    left_width: usize,
+    runs: bool,
+) -> Result<(Option<Expression>, Vec<Expression>)> {
+    let mut parts = Vec::new();
+    conjuncts(filter, &mut parts);
+    let (mut kept, mut moved) = (Vec::new(), Vec::new());
+    let other = 2 >> side;
+    for part in parts {
+        match mentions_subquery(part)
+            && sides_read_within(executor, ctx, part, scope, left_width, runs)? & other != 0
+        {
+            true => moved.push(part.clone()),
+            false => kept.push(part.clone()),
+        }
+    }
+    Ok((conjunction(kept), moved))
+}
+
+/// [`crossing_parts`] of a join's WHERE split by `split` over the joined row
+/// of `join`'s `sides`, as EXPLAIN shows it: no view runs. The moved parts
+/// join the third part, the joined row's. None when the sides' columns are
+/// not known or a name does not bind
+pub(crate) fn explain_crossing_parts(
+    executor: &Executor,
+    ctx: &ExecutionContext,
+    join: &JoinTableSource,
+    sides: &JoinSides,
+    split: &[Option<Expression>; 3],
+) -> Option<[Option<Expression>; 3]> {
+    let [left, right] = side_scopes(join, sides).ok()??;
+    let left_width = left.columns.len();
+    let scope = ScopeTable::joined(join, left, right).by_position();
+    let mut own = [None, None];
+    let mut moved = Vec::new();
+    for (i, filter) in split[..2].iter().enumerate() {
+        let Some(filter) = filter else {
+            continue;
+        };
+        let (kept, crossing) =
+            crossing_parts(executor, ctx, i, filter, &scope, left_width, false).ok()?;
+        own[i] = kept;
+        moved.extend(crossing);
+    }
+    let [l, r] = own;
+    let joined = conjunction(split[2].iter().cloned().chain(moved).collect());
+    Some([l, r, joined])
+}
+
 /// The sides of the joined row `scope`, the left one its first `left_width`
-/// columns, that a subquery of `expr` reads: bit 0 the left, bit 1 the right
+/// columns, that a subquery of `expr` reads: bit 0 the left, bit 1 the right.
+/// A view a subquery names runs only when `runs`
 fn sides_read_within(
     executor: &Executor,
     ctx: &ExecutionContext,
     expr: &Expression,
     scope: &ScopeTable,
     left_width: usize,
+    runs: bool,
 ) -> Result<u8> {
     let mut read = 0;
     let mut on = |reach: Reach<'_>| match reach {
@@ -12813,13 +13728,22 @@ fn sides_read_within(
             }
             Ok(Some(expr.clone()))
         }
-        Reach::Param(_) => Ok(None),
+        Reach::OuterStar(1, columns) => {
+            if columns.start < left_width {
+                read |= 1;
+            }
+            if columns.end > left_width {
+                read |= 2;
+            }
+            Ok(None)
+        }
+        Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(..) => Ok(None),
     };
     let mut walk = StatementWalk {
         executor,
         ctx,
         on: &mut on,
-        runs: true,
+        runs,
         visible: Vec::new(),
         ctes: Vec::new(),
     };
@@ -13539,16 +14463,9 @@ impl Executor {
                 }
                 (Self::values_columns(values), rows)
             }
-            BlockSource::Function(function, range, counts) => {
-                // A count the block cannot read is its error, raised when it runs
-                let first = counts.as_ref().and_then(|(limit, offset)| {
-                    use super::row_count::row_count;
-                    let limit = row_count(limit, ctx, "LIMIT").ok()?;
-                    let offset = offset.as_deref().map(|o| row_count(o, ctx, "OFFSET"));
-                    Some(limit.saturating_add(offset.transpose().ok()?.unwrap_or(0)))
-                });
+            BlockSource::Function(function, range) => {
                 let (mut rows, columns) =
-                    self.tvf_rows(function, None, range.as_deref(), first, ctx)?;
+                    self.tvf_rows(function, None, range.as_deref(), None, ctx)?;
                 let rows = result_rows(&mut *rows).collect::<Result<RowVec>>()?;
                 (columns, rows)
             }
@@ -15761,13 +16678,106 @@ enum BlockInput {
     Rows(SourceRows),
     /// The same, read when a call first needs them
     Lazy(std::cell::OnceCell<SourceRows>),
+    /// A cut table function's arguments, evaluated on first use
+    Function(Box<FunctionInput>),
+}
+
+#[derive(Default)]
+struct FunctionInput {
+    arguments: OnceCell<Result<Vec<Value>>>,
+    /// The rows made so far for calls whose range reads no outer row, and
+    /// the count the stream was opened with
+    made: OnceCell<(Option<usize>, Arc<parking_lot::Mutex<MadeRows>>)>,
+}
+
+/// A table function's rows its calls in one run have read so far, and the
+/// stream past them; each row is made once, by the first call that reaches it
+struct MadeRows {
+    rows: Arc<Vec<(i64, Row)>>,
+    /// None once the stream ended
+    rest: Option<FunctionRows>,
+    error: Option<Error>,
+}
+
+/// The rows held while a [`MadeScanner`] extends the shared ones in place
+static NO_MADE_ROWS: std::sync::LazyLock<Arc<Vec<(i64, Row)>>> =
+    std::sync::LazyLock::new(|| Arc::new(Vec::new()));
+
+/// One call's read of [`MadeRows`]: the rows made, then the stream
+struct MadeScanner {
+    made: Arc<parking_lot::Mutex<MadeRows>>,
+    rows: Arc<Vec<(i64, Row)>>,
+    at: Option<usize>,
+    err: Option<Error>,
+}
+
+impl MadeScanner {
+    fn new(made: &Arc<parking_lot::Mutex<MadeRows>>) -> Self {
+        Self {
+            rows: Arc::clone(&made.lock().rows),
+            made: Arc::clone(made),
+            at: None,
+            err: None,
+        }
+    }
+
+    /// Whether row `at` is made: by another call already, or from the stream.
+    /// Kept out of [`Scanner::next`], whose rows already made take no frame
+    #[inline(never)]
+    fn make(&mut self, at: usize) -> bool {
+        // Without this call's handle the shared rows grow without a copy
+        self.rows = Arc::clone(&NO_MADE_ROWS);
+        let mut made = self.made.lock();
+        let MadeRows { rows, rest, error } = &mut *made;
+        if at >= rows.len()
+            && let Some(stream) = rest
+        {
+            if QueryResult::next(stream) {
+                let id = rows.len() as i64;
+                Arc::make_mut(rows).push((id, QueryResult::take_row(stream)));
+            } else {
+                *error = stream.last_error();
+                *rest = None;
+            }
+        }
+        self.rows = Arc::clone(rows);
+        if at < self.rows.len() {
+            return true;
+        }
+        self.err = error.clone();
+        false
+    }
+}
+
+impl Scanner for MadeScanner {
+    fn next(&mut self) -> bool {
+        let at = self.at.map_or(0, |at| at + 1);
+        self.at = Some(at);
+        at < self.rows.len() || self.make(at)
+    }
+
+    fn row(&self) -> &Row {
+        &self.rows[self.at.unwrap_or(0)].1
+    }
+
+    fn current_row_id(&self) -> i64 {
+        self.rows[self.at.unwrap_or(0)].0
+    }
+
+    fn err(&self) -> Option<&Error> {
+        self.err.as_ref()
+    }
+
+    fn close(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl BlockInput {
     fn table(&self) -> Option<&dyn Table> {
         match self {
             Self::Table(table) => Some(&**table),
-            Self::Rows(_) | Self::Lazy(_) => None,
+            Self::Rows(_) | Self::Lazy(_) | Self::Function(_) => None,
         }
     }
 
@@ -15776,6 +16786,7 @@ impl BlockInput {
             Self::Table(table) => table.row_count_hint(),
             Self::Rows(rows) => rows.len(),
             Self::Lazy(rows) => rows.get().map_or(1, |rows| rows.len()),
+            Self::Function(_) => 1,
         }
     }
 }
@@ -15947,6 +16958,8 @@ struct BlockState {
     point_rows: RefCell<RowVec>,
     /// The row ids an index count reads, kept for the next call
     count_ids: RefCell<Option<Box<CountIds>>>,
+    /// A cut block's LIMIT and OFFSET, read on its first call
+    counts: std::cell::OnceCell<(Option<usize>, usize)>,
 }
 
 /// The row ids of one index probe and the scratch it reads them with
@@ -15968,6 +16981,16 @@ impl<'a> PreparedRunner<'a> {
         let mut tables = BlockTables::with_capacity(prepared.subqueries.len());
         for sq in &prepared.subqueries {
             if let Some(source) = &sq.source {
+                if matches!(source, BlockSource::Function(..))
+                    && sq.order.as_ref().is_some_and(|order| {
+                        order.limit.is_some()
+                            || order.offset.is_some()
+                            || matches!(sq.answer, Answer::Exists(_))
+                    })
+                {
+                    tables.push(Some(BlockInput::Function(Box::default())));
+                    continue;
+                }
                 let input = match source.lazy() {
                     true => match executor.source_holds(source)? {
                         true => BlockInput::Lazy(std::cell::OnceCell::new()),
@@ -16055,11 +17078,132 @@ impl<'a> PreparedRunner<'a> {
                 rows: CompactArc::clone(self.lazy_rows(index, read)?),
                 at: None,
             })),
+            Some(BlockInput::Function(args)) => self.block_function_scan(index, args, None),
             None => Ok(Box::new(OneRow {
                 row: Row::new(),
                 read: false,
             })),
         }
+    }
+
+    /// A cut table function opens a stream for this call over its kept arguments
+    fn block_function_scan(
+        &self,
+        index: usize,
+        input: &FunctionInput,
+        first: Option<usize>,
+    ) -> Result<Box<dyn Scanner>> {
+        let sq = &self.prepared.subqueries[index];
+        let Some(BlockSource::Function(function, ..)) = &sq.source else {
+            return Err(Error::internal("a function scan has no table function"));
+        };
+        let filter = sq.order.as_ref().and_then(|o| o.function_filter.as_deref());
+        let registry = global_registry();
+        let params = self.blocks[index].buffer.borrow();
+        let failed = self.blocks[index].failed.borrow();
+        let empty = Row::new();
+        let exec = self.exec_over(&empty, &params).with_failed(&failed);
+        let mut vm = ExprVM::new();
+        let mut value = |expr: &Expression| match expr {
+            Expression::Parameter(param) if param.index > 0 => {
+                exec.param_ref(param.index - 1).ok().cloned()
+            }
+            expr => extract_literal_value(expr).or_else(|| {
+                let program = compile_with(&CompileContext::bound(registry), expr).ok()?;
+                vm.execute(&program, &exec).ok()
+            }),
+        };
+        if filter.is_some_and(|filter| {
+            super::query::any_constant_term(filter, registry, &mut |expr| {
+                matches!(value(expr), Some(Value::Boolean(false) | Value::Null(_)))
+            })
+        }) {
+            // The function's columns are checked as on a call that reads it
+            if !source_fits(&Executor::tvf_columns(function)?, &sq.schema) {
+                return Err(Error::SchemaChanged {
+                    table: function.function.value.to_string(),
+                });
+            }
+            return Ok(Box::new(PointRows {
+                rows: RowVec::new(),
+                at: None,
+            }));
+        }
+        let range = filter.and_then(|filter| {
+            Executor::tvf_range_hint(
+                filter,
+                |expr| bound_column(expr) == Some(0),
+                |expr| statement_constant(expr, registry).then(|| value(expr))?,
+            )
+        });
+        let read_arguments = || {
+            input
+                .arguments
+                .get_or_init(|| Executor::tvf_arguments(function, &self.ctx))
+                .clone()
+        };
+        // The function and this call's arguments narrowed to its range, and
+        // whether the range moved them
+        let mut narrowed = None;
+        if let Some(range) = range {
+            let tvf = Executor::tvf_of(function)?;
+            let mut arguments = read_arguments()?;
+            Executor::narrow_tvf_arguments(&*tvf, &mut arguments, Some(range));
+            let written = input
+                .arguments
+                .get()
+                .and_then(|written| written.as_ref().ok());
+            // Stored identity, not SQL equality: 1.0 and 1 are equal in SQL,
+            // yet a function may give them different rows
+            let narrows = !written.is_some_and(|written| {
+                written.len() == arguments.len()
+                    && written
+                        .iter()
+                        .zip(&arguments)
+                        .all(|(written, narrowed)| written.stored_identical(narrowed))
+            });
+            narrowed = Some((tvf, arguments, narrows));
+        }
+        // Calls whose range leaves the arguments as written read one stream:
+        // each row is made once, by the first call that reaches it. One whose
+        // constant term keeps no row returned above
+        let shares = !narrowed.as_ref().is_some_and(|(.., narrows)| *narrows) && !sq.uncorrelated();
+        if shares
+            && let Some((count, made)) = input.made.get()
+            && *count == first
+        {
+            super::result::OrderLimitPath::PreparedFunctionCut.taken();
+            // A stream that ended without an error has made all its rows
+            let ended = made.lock();
+            if ended.rest.is_none() && ended.error.is_none() {
+                let rows = Arc::clone(&ended.rows);
+                return Ok(Box::new(PointRows { rows, at: None }));
+            }
+            drop(ended);
+            return Ok(Box::new(MadeScanner::new(made)));
+        }
+        let (tvf, arguments) = match narrowed {
+            Some((tvf, arguments, _)) => (tvf, arguments),
+            None => (Executor::tvf_of(function)?, read_arguments()?),
+        };
+        let (rows, columns) =
+            Executor::generate_tvf(function, &*tvf, &arguments, &self.ctx, first)?;
+        if !source_fits(&columns, &sq.schema) {
+            return Err(Error::SchemaChanged {
+                table: function.function.value.to_string(),
+            });
+        }
+        super::result::OrderLimitPath::PreparedFunctionCut.taken();
+        if shares && input.made.get().is_none() {
+            let made = Arc::new(parking_lot::Mutex::new(MadeRows {
+                rows: Arc::new(Vec::new()),
+                rest: Some(rows),
+                error: None,
+            }));
+            let _ = input.made.set((first, Arc::clone(&made)));
+            return Ok(Box::new(MadeScanner::new(&made)));
+        }
+        Ok(Box::new(rows))
     }
 
     /// The rows of block `index`'s source, read on the first call that needs them
@@ -16203,6 +17347,7 @@ impl<'a> PreparedRunner<'a> {
                     feed_vm: RefCell::new(None),
                     point_rows: RefCell::new(RowVec::new()),
                     count_ids: RefCell::new(None),
+                    counts: std::cell::OnceCell::new(),
                 })
                 .collect(),
             base,
@@ -17370,6 +18515,13 @@ impl<'a> PreparedRunner<'a> {
             params.clone_from(&self.blocks[parent as usize].buffer.borrow());
             failed.extend(self.blocks[parent as usize].failed.borrow().iter().cloned());
         }
+        // LIMIT 0 without an OFFSET answers no row and computes nothing of
+        // the WHERE, as a statement's does
+        if let Some(order) = &sq.order
+            && self.counts(index, order, vm, &params)? == (Some(0), 0)
+        {
+            return Ok(());
+        }
         let mut hole_ctx = self.exec_over(caller.row, &self.base);
         hole_ctx.row2 = caller.row2;
         for (slot, hole) in self.holes_of(index, site) {
@@ -18240,6 +19392,34 @@ impl PreparedRunner<'_> {
         Ok(value.unwrap_or_else(Value::null_unknown))
     }
 
+    /// Block `index`'s LIMIT, if any, and OFFSET, both checked. They read
+    /// literals and parameters only, which stand in the buffer before a
+    /// fill, so the run's first call reads them for every call
+    fn counts(
+        &self,
+        index: usize,
+        order: &BlockOrder,
+        vm: &mut ExprVM,
+        params: &[Value],
+    ) -> Result<(Option<usize>, usize)> {
+        let kept = &self.blocks[index].counts;
+        if let Some(&counts) = kept.get() {
+            return Ok(counts);
+        }
+        let empty = Row::new();
+        let none = self.exec_over(&empty, params);
+        let mut count = |program: &Option<SharedProgram>, clause| {
+            program
+                .as_ref()
+                .map(|program| super::row_count::count_of(vm.execute(program, &none)?, clause))
+                .transpose()
+        };
+        let limit = count(&order.limit, "LIMIT")?;
+        let counts = (limit, count(&order.offset, "OFFSET")?.unwrap_or(0));
+        let _ = kept.set(counts);
+        Ok(counts)
+    }
+
     /// The rows block `index` answers from for the buffer filled, with
     /// their key values: those its WHERE passes in its ORDER BY, a tie in
     /// the order read, the first of each DISTINCT ON key, past its OFFSET
@@ -18257,20 +19437,12 @@ impl PreparedRunner<'_> {
         let mut vm = self.blocks[index].vm.borrow_mut();
         let params = self.blocks[index].buffer.borrow();
         let slots_failed = self.blocks[index].failed.borrow();
-        let empty = Row::new();
-        let none = self.exec_over(&empty, &params);
-        let mut count = |program: &Option<SharedProgram>, clause| {
-            program
-                .as_ref()
-                .map(|program| super::row_count::count_of(vm.execute(program, &none)?, clause))
-                .transpose()
-        };
-        let limit = count(&order.limit, "LIMIT")?;
-        let offset = count(&order.offset, "OFFSET")?.unwrap_or(0);
+        let (limit, offset) = self.counts(index, order, &mut vm, &params)?;
         if !order.keys.is_empty() && (limit.is_some() || offset > 0) {
             super::result::OrderLimitPath::PreparedBlockCut.taken();
         }
-        let mut keep = limit.map_or(usize::MAX, |limit| limit.saturating_add(offset));
+        let requested = limit.map(|limit| limit.saturating_add(offset));
+        let mut keep = requested.unwrap_or(usize::MAX);
         if keep == 0 {
             return Ok(Vec::new());
         }
@@ -18286,13 +19458,21 @@ impl PreparedRunner<'_> {
             true => self.top_rows(index, order, keep)?,
             false => None,
         };
-        let mut scanner = match top {
-            Some(rows) => self.widened_block(index, Box::new(PointRows { rows, at: None })),
-            None if pushed => {
+        let mut scanner = match (top, &self.tables[index]) {
+            (Some(rows), _) => self.widened_block(index, Box::new(PointRows { rows, at: None })),
+            (None, Some(BlockInput::Function(args))) => {
+                let first = requested.filter(|_| {
+                    order.function_filter.is_none()
+                        && order.keys.is_empty()
+                        && order.distinct.is_empty()
+                });
+                self.block_function_scan(index, args, first)?
+            }
+            (None, _) if pushed => {
                 let bound = self.blocks[index].bound.borrow();
                 self.point_or_scan(index, bound.as_ref().map(BoundPushdown::expr))?
             }
-            None => self.scan(index, None)?,
+            (None, _) => self.scan(index, None)?,
         };
         let (mut kept, mut all) = (Vec::new(), Vec::new());
         // The worst row held on top, which a better one replaces
@@ -18308,7 +19488,10 @@ impl PreparedRunner<'_> {
                 {
                     continue;
                 }
-                if !self.passes_rest(sq, &mut vm, &exec, &slots_failed)? {
+                // fill already checked the failed slots this cut reads itself.
+                if let Some(filter) = &sq.filter
+                    && !vm.execute_bool_checked(filter, &exec)?
+                {
                     continue;
                 }
             }
@@ -18362,13 +19545,9 @@ impl PreparedRunner<'_> {
                     .then(tie.cmp(&worst.tie))
                     .is_lt()
             {
-                let row = row.clone();
-                *worst = HeldRow {
-                    keys,
-                    tie,
-                    row,
-                    order,
-                };
+                worst.keys = keys;
+                worst.tie = tie;
+                worst.row.copy_from(row);
             }
         }
         if let Some(err) = scanner.err() {
@@ -19563,6 +20742,25 @@ impl PreparedRunner<'_> {
         site: &HoleSet,
         read_ahead: bool,
     ) -> Result<Box<dyn crate::storage::traits::QueryResult>> {
+        let statement = &block.run.statement;
+        if block.volatile_key && statement.limit.is_some() {
+            let kept = &self.blocks[index].counts;
+            let counts = match kept.get() {
+                Some(&counts) => counts,
+                None => {
+                    let counts = super::row_count::row_counts(statement, &self.ctx)?;
+                    let counts = (counts.limit, counts.offset);
+                    let _ = kept.set(counts);
+                    counts
+                }
+            };
+            if counts == (Some(0), 0) {
+                if let Some(e) = &block.unbound {
+                    return Err(e.clone());
+                }
+                return Ok(Box::new(super::result::ExecResult::empty()));
+            }
+        }
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::prepared_strategy_ran(
             crate::test_failpoints::PreparedStrategy::BlockStatement,
@@ -19572,7 +20770,7 @@ impl PreparedRunner<'_> {
             .ctx
             .with_slot_params(self.blocks[index].buffer.borrow().clone());
         self.executor.execute_select_with_plan(
-            &block.run.statement,
+            statement,
             &ctx,
             Some(&block.run.classification),
             Some(&block.run.compiled),

@@ -362,6 +362,19 @@ impl Row {
         self.storage.make_mut().get_mut(index)
     }
 
+    /// Becomes a copy of `other`, reusing its own value buffer when both rows
+    /// own their values at the same length; a value's own heap part, a long
+    /// TEXT's, may still be allocated
+    #[inline]
+    pub(crate) fn copy_from(&mut self, other: &Row) {
+        match (&mut self.storage, &other.storage) {
+            (RowStorage::Owned(values), RowStorage::Owned(from)) if values.len() == from.len() => {
+                values.clone_from_slice(from);
+            }
+            _ => *self = other.clone(),
+        }
+    }
+
     /// Set a value at the given index (triggers copy-on-write if shared)
     pub fn set(&mut self, index: usize, value: Value) -> Result<()> {
         let vec = self.storage.make_mut();
@@ -954,5 +967,33 @@ mod tests {
         ]));
 
         assert_eq!(owned, shared);
+    }
+
+    #[test]
+    fn test_copy_from_reuses_only_an_owned_buffer_of_the_same_length() {
+        let values = || vec![Value::integer(7), Value::text("held")];
+        // Both owned, same length: the values land in the buffer the row had
+        let mut held = Row::from_values(vec![Value::integer(1), Value::Null(DataType::Text)]);
+        let buffer = held.as_slice().as_ptr();
+        held.copy_from(&Row::from_values(values()));
+        assert_eq!(
+            (held.as_slice(), held.as_slice().as_ptr()),
+            (&values()[..], buffer)
+        );
+        assert!(held.is_owned());
+        // A shared row on either side, or another length, is a clone
+        let shared = Row::from_arc(CompactArc::from(values()));
+        let mut held = Row::from_values(vec![Value::integer(1), Value::integer(2)]);
+        held.copy_from(&shared);
+        assert!(held.is_shared() && held.as_slice().as_ptr() == shared.as_slice().as_ptr());
+        let mut held = Row::from_arc(CompactArc::from(vec![Value::integer(1), Value::integer(2)]));
+        held.copy_from(&Row::from_values(values()));
+        assert!(held.is_owned() && held.as_slice() == &values()[..]);
+        let mut held = Row::from_values(vec![Value::integer(1)]);
+        held.copy_from(&Row::from_values(values()));
+        assert_eq!(held.as_slice(), &values()[..]);
+        let mut held = Row::from_values(vec![Value::integer(1); 3]);
+        held.copy_from(&Row::from_values(values()));
+        assert_eq!(held.as_slice(), &values()[..]);
     }
 }

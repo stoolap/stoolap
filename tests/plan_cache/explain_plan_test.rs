@@ -354,6 +354,44 @@ fn test_explain_cross_table_predicate_equality() {
 }
 
 #[test]
+fn test_explain_places_a_subquery_reading_the_other_side_on_joined_rows() {
+    let db = setup_db();
+    db.execute("CREATE TABLE s (id INTEGER PRIMARY KEY)", ())
+        .expect("create s");
+    let inner = "orders o JOIN users u ON o.user_id = u.id";
+    let left = "orders o LEFT JOIN users u ON o.user_id = u.id";
+    // Each WHERE, and the node its condition shows under: the joined row's
+    // when its subquery reads the side it is not written on
+    for (from, test, node) in [
+        (inner, "EXISTS (SELECT u.* FROM s)", "Join"),
+        (inner, "EXISTS (SELECT o.* FROM s)", "Seq Scan on orders"),
+        (inner, "EXISTS (SELECT o.*, u.* FROM s)", "Join"),
+        (inner, "EXISTS (SELECT 1 FROM s WHERE s.id = u.id)", "Join"),
+        (inner, "EXISTS (SELECT 1 FROM s WHERE s.id = name)", "Join"),
+        (left, "EXISTS (SELECT u.* FROM s)", "Join"),
+        (left, "EXISTS (SELECT o.* FROM s)", "Seq Scan on orders"),
+    ] {
+        let sql = format!("EXPLAIN SELECT * FROM {from} WHERE {test}");
+        let lines = get_explain_lines(&db, &sql);
+        let plan = lines.join("\n");
+        let at = lines
+            .iter()
+            .position(|l| l.contains("EXISTS"))
+            .unwrap_or_else(|| panic!("{sql}: no condition shown.\n{plan}"));
+        let shown = lines[..at]
+            .iter()
+            .rev()
+            .find(|l| l.contains("-> "))
+            .unwrap_or_else(|| panic!("{sql}: no node.\n{plan}"));
+        let joined = lines[at].contains("Join Filter:");
+        match node {
+            "Join" => assert!(joined && shown.contains("Join"), "{sql}\n{plan}"),
+            scan => assert!(!joined && shown.contains(scan), "{sql}\n{plan}"),
+        }
+    }
+}
+
+#[test]
 fn test_explain_volatile_predicate_runs_on_joined_rows() {
     let db = setup_db();
     let lines = get_explain_lines(

@@ -2598,6 +2598,20 @@ pub(crate) fn prepared_blocks(count: usize) {
     PREPARED_BLOCKS.with(|blocks| blocks.set(count));
 }
 
+thread_local! {
+    static BLOCKS_BOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The blocks this thread has bound so far, those a look at a bound form
+/// prepares and drops again included
+pub fn blocks_bound() -> usize {
+    BLOCKS_BOUND.with(std::cell::Cell::get)
+}
+
+pub(crate) fn block_bound() {
+    BLOCKS_BOUND.with(|bound| bound.set(bound.get() + 1));
+}
+
 /// Process-wide: prepared statements that read their rows in ORDER BY
 /// order through an index or a top-k scan
 static PREPARED_ORDERED_READS: std::sync::atomic::AtomicUsize =

@@ -32,7 +32,9 @@ use super::operators::index_nested_loop::IndexLookupStrategy;
 use super::planned_dml::DmlStatement;
 use super::planned_join::pick_index_join_side;
 use super::prepared_join::JoinSides;
-use super::prepared_select::{explain_held_blocks, returning_values, OutOfFamily};
+use super::prepared_select::{
+    explain_crossing_parts, explain_held_blocks, returning_values, OutOfFamily,
+};
 use super::pushdown;
 use super::query::{split_join_where, CteNames, JoinIndexUse, SplitSide};
 use super::query_cache::NestedPlan;
@@ -599,7 +601,7 @@ impl Executor {
 
                 // Partition WHERE predicates by which table they reference
                 let (left_where, right_where, join_filter) = match where_clause {
-                    Some(wc) => self.explain_where_split(wc, join, sides.as_ref(), ctes),
+                    Some(wc) => self.explain_where_split(wc, join, sides.as_ref(), ctes, ctx),
                     None => (None, None, None),
                 };
                 // Each table side's rows as the estimator counts them under its
@@ -705,11 +707,12 @@ impl Executor {
         join: &JoinTableSource,
         sides: Option<&JoinSides>,
         ctes: &[String],
+        ctx: &ExecutionContext,
     ) -> (Option<Expression>, Option<Expression>, Option<Expression>) {
         let schemas = [&join.left, &join.right]
             .map(|side| self.base_table_side_schema(side, CteNames::Listed(ctes)));
         let aliases = [&join.left, &join.right].map(|side| get_table_alias_from_expr(side));
-        split_join_where(
+        let (left, right, joined) = split_join_where(
             where_clause,
             SplitSide::both(
                 sides,
@@ -717,7 +720,13 @@ impl Executor {
                 [schemas[0].as_deref(), schemas[1].as_deref()],
             ),
             &join.join_type.to_uppercase(),
-        )
+        );
+        // A side's part whose subquery reads the other side is the joined row's
+        let split = [left, right, joined];
+        let crossing =
+            sides.and_then(|sides| explain_crossing_parts(self, ctx, join, sides, &split));
+        let [left, right, joined] = crossing.unwrap_or(split);
+        (left, right, joined)
     }
 
     /// Determine the join algorithm for EXPLAIN output

@@ -1158,6 +1158,8 @@ pub(crate) enum OrderLimitPath {
     PreparedIndexKeys,
     /// A prepared subquery call's rows read by the table's top-k scan
     PreparedBlockTopK,
+    /// A prepared subquery cut reading a table function as it generates rows
+    PreparedFunctionCut,
 }
 
 impl OrderLimitPath {
@@ -1183,13 +1185,14 @@ impl OrderLimitPath {
             OrderLimitPath::PreparedBlockCut => "prepared_block_cut",
             OrderLimitPath::PreparedIndexKeys => "prepared_index_keys",
             OrderLimitPath::PreparedBlockTopK => "prepared_block_top_k",
+            OrderLimitPath::PreparedFunctionCut => "prepared_function_cut",
         }
     }
 }
 
 #[cfg(any(test, feature = "test-failpoints"))]
 impl OrderLimitPath {
-    pub(crate) const ALL: [OrderLimitPath; 13] = [
+    pub(crate) const ALL: [OrderLimitPath; 14] = [
         OrderLimitPath::TopN,
         OrderLimitPath::ComputedKeys,
         OrderLimitPath::VectorSearch,
@@ -1203,6 +1206,7 @@ impl OrderLimitPath {
         OrderLimitPath::PreparedBlockCut,
         OrderLimitPath::PreparedIndexKeys,
         OrderLimitPath::PreparedBlockTopK,
+        OrderLimitPath::PreparedFunctionCut,
     ];
 }
 

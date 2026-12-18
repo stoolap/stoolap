@@ -29,6 +29,7 @@
 5	2a0a37d770fbff0a	sealed: SELECT id, a FROM t WHERE id <= 150 UNION ALL SELECT id, a FROM t WHERE id > 150 ORDER BY a + 0 DESC, id LIMIT 4
 6	dfa304cc07733fb8	sealed: SELECT id, a FROM t WHERE id <= 150 UNION ALL SELECT id, a FROM t WHERE id > 150 ORDER BY a DESC NULLS FIRST, id LIMIT 5
 4	79ea38668f71b916	sealed: SELECT id, b FROM t ORDER BY b DESC, id LIMIT 3
+4	7b7a74cc71261ce7	sealed: SELECT t.id, (SELECT value FROM generate_series(1, 1000) WHERE value = t.id ORDER BY value LIMIT 1) AS y FROM t WHERE t.id <= 3 ORDER BY t.id
 301	d70438f23e5806fc	sealed: SELECT t.id, (SELECT w.id FROM w WHERE w.k = t.a ORDER BY x NULLS FIRST LIMIT 1) AS y FROM t ORDER BY t.id
 5	347432b2f4e8512e	sealed: SELECT t.id, u.x FROM t JOIN u ON u.id = t.a ORDER BY u.x, t.id LIMIT 4
 5	5a1cd43a4d0e17bb	sealed: WITH s(k, total) AS (SELECT a, COUNT(*) FROM t GROUP BY a) SELECT s.k, s.total, u.x FROM s JOIN u ON u.id = s.k ORDER BY s.total, s.k DESC LIMIT 4 OFFSET 2

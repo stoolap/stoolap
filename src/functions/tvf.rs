@@ -150,7 +150,7 @@ impl GenerateSeriesFunction {
         }
 
         // The length is known, so a series past the cap fails before it is read
-        let count = ((stop as i128 - start as i128) / step as i128).unsigned_abs() + 1;
+        let count = integer_series_rows(start, stop, step);
         if count > MAX_TVF_ROWS as u128 {
             Self::stops_at(MAX_TVF_ROWS, limit)?;
         }
@@ -312,6 +312,15 @@ impl Steps {
                 *next = current.checked_add(*step);
                 Some(Value::Integer(current))
             }
+            _ => self.next_other(),
+        }
+    }
+
+    /// The next FLOAT or TIMESTAMP value, kept out of the INTEGER path
+    #[inline(never)]
+    fn next_other(&mut self) -> Option<Value> {
+        match self {
+            Steps::Integer { .. } => None,
             Steps::Float {
                 start,
                 stop,
@@ -369,6 +378,11 @@ struct Series {
     limit: Option<usize>,
 }
 
+/// The length of an integer series whose first row is in range
+fn integer_series_rows(start: i64, stop: i64, step: i64) -> u128 {
+    ((stop as i128 - start as i128) / step as i128).unsigned_abs() + 1
+}
+
 impl Series {
     fn boxed(steps: Steps, limit: Option<usize>) -> Box<dyn TvfRows> {
         Box::new(Self {
@@ -407,7 +421,8 @@ impl TableValuedFunction for GenerateSeriesFunction {
 
     /// An integer series with a unit step: its ends move inside the range,
     /// and a defaulted step is made explicit so a moved end keeps the
-    /// direction. Other series generate whole
+    /// direction. Other series, and a range neither end moves in, leave
+    /// their arguments as written
     fn narrow(&self, args: &mut Vec<Value>, low: i64, high: i64) {
         let ends = match args.as_slice() {
             [Value::Integer(start), Value::Integer(stop)] => {
@@ -418,12 +433,15 @@ impl TableValuedFunction for GenerateSeriesFunction {
             }
             _ => return,
         };
-        let (start, stop, step) = ends;
+        let (written_start, written_stop, step) = ends;
         let (start, stop) = match step {
-            1 => (start.max(low), stop.min(high)),
-            -1 => (start.min(high), stop.max(low)),
+            1 => (written_start.max(low), written_stop.min(high)),
+            -1 => (written_start.min(high), written_stop.max(low)),
             _ => return,
         };
+        if (start, stop) == (written_start, written_stop) {
+            return;
+        }
         *args = vec![
             Value::Integer(start),
             Value::Integer(stop),

@@ -847,7 +847,7 @@ use crate::storage::volume::side_index::{resolve_known, Domain, Resolved};
 
 /// A table function's rows as a result: each made when it is read, into
 /// the row the one before it left, and charged against the deadline
-struct FunctionRows {
+pub(super) struct FunctionRows {
     columns: Vec<String>,
     /// None once the result is closed
     made: Option<Box<dyn crate::functions::tvf::TvfRows>>,
@@ -855,6 +855,37 @@ struct FunctionRows {
     deadline: Deadline,
     unpaid: usize,
     error: Option<Error>,
+    /// The rows read, by which a sort's ties keep their order
+    read: i64,
+}
+
+impl crate::storage::traits::Scanner for FunctionRows {
+    fn next(&mut self) -> bool {
+        let made = QueryResult::next(self);
+        self.read += i64::from(made);
+        made
+    }
+
+    fn row(&self) -> &Row {
+        &self.row
+    }
+
+    fn take_row(&mut self) -> Row {
+        std::mem::take(&mut self.row)
+    }
+
+    fn current_row_id(&self) -> i64 {
+        self.read
+    }
+
+    fn err(&self) -> Option<&Error> {
+        self.error.as_ref()
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.made = None;
+        Ok(())
+    }
 }
 
 impl FunctionRows {
@@ -870,6 +901,7 @@ impl FunctionRows {
             deadline,
             unpaid: 0,
             error: None,
+            read: 0,
         }
     }
 }
@@ -879,6 +911,7 @@ impl QueryResult for FunctionRows {
         &self.columns
     }
 
+    #[inline]
     fn next(&mut self) -> bool {
         let Some(made) = self.made.as_mut() else {
             return false;
@@ -3200,45 +3233,48 @@ impl Executor {
             } else {
                 SmartString::from("value")
             };
-            Self::tvf_range_hint(where_clause, &col_name, ctx)
+            Self::tvf_range_hint(
+                where_clause,
+                |expr| Self::is_tvf_column(expr, &col_name),
+                |expr| {
+                    if !statement_constant(expr, global_registry()) {
+                        return None;
+                    }
+                    super::expression::evaluate_once(expr, Some(ctx)).ok()
+                },
+            )
         });
 
-        Self::evaluate_tvf_with_range(tvf_source, arguments, ctx, limit, range_hint)
+        let (rows, columns) =
+            Self::evaluate_tvf_with_range(tvf_source, arguments, ctx, limit, range_hint)?;
+        Ok((Box::new(rows), columns))
     }
 
     /// The integers the conjuncts of `filter` on the TVF's column allow it to
     /// generate. A hint: the filter runs on every row generated, so a conjunct
     /// the keys cannot answer narrows nothing; None when none can
-    fn tvf_range_hint(
+    pub(super) fn tvf_range_hint(
         filter: &Expression,
-        col_name: &str,
-        ctx: &ExecutionContext,
+        is_column: impl Fn(&Expression) -> bool,
+        mut constant: impl FnMut(&Expression) -> Option<Value>,
     ) -> Option<Resolved> {
-        let constant = |expr: &Expression| {
-            if !statement_constant(expr, global_registry()) {
-                return None;
-            }
-            super::expression::evaluate_once(expr, Some(ctx)).ok()
-        };
-        let mut comparisons = Vec::new();
+        let mut comparisons = smallvec::SmallVec::<[_; 2]>::new();
         for conjunct in extract_and_conditions(filter) {
             match conjunct {
                 Expression::Infix(infix) => {
                     let Some(op) = infix_to_operator(infix.op_type) else {
                         continue;
                     };
-                    let (op, value) = if Self::is_tvf_column(&infix.left, col_name) {
+                    let (op, value) = if is_column(&infix.left) {
                         (op, &*infix.right)
-                    } else if Self::is_tvf_column(&infix.right, col_name) {
+                    } else if is_column(&infix.right) {
                         (flip_operator(op), &*infix.left)
                     } else {
                         continue;
                     };
                     comparisons.extend(constant(value).map(|value| (op, value)));
                 }
-                Expression::Between(between)
-                    if !between.not && Self::is_tvf_column(&between.expr, col_name) =>
-                {
+                Expression::Between(between) if !between.not && is_column(&between.expr) => {
                     let (gte, lte) = (crate::core::Operator::Gte, crate::core::Operator::Lte);
                     comparisons.extend(constant(&between.lower).map(|v| (gte, v)));
                     comparisons.extend(constant(&between.upper).map(|v| (lte, v)));
@@ -3265,7 +3301,7 @@ impl Executor {
 
     /// Evaluate a TVF with optional range clamping on start/stop args.
     /// The table-valued function a TVF source calls
-    fn tvf_of(
+    pub(super) fn tvf_of(
         tvf_source: &FunctionTableSource,
     ) -> Result<Box<dyn crate::functions::tvf::TableValuedFunction>> {
         let func_name = &tvf_source.function.value;
@@ -3301,27 +3337,29 @@ impl Executor {
 
     /// The rows of `tvf_source` over the values `arguments` computes, or
     /// over its arguments as written
-    fn evaluate_tvf_with_range(
+    pub(super) fn evaluate_tvf_with_range(
         tvf_source: &FunctionTableSource,
         arguments: Option<&dyn Fn() -> Result<Vec<Value>>>,
         ctx: &ExecutionContext,
         limit: Option<usize>,
         range_hint: Option<Resolved>,
-    ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
+    ) -> Result<(FunctionRows, Vec<String>)> {
         let tvf = Self::tvf_of(tvf_source)?;
 
         let mut arg_values = match arguments {
             Some(compute) => compute()?,
-            None => {
-                // Evaluate arguments to Values
-                let mut values = Vec::with_capacity(tvf_source.arguments.len());
-                for arg in &tvf_source.arguments {
-                    values.push(super::expression::evaluate_once(arg, Some(ctx))?);
-                }
-                values
-            }
+            None => Self::tvf_arguments(tvf_source, ctx)?,
         };
+        Self::narrow_tvf_arguments(&*tvf, &mut arg_values, range_hint);
+        Self::generate_tvf(tvf_source, &*tvf, &arg_values, ctx, limit)
+    }
 
+    /// `args` narrowed by `tvf` to the range of `range_hint`
+    pub(super) fn narrow_tvf_arguments(
+        tvf: &dyn crate::functions::tvf::TableValuedFunction,
+        args: &mut Vec<Value>,
+        range_hint: Option<Resolved>,
+    ) {
         if let Some(range) = range_hint {
             // An empty range narrows past both ends
             let (low, high) = match range {
@@ -3330,13 +3368,33 @@ impl Executor {
                 Resolved::Empty => (i64::MAX, i64::MIN),
                 Resolved::Fallback => (i64::MIN, i64::MAX),
             };
-            tvf.narrow(&mut arg_values, low, high);
+            tvf.narrow(args, low, high);
         }
+    }
 
-        let made = tvf.generate(&arg_values, limit)?;
-        let columns = Self::tvf_source_columns(tvf_source, &*tvf);
+    /// The rows and columns `tvf` makes for `tvf_source` over `args`
+    pub(super) fn generate_tvf(
+        tvf_source: &FunctionTableSource,
+        tvf: &dyn crate::functions::tvf::TableValuedFunction,
+        args: &[Value],
+        ctx: &ExecutionContext,
+        limit: Option<usize>,
+    ) -> Result<(FunctionRows, Vec<String>)> {
+        let made = tvf.generate(args, limit)?;
+        let columns = Self::tvf_source_columns(tvf_source, tvf);
         let rows = FunctionRows::new(columns.clone(), made, ctx.deadline_of_call());
-        Ok((Box::new(rows), columns))
+        Ok((rows, columns))
+    }
+
+    pub(super) fn tvf_arguments(
+        tvf_source: &FunctionTableSource,
+        ctx: &ExecutionContext,
+    ) -> Result<Vec<Value>> {
+        tvf_source
+            .arguments
+            .iter()
+            .map(|arg| super::expression::evaluate_once(arg, Some(ctx)))
+            .collect()
     }
 
     /// Execute SELECT without FROM (expressions only)
@@ -11029,6 +11087,23 @@ impl Executor {
         .map(|_| ())
     }
 
+    /// Whether alias substitution recurses into the ordinary operands
+    pub(super) fn alias_substitution_operands(expr: &Expression) -> bool {
+        matches!(
+            expr,
+            Expression::Infix(_)
+                | Expression::Prefix(_)
+                | Expression::Between(_)
+                | Expression::In(_)
+                | Expression::AllAny(_)
+                | Expression::Case(_)
+                | Expression::List(_)
+                | Expression::ExpressionList(_)
+                | Expression::Cast(_)
+                | Expression::Like(_)
+        )
+    }
+
     /// Substitute column aliases in an expression with their underlying expressions
     pub(super) fn substitute_aliases(
         expr: &Expression,
@@ -11043,39 +11118,6 @@ impl Executor {
                 }
                 expr.clone()
             }
-            Expression::Infix(infix) => Expression::Infix(InfixExpression {
-                token: infix.token.clone(),
-                left: Box::new(Self::substitute_aliases(&infix.left, alias_map)),
-                operator: infix.operator.clone(),
-                op_type: infix.op_type,
-                right: Box::new(Self::substitute_aliases(&infix.right, alias_map)),
-            }),
-            Expression::Prefix(prefix) => Expression::Prefix(PrefixExpression {
-                token: prefix.token.clone(),
-                operator: prefix.operator.clone(),
-                op_type: prefix.op_type,
-                right: Box::new(Self::substitute_aliases(&prefix.right, alias_map)),
-            }),
-            Expression::Between(between) => Expression::Between(BetweenExpression {
-                token: between.token.clone(),
-                expr: Box::new(Self::substitute_aliases(&between.expr, alias_map)),
-                lower: Box::new(Self::substitute_aliases(&between.lower, alias_map)),
-                upper: Box::new(Self::substitute_aliases(&between.upper, alias_map)),
-                not: between.not,
-            }),
-            Expression::In(in_expr) => Expression::In(InExpression {
-                token: in_expr.token.clone(),
-                left: Box::new(Self::substitute_aliases(&in_expr.left, alias_map)),
-                right: Box::new(Self::substitute_aliases(&in_expr.right, alias_map)),
-                not: in_expr.not,
-            }),
-            Expression::AllAny(all_any) => Expression::AllAny(AllAnyExpression {
-                token: all_any.token.clone(),
-                left: Box::new(Self::substitute_aliases(&all_any.left, alias_map)),
-                operator: all_any.operator.clone(),
-                all_any_type: all_any.all_any_type,
-                subquery: all_any.subquery.clone(),
-            }),
             Expression::FunctionCall(func) => Expression::FunctionCall(Box::new(FunctionCall {
                 token: func.token.clone(),
                 function: func.function.clone(),
@@ -11088,60 +11130,14 @@ impl Executor {
                 order_by: func.order_by.clone(),
                 filter: func.filter.clone(),
             })),
-            Expression::Case(case) => Expression::Case(Box::new(CaseExpression {
-                token: case.token.clone(),
-                value: case
-                    .value
-                    .as_ref()
-                    .map(|e| Box::new(Self::substitute_aliases(e, alias_map))),
-                when_clauses: case
-                    .when_clauses
-                    .iter()
-                    .map(|wc| WhenClause {
-                        token: wc.token.clone(),
-                        condition: Self::substitute_aliases(&wc.condition, alias_map),
-                        then_result: Self::substitute_aliases(&wc.then_result, alias_map),
-                    })
-                    .collect(),
-                else_value: case
-                    .else_value
-                    .as_ref()
-                    .map(|e| Box::new(Self::substitute_aliases(e, alias_map))),
-            })),
-            Expression::List(list) => Expression::List(Box::new(ListExpression {
-                token: list.token.clone(),
-                elements: list
-                    .elements
-                    .iter()
-                    .map(|e| Self::substitute_aliases(e, alias_map))
-                    .collect(),
-            })),
-            Expression::ExpressionList(list) => {
-                Expression::ExpressionList(Box::new(ExpressionList {
-                    token: list.token.clone(),
-                    expressions: list
-                        .expressions
-                        .iter()
-                        .map(|e| Self::substitute_aliases(e, alias_map))
-                        .collect(),
-                }))
+            other if Self::alias_substitution_operands(other) => {
+                match other.try_map_children(&mut |child| {
+                    Ok::<_, std::convert::Infallible>(Self::substitute_aliases(child, alias_map))
+                }) {
+                    Ok(expr) => expr,
+                    Err(never) => match never {},
+                }
             }
-            Expression::Cast(cast) => Expression::Cast(CastExpression {
-                token: cast.token.clone(),
-                expr: Box::new(Self::substitute_aliases(&cast.expr, alias_map)),
-                type_name: cast.type_name.clone(),
-            }),
-            Expression::Like(like) => Expression::Like(LikeExpression {
-                token: like.token.clone(),
-                left: Box::new(Self::substitute_aliases(&like.left, alias_map)),
-                pattern: Box::new(Self::substitute_aliases(&like.pattern, alias_map)),
-                operator: like.operator.clone(),
-                escape: like
-                    .escape
-                    .as_ref()
-                    .map(|e| Box::new(Self::substitute_aliases(e, alias_map))),
-            }),
-            // For other expression types, return as-is
             _ => expr.clone(),
         }
     }

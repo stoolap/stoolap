@@ -15,7 +15,7 @@
 //! An ORDER BY with a LIMIT answers the rows the whole sort puts at those
 //! places, whatever its keys compute, over a table, a derived table and a view
 
-use stoolap::{Database, Params};
+use stoolap::{Database, Params, Value};
 
 fn setup(db: &Database) {
     for sql in [
@@ -43,6 +43,90 @@ fn rows(db: &Database, sql: &str, params: impl Params) -> Vec<String> {
         )
     }));
     out
+}
+
+#[test]
+fn distinct_limit_zero_reports_the_projected_columns() {
+    let db = Database::open("memory://distinct_limit_zero_columns").unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+        (),
+    )
+    .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10, 20), (2, 10, 20)", ())
+        .unwrap();
+
+    let body = "SELECT DISTINCT a AS x, b FROM t ORDER BY 1 LIMIT";
+    assert_eq!(rows(&db, &format!("{body} 0"), ()), ["x, b"]);
+    for limit in ["$1", "$1 + 0"] {
+        let sql = format!("{body} {limit}");
+        assert_eq!(rows(&db, &sql, (0,)), ["x, b"]);
+        let returned = db.query(&sql, (1,)).unwrap();
+        assert_eq!(returned.columns(), ["x", "b"]);
+        let returned = returned.collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].get::<i64>(0).unwrap(), 10);
+        assert_eq!(returned[0].get::<i64>(1).unwrap(), 20);
+    }
+    db.execute(&format!("CREATE TABLE copied AS {body} 0"), ())
+        .unwrap();
+    assert_eq!(rows(&db, "SELECT * FROM copied", ()), ["x, b"]);
+}
+
+#[test]
+fn distinct_limit_zero_refuses_a_name_two_columns_carry() {
+    let db = Database::open("memory://distinct_limit_zero_ambiguous").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2)", ()).unwrap();
+    let block = "SELECT DISTINCT x, id FROM (SELECT id, 10 AS x, 20 AS x FROM t) s ORDER BY 1";
+    for (limit, params) in [
+        ("0", vec![]),
+        ("$1", vec![Value::Integer(0)]),
+        ("1", vec![]),
+    ] {
+        for sql in [
+            format!("{block} LIMIT {limit}"),
+            format!("SELECT * FROM ({block} LIMIT {limit}) d"),
+            format!("SELECT EXISTS ({block} LIMIT {limit})"),
+        ] {
+            let found = db
+                .query(&sql, params.clone())
+                .and_then(|result| result.collect::<Result<Vec<_>, _>>());
+            assert!(
+                found.is_err_and(|e| e.to_string().contains("ambiguous")),
+                "{sql}"
+            );
+        }
+    }
+    let sql = "SELECT DISTINCT * FROM (SELECT id, 10 AS x, 20 AS x FROM t) s ORDER BY 1 LIMIT 0";
+    assert_eq!(rows(&db, sql, ()), ["id, x, x"]);
+}
+
+#[test]
+fn a_zero_limit_join_binds_the_names_of_a_computed_side() {
+    let db = Database::open("memory://zero_limit_join_computed_side").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    for side in [
+        "generate_series((SELECT 1), 3) s",
+        "(VALUES ((SELECT 1))) AS s(value)",
+    ] {
+        for join in [
+            format!("{side} CROSS JOIN t"),
+            format!("t CROSS JOIN {side}"),
+        ] {
+            let sql = format!("SELECT s.value FROM {join} WHERE s.missing = 1 LIMIT 0");
+            let found = db
+                .query(&sql, ())
+                .and_then(|result| result.collect::<Result<Vec<_>, _>>());
+            assert!(found.unwrap_err().to_string().contains("missing"), "{sql}");
+        }
+    }
 }
 
 /// Each statement against its rows without the LIMIT and OFFSET, cut to
