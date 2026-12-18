@@ -3170,3 +3170,55 @@ fn a_volatile_key_item_read_only_on_some_rows_is_computed_in_its_key() {
         assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(false)]), "{sql}");
     }
 }
+
+#[test]
+fn a_key_subquery_cannot_read_an_earlier_alias_in_place_of_a_dropped_one() {
+    let _guard = serial();
+    let db = setup("distinct_key_dropped_duplicate_alias");
+    for block in ["SELECT r WHERE TRUE", "SELECT r FROM t LIMIT 1"] {
+        let sql = format!(
+            "SELECT EXISTS (SELECT DISTINCT ON (r, ({block})) \
+             RANDOM() < 2 AS r, u.id AS r FROM u WHERE u.id <= 2 OFFSET 1)"
+        );
+        let got = answer(&db, &sql, vec![]);
+        assert!(
+            got.as_ref()
+                .is_err_and(|e| e.contains("column 'r' not found")),
+            "{sql}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn a_key_exists_cannot_substitute_null_for_a_computed_item() {
+    let _guard = serial();
+    let db = setup("distinct_key_nested_exists_computed_alias");
+    let item = "CAST(CASE WHEN r IS NULL THEN 'bad' ELSE '1' END AS INTEGER)";
+    for (block, computed) in [
+        (format!("SELECT {item} FROM u a CROSS JOIN u b"), true),
+        (
+            format!("WITH c AS (SELECT id FROM u) SELECT {item} FROM c"),
+            true,
+        ),
+        (format!("SELECT {item} FROM (SELECT id FROM u) d"), false),
+        (
+            format!("SELECT {item}, ROW_NUMBER() OVER () FROM u a"),
+            true,
+        ),
+    ] {
+        let sql = format!(
+            "SELECT EXISTS (SELECT DISTINCT ON (EXISTS ({block})) RANDOM() AS r \
+             FROM u WHERE u.id <= 2 OFFSET 1)"
+        );
+        let got = answer(&db, &sql, vec![]);
+        if computed {
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.contains("column 'r' not found")),
+                "{sql}: {got:?}"
+            );
+        } else {
+            assert_eq!(got, Ok(vec![Some(false)]), "{sql}");
+        }
+    }
+}

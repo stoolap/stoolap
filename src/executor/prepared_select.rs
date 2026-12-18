@@ -718,6 +718,33 @@ fn clause_form(sq: &SelectStatement, counts_rows: bool) -> bool {
         || !sq.window_defs.is_empty()
 }
 
+/// Whether the statement path drops an EXISTS block's ORDER BY
+fn exists_drops_order(sq: &SelectStatement) -> bool {
+    let star_position = sq
+        .columns
+        .iter()
+        .any(|c| matches!(c, Expression::Star(_) | Expression::QualifiedStar(_)))
+        && sq
+            .distinct_on
+            .iter()
+            .any(|key| matches!(key, Expression::IntegerLiteral(_)));
+    !clause_form(sq, false)
+        && !star_position
+        && !orders_by_merged_star_position(sq)
+        && !(grouped_block(sq)
+            && !sq.order_by.is_empty()
+            && (grouped_with_subquery(sq)
+                || sq
+                    .order_by
+                    .iter()
+                    .any(|ob| mentions_subquery(&ob.expression))))
+}
+
+/// Whether the EXISTS statement rewrites its SELECT list
+fn exists_rewrites_items(sq: &SelectStatement, drops_order: bool) -> bool {
+    drops_order && !matches!(sq.table_expr.as_deref(), Some(Expression::JoinSource(_)))
+}
+
 /// A grouped block whose SELECT list, HAVING or GROUP BY holds a subquery,
 /// which a block's aggregation does not run
 fn grouped_with_subquery(sq: &SelectStatement) -> bool {
@@ -2282,11 +2309,11 @@ impl StatementWalk<'_> {
     ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
         // Its own CTEs are read by it and the statements inside it alone
         let mark = self.ctes.len();
-        // An EXISTS its run drops the list of binds that list's names only
+        // A nested DISTINCT ON can also compute items its keys read
         let unused = exists
             && stmt.distinct_on.is_empty()
             && !grouped_block(stmt)
-            && !clause_form(stmt, false);
+            && exists_rewrites_items(stmt, exists_drops_order(stmt));
         let walked = self.statement_in_scope(stmt, enclosing, inside, (check, unused, exists));
         self.ctes.truncate(mark);
         walked
@@ -3995,6 +4022,17 @@ fn existence(
             )
             .chain(parts)
             .collect();
+        // Removing the last alias must not expose an earlier one to a subquery
+        for name in nested_aliases {
+            if let Some(last) = aliased.get(name.as_str())
+                && written_of(last).is_some()
+                && columns.iter().any(
+                    |kept| matches!(kept, Expression::Aliased(a) if a.alias.value_lower == *name),
+                )
+            {
+                return Err(Error::ColumnNotFound(name.to_string()));
+            }
+        }
         columns.extend(unlisted(&columns));
         drop(bound);
         return Ok(SelectStatement {
@@ -4233,22 +4271,43 @@ fn with_aliases<'e>(
 
 /// Which items of an EXISTS block `stmt` its WHERE or ORDER BY reads by
 /// alias, bound over `columns` as [`with_aliases`] binds them
-fn clause_read_items<'s>(stmt: &'s SelectStatement, columns: &[String]) -> Vec<bool> {
+fn clause_read_items(stmt: &SelectStatement, columns: &[String]) -> Vec<bool> {
+    fn visit<'e>(expr: &'e Expression, read: &mut impl FnMut(&'e Identifier, &'e Expression)) {
+        match expr {
+            Expression::Identifier(id) => read(id, expr),
+            Expression::FunctionCall(call) => {
+                for arg in &call.arguments {
+                    visit(arg, read);
+                }
+            }
+            other if Executor::alias_substitution_operands(other) => {
+                let _ = for_each_child(other, &mut |child| {
+                    visit(child, read);
+                    Ok(())
+                });
+            }
+            _ => {}
+        }
+    }
     let alias_map = Executor::build_alias_map_excluding(&stmt.columns, Some(columns));
-    let mut read: SmallVec<[&'s Expression; 2]> = SmallVec::new();
+    if alias_map.is_empty() {
+        return Vec::new();
+    }
+    let mut read = KeySet::default();
     let clauses = stmt.order_by.iter().map(|o| &o.expression);
     for expr in stmt.where_clause.as_deref().into_iter().chain(clauses) {
-        for (name, item) in &alias_map {
-            let one: KeyMap<String, &Expression> = [(name.clone(), *item)].into_iter().collect();
-            if Executor::substitute_aliases(expr, &one) != *expr {
-                read.push(*item);
+        visit(expr, &mut |id, name| {
+            if let Some(&item) = alias_map.get(id.value_lower.as_str())
+                && item != name
+            {
+                read.insert(std::ptr::from_ref(item));
             }
-        }
+        });
     }
     stmt.columns
         .iter()
         .map(|c| match c {
-            Expression::Aliased(a) => read.iter().any(|r| std::ptr::eq(*r, a.expression.as_ref())),
+            Expression::Aliased(a) => read.contains(&std::ptr::from_ref(a.expression.as_ref())),
             _ => false,
         })
         .collect()
@@ -7397,28 +7456,9 @@ impl Builder<'_> {
         let chain = Chain { scopes: &scopes };
         let mut work = Rewritten::default();
         let (executor, ctx) = (self.executor, self.ctx);
-        // An EXISTS runs without its ORDER BY, which is still bound, and its
-        // SELECT list; one whose rows its items choose, by a window or the
-        // clauses `clause_form` names, runs as written, and so does one keyed
-        // by a position its run counts, reading a column, or one grouped and
-        // ordered whose subqueries only its run binds
-        let star = |c: &Expression| matches!(c, Expression::Star(_) | Expression::QualifiedStar(_));
-        let star_position = sq.columns.iter().any(star)
-            && sq
-                .distinct_on
-                .iter()
-                .any(|key| matches!(key, Expression::IntegerLiteral(_)));
-        let subquery_key = sq
-            .order_by
-            .iter()
-            .any(|ob| mentions_subquery(&ob.expression));
-        let dropped = matches!(form, Form::Exists(_))
-            && !clause_form(sq, false)
-            && !star_position
-            && !orders_by_merged_star_position(sq)
-            && !(grouped_block(sq)
-                && !sq.order_by.is_empty()
-                && (grouped_with_subquery(sq) || subquery_key));
+        let exists = matches!(form, Form::Exists(_));
+        let dropped = exists && exists_drops_order(sq);
+        let rewrites_items = exists_rewrites_items(sq, dropped);
         let mut max_param = 0;
         // The parameters it reads key its kept answer; one not positional
         // leaves it every parameter
@@ -7461,8 +7501,7 @@ impl Builder<'_> {
             ctes: around,
         };
         // Its own CTEs stay in scope for the join's binding below
-        let exists = matches!(form, Form::Exists(_));
-        let unused_items = dropped && !grouped_block(sq);
+        let unused_items = rewrites_items && !grouped_block(sq);
         let walked = walk.statement_in_scope(sq, outer, 0, (Check::All, unused_items, exists));
         let ctes = std::mem::take(&mut walk.ctes);
         let (statement, _, own) = walked?;
@@ -7490,7 +7529,7 @@ impl Builder<'_> {
         }
         let statement = match dropped {
             // A join's run names its columns, so it binds what it reads
-            true if joined => SelectStatement {
+            true if !rewrites_items => SelectStatement {
                 order_by: Vec::new(),
                 ..statement
             },

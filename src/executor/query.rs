@@ -11087,6 +11087,23 @@ impl Executor {
         .map(|_| ())
     }
 
+    /// Whether alias substitution recurses into the ordinary operands
+    pub(super) fn alias_substitution_operands(expr: &Expression) -> bool {
+        matches!(
+            expr,
+            Expression::Infix(_)
+                | Expression::Prefix(_)
+                | Expression::Between(_)
+                | Expression::In(_)
+                | Expression::AllAny(_)
+                | Expression::Case(_)
+                | Expression::List(_)
+                | Expression::ExpressionList(_)
+                | Expression::Cast(_)
+                | Expression::Like(_)
+        )
+    }
+
     /// Substitute column aliases in an expression with their underlying expressions
     pub(super) fn substitute_aliases(
         expr: &Expression,
@@ -11101,39 +11118,6 @@ impl Executor {
                 }
                 expr.clone()
             }
-            Expression::Infix(infix) => Expression::Infix(InfixExpression {
-                token: infix.token.clone(),
-                left: Box::new(Self::substitute_aliases(&infix.left, alias_map)),
-                operator: infix.operator.clone(),
-                op_type: infix.op_type,
-                right: Box::new(Self::substitute_aliases(&infix.right, alias_map)),
-            }),
-            Expression::Prefix(prefix) => Expression::Prefix(PrefixExpression {
-                token: prefix.token.clone(),
-                operator: prefix.operator.clone(),
-                op_type: prefix.op_type,
-                right: Box::new(Self::substitute_aliases(&prefix.right, alias_map)),
-            }),
-            Expression::Between(between) => Expression::Between(BetweenExpression {
-                token: between.token.clone(),
-                expr: Box::new(Self::substitute_aliases(&between.expr, alias_map)),
-                lower: Box::new(Self::substitute_aliases(&between.lower, alias_map)),
-                upper: Box::new(Self::substitute_aliases(&between.upper, alias_map)),
-                not: between.not,
-            }),
-            Expression::In(in_expr) => Expression::In(InExpression {
-                token: in_expr.token.clone(),
-                left: Box::new(Self::substitute_aliases(&in_expr.left, alias_map)),
-                right: Box::new(Self::substitute_aliases(&in_expr.right, alias_map)),
-                not: in_expr.not,
-            }),
-            Expression::AllAny(all_any) => Expression::AllAny(AllAnyExpression {
-                token: all_any.token.clone(),
-                left: Box::new(Self::substitute_aliases(&all_any.left, alias_map)),
-                operator: all_any.operator.clone(),
-                all_any_type: all_any.all_any_type,
-                subquery: all_any.subquery.clone(),
-            }),
             Expression::FunctionCall(func) => Expression::FunctionCall(Box::new(FunctionCall {
                 token: func.token.clone(),
                 function: func.function.clone(),
@@ -11146,60 +11130,14 @@ impl Executor {
                 order_by: func.order_by.clone(),
                 filter: func.filter.clone(),
             })),
-            Expression::Case(case) => Expression::Case(Box::new(CaseExpression {
-                token: case.token.clone(),
-                value: case
-                    .value
-                    .as_ref()
-                    .map(|e| Box::new(Self::substitute_aliases(e, alias_map))),
-                when_clauses: case
-                    .when_clauses
-                    .iter()
-                    .map(|wc| WhenClause {
-                        token: wc.token.clone(),
-                        condition: Self::substitute_aliases(&wc.condition, alias_map),
-                        then_result: Self::substitute_aliases(&wc.then_result, alias_map),
-                    })
-                    .collect(),
-                else_value: case
-                    .else_value
-                    .as_ref()
-                    .map(|e| Box::new(Self::substitute_aliases(e, alias_map))),
-            })),
-            Expression::List(list) => Expression::List(Box::new(ListExpression {
-                token: list.token.clone(),
-                elements: list
-                    .elements
-                    .iter()
-                    .map(|e| Self::substitute_aliases(e, alias_map))
-                    .collect(),
-            })),
-            Expression::ExpressionList(list) => {
-                Expression::ExpressionList(Box::new(ExpressionList {
-                    token: list.token.clone(),
-                    expressions: list
-                        .expressions
-                        .iter()
-                        .map(|e| Self::substitute_aliases(e, alias_map))
-                        .collect(),
-                }))
+            other if Self::alias_substitution_operands(other) => {
+                match other.try_map_children(&mut |child| {
+                    Ok::<_, std::convert::Infallible>(Self::substitute_aliases(child, alias_map))
+                }) {
+                    Ok(expr) => expr,
+                    Err(never) => match never {},
+                }
             }
-            Expression::Cast(cast) => Expression::Cast(CastExpression {
-                token: cast.token.clone(),
-                expr: Box::new(Self::substitute_aliases(&cast.expr, alias_map)),
-                type_name: cast.type_name.clone(),
-            }),
-            Expression::Like(like) => Expression::Like(LikeExpression {
-                token: like.token.clone(),
-                left: Box::new(Self::substitute_aliases(&like.left, alias_map)),
-                pattern: Box::new(Self::substitute_aliases(&like.pattern, alias_map)),
-                operator: like.operator.clone(),
-                escape: like
-                    .escape
-                    .as_ref()
-                    .map(|e| Box::new(Self::substitute_aliases(e, alias_map))),
-            }),
-            // For other expression types, return as-is
             _ => expr.clone(),
         }
     }
