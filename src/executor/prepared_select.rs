@@ -890,32 +890,76 @@ fn width(expr: &Expression) -> usize {
     }
 }
 
-/// Whether `expr` reads a bare name passing `matches` on every row, outside
-/// its subqueries: not only in a CASE arm, the right side of AND or OR, or a
-/// COALESCE argument after the first, which a row may not run
+/// Whether `expr` reads a bare name passing `matches` on every row: only
+/// through places the compiled program always runs, a FROM-less block's
+/// item among them; any other form reads it on no row it can be sure of
 fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
-    let first = |expr: Option<&Expression>| expr.is_some_and(|e| reads_always(e, matches));
+    use InfixOperator as I;
+    let read = |expr: &Expression| reads_always(expr, matches);
+    let first = |expr: Option<&Expression>| expr.is_some_and(read);
     match expr {
         Expression::Identifier(id) => matches(&id.value_lower),
-        Expression::Infix(infix)
-            if matches!(infix.op_type, InfixOperator::And | InfixOperator::Or) =>
-        {
-            reads_always(&infix.left, matches)
+        Expression::Aliased(aliased) => read(&aliased.expression),
+        Expression::Prefix(prefix) => read(&prefix.right),
+        Expression::Cast(cast) => read(&cast.expr),
+        // A row is compared value by value, each one run
+        Expression::List(_) | Expression::ExpressionList(_) => {
+            row_values(expr).is_some_and(|values| values.iter().any(read))
         }
+        Expression::Infix(infix) => match infix.op_type {
+            I::And | I::Or | I::Is | I::IsNot => read(&infix.left),
+            I::Equal
+            | I::NotEqual
+            | I::LessThan
+            | I::LessEqual
+            | I::GreaterThan
+            | I::GreaterEqual
+            | I::IsDistinctFrom
+            | I::IsNotDistinctFrom
+            | I::Add
+            | I::Subtract
+            | I::Multiply
+            | I::Divide
+            | I::Modulo
+            | I::Concat
+            | I::BitwiseAnd
+            | I::BitwiseOr
+            | I::BitwiseXor
+            | I::LeftShift
+            | I::RightShift
+            | I::Xor => read(&infix.left) || read(&infix.right),
+            _ => false,
+        },
         Expression::Case(case) => {
             first(case.value.as_deref()) || first(case.when_clauses.first().map(|w| &w.condition))
         }
-        Expression::FunctionCall(call) if call.function.eq_ignore_ascii_case("COALESCE") => {
-            first(call.arguments.first())
+        Expression::FunctionCall(call)
+            if call.is_distinct || call.filter.is_some() || !call.order_by.is_empty() =>
+        {
+            false
         }
-        other => {
-            let mut found = false;
-            let _ = for_each_child(other, &mut |child| {
-                found |= reads_always(child, matches);
-                Ok(())
-            });
-            found
+        Expression::FunctionCall(call) => match call.function.to_uppercase().as_str() {
+            "COALESCE" => first(call.arguments.first()),
+            "GROUPING" => false,
+            "NULLIF" | "GREATEST" | "LEAST" => call.arguments.iter().any(read),
+            name if global_registry().is_scalar(name) => call.arguments.iter().any(read),
+            _ => false,
+        },
+        Expression::ScalarSubquery(block) => {
+            let s = &*block.subquery;
+            let whole = s.table_expr.is_none()
+                && s.with.is_none()
+                && s.where_clause.is_none()
+                && s.group_by.columns.is_empty()
+                && s.having.is_none()
+                && s.order_by.is_empty()
+                && s.limit.is_none()
+                && s.offset.is_none()
+                && s.set_operations.is_empty()
+                && s.prepared.is_none();
+            whole && s.columns.iter().any(read)
         }
+        _ => false,
     }
 }
 
@@ -2109,11 +2153,12 @@ type Reads = u32;
 
 /// What the walk over a statement a block runs whole meets: a name bound
 /// beyond the block, with the depth of its scope in the block's chain and
-/// its column there, a parameter, or a SELECT alias a key's subquery reads
+/// its column there, a parameter, or a SELECT alias a key's subquery reads,
+/// with whether it computes it or binds its name only
 enum Reach<'x> {
     Outer(&'x Expression, usize, usize),
     Param(&'x Expression),
-    DistinctAlias(&'x SmartString),
+    DistinctAlias(&'x SmartString, bool),
     /// An EXISTS's star of a table beyond its statement, which stands as
     /// NULLs: the depth of the star's scope in the block's chain, 0 for one
     /// inside the block, and its columns there
@@ -2237,7 +2282,12 @@ impl StatementWalk<'_> {
     ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
         // Its own CTEs are read by it and the statements inside it alone
         let mark = self.ctes.len();
-        let walked = self.statement_in_scope(stmt, enclosing, inside, (check, false, exists));
+        // An EXISTS its run drops the list of binds that list's names only
+        let unused = exists
+            && stmt.distinct_on.is_empty()
+            && !grouped_block(stmt)
+            && !clause_form(stmt, false);
+        let walked = self.statement_in_scope(stmt, enclosing, inside, (check, unused, exists));
         self.ctes.truncate(mark);
         walked
     }
@@ -2345,6 +2395,18 @@ impl StatementWalk<'_> {
                 (false, check) => check,
             },
         };
+        // An item its WHERE or ORDER BY reads by its alias is computed
+        let computed = Level {
+            check: match check {
+                Check::Order => Check::All,
+                check => check,
+            },
+            ..items.clone()
+        };
+        let read_by_clause = match unused_items {
+            true => clause_read_items(stmt, &own.columns),
+            false => Vec::new(),
+        };
         let level = Level {
             scopes,
             inside: inside + 1,
@@ -2431,7 +2493,13 @@ impl StatementWalk<'_> {
             columns: stmt
                 .columns
                 .iter()
-                .map(|e| self.item(e, &items))
+                .enumerate()
+                .map(
+                    |(at, e)| match read_by_clause.get(at).copied().unwrap_or(false) {
+                        true => self.item(e, &computed),
+                        false => self.item(e, &items),
+                    },
+                )
                 .collect::<Result<_>>()?,
             table_expr: table_expr.map(Box::new),
             where_clause: one(self, &stmt.where_clause)?,
@@ -2667,7 +2735,8 @@ impl StatementWalk<'_> {
                     // An alias of a statement around it is read at its run
                     Err(Error::ColumnNotFound(_)) if alias.is_some() => {
                         if matches!(alias, Some((_, true))) {
-                            (self.on)(Reach::DistinctAlias(&id.value_lower))?;
+                            let computed = level.check != Check::Names;
+                            (self.on)(Reach::DistinctAlias(&id.value_lower, computed))?;
                         }
                         Ok(expr.clone())
                     }
@@ -3767,9 +3836,31 @@ fn existence(
     executor: &Executor,
     stmt: SelectStatement,
     from_names: &[String],
-    nested_aliases: &[SmartString],
+    (nested_aliases, named): (&[SmartString], &[SmartString]),
     selects: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
 ) -> Result<SelectStatement> {
+    // A name a key's EXISTS list binds, which never computes it, binds to a NULL
+    let unlisted = |columns: &[Expression]| {
+        let aliased = Executor::build_alias_map_excluding(&stmt.columns, Some(from_names));
+        (named.iter())
+            .filter(|name| aliased.contains_key(name.as_str()) && !nested_aliases.contains(name))
+            .filter(|name| {
+                !(columns.iter()).any(
+                    |item| matches!(item, Expression::Aliased(a) if a.alias.value_lower == **name),
+                )
+            })
+            .map(|name| {
+                let token = Token::new(TokenType::Identifier, name, Position::default());
+                Expression::Aliased(AliasedExpression {
+                    token: token.clone(),
+                    expression: Box::new(Expression::NullLiteral(NullLiteral {
+                        token: Token::new(TokenType::Keyword, "NULL", Position::default()),
+                    })),
+                    alias: Identifier::new(token, name.as_str()),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
     let grouped = !stmt.group_by.columns.is_empty()
         || stmt.having.is_some()
         || stmt.columns.iter().any(expression_contains_aggregate);
@@ -3827,9 +3918,6 @@ fn existence(
     if keeps_items {
         // A value a key reads on every row stays listed; a drawing `(a, b)` so read, hidden
         let aliased = Executor::build_alias_map_excluding(&stmt.columns, Some(from_names));
-        let nested: SmallVec<[&Expression; 2]> = (nested_aliases.iter())
-            .filter_map(|name| aliased.get(name.as_str()).copied())
-            .collect();
         let bound: SmallVec<[_; 2]> = (stmt.distinct_on.iter())
             .map(|key| bound_key(key, &stmt, from_names))
             .collect();
@@ -3854,7 +3942,7 @@ fn existence(
                 other => width(other),
             };
             let kept = always(item);
-            if (values <= 1 && kept) || nested.iter().any(|read| std::ptr::eq(*read, item)) {
+            if values <= 1 && kept {
                 continue;
             }
             let read_as = match row_values(item) {
@@ -3895,7 +3983,7 @@ fn existence(
                 None => Executor::substitute_aliases(key, &aliases),
             })
             .collect();
-        let columns = stmt
+        let mut columns: Vec<Expression> = stmt
             .columns
             .iter()
             .enumerate()
@@ -3907,6 +3995,7 @@ fn existence(
             )
             .chain(parts)
             .collect();
+        columns.extend(unlisted(&columns));
         drop(bound);
         return Ok(SelectStatement {
             columns,
@@ -3929,8 +4018,10 @@ fn existence(
         })),
         false => one(),
     };
+    let mut columns = vec![row];
+    columns.extend(unlisted(&columns));
     Ok(SelectStatement {
-        columns: vec![row],
+        columns,
         where_clause,
         group_by,
         having,
@@ -4138,6 +4229,29 @@ fn with_aliases<'e>(
         return std::borrow::Cow::Borrowed(where_clause);
     }
     std::borrow::Cow::Owned(Executor::substitute_aliases(where_clause, &alias_map))
+}
+
+/// Which items of an EXISTS block `stmt` its WHERE or ORDER BY reads by
+/// alias, bound over `columns` as [`with_aliases`] binds them
+fn clause_read_items<'s>(stmt: &'s SelectStatement, columns: &[String]) -> Vec<bool> {
+    let alias_map = Executor::build_alias_map_excluding(&stmt.columns, Some(columns));
+    let mut read: SmallVec<[&'s Expression; 2]> = SmallVec::new();
+    let clauses = stmt.order_by.iter().map(|o| &o.expression);
+    for expr in stmt.where_clause.as_deref().into_iter().chain(clauses) {
+        for (name, item) in &alias_map {
+            let one: KeyMap<String, &Expression> = [(name.clone(), *item)].into_iter().collect();
+            if Executor::substitute_aliases(expr, &one) != *expr {
+                read.push(*item);
+            }
+        }
+    }
+    stmt.columns
+        .iter()
+        .map(|c| match c {
+            Expression::Aliased(a) => read.iter().any(|r| std::ptr::eq(*r, a.expression.as_ref())),
+            _ => false,
+        })
+        .collect()
 }
 
 /// `having` of the grouped `stmt`, each bare name outside its subqueries
@@ -6910,7 +7024,7 @@ impl Builder<'_> {
                     Ok(None)
                 }
                 Reach::Outer(expr, ..) => Ok(Some(expr.clone())),
-                Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(_) => Ok(None),
+                Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(..) => Ok(None),
             },
             runs: false,
             visible: Vec::new(),
@@ -6945,7 +7059,7 @@ impl Builder<'_> {
                     max_param = max_param.max(p.index);
                     Ok(None)
                 }
-                Reach::Param(_) | Reach::DistinctAlias(_) => Ok(None),
+                Reach::Param(_) | Reach::DistinctAlias(..) => Ok(None),
             },
             runs: self.runs,
             visible: Vec::new(),
@@ -7022,7 +7136,7 @@ impl Builder<'_> {
                 Err(ungrouped_column(&reference_name(expr)))
             }
             Reach::Outer(expr, ..) => Ok(Some(expr.clone())),
-            Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(_) => Ok(None),
+            Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(..) => Ok(None),
         };
         let mut walk = StatementWalk {
             executor: self.executor,
@@ -7310,6 +7424,7 @@ impl Builder<'_> {
         // leaves it every parameter
         let mut params = SmallVec::<[usize; 2]>::new();
         let mut nested_aliases = SmallVec::<[SmartString; 2]>::new();
+        let mut named_aliases = SmallVec::<[SmartString; 2]>::new();
         let (around, runs) = (self.ctes.clone(), self.runs);
         let mut walk = StatementWalk {
             executor,
@@ -7330,9 +7445,13 @@ impl Builder<'_> {
                     Ok(None)
                 }
                 Reach::OuterStar(..) => Ok(None),
-                Reach::DistinctAlias(alias) => {
-                    if !nested_aliases.contains(alias) {
-                        nested_aliases.push(alias.clone());
+                Reach::DistinctAlias(alias, computed) => {
+                    let to = match computed {
+                        true => &mut nested_aliases,
+                        false => &mut named_aliases,
+                    };
+                    if !to.contains(alias) {
+                        to.push(alias.clone());
                     }
                     Ok(None)
                 }
@@ -7385,7 +7504,7 @@ impl Builder<'_> {
                     executor,
                     statement,
                     &own.lower,
-                    &nested_aliases,
+                    (&nested_aliases, &named_aliases),
                     &mut selects,
                 )?
             }
@@ -12591,7 +12710,7 @@ impl Executor {
     ) -> Result<CompactArc<Schema>> {
         let mut on = |reach: Reach<'_>| match reach {
             Reach::Outer(..) => Err(Error::internal("a join side naming an enclosing column")),
-            Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(_) => Ok(None),
+            Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(..) => Ok(None),
         };
         let mut walk = StatementWalk {
             executor: self,
@@ -13579,7 +13698,7 @@ fn sides_read_within(
             }
             Ok(None)
         }
-        Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(_) => Ok(None),
+        Reach::Param(_) | Reach::OuterStar(..) | Reach::DistinctAlias(..) => Ok(None),
     };
     let mut walk = StatementWalk {
         executor,

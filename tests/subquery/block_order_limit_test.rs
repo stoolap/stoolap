@@ -3079,10 +3079,48 @@ fn a_volatile_key_item_read_only_on_some_rows_is_computed_in_its_key() {
             "RANDOM() < 2 AS r, (RANDOM() < 2, {cast}) AS r",
             "r, CASE WHEN u.id = 1 THEN FALSE ELSE r = (TRUE, 2) END",
         ),
-        // A name its key's own subquery reads stays listed
+        // The program reads no member of an empty list, nor an ESCAPE but LIKE's
+        ("RANDOM() AS d, {cast} AS r", "d, r IN ()"),
+        ("RANDOM() AS d, {cast} AS r", "d, r NOT IN ()"),
+        (
+            "RANDOM() AS d, CAST(u.s AS TEXT) || CAST({cast} AS TEXT) AS r",
+            "d, 'a' GLOB 'a' ESCAPE r",
+        ),
+        (
+            "RANDOM() AS d, CAST(u.s AS TEXT) || CAST({cast} AS TEXT) AS r",
+            "d, 'a' REGEXP 'a' ESCAPE r",
+        ),
+        // A name its key's own subquery reads on every row stays listed
         (
             "RANDOM() < 2 AS d, u.id AS r",
-            "d, u.id = 0 OR (SELECT r) = 2",
+            "d, (SELECT r) = 2 OR u.id = 0",
+        ),
+        // An EXISTS list binds the name and computes nothing of it
+        (
+            "{cast} + CAST(RANDOM() * 0 AS INTEGER) AS r",
+            "EXISTS (SELECT r WHERE u.id > 1)",
+        ),
+        (
+            "RANDOM() AS d, {cast} AS r",
+            "d, EXISTS (SELECT (SELECT r) WHERE u.id > 1)",
+        ),
+        ("u.id AS r", "EXISTS (SELECT r WHERE u.id > 1)"),
+        (
+            "RANDOM() < 2 AS d, {cast} AS r",
+            "d, EXISTS (SELECT r AS z WHERE u.id > 1)",
+        ),
+        // WHERE reads the last item of a name, and a column before any item
+        (
+            "RANDOM() < 2 AS d, u.id AS r",
+            "d, EXISTS (SELECT r AS z, u.id AS z WHERE z = 2)",
+        ),
+        (
+            "RANDOM() < 2 AS d, {cast} AS r",
+            "d, EXISTS (SELECT r AS z, u.id AS z WHERE z = 2)",
+        ),
+        (
+            "RANDOM() < 2 AS d, u.id AS r",
+            "d, EXISTS (SELECT r AS id FROM u v WHERE id = u.id AND v.id = 2)",
         ),
     ];
     for (items, keys) in shapes {
@@ -3098,5 +3136,37 @@ fn a_volatile_key_item_read_only_on_some_rows_is_computed_in_its_key() {
             );
             assert_eq!(answer(&db, &sql, params), Ok(vec![Some(true)]), "{sql}");
         }
+    }
+    // A read on some rows, or by an EXISTS list's WHERE or ORDER BY, is computed in its key
+    for key in [
+        "u.id = 1 OR (SELECT r) = 3",
+        "EXISTS (SELECT r AS z WHERE z = 2)",
+        "EXISTS (SELECT 1 WHERE r = 2)",
+        "EXISTS (SELECT r AS z ORDER BY z LIMIT 1)",
+        "EXISTS (SELECT u.id AS z, r AS z ORDER BY z LIMIT 1)",
+    ] {
+        for r in ["u.id", cast] {
+            let sql = format!(
+                "SELECT EXISTS (SELECT DISTINCT ON (d, {key}) \
+                 RANDOM() < 2 AS d, {r} AS r FROM u OFFSET 1)"
+            );
+            let got = answer(&db, &sql, vec![]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.contains("column 'r' not found")),
+                "{sql}: {got:?}"
+            );
+        }
+    }
+    // An ORDER BY alias binds as a WHERE one: the last item so named, after a column
+    for key in [
+        "EXISTS (SELECT r AS z, u.id AS z ORDER BY z LIMIT 1)",
+        "EXISTS (SELECT r AS id FROM u v ORDER BY id LIMIT 1)",
+    ] {
+        let sql = format!(
+            "SELECT EXISTS (SELECT DISTINCT ON (d, {key}) \
+             RANDOM() < 2 AS d, {cast} AS r FROM u OFFSET 1)"
+        );
+        assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(false)]), "{sql}");
     }
 }
