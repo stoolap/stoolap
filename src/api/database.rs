@@ -121,6 +121,111 @@ impl Drop for DatabaseInner {
     }
 }
 
+#[derive(Clone)]
+/// Reusable [Database] options.
+pub struct DatabaseOptions {
+    dsn: String,
+    query_timeout_ms: u64,
+    config: Config,
+}
+
+impl DatabaseOptions {
+    /// Attempts to parse provided `dsn` string to prepare [DatabaseOptions]
+    pub fn parse_dsn(dsn: &str) -> Result<Self> {
+        let (scheme, path) = dsn
+            .split_once("://")
+            .ok_or_else(|| Error::parse("Invalid DSN format: expected scheme://path"))?;
+        let query_timeout_ms = Database::dsn_query_timeout(path)?.unwrap_or(0);
+        match scheme {
+            FILE_SCHEME => {
+                // Parse optional query parameters
+                let (_clean_path, config) = Database::parse_file_config(path)?;
+                Ok(Self {
+                    dsn: dsn.to_owned(),
+                    query_timeout_ms,
+                    config,
+                })
+            }
+            MEMORY_SCHEME => Ok(Self {
+                dsn: dsn.to_owned(),
+                query_timeout_ms,
+                config: Config::in_memory(),
+            }),
+            unsupported => Err(Error::parse(format!(
+                "Unsupported scheme '{}'. Use 'memory://' or 'file://path'",
+                unsupported
+            ))),
+        }
+    }
+
+    /// Creates [Database] instance, returning cached engine if [Database] already created at least once
+    pub fn open(&self) -> Result<Database> {
+        {
+            let registry = DATABASE_REGISTRY.read();
+            let db = registry
+                .get(&self.dsn)
+                .and_then(Weak::upgrade)
+                .map(|shared| Database {
+                    inner: DatabaseInner::session(shared),
+                });
+            if let Some(db) = db {
+                return Ok(db);
+            }
+        }
+
+        let mut registry = DATABASE_REGISTRY.write();
+        let db = registry
+            .get(&self.dsn)
+            .and_then(Weak::upgrade)
+            .map(|shared| Database {
+                inner: DatabaseInner::session(shared),
+            });
+        if let Some(db) = db {
+            return Ok(db);
+        }
+
+        // test-filedb: track temp dir so it lives as long as the engine
+        #[cfg(feature = "test-filedb")]
+        let mut _temp_dir_holder: Option<tempfile::TempDir> = None;
+
+        let engine = if self.config.path.is_some() {
+            MVCCEngine::new(self.config.clone())
+        } else {
+            #[cfg(feature = "test-filedb")]
+            {
+                let tmp = tempfile::tempdir()
+                    .map_err(|e| Error::internal(format!("failed to create temp dir: {}", e)))?;
+
+                let mut config = self.config.clone();
+                config.path = Some(format!("file://{}", tmp.path().display()));
+                MVCCEngine::new(config)
+            }
+
+            #[cfg(not(feature = "test-filedb"))]
+            MVCCEngine::in_memory()
+        };
+        engine.open_engine()?;
+        let engine = Arc::new(engine);
+        // Start background cleanup (uses config from engine)
+        engine.start_cleanup();
+
+        let shared = Arc::new(SharedEngine {
+            engine,
+            dsn: self.dsn.clone(),
+            query_timeout_ms: self.query_timeout_ms,
+            #[cfg(feature = "test-filedb")]
+            _temp_dir: _temp_dir_holder,
+        });
+
+        // Store in registry
+        registry.insert(self.dsn.clone(), Arc::downgrade(&shared));
+
+        Ok(Database {
+            inner: DatabaseInner::session(shared),
+        })
+    }
+}
+
 /// Database represents a Stoolap database connection
 ///
 /// This is the main entry point for using Stoolap. It wraps the storage engine
