@@ -8539,10 +8539,13 @@ impl Builder<'_> {
             slots_read(expr, &mut reads);
             work.draws |= volatile(expr, registry);
         }
-        // Any other source's rows are read once per run
-        if matches!(source, Some(BlockSource::Function(..))) {
-            let from = sq.table_expr.as_deref();
-            work.draws |= from.is_some_and(|from| volatile(from, registry));
+        // A source's rows, or a table function's arguments, are read once per
+        // run, so a draw in one is no call's. A cut function's filter may narrow
+        // its arguments, and then each call makes its own rows
+        if let Some(BlockSource::Function(function, ..)) = &source {
+            work.draws |= cut
+                && (candidates.is_some() || filter.is_some())
+                && registry.volatility(&function.function.value) == Volatility::PerCall;
         }
         let grouping = match grouped {
             Some(Grouped {

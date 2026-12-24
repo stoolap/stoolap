@@ -35,6 +35,7 @@ const ENGINE_FUNCTIONS: [&str; 2] = ["CURRENT_TRANSACTION_ID", "GROUPING"];
 const SCALAR: usize = 0;
 const AGGREGATE: usize = 1;
 const WINDOW: usize = 2;
+const TABLE: usize = 3;
 
 /// Get the global function registry
 #[inline]
@@ -106,8 +107,9 @@ pub struct FunctionRegistry {
     /// Function info cache
     function_info: RwLock<StringMap<FunctionInfo>>,
     /// The volatility of each kind registered under a name: one name may
-    /// hold a scalar, an aggregate and a window function, each its own
-    volatilities: RwLock<StringMap<[Option<Volatility>; 3]>>,
+    /// hold a scalar, an aggregate, a window and a built-in table function,
+    /// each its own
+    volatilities: RwLock<StringMap<[Option<Volatility>; 4]>>,
     /// Set once the built-in functions are in, and once a function is
     /// registered after them: a statement calling one may not run twice safely
     built: AtomicBool,
@@ -299,6 +301,10 @@ impl FunctionRegistry {
             Arc::new(|| Box::new(GenerateSeriesFunction)),
         );
         registry.add_tvf("JSON_EACH", Arc::new(|| Box::new(JsonEachFunction)));
+        // Their rows follow from their arguments alone
+        for name in ["GENERATE_SERIES", "JSON_EACH"] {
+            registry.note_volatility(name, TABLE, Volatility::Fixed);
+        }
 
         registry.built_in_names = registry.list_all().into_iter().collect();
         registry
@@ -375,7 +381,7 @@ impl FunctionRegistry {
         match volatilities.get_mut(name) {
             Some(kinds) => kinds[kind] = Some(volatility),
             None => {
-                let mut kinds = [None; 3];
+                let mut kinds = [None; 4];
                 kinds[kind] = Some(volatility);
                 volatilities.insert(name.to_string(), kinds);
             }

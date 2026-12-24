@@ -1061,6 +1061,29 @@ fn an_exists_shares_only_when_its_used_expressions_do_not_draw() {
             assert_eq!(prepared_exists_counts().0 - before.0, probes, "{sql}");
             assert_eq!(random_draws() - before.1, 0, "{sql}");
         }
+        // A table function's arguments are evaluated once for the statement
+        let drawn = "generate_series(10, 11 + CAST(RANDOM() * 0 AS INTEGER)) s \
+                     WHERE s.value + 0 < o.id";
+        for (source, probes, draws) in [
+            (drawn, 2, 1),
+            ("json_each('[1, 2]') s WHERE s.key + 10 < o.id", 2, 0),
+            (
+                "generate_series(10, 11) s WHERE s.value + 0 < o.id + RANDOM()",
+                6,
+                12,
+            ),
+        ] {
+            for limit in ["", " LIMIT 1"] {
+                let sql = format!(
+                    "SELECT (SELECT COUNT(*) FROM v WHERE EXISTS \
+                     (SELECT 1 FROM {source}{limit})) FROM o"
+                );
+                let before = (prepared_exists_counts().0, random_draws());
+                assert_eq!(column(&db, &sql, 0, ()), [Some(0), Some(0)], "{sql}");
+                assert_eq!(prepared_exists_counts().0 - before.0, probes, "{sql}");
+                assert_eq!(random_draws() - before.1, draws, "{sql}");
+            }
+        }
     }
 }
 
@@ -1081,6 +1104,8 @@ fn a_block_shares_its_answer_unless_what_a_call_computes_draws() {
         |block: &str| format!("EXISTS (SELECT 1 FROM u WHERE u.id + 0 > o.id AND {block})");
     let one = "FROM u WHERE u.id - 9 = o.id";
     let all = "FROM u WHERE u.id + 0 > o.id";
+    let zero = "CAST(RANDOM() * 0 AS INTEGER)";
+    let series = format!("generate_series(10, 11 + {zero}) s");
     let cases = [
         // What draws is not computed
         (
@@ -1129,7 +1154,47 @@ fn a_block_shares_its_answer_unless_what_a_call_computes_draws() {
             shared,
             1,
         ),
+        (
+            format!("(SELECT s.value FROM {series} WHERE s.value - 9 = o.id) > 0"),
+            shared,
+            1,
+        ),
+        (
+            format!("o.id + 9 IN (SELECT s.value FROM {series} WHERE s.value + 0 > o.id)"),
+            shared,
+            1,
+        ),
+        (
+            format!("(SELECT COUNT(*) FROM {series} WHERE s.value + 0 > o.id) > 0"),
+            shared,
+            1,
+        ),
+        (
+            nested(&format!(
+                "EXISTS (SELECT 1 FROM {series} WHERE s.value + 0 >= u.id)"
+            )),
+            shared,
+            1,
+        ),
+        // A table function of the row draws nothing of its own
+        (
+            nested("EXISTS (SELECT 1 FROM json_each('[' || u.id || ']') s)"),
+            shared,
+            0,
+        ),
         // It is computed for each call
+        (
+            format!("EXISTS (SELECT 1 FROM generate_series(1, o.id + 1 + {zero}) s)"),
+            "over a statement, per call",
+            6,
+        ),
+        (
+            nested(&format!(
+                "EXISTS (SELECT 1 FROM generate_series(1, u.id + {zero}) s)"
+            )),
+            "per call",
+            6,
+        ),
         (
             format!("EXISTS (SELECT DISTINCT ON (RANDOM()) 1 {all} OFFSET 1)"),
             "per call",
@@ -2339,6 +2404,73 @@ fn a_table_function_call_whose_range_changes_an_argument_type_makes_its_own_rows
                FROM t ORDER BY id";
     for db in both("function_range_typed", &setup, &dir) {
         assert_eq!(column(&db, sql, 0, ()), [Some(1), Some(2)], "{sql}");
+    }
+}
+
+static DRAWN_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `value` 1 on every other call, no row on the calls between; narrowed as
+/// `TypedRows` is
+struct DrawRows;
+
+impl stoolap::functions::tvf::TableValuedFunction for DrawRows {
+    fn name(&self) -> &str {
+        "DRAW_ROWS"
+    }
+
+    fn column_names(&self) -> Vec<String> {
+        vec!["value".into()]
+    }
+
+    fn generate(
+        &self,
+        _args: &[stoolap::core::Value],
+        _limit: Option<usize>,
+    ) -> stoolap::core::Result<Box<dyn stoolap::functions::tvf::TvfRows>> {
+        let call = DRAWN_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rows = call
+            .is_multiple_of(2)
+            .then(|| stoolap::core::Row::from_values(vec![Value::Integer(1)]))
+            .into_iter()
+            .collect();
+        Ok(Box::new(stoolap::functions::tvf::HeldRows::new(rows)))
+    }
+
+    fn narrow(&self, args: &mut Vec<Value>, low: i64, high: i64) {
+        stoolap::functions::tvf::TableValuedFunction::narrow(&TypedRows, args, low, high);
+    }
+}
+
+#[test]
+fn a_table_function_that_draws_answers_each_call_that_makes_its_own_rows() {
+    let _guard = serial();
+    stoolap::functions::global_registry()
+        .register_tvf("DRAW_ROWS", std::sync::Arc::new(|| Box::new(DrawRows)))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1)",
+        "INSERT INTO v VALUES (1), (2), (3)",
+    ];
+    for db in both("function_draws_rows", &setup, &dir) {
+        for (block, kept, calls) in [
+            // The range narrows 1.0 to 1, so each call makes its rows
+            ("s.value = o.id LIMIT 1", 2, 3),
+            // The calls read the rows one of them made
+            ("s.value + 0 = o.id LIMIT 1", 3, 1),
+            ("s.value = o.id", 3, 1),
+        ] {
+            let sql = format!(
+                "SELECT (SELECT COUNT(*) FROM v WHERE EXISTS \
+                 (SELECT 1 FROM DRAW_ROWS(1.0) s WHERE {block})) FROM o"
+            );
+            DRAWN_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(column(&db, &sql, 0, ()), [Some(kept)], "{sql}");
+            let made = DRAWN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(made, calls, "{sql}");
+        }
     }
 }
 
