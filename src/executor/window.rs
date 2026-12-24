@@ -829,7 +829,9 @@ use super::expression::{
     evaluate_once, execute_once, held_once, held_or_compile, literal_value, ExprVM, HeldOnce,
     Program, SharedProgram, SubqueryExecutor,
 };
-use super::query::{order_by_inputs, refuse_ambiguous_inputs, ColumnSource, OutputLayout};
+use super::query::{
+    bound_sort_inputs, order_by_inputs, refuse_ambiguous_inputs, ColumnSource, OutputLayout,
+};
 use super::result::{ColumnarResult, ExecutorResult};
 use super::utils::{
     build_column_index_map, derived_aggregate_column_name, for_each_qualified_star_column,
@@ -1897,7 +1899,10 @@ impl Executor {
                 },
             })
             .collect();
-        for idx in order_by_inputs(stmt, base_columns) {
+        let bound = bound_sort_inputs(stmt, base_columns, group_slots);
+        let inputs = order_by_inputs(stmt, base_columns, &bound)
+            .unwrap_or_else(|| (0..base_columns.len()).collect());
+        for idx in inputs {
             if sources.iter().any(|source| source.input == Some(idx)) {
                 continue;
             }
@@ -1931,6 +1936,7 @@ impl Executor {
         let layout = laid_out.then(|| OutputLayout {
             input_columns: crate::common::CompactArc::new(base_columns.to_vec()),
             sources,
+            bound,
         });
         // The rows reach the statement's ORDER BY in row id order, which its
         // ties keep, whatever order the windows read them in

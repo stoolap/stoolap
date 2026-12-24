@@ -461,7 +461,7 @@ pub(crate) fn check_grouped_reads(
     source: &[String],
 ) -> Result<()> {
     let items = executor.parse_group_by(stmt, source)?;
-    match ungrouped_read(stmt, &items, source, None) {
+    match ungrouped_read(stmt, &items, source) {
         Some(name) => Err(ungrouped_column(&name)),
         None => Ok(()),
     }
@@ -486,14 +486,11 @@ pub(crate) fn repeated_columns(columns: &[String]) -> Vec<usize> {
 /// A column of `source` that `stmt` reads outside every GROUP BY item and
 /// aggregate call, in its SELECT list, HAVING, DISTINCT ON or ORDER BY. Each
 /// name binds as the compiler binds it; a HAVING name or a bare DISTINCT ON
-/// or ORDER BY name a SELECT alias carries is the alias's. `aliased_alone`
-/// asks only the names of SELECT aliases in DISTINCT ON keys, but those its
-/// slots hold
+/// or ORDER BY name a SELECT alias carries is the alias's
 fn ungrouped_read(
     stmt: &SelectStatement,
     items: &[GroupByItem],
     source: &[String],
-    aliased_alone: Option<&KeyMap<ExprKey, usize>>,
 ) -> Option<String> {
     use std::cell::OnceCell;
     let grouped_exprs: smallvec::SmallVec<[ExprKey; 4]> = items
@@ -569,25 +566,19 @@ fn ungrouped_read(
             });
         }
     };
-    for column in stmt.columns.iter().filter(|_| aliased_alone.is_none()) {
+    for column in &stmt.columns {
         super::utils::visit_column_refs_outside(column, &skip, &mut |r| check(r, false));
     }
-    if let Some(having) = stmt.having.as_deref().filter(|_| aliased_alone.is_none()) {
+    if let Some(having) = stmt.having.as_deref() {
         super::utils::visit_column_refs_outside(having, &skip, &mut |r| check(r, true));
     }
     // A set operation's DISTINCT ON keys read its first branch's items alone
     for key in (stmt.distinct_on.iter()).filter(|_| stmt.set_operations.is_empty()) {
         if !is_alias(key) {
-            super::utils::visit_column_refs_outside(key, &skip, &mut |r| {
-                if aliased_alone
-                    .is_none_or(|slots| is_alias(r) && !slots.contains_key(&ExprKey::of(r)))
-                {
-                    check(r, false);
-                }
-            });
+            super::utils::visit_column_refs_outside(key, &skip, &mut |r| check(r, false));
         }
     }
-    for ob in stmt.order_by.iter().filter(|_| aliased_alone.is_none()) {
+    for ob in &stmt.order_by {
         if super::utils::order_by_names_an_alias(&ob.expression, stmt) {
             continue;
         }
@@ -760,8 +751,46 @@ pub(crate) fn grouping_flag_calls(
         .collect()
 }
 
+/// Whether the sort computes `key` of `stmt` over its rows: not a name, a
+/// position, an aggregate or an expression a SELECT item computes
+fn computed_sort_key(stmt: &SelectStatement, key: &Expression) -> bool {
+    match key {
+        Expression::Identifier(_)
+        | Expression::QualifiedIdentifier(_)
+        | Expression::IntegerLiteral(_) => false,
+        Expression::FunctionCall(call) if is_aggregate_function(&call.function) => false,
+        _ => Executor::item_computing(stmt, key).is_none(),
+    }
+}
+
+/// Into `read`, each expression `expr` writes outside its aggregate calls,
+/// itself included, that `slots` holds and that is no name, with its slot
+fn held_expressions(
+    expr: &Expression,
+    slots: &KeyMap<ExprKey, usize>,
+    read: &mut Vec<(ExprKey, usize)>,
+) {
+    match expr {
+        Expression::Identifier(_) | Expression::QualifiedIdentifier(_) => return,
+        Expression::FunctionCall(call) if is_aggregate_function(&call.function) => return,
+        _ => {}
+    }
+    let key = ExprKey::of(expr);
+    if let Some(&slot) = slots.get(&key) {
+        if !read.iter().any(|(read, _)| *read == key) {
+            read.push((key, slot));
+        }
+        return;
+    }
+    let _ = super::prepared_select::for_each_child(expr, &mut |child| {
+        held_expressions(child, slots, read);
+        Ok(())
+    });
+}
+
 /// Each call `stmt`'s ORDER BY or DISTINCT ON writes whose value `slots`
-/// holds per group, a GROUPING() flag or an aggregate, once, with its slot
+/// holds per group, a GROUPING() flag or an aggregate, and each GROUP BY
+/// expression a computed key writes, once, with its slot
 pub(crate) fn sort_key_call_slots(
     stmt: &SelectStatement,
     slots: &KeyMap<ExprKey, usize>,
@@ -778,6 +807,12 @@ pub(crate) fn sort_key_call_slots(
             && !read.iter().any(|(read, _)| *read == key)
         {
             read.push((key, slot));
+        }
+    }
+    let order = stmt.order_by.iter().map(|ob| &ob.expression);
+    for key in order.chain(&stmt.distinct_on) {
+        if !slots.is_empty() && computed_sort_key(stmt, key) {
+            held_expressions(key, slots, &mut read);
         }
     }
     read
@@ -2277,9 +2312,13 @@ impl Executor {
         // ORDER BY may name a grouped column the SELECT list drops. Capture
         // those columns before projection consumes the aggregate rows; they
         // are appended below and trimmed again after the sort.
-        let mut hidden_order_by_columns =
-            Self::collect_hidden_order_by_columns(stmt, &having_columns, &having_rows);
-        hidden_order_by_columns.extend(self.sort_key_grouping_flags(
+        let mut hidden_order_by_columns = Self::collect_hidden_order_by_columns(
+            stmt,
+            group_by_count,
+            &having_columns,
+            &having_rows,
+        );
+        hidden_order_by_columns.extend(self.sort_key_slot_columns(
             stmt,
             aggregations.len(),
             &having_columns,
@@ -2381,10 +2420,11 @@ impl Executor {
         Ok(result)
     }
 
-    /// The flag of each GROUPING() call ORDER BY or DISTINCT ON writes over
-    /// ROLLUP, CUBE or grouping sets, per group, in a column named after the
-    /// call: the sort reads it there once the projection has dropped the flags
-    fn sort_key_grouping_flags(
+    /// Per group, in a column named after its identity, each GROUP BY
+    /// expression a computed ORDER BY or DISTINCT ON key writes, and under
+    /// ROLLUP, CUBE or grouping sets the flag of each GROUPING() call: the
+    /// sort reads it there once the projection has dropped the slots
+    fn sort_key_slot_columns(
         &self,
         stmt: &SelectStatement,
         aggregations: usize,
@@ -2392,13 +2432,19 @@ impl Executor {
         rows: &RowVec,
     ) -> Result<Vec<(String, Vec<Value>)>> {
         let flags_held = stmt.group_by.modifier != GroupByModifier::None;
-        if !flags_held || (stmt.order_by.is_empty() && stmt.distinct_on.is_empty()) {
+        let mut keys =
+            (stmt.order_by.iter().map(|ob| &ob.expression)).chain(stmt.distinct_on.iter());
+        let read = match flags_held {
+            true => keys.next().is_some(),
+            false => has_group_by(stmt) && keys.any(|key| computed_sort_key(stmt, key)),
+        };
+        if !read {
             return Ok(Vec::new());
         }
         let group_by = self.parse_group_by(stmt, columns)?;
-        let mut flags = KeyMap::default();
-        self.bind_grouping_flags(stmt, (&group_by, aggregations), &mut flags, flags_held);
-        Ok(sort_key_call_slots(stmt, &flags)
+        let mut slots = aggregate_slot_keys(&group_by, &[], &[]);
+        self.bind_grouping_flags(stmt, (&group_by, aggregations), &mut slots, flags_held);
+        Ok(sort_key_call_slots(stmt, &slots)
             .into_iter()
             .map(|(key, slot)| {
                 let values = rows
@@ -2411,13 +2457,17 @@ impl Executor {
     }
 
     /// The grouped columns ORDER BY reads that no SELECT item copies, paired
-    /// with their per-group values
-    pub(crate) fn collect_hidden_order_by_columns(
+    /// with their per-group values. A name reads one of the first `groups`
+    /// columns, the GROUP BY items: an aggregate is no column of the FROM
+    fn collect_hidden_order_by_columns(
         stmt: &SelectStatement,
+        groups: usize,
         source_columns: &[String],
         source_rows: &RowVec,
     ) -> Vec<(String, Vec<Value>)> {
-        let inputs = order_by_inputs(stmt, source_columns);
+        let items = source_columns.get(..groups).unwrap_or(source_columns);
+        let inputs = order_by_inputs(stmt, items, &None)
+            .unwrap_or_else(|| (0..source_columns.len()).collect());
         if inputs.is_empty() {
             return Vec::new();
         }
@@ -2489,7 +2539,7 @@ impl Executor {
     ) -> Result<PostProjection> {
         // Parse GROUP BY items for GROUPING() function support
         let group_by_columns = self.parse_group_by(stmt, agg_columns)?;
-        if let Some(name) = ungrouped_read(stmt, &group_by_columns, source_columns, None) {
+        if let Some(name) = ungrouped_read(stmt, &group_by_columns, source_columns) {
             return Err(ungrouped_column(&name));
         }
 
@@ -2853,9 +2903,9 @@ impl Executor {
         named.filter(|_| alike)
     }
 
-    /// Binds in `slots` each column `stmt`'s SELECT list, ORDER BY and window
-    /// definitions read of `source` that a GROUP BY item of `items`, named
-    /// `names`, holds to that item's slot: no alias takes its place
+    /// Binds in `slots` each column `stmt`'s SELECT list, ORDER BY, DISTINCT ON
+    /// and window definitions read of `source` that a GROUP BY item of `items`,
+    /// named `names`, holds to that item's slot: no alias takes its place
     fn bind_group_columns(
         stmt: &SelectStatement,
         source: &[String],
@@ -2866,7 +2916,8 @@ impl Executor {
         let mut refs = Vec::new();
         let order = stmt.order_by.iter().map(|o| &o.expression);
         let defs = stmt.window_defs.iter().flat_map(|w| w.expressions());
-        for expr in stmt.columns.iter().chain(order).chain(defs) {
+        let keys = order.chain(&stmt.distinct_on);
+        for expr in stmt.columns.iter().chain(keys).chain(defs) {
             column_refs(expr, &mut refs);
         }
         let mut item_refs = Vec::new();
@@ -3026,10 +3077,7 @@ impl Executor {
         let mut slots = aggregate_slot_keys(&items, aggregations, &stmt.columns);
         let item_names = columns.get(..items.len()).unwrap_or_default();
         Self::bind_group_columns(stmt, base_columns, &items, item_names, &mut slots);
-        // Any other name the windows' programs refuse
-        if !stmt.distinct_on.is_empty()
-            && let Some(name) = ungrouped_read(stmt, &items, base_columns, Some(&slots))
-        {
+        if let Some(name) = ungrouped_read(stmt, &items, base_columns) {
             return Err(ungrouped_column(&name));
         }
         // A plain GROUP BY's groups hold every item: a GROUPING() call the

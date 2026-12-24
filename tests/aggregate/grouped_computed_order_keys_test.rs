@@ -164,10 +164,22 @@ fn a_computed_grouped_key_sorts_as_the_same_key_written_as_an_item() {
                  ORDER BY k + 1 NULLS LAST, k",
                 vec![
                     "Integer(1),Integer(2)",
+                    "Integer(2),Integer(2)",
                     "Integer(1),Integer(2)",
                     "Integer(2),Integer(2)",
-                    "Integer(2),Integer(2)",
                     "Null(Null),Integer(4)",
+                ],
+            ),
+            // The rows and order of the statement above, with its key listed
+            (
+                "SELECT k, COUNT(*), k + 1 FROM t WHERE k < 3 GROUP BY ROLLUP (k, k + 1) \
+                 ORDER BY k + 1 NULLS LAST, k",
+                vec![
+                    "Integer(1),Integer(2),Integer(2)",
+                    "Integer(2),Integer(2),Integer(3)",
+                    "Integer(1),Integer(2),Null(Null)",
+                    "Integer(2),Integer(2),Null(Null)",
+                    "Null(Null),Integer(4),Null(Null)",
                 ],
             ),
         ] {
