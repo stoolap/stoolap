@@ -8476,8 +8476,8 @@ impl Builder<'_> {
         };
         let projection = values.first().filter(|_| values.len() == 1);
         let mut reads = AliasReads::new(&sq.columns, &scope.columns);
-        if !exists {
-            // Its SELECT list bound them
+        if !exists || (sq.order_by.is_empty() && sq.distinct_on.is_empty()) {
+            // Its SELECT list bound them, or no key reads the record
             reads.bound = BoundItems::All;
         }
         let where_clause = sq.where_clause.as_deref().map(|w| reads.computed(w));
