@@ -435,6 +435,170 @@ fn a_volatile_key_statement_binds_each_nested_block_once() {
 }
 
 #[test]
+fn keys_that_choose_no_row_bind_an_item_s_nested_blocks_once() {
+    use stoolap::test_failpoints::blocks_bound;
+    let _guard = serial();
+    let db = Database::open("memory://unchosen_keys_nested_bound").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO u VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    // `{i}` is the block one level in
+    let levels = [
+        "EXISTS (SELECT {i} AS r FROM u ORDER BY r IS NULL, r IS TRUE, r IS FALSE LIMIT 1)",
+        "EXISTS (SELECT {i} AS r FROM u ORDER BY r IS NULL, r IS TRUE, r IS FALSE)",
+        "EXISTS (SELECT {i} AS r FROM u ORDER BY r IS NULL OR r IS TRUE OR r IS FALSE LIMIT 1)",
+        "EXISTS (SELECT DISTINCT ON (r IS NULL, r IS TRUE, r) {i} AS r FROM u)",
+        "(SELECT {i} AS r FROM u ORDER BY r IS NULL, r IS TRUE, r IS FALSE)",
+    ];
+    for level in levels {
+        // A volatile innermost item has every level run as a statement
+        for inner in ["RANDOM()", "id + 1"] {
+            let bound = |depth: usize| {
+                let mut block = inner.to_string();
+                for _ in 0..depth {
+                    block = level.replace("{i}", &block);
+                }
+                let sql = format!("SELECT {block} IS NOT NULL");
+                let before = blocks_bound();
+                assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
+                blocks_bound() - before
+            };
+            let (four, eight, twelve) = (bound(4), bound(8), bound(12));
+            assert_eq!(
+                twelve - eight,
+                eight - four,
+                "{level} over {inner}: {four} blocks bound 4 deep, {eight} 8 deep, {twelve} 12 deep"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_key_that_chooses_no_row_still_fails_on_what_it_cannot_bind() {
+    let _guard = serial();
+    let db = Database::open("memory://unchosen_keys_errors").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO u VALUES (1, 'a')",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let column = "column 'nosuch' not found";
+    let function = "Function not found: NOSUCHFN";
+    let width = "selects 2 values where its place takes 1";
+    for first in ["RANDOM()", "id + 1"] {
+        for count in ["", "LIMIT 1"] {
+            let block = |item: &str, keys: &str| {
+                format!("EXISTS (SELECT {item} AS r FROM u ORDER BY {keys} {count})")
+            };
+            let good = block(first, "r IS NULL, r IS TRUE");
+            for (item, keys, want) in [
+                (first, "r IS NULL, nosuch", column),
+                (first, "r IS NULL, nosuchfn(r)", function),
+                (&*good, "r IS NULL, r IS TRUE, nosuch", column),
+                (&*good, "r IS NULL, r IS TRUE, nosuchfn(r)", function),
+                // A later read of an item keeps its width
+                ("(SELECT 1, 2)", "(id, 2) = r, r IS NULL", width),
+            ] {
+                let bad = block(item, keys);
+                // The block alone, and one level in, read by two keys
+                for sql in [
+                    format!("SELECT {bad}"),
+                    format!("SELECT {}", block(&bad, "r IS NULL, r IS TRUE")),
+                ] {
+                    let got = error(&db, &sql);
+                    assert!(got.contains(want), "{sql}: {got}");
+                }
+            }
+            for keys in [
+                "r IS NULL, r IS TRUE",
+                "r IS NULL, s REGEXP CASE WHEN r IS NULL THEN '(' ELSE 'a' END",
+            ] {
+                let sql = format!("SELECT {}", block(&good, keys));
+                assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
+            }
+        }
+    }
+    // The first of two keys that fail is the error
+    for (keys, want) in [
+        ("r IS NULL, nosuch", function),
+        ("nosuch, r IS NULL", column),
+    ] {
+        let sql =
+            format!("SELECT EXISTS (SELECT (SELECT nosuchfn(1)) AS r FROM u ORDER BY {keys})");
+        let got = error(&db, &sql);
+        assert!(got.contains(want), "{sql}: {got}");
+    }
+}
+
+#[test]
+fn a_where_over_a_volatile_key_reads_a_subquery_item_as_no_constant() {
+    let _guard = serial();
+    let db = Database::open("memory://volatile_key_item_no_constant").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO u VALUES (1, 'a')",
+        "CREATE TABLE p (a INTEGER)",
+        "INSERT INTO p VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let run = |item: &str, pattern: &str, count: &str| {
+        let sql = format!(
+            "SELECT EXISTS (SELECT RANDOM() AS q, {item} AS r FROM u \
+             WHERE s REGEXP CASE WHEN {pattern} END ORDER BY q + 0 {count})"
+        );
+        answer(&db, &sql, vec![])
+    };
+    // '(' is no pattern: an error only where a row that runs gives it
+    for (item, given, not_given) in [
+        ("EXISTS (SELECT 1)", "r", "r IS NULL"),
+        ("(SELECT 1)", "r = 1", "r IS NULL"),
+    ] {
+        for (pattern, good) in [
+            (format!("{given} THEN 'a' ELSE '('"), true),
+            (format!("{not_given} THEN '(' ELSE 'a'"), true),
+            (format!("{given} THEN '(' ELSE 'a'"), false),
+        ] {
+            assert_eq!(
+                run(item, &pattern, "LIMIT 0"),
+                Ok(vec![Some(false)]),
+                "{item} {pattern}"
+            );
+            let one = run(item, &pattern, "LIMIT 1");
+            match good {
+                true => assert_eq!(one, Ok(vec![Some(true)]), "{item} {pattern}"),
+                false => {
+                    let error = one.expect_err(&pattern);
+                    assert!(
+                        error.contains("Invalid regular expression '('"),
+                        "{item} {pattern}: {error}"
+                    );
+                }
+            }
+        }
+    }
+    let unread = "r IS NULL THEN '(' ELSE 'a'";
+    for item in [
+        "EXISTS (SELECT RANDOM() AS q FROM p ORDER BY q IS NULL LIMIT 1)",
+        "EXISTS (SELECT a FROM p WHERE p.a = u.id)",
+    ] {
+        assert_eq!(
+            run(item, unread, "LIMIT 0"),
+            Ok(vec![Some(false)]),
+            "{item}"
+        );
+    }
+    // The item's own error, not one of the pattern
+    let failing = "EXISTS (SELECT RANDOM() AS q FROM p ORDER BY q + nosuchfn(1) LIMIT 1)";
+    let error = run(failing, unread, "LIMIT 0").expect_err(failing);
+    assert!(error.contains("Function not found: NOSUCHFN"), "{error}");
+}
+
+#[test]
 fn keys_that_select_rows_read_the_bound_volatile_alias() {
     let _guard = serial();
     let db = Database::open("memory://volatile_key_selects_rows").unwrap();

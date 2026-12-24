@@ -1350,16 +1350,19 @@ fn null_block(token: &Token, width: usize) -> SelectStatement {
     }
 }
 
-/// `expr` with each subquery an EXISTS read as NULL and any other a block of
-/// as many NULLs as `width` says it selects, so a row or a member test of it
-/// keeps its width
+/// `expr` with each subquery a block of as many NULLs as `width` says it
+/// selects, so a row or a member test of it keeps its width; an EXISTS stays
+/// one, as a NULL in its place would fold when compiled
 fn null_blocks(
     expr: &Expression,
     width: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
 ) -> Result<Expression> {
     match expr {
         _ if !mentions_subquery(expr) => Ok(expr.clone()),
-        Expression::Exists(_) => Ok(null_literal()),
+        Expression::Exists(block) => Ok(Expression::Exists(ExistsExpression {
+            token: block.token.clone(),
+            subquery: Box::new(null_block(&block.token, 1)),
+        })),
         Expression::ScalarSubquery(block) => Ok(Expression::ScalarSubquery(ScalarSubquery {
             token: block.token.clone(),
             subquery: Box::new(null_block(&block.token, width(&block.subquery)?)),
@@ -4268,6 +4271,56 @@ fn with_aliases<'e>(
     std::borrow::Cow::Owned(Executor::substitute_aliases(where_clause, &alias_map))
 }
 
+/// A block's keys that choose no row, bound for their errors only, with its
+/// SELECT aliases read as [`with_aliases`] reads them. An item's blocks are
+/// bound whole where the first read is and as NULLs after, so the levels of a
+/// nested block do not multiply its keys
+struct UnchosenKeys<'e> {
+    aliases: KeyMap<String, &'e Expression>,
+    /// The items bound whole already
+    bound: Vec<&'e Expression>,
+}
+
+impl<'e> UnchosenKeys<'e> {
+    fn new(select: &'e [Expression], columns: &[String]) -> Self {
+        Self {
+            aliases: Executor::build_alias_map_excluding(select, Some(columns)),
+            bound: Vec::new(),
+        }
+    }
+
+    /// `key` to bind, `selects` counting the values a block selects
+    fn key<'k>(
+        &mut self,
+        key: &'k Expression,
+        selects: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
+    ) -> Result<std::borrow::Cow<'k, Expression>> {
+        if self.aliases.is_empty() || !names_any(key, &|name| self.aliases.contains_key(name)) {
+            return Ok(std::borrow::Cow::Borrowed(key));
+        }
+        let Self { aliases, bound } = self;
+        Executor::try_substitute_aliases(key, &mut |name| {
+            (aliases.get(name))
+                .map(|item| Self::read(bound, item, selects))
+                .transpose()
+        })
+        .map(std::borrow::Cow::Owned)
+    }
+
+    /// `item` as a key's read of it binds it
+    fn read(
+        bound: &mut Vec<&'e Expression>,
+        item: &'e Expression,
+        selects: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
+    ) -> Result<Expression> {
+        if bound.iter().any(|&seen| std::ptr::eq(seen, item)) {
+            return null_blocks(item, selects);
+        }
+        bound.push(item);
+        Ok(item.clone())
+    }
+}
+
 /// Which items of an EXISTS block `stmt` its WHERE or ORDER BY reads by
 /// alias, bound over `columns` as [`with_aliases`] binds them
 fn clause_read_items(stmt: &SelectStatement, columns: &[String]) -> Vec<bool> {
@@ -7158,8 +7211,10 @@ impl Builder<'_> {
         }
         let registry = global_registry();
         let compile = CompileContext::bound(registry).with_prepared_subqueries();
+        let mut unchosen = UnchosenKeys::new(&sq.columns, &own.columns);
         for ob in &sq.order_by {
-            let key = with_aliases(&ob.expression, &sq.columns, &own.columns);
+            let mut selects = |block: &SelectStatement| self.block_selects(block, &scopes);
+            let key = unchosen.key(&ob.expression, &mut selects)?;
             let key = self.trial_rewrite(&chain, id, &key, &work.outer)?;
             compile_with(&compile, &key)?;
         }
@@ -8354,6 +8409,13 @@ impl Builder<'_> {
         // the member reads
         let mut row_keys = vec![None; if values.len() > 1 { values.len() } else { 0 }];
         let mut repeats = Vec::new();
+        let unread = chooses || (sq.order_by.is_empty() && sq.distinct_on.is_empty());
+        let select = if unread { &[][..] } else { &sq.columns[..] };
+        let mut unchosen = UnchosenKeys::new(select, &scope.columns);
+        if !exists {
+            // Its SELECT list bound them
+            unchosen.bound.extend(select.iter().map(unaliased));
+        }
         match exists_width {
             Some(width) => check_block_position_width(sq, width)?,
             None => check_block_positions(sq, star_width(&scope, scope.columns.len()))?,
@@ -8402,13 +8464,10 @@ impl Builder<'_> {
             let alias = item.is_some()
                 && (order_by_names_an_alias(&ob.expression, sq)
                     || matches!(ob.expression, Expression::IntegerLiteral(_)));
-            let key = match alias {
-                true => None,
-                false => Some(with_aliases(&ob.expression, &sq.columns, &scope.columns)),
-            };
-            match (key, chooses) {
-                (None, true) => order_keys.push((None, ob.ascending, ob.nulls_first)),
-                (Some(key), true) => {
+            match (alias, chooses) {
+                (true, true) => order_keys.push((None, ob.ascending, ob.nulls_first)),
+                (false, true) => {
+                    let key = with_aliases(&ob.expression, &sq.columns, &scope.columns);
                     // So does the item as written over the columns it binds,
                     // matched before an alias in it is read as its item
                     let same = !mentions_subquery(&ob.expression)
@@ -8423,10 +8482,12 @@ impl Builder<'_> {
                     order_keys.push((key, ob.ascending, ob.nulls_first));
                 }
                 // A key that chooses no row is still bound, as any ORDER BY is
-                (Some(key), false) => {
+                (false, false) => {
+                    let mut selects = |block: &SelectStatement| self.block_selects(block, &scopes);
+                    let key = unchosen.key(&ob.expression, &mut selects)?;
                     bound_only.push(self.trial_rewrite(&chain, id, &key, &work.outer)?);
                 }
-                (None, false) => {}
+                (true, false) => {}
             }
         }
         let mut distinct_keys = Vec::new();
@@ -8436,17 +8497,30 @@ impl Builder<'_> {
                 Expression::Identifier(id) if order_by_names_an_alias(key, sq) => {
                     sq.columns.iter().find_map(|item| match item {
                         Expression::Aliased(a) if a.alias.value_lower == id.value_lower => {
-                            Some(std::borrow::Cow::Borrowed(&*a.expression))
+                            Some(&*a.expression)
                         }
                         _ => None,
                     })
                 }
                 _ => None,
             };
-            let key = item.unwrap_or_else(|| with_aliases(key, &sq.columns, &scope.columns));
-            match cut {
-                true => distinct_keys.push(self.rewrite(&chain, Some(id), &key, &mut work)?),
-                false => bound_only.push(self.trial_rewrite(&chain, id, &key, &work.outer)?),
+            if cut {
+                let key = match item {
+                    Some(item) => std::borrow::Cow::Borrowed(item),
+                    None => with_aliases(key, &sq.columns, &scope.columns),
+                };
+                distinct_keys.push(self.rewrite(&chain, Some(id), &key, &mut work)?);
+            } else {
+                let mut selects = |block: &SelectStatement| self.block_selects(block, &scopes);
+                let key = match item {
+                    Some(item) => std::borrow::Cow::Owned(UnchosenKeys::read(
+                        &mut unchosen.bound,
+                        item,
+                        &mut selects,
+                    )?),
+                    None => unchosen.key(key, &mut selects)?,
+                };
+                bound_only.push(self.trial_rewrite(&chain, id, &key, &work.outer)?);
             }
         }
         for count in sq.limit.iter().chain(&sq.offset) {
