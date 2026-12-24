@@ -461,7 +461,7 @@ pub(crate) fn check_grouped_reads(
     source: &[String],
 ) -> Result<()> {
     let items = executor.parse_group_by(stmt, source)?;
-    match ungrouped_read(stmt, &items, source) {
+    match ungrouped_read(stmt, &items, source, false) {
         Some(name) => Err(ungrouped_column(&name)),
         None => Ok(()),
     }
@@ -486,11 +486,14 @@ pub(crate) fn repeated_columns(columns: &[String]) -> Vec<usize> {
 /// A column of `source` that `stmt` reads outside every GROUP BY item and
 /// aggregate call, in its SELECT list, HAVING, DISTINCT ON or ORDER BY. Each
 /// name binds as the compiler binds it; a HAVING name or a bare DISTINCT ON
-/// or ORDER BY name a SELECT alias carries is the alias's
+/// or ORDER BY name a SELECT alias carries is the alias's. `keyed` where the
+/// SELECT list carries each DISTINCT ON key holding a subquery, its blocks
+/// prepared as the GROUP BY's: the key is read there, not as written
 fn ungrouped_read(
     stmt: &SelectStatement,
     items: &[GroupByItem],
     source: &[String],
+    keyed: bool,
 ) -> Option<String> {
     use std::cell::OnceCell;
     let grouped_exprs: smallvec::SmallVec<[ExprKey; 4]> = items
@@ -574,7 +577,7 @@ fn ungrouped_read(
     }
     // A set operation's DISTINCT ON keys read its first branch's items alone
     for key in (stmt.distinct_on.iter()).filter(|_| stmt.set_operations.is_empty()) {
-        if !is_alias(key) {
+        if !is_alias(key) && !(keyed && Executor::has_subqueries(key)) {
             super::utils::visit_column_refs_outside(key, &skip, &mut |r| check(r, false));
         }
     }
@@ -2539,7 +2542,7 @@ impl Executor {
     ) -> Result<PostProjection> {
         // Parse GROUP BY items for GROUPING() function support
         let group_by_columns = self.parse_group_by(stmt, agg_columns)?;
-        if let Some(name) = ungrouped_read(stmt, &group_by_columns, source_columns) {
+        if let Some(name) = ungrouped_read(stmt, &group_by_columns, source_columns, true) {
             return Err(ungrouped_column(&name));
         }
 
@@ -3077,7 +3080,7 @@ impl Executor {
         let mut slots = aggregate_slot_keys(&items, aggregations, &stmt.columns);
         let item_names = columns.get(..items.len()).unwrap_or_default();
         Self::bind_group_columns(stmt, base_columns, &items, item_names, &mut slots);
-        if let Some(name) = ungrouped_read(stmt, &items, base_columns) {
+        if let Some(name) = ungrouped_read(stmt, &items, base_columns, true) {
             return Err(ungrouped_column(&name));
         }
         // A plain GROUP BY's groups hold every item: a GROUPING() call the

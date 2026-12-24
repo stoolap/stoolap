@@ -378,6 +378,50 @@ fn a_grouped_key_reads_a_drawing_alias_as_its_row_returned_it() {
 }
 
 #[test]
+fn a_key_reads_a_group_expression_holding_a_subquery() {
+    let db = Database::open("memory://distinct_on_key_rule_group_subquery").unwrap();
+    fill(&db);
+    // `a` holds 0 to 4, so each expression makes five groups and a key over it as many rows
+    for (from, a) in [("t", "a"), ("t JOIN w ON w.id = t.id", "t.a")] {
+        for item in [
+            format!("(SELECT 0) + {a}"),
+            format!("{a} + (SELECT MAX(id) FROM t)"),
+        ] {
+            for window in ["", ", SUM(COUNT(*)) OVER () AS s"] {
+                for (list, group, key) in [
+                    ("COUNT(*)", item.as_str(), item.as_str()),
+                    (item.as_str(), item.as_str(), item.as_str()),
+                    ("COUNT(*)", item.as_str(), &format!("({item}) * 2")),
+                    (&format!("{item} AS r"), "r", "r"),
+                    (&format!("{item} AS r"), "r", item.as_str()),
+                ] {
+                    let sql = format!(
+                        "SELECT DISTINCT ON ({key}) {list}{window} FROM {from} GROUP BY {group}"
+                    );
+                    assert_eq!(rows(&db, &sql).len(), 5, "{sql}");
+                    let sql =
+                        format!("SELECT EXISTS ({sql} OFFSET 4), NOT EXISTS ({sql} OFFSET 5)");
+                    let got: Vec<(bool, bool)> = db
+                        .query(&sql, ())
+                        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                        .map(|row| row.map(|r| (r.get(0).unwrap(), r.get(1).unwrap())).unwrap())
+                        .collect();
+                    assert_eq!(got, [(true, true)], "{sql}");
+                }
+                let sql = format!(
+                    "SELECT DISTINCT ON ({item}) COUNT(*){window} FROM {from} GROUP BY {a} % 2"
+                );
+                let got = error(&db, &sql);
+                assert!(
+                    got.contains(&format!("Column '{a}' not found")),
+                    "{sql}: {got}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_key_over_an_ungrouped_column_never_reads_the_alias_it_shares_a_name_with() {
     let db = Database::open("memory://distinct_on_key_rule_ungrouped").unwrap();
     fill(&db);
