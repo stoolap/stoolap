@@ -435,6 +435,285 @@ fn a_volatile_key_statement_binds_each_nested_block_once() {
 }
 
 #[test]
+fn keys_that_choose_no_row_bind_an_item_s_nested_blocks_once() {
+    use stoolap::test_failpoints::blocks_bound;
+    let _guard = serial();
+    let db = Database::open("memory://unchosen_keys_nested_bound").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO u VALUES (1)",
+        "CREATE TABLE v (k INTEGER)",
+        "INSERT INTO v VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    // `{i}` is the block one level in
+    let levels = [
+        "EXISTS (SELECT {i} AS r FROM u ORDER BY r IS NULL, r IS TRUE, r IS FALSE LIMIT 1)",
+        "EXISTS (SELECT {i} AS r FROM u ORDER BY r IS NULL, r IS TRUE, r IS FALSE)",
+        "EXISTS (SELECT {i} AS r FROM u ORDER BY r IS NULL OR r IS TRUE OR r IS FALSE LIMIT 1)",
+        "EXISTS (SELECT DISTINCT ON (r IS NULL, r IS TRUE, r) {i} AS r FROM u)",
+        "(SELECT {i} AS r FROM u ORDER BY r IS NULL, r IS TRUE, r IS FALSE)",
+        // The WHERE has bound the item, so its keys bind it no more
+        "EXISTS (SELECT {i} AS r FROM u WHERE r IS NOT NULL ORDER BY r IS NULL, r IS TRUE)",
+        "EXISTS (SELECT DISTINCT ON (r IS NULL, r) {i} AS r FROM u WHERE r IS NOT NULL)",
+        // A join binds its clauses and its items for their errors only
+        "EXISTS (SELECT {i} AS r FROM u CROSS JOIN v ORDER BY r IS NULL, r IS TRUE)",
+        "EXISTS (SELECT {i} AS r FROM u CROSS JOIN v ORDER BY 1, r LIMIT 1)",
+        "EXISTS (SELECT DISTINCT ON (r IS NULL, r) {i} AS r FROM u CROSS JOIN v)",
+        "(SELECT {i} AS r FROM u CROSS JOIN v WHERE r IS NOT NULL ORDER BY r IS NULL)",
+    ];
+    for level in levels {
+        // A volatile innermost item has every level run as a statement
+        for inner in ["RANDOM()", "id + 1"] {
+            let bound = |depth: usize| {
+                let mut block = inner.to_string();
+                for _ in 0..depth {
+                    block = level.replace("{i}", &block);
+                }
+                let sql = format!("SELECT {block} IS NOT NULL");
+                assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
+                // A run prepares a level's statement again, an EXPLAIN does not
+                let before = blocks_bound();
+                db.query(&format!("EXPLAIN {sql}"), ()).unwrap();
+                blocks_bound() - before
+            };
+            let (four, eight, twelve) = (bound(4), bound(8), bound(12));
+            assert_eq!(
+                twelve - eight,
+                eight - four,
+                "{level} over {inner}: {four} blocks bound 4 deep, {eight} 8 deep, {twelve} 12 deep"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_key_that_chooses_no_row_still_fails_on_what_it_cannot_bind() {
+    let _guard = serial();
+    let db = Database::open("memory://unchosen_keys_errors").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO u VALUES (1, 'a')",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let column = "column 'nosuch' not found";
+    let function = "Function not found: NOSUCHFN";
+    let width = "selects 2 values where its place takes 1";
+    for first in ["RANDOM()", "id + 1"] {
+        for count in ["", "LIMIT 1"] {
+            let block = |item: &str, keys: &str| {
+                format!("EXISTS (SELECT {item} AS r FROM u ORDER BY {keys} {count})")
+            };
+            let good = block(first, "r IS NULL, r IS TRUE");
+            for (item, keys, want) in [
+                (first, "r IS NULL, nosuch", column),
+                (first, "r IS NULL, nosuchfn(r)", function),
+                (&*good, "r IS NULL, r IS TRUE, nosuch", column),
+                (&*good, "r IS NULL, r IS TRUE, nosuchfn(r)", function),
+                // A later read of an item keeps its width
+                ("(SELECT 1, 2)", "(id, 2) = r, r IS NULL", width),
+            ] {
+                let bad = block(item, keys);
+                // The block alone, and one level in, read by two keys
+                for sql in [
+                    format!("SELECT {bad}"),
+                    format!("SELECT {}", block(&bad, "r IS NULL, r IS TRUE")),
+                ] {
+                    let got = error(&db, &sql);
+                    assert!(got.contains(want), "{sql}: {got}");
+                }
+            }
+            for keys in [
+                "r IS NULL, r IS TRUE",
+                "r IS NULL, s REGEXP CASE WHEN r IS NULL THEN '(' ELSE 'a' END",
+            ] {
+                let sql = format!("SELECT {}", block(&good, keys));
+                assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
+            }
+        }
+    }
+    // The first of two keys that fail is the error
+    for (keys, want) in [
+        ("r IS NULL, nosuch", function),
+        ("nosuch, r IS NULL", column),
+    ] {
+        let sql =
+            format!("SELECT EXISTS (SELECT (SELECT nosuchfn(1)) AS r FROM u ORDER BY {keys})");
+        let got = error(&db, &sql);
+        assert!(got.contains(want), "{sql}: {got}");
+    }
+}
+
+#[test]
+fn a_clause_after_an_item_s_first_read_still_fails_on_what_it_cannot_bind() {
+    let _guard = serial();
+    let db = Database::open("memory://later_reads_errors").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO u VALUES (1)",
+        "CREATE TABLE v (k INTEGER)",
+        "INSERT INTO v VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let column = "column 'nosuch' not found";
+    let function = "Function not found: NOSUCHFN";
+    let other = "Function not found: OTHERFN";
+    let width = "selects 2 values where its place takes 1";
+    let good = "EXISTS (SELECT 1)";
+    let bad = "(SELECT nosuchfn(1))";
+    for from in ["u", "u CROSS JOIN v"] {
+        for (item, clauses, want) in [
+            (good, "WHERE r IS TRUE ORDER BY r IS NULL, nosuch", column),
+            (
+                good,
+                "WHERE r IS TRUE ORDER BY r IS NULL, nosuchfn(r)",
+                function,
+            ),
+            ("(SELECT 1, 2)", "WHERE (id, 2) = r ORDER BY r + 0", width),
+            // The first of two that fail is the error
+            (bad, "WHERE r = 1 ORDER BY otherfn(1), r IS NULL", function),
+            (bad, "ORDER BY r IS NULL, otherfn(1)", function),
+        ] {
+            let sql = format!("SELECT EXISTS (SELECT {item} AS r FROM {from} {clauses})");
+            let got = error(&db, &sql);
+            assert!(got.contains(want), "{sql}: {got}");
+        }
+        for clauses in [
+            "WHERE r IS TRUE ORDER BY r IS NULL, r IS TRUE",
+            "ORDER BY r IS NULL, r IS TRUE",
+        ] {
+            let sql = format!("SELECT EXISTS (SELECT {good} AS r FROM {from} {clauses})");
+            assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
+        }
+    }
+    // A join binds an item no clause reads, one read before keeps its width, and
+    // its keys fail in the order written
+    for (item, order, want) in [
+        (bad, "", function),
+        (bad, "ORDER BY otherfn(1), r IS NULL", other),
+        ("(SELECT 1, 2)", "ORDER BY (id, 2) = r", width),
+    ] {
+        let sql = format!("SELECT EXISTS (SELECT {item} AS r FROM u CROSS JOIN v {order})");
+        let got = error(&db, &sql);
+        assert!(got.contains(want), "{sql}: {got}");
+    }
+}
+
+#[test]
+fn an_item_read_twice_in_one_comparison_keeps_its_first_error() {
+    let _guard = serial();
+    let db = Database::open("memory://two_reads_first_error").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO u VALUES (1)",
+        "CREATE TABLE v (k INTEGER)",
+        "INSERT INTO v VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let function = "Function not found: NOSUCHFN";
+    let other = "Function not found: OTHERFN";
+    let bad = "(SELECT nosuchfn(1))";
+    let sum = "(SELECT nosuchfn(1)) + 1";
+    for (item, read, want) in [
+        // A row binds before the block it is compared with, on either side
+        (bad, "r = (r, 2)", function),
+        (bad, "r IS DISTINCT FROM (2, r)", function),
+        (bad, "(r, 2) = r", function),
+        (bad, "id = 1 AND NOT r < (r, 2)", function),
+        (bad, "r = (o, r)", other),
+        // Any other expression binds left to right
+        (sum, "r = (o, r)", function),
+        (bad, "r = o + r", function),
+        (bad, "r IN (o, r)", function),
+        (bad, "r BETWEEN o AND r", function),
+        (bad, "CASE r WHEN o THEN r END = 1", function),
+        (bad, "r = ANY (SELECT otherfn(1)) AND r = 1", function),
+        (bad, "r IN (SELECT otherfn(1)) AND r = 1", function),
+    ] {
+        for from in ["u", "u CROSS JOIN v"] {
+            let select = format!("{item} AS r, (SELECT otherfn(1)) AS o FROM {from}");
+            for block in [
+                format!("SELECT {select} WHERE {read}"),
+                format!("SELECT {select} ORDER BY {read}"),
+                format!("SELECT DISTINCT ON ({read}) {select}"),
+            ] {
+                let sql = format!("SELECT EXISTS ({block})");
+                let got = error(&db, &sql);
+                assert!(got.contains(want), "{sql}: {got}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_where_over_a_volatile_key_reads_a_subquery_item_as_no_constant() {
+    let _guard = serial();
+    let db = Database::open("memory://volatile_key_item_no_constant").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO u VALUES (1, 'a')",
+        "CREATE TABLE p (a INTEGER)",
+        "INSERT INTO p VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let run = |item: &str, pattern: &str, count: &str| {
+        let sql = format!(
+            "SELECT EXISTS (SELECT RANDOM() AS q, {item} AS r FROM u \
+             WHERE s REGEXP CASE WHEN {pattern} END ORDER BY q + 0 {count})"
+        );
+        answer(&db, &sql, vec![])
+    };
+    // '(' is no pattern: an error only where a row that runs gives it
+    for (item, given, not_given) in [
+        ("EXISTS (SELECT 1)", "r", "r IS NULL"),
+        ("(SELECT 1)", "r = 1", "r IS NULL"),
+    ] {
+        for (pattern, good) in [
+            (format!("{given} THEN 'a' ELSE '('"), true),
+            (format!("{not_given} THEN '(' ELSE 'a'"), true),
+            (format!("{given} THEN '(' ELSE 'a'"), false),
+        ] {
+            assert_eq!(
+                run(item, &pattern, "LIMIT 0"),
+                Ok(vec![Some(false)]),
+                "{item} {pattern}"
+            );
+            let one = run(item, &pattern, "LIMIT 1");
+            match good {
+                true => assert_eq!(one, Ok(vec![Some(true)]), "{item} {pattern}"),
+                false => {
+                    let error = one.expect_err(&pattern);
+                    assert!(
+                        error.contains("Invalid regular expression '('"),
+                        "{item} {pattern}: {error}"
+                    );
+                }
+            }
+        }
+    }
+    let unread = "r IS NULL THEN '(' ELSE 'a'";
+    for item in [
+        "EXISTS (SELECT RANDOM() AS q FROM p ORDER BY q IS NULL LIMIT 1)",
+        "EXISTS (SELECT a FROM p WHERE p.a = u.id)",
+    ] {
+        assert_eq!(
+            run(item, unread, "LIMIT 0"),
+            Ok(vec![Some(false)]),
+            "{item}"
+        );
+    }
+    // The item's own error, not one of the pattern
+    let failing = "EXISTS (SELECT RANDOM() AS q FROM p ORDER BY q + nosuchfn(1) LIMIT 1)";
+    let error = run(failing, unread, "LIMIT 0").expect_err(failing);
+    assert!(error.contains("Function not found: NOSUCHFN"), "{error}");
+}
+
+#[test]
 fn keys_that_select_rows_read_the_bound_volatile_alias() {
     let _guard = serial();
     let db = Database::open("memory://volatile_key_selects_rows").unwrap();

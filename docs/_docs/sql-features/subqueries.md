@@ -524,6 +524,18 @@ A scalar, nonvolatile `LIMIT` or `OFFSET` expression that reads neither a column
 
 `LIMIT 0` with no `OFFSET` or an offset of zero needs no rows. A subquery that selects its own rows does not open its source or evaluate its `WHERE` or sort keys, though it still binds their names and checks the functions they call. The same holds when the only reason it runs as a statement is that a sort or `DISTINCT ON` key needs to reuse a volatile SELECT item. Other subqueries that run as statements evaluate these clauses as their statements do. A positive offset still counts rows, even with `LIMIT 0`.
 
+Binding a clause also compiles it, so a constant pattern that is no regular expression fails the query even when no row is read. A `SELECT` item that holds a subquery is not a constant there: a `CASE` in the `WHERE` that reads it keeps all its branches, and a pattern in one of them is an error only when a row takes that branch. This query returns `false`:
+
+```sql
+SELECT EXISTS (
+    SELECT RANDOM() AS q, EXISTS (SELECT 1) AS r
+    FROM users
+    WHERE name REGEXP CASE WHEN r IS NULL THEN '(' ELSE 'a' END
+    ORDER BY q + 0
+    LIMIT 0
+);
+```
+
 An `IN`, `ANY` or `ALL` subquery over one table that reads columns of the query directly around it, with an explicit `OFFSET` selected by the subquery itself, and no `LIMIT`, `ORDER BY` or `DISTINCT`, checks the `WHERE` of every candidate before testing any member. A `WHERE` error can therefore fail the query even when a member would settle the comparison. This applies to an explicit `OFFSET 0` too; without an `OFFSET`, finding a decisive member can end the read earlier. Its `SELECT` value is then computed for one member at a time, as the comparison takes them, so a member after the one that settles it is never computed. With the same `OFFSET` spellings, a volatile membership subquery that reads a scope farther out also tests members one at a time rather than building a shared set. A scalar subquery over one table with such an `OFFSET` and no `LIMIT`, `ORDER BY`, `DISTINCT` or `DISTINCT ON` reads until two rows past the skipped ones pass its `WHERE` before computing its value.
 
 An `UPDATE` or `DELETE` is prepared the same way when its `WHERE`, a `SET` value or its `RETURNING` holds a subquery and every expression and subquery in them fits the shape above; the statement's target table is the enclosing query of its subqueries. Its `SET` values may mix subqueries that read the target row with subqueries that do not, in one value or across several. A `SET` value that reads no column of the target row and holds no volatile call, such as `RANDOM()`, runs once per execution, before the statement reads a row.

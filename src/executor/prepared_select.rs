@@ -860,10 +860,9 @@ fn list_site(sq: &SelectStatement) -> Site {
     }
 }
 
-/// `(a, b) op (SELECT x, y ..)`, either way round: the row, the block, and
-/// the comparison with the row on its left
-fn row_subquery(infix: &InfixExpression) -> Option<(&Expression, &ScalarSubquery, RowComparison)> {
-    let comparison = match infix.op_type {
+/// The comparison `op` makes of two rows
+fn row_comparison(op: InfixOperator) -> Option<RowComparison> {
+    Some(match op {
         InfixOperator::Equal => RowComparison::Eq,
         InfixOperator::NotEqual => RowComparison::Ne,
         InfixOperator::LessThan => RowComparison::Lt,
@@ -873,7 +872,13 @@ fn row_subquery(infix: &InfixExpression) -> Option<(&Expression, &ScalarSubquery
         InfixOperator::IsDistinctFrom => RowComparison::Distinct,
         InfixOperator::IsNotDistinctFrom => RowComparison::NotDistinct,
         _ => return None,
-    };
+    })
+}
+
+/// `(a, b) op (SELECT x, y ..)`, either way round: the row, the block, and
+/// the comparison with the row on its left
+fn row_subquery(infix: &InfixExpression) -> Option<(&Expression, &ScalarSubquery, RowComparison)> {
+    let comparison = row_comparison(infix.op_type)?;
     match (&*infix.left, &*infix.right) {
         (row, Expression::ScalarSubquery(sq)) if width(row) > 1 => Some((row, sq, comparison)),
         (Expression::ScalarSubquery(sq), row) if width(row) > 1 => {
@@ -1350,16 +1355,19 @@ fn null_block(token: &Token, width: usize) -> SelectStatement {
     }
 }
 
-/// `expr` with each subquery an EXISTS read as NULL and any other a block of
-/// as many NULLs as `width` says it selects, so a row or a member test of it
-/// keeps its width
+/// `expr` with each subquery a block of as many NULLs as `width` says it
+/// selects, so a row or a member test of it keeps its width; an EXISTS stays
+/// one, as a NULL in its place would fold when compiled
 fn null_blocks(
     expr: &Expression,
     width: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
 ) -> Result<Expression> {
     match expr {
         _ if !mentions_subquery(expr) => Ok(expr.clone()),
-        Expression::Exists(_) => Ok(null_literal()),
+        Expression::Exists(block) => Ok(Expression::Exists(ExistsExpression {
+            token: block.token.clone(),
+            subquery: Box::new(null_block(&block.token, 1)),
+        })),
         Expression::ScalarSubquery(block) => Ok(Expression::ScalarSubquery(ScalarSubquery {
             token: block.token.clone(),
             subquery: Box::new(null_block(&block.token, width(&block.subquery)?)),
@@ -4194,6 +4202,14 @@ fn bound_key<'e>(
     stmt: &'e SelectStatement,
     columns: &[String],
 ) -> std::borrow::Cow<'e, Expression> {
+    match key_item(key, stmt) {
+        Some(item) => std::borrow::Cow::Borrowed(item),
+        None => with_aliases(key, &stmt.columns, columns),
+    }
+}
+
+/// The item of `stmt` its key `key` names whole, by position or bare alias
+fn key_item<'e>(key: &Expression, stmt: &'e SelectStatement) -> Option<&'e Expression> {
     let star = |c: &Expression| matches!(c, Expression::Star(_) | Expression::QualifiedStar(_));
     let item = match key {
         Expression::IntegerLiteral(position) if !stmt.columns.iter().any(star) => position
@@ -4206,9 +4222,9 @@ fn bound_key<'e>(
                 matches!(item, Expression::Aliased(a) if a.alias.value_lower == name.value_lower)
             })
         }
-        _ => return with_aliases(key, &stmt.columns, columns),
+        _ => None,
     };
-    std::borrow::Cow::Borrowed(item.map_or(key, unaliased))
+    item.map(unaliased)
 }
 
 /// The positions of the items of `stmt` its DISTINCT ON keys read, as
@@ -4266,6 +4282,126 @@ fn with_aliases<'e>(
         return std::borrow::Cow::Borrowed(where_clause);
     }
     std::borrow::Cow::Owned(Executor::substitute_aliases(where_clause, &alias_map))
+}
+
+/// The reads a block's clauses make of its SELECT aliases, as
+/// [`with_aliases`] reads them. A clause bound for its errors only reads an
+/// item's blocks as NULLs once they are bound whole, so the levels of a nested
+/// block do not multiply its reads
+struct AliasReads<'e> {
+    select: &'e [Expression],
+    columns: &'e [String],
+    /// Built at the first clause that may read one
+    aliases: Option<KeyMap<String, &'e Expression>>,
+    bound: BoundItems<'e>,
+}
+
+/// The SELECT items whose blocks are bound whole already
+enum BoundItems<'e> {
+    All,
+    Some(SmallVec<[&'e Expression; 2]>),
+}
+
+impl<'e> AliasReads<'e> {
+    fn new(select: &'e [Expression], columns: &'e [String]) -> Self {
+        Self {
+            select,
+            columns,
+            aliases: None,
+            bound: BoundItems::Some(SmallVec::new()),
+        }
+    }
+
+    /// `expr`, which a run computes, with each item it reads whole
+    fn computed<'k>(&mut self, expr: &'k Expression) -> std::borrow::Cow<'k, Expression> {
+        let read = &mut |bound: &mut BoundItems<'e>, item: &'e Expression| {
+            bound.insert(item);
+            Ok::<_, std::convert::Infallible>(item.clone())
+        };
+        match self.substitute(expr, read) {
+            Ok(expr) => expr,
+            Err(never) => match never {},
+        }
+    }
+
+    /// `expr` to bind for its errors only, `selects` counting the values a
+    /// block selects
+    fn checked<'k>(
+        &mut self,
+        expr: &'k Expression,
+        selects: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
+    ) -> Result<std::borrow::Cow<'k, Expression>> {
+        self.substitute(expr, &mut |bound, item| bound.read(item, selects))
+    }
+
+    fn substitute<'k, E>(
+        &mut self,
+        expr: &'k Expression,
+        read: &mut dyn FnMut(
+            &mut BoundItems<'e>,
+            &'e Expression,
+        ) -> std::result::Result<Expression, E>,
+    ) -> std::result::Result<std::borrow::Cow<'k, Expression>, E> {
+        if !names_any(expr, &|_| true) {
+            return Ok(std::borrow::Cow::Borrowed(expr));
+        }
+        let (select, columns) = (self.select, self.columns);
+        let aliases = &*self
+            .aliases
+            .get_or_insert_with(|| Executor::build_alias_map_excluding(select, Some(columns)));
+        if aliases.is_empty() || !names_any(expr, &|name| aliases.contains_key(name)) {
+            return Ok(std::borrow::Cow::Borrowed(expr));
+        }
+        let bound = &mut self.bound;
+        // `rewrite` binds a row before the block it is compared with, so the
+        // row's read of an item is its first
+        let row_first = |infix: &InfixExpression| {
+            row_comparison(infix.op_type).is_some()
+                && width(&infix.right) > 1
+                && matches!(&*infix.left, Expression::Identifier(id)
+                    if matches!(aliases.get(id.value_lower.as_str()), Some(Expression::ScalarSubquery(_))))
+        };
+        Executor::try_substitute_aliases(expr, &row_first, &mut |name| {
+            (aliases.get(name))
+                .map(|item| read(bound, item))
+                .transpose()
+        })
+        .map(std::borrow::Cow::Owned)
+    }
+}
+
+impl<'e> BoundItems<'e> {
+    /// Whether the blocks of `item` are bound whole
+    fn contains(&self, item: &Expression) -> bool {
+        match self {
+            Self::All => true,
+            Self::Some(items) => items.iter().any(|&seen| std::ptr::eq(seen, item)),
+        }
+    }
+
+    /// Whether `item` was not bound yet; one without blocks is not recorded
+    fn insert(&mut self, item: &'e Expression) -> bool {
+        let new = !self.contains(item);
+        if let Self::Some(items) = self
+            && new
+            && mentions_subquery(item)
+        {
+            items.push(item);
+        }
+        new
+    }
+
+    /// `item` as a clause bound for its errors only reads it
+    fn read(
+        &mut self,
+        item: &'e Expression,
+        selects: &mut dyn FnMut(&SelectStatement) -> Result<usize>,
+    ) -> Result<Expression> {
+        match self.insert(item) {
+            true => Ok(item.clone()),
+            false => null_blocks(item, selects),
+        }
+    }
 }
 
 /// Which items of an EXISTS block `stmt` its WHERE or ORDER BY reads by
@@ -7158,8 +7294,10 @@ impl Builder<'_> {
         }
         let registry = global_registry();
         let compile = CompileContext::bound(registry).with_prepared_subqueries();
+        let mut reads = AliasReads::new(&sq.columns, &own.columns);
         for ob in &sq.order_by {
-            let key = with_aliases(&ob.expression, &sq.columns, &own.columns);
+            let mut selects = |block: &SelectStatement| self.block_selects(block, &scopes);
+            let key = reads.checked(&ob.expression, &mut selects)?;
             let key = self.trial_rewrite(&chain, id, &key, &work.outer)?;
             compile_with(&compile, &key)?;
         }
@@ -7319,10 +7457,45 @@ impl Builder<'_> {
             .filter(|c| !matches!(c, Expression::Star(_) | Expression::QualifiedStar(_)))
             .map(unaliased)
             .collect();
-        // Over one table a key or WHERE reads a subquery item's blocks as NULLs, bound once below
         let single = own.tables.len() < 2;
         let named_scopes: Vec<&ScopeTable> =
             std::iter::once(own).chain(outer.iter().copied()).collect();
+        if !single && !grouped {
+            let mut reads = AliasReads::new(&sq.columns, &scope.lower);
+            // A windowed block's keys and items bind when it runs
+            let (keys, items) = match windowed {
+                true => (None, &[][..]),
+                false => {
+                    let order = sq.order_by.iter().map(|ob| &ob.expression);
+                    (Some(order.chain(&sq.distinct_on)), &items[..])
+                }
+            };
+            let where_clause = sq.where_clause.as_deref().map(|w| (w, None));
+            let keys = keys.into_iter().flatten().map(|k| (k, key_item(k, sq)));
+            for (expr, item) in where_clause.into_iter().chain(keys) {
+                let mut selects =
+                    |block: &SelectStatement| self.block_selects(block, &named_scopes);
+                let expr = match item {
+                    Some(item) => std::borrow::Cow::Owned(reads.bound.read(item, &mut selects)?),
+                    None => reads.checked(expr, &mut selects)?,
+                };
+                let expr = self.trial_rewrite(&chain, id, &expr, &work.outer)?;
+                compile_with(&compile, &expr)?;
+            }
+            // Read last, so none is recorded
+            for &item in items {
+                let mut selects =
+                    |block: &SelectStatement| self.block_selects(block, &named_scopes);
+                let expr = match reads.bound.contains(item) {
+                    true => std::borrow::Cow::Owned(null_blocks(item, &mut selects)?),
+                    false => std::borrow::Cow::Borrowed(item),
+                };
+                let expr = self.trial_rewrite(&chain, id, &expr, &work.outer)?;
+                compile_with(&compile, &expr)?;
+            }
+            return Ok(());
+        }
+        // Over one table a key or WHERE reads a subquery item's blocks as NULLs, bound once below
         let mut selects = |block: &SelectStatement| self.block_selects(block, &named_scopes);
         // Only what bound_key reads: the items, and whether the source is one table
         let nulled = match single && items.iter().any(|item| mentions_subquery(item)) {
@@ -8302,10 +8475,12 @@ impl Builder<'_> {
                 .collect::<Result<Vec<_>>>()?,
         };
         let projection = values.first().filter(|_| values.len() == 1);
-        let where_clause = sq
-            .where_clause
-            .as_deref()
-            .map(|w| with_aliases(w, &sq.columns, &scope.columns));
+        let mut reads = AliasReads::new(&sq.columns, &scope.columns);
+        if !exists || (sq.order_by.is_empty() && sq.distinct_on.is_empty()) {
+            // Its SELECT list bound them, or no key reads the record
+            reads.bound = BoundItems::All;
+        }
+        let where_clause = sq.where_clause.as_deref().map(|w| reads.computed(w));
         let mut pushdown = Vec::new();
         let mut pushed_whole = true;
         // The correlation equalities apart from the rest
@@ -8402,13 +8577,10 @@ impl Builder<'_> {
             let alias = item.is_some()
                 && (order_by_names_an_alias(&ob.expression, sq)
                     || matches!(ob.expression, Expression::IntegerLiteral(_)));
-            let key = match alias {
-                true => None,
-                false => Some(with_aliases(&ob.expression, &sq.columns, &scope.columns)),
-            };
-            match (key, chooses) {
-                (None, true) => order_keys.push((None, ob.ascending, ob.nulls_first)),
-                (Some(key), true) => {
+            match (alias, chooses) {
+                (true, true) => order_keys.push((None, ob.ascending, ob.nulls_first)),
+                (false, true) => {
+                    let key = with_aliases(&ob.expression, &sq.columns, &scope.columns);
                     // So does the item as written over the columns it binds,
                     // matched before an alias in it is read as its item
                     let same = !mentions_subquery(&ob.expression)
@@ -8423,10 +8595,12 @@ impl Builder<'_> {
                     order_keys.push((key, ob.ascending, ob.nulls_first));
                 }
                 // A key that chooses no row is still bound, as any ORDER BY is
-                (Some(key), false) => {
+                (false, false) => {
+                    let mut selects = |block: &SelectStatement| self.block_selects(block, &scopes);
+                    let key = reads.checked(&ob.expression, &mut selects)?;
                     bound_only.push(self.trial_rewrite(&chain, id, &key, &work.outer)?);
                 }
-                (None, false) => {}
+                (true, false) => {}
             }
         }
         let mut distinct_keys = Vec::new();
@@ -8436,17 +8610,26 @@ impl Builder<'_> {
                 Expression::Identifier(id) if order_by_names_an_alias(key, sq) => {
                     sq.columns.iter().find_map(|item| match item {
                         Expression::Aliased(a) if a.alias.value_lower == id.value_lower => {
-                            Some(std::borrow::Cow::Borrowed(&*a.expression))
+                            Some(&*a.expression)
                         }
                         _ => None,
                     })
                 }
                 _ => None,
             };
-            let key = item.unwrap_or_else(|| with_aliases(key, &sq.columns, &scope.columns));
-            match cut {
-                true => distinct_keys.push(self.rewrite(&chain, Some(id), &key, &mut work)?),
-                false => bound_only.push(self.trial_rewrite(&chain, id, &key, &work.outer)?),
+            if cut {
+                let key = match item {
+                    Some(item) => std::borrow::Cow::Borrowed(item),
+                    None => with_aliases(key, &sq.columns, &scope.columns),
+                };
+                distinct_keys.push(self.rewrite(&chain, Some(id), &key, &mut work)?);
+            } else {
+                let mut selects = |block: &SelectStatement| self.block_selects(block, &scopes);
+                let key = match item {
+                    Some(item) => std::borrow::Cow::Owned(reads.bound.read(item, &mut selects)?),
+                    None => reads.checked(key, &mut selects)?,
+                };
+                bound_only.push(self.trial_rewrite(&chain, id, &key, &work.outer)?);
             }
         }
         for count in sq.limit.iter().chain(&sq.offset) {
