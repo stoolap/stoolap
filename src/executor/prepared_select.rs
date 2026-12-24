@@ -8545,7 +8545,7 @@ impl Builder<'_> {
         if let Some(BlockSource::Function(function, ..)) = &source {
             work.draws |= cut
                 && (candidates.is_some() || filter.is_some())
-                && registry.volatility(&function.function.value) == Volatility::PerCall;
+                && registry.table_volatility(&function.function.value) == Volatility::PerCall;
         }
         let grouping = match grouped {
             Some(Grouped {

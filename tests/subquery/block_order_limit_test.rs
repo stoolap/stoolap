@@ -2474,6 +2474,81 @@ fn a_table_function_that_draws_answers_each_call_that_makes_its_own_rows() {
     }
 }
 
+/// A deterministic scalar holding a table function's name, one registered
+/// before the table function and one after it
+#[derive(Default)]
+struct SameName<const AFTER: bool>;
+
+impl<const AFTER: bool> stoolap::functions::ScalarFunction for SameName<AFTER> {
+    fn name(&self) -> &str {
+        match AFTER {
+            true => "draw_rows_then_scalar",
+            false => "scalar_then_draw_rows",
+        }
+    }
+
+    fn info(&self) -> stoolap::functions::FunctionInfo {
+        use stoolap::functions::{FunctionDataType, FunctionInfo, FunctionSignature, FunctionType};
+        FunctionInfo::new(
+            self.name(),
+            FunctionType::Scalar,
+            "always 7",
+            FunctionSignature::new(FunctionDataType::Any, vec![FunctionDataType::Any], 1, 1),
+        )
+    }
+
+    fn evaluate(&self, _args: &[Value]) -> stoolap::core::Result<Value> {
+        Ok(Value::Integer(7))
+    }
+
+    fn clone_box(&self) -> Box<dyn stoolap::functions::ScalarFunction> {
+        Box::new(SameName::<AFTER>)
+    }
+}
+
+#[test]
+fn a_scalar_of_a_table_functions_name_does_not_make_its_rows_shared() {
+    use stoolap::functions::Volatility;
+
+    let _guard = serial();
+    let registry = stoolap::functions::global_registry();
+    let draw_rows = |name| {
+        registry
+            .register_tvf(name, std::sync::Arc::new(|| Box::new(DrawRows)))
+            .unwrap()
+    };
+    registry.register_scalar::<SameName<false>>().unwrap();
+    draw_rows("SCALAR_THEN_DRAW_ROWS");
+    draw_rows("DRAW_ROWS_THEN_SCALAR");
+    registry.register_scalar::<SameName<true>>().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1)",
+        "INSERT INTO v VALUES (1), (2), (3)",
+    ];
+    for db in both("function_scalar_name", &setup, &dir) {
+        for name in [
+            "SCALAR_THEN_DRAW_ROWS",
+            "scalar_then_draw_rows",
+            "DRAW_ROWS_THEN_SCALAR",
+            "draw_rows_then_scalar",
+        ] {
+            let sql = format!(
+                "SELECT (SELECT COUNT(*) FROM v WHERE EXISTS \
+                 (SELECT 1 FROM {name}(1.0) s WHERE s.value = o.id LIMIT 1)) FROM o"
+            );
+            DRAWN_ROWS.store(0, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(column(&db, &sql, 0, ()), [Some(2)], "{sql}");
+            let made = DRAWN_ROWS.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(made, 3, "{sql}");
+            // Nor does the table function make the scalar's calls draw
+            assert_eq!(registry.volatility(name), Volatility::Fixed, "{name}");
+        }
+    }
+}
+
 /// The integers 1 to 50 in `value`, then an error
 struct FailingRows(i64);
 

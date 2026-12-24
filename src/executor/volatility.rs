@@ -231,7 +231,7 @@ impl Walk<'_> {
             Expression::ValuesSource(values) => most(values.rows.iter().map(|row| self.all(row))),
             Expression::FunctionTableSource(source) => self
                 .registry
-                .volatility(&source.function.value)
+                .table_volatility(&source.function.value)
                 .max(self.all(&source.arguments)),
         }
     }
