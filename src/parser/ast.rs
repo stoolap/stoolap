@@ -1472,6 +1472,17 @@ pub struct LikeExpression {
     pub escape: Option<Box<Expression>>,
 }
 
+impl LikeExpression {
+    /// Whether the operator reads its ESCAPE: LIKE and ILIKE do, where GLOB,
+    /// REGEXP and RLIKE match by a pattern of their own
+    pub(crate) fn reads_escape(&self) -> bool {
+        let operator = self.operator.to_uppercase();
+        !["GLOB", "REGEXP", "RLIKE"]
+            .iter()
+            .any(|other| operator.contains(other))
+    }
+}
+
 impl fmt::Display for LikeExpression {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {} {}", self.left, self.operator, self.pattern)?;

@@ -656,7 +656,7 @@ impl LikeRule {
 
         // GLOB and REGEXP use different pattern matching semantics than LIKE
         // They must be evaluated in memory by the expression VM
-        if op_upper.contains("GLOB") || op_upper.contains("REGEXP") || op_upper.contains("RLIKE") {
+        if !like.reads_escape() {
             return PushdownResult::CannotPush;
         }
 

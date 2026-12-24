@@ -566,15 +566,15 @@ fn a_key_that_may_skip_an_item_reads_what_its_group_drew() {
     ];
     let reads = "CASE WHEN COUNT(*) > 0 THEN r END, CASE WHEN COUNT(*) > 0 THEN r + 0 END";
     for db in both("exists_grouped_draw", &setup, &dir) {
-        // Each group drew its value once: 20 groups, or the 2 that RANDOM() < 0.5 makes
+        // Each group drew its value once: 20 groups, or the 2 that RANDOM() < id % 2 makes
         for (item, group, groups) in [
             ("id * 10 + RANDOM()", "r", 20),
             ("id * 10 + RANDOM()", "1", 20),
             ("id * 10 + RANDOM()", "id * 10 + RANDOM()", 20),
             ("(id * 10 + RANDOM()) * 2", "id * 10 + RANDOM()", 20),
             ("id * 10 + RANDOM()", "ROLLUP(r)", 21),
-            ("CAST(RANDOM() < 0.5 AS INTEGER)", "r", 2),
-            ("CAST(RANDOM() < 0.5 AS INTEGER)", "RANDOM() < 0.5", 2),
+            ("CAST(RANDOM() < id % 2 AS INTEGER)", "r", 2),
+            ("CAST(RANDOM() < id % 2 AS INTEGER)", "RANDOM() < id % 2", 2),
         ] {
             for (offset, want) in [(groups - 1, true), (groups, false)] {
                 let sql = format!(

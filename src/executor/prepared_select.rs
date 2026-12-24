@@ -989,16 +989,9 @@ fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
             read(&between.expr) || read(&between.lower) || read(&between.upper)
         }
         Expression::Like(like) => {
-            // The program runs LIKE's ESCAPE, no other operator's
-            let escapes = || {
-                let operator = like.operator.to_uppercase();
-                !["GLOB", "REGEXP", "RLIKE"]
-                    .iter()
-                    .any(|o| operator.contains(o))
-            };
             read(&like.left)
                 || read(&like.pattern)
-                || like.escape.as_deref().is_some_and(|e| escapes() && read(e))
+                || (like.reads_escape() && like.escape.as_deref().is_some_and(read))
         }
         Expression::Case(case) => {
             first(case.value.as_deref()) || first(case.when_clauses.first().map(|w| &w.condition))
