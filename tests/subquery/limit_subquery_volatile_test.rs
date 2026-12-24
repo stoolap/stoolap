@@ -482,6 +482,52 @@ fn a_grouped_exists_draws_an_item_once_for_all_its_distinct_on_keys() {
                 "r LIKE '0', '1' LIKE r, r GLOB '0'",
                 1,
             ),
+            // The program runs every operand of these on each row
+            (
+                "CAST(NEXT_COUNT() % 2 AS TEXT)",
+                "'%a' LIKE '1%a' ESCAPE r, '%b' LIKE '1%b' ESCAPE r",
+                1,
+            ),
+            (
+                "CAST(NEXT_COUNT() % 2 AS TEXT)",
+                "'%a' ILIKE '1%A' ESCAPE r, '%b' NOT ILIKE '1%B' ESCAPE r",
+                1,
+            ),
+            (
+                "CAST(NEXT_COUNT() % 2 AS TEXT)",
+                "'0' GLOB r, r REGEXP '0', r RLIKE '1'",
+                1,
+            ),
+            (
+                "CAST(NEXT_COUNT() % 2 AS TEXT)",
+                "'{\"0\": 3, \"1\": 4}' -> r, '{\"0\": 5, \"1\": 6}' ->> r",
+                1,
+            ),
+            (
+                "'{\"a\": ' || CAST(NEXT_COUNT() % 2 AS TEXT) || '}'",
+                "r -> 'a', r ->> 'a'",
+                1,
+            ),
+            (
+                "'[' || CAST(NEXT_COUNT() % 2 AS TEXT) || ']'",
+                "r <=> '[0]', '[1]' <=> r",
+                1,
+            ),
+            (
+                "NEXT_COUNT() % 2",
+                "r IN (SELECT 1), r NOT IN (SELECT 0 UNION ALL SELECT 2)",
+                1,
+            ),
+            (
+                "NEXT_COUNT() % 2",
+                "r = ANY (SELECT 1), r > ALL (SELECT 0)",
+                1,
+            ),
+            (
+                "NEXT_COUNT() % 2",
+                "(r, 1) IN (SELECT 1, 1), (r, 1) = (SELECT 0, 1)",
+                1,
+            ),
         ] {
             for group in ["", "GROUP BY id"] {
                 for (offset, want) in [(skipped, 1), (skipped + 1, 0)] {
@@ -499,6 +545,59 @@ fn a_grouped_exists_draws_an_item_once_for_all_its_distinct_on_keys() {
                 }
             }
         }
+        // A member block without a FROM computes its item on every row too
+        for (offset, want) in [(1, 1), (2, 0)] {
+            let sql = format!(
+                "SELECT COUNT(*) WHERE EXISTS (SELECT DISTINCT ON (1 IN (SELECT r), \
+                 0 = ANY (SELECT r)) NEXT_COUNT() % 2 AS r FROM t OFFSET {offset})"
+            );
+            assert_eq!(counted(&db, &sql, vec![]).0.unwrap(), [Some(want)], "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_key_that_may_skip_an_item_reads_what_its_group_drew() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t SELECT value FROM generate_series(1, 20)",
+    ];
+    let reads = "CASE WHEN COUNT(*) > 0 THEN r END, CASE WHEN COUNT(*) > 0 THEN r + 0 END";
+    for db in both("exists_grouped_draw", &setup, &dir) {
+        // Each group drew its value once: 20 groups, or the 2 that RANDOM() < 0.5 makes
+        for (item, group, groups) in [
+            ("id * 10 + RANDOM()", "r", 20),
+            ("id * 10 + RANDOM()", "1", 20),
+            ("id * 10 + RANDOM()", "id * 10 + RANDOM()", 20),
+            ("(id * 10 + RANDOM()) * 2", "id * 10 + RANDOM()", 20),
+            ("id * 10 + RANDOM()", "ROLLUP(r)", 21),
+            ("CAST(RANDOM() < 0.5 AS INTEGER)", "r", 2),
+            ("CAST(RANDOM() < 0.5 AS INTEGER)", "RANDOM() < 0.5", 2),
+        ] {
+            for (offset, want) in [(groups - 1, true), (groups, false)] {
+                let sql = format!(
+                    "SELECT EXISTS (SELECT DISTINCT ON ({reads}) {item} AS r FROM t \
+                     GROUP BY {group} OFFSET {offset})"
+                );
+                assert_eq!(db.query_one::<bool, _>(&sql, ()).unwrap(), want, "{sql}");
+            }
+        }
+        // The groups' own calls, none for a key
+        let sql = format!(
+            "SELECT COUNT(*) WHERE EXISTS (SELECT DISTINCT ON ({reads}) id * 100 + NEXT_COUNT() \
+             AS r FROM t GROUP BY r OFFSET 19)"
+        );
+        let (rows, calls) = counted(&db, &sql, vec![]);
+        assert_eq!((rows.unwrap(), calls), (vec![Some(1)], 20), "{sql}");
+        // A column no group holds stays an error
+        let sql = format!(
+            "SELECT EXISTS (SELECT DISTINCT ON ({reads}) id * 10 + RANDOM() AS r FROM t \
+             GROUP BY id % 2)"
+        );
+        let error = db.query_one::<bool, _>(&sql, ()).unwrap_err().to_string();
+        assert!(error.contains("Column 'id' not found"), "{sql}: {error}");
     }
 }
 
@@ -524,11 +623,13 @@ fn a_draw_shared_by_keys_that_may_skip_its_item_keeps_the_items_error_there() {
             assert_eq!(got, want, "{sql}");
         }
         // The program runs no ESCAPE but LIKE's
-        let sql = format!(
-            "SELECT EXISTS (SELECT DISTINCT ON ('a' GLOB 'a' ESCAPE r) \
-             CAST(s AS INTEGER) + RANDOM() AS r FROM u {group})"
-        );
-        assert!(db.query_one::<bool, _>(&sql, ()).unwrap(), "{sql}");
+        for operator in ["GLOB", "NOT GLOB", "REGEXP", "NOT REGEXP", "RLIKE"] {
+            let sql = format!(
+                "SELECT EXISTS (SELECT DISTINCT ON ('a' {operator} 'a' ESCAPE r) \
+                 CAST(s AS INTEGER) + RANDOM() AS r FROM u {group})"
+            );
+            assert!(db.query_one::<bool, _>(&sql, ()).unwrap(), "{sql}");
+        }
         // A RANDOM call with an argument fails only on a row whose key reads it
         for (argument, error) in [
             ("1", "RANDOM requires no arguments, got 1"),

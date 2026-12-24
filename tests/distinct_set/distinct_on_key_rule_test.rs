@@ -390,6 +390,17 @@ fn a_key_over_an_ungrouped_column_never_reads_the_alias_it_shares_a_name_with() 
             "SELECT DISTINCT ON (b + 0) RANK() OVER (ORDER BY SUM(id)) AS b FROM t GROUP BY a",
             "'b'",
         ),
+        // An aggregate's alias hides the column no more than a window's
+        (
+            "SELECT DISTINCT ON (r + b) ROW_NUMBER() OVER (ORDER BY a) AS r, COUNT(*) AS b \
+             FROM t GROUP BY a",
+            "'b'",
+        ),
+        (
+            "SELECT EXISTS (SELECT DISTINCT ON (r + b) ROW_NUMBER() OVER (ORDER BY a) AS r, \
+             COUNT(*) AS b FROM t GROUP BY a)",
+            "'b'",
+        ),
         // The clause read first names its column: the list, HAVING, the key, ORDER BY
         ("SELECT DISTINCT ON (b + 0) id, a FROM t GROUP BY a", "'id'"),
         (

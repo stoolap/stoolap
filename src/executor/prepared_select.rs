@@ -928,6 +928,19 @@ fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
     use InfixOperator as I;
     let read = |expr: &Expression| reads_always(expr, matches);
     let first = |expr: Option<&Expression>| expr.is_some_and(read);
+    let block_reads = |s: &SelectStatement| {
+        let whole = s.table_expr.is_none()
+            && s.with.is_none()
+            && s.where_clause.is_none()
+            && s.group_by.columns.is_empty()
+            && s.having.is_none()
+            && s.order_by.is_empty()
+            && s.limit.is_none()
+            && s.offset.is_none()
+            && s.set_operations.is_empty()
+            && s.prepared.is_none();
+        whole && s.columns.iter().any(read)
+    };
     match expr {
         Expression::Identifier(id) => matches(&id.value_lower),
         Expression::Aliased(aliased) => read(&aliased.expression),
@@ -958,17 +971,35 @@ fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
             | I::BitwiseXor
             | I::LeftShift
             | I::RightShift
-            | I::Xor => read(&infix.left) || read(&infix.right),
+            | I::Xor
+            | I::JsonAccess
+            | I::JsonAccessText
+            | I::VectorDistance => read(&infix.left) || read(&infix.right),
             _ => false,
         },
-        // An empty list runs nothing
-        Expression::In(list) => row_values(&list.right).is_some_and(|members| {
-            !members.is_empty() && (read(&list.left) || members.iter().any(read))
-        }),
+        Expression::In(list) => match &*list.right {
+            Expression::ScalarSubquery(_) => read(&list.left) || read(&list.right),
+            // An empty list runs nothing
+            members => row_values(members).is_some_and(|members| {
+                !members.is_empty() && (read(&list.left) || members.iter().any(read))
+            }),
+        },
+        Expression::AllAny(set) => read(&set.left) || block_reads(&set.subquery),
         Expression::Between(between) => {
             read(&between.expr) || read(&between.lower) || read(&between.upper)
         }
-        Expression::Like(like) => read(&like.left) || read(&like.pattern),
+        Expression::Like(like) => {
+            // The program runs LIKE's ESCAPE, no other operator's
+            let escapes = || {
+                let operator = like.operator.to_uppercase();
+                !["GLOB", "REGEXP", "RLIKE"]
+                    .iter()
+                    .any(|o| operator.contains(o))
+            };
+            read(&like.left)
+                || read(&like.pattern)
+                || like.escape.as_deref().is_some_and(|e| escapes() && read(e))
+        }
         Expression::Case(case) => {
             first(case.value.as_deref()) || first(case.when_clauses.first().map(|w| &w.condition))
         }
@@ -984,32 +1015,24 @@ fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
             name if global_registry().is_scalar(name) => call.arguments.iter().any(read),
             _ => false,
         },
-        Expression::ScalarSubquery(block) => {
-            let s = &*block.subquery;
-            let whole = s.table_expr.is_none()
-                && s.with.is_none()
-                && s.where_clause.is_none()
-                && s.group_by.columns.is_empty()
-                && s.having.is_none()
-                && s.order_by.is_empty()
-                && s.limit.is_none()
-                && s.offset.is_none()
-                && s.set_operations.is_empty()
-                && s.prepared.is_none();
-            whole && s.columns.iter().any(read)
-        }
+        Expression::ScalarSubquery(block) => block_reads(&block.subquery),
         _ => false,
     }
 }
 
 /// `expr` with what `hide` gives in place of each `RANDOM()` it calls outside
-/// aggregates, windows and subqueries. The call cannot fail, so a row that
-/// draws it for a key that never reads it answers the same; one written with
-/// an argument is an error, left where the key reads it
+/// aggregates, windows, subqueries and the expressions `grouped`, which a key
+/// reads whole from its group. The call cannot fail, so a row that draws it
+/// for a key that never reads it answers the same; one written with an
+/// argument is an error, left where the key reads it
 fn with_draws_hidden(
     expr: &Expression,
+    grouped: &[ExprKey],
     hide: &mut dyn FnMut(&Expression) -> Expression,
 ) -> Expression {
+    if !grouped.is_empty() && grouped.contains(&ExprKey::of(expr)) {
+        return expr.clone();
+    }
     match expr {
         Expression::FunctionCall(call)
             if call.arguments.is_empty() && call.function.eq_ignore_ascii_case("RANDOM") =>
@@ -1022,7 +1045,7 @@ fn with_draws_hidden(
         Expression::Window(_) => expr.clone(),
         _ => {
             let mapped = expr.try_map_children(&mut |child| {
-                Ok::<_, std::convert::Infallible>(with_draws_hidden(child, hide))
+                Ok::<_, std::convert::Infallible>(with_draws_hidden(child, grouped, hide))
             });
             match mapped {
                 Ok(mapped) => mapped,
@@ -4013,6 +4036,7 @@ fn existence(
                 false => reads_always(key, &named),
             })
         };
+        let group_keys: SmallVec<[ExprKey; 2]> = group_by.columns.iter().map(ExprKey::of).collect();
         // Its place and what a key reads in its stead
         let mut written: SmallVec<[(usize, Expression); 2]> = SmallVec::new();
         let mut parts = Vec::new();
@@ -4046,7 +4070,7 @@ fn existence(
                 }
                 _ if kept => item.clone(),
                 // A key that skips the item skips its errors, not its draws
-                _ => with_draws_hidden(item, &mut hide),
+                _ => with_draws_hidden(item, &group_keys, &mut hide),
             };
             written.push((at, read_as));
         }
