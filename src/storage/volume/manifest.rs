@@ -2054,7 +2054,7 @@ pub struct SegmentManager {
     /// Per-transaction pending tombstones: txn_id → list of cold row_ids to tombstone.
     /// Applied to the shared tombstone set on commit, discarded on rollback.
     /// This lives on the SegmentManager (not SegmentedTable) because the commit
-    /// path in engine.rs creates fresh MVCCTable instances that don't have
+    /// path in engine/txn_ops.rs creates fresh MVCCTable instances that don't have
     /// access to SegmentedTable state.
     /// Each row_id carries the timestamp it was tombstoned at, so a savepoint
     /// rollback can discard the tombstones made after the savepoint.

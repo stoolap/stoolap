@@ -28,7 +28,7 @@
 //! - This means AS OF 1 returns the INSERT version (txn_id=1)
 //! - AS OF 2 returns the UPDATE version (txn_id=2)
 //!
-//! See: src/storage/mvcc/version_store.rs
+//! See: src/storage/mvcc/version_store/
 
 use stoolap::Database;
 

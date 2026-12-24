@@ -52,7 +52,7 @@ Stoolap's architecture consists of the following major components:
 
 - **MVCC Engine** - Multi-version concurrency control for transaction isolation
   - Transaction management (transaction.rs)
-  - Version store (version_store.rs)
+  - Version store (version_store/)
   - Visibility rules
 
 - **Table Management** - Table creation and schema handling

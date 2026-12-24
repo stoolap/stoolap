@@ -257,10 +257,10 @@ Deleted rows are removed based on:
 
 ## Key Implementation Files
 
-- `src/storage/mvcc/engine.rs` - MVCC engine coordinating all components
+- `src/storage/mvcc/engine/` - MVCC engine coordinating all components
 - `src/storage/mvcc/table.rs` - Table operations with MVCC support
 - `src/storage/mvcc/transaction.rs` - Transaction implementation and conflict detection
-- `src/storage/mvcc/version_store.rs` - Row version storage and management
+- `src/storage/mvcc/version_store/` - Row version storage and management
 
 ## Best Practices
 
