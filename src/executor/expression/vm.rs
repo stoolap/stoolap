@@ -42,7 +42,7 @@ use std::cmp::Ordering;
 
 /// The VM's value stack for one run: a value loaded from the row, the
 /// program's constants or the parameters is borrowed, a computed one owned.
-/// Aligned so a run's speed does not depend on where its frame starts
+/// Aligned so a run's speed depends less on where its frame starts
 #[repr(align(64))]
 struct Stack<'a>(SmallVec<[Cow<'a, Value>; STACK_INLINE_CAPACITY]>);
 
