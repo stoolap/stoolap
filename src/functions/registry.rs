@@ -35,6 +35,7 @@ const ENGINE_FUNCTIONS: [&str; 2] = ["CURRENT_TRANSACTION_ID", "GROUPING"];
 const SCALAR: usize = 0;
 const AGGREGATE: usize = 1;
 const WINDOW: usize = 2;
+const TABLE: usize = 3;
 
 /// Get the global function registry
 #[inline]
@@ -106,8 +107,9 @@ pub struct FunctionRegistry {
     /// Function info cache
     function_info: RwLock<StringMap<FunctionInfo>>,
     /// The volatility of each kind registered under a name: one name may
-    /// hold a scalar, an aggregate and a window function, each its own
-    volatilities: RwLock<StringMap<[Option<Volatility>; 3]>>,
+    /// hold a scalar, an aggregate, a window and a built-in table function,
+    /// each its own
+    volatilities: RwLock<StringMap<[Option<Volatility>; 4]>>,
     /// Set once the built-in functions are in, and once a function is
     /// registered after them: a statement calling one may not run twice safely
     built: AtomicBool,
@@ -299,6 +301,10 @@ impl FunctionRegistry {
             Arc::new(|| Box::new(GenerateSeriesFunction)),
         );
         registry.add_tvf("JSON_EACH", Arc::new(|| Box::new(JsonEachFunction)));
+        // Their rows follow from their arguments alone
+        for name in ["GENERATE_SERIES", "JSON_EACH"] {
+            registry.note_volatility(name, TABLE, Volatility::Fixed);
+        }
 
         registry.built_in_names = registry.list_all().into_iter().collect();
         registry
@@ -375,7 +381,7 @@ impl FunctionRegistry {
         match volatilities.get_mut(name) {
             Some(kinds) => kinds[kind] = Some(volatility),
             None => {
-                let mut kinds = [None; 3];
+                let mut kinds = [None; 4];
                 kinds[kind] = Some(volatility);
                 volatilities.insert(name.to_string(), kinds);
             }
@@ -506,6 +512,8 @@ impl FunctionRegistry {
     pub fn register_tvf(&self, name: &str, factory: TvfFactory) -> Result<()> {
         self.refuse_built_in(name)?;
         self.add_tvf(name, factory);
+        // Nothing says its rows follow from its arguments alone
+        self.note_volatility(&name.to_uppercase(), TABLE, Volatility::PerCall);
         Ok(())
     }
 
@@ -542,20 +550,32 @@ impl FunctionRegistry {
 
     /// How often a call of `name` may answer differently: the most volatile
     /// of the functions the name can run, whichever kind a path resolves it
-    /// to. The transaction id the compiler reads itself is one per statement;
-    /// a name this registry does not hold answers per call
+    /// to. A table function answers only for a name of no other kind, as no
+    /// expression calls it. The transaction id the compiler reads itself is
+    /// one per statement; a name this registry does not hold answers per call
     pub fn volatility(&self, name: &str) -> Volatility {
         if name.eq_ignore_ascii_case("CURRENT_TRANSACTION_ID") {
             return Volatility::PerStatement;
         }
+        let kinds = self.kinds(name);
+        let called = kinds[..TABLE].iter().flatten().max().copied();
+        called.or(kinds[TABLE]).unwrap_or(Volatility::PerCall)
+    }
+
+    /// How often the table function `name` may return different rows for the
+    /// same arguments: per call for one an application registered, whatever
+    /// else the name holds
+    pub(crate) fn table_volatility(&self, name: &str) -> Volatility {
+        self.kinds(name)[TABLE].unwrap_or(Volatility::PerCall)
+    }
+
+    fn kinds(&self, name: &str) -> [Option<Volatility>; 4] {
         let volatilities = self.volatilities.read();
-        let kinds = match volatilities.get(name) {
-            Some(kinds) => Some(kinds),
-            None => volatilities.get(&name.to_uppercase()),
-        };
-        kinds
-            .and_then(|kinds| kinds.iter().flatten().max().copied())
-            .unwrap_or(Volatility::PerCall)
+        volatilities
+            .get(name)
+            .or_else(|| volatilities.get(&name.to_uppercase()))
+            .copied()
+            .unwrap_or_default()
     }
 
     /// List all aggregate function names
@@ -654,6 +674,45 @@ mod tests {
         assert!(registry.is_aggregate("COUNT"));
         assert!(registry.is_scalar("UPPER"));
         assert!(registry.is_window("ROW_NUMBER"));
+    }
+
+    #[test]
+    fn a_table_function_and_a_scalar_of_one_name_keep_their_own_volatility() {
+        let registry = FunctionRegistry::new();
+        for name in ["GENERATE_SERIES", "generate_series", "JSON_EACH"] {
+            assert_eq!(registry.volatility(name), Volatility::Fixed, "{name}");
+            assert_eq!(registry.table_volatility(name), Volatility::Fixed, "{name}");
+        }
+
+        let table = |name| {
+            registry
+                .register_tvf(name, Arc::new(|| Box::new(JsonEachFunction)))
+                .unwrap()
+        };
+        let scalar = |name: &str| {
+            registry.register_scalar_inner(
+                name.into(),
+                UpperFunction.info(),
+                Arc::new(|| Box::new(UpperFunction)),
+            )
+        };
+        table("only_table");
+        table("table_first");
+        scalar("TABLE_FIRST");
+        scalar("SCALAR_FIRST");
+        table("scalar_first");
+        for (name, called) in [
+            ("only_table", Volatility::PerCall),
+            ("table_first", Volatility::Fixed),
+            ("scalar_first", Volatility::Fixed),
+        ] {
+            let upper = name.to_uppercase();
+            for name in [name, upper.as_str()] {
+                assert_eq!(registry.kinds(name)[TABLE], Some(Volatility::PerCall));
+                assert_eq!(registry.table_volatility(name), Volatility::PerCall);
+                assert_eq!(registry.volatility(name), called, "{name}");
+            }
+        }
     }
 
     #[test]

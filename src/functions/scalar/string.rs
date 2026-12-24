@@ -1686,135 +1686,6 @@ impl ScalarFunction for StrposFunction {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_sum_bytes_holds_at_the_maximum() {
-        assert_eq!(sum_bytes([1, 2, 3]), 6);
-        assert_eq!(sum_bytes([usize::MAX - 1, 1]), usize::MAX);
-        assert_eq!(sum_bytes([usize::MAX, 1, usize::MAX]), usize::MAX);
-        assert_eq!(
-            sum_bytes(std::iter::repeat_n(usize::MAX / 2, 3)),
-            usize::MAX
-        );
-        assert!(check_built_size("REGEXP_REPLACE", sum_bytes([usize::MAX, 1])).is_err());
-    }
-
-    #[test]
-    fn test_upper() {
-        let f = UpperFunction;
-        assert_eq!(
-            f.evaluate(&[Value::text("hello")]).unwrap(),
-            Value::text("HELLO")
-        );
-        assert_eq!(
-            f.evaluate(&[Value::text("HeLLo WoRLd")]).unwrap(),
-            Value::text("HELLO WORLD")
-        );
-        assert!(f.evaluate(&[Value::null_unknown()]).unwrap().is_null());
-    }
-
-    #[test]
-    fn test_lower() {
-        let f = LowerFunction;
-        assert_eq!(
-            f.evaluate(&[Value::text("HELLO")]).unwrap(),
-            Value::text("hello")
-        );
-        assert_eq!(
-            f.evaluate(&[Value::text("HeLLo WoRLd")]).unwrap(),
-            Value::text("hello world")
-        );
-        assert!(f.evaluate(&[Value::null_unknown()]).unwrap().is_null());
-    }
-
-    #[test]
-    fn test_length() {
-        let f = LengthFunction;
-        assert_eq!(
-            f.evaluate(&[Value::text("hello")]).unwrap(),
-            Value::Integer(5)
-        );
-        assert_eq!(f.evaluate(&[Value::text("")]).unwrap(), Value::Integer(0));
-        assert!(f.evaluate(&[Value::null_unknown()]).unwrap().is_null());
-        // Unicode characters
-        assert_eq!(
-            f.evaluate(&[Value::text("héllo")]).unwrap(),
-            Value::Integer(5)
-        );
-    }
-
-    #[test]
-    fn test_concat() {
-        let f = ConcatFunction;
-        assert_eq!(
-            f.evaluate(&[Value::text("hello"), Value::text(" "), Value::text("world")])
-                .unwrap(),
-            Value::text("hello world")
-        );
-        // NULL values are ignored
-        assert_eq!(
-            f.evaluate(&[
-                Value::text("hello"),
-                Value::null_unknown(),
-                Value::text("world")
-            ])
-            .unwrap(),
-            Value::text("helloworld")
-        );
-        // Mixed types
-        assert_eq!(
-            f.evaluate(&[Value::text("count: "), Value::Integer(42)])
-                .unwrap(),
-            Value::text("count: 42")
-        );
-    }
-
-    #[test]
-    fn test_substring() {
-        let f = SubstringFunction;
-        // Basic extraction
-        assert_eq!(
-            f.evaluate(&[
-                Value::text("hello world"),
-                Value::Integer(1),
-                Value::Integer(5)
-            ])
-            .unwrap(),
-            Value::text("hello")
-        );
-        // From middle
-        assert_eq!(
-            f.evaluate(&[
-                Value::text("hello world"),
-                Value::Integer(7),
-                Value::Integer(5)
-            ])
-            .unwrap(),
-            Value::text("world")
-        );
-        // Without length (to end)
-        assert_eq!(
-            f.evaluate(&[Value::text("hello world"), Value::Integer(7)])
-                .unwrap(),
-            Value::text("world")
-        );
-        // Start beyond string length
-        assert_eq!(
-            f.evaluate(&[Value::text("hello"), Value::Integer(100), Value::Integer(5)])
-                .unwrap(),
-            Value::text("")
-        );
-        // NULL input
-        assert!(f
-            .evaluate(&[Value::null_unknown(), Value::Integer(1), Value::Integer(5)])
-            .unwrap()
-            .is_null());
-    }
-}
-
 // ============================================================================
 // STARTS_WITH
 // ============================================================================
@@ -1944,5 +1815,134 @@ impl ScalarFunction for ContainsFunction {
 
     fn clone_box(&self) -> Box<dyn ScalarFunction> {
         Box::new(ContainsFunction)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sum_bytes_holds_at_the_maximum() {
+        assert_eq!(sum_bytes([1, 2, 3]), 6);
+        assert_eq!(sum_bytes([usize::MAX - 1, 1]), usize::MAX);
+        assert_eq!(sum_bytes([usize::MAX, 1, usize::MAX]), usize::MAX);
+        assert_eq!(
+            sum_bytes(std::iter::repeat_n(usize::MAX / 2, 3)),
+            usize::MAX
+        );
+        assert!(check_built_size("REGEXP_REPLACE", sum_bytes([usize::MAX, 1])).is_err());
+    }
+
+    #[test]
+    fn test_upper() {
+        let f = UpperFunction;
+        assert_eq!(
+            f.evaluate(&[Value::text("hello")]).unwrap(),
+            Value::text("HELLO")
+        );
+        assert_eq!(
+            f.evaluate(&[Value::text("HeLLo WoRLd")]).unwrap(),
+            Value::text("HELLO WORLD")
+        );
+        assert!(f.evaluate(&[Value::null_unknown()]).unwrap().is_null());
+    }
+
+    #[test]
+    fn test_lower() {
+        let f = LowerFunction;
+        assert_eq!(
+            f.evaluate(&[Value::text("HELLO")]).unwrap(),
+            Value::text("hello")
+        );
+        assert_eq!(
+            f.evaluate(&[Value::text("HeLLo WoRLd")]).unwrap(),
+            Value::text("hello world")
+        );
+        assert!(f.evaluate(&[Value::null_unknown()]).unwrap().is_null());
+    }
+
+    #[test]
+    fn test_length() {
+        let f = LengthFunction;
+        assert_eq!(
+            f.evaluate(&[Value::text("hello")]).unwrap(),
+            Value::Integer(5)
+        );
+        assert_eq!(f.evaluate(&[Value::text("")]).unwrap(), Value::Integer(0));
+        assert!(f.evaluate(&[Value::null_unknown()]).unwrap().is_null());
+        // Unicode characters
+        assert_eq!(
+            f.evaluate(&[Value::text("héllo")]).unwrap(),
+            Value::Integer(5)
+        );
+    }
+
+    #[test]
+    fn test_concat() {
+        let f = ConcatFunction;
+        assert_eq!(
+            f.evaluate(&[Value::text("hello"), Value::text(" "), Value::text("world")])
+                .unwrap(),
+            Value::text("hello world")
+        );
+        // NULL values are ignored
+        assert_eq!(
+            f.evaluate(&[
+                Value::text("hello"),
+                Value::null_unknown(),
+                Value::text("world")
+            ])
+            .unwrap(),
+            Value::text("helloworld")
+        );
+        // Mixed types
+        assert_eq!(
+            f.evaluate(&[Value::text("count: "), Value::Integer(42)])
+                .unwrap(),
+            Value::text("count: 42")
+        );
+    }
+
+    #[test]
+    fn test_substring() {
+        let f = SubstringFunction;
+        // Basic extraction
+        assert_eq!(
+            f.evaluate(&[
+                Value::text("hello world"),
+                Value::Integer(1),
+                Value::Integer(5)
+            ])
+            .unwrap(),
+            Value::text("hello")
+        );
+        // From middle
+        assert_eq!(
+            f.evaluate(&[
+                Value::text("hello world"),
+                Value::Integer(7),
+                Value::Integer(5)
+            ])
+            .unwrap(),
+            Value::text("world")
+        );
+        // Without length (to end)
+        assert_eq!(
+            f.evaluate(&[Value::text("hello world"), Value::Integer(7)])
+                .unwrap(),
+            Value::text("world")
+        );
+        // Start beyond string length
+        assert_eq!(
+            f.evaluate(&[Value::text("hello"), Value::Integer(100), Value::Integer(5)])
+                .unwrap(),
+            Value::text("")
+        );
+        // NULL input
+        assert!(f
+            .evaluate(&[Value::null_unknown(), Value::Integer(1), Value::Integer(5)])
+            .unwrap()
+            .is_null());
     }
 }

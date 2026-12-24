@@ -715,8 +715,8 @@ const QUERIES: &[(&str, &str, &str, Path)] = &[
         Prepared,
     ),
     (
-        "in_block_with_a_computed_limit",
-        "SELECT id FROM t WHERE a IN (SELECT x FROM u ORDER BY x DESC LIMIT 1 + 0)",
+        "in_block_with_a_limit_subquery",
+        "SELECT id FROM t WHERE a IN (SELECT x FROM u ORDER BY x DESC LIMIT (SELECT 1))",
         "SELECT id FROM t WHERE a IN (3)",
         Prepared,
     ),

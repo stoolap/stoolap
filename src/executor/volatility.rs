@@ -45,6 +45,16 @@ pub(crate) fn statement_draws_per_call(
     stmt: &SelectStatement,
     registry: &FunctionRegistry,
 ) -> bool {
+    draws_walk(registry).statement(stmt) == Volatility::PerCall
+}
+
+/// Whether a call anywhere in `expr`, at any depth of the blocks nested in
+/// it, draws a new value each time `expr` runs
+pub(crate) fn expression_draws_per_call(expr: &Expression, registry: &FunctionRegistry) -> bool {
+    draws_walk(registry).expression(expr) == Volatility::PerCall
+}
+
+fn draws_walk(registry: &FunctionRegistry) -> Walk<'_> {
     Walk {
         registry,
         statement_rows: &|_| false,
@@ -53,8 +63,6 @@ pub(crate) fn statement_draws_per_call(
         draws: true,
         reads_parent: &|_| true,
     }
-    .statement(stmt)
-        == Volatility::PerCall
 }
 
 /// Whether `expr` is one value for the whole statement, so it may be
@@ -223,7 +231,7 @@ impl Walk<'_> {
             Expression::ValuesSource(values) => most(values.rows.iter().map(|row| self.all(row))),
             Expression::FunctionTableSource(source) => self
                 .registry
-                .volatility(&source.function.value)
+                .table_volatility(&source.function.value)
                 .max(self.all(&source.arguments)),
         }
     }
