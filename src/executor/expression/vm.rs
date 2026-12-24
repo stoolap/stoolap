@@ -41,7 +41,9 @@ use crate::functions::scalar::extreme_position;
 use std::cmp::Ordering;
 
 /// The VM's value stack for one run: a value loaded from the row, the
-/// program's constants or the parameters is borrowed, a computed one owned
+/// program's constants or the parameters is borrowed, a computed one owned.
+/// Aligned so a run's speed depends less on where its frame starts
+#[repr(align(64))]
 struct Stack<'a>(SmallVec<[Cow<'a, Value>; STACK_INLINE_CAPACITY]>);
 
 impl<'a> Stack<'a> {
@@ -81,6 +83,29 @@ impl<'a> Stack<'a> {
     #[inline]
     fn pop(&mut self) -> Cow<'a, Value> {
         self.0.pop().unwrap_or(Cow::Borrowed(&NULL_VALUE))
+    }
+
+    /// The top two values replaced by `rule`'s answer, written over the left
+    /// one; a missing value reads as NULL
+    #[inline(always)]
+    fn binary(&mut self, rule: impl FnOnce(&Value, &Value) -> Result<Value>) -> Result<()> {
+        if self.0.len() < 2 {
+            self.fill_operands();
+        }
+        if let [.., a, b] = self.0.as_mut_slice() {
+            *a = Cow::Owned(rule(a, b)?);
+            self.0.pop();
+        }
+        Ok(())
+    }
+
+    /// NULLs put under the values until there are two
+    #[cold]
+    #[inline(never)]
+    fn fill_operands(&mut self) {
+        while self.0.len() < 2 {
+            self.0.insert(0, Cow::Borrowed(&NULL_VALUE));
+        }
     }
 
     #[inline]
@@ -824,92 +849,84 @@ impl ExprVM {
                 // COMPARISON OPERATIONS
                 // =============================================================
                 Op::Eq => {
-                    let b = stack.pop();
-                    let a = stack.pop();
-                    stack.push(truth(sql_eq(&a, &b)));
+                    stack.binary(|a, b| Ok(truth(sql_eq(a, b))))?;
                     pc += 1;
                 }
 
                 Op::Ne => {
-                    let b = stack.pop();
-                    let a = stack.pop();
-                    stack.push(truth(sql_eq(&a, &b).map(|eq| !eq)));
+                    stack.binary(|a, b| Ok(truth(sql_eq(a, b).map(|eq| !eq))))?;
                     pc += 1;
                 }
 
                 Op::Lt => {
-                    let b = stack.pop();
-                    let a = stack.pop();
                     // Fast path for integer/float comparisons
-                    let result = match (&*a, &*b) {
-                        (Value::Integer(x), Value::Integer(y)) => Value::Boolean(*x < *y),
-                        (Value::Float(x), Value::Float(y)) => Value::Boolean(f64_lt(*x, *y)),
-                        (Value::Integer(x), Value::Float(y)) => {
-                            Value::Boolean(crate::core::value::i64_lt_f64(*x, *y))
-                        }
-                        (Value::Float(x), Value::Integer(y)) => {
-                            Value::Boolean(crate::core::value::i64_gt_f64(*y, *x))
-                        }
-                        _ => self.compare_values(&a, &b, std::cmp::Ordering::Less),
-                    };
-                    stack.push(result);
+                    stack.binary(|a, b| {
+                        Ok(match (a, b) {
+                            (Value::Integer(x), Value::Integer(y)) => Value::Boolean(*x < *y),
+                            (Value::Float(x), Value::Float(y)) => Value::Boolean(f64_lt(*x, *y)),
+                            (Value::Integer(x), Value::Float(y)) => {
+                                Value::Boolean(crate::core::value::i64_lt_f64(*x, *y))
+                            }
+                            (Value::Float(x), Value::Integer(y)) => {
+                                Value::Boolean(crate::core::value::i64_gt_f64(*y, *x))
+                            }
+                            _ => self.compare_values(a, b, std::cmp::Ordering::Less),
+                        })
+                    })?;
                     pc += 1;
                 }
 
                 Op::Le => {
-                    let b = stack.pop();
-                    let a = stack.pop();
                     // Fast path for integer/float comparisons
-                    let result = match (&*a, &*b) {
-                        (Value::Integer(x), Value::Integer(y)) => Value::Boolean(*x <= *y),
-                        (Value::Float(x), Value::Float(y)) => Value::Boolean(f64_le(*x, *y)),
-                        (Value::Integer(x), Value::Float(y)) => {
-                            Value::Boolean(crate::core::value::i64_le_f64(*x, *y))
-                        }
-                        (Value::Float(x), Value::Integer(y)) => {
-                            Value::Boolean(crate::core::value::i64_ge_f64(*y, *x))
-                        }
-                        _ => self.compare_values_or_equal(&a, &b, std::cmp::Ordering::Less),
-                    };
-                    stack.push(result);
+                    stack.binary(|a, b| {
+                        Ok(match (a, b) {
+                            (Value::Integer(x), Value::Integer(y)) => Value::Boolean(*x <= *y),
+                            (Value::Float(x), Value::Float(y)) => Value::Boolean(f64_le(*x, *y)),
+                            (Value::Integer(x), Value::Float(y)) => {
+                                Value::Boolean(crate::core::value::i64_le_f64(*x, *y))
+                            }
+                            (Value::Float(x), Value::Integer(y)) => {
+                                Value::Boolean(crate::core::value::i64_ge_f64(*y, *x))
+                            }
+                            _ => self.compare_values_or_equal(a, b, std::cmp::Ordering::Less),
+                        })
+                    })?;
                     pc += 1;
                 }
 
                 Op::Gt => {
-                    let b = stack.pop();
-                    let a = stack.pop();
                     // Fast path for integer/float comparisons
-                    let result = match (&*a, &*b) {
-                        (Value::Integer(x), Value::Integer(y)) => Value::Boolean(*x > *y),
-                        (Value::Float(x), Value::Float(y)) => Value::Boolean(f64_gt(*x, *y)),
-                        (Value::Integer(x), Value::Float(y)) => {
-                            Value::Boolean(crate::core::value::i64_gt_f64(*x, *y))
-                        }
-                        (Value::Float(x), Value::Integer(y)) => {
-                            Value::Boolean(crate::core::value::i64_lt_f64(*y, *x))
-                        }
-                        _ => self.compare_values(&a, &b, std::cmp::Ordering::Greater),
-                    };
-                    stack.push(result);
+                    stack.binary(|a, b| {
+                        Ok(match (a, b) {
+                            (Value::Integer(x), Value::Integer(y)) => Value::Boolean(*x > *y),
+                            (Value::Float(x), Value::Float(y)) => Value::Boolean(f64_gt(*x, *y)),
+                            (Value::Integer(x), Value::Float(y)) => {
+                                Value::Boolean(crate::core::value::i64_gt_f64(*x, *y))
+                            }
+                            (Value::Float(x), Value::Integer(y)) => {
+                                Value::Boolean(crate::core::value::i64_lt_f64(*y, *x))
+                            }
+                            _ => self.compare_values(a, b, std::cmp::Ordering::Greater),
+                        })
+                    })?;
                     pc += 1;
                 }
 
                 Op::Ge => {
-                    let b = stack.pop();
-                    let a = stack.pop();
                     // Fast path for integer/float comparisons
-                    let result = match (&*a, &*b) {
-                        (Value::Integer(x), Value::Integer(y)) => Value::Boolean(*x >= *y),
-                        (Value::Float(x), Value::Float(y)) => Value::Boolean(f64_ge(*x, *y)),
-                        (Value::Integer(x), Value::Float(y)) => {
-                            Value::Boolean(crate::core::value::i64_ge_f64(*x, *y))
-                        }
-                        (Value::Float(x), Value::Integer(y)) => {
-                            Value::Boolean(crate::core::value::i64_le_f64(*y, *x))
-                        }
-                        _ => self.compare_values_or_equal(&a, &b, std::cmp::Ordering::Greater),
-                    };
-                    stack.push(result);
+                    stack.binary(|a, b| {
+                        Ok(match (a, b) {
+                            (Value::Integer(x), Value::Integer(y)) => Value::Boolean(*x >= *y),
+                            (Value::Float(x), Value::Float(y)) => Value::Boolean(f64_ge(*x, *y)),
+                            (Value::Integer(x), Value::Float(y)) => {
+                                Value::Boolean(crate::core::value::i64_ge_f64(*x, *y))
+                            }
+                            (Value::Float(x), Value::Integer(y)) => {
+                                Value::Boolean(crate::core::value::i64_le_f64(*y, *x))
+                            }
+                            _ => self.compare_values_or_equal(a, b, std::cmp::Ordering::Greater),
+                        })
+                    })?;
                     pc += 1;
                 }
 
@@ -1133,21 +1150,18 @@ impl ExprVM {
                 }
 
                 Op::AndFinalize => {
-                    let b = stack.pop();
-                    let a = stack.pop();
-                    stack.push(Self::and(&a, &b)?);
+                    stack.binary(Self::and)?;
                     pc += 1;
                 }
 
                 Op::OrFinalize => {
-                    let b = stack.pop();
-                    let a = stack.pop();
-                    let result = match (condition_truth(&a)?, condition_truth(&b)?) {
-                        (Some(true), _) | (_, Some(true)) => Value::Boolean(true),
-                        (Some(false), Some(false)) => Value::Boolean(false),
-                        _ => Value::Null(DataType::Boolean),
-                    };
-                    stack.push(result);
+                    stack.binary(|a, b| {
+                        Ok(match (condition_truth(a)?, condition_truth(b)?) {
+                            (Some(true), _) | (_, Some(true)) => Value::Boolean(true),
+                            (Some(false), Some(false)) => Value::Boolean(false),
+                            _ => Value::Null(DataType::Boolean),
+                        })
+                    })?;
                     pc += 1;
                 }
 
@@ -1165,42 +1179,27 @@ impl ExprVM {
                 // ARITHMETIC OPERATIONS
                 // =============================================================
                 Op::Add => {
-                    let b = stack.pop();
-                    let a = stack.pop();
-                    let result = Self::add_op(&a, &b)?;
-                    stack.push(result);
+                    stack.binary(Self::add_op)?;
                     pc += 1;
                 }
 
                 Op::Sub => {
-                    let b = stack.pop();
-                    let a = stack.pop();
-                    let result = self.sub_op(&a, &b)?;
-                    stack.push(result);
+                    stack.binary(|a, b| self.sub_op(a, b))?;
                     pc += 1;
                 }
 
                 Op::Mul => {
-                    let b = stack.pop();
-                    let a = stack.pop();
-                    let result = Self::mul_op(&a, &b)?;
-                    stack.push(result);
+                    stack.binary(Self::mul_op)?;
                     pc += 1;
                 }
 
                 Op::Div => {
-                    let b = stack.pop();
-                    let a = stack.pop();
-                    let result = Self::div_op(&a, &b)?;
-                    stack.push(result);
+                    stack.binary(Self::div_op)?;
                     pc += 1;
                 }
 
                 Op::Mod => {
-                    let b = stack.pop();
-                    let a = stack.pop();
-                    let result = Self::mod_op(&a, &b)?;
-                    stack.push(result);
+                    stack.binary(Self::mod_op)?;
                     pc += 1;
                 }
 
@@ -1208,9 +1207,7 @@ impl ExprVM {
                 // STRING OPERATIONS
                 // =============================================================
                 Op::Concat => {
-                    let b = stack.pop();
-                    let a = stack.pop();
-                    stack.push(concat_text([&*a, &*b].into_iter()));
+                    stack.binary(|a, b| Ok(concat_text([a, b].into_iter())))?;
                     pc += 1;
                 }
 
@@ -4484,6 +4481,76 @@ mod tests {
                 ExprVM::new().execute(&program, &ctx).is_err(),
                 "{op:?}: a subquery without its prepared plan is an error"
             );
+        }
+    }
+
+    /// `op` over `values`, run at the bottom of the stack and on top of
+    /// `under` NULLs; Err holds the error's text
+    fn over(op: &Op, values: &[Value], under: usize) -> std::result::Result<Value, String> {
+        let mut ops = vec![Op::LoadNull(DataType::Null); under];
+        ops.extend(values.iter().cloned().map(Op::LoadConst));
+        ops.extend([op.clone(), Op::Return]);
+        let row = Row::new();
+        ExprVM::new()
+            .execute(&Program::new_unoptimized(ops), &ExecuteContext::new(&row))
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_binary_op_reads_a_missing_operand_as_null() {
+        for op in [
+            Op::Eq,
+            Op::Ne,
+            Op::Lt,
+            Op::Le,
+            Op::Gt,
+            Op::Ge,
+            Op::AndFinalize,
+            Op::OrFinalize,
+            Op::Add,
+            Op::Sub,
+            Op::Mul,
+            Op::Div,
+            Op::Mod,
+            Op::Concat,
+        ] {
+            for right in [Value::Integer(1), Value::Boolean(false), Value::text("x")] {
+                assert_eq!(
+                    over(&op, std::slice::from_ref(&right), 0),
+                    over(&op, &[NULL_VALUE, right.clone()], 0),
+                    "{op:?} with only {right:?}"
+                );
+            }
+            assert_eq!(
+                over(&op, &[], 0),
+                over(&op, &[NULL_VALUE, NULL_VALUE], 0),
+                "{op:?} with no operand"
+            );
+        }
+        assert_eq!(
+            over(&Op::AndFinalize, &[Value::Boolean(false)], 0),
+            Ok(Value::Boolean(false))
+        );
+    }
+
+    #[test]
+    fn a_binary_op_answers_alike_inline_and_past_the_inline_capacity() {
+        for under in [0, STACK_INLINE_CAPACITY - 2, STACK_INLINE_CAPACITY - 1, 100] {
+            let seven_two = [Value::Integer(7), Value::Integer(2)];
+            assert_eq!(over(&Op::Sub, &seven_two, under), Ok(Value::Integer(5)));
+            assert_eq!(over(&Op::Mod, &seven_two, under), Ok(Value::Integer(1)));
+            assert_eq!(over(&Op::Lt, &seven_two, under), Ok(Value::Boolean(false)));
+            let long = "x".repeat(40);
+            assert_eq!(
+                over(&Op::Concat, &[Value::text(&long), Value::text("y")], under),
+                Ok(Value::text(format!("{long}y")))
+            );
+            assert!(over(
+                &Op::Add,
+                &[Value::Integer(i64::MAX), Value::Integer(1)],
+                under
+            )
+            .is_err());
         }
     }
 
