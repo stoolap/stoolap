@@ -442,6 +442,8 @@ fn keys_that_choose_no_row_bind_an_item_s_nested_blocks_once() {
     for sql in [
         "CREATE TABLE u (id INTEGER PRIMARY KEY)",
         "INSERT INTO u VALUES (1)",
+        "CREATE TABLE v (k INTEGER)",
+        "INSERT INTO v VALUES (1)",
     ] {
         db.execute(sql, ()).unwrap();
     }
@@ -452,6 +454,14 @@ fn keys_that_choose_no_row_bind_an_item_s_nested_blocks_once() {
         "EXISTS (SELECT {i} AS r FROM u ORDER BY r IS NULL OR r IS TRUE OR r IS FALSE LIMIT 1)",
         "EXISTS (SELECT DISTINCT ON (r IS NULL, r IS TRUE, r) {i} AS r FROM u)",
         "(SELECT {i} AS r FROM u ORDER BY r IS NULL, r IS TRUE, r IS FALSE)",
+        // The WHERE has bound the item, so its keys bind it no more
+        "EXISTS (SELECT {i} AS r FROM u WHERE r IS NOT NULL ORDER BY r IS NULL, r IS TRUE)",
+        "EXISTS (SELECT DISTINCT ON (r IS NULL, r) {i} AS r FROM u WHERE r IS NOT NULL)",
+        // A join binds its clauses and its items for their errors only
+        "EXISTS (SELECT {i} AS r FROM u CROSS JOIN v ORDER BY r IS NULL, r IS TRUE)",
+        "EXISTS (SELECT {i} AS r FROM u CROSS JOIN v ORDER BY 1, r LIMIT 1)",
+        "EXISTS (SELECT DISTINCT ON (r IS NULL, r) {i} AS r FROM u CROSS JOIN v)",
+        "(SELECT {i} AS r FROM u CROSS JOIN v WHERE r IS NOT NULL ORDER BY r IS NULL)",
     ];
     for level in levels {
         // A volatile innermost item has every level run as a statement
@@ -462,8 +472,10 @@ fn keys_that_choose_no_row_bind_an_item_s_nested_blocks_once() {
                     block = level.replace("{i}", &block);
                 }
                 let sql = format!("SELECT {block} IS NOT NULL");
-                let before = blocks_bound();
                 assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
+                // A run prepares a level's statement again, an EXPLAIN does not
+                let before = blocks_bound();
+                db.query(&format!("EXPLAIN {sql}"), ()).unwrap();
                 blocks_bound() - before
             };
             let (four, eight, twelve) = (bound(4), bound(8), bound(12));
@@ -529,6 +541,62 @@ fn a_key_that_chooses_no_row_still_fails_on_what_it_cannot_bind() {
     ] {
         let sql =
             format!("SELECT EXISTS (SELECT (SELECT nosuchfn(1)) AS r FROM u ORDER BY {keys})");
+        let got = error(&db, &sql);
+        assert!(got.contains(want), "{sql}: {got}");
+    }
+}
+
+#[test]
+fn a_clause_after_an_item_s_first_read_still_fails_on_what_it_cannot_bind() {
+    let _guard = serial();
+    let db = Database::open("memory://later_reads_errors").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO u VALUES (1)",
+        "CREATE TABLE v (k INTEGER)",
+        "INSERT INTO v VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let column = "column 'nosuch' not found";
+    let function = "Function not found: NOSUCHFN";
+    let other = "Function not found: OTHERFN";
+    let width = "selects 2 values where its place takes 1";
+    let good = "EXISTS (SELECT 1)";
+    let bad = "(SELECT nosuchfn(1))";
+    for from in ["u", "u CROSS JOIN v"] {
+        for (item, clauses, want) in [
+            (good, "WHERE r IS TRUE ORDER BY r IS NULL, nosuch", column),
+            (
+                good,
+                "WHERE r IS TRUE ORDER BY r IS NULL, nosuchfn(r)",
+                function,
+            ),
+            ("(SELECT 1, 2)", "WHERE (id, 2) = r ORDER BY r + 0", width),
+            // The first of two that fail is the error
+            (bad, "WHERE r = 1 ORDER BY otherfn(1), r IS NULL", function),
+            (bad, "ORDER BY r IS NULL, otherfn(1)", function),
+        ] {
+            let sql = format!("SELECT EXISTS (SELECT {item} AS r FROM {from} {clauses})");
+            let got = error(&db, &sql);
+            assert!(got.contains(want), "{sql}: {got}");
+        }
+        for clauses in [
+            "WHERE r IS TRUE ORDER BY r IS NULL, r IS TRUE",
+            "ORDER BY r IS NULL, r IS TRUE",
+        ] {
+            let sql = format!("SELECT EXISTS (SELECT {good} AS r FROM {from} {clauses})");
+            assert_eq!(answer(&db, &sql, vec![]), Ok(vec![Some(true)]), "{sql}");
+        }
+    }
+    // A join binds an item no clause reads, one read before keeps its width, and
+    // its keys fail in the order written
+    for (item, order, want) in [
+        (bad, "", function),
+        (bad, "ORDER BY otherfn(1), r IS NULL", other),
+        ("(SELECT 1, 2)", "ORDER BY (id, 2) = r", width),
+    ] {
+        let sql = format!("SELECT EXISTS (SELECT {item} AS r FROM u CROSS JOIN v {order})");
         let got = error(&db, &sql);
         assert!(got.contains(want), "{sql}: {got}");
     }
