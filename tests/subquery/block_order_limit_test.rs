@@ -603,6 +603,53 @@ fn a_clause_after_an_item_s_first_read_still_fails_on_what_it_cannot_bind() {
 }
 
 #[test]
+fn an_item_read_twice_in_one_comparison_keeps_its_first_error() {
+    let _guard = serial();
+    let db = Database::open("memory://two_reads_first_error").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO u VALUES (1)",
+        "CREATE TABLE v (k INTEGER)",
+        "INSERT INTO v VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let function = "Function not found: NOSUCHFN";
+    let other = "Function not found: OTHERFN";
+    let bad = "(SELECT nosuchfn(1))";
+    let sum = "(SELECT nosuchfn(1)) + 1";
+    for (item, read, want) in [
+        // A row binds before the block it is compared with, on either side
+        (bad, "r = (r, 2)", function),
+        (bad, "r IS DISTINCT FROM (2, r)", function),
+        (bad, "(r, 2) = r", function),
+        (bad, "id = 1 AND NOT r < (r, 2)", function),
+        (bad, "r = (o, r)", other),
+        // Any other expression binds left to right
+        (sum, "r = (o, r)", function),
+        (bad, "r = o + r", function),
+        (bad, "r IN (o, r)", function),
+        (bad, "r BETWEEN o AND r", function),
+        (bad, "CASE r WHEN o THEN r END = 1", function),
+        (bad, "r = ANY (SELECT otherfn(1)) AND r = 1", function),
+        (bad, "r IN (SELECT otherfn(1)) AND r = 1", function),
+    ] {
+        for from in ["u", "u CROSS JOIN v"] {
+            let select = format!("{item} AS r, (SELECT otherfn(1)) AS o FROM {from}");
+            for block in [
+                format!("SELECT {select} WHERE {read}"),
+                format!("SELECT {select} ORDER BY {read}"),
+                format!("SELECT DISTINCT ON ({read}) {select}"),
+            ] {
+                let sql = format!("SELECT EXISTS ({block})");
+                let got = error(&db, &sql);
+                assert!(got.contains(want), "{sql}: {got}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_where_over_a_volatile_key_reads_a_subquery_item_as_no_constant() {
     let _guard = serial();
     let db = Database::open("memory://volatile_key_item_no_constant").unwrap();

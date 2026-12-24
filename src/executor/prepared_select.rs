@@ -860,10 +860,9 @@ fn list_site(sq: &SelectStatement) -> Site {
     }
 }
 
-/// `(a, b) op (SELECT x, y ..)`, either way round: the row, the block, and
-/// the comparison with the row on its left
-fn row_subquery(infix: &InfixExpression) -> Option<(&Expression, &ScalarSubquery, RowComparison)> {
-    let comparison = match infix.op_type {
+/// The comparison `op` makes of two rows
+fn row_comparison(op: InfixOperator) -> Option<RowComparison> {
+    Some(match op {
         InfixOperator::Equal => RowComparison::Eq,
         InfixOperator::NotEqual => RowComparison::Ne,
         InfixOperator::LessThan => RowComparison::Lt,
@@ -873,7 +872,13 @@ fn row_subquery(infix: &InfixExpression) -> Option<(&Expression, &ScalarSubquery
         InfixOperator::IsDistinctFrom => RowComparison::Distinct,
         InfixOperator::IsNotDistinctFrom => RowComparison::NotDistinct,
         _ => return None,
-    };
+    })
+}
+
+/// `(a, b) op (SELECT x, y ..)`, either way round: the row, the block, and
+/// the comparison with the row on its left
+fn row_subquery(infix: &InfixExpression) -> Option<(&Expression, &ScalarSubquery, RowComparison)> {
+    let comparison = row_comparison(infix.op_type)?;
     match (&*infix.left, &*infix.right) {
         (row, Expression::ScalarSubquery(sq)) if width(row) > 1 => Some((row, sq, comparison)),
         (Expression::ScalarSubquery(sq), row) if width(row) > 1 => {
@@ -4337,6 +4342,9 @@ impl<'e> AliasReads<'e> {
             &'e Expression,
         ) -> std::result::Result<Expression, E>,
     ) -> std::result::Result<std::borrow::Cow<'k, Expression>, E> {
+        if !names_any(expr, &|_| true) {
+            return Ok(std::borrow::Cow::Borrowed(expr));
+        }
         let (select, columns) = (self.select, self.columns);
         let aliases = &*self
             .aliases
@@ -4345,7 +4353,15 @@ impl<'e> AliasReads<'e> {
             return Ok(std::borrow::Cow::Borrowed(expr));
         }
         let bound = &mut self.bound;
-        Executor::try_substitute_aliases(expr, &mut |name| {
+        // `rewrite` binds a row before the block it is compared with, so the
+        // row's read of an item is its first
+        let row_first = |infix: &InfixExpression| {
+            row_comparison(infix.op_type).is_some()
+                && width(&infix.right) > 1
+                && matches!(&*infix.left, Expression::Identifier(id)
+                    if matches!(aliases.get(id.value_lower.as_str()), Some(Expression::ScalarSubquery(_))))
+        };
+        Executor::try_substitute_aliases(expr, &row_first, &mut |name| {
             (aliases.get(name))
                 .map(|item| read(bound, item))
                 .transpose()
@@ -4355,15 +4371,24 @@ impl<'e> AliasReads<'e> {
 }
 
 impl<'e> BoundItems<'e> {
-    /// Whether `item` was not bound yet
-    fn insert(&mut self, item: &'e Expression) -> bool {
+    /// Whether the blocks of `item` are bound whole
+    fn contains(&self, item: &Expression) -> bool {
         match self {
-            Self::Some(items) if !items.iter().any(|&seen| std::ptr::eq(seen, item)) => {
-                items.push(item);
-                true
-            }
-            _ => false,
+            Self::All => true,
+            Self::Some(items) => items.iter().any(|&seen| std::ptr::eq(seen, item)),
         }
+    }
+
+    /// Whether `item` was not bound yet; one without blocks is not recorded
+    fn insert(&mut self, item: &'e Expression) -> bool {
+        let new = !self.contains(item);
+        if let Self::Some(items) = self
+            && new
+            && mentions_subquery(item)
+        {
+            items.push(item);
+        }
+        new
     }
 
     /// `item` as a clause bound for its errors only reads it
@@ -7447,13 +7472,23 @@ impl Builder<'_> {
             };
             let where_clause = sq.where_clause.as_deref().map(|w| (w, None));
             let keys = keys.into_iter().flatten().map(|k| (k, key_item(k, sq)));
-            let items = items.iter().map(|&item| (item, Some(item)));
-            for (expr, item) in where_clause.into_iter().chain(keys).chain(items) {
+            for (expr, item) in where_clause.into_iter().chain(keys) {
                 let mut selects =
                     |block: &SelectStatement| self.block_selects(block, &named_scopes);
                 let expr = match item {
                     Some(item) => std::borrow::Cow::Owned(reads.bound.read(item, &mut selects)?),
                     None => reads.checked(expr, &mut selects)?,
+                };
+                let expr = self.trial_rewrite(&chain, id, &expr, &work.outer)?;
+                compile_with(&compile, &expr)?;
+            }
+            // Read last, so none is recorded
+            for &item in items {
+                let mut selects =
+                    |block: &SelectStatement| self.block_selects(block, &named_scopes);
+                let expr = match reads.bound.contains(item) {
+                    true => std::borrow::Cow::Owned(null_blocks(item, &mut selects)?),
+                    false => std::borrow::Cow::Borrowed(item),
                 };
                 let expr = self.trial_rewrite(&chain, id, &expr, &work.outer)?;
                 compile_with(&compile, &expr)?;

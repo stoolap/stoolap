@@ -11113,19 +11113,32 @@ impl Executor {
         let read = &mut |name: &str| {
             Ok::<_, std::convert::Infallible>(alias_map.get(name).map(|item| (*item).clone()))
         };
-        match Self::try_substitute_aliases(expr, read) {
+        match Self::try_substitute_aliases(expr, &|_| false, read) {
             Ok(expr) => expr,
             Err(never) => match never {},
         }
     }
 
     /// [`Self::substitute_aliases`] with what `read` gives for each bare name,
-    /// asked left to right; None leaves the name
+    /// asked left to right, but the right side first where `right_first` says
+    /// so; None leaves the name
     pub(super) fn try_substitute_aliases<E>(
         expr: &Expression,
+        right_first: &dyn Fn(&InfixExpression) -> bool,
         read: &mut dyn FnMut(&str) -> std::result::Result<Option<Expression>, E>,
     ) -> std::result::Result<Expression, E> {
         Ok(match expr {
+            Expression::Infix(infix) if right_first(infix) => {
+                let right = Self::try_substitute_aliases(&infix.right, right_first, read)?;
+                let left = Self::try_substitute_aliases(&infix.left, right_first, read)?;
+                Expression::Infix(InfixExpression {
+                    token: infix.token.clone(),
+                    left: Box::new(left),
+                    operator: infix.operator.clone(),
+                    op_type: infix.op_type,
+                    right: Box::new(right),
+                })
+            }
             Expression::Identifier(id) => {
                 read(id.value_lower.as_str())?.unwrap_or_else(|| expr.clone())
             }
@@ -11135,14 +11148,16 @@ impl Executor {
                 arguments: func
                     .arguments
                     .iter()
-                    .map(|e| Self::try_substitute_aliases(e, read))
+                    .map(|e| Self::try_substitute_aliases(e, right_first, read))
                     .collect::<std::result::Result<_, E>>()?,
                 is_distinct: func.is_distinct,
                 order_by: func.order_by.clone(),
                 filter: func.filter.clone(),
             })),
             other if Self::alias_substitution_operands(other) => {
-                other.try_map_children(&mut |child| Self::try_substitute_aliases(child, read))?
+                other.try_map_children(&mut |child| {
+                    Self::try_substitute_aliases(child, right_first, read)
+                })?
             }
             _ => expr.clone(),
         })
