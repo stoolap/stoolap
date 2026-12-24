@@ -196,7 +196,7 @@ src/storage/
 │   └── hnsw.rs         # HNSW vector index
 ├── volume/             # Immutable volume storage
 │   ├── manifest.rs     # Segment manager, tombstones, manifest I/O
-│   ├── table.rs        # Volume-backed table operations
+│   ├── table/          # Volume-backed table operations
 │   ├── writer.rs       # Volume builder (hot to columnar)
 │   ├── scanner.rs      # Volume scanner with skip sets
 │   ├── column.rs       # Columnar data, bloom filters, dict encoding
