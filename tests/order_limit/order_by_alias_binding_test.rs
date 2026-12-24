@@ -311,14 +311,20 @@ fn a_grouped_order_by_name_binds_the_output_column() {
     );
 }
 
-/// `m.k` holds 1 three times, 2 once and 3 twice; `n` joins each once
+/// `m.k` holds 1 three times, 2 once and 3 twice; `n` and `q` join each once
 fn grouped_tables(name: &str) -> Database {
-    let db = Database::open(&format!("memory://{name}")).unwrap();
+    grouped_tables_at(&format!("memory://{name}"))
+}
+
+fn grouped_tables_at(dsn: &str) -> Database {
+    let db = Database::open(dsn).unwrap();
     for sql in [
         "CREATE TABLE m (id INTEGER PRIMARY KEY, k INTEGER)",
         "INSERT INTO m VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, 3), (6, 3)",
         "CREATE TABLE n (id INTEGER PRIMARY KEY)",
         "INSERT INTO n VALUES (1), (2), (3)",
+        "CREATE TABLE q (qid INTEGER PRIMARY KEY, k INTEGER)",
+        "INSERT INTO q VALUES (1, 1), (2, 2), (3, 3)",
     ] {
         db.execute(sql, ()).unwrap();
     }
@@ -431,6 +437,111 @@ fn a_windowed_query_refuses_an_ungrouped_column_an_aggregates_alias_is_spelled_a
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+#[test]
+fn a_prepared_grouped_sort_expression_reads_its_groups_hot_and_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let hot = grouped_tables("order_by_alias_over_aggregate_prepared");
+    let sealed = grouped_tables_at(&format!("file://{}/db", dir.path().display()));
+    sealed.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let mut wrong = Vec::new();
+    for (mode, db) in [("hot", &hot), ("sealed", &sealed)] {
+        for source in GROUPED_SOURCES {
+            for window in ["", ", SUM(COUNT(*)) OVER () AS w"] {
+                for (rest, params, want) in [
+                    ("GROUP BY m.k ORDER BY k + $1", vec![0], vec![3, 1, 2]),
+                    (
+                        "WHERE m.k > $1 GROUP BY m.k ORDER BY k + $1",
+                        vec![0],
+                        vec![3, 1, 2],
+                    ),
+                    (
+                        "GROUP BY m.k HAVING COUNT(*) > $1 ORDER BY k + $1",
+                        vec![1],
+                        vec![3, 2],
+                    ),
+                    (
+                        "GROUP BY m.k ORDER BY CASE WHEN k = $1 THEN $2 ELSE k END",
+                        vec![3, 0],
+                        vec![2, 3, 1],
+                    ),
+                    ("GROUP BY k + $1 ORDER BY k + $1", vec![0], vec![3, 1, 2]),
+                ] {
+                    let sql = format!("SELECT COUNT(*) AS k{window} FROM {source} {rest}");
+                    let values: Vec<_> = params.into_iter().map(stoolap::Value::Integer).collect();
+                    let got = db
+                        .prepare(&sql)
+                        .and_then(|statement| statement.query(values))
+                        .and_then(|rows| {
+                            rows.map(|row| row.and_then(|row| row.get::<i64>(0)))
+                                .collect::<stoolap::Result<Vec<_>>>()
+                        })
+                        .map_err(|e| e.to_string());
+                    if got != Ok(want.clone()) {
+                        wrong.push(format!("{mode}: {sql}\n  got  {got:?}\n  want {want:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_grouped_query_tells_a_merged_column_from_its_sides() {
+    let db = grouped_tables("order_by_merged_column");
+    let mut wrong = Vec::new();
+    for source in ["m JOIN q USING (k)", "m NATURAL JOIN q"] {
+        for window in ["", ", SUM(COUNT(*)) OVER () AS w"] {
+            for (rest, want) in [
+                ("GROUP BY k ORDER BY k + 0", Ok(vec![3, 1, 2])),
+                ("GROUP BY m.k ORDER BY m.k + 0", Ok(vec![3, 1, 2])),
+                ("GROUP BY k ORDER BY m.k", Err("m.k")),
+                ("GROUP BY k ORDER BY m.k + 0", Err("m.k")),
+                ("GROUP BY k HAVING m.k > 1", Err("m.k")),
+                ("GROUP BY m.k ORDER BY k + 0", Err("k")),
+            ] {
+                let sql = format!("SELECT COUNT(*) AS c{window} FROM {source} {rest}");
+                check(&db, &sql, want, &mut wrong);
+            }
+        }
+    }
+    // The right side's k = 9 has no row of m, so m.k is not the merged value there
+    db.execute("INSERT INTO q VALUES (4, 9)", ()).unwrap();
+    for window in ["", ", SUM(COUNT(*)) OVER () AS w"] {
+        for (item, want) in [("k", Ok(vec![1, 2, 3, 9])), ("m.k", Err("m.k"))] {
+            let sql = format!(
+                "SELECT {item}, COUNT(*) AS c{window} FROM m RIGHT JOIN q USING (k) \
+                 GROUP BY k ORDER BY k"
+            );
+            check(&db, &sql, want, &mut wrong);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// `want` is the first column's values, or the name the statement does not find
+fn check(db: &Database, sql: &str, want: Result<Vec<i64>, &str>, wrong: &mut Vec<String>) {
+    let got = first_column(db, sql, &[]);
+    let right = match (&got, &want) {
+        (Ok(got), Ok(want)) => got == want,
+        (Err(got), Err(name)) => got.contains(&format!("Column '{name}' not found")),
+        _ => false,
+    };
+    if !right {
+        wrong.push(format!("{sql}\n  got  {got:?}\n  want {want:?}"));
+    }
 }
 
 #[test]
