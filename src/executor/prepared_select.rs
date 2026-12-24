@@ -3936,18 +3936,27 @@ fn existence(
         })
         .collect::<Result<Vec<_>>>()?;
     // A key over an item that draws reads the value its row drew once: the
-    // list keeps the items the keys read, the others read 1
+    // list keeps the items the keys read, the others read a value of the row
     let read = distinct_items(&stmt, from_names, nested_aliases);
-    let keeps_items = !grouped
-        && read
-            .iter()
-            .any(|&at| expression_draws_per_call(unaliased(&stmt.columns[at]), global_registry()));
+    let keeps_items = read
+        .iter()
+        .any(|&at| expression_draws_per_call(unaliased(&stmt.columns[at]), global_registry()));
     let token = |kind, text: &str| Token::new(kind, text, Position::default());
-    let one = || {
-        Expression::IntegerLiteral(IntegerLiteral {
+    let unread = || match grouped {
+        true => Expression::FunctionCall(Box::new(FunctionCall {
+            token: token(TokenType::Identifier, "COUNT"),
+            function: SmartString::from("COUNT"),
+            arguments: vec![Expression::Star(StarExpression {
+                token: token(TokenType::Operator, "*"),
+            })],
+            is_distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+        })),
+        false => Expression::IntegerLiteral(IntegerLiteral {
             token: token(TokenType::Integer, "1"),
             value: 1,
-        })
+        }),
     };
     if keeps_items {
         // A value a key reads on every row stays listed; a drawing `(a, b)` so read, hidden
@@ -4024,7 +4033,7 @@ fn existence(
             .map(
                 |(at, item)| match read.contains(&at) && !written.iter().any(|w| w.0 == at) {
                     true => item.clone(),
-                    false => one(),
+                    false => unread(),
                 },
             )
             .chain(parts)
@@ -4045,25 +4054,14 @@ fn existence(
         return Ok(SelectStatement {
             columns,
             where_clause,
+            group_by,
+            having,
             distinct_on,
             order_by: Vec::new(),
             ..stmt
         });
     }
-    let row = match grouped {
-        true => Expression::FunctionCall(Box::new(FunctionCall {
-            token: token(TokenType::Identifier, "COUNT"),
-            function: SmartString::from("COUNT"),
-            arguments: vec![Expression::Star(StarExpression {
-                token: token(TokenType::Operator, "*"),
-            })],
-            is_distinct: false,
-            order_by: Vec::new(),
-            filter: None,
-        })),
-        false => one(),
-    };
-    let mut columns = vec![row];
+    let mut columns = vec![unread()];
     columns.extend(unlisted(&columns));
     Ok(SelectStatement {
         columns,

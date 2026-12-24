@@ -417,6 +417,51 @@ fn volatile_scalar_and_exists_blocks_two_levels_out_are_read_for_each_row() {
 }
 
 #[test]
+fn a_grouped_exists_draws_an_item_once_for_all_its_distinct_on_keys() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o SELECT value FROM generate_series(1, 20)",
+        "INSERT INTO t SELECT value FROM generate_series(1, 20)",
+    ];
+    for db in both("grouped_exists_drawn_keys", &setup, &dir) {
+        for from in ["t", "generate_series(1, 20) AS t(id)"] {
+            for (item, keys) in [
+                ("RANDOM() < 0.5 AS r", "r"),
+                ("RANDOM() < 0.5 AS r", "r, r IS TRUE"),
+                ("RANDOM() < 0.5 AS r", "1, r IS TRUE"),
+                ("RANDOM() < 0.5 AS r, COUNT(*)", "r IS TRUE, NOT r"),
+                ("(SELECT RANDOM() < 0.5) AS r", "r, r IS TRUE"),
+            ] {
+                for (count, params, want) in [
+                    ("OFFSET 2", vec![], 0),
+                    ("OFFSET 2 + 0", vec![], 0),
+                    ("OFFSET $1", vec![Value::Integer(2)], 0),
+                    ("LIMIT 1 OFFSET 2", vec![], 0),
+                    ("", vec![], 20),
+                ] {
+                    for filter in ["", "WHERE o.id > 0"] {
+                        let sql = format!(
+                            "SELECT COUNT(*) FROM o WHERE EXISTS (SELECT DISTINCT ON ({keys}) \
+                             {item} FROM {from} {filter} GROUP BY t.id {count})"
+                        );
+                        let (rows, _) = counted(&db, &sql, params.clone());
+                        assert_eq!(rows.unwrap(), [Some(want)], "{sql}");
+                    }
+                }
+            }
+        }
+        // One draw for each of the 20 groups
+        let sql = "SELECT COUNT(*) WHERE EXISTS (SELECT DISTINCT ON (r, r + 0) NEXT_COUNT() AS r \
+                   FROM t GROUP BY id OFFSET 19)";
+        let (rows, calls) = counted(&db, sql, vec![]);
+        assert_eq!((rows.unwrap(), calls), (vec![Some(1)], 20), "{sql}");
+    }
+}
+
+#[test]
 #[cfg(feature = "test-failpoints")]
 fn a_deterministic_member_set_is_still_shared_by_the_parents_rows() {
     use stoolap::test_failpoints::in_subquery_runs;

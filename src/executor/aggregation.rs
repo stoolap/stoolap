@@ -461,7 +461,7 @@ pub(crate) fn check_grouped_reads(
     source: &[String],
 ) -> Result<()> {
     let items = executor.parse_group_by(stmt, source)?;
-    match ungrouped_read(stmt, &items, source) {
+    match ungrouped_read(stmt, &items, source, None) {
         Some(name) => Err(ungrouped_column(&name)),
         None => Ok(()),
     }
@@ -484,13 +484,16 @@ pub(crate) fn repeated_columns(columns: &[String]) -> Vec<usize> {
 }
 
 /// A column of `source` that `stmt` reads outside every GROUP BY item and
-/// aggregate call, in its SELECT list, HAVING or ORDER BY. Each name binds
-/// as the compiler binds it; a HAVING name or a bare ORDER BY name a SELECT
-/// alias carries is the alias's
+/// aggregate call, in its SELECT list, HAVING, DISTINCT ON or ORDER BY. Each
+/// name binds as the compiler binds it; a HAVING name or a bare DISTINCT ON
+/// or ORDER BY name a SELECT alias carries is the alias's. `aliased_alone`
+/// asks only the names of SELECT aliases in DISTINCT ON keys, but those its
+/// slots hold
 fn ungrouped_read(
     stmt: &SelectStatement,
     items: &[GroupByItem],
     source: &[String],
+    aliased_alone: Option<&KeyMap<ExprKey, usize>>,
 ) -> Option<String> {
     use std::cell::OnceCell;
     let grouped_exprs: smallvec::SmallVec<[ExprKey; 4]> = items
@@ -555,7 +558,7 @@ fn ungrouped_read(
                             name.as_str(),
                         ),
                     ))),
-                    GroupByItem::Expression { .. } => None,
+                    GroupByItem::Expression { expr, .. } => column_of(expr).map(Some),
                 })
                 .collect()
         });
@@ -566,13 +569,25 @@ fn ungrouped_read(
             });
         }
     };
-    for column in &stmt.columns {
+    for column in stmt.columns.iter().filter(|_| aliased_alone.is_none()) {
         super::utils::visit_column_refs_outside(column, &skip, &mut |r| check(r, false));
     }
-    if let Some(having) = stmt.having.as_deref() {
+    if let Some(having) = stmt.having.as_deref().filter(|_| aliased_alone.is_none()) {
         super::utils::visit_column_refs_outside(having, &skip, &mut |r| check(r, true));
     }
-    for ob in &stmt.order_by {
+    // A set operation's DISTINCT ON keys read its first branch's items alone
+    for key in (stmt.distinct_on.iter()).filter(|_| stmt.set_operations.is_empty()) {
+        if !is_alias(key) {
+            super::utils::visit_column_refs_outside(key, &skip, &mut |r| {
+                if aliased_alone
+                    .is_none_or(|slots| is_alias(r) && !slots.contains_key(&ExprKey::of(r)))
+                {
+                    check(r, false);
+                }
+            });
+        }
+    }
+    for ob in stmt.order_by.iter().filter(|_| aliased_alone.is_none()) {
         if super::utils::order_by_names_an_alias(&ob.expression, stmt) {
             continue;
         }
@@ -2474,7 +2489,7 @@ impl Executor {
     ) -> Result<PostProjection> {
         // Parse GROUP BY items for GROUPING() function support
         let group_by_columns = self.parse_group_by(stmt, agg_columns)?;
-        if let Some(name) = ungrouped_read(stmt, &group_by_columns, source_columns) {
+        if let Some(name) = ungrouped_read(stmt, &group_by_columns, source_columns, None) {
             return Err(ungrouped_column(&name));
         }
 
@@ -3011,6 +3026,12 @@ impl Executor {
         let mut slots = aggregate_slot_keys(&items, aggregations, &stmt.columns);
         let item_names = columns.get(..items.len()).unwrap_or_default();
         Self::bind_group_columns(stmt, base_columns, &items, item_names, &mut slots);
+        // Any other name the windows' programs refuse
+        if !stmt.distinct_on.is_empty()
+            && let Some(name) = ungrouped_read(stmt, &items, base_columns, Some(&slots))
+        {
+            return Err(ungrouped_column(&name));
+        }
         // A plain GROUP BY's groups hold every item: a GROUPING() call the
         // windows read reads a flag of 0 each group carries for it here
         let mut flags_held = stmt.group_by.modifier != GroupByModifier::None;

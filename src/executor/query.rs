@@ -3014,10 +3014,51 @@ impl Executor {
             .position(|c| ExprKey::of(unaliased_item(c)) == ExprKey::of(key))
     }
 
+    /// Whether `expr`, a DISTINCT ON key, reads a SELECT alias from the row
+    /// its statement returns. Its aggregates, windows and expressions of
+    /// `groups`, and the `aliases` of these, go into `parts`: only the slots
+    /// of a group hold them
+    fn alias_key_parts<'e>(
+        expr: &'e Expression,
+        aliases: &KeyMap<String, &Expression>,
+        groups: &KeySet<ExprKey>,
+        parts: &mut Vec<&'e Expression>,
+    ) -> bool {
+        let slot = |expr: &Expression| match expr {
+            Expression::FunctionCall(call) if global_registry().is_aggregate(&call.function) => {
+                true
+            }
+            // An integer in a GROUP BY is a position
+            Expression::IntegerLiteral(_) => false,
+            _ => !groups.is_empty() && groups.contains(&ExprKey::of(expr)),
+        };
+        match expr {
+            Expression::Identifier(id) => match aliases.get(id.value_lower.as_str()) {
+                Some(item) if !slot(item) => return true,
+                Some(_) => parts.push(expr),
+                None => {}
+            },
+            Expression::QualifiedIdentifier(_) => {}
+            Expression::Window(_) => parts.push(expr),
+            _ if slot(expr) => parts.push(expr),
+            _ => {
+                let mut reads = false;
+                let _ = super::prepared_select::for_each_child(expr, &mut |child| {
+                    reads |= Self::alias_key_parts(child, aliases, groups, parts);
+                    Ok(())
+                });
+                return reads;
+            }
+        }
+        false
+    }
+
     /// `stmt` with each DISTINCT ON key that is no SELECT position or alias
     /// appended as a hidden item named by its identity, when the aggregation
     /// or window path computes its rows: a key is then computed where its row
-    /// is, reading groups, aggregates and windows as a SELECT item does
+    /// is, reading groups, aggregates and windows as a SELECT item does. A
+    /// key over an alias is computed after, as an ORDER BY key is, reading
+    /// the value its row returns: only its other parts are appended
     pub(crate) fn with_distinct_on_items(
         stmt: &SelectStatement,
         classification: &QueryClassification,
@@ -3047,22 +3088,40 @@ impl Executor {
         {
             return None;
         }
-        let mut columns = stmt.columns.clone();
+        let aliases = Self::build_alias_map_excluding(&stmt.columns, None);
+        let alias = |name: &str| aliases.contains_key(name);
+        let groups = std::cell::OnceCell::new();
+        let mut computed = Vec::new();
         for key in &stmt.distinct_on {
-            // A key the SELECT list computes is read from that item
-            if Self::item_computing(stmt, key).is_some() {
-                continue;
-            }
-            let alias = |id: &Identifier| {
-                stmt.columns.iter().any(|c| {
-                    matches!(c, Expression::Aliased(a) if a.alias.value_lower == id.value_lower)
-                })
-            };
             match key {
                 Expression::IntegerLiteral(_) => continue,
-                Expression::Identifier(id) if alias(id) => continue,
+                Expression::Identifier(id) if alias(&id.value_lower) => continue,
+                // A key the SELECT list computes is read from that item
+                _ if Self::item_computing(stmt, key).is_some() => continue,
                 _ => {}
             }
+            let whole = computed.len();
+            let reads =
+                !Self::has_subqueries(key) && super::prepared_select::names_any(key, &alias) && {
+                    // An alias or a position there groups by its item
+                    let groups = groups.get_or_init(|| {
+                        (super::aggregation::grouping_items(stmt).into_iter())
+                            .map(|item| {
+                                super::aggregation::grouped_item(stmt, item)
+                                    .map_or(item, |at| unaliased_item(&stmt.columns[at]))
+                            })
+                            .map(ExprKey::of)
+                            .collect()
+                    });
+                    Self::alias_key_parts(key, &aliases, groups, &mut computed)
+                };
+            if !reads {
+                computed.truncate(whole);
+                computed.push(key);
+            }
+        }
+        let mut columns = stmt.columns.clone();
+        for key in computed {
             let name = ExprKey::of(key).hidden_column_name();
             if columns
                 .iter()
