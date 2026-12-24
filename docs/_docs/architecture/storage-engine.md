@@ -203,10 +203,10 @@ src/storage/
 │   ├── format.rs       # Binary format reader
 │   └── io.rs           # Atomic volume file I/O
 └── mvcc/               # MVCC implementation
-    ├── engine.rs       # MVCC storage engine (checkpoint, seal, compact)
+    ├── engine/         # MVCC storage engine (checkpoint, seal, compact)
     ├── table.rs        # Table with row storage
     ├── transaction.rs  # Transaction management
-    ├── version_store.rs # Version tracking
+    ├── version_store/  # Version tracking
     ├── persistence.rs  # WAL and persistence manager
     └── snapshot.rs     # Backup snapshot reader/writer
 ```
