@@ -92,8 +92,7 @@ use super::utils::{
     where_without_aggregates, QUALIFIER_SEP,
 };
 use super::volatility::{
-    exists_draws_per_call, expression_draws_per_call, expression_volatility, statement_constant,
-    statement_draws_per_call,
+    expression_draws_per_call, expression_volatility, statement_constant, statement_draws_per_call,
 };
 use super::window::{
     HeldWindow, WindowOutput, WindowPreGroupedState, WindowPreSortedState, WindowRows,
@@ -5634,6 +5633,8 @@ struct PreparedSubquery {
     /// which choose between group items holding one column
     hole_written: Vec<(usize, Expression)>,
     runs: BlockRuns,
+    /// Whether a run draws a new value, itself or in a block it runs again
+    draws: bool,
 }
 
 /// What reads a block's cut rows, which decides how many it needs
@@ -6867,6 +6868,8 @@ struct Rewritten {
     reads_parent: bool,
     /// Whether anything read is a column of the block's own row
     reads_row: bool,
+    /// Whether what a run computes draws a new value each time
+    draws: bool,
     /// The slot of each enclosing column read, by scope depth and column,
     /// and by its spelling when the holes are kept as written
     outer: KeyMap<(usize, usize, Option<ExprKey>), usize>,
@@ -7578,6 +7581,7 @@ impl Builder<'_> {
             Form::Exists(_) => StatementForm::Exists,
             Form::Members { read_as, test, .. } => StatementForm::Members(read_as, test),
         };
+        let draws = statement_draws_per_call(&statement, global_registry());
         let block = StatementBlock {
             run: StatementRun {
                 statement,
@@ -7592,6 +7596,7 @@ impl Builder<'_> {
         };
         let (holes, hole_exprs, hole_written) = self.compiled_holes(outer, parent, &work)?;
         self.subqueries[id as usize] = Some(PreparedSubquery {
+            draws,
             table: None,
             source: None,
             column_indices: Vec::new(),
@@ -7930,6 +7935,10 @@ impl Builder<'_> {
     ) -> Result<Box<SelectStatement>> {
         let (nested_id, delegated, reads_this_row) = self.subquery(sq, chain.scopes, id, form)?;
         work.reads_row |= reads_this_row;
+        // A block run once per run gives every call the values it drew
+        work.draws |= self.subqueries[usize::from(nested_id)]
+            .as_ref()
+            .is_some_and(|nested| nested.draws && nested.runs != BlockRuns::Once);
         for (slot, value, depth, written) in delegated {
             if depth == 2 {
                 work.reads_parent = true;
@@ -8421,8 +8430,6 @@ impl Builder<'_> {
             }
         }
         let mut distinct_keys = Vec::new();
-        // The keys as written: a rewritten subquery no longer shows what it calls
-        let mut distinct_written = Vec::new();
         for key in &sq.distinct_on {
             // A bare alias reads its item, as an ORDER BY key does
             let item = match key {
@@ -8438,10 +8445,7 @@ impl Builder<'_> {
             };
             let key = item.unwrap_or_else(|| with_aliases(key, &sq.columns, &scope.columns));
             match cut {
-                true => {
-                    distinct_keys.push(self.rewrite(&chain, Some(id), &key, &mut work)?);
-                    distinct_written.push(key.into_owned());
-                }
+                true => distinct_keys.push(self.rewrite(&chain, Some(id), &key, &mut work)?),
                 false => bound_only.push(self.trial_rewrite(&chain, id, &key, &work.outer)?),
             }
         }
@@ -8533,6 +8537,12 @@ impl Builder<'_> {
             .chain(counts)
         {
             slots_read(expr, &mut reads);
+            work.draws |= volatile(expr, registry);
+        }
+        // Any other source's rows are read once per run
+        if matches!(source, Some(BlockSource::Function(..))) {
+            let from = sq.table_expr.as_deref();
+            work.draws |= from.is_some_and(|from| volatile(from, registry));
         }
         let grouping = match grouped {
             Some(Grouped {
@@ -8621,34 +8631,7 @@ impl Builder<'_> {
         let mut grouping = grouping;
         let runs = match (correlated, parent) {
             (false, _) => BlockRuns::Once,
-            (true, Some(_)) if holes.is_empty() => {
-                let draws = if exists {
-                    let group_items = if grouping.is_some() {
-                        group_by_expressions(self.executor, sq, &scope.columns)?
-                    } else {
-                        Vec::new()
-                    };
-                    let having = sq
-                        .having
-                        .as_deref()
-                        .map(|having| grouped_having(self.executor, sq, having))
-                        .transpose()?;
-                    let used_items = where_clause
-                        .as_deref()
-                        .into_iter()
-                        .chain(&group_items)
-                        .chain(&having)
-                        .chain(&distinct_written);
-                    exists_draws_per_call(sq, registry, used_items)
-                } else {
-                    statement_draws_per_call(sq, registry)
-                };
-                if draws {
-                    BlockRuns::PerCall
-                } else {
-                    BlockRuns::PerParentRow
-                }
-            }
+            (true, Some(_)) if holes.is_empty() && !work.draws => BlockRuns::PerParentRow,
             (true, _) => BlockRuns::PerCall,
         };
         if let Some(grouping) = grouping.as_mut() {
@@ -8668,6 +8651,7 @@ impl Builder<'_> {
             }
         }
         self.subqueries[id as usize] = Some(PreparedSubquery {
+            draws: work.draws,
             table,
             source,
             column_indices: scope.shown(0..scope.columns.len()).collect(),
@@ -8828,6 +8812,7 @@ impl Builder<'_> {
         let mut reads = SmallVec::new();
         for expr in items.iter().chain(&having) {
             slots_read(expr, &mut reads);
+            work.draws |= volatile(expr, registry);
         }
         let items = items
             .iter()

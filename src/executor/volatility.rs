@@ -48,18 +48,6 @@ pub(crate) fn statement_draws_per_call(
     draws_walk(registry).statement(stmt) == Volatility::PerCall
 }
 
-/// Draws of an EXISTS that does not read its SELECT or ORDER BY, except
-/// for the item expressions its other clauses bind by alias or position.
-pub(crate) fn exists_draws_per_call<'e>(
-    stmt: &SelectStatement,
-    registry: &FunctionRegistry,
-    used_items: impl Iterator<Item = &'e Expression>,
-) -> bool {
-    let walk = draws_walk(registry);
-    walk.statement_output(stmt, false) == Volatility::PerCall
-        || most(used_items.map(|expr| walk.expression(expr))) == Volatility::PerCall
-}
-
 /// Whether a call anywhere in `expr`, at any depth of the blocks nested in
 /// it, draws a new value each time `expr` runs
 pub(crate) fn expression_draws_per_call(expr: &Expression, registry: &FunctionRegistry) -> bool {
@@ -249,10 +237,6 @@ impl Walk<'_> {
     }
 
     fn statement(&self, stmt: &SelectStatement) -> Volatility {
-        self.statement_output(stmt, true)
-    }
-
-    fn statement_output(&self, stmt: &SelectStatement, reads_output: bool) -> Volatility {
         let boxed = |e: &Option<Box<Expression>>| {
             e.as_deref()
                 .map_or(Volatility::Fixed, |e| self.expression(e))
@@ -281,13 +265,8 @@ impl Walk<'_> {
                 Volatility::Fixed
             }
         };
-        let output = if reads_output {
-            self.all(columns).max(self.ordered(order_by))
-        } else {
-            Volatility::Fixed
-        };
         self.all(distinct_on)
-            .max(output)
+            .max(self.all(columns))
             .max(with.as_ref().map_or(Volatility::Fixed, |with| {
                 most(with.ctes.iter().map(|cte| self.block(&cte.query)))
             }))
@@ -301,6 +280,7 @@ impl Walk<'_> {
                     .max(self.ordered(&window.order_by))
                     .max(self.frame(window.frame.as_ref()))
             })))
+            .max(self.ordered(order_by))
             .max(boxed(limit))
             .max(boxed(offset))
             .max(most(

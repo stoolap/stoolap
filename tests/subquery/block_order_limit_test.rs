@@ -1047,6 +1047,142 @@ fn an_exists_shares_only_when_its_used_expressions_do_not_draw() {
             assert_eq!(column(&db, &sql, 0, ()), [Some(wanted); 2], "{sql}");
             assert_eq!(random_draws() - before, draws, "{sql}");
         }
+        for (item, limit, probes) in [
+            ("DISTINCT ON (RANDOM()) 1", "", 2),
+            ("DISTINCT ON (r) RANDOM() AS r", "", 2),
+            ("DISTINCT ON (RANDOM()) 1", " LIMIT 1", 6),
+        ] {
+            let sql = format!(
+                "SELECT (SELECT COUNT(*) FROM v WHERE EXISTS \
+                 (SELECT {item} FROM u WHERE u.id + 0 < o.id{limit})) FROM o"
+            );
+            let before = (prepared_exists_counts().0, random_draws());
+            assert_eq!(column(&db, &sql, 0, ()), [Some(0), Some(0)], "{sql}");
+            assert_eq!(prepared_exists_counts().0 - before.0, probes, "{sql}");
+            assert_eq!(random_draws() - before.1, 0, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_block_shares_its_answer_unless_what_a_call_computes_draws() {
+    let _guard = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE v (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o VALUES (1), (2)",
+        "INSERT INTO v VALUES (1), (2), (3)",
+        "INSERT INTO u VALUES (10), (11)",
+    ];
+    let shared = "once per row of 1";
+    let nested =
+        |block: &str| format!("EXISTS (SELECT 1 FROM u WHERE u.id + 0 > o.id AND {block})");
+    let one = "FROM u WHERE u.id - 9 = o.id";
+    let all = "FROM u WHERE u.id + 0 > o.id";
+    let cases = [
+        // What draws is not computed
+        (
+            format!("EXISTS (SELECT DISTINCT ON (RANDOM()) 1 {all})"),
+            shared,
+            0,
+        ),
+        (
+            format!("(SELECT u.id {one} ORDER BY RANDOM()) > 0"),
+            shared,
+            0,
+        ),
+        (
+            format!("o.id + 9 IN (SELECT u.id {one} ORDER BY RANDOM())"),
+            shared,
+            0,
+        ),
+        (
+            nested("EXISTS (SELECT RANDOM() FROM u w WHERE w.id >= u.id)"),
+            shared,
+            0,
+        ),
+        (
+            nested("EXISTS (SELECT DISTINCT ON (RANDOM()) 1 FROM u w WHERE w.id >= u.id)"),
+            shared,
+            0,
+        ),
+        (
+            nested("(SELECT w.id FROM u w WHERE w.id = u.id ORDER BY RANDOM()) > 0"),
+            shared,
+            0,
+        ),
+        // It is computed once for the statement
+        (
+            nested("EXISTS (SELECT 1 FROM u w WHERE RANDOM() < 2)"),
+            shared,
+            1,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM (SELECT RANDOM() AS r FROM u) d WHERE d.r < o.id + 1)".into(),
+            shared,
+            2,
+        ),
+        (
+            "EXISTS (SELECT 1 FROM (VALUES (RANDOM())) AS d (r) WHERE d.r < o.id + 1)".into(),
+            shared,
+            1,
+        ),
+        // It is computed for each call
+        (
+            format!("EXISTS (SELECT DISTINCT ON (RANDOM()) 1 {all} OFFSET 1)"),
+            "per call",
+            12,
+        ),
+        // A bare alias key under a cut runs as a statement block, which stops
+        // at the row that answers
+        (
+            format!("EXISTS (SELECT DISTINCT ON (r) RANDOM() AS r {all} LIMIT 1)"),
+            "over a statement, per call",
+            6,
+        ),
+        (
+            format!("EXISTS (SELECT DISTINCT ON (r) RANDOM() AS r {all} LIMIT 1 OFFSET 1)"),
+            "over a statement, per call",
+            12,
+        ),
+        (
+            format!("(SELECT u.id {all} ORDER BY RANDOM() LIMIT 1) > 0"),
+            "per call",
+            12,
+        ),
+        (
+            format!("(SELECT DISTINCT ON (RANDOM()) u.id {one}) > 0"),
+            "per call",
+            6,
+        ),
+        (
+            nested("EXISTS (SELECT 1 FROM u w WHERE w.id >= u.id AND RANDOM() < 2)"),
+            "per call",
+            6,
+        ),
+        (
+            nested("(SELECT w.id FROM u w WHERE w.id = u.id ORDER BY RANDOM() LIMIT 1) > 0"),
+            "per call",
+            6,
+        ),
+    ];
+    for db in both("block_shares_unless_it_draws", &setup, &dir) {
+        for (block, runs, draws) in &cases {
+            let sql = format!("SELECT (SELECT COUNT(*) FROM v WHERE {block}) FROM o");
+            let plan = db.query(&format!("EXPLAIN {sql}"), ()).unwrap();
+            let line = plan
+                .map(|row| row.unwrap().get::<String>(0).unwrap())
+                .find(|line| line.trim_start().starts_with("2: "));
+            assert!(
+                line.as_ref().is_some_and(|line| line.contains(runs)),
+                "{sql}: {line:?}"
+            );
+            let before = random_draws();
+            assert_eq!(column(&db, &sql, 0, ()), [Some(3), Some(3)], "{sql}");
+            assert_eq!(random_draws() - before, *draws, "{sql}");
+        }
     }
 }
 
