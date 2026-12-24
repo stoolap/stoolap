@@ -1004,13 +1004,16 @@ fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
 
 /// `expr` with what `hide` gives in place of each `RANDOM()` it calls outside
 /// aggregates, windows and subqueries. The call cannot fail, so a row that
-/// draws it for a key that never reads it answers the same
+/// draws it for a key that never reads it answers the same; one written with
+/// an argument is an error, left where the key reads it
 fn with_draws_hidden(
     expr: &Expression,
     hide: &mut dyn FnMut(&Expression) -> Expression,
 ) -> Expression {
     match expr {
-        Expression::FunctionCall(call) if call.function.eq_ignore_ascii_case("RANDOM") => {
+        Expression::FunctionCall(call)
+            if call.arguments.is_empty() && call.function.eq_ignore_ascii_case("RANDOM") =>
+        {
             hide(expr)
         }
         Expression::FunctionCall(call) if global_registry().is_aggregate(&call.function) => {

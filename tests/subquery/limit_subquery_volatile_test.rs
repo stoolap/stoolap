@@ -529,6 +529,24 @@ fn a_draw_shared_by_keys_that_may_skip_its_item_keeps_the_items_error_there() {
              CAST(s AS INTEGER) + RANDOM() AS r FROM u {group})"
         );
         assert!(db.query_one::<bool, _>(&sql, ()).unwrap(), "{sql}");
+        // A RANDOM call with an argument fails only on a row whose key reads it
+        for (argument, error) in [
+            ("1", "RANDOM requires no arguments, got 1"),
+            ("CAST('bad' AS INTEGER)", "bad"),
+        ] {
+            let sql = |skipped: &str| {
+                format!(
+                    "SELECT EXISTS (SELECT DISTINCT ON ({skipped} OR r) \
+                     RANDOM({argument}) < 0.5 AS r FROM u {group} OFFSET 1)"
+                )
+            };
+            // Every row's key is TRUE: one row, which the OFFSET skips
+            let skips = sql("id > 0");
+            assert!(!db.query_one::<bool, _>(&skips, ()).unwrap(), "{skips}");
+            let reads = sql("id < 0");
+            let got = db.query_one::<bool, _>(&reads, ()).unwrap_err().to_string();
+            assert!(got.contains(error), "{reads}: {got}");
+        }
     }
 }
 
