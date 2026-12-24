@@ -103,66 +103,94 @@ const SHAPES: &[(&str, &str)] = &[
         "SELECT DISTINCT ON (SUM(id) % 2) a FROM t GROUP BY a ORDER BY a",
         "SELECT DISTINCT ON (k) a FROM (SELECT a, SUM(id) % 2 AS k FROM t GROUP BY a) s ORDER BY a",
     ),
-    // A key over an alias, alone and beside a column, an aggregate, a GROUP
-    // BY expression or a window the list does not show
-    (
-        "SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY a ORDER BY r",
-        "SELECT DISTINCT a % 2 AS r FROM t ORDER BY r",
-    ),
-    (
-        "SELECT DISTINCT ON (r + a) a % 3 AS r FROM t GROUP BY a ORDER BY a",
-        "SELECT DISTINCT ON (k) r FROM (SELECT a, a % 3 AS r, a % 3 + a AS k FROM t GROUP BY a) s \
-         ORDER BY a",
-    ),
-    (
-        "SELECT DISTINCT ON (r + SUM(id) % 2) a % 2 AS r FROM t GROUP BY a ORDER BY a",
-        "SELECT DISTINCT ON (k) r FROM (SELECT a, a % 2 AS r, a % 2 + SUM(id) % 2 AS k FROM t \
-         GROUP BY a) s ORDER BY a",
-    ),
-    (
-        "SELECT DISTINCT ON (r + a % 4) COUNT(*) % 5 AS r FROM t GROUP BY a % 4 ORDER BY r, a % 4",
-        "SELECT DISTINCT ON (k) r FROM (SELECT a % 4 AS g, COUNT(*) % 5 AS r, \
-         COUNT(*) % 5 + a % 4 AS k FROM t GROUP BY a % 4) s ORDER BY r, g",
-    ),
-    (
-        "SELECT DISTINCT ON (a % 2 + r) a % 2 AS r FROM t GROUP BY r ORDER BY r",
-        "SELECT DISTINCT a % 2 AS r FROM t ORDER BY r",
-    ),
-    (
-        "SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY ROLLUP(a) ORDER BY r",
-        "SELECT DISTINCT r FROM (SELECT a % 2 AS r FROM t GROUP BY ROLLUP(a)) s ORDER BY r",
-    ),
-    (
-        "SELECT DISTINCT ON (r + 1) ROW_NUMBER() OVER (ORDER BY id) % 2 AS r FROM t ORDER BY r",
-        "SELECT DISTINCT a % 2 AS r FROM t ORDER BY r",
-    ),
-    (
-        "SELECT DISTINCT ON (r + RANK() OVER (ORDER BY a)) a % 2 AS r FROM t GROUP BY a ORDER BY a",
-        "SELECT DISTINCT ON (k) r FROM (SELECT a, a % 2 AS r, a % 2 + RANK() OVER (ORDER BY a) AS k \
-         FROM t GROUP BY a) s ORDER BY a",
-    ),
-    (
-        "SELECT (SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY a ORDER BY r DESC LIMIT 1)",
-        "SELECT 1",
-    ),
-    (
-        "SELECT COUNT(*) FROM (SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY a) s",
-        "SELECT 2",
-    ),
-    // A column of the FROM comes before an alias of its name
-    (
-        "SELECT DISTINCT ON (a + 0) COUNT(*) AS a FROM t GROUP BY a",
-        "SELECT COUNT(*) AS n FROM t GROUP BY a",
-    ),
-    (
-        "SELECT DISTINCT ON (a + 0) COUNT(*) AS a FROM t JOIN w ON w.id = t.id GROUP BY t.a",
-        "SELECT COUNT(*) AS n FROM t GROUP BY a",
-    ),
-    (
-        "SELECT DISTINCT ON (a + 0) t.a % 2 AS a FROM t GROUP BY t.a ORDER BY t.a",
-        "SELECT a % 2 AS r FROM (SELECT DISTINCT a FROM t) s ORDER BY a",
-    ),
 ];
+
+#[test]
+fn a_grouped_or_windowed_key_reads_an_alias_from_its_row() {
+    let db = Database::open("memory://distinct_on_key_rule_alias").unwrap();
+    fill(&db);
+    // Each group of `a` holds six rows, SUM(id) odd in all five
+    let shapes: &[(&str, &[Option<i64>])] = &[
+        // An alias alone, then beside a column, an aggregate, a GROUP BY
+        // expression or a window the list does not show
+        (
+            "SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY a ORDER BY r",
+            &[Some(0), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (r + a) a % 2 AS r FROM t GROUP BY a ORDER BY a",
+            &[Some(0), Some(1), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (r + SUM(id) % 2) a % 2 AS r FROM t GROUP BY a ORDER BY a",
+            &[Some(0), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (r + a % 4) COUNT(*) % 5 AS r FROM t GROUP BY a % 4 \
+             ORDER BY r, a % 4",
+            &[Some(1), Some(1), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (a % 2 + r) a % 2 AS r FROM t GROUP BY r ORDER BY r",
+            &[Some(0), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY ROLLUP(a) \
+             ORDER BY r NULLS LAST",
+            &[Some(0), Some(1), None],
+        ),
+        (
+            "SELECT DISTINCT ON (r + 1) ROW_NUMBER() OVER (ORDER BY id) % 2 AS r FROM t \
+             ORDER BY r",
+            &[Some(0), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (r + RANK() OVER (ORDER BY a)) a % 2 AS r FROM t GROUP BY a \
+             ORDER BY a",
+            &[Some(0), Some(1), Some(1)],
+        ),
+        (
+            "SELECT (SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY a \
+             ORDER BY r DESC LIMIT 1)",
+            &[Some(1)],
+        ),
+        (
+            "SELECT COUNT(*) FROM (SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY a) s",
+            &[Some(2)],
+        ),
+        // An ESCAPE reads an alias as any operand does, grouped or not
+        (
+            "SELECT DISTINCT ON (LENGTH(r), 'a' LIKE 'a' ESCAPE r) LENGTH('x') AS n, 'x' AS r \
+             FROM t",
+            &[Some(1)],
+        ),
+        (
+            "SELECT id, 'x' AS r FROM t WHERE id < 3 ORDER BY 'a' LIKE 'a' ESCAPE r, id",
+            &[Some(1), Some(2)],
+        ),
+        // A column of the FROM comes before an alias of its name
+        (
+            "SELECT DISTINCT ON (a + 0) COUNT(*) AS a FROM t GROUP BY a",
+            &[Some(6); 5],
+        ),
+        (
+            "SELECT DISTINCT ON (a + 0) COUNT(*) AS a FROM t JOIN w ON w.id = t.id GROUP BY t.a",
+            &[Some(6); 5],
+        ),
+        (
+            "SELECT DISTINCT ON (a + 0) t.a % 2 AS a FROM t GROUP BY t.a ORDER BY t.a",
+            &[Some(0), Some(1), Some(0), Some(1), Some(0)],
+        ),
+    ];
+    for (sql, want) in shapes {
+        let got: Vec<Option<i64>> = db
+            .query(sql, ())
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert_eq!(got, *want, "{sql}");
+    }
+}
 
 #[test]
 fn a_key_reads_the_source_and_the_groups_without_an_order_by() {
@@ -396,7 +424,7 @@ fn a_key_over_an_ungrouped_column_never_reads_the_alias_it_shares_a_name_with() 
     }
     // The same column written two ways is grouped
     let sql = "SELECT EXISTS (SELECT DISTINCT ON (a + 1) t.a AS a FROM t GROUP BY a, id OFFSET 4)";
-    assert_eq!(rows(&db, sql), rows(&db, "SELECT TRUE"));
+    assert_eq!(rows(&db, sql), ["Boolean(true)"]);
 }
 
 #[test]

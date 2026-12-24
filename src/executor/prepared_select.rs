@@ -961,6 +961,14 @@ fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
             | I::Xor => read(&infix.left) || read(&infix.right),
             _ => false,
         },
+        // An empty list runs nothing
+        Expression::In(list) => row_values(&list.right).is_some_and(|members| {
+            !members.is_empty() && (read(&list.left) || members.iter().any(read))
+        }),
+        Expression::Between(between) => {
+            read(&between.expr) || read(&between.lower) || read(&between.upper)
+        }
+        Expression::Like(like) => read(&like.left) || read(&like.pattern),
         Expression::Case(case) => {
             first(case.value.as_deref()) || first(case.when_clauses.first().map(|w| &w.condition))
         }
@@ -991,6 +999,33 @@ fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
             whole && s.columns.iter().any(read)
         }
         _ => false,
+    }
+}
+
+/// `expr` with what `hide` gives in place of each `RANDOM()` it calls outside
+/// aggregates, windows and subqueries. The call cannot fail, so a row that
+/// draws it for a key that never reads it answers the same
+fn with_draws_hidden(
+    expr: &Expression,
+    hide: &mut dyn FnMut(&Expression) -> Expression,
+) -> Expression {
+    match expr {
+        Expression::FunctionCall(call) if call.function.eq_ignore_ascii_case("RANDOM") => {
+            hide(expr)
+        }
+        Expression::FunctionCall(call) if global_registry().is_aggregate(&call.function) => {
+            expr.clone()
+        }
+        Expression::Window(_) => expr.clone(),
+        _ => {
+            let mapped = expr.try_map_children(&mut |child| {
+                Ok::<_, std::convert::Infallible>(with_draws_hidden(child, hide))
+            });
+            match mapped {
+                Ok(mapped) => mapped,
+                Err(never) => match never {},
+            }
+        }
     }
 }
 
@@ -3988,24 +4023,27 @@ fn existence(
             if values <= 1 && kept {
                 continue;
             }
+            let mut hide = |value: &Expression| {
+                let name = format!("\u{0}{at}.{}", parts.len());
+                let alias = Identifier::new(token(TokenType::Identifier, &name), &*name);
+                parts.push(Expression::Aliased(AliasedExpression {
+                    token: token(TokenType::Identifier, &name),
+                    expression: Box::new(value.clone()),
+                    alias: alias.clone(),
+                }));
+                Expression::Identifier(alias)
+            };
             let read_as = match row_values(item) {
                 Some(values) if kept && expression_draws_per_call(item, global_registry()) => {
-                    let names = values.iter().map(|value| {
-                        let name = format!("\u{0}{at}.{}", parts.len());
-                        let alias = Identifier::new(token(TokenType::Identifier, &name), &*name);
-                        parts.push(Expression::Aliased(AliasedExpression {
-                            token: token(TokenType::Identifier, &name),
-                            expression: Box::new(unaliased(value).clone()),
-                            alias: alias.clone(),
-                        }));
-                        Expression::Identifier(alias)
-                    });
+                    let names = values.iter().map(|value| hide(unaliased(value)));
                     Expression::ExpressionList(Box::new(ExpressionList {
                         token: token(TokenType::Punctuator, "("),
                         expressions: names.collect(),
                     }))
                 }
-                _ => item.clone(),
+                _ if kept => item.clone(),
+                // A key that skips the item skips its errors, not its draws
+                _ => with_draws_hidden(item, &mut hide),
             };
             written.push((at, read_as));
         }

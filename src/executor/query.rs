@@ -9049,7 +9049,9 @@ impl Executor {
             Expression::In(i) => check(&i.left) || check(&i.right),
             Expression::List(list) => list.elements.iter().any(check),
             Expression::ExpressionList(list) => list.expressions.iter().any(check),
-            Expression::Like(l) => check(&l.left) || check(&l.pattern),
+            Expression::Like(l) => {
+                check(&l.left) || check(&l.pattern) || l.escape.as_deref().is_some_and(check)
+            }
             Expression::Window(w) => w.function.arguments.iter().any(check),
             // Anything else is left to the sort, which reads the projected row
             _ => true,

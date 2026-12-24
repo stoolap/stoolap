@@ -434,6 +434,16 @@ fn a_grouped_exists_draws_an_item_once_for_all_its_distinct_on_keys() {
                 ("RANDOM() < 0.5 AS r", "1, r IS TRUE"),
                 ("RANDOM() < 0.5 AS r, COUNT(*)", "r IS TRUE, NOT r"),
                 ("(SELECT RANDOM() < 0.5) AS r", "r, r IS TRUE"),
+                ("RANDOM() < 0.5 AS r", "r IN (TRUE), r IN (FALSE)"),
+                ("RANDOM() < 0.5 AS r", "t.id > 0 AND r, t.id > 0 AND NOT r"),
+                (
+                    "RANDOM() < 0.5 AS r",
+                    "CASE WHEN t.id > 0 THEN r END, CASE WHEN t.id > 0 THEN r IS TRUE END",
+                ),
+                (
+                    "RANDOM() + COUNT(*) * 0 < 0.5 AS r",
+                    "COALESCE(NULL, r), COALESCE(NULL, NOT r)",
+                ),
             ] {
                 for (count, params, want) in [
                     ("OFFSET 2", vec![], 0),
@@ -453,11 +463,72 @@ fn a_grouped_exists_draws_an_item_once_for_all_its_distinct_on_keys() {
                 }
             }
         }
-        // One draw for each of the 20 groups
-        let sql = "SELECT COUNT(*) WHERE EXISTS (SELECT DISTINCT ON (r, r + 0) NEXT_COUNT() AS r \
-                   FROM t GROUP BY id OFFSET 19)";
-        let (rows, calls) = counted(&db, sql, vec![]);
-        assert_eq!((rows.unwrap(), calls), (vec![Some(1)], 20), "{sql}");
+        // One draw for each of the 20 rows or groups
+        for (item, keys, skipped) in [
+            ("NEXT_COUNT()", "r, r + 0", 19),
+            ("NEXT_COUNT() % 2 = 0", "r IN (TRUE), r IN (FALSE)", 1),
+            (
+                "NEXT_COUNT() % 2 = 0",
+                "r NOT IN (TRUE, NULL), TRUE IN (r)",
+                1,
+            ),
+            (
+                "NEXT_COUNT() % 2",
+                "r BETWEEN 0 AND 0, 1 BETWEEN r AND r",
+                1,
+            ),
+            (
+                "CAST(NEXT_COUNT() % 2 AS TEXT)",
+                "r LIKE '0', '1' LIKE r, r GLOB '0'",
+                1,
+            ),
+        ] {
+            for group in ["", "GROUP BY id"] {
+                for (offset, want) in [(skipped, 1), (skipped + 1, 0)] {
+                    let sql = format!(
+                        "SELECT COUNT(*) WHERE EXISTS (SELECT DISTINCT ON ({keys}) {item} AS r \
+                         FROM t {group} OFFSET {offset})"
+                    );
+                    let (rows, calls) = counted(&db, &sql, vec![]);
+                    assert_eq!(rows.unwrap(), [Some(want)], "{sql}");
+                    // A row past the OFFSET ends the read
+                    match (want, group) {
+                        (1, "") => assert!(calls <= 20, "{sql}: {calls} calls"),
+                        _ => assert_eq!(calls, 20, "{sql}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_draw_shared_by_keys_that_may_skip_its_item_keeps_the_items_error_there() {
+    let db = Database::open("memory://exists_draw_shared_skipped").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO u SELECT value, CASE WHEN value % 2 = 0 THEN '1' ELSE 'bad' END \
+         FROM generate_series(1, 40)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    // An odd row reads no CAST, which fails on it; an even one draws TRUE or FALSE for both keys
+    for group in ["", "GROUP BY id, s"] {
+        for (offset, want) in [(1, true), (3, false)] {
+            let sql = format!(
+                "SELECT EXISTS (SELECT DISTINCT ON (id % 2 = 1 OR r = 1, id % 2 = 1 OR r = 2) \
+                 CAST(s AS INTEGER) + CAST(RANDOM() < 0.5 AS INTEGER) AS r \
+                 FROM u {group} OFFSET {offset})"
+            );
+            let got: bool = db.query_one(&sql, ()).unwrap();
+            assert_eq!(got, want, "{sql}");
+        }
+        // The program runs no ESCAPE but LIKE's
+        let sql = format!(
+            "SELECT EXISTS (SELECT DISTINCT ON ('a' GLOB 'a' ESCAPE r) \
+             CAST(s AS INTEGER) + RANDOM() AS r FROM u {group})"
+        );
+        assert!(db.query_one::<bool, _>(&sql, ()).unwrap(), "{sql}");
     }
 }
 
