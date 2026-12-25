@@ -110,7 +110,7 @@ impl Executor {
             let right_col_count = right_result.columns().len();
             let left_col_count = columns.len();
             if left_col_count != right_col_count {
-                return Err(crate::Error::internal(format!(
+                return Err(crate::core::Error::internal(format!(
                     "each {} query must have the same number of columns: left has {}, right has {}",
                     match &set_op.operation {
                         SetOperationType::Union | SetOperationType::UnionAll => "UNION",

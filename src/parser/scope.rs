@@ -203,7 +203,7 @@ pub(crate) fn order_position_message(position: i64) -> String {
 
 /// The refusal of an ORDER BY `key` outside the SELECT DISTINCT list
 pub(crate) fn distinct_key_message(key: &Expression) -> String {
-    let otherwise = match crate::executor::utils::expression_contains_aggregate(key) {
+    let otherwise = match super::reads::expression_contains_aggregate(key) {
         true => String::from(
             "an aggregate is one value per distinct row once every GROUP BY item is selected",
         ),
@@ -424,8 +424,8 @@ fn same_column(a: &Expression, b: &Expression, level: &[&str]) -> bool {
 /// of columns the same column. A tree reading more than its names, as a
 /// subquery or a window does, must be written alike
 fn same_value(a: &Expression, b: &Expression, level: &[&str]) -> bool {
-    use crate::executor::expr_key::ExprKey;
-    use crate::executor::utils::visit_column_refs;
+    use super::expr_key::ExprKey;
+    use super::reads::visit_column_refs;
     if ExprKey::by_column_name(a) != ExprKey::by_column_name(b) {
         return false;
     }

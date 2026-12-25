@@ -17,9 +17,8 @@
 
 use std::cell::RefCell;
 
-use crate::api::params::ParamVec;
 use crate::common::CompactArc;
-use crate::core::{Result, Row};
+use crate::core::{ParamVec, Result, Row};
 use crate::executor::context::ExecutionContext;
 
 use super::bound_program::BoundProgram;

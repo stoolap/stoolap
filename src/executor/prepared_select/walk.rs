@@ -29,14 +29,6 @@ pub(super) fn projected_columns(expr: &Expression, from: usize, out: &mut SmallV
     });
 }
 
-/// Each direct operand of an expression, by the one children rule
-pub(in crate::executor) fn for_each_child<'e>(
-    expr: &'e Expression,
-    f: &mut impl FnMut(&'e Expression) -> Result<()>,
-) -> Result<()> {
-    expr.try_for_each_child(f)
-}
-
 /// `expr` with each direct operand replaced by what `f` makes of it, by the
 /// one children rule
 pub(in crate::executor) fn rebuild(
@@ -475,21 +467,6 @@ pub(super) fn asks_per_row(expr: &Expression, blocks: &[Option<PreparedSubquery>
             let mut found = false;
             let _ = for_each_child(other, &mut |child| {
                 found |= asks_per_row(child, blocks);
-                Ok(())
-            });
-            found
-        }
-    }
-}
-
-/// Whether `expr` holds a subquery anywhere in it
-pub(crate) fn mentions_subquery(expr: &Expression) -> bool {
-    match expr {
-        Expression::ScalarSubquery(_) | Expression::Exists(_) | Expression::AllAny(_) => true,
-        other => {
-            let mut found = false;
-            let _ = for_each_child(other, &mut |child| {
-                found |= mentions_subquery(child);
                 Ok(())
             });
             found

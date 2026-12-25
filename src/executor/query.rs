@@ -36,6 +36,7 @@ use crate::core::predicate::{kind, KeySide};
 use crate::core::{DataType, Error, Result, Row, RowVec, Schema, Value, ValueSet, ROWID_SLOT};
 use crate::optimizer::ExpressionSimplifier;
 use crate::parser::ast::*;
+use crate::parser::order_keys::{bind_order_key, reads_input, OrderKey};
 use crate::parser::token::{Position, Token, TokenType};
 use crate::storage::mvcc::engine::ViewDefinition;
 use crate::storage::mvcc::version_store::LayoutToken;
@@ -173,45 +174,6 @@ impl OutputLayout {
     }
 }
 
-/// What one ORDER BY item sorts by, bound once by one rule: a bare name a
-/// SELECT alias over anything but that column carries sorts by the alias's
-/// column, any other plain name by its input column, an ordinal by the
-/// output column at that position
-enum OrderKey<'e> {
-    Ordinal(usize),
-    Item(usize),
-    Input(Option<&'e str>, &'e str),
-    /// Anything else: read from a column that computes it, or evaluated
-    Expression,
-}
-
-/// The binding of ORDER BY `expr` of `stmt`
-fn bind_order_key<'e>(expr: &'e Expression, stmt: &SelectStatement) -> OrderKey<'e> {
-    match expr {
-        Expression::IntegerLiteral(lit) => {
-            OrderKey::Ordinal((lit.value as usize).saturating_sub(1))
-        }
-        Expression::Identifier(id) if order_by_names_an_alias(expr, stmt) => stmt
-            .columns
-            .iter()
-            .position(|item| {
-                matches!(item, Expression::Aliased(aliased) if aliased.alias.value_lower == id.value_lower)
-            })
-            .map_or(OrderKey::Expression, OrderKey::Item),
-        Expression::Identifier(id) => OrderKey::Input(None, &id.value_lower),
-        Expression::QualifiedIdentifier(qid) if reads_input(stmt.table_expr.as_deref(), qid) => {
-            OrderKey::Input(Some(&qid.qualifier.value_lower), &qid.name.value_lower)
-        }
-        _ => OrderKey::Expression,
-    }
-}
-
-/// Whether ORDER BY `expr` of `stmt` is read from a column computing it,
-/// not by a name or a position
-pub(crate) fn order_key_is_expression(expr: &Expression, stmt: &SelectStatement) -> bool {
-    matches!(bind_order_key(expr, stmt), OrderKey::Expression)
-}
-
 /// `column` of the join side `alias` names, the two kept apart: either may
 /// hold a dot
 fn side_column(alias: &str, column: &str) -> Expression {
@@ -225,12 +187,6 @@ fn side_column(alias: &str, column: &str) -> Expression {
             column.to_string(),
         ),
     })
-}
-
-/// Whether a qualified name reads the input of a query whose FROM is `from`:
-/// one whose qualifier no entry shows is an enclosing query's column
-fn reads_input(from: Option<&Expression>, qid: &QualifiedIdentifier) -> bool {
-    from.is_some_and(|from| crate::parser::scope::from_shows(from, &qid.qualifier.value_lower))
 }
 
 /// `stmt`'s sort keys: its ORDER BY keys, then its DISTINCT ON keys, which
@@ -893,8 +849,8 @@ use super::utils::{
     extract_base_column_name, extract_join_keys_and_residual, find_sole_column,
     flatten_and_predicates, flip_operator, for_each_qualified_star_column,
     get_table_alias_from_expr, index_join_residual, infix_to_operator, item_name,
-    may_key_on_expressions, needed_columns, order_by_names_an_alias, qualified, qualified_index,
-    shown_name, split_qualified, strip_table_qualifier, substitute_filter_column, takes_join_key,
+    may_key_on_expressions, needed_columns, qualified, qualified_index, shown_name,
+    split_qualified, strip_table_qualifier, substitute_filter_column, takes_join_key,
     visit_column_refs, where_without_aggregates,
 };
 use super::volatility::{expression_volatility, statement_constant};

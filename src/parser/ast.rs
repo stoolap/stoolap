@@ -2406,7 +2406,7 @@ impl GroupByClause {
         let columns = sets
             .iter()
             .flatten()
-            .filter(|expr| seen.insert(crate::executor::expr_key::ExprKey::of(expr)))
+            .filter(|expr| seen.insert(super::expr_key::ExprKey::of(expr)))
             .cloned()
             .collect();
         Self {

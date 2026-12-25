@@ -65,7 +65,6 @@ mod ddl;
 mod derived_merge;
 mod dml;
 mod explain;
-pub(crate) mod expr_key;
 mod foreign_key;
 pub(crate) mod grouped_aggregate;
 mod index_optimizer;
@@ -95,9 +94,9 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
-use crate::api::params::ParamVec;
 use crate::common::CompactArc;
-use crate::core::{Error, Result, Value};
+use crate::core::{Error, ParamVec, Result, Value};
+pub(crate) use crate::parser::expr_key;
 use query_cache::CachedText;
 
 use crate::parser::ast::{ParamSlots, Program, Statement};

@@ -53,12 +53,17 @@ pub use types::{DataType, ForeignKeyAction, IndexEntry, IndexType, IsolationLeve
 pub use value::{parse_timestamp, Value, NULL_VALUE};
 
 use ahash::{AHashMap, AHashSet};
+use smallvec::SmallVec;
 
 /// Hash map for Value keys with randomized hashing (HashDoS resistant)
 pub type ValueMap<V> = AHashMap<Value, V>;
 
 /// Hash set for Value keys with randomized hashing (HashDoS resistant)
 pub type ValueSet = AHashSet<Value>;
+
+/// Type alias for parameter vectors.
+/// Uses SmallVec to avoid heap allocation for queries with ≤8 parameters (the common case).
+pub type ParamVec = SmallVec<[Value; 8]>;
 
 #[cfg(test)]
 mod integration_tests {

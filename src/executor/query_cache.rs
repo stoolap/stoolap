@@ -40,9 +40,9 @@ use crate::common::time_compat::Instant;
 use parking_lot::RwLock;
 use std::sync::Arc;
 
-use crate::api::params::ParamVec;
 use crate::common::KeyMap;
 use crate::common::{CompactArc, SmartString};
+use crate::core::ParamVec;
 
 use crate::parser::ast::{ParamSlots, SelectStatement, Statement, WithClause};
 use crate::storage::mvcc::version_store::LayoutToken;

@@ -41,6 +41,13 @@ use crate::parser::ast::{
     IntegerLiteral, LikeExpression, ListExpression, NullLiteral, PrefixExpression,
     QualifiedIdentifier, SelectStatement, StringLiteral, WindowFrameBound,
 };
+pub use crate::parser::order_keys::order_by_names_an_alias;
+pub use crate::parser::reads::{expression_contains_aggregate, is_aggregate_function};
+pub(crate) use crate::parser::reads::{visit_column_refs, visit_column_refs_outside};
+pub use crate::parser::text::{
+    expression_to_string, item_spelled_name, qualified, split_qualified, QUALIFIER_SEP,
+};
+use crate::parser::text::{name_text, written_call};
 use crate::parser::token::{Position, Token, TokenType};
 
 /// Whether a table that keeps rows outside its index answers an equality
@@ -305,91 +312,6 @@ fn push_column_name(column: &Expression, out: &mut Vec<crate::common::SmartStrin
         Expression::Identifier(id) => out.push(id.value_lower.clone()),
         Expression::QualifiedIdentifier(q) => out.push(q.name.value_lower.clone()),
         _ => {}
-    }
-}
-
-/// Each column reference an expression reads, a bare or a qualified name,
-/// passed to `visit`, the parts past one it cannot read included; false as
-/// `collect_column_names` says
-pub(crate) fn visit_column_refs<'e>(
-    expr: &'e Expression,
-    visit: &mut dyn FnMut(&'e Expression),
-) -> bool {
-    visit_column_refs_outside(expr, &|_| false, visit)
-}
-
-/// `visit_column_refs` past every part `skip` takes, whose references are not visited
-pub(crate) fn visit_column_refs_outside<'e>(
-    expr: &'e Expression,
-    skip: &dyn Fn(&Expression) -> bool,
-    visit: &mut dyn FnMut(&'e Expression),
-) -> bool {
-    fn all<'e>(
-        exprs: impl IntoIterator<Item = &'e Expression>,
-        skip: &dyn Fn(&Expression) -> bool,
-        visit: &mut dyn FnMut(&'e Expression),
-    ) -> bool {
-        exprs.into_iter().fold(true, |read, e| {
-            visit_column_refs_outside(e, skip, visit) & read
-        })
-    }
-    if skip(expr) {
-        return true;
-    }
-    let one = |e: &'e Expression, visit: &mut dyn FnMut(&'e Expression)| {
-        visit_column_refs_outside(e, skip, visit)
-    };
-    match expr {
-        Expression::Identifier(_) | Expression::QualifiedIdentifier(_) => {
-            visit(expr);
-            true
-        }
-        Expression::IntegerLiteral(_)
-        | Expression::FloatLiteral(_)
-        | Expression::StringLiteral(_)
-        | Expression::BooleanLiteral(_)
-        | Expression::NullLiteral(_)
-        | Expression::IntervalLiteral(_)
-        | Expression::Parameter(_) => true,
-        Expression::Prefix(p) => one(&p.right, visit),
-        Expression::Infix(i) => all([&*i.left, &*i.right], skip, visit),
-        Expression::List(l) => all(&l.elements, skip, visit),
-        Expression::ExpressionList(l) => all(&l.expressions, skip, visit),
-        Expression::In(i) => all([&*i.left, &*i.right], skip, visit),
-        Expression::QuantifiedSet(q) => one(&q.left, visit),
-        Expression::Between(b) => all([&*b.expr, &*b.lower, &*b.upper], skip, visit),
-        Expression::Like(l) => all(
-            [&*l.left, &*l.pattern]
-                .into_iter()
-                .chain(l.escape.as_deref()),
-            skip,
-            visit,
-        ),
-        Expression::Case(c) => all(
-            c.value
-                .as_deref()
-                .into_iter()
-                .chain(
-                    c.when_clauses
-                        .iter()
-                        .flat_map(|w| [&w.condition, &w.then_result]),
-                )
-                .chain(c.else_value.as_deref()),
-            skip,
-            visit,
-        ),
-        Expression::Cast(c) => one(&c.expr, visit),
-        Expression::FunctionCall(f) => all(
-            f.arguments
-                .iter()
-                .filter(|a| !matches!(a, Expression::Star(_)))
-                .chain(f.filter.as_deref())
-                .chain(f.order_by.iter().map(|o| &o.expression)),
-            skip,
-            visit,
-        ),
-        Expression::Aliased(a) => one(&a.expression, visit),
-        _ => false,
     }
 }
 
@@ -861,31 +783,6 @@ fn collect_table_qualifiers_impl(expr: &Expression, qualifiers: &mut KeySet<Stri
     }
 }
 
-/// Whether an ORDER BY `expr` of `stmt` sorts by a SELECT alias rather than
-/// the input column of its name: a bare name the list gives to anything but
-/// that column, which only the same bare name proves, or over a single
-/// table also that name qualified. A qualified name or an expression always
-/// reads the input, so a path that orders input rows can answer every item
-/// this is false for
-pub fn order_by_names_an_alias(expr: &Expression, stmt: &SelectStatement) -> bool {
-    let Expression::Identifier(id) = expr else {
-        return false;
-    };
-    let one_table = matches!(stmt.table_expr.as_deref(), Some(Expression::TableSource(_)));
-    stmt.columns.iter().any(|item| match item {
-        Expression::Aliased(aliased) if aliased.alias.value_lower == id.value_lower => {
-            match &*aliased.expression {
-                Expression::Identifier(column) => column.value_lower != id.value_lower,
-                Expression::QualifiedIdentifier(column) => {
-                    !one_table || column.name.value_lower != id.value_lower
-                }
-                _ => true,
-            }
-        }
-        _ => false,
-    })
-}
-
 /// Collect the unqualified (bare) column names of an expression, lowercase,
 /// through the same expressions `collect_table_qualifiers` reads
 pub fn collect_unqualified_columns(expr: &Expression, columns: &mut KeySet<String>) {
@@ -1165,13 +1062,6 @@ pub fn add_table_qualifier(expr: &Expression, table_alias: &str) -> Expression {
 // ============================================================================
 // Aggregate Function Utilities
 // ============================================================================
-
-/// Check if a function name is an aggregate function.
-/// Uses the function registry to determine this.
-#[inline]
-pub fn is_aggregate_function(name: &str) -> bool {
-    crate::functions::registry::global_registry().is_aggregate(name)
-}
 
 /// The error of `call` written with DISTINCT, ORDER BY or FILTER to a
 /// function `registry` holds no aggregate of: those modifiers shape the
@@ -1469,73 +1359,6 @@ pub(crate) fn where_without_aggregates(
     }
 }
 
-/// Check if an expression contains an aggregate function.
-/// Used for detecting nested aggregates and determining query structure.
-pub fn expression_contains_aggregate(expr: &Expression) -> bool {
-    match expr {
-        Expression::FunctionCall(func) => {
-            if is_aggregate_function(&func.function) {
-                return true;
-            }
-            // Check arguments recursively
-            func.arguments.iter().any(expression_contains_aggregate)
-        }
-        Expression::Aliased(aliased) => expression_contains_aggregate(&aliased.expression),
-        Expression::Infix(infix) => {
-            expression_contains_aggregate(&infix.left)
-                || expression_contains_aggregate(&infix.right)
-        }
-        Expression::Prefix(prefix) => expression_contains_aggregate(&prefix.right),
-        Expression::Cast(cast) => expression_contains_aggregate(&cast.expr),
-        Expression::QuantifiedSet(set) => expression_contains_aggregate(&set.left),
-        Expression::In(in_expr) => {
-            expression_contains_aggregate(&in_expr.left)
-                || expression_contains_aggregate(&in_expr.right)
-        }
-        Expression::List(list) => list.elements.iter().any(expression_contains_aggregate),
-        Expression::ExpressionList(list) => {
-            list.expressions.iter().any(expression_contains_aggregate)
-        }
-        Expression::Between(between) => {
-            expression_contains_aggregate(&between.expr)
-                || expression_contains_aggregate(&between.lower)
-                || expression_contains_aggregate(&between.upper)
-        }
-        Expression::Like(like) => {
-            expression_contains_aggregate(&like.left)
-                || expression_contains_aggregate(&like.pattern)
-                || like
-                    .escape
-                    .as_deref()
-                    .is_some_and(expression_contains_aggregate)
-        }
-        Expression::AllAny(all_any) => expression_contains_aggregate(&all_any.left),
-        Expression::Case(case) => {
-            if case
-                .value
-                .as_deref()
-                .is_some_and(expression_contains_aggregate)
-            {
-                return true;
-            }
-            for when_clause in &case.when_clauses {
-                if expression_contains_aggregate(&when_clause.condition)
-                    || expression_contains_aggregate(&when_clause.then_result)
-                {
-                    return true;
-                }
-            }
-            if let Some(ref else_val) = case.else_value
-                && expression_contains_aggregate(else_val)
-            {
-                return true;
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
 // ============================================================================
 // Column Index Utilities
 // ============================================================================
@@ -1734,13 +1557,6 @@ pub fn function_call_to_string(func: &crate::parser::ast::FunctionCall) -> Strin
     name_text(written_call(func))
 }
 
-/// `function_call_to_string` before `name_text`, as `written_text` nests it
-fn written_call(func: &crate::parser::ast::FunctionCall) -> String {
-    let args: Vec<String> = func.arguments.iter().map(written_text).collect();
-    let distinct = if func.is_distinct { "DISTINCT " } else { "" };
-    format!("{}({}{})", func.function, distinct, args.join(", "))
-}
-
 /// The name a result column takes from its SELECT item on every path: its
 /// alias, a column's own name, any other item as written
 pub fn item_name(expr: &Expression) -> String {
@@ -1839,158 +1655,6 @@ pub fn named_as_written(item: Expression, written: &Expression) -> Expression {
                 alias: Identifier::new(token, name),
             })
         }
-    }
-}
-
-/// The name `item_name` gives an alias or a column, as the item spells it;
-/// None for an item named as written
-pub fn item_spelled_name(expr: &Expression) -> Option<&str> {
-    match expr {
-        Expression::Aliased(aliased) => Some(aliased.alias.value.as_str()),
-        Expression::Identifier(id) => Some(id.value.as_str()),
-        Expression::QualifiedIdentifier(qid) => Some(qid.name.value.as_str()),
-        _ => None,
-    }
-}
-
-/// Convert expression to string representation.
-/// Used for expression alias matching and display purposes.
-pub fn expression_to_string(expr: &Expression) -> String {
-    name_text(written_text(expr))
-}
-
-/// `text` as a column name: no qualifier separator, which a text value may
-/// hold, and still apart from every other text. U+FFFD escapes, so the
-/// separator shows as U+FFFD then `1`, and U+FFFD itself shows twice
-pub(crate) fn name_text(text: String) -> String {
-    const ESCAPE: char = '\u{FFFD}';
-    if !text.contains([QUALIFIER_SEP, ESCAPE]) {
-        return text;
-    }
-    let mut name = String::with_capacity(text.len() + 4);
-    for c in text.chars() {
-        match c {
-            QUALIFIER_SEP => name.extend([ESCAPE, '1']),
-            ESCAPE => name.extend([ESCAPE, ESCAPE]),
-            c => name.push(c),
-        }
-    }
-    name
-}
-
-fn written_text(expr: &Expression) -> String {
-    match expr {
-        // A name as the statement's own text spells it, quoted where it must be
-        Expression::Identifier(id) => id.to_string(),
-        Expression::QualifiedIdentifier(qid) => qid.to_string(),
-        Expression::IntegerLiteral(lit) => lit.value.to_string(),
-        Expression::FloatLiteral(lit) => lit.value.to_string(),
-        Expression::StringLiteral(lit) => lit.to_string(),
-        Expression::BooleanLiteral(lit) => lit.value.to_string(),
-        Expression::FunctionCall(func) => written_call(func),
-        // An operand bound less tightly than its operator keeps its
-        // parentheses, or (a + b) * 2 and a + b * 2 would read the same; a
-        // right operand of the same precedence keeps them too unless it is
-        // the same associative operator, or a * (b % 3) and a * b % 3 would
-        Expression::Infix(infix) => {
-            let precedence = infix_precedence(&infix.op_type);
-            let side = |operand: &Expression, on_the_right: bool| -> String {
-                let text = written_text(operand);
-                match operand {
-                    Expression::Infix(inner) => {
-                        let inner_precedence = infix_precedence(&inner.op_type);
-                        // Arithmetic is not associative in floats or at the
-                        // limits of an integer, so only these fold
-                        let same_associative = inner.op_type == infix.op_type
-                            && matches!(
-                                infix.op_type,
-                                InfixOperator::Or
-                                    | InfixOperator::And
-                                    | InfixOperator::Xor
-                                    | InfixOperator::Concat
-                            );
-                        if inner_precedence < precedence
-                            || (on_the_right && inner_precedence == precedence && !same_associative)
-                        {
-                            format!("({text})")
-                        } else {
-                            text
-                        }
-                    }
-                    _ => text,
-                }
-            };
-            format!(
-                "{} {} {}",
-                side(&infix.left, false),
-                infix.operator,
-                side(&infix.right, true)
-            )
-        }
-        Expression::Prefix(prefix) => {
-            let operand = written_text(&prefix.right);
-            let operand = match prefix.right.as_ref() {
-                Expression::Infix(_) => format!("({operand})"),
-                _ => operand,
-            };
-            if prefix.operator == "-" || prefix.operator == "+" {
-                format!("{}{}", prefix.operator, operand)
-            } else {
-                format!("{} {}", prefix.operator, operand)
-            }
-        }
-        Expression::Cast(cast) => {
-            format!("CAST({} AS {})", written_text(&cast.expr), cast.type_name)
-        }
-        // The call as an aggregate names it, then OVER as the query wrote it
-        Expression::Window(window) => {
-            let mut parts: Vec<String> = Vec::new();
-            if !window.partition_by.is_empty() {
-                let keys: Vec<String> = window.partition_by.iter().map(written_text).collect();
-                parts.push(format!("PARTITION BY {}", keys.join(", ")));
-            }
-            if !window.order_by.is_empty() {
-                let keys: Vec<String> = window.order_by.iter().map(order_key_to_string).collect();
-                parts.push(format!("ORDER BY {}", keys.join(", ")));
-            }
-            if let Some(frame) = &window.frame {
-                parts.push(frame.to_string());
-            }
-            let over = match (&window.window_ref, parts.is_empty()) {
-                (Some(name), true) => name.to_string(),
-                (name, _) => {
-                    let name = name.iter().map(|n| n.to_string());
-                    format!("({})", name.chain(parts).collect::<Vec<_>>().join(" "))
-                }
-            };
-            format!("{} OVER {}", written_call(&window.function), over)
-        }
-        _ => format!("{}", expr),
-    }
-}
-
-/// An ORDER BY key as written: ASC is the default and is left out
-fn order_key_to_string(key: &crate::parser::ast::OrderByExpression) -> String {
-    let mut text = written_text(&key.expression);
-    if !key.ascending {
-        text.push_str(" DESC");
-    }
-    match key.nulls_first {
-        Some(true) => text.push_str(" NULLS FIRST"),
-        Some(false) => text.push_str(" NULLS LAST"),
-        None => {}
-    }
-    text
-}
-
-/// How tightly an infix operator binds, higher first
-fn infix_precedence(op: &InfixOperator) -> u8 {
-    match op {
-        InfixOperator::Or => 1,
-        InfixOperator::And | InfixOperator::Xor => 2,
-        InfixOperator::Multiply | InfixOperator::Divide | InfixOperator::Modulo => 5,
-        InfixOperator::Add | InfixOperator::Subtract | InfixOperator::Concat => 4,
-        _ => 3,
     }
 }
 
@@ -2599,28 +2263,6 @@ pub fn compute_join_projection(
         columns,
         output_columns,
     })
-}
-
-/// What separates a column's qualifier from its own name in the column
-/// text the executor binds by. No identifier holds it, so a dot inside a
-/// quoted qualifier or name never splits them otherwise. A caller handing
-/// column names to the compiler names a qualified column with `qualified`
-pub const QUALIFIER_SEP: char = '\u{1F}';
-
-/// The column text of `name` read through the FROM entry `qualifier`
-pub fn qualified(qualifier: &str, name: &str) -> String {
-    let mut column = String::with_capacity(qualifier.len() + 1 + name.len());
-    column.push_str(qualifier);
-    column.push(QUALIFIER_SEP);
-    column.push_str(name);
-    column
-}
-
-/// A column text's qualifier and own name; None for a column no FROM
-/// entry qualifies, whatever dots its name holds
-#[inline]
-pub fn split_qualified(column: &str) -> Option<(&str, &str)> {
-    column.split_once(QUALIFIER_SEP)
 }
 
 /// A column's own name, without the qualifier its text may carry

@@ -19,9 +19,8 @@
 use std::sync::Arc;
 
 use super::{ExecuteContext, ExprVM, SharedProgram};
-use crate::api::params::ParamVec;
 use crate::common::CompactArc;
-use crate::core::{Error, Result, Row, Value};
+use crate::core::{Error, ParamVec, Result, Row, Value};
 use crate::functions::aggregate::GroupedAggregates;
 
 /// Rows a reader holds before it computes their arguments

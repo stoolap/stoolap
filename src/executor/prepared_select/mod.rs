@@ -25,17 +25,19 @@ use std::sync::Arc;
 use crate::common::{KeyMap, KeySet};
 use smallvec::SmallVec;
 
-use crate::api::params::ParamVec;
 use crate::common::names::eq_names;
 use crate::common::{CompactArc, SmartString, StringMap};
 use crate::core::predicate::{kind, KeySide, PredicateSet};
 use crate::core::{
-    is_rowid_name, DataType, Error, Operator, Result, Row, RowVec, Schema, SchemaColumn, Value,
-    ROWID_NAME, ROWID_SLOT,
+    is_rowid_name, DataType, Error, Operator, ParamVec, Result, Row, RowVec, Schema, SchemaColumn,
+    Value, ROWID_NAME, ROWID_SLOT,
 };
 use crate::functions::aggregate::{CallTemplate, ColumnsKey, CompiledAggregate, GroupedAggregates};
 use crate::functions::{global_registry, FunctionRegistry, Volatility};
 use crate::parser::ast::*;
+pub(crate) use crate::parser::order_keys::{set_operation_key_column, set_operation_key_item};
+pub(super) use crate::parser::reads::for_each_child;
+pub(crate) use crate::parser::reads::mentions_subquery;
 use crate::parser::scope::unknown_qualifier;
 use crate::parser::token::{Position, Token, TokenType};
 use crate::storage::expression::InListExpr;
@@ -162,10 +164,7 @@ use rewrite::{
     read_whole, row_against, row_subquery, scope_signature, star_items, unaliased, width,
     with_aliases, AliasReads, BoundItems,
 };
-pub(crate) use rewrite::{
-    bounds_first_branch, first_branch_of, prepared_branch, set_operation_key_column,
-    set_operation_key_item, set_operation_ordered, BranchBound,
-};
+pub(crate) use rewrite::{bounds_first_branch, first_branch_of, prepared_branch, BranchBound};
 pub(super) use rewrite::{names_any, qualifies_outside_aggregates};
 pub(crate) use runner::{Bound, PreparedRunner, SiteRunner};
 use select::{HeldCalls, RowsRead, SourcePrograms};
@@ -188,14 +187,14 @@ use subquery::{
     SideReading, SideSource, StatementBlock, StatementForm, StatementRun,
 };
 pub(crate) use subquery::{explain_held_blocks, PreparedComparison};
+pub(crate) use walk::parameters_as_literals;
 use walk::{
     asks_per_row, bind_aliases, bind_own, bound_column, compare_as_scan, conjunction, conjuncts,
     filter_takes, function_range, in_joined, is_comparison, is_leaf, needs_folding,
     projected_columns, reads_row_column, scans_whole, slot_compared, slot_keys, slot_parameter,
     slots_read, spelled_columns, true_literal, volatile, written_slot,
 };
-pub(super) use walk::{for_each_child, narrowing_filter, rebuild};
-pub(crate) use walk::{mentions_subquery, parameters_as_literals};
+pub(super) use walk::{narrowing_filter, rebuild};
 use writes::DmlTables;
 pub(crate) use writes::{
     returning_values, Candidates, ConflictSites, DmlRunner, PreparedDml, ReturningSites,
