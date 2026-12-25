@@ -820,13 +820,23 @@ pub(crate) fn sort_key_call_slots(
         }
     }
     // A part of a DISTINCT ON key that rides as a hidden item is carried there
-    read.retain(|(key, _)| {
-        !stmt.columns.iter().any(|item| {
-            matches!(item, Expression::Aliased(aliased)
-                if ExprKey::from_hidden_column_name(&aliased.alias.value).as_ref() == Some(key))
-        })
-    });
+    read.retain(|(key, _)| !(stmt.columns.iter()).any(|item| hidden_item_key(item) == Some(*key)));
     read
+}
+
+/// The expression the hidden SELECT item `item` computes, by which the sort
+/// finds its column; None for an item of the statement as written
+fn hidden_item_key(item: &Expression) -> Option<ExprKey> {
+    match item {
+        Expression::Aliased(aliased) => ExprKey::from_hidden_column_name(&aliased.alias.value),
+        _ => None,
+    }
+}
+
+/// The slot of `slots` whose value the hidden SELECT item `item` carries to
+/// the sort, which is not collected for it again
+pub(crate) fn hidden_item_slot(item: &Expression, slots: &KeyMap<ExprKey, usize>) -> Option<usize> {
+    slots.get(&hidden_item_key(item)?).copied()
 }
 
 /// The column references `expr` writes outside its subqueries, at any depth
@@ -2447,9 +2457,10 @@ impl Executor {
         };
         let (named, read_all) = uncopied_sort_inputs(stmt, from);
         let mut carried: Vec<(String, usize)> = Vec::new();
-        if groups > 0 && (computed || !named.is_empty()) {
+        let mut slots = KeyMap::default();
+        if groups > 0 && (computed || !named.is_empty() || !read_all) {
             let group_by = self.parse_group_by(stmt, columns)?;
-            let mut slots = aggregate_slot_keys(&group_by, &[], &[]);
+            slots = aggregate_slot_keys(&group_by, &[], &[]);
             if !named.is_empty() {
                 let items = columns.get(..groups).unwrap_or_default();
                 Self::bind_group_columns(stmt, from, &group_by, items, &mut slots);
@@ -2472,6 +2483,8 @@ impl Executor {
             for (slot, name) in columns.iter().enumerate() {
                 if !carried.iter().any(|(_, held)| *held == slot)
                     && !copied.iter().any(|source| source.input == Some(slot))
+                    && !(stmt.columns.iter())
+                        .any(|item| hidden_item_slot(item, &slots) == Some(slot))
                 {
                     carried.push((name.clone(), slot));
                 }
@@ -4106,6 +4119,23 @@ mod tests {
         ] {
             assert_eq!(carried(sql), want, "{sql}");
         }
+        // A key whose names do not say all it reads has the sort carry each slot no item does
+        let sql = "SELECT DISTINCT ON (r + a % 4) COUNT(*) % 5 AS r FROM t GROUP BY a % 4, id \
+                   ORDER BY (SELECT 1)";
+        let mut statements = crate::parser::parse_sql(sql).unwrap();
+        let Statement::Select(stmt) = statements.remove(0) else {
+            panic!("{sql} is no SELECT");
+        };
+        let classification = crate::executor::query_classification::get_classification(&stmt);
+        let stmt = Executor::with_distinct_on_items(&stmt, &classification).unwrap();
+        let columns = ["a % 4", "id", "COUNT(*)"].map(String::from);
+        let from = ["id", "a"].map(String::from);
+        let rows = RowVec::new();
+        let carried = executor
+            .sort_key_columns(&stmt, &from, (2, 1), (&columns, &rows))
+            .unwrap();
+        let names: Vec<&str> = carried.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["id", "COUNT(*)"], "{sql}");
     }
 
     #[test]
