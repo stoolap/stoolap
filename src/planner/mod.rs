@@ -35,6 +35,7 @@ use smallvec::SmallVec;
 pub(crate) mod block;
 mod classification;
 pub(crate) mod comparison;
+pub mod estimates;
 pub(crate) mod join;
 
 pub(crate) use classification::QueryClassification;

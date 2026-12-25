@@ -173,7 +173,7 @@ Stoolap's query execution is implemented with the following components:
 
 - **Parser (src/parser/)** - SQL parsing implementation (lexer, AST, parser)
 - **Executor (src/executor/)** - Query execution engine
-- **Planner (src/executor/planner.rs)** - Query planning with cost estimation
+- **Planner (src/planner/)** - Query planning with cost estimation
 - **Parallel Engine (src/executor/parallel.rs)** - Multi-threaded execution
 - **Semantic Cache (src/executor/semantic_cache.rs)** - Query result caching
 
