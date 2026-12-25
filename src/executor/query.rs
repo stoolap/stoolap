@@ -302,6 +302,29 @@ pub(crate) fn order_by_inputs(
     read_all.then_some(inputs)
 }
 
+/// Each column of the FROM, by its index into `from`, that `stmt`'s sort
+/// keys read and no SELECT item copies, once, with the name that reads it;
+/// false when the names do not say all the keys read
+pub(crate) fn uncopied_sort_inputs<'e>(
+    stmt: &'e SelectStatement,
+    from: &[String],
+) -> (Vec<(usize, &'e Expression)>, bool) {
+    let mut named: Vec<(usize, &Expression)> = Vec::new();
+    let read_all = visit_order_by_inputs(stmt, &mut |column, key| {
+        if let OrderKey::Input(qualifier, name) = key
+            && let Some(input) = input_column_index(from, qualifier, name)
+            && !named.iter().any(|(at, _)| *at == input)
+        {
+            named.push((input, column));
+        }
+    });
+    if !named.is_empty() {
+        let copied = Executor::select_sources(&stmt.columns, from, None);
+        named.retain(|(input, _)| !copied.iter().any(|source| source.input == Some(*input)));
+    }
+    (named, read_all)
+}
+
 /// The names in `stmt`'s sort keys that `slots` binds to another column of
 /// the grouped rows than their spelling finds in `columns`: an aggregate's
 /// alias there may be spelled as a column a GROUP BY item holds

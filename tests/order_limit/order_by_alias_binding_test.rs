@@ -376,6 +376,33 @@ fn a_grouped_sort_expression_reads_the_column_an_aggregates_alias_is_spelled_as(
 }
 
 #[test]
+fn a_sort_key_tells_two_group_by_items_shown_under_one_name() {
+    let db = grouped_tables("order_by_two_items_one_name");
+    let mut wrong = Vec::new();
+    for source in GROUPED_SOURCES {
+        for window in ["", ", SUM(COUNT(*)) OVER () AS w"] {
+            for (rest, want) in [
+                // The item shown as `k` is -m.k, the key's `k` the column
+                ("GROUP BY 1, m.k ORDER BY k * 2", vec![-1, -2, -3]),
+                ("GROUP BY k, m.k ORDER BY k * 2", vec![-1, -2, -3]),
+                ("GROUP BY m.k, 1 ORDER BY k * 2", vec![-1, -2, -3]),
+                ("GROUP BY 1, m.k ORDER BY m.k", vec![-1, -2, -3]),
+                ("GROUP BY 1, m.k ORDER BY k", vec![-3, -2, -1]),
+            ] {
+                let sql = format!("SELECT -m.k AS k, COUNT(*){window} FROM {source} {rest}");
+                check(&db, &sql, Ok(want), &mut wrong);
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
 fn a_sort_key_over_a_group_by_expression_reads_its_groups_value() {
     let db = grouped_tables("order_by_group_expression");
     let mut wrong = Vec::new();
