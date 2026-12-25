@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(any(feature = "parallel", test, feature = "test-failpoints"))]
 pub(crate) use crate::storage::scan_path::ScanPath;
 
 /// What a planned key read reads its rows by
