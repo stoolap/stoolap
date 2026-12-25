@@ -182,6 +182,14 @@ fn refused_statements() -> Vec<(&'static str, String, &'static str)> {
             stored,
         ),
         (
+            "DEFAULT text a reopen computes a value past the limit from",
+            format!(
+                "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT DEFAULT (REPEAT('a', {})))",
+                MAX + 1
+            ),
+            stored,
+        ),
+        (
             "name of the HNSW index a table UNIQUE on a VECTOR gets",
             format!(
                 "CREATE TABLE {} (id INTEGER PRIMARY KEY, v VECTOR(2), UNIQUE (v))",

@@ -26,6 +26,7 @@ use crate::common::KeyMap;
 use crate::common::SmartString;
 use crate::core::integer::integer_neg;
 use crate::core::{DataType, Error, Result, Row, RowVec, Schema, Value, ROWID_SLOT};
+use crate::expr::stored_default::{unconvertible_default, validate_coercion};
 use crate::expr::subquery::has_subqueries;
 use crate::parser::ast::*;
 use crate::storage::expression::{ComparisonExpr, Expression as StorageExpr};
@@ -204,28 +205,6 @@ fn held_index(
     Ok(spelled.then_some(found))
 }
 
-/// Validate type coercion didn't silently fail.
-/// Returns an error if a non-null value became null during coercion.
-pub(crate) fn validate_coercion(
-    original: &Value,
-    coerced: &Value,
-    column_name: &str,
-    target_type: DataType,
-    vector_dimensions: u16,
-) -> Result<()> {
-    // If original was non-null but coerced is null, the conversion failed
-    if !original.is_null() && coerced.is_null() {
-        return Err(Error::Type(format!(
-            "cannot convert value '{}' to {:?} for column '{}'",
-            original, target_type, column_name
-        )));
-    }
-    if target_type == DataType::Vector {
-        coerced.check_vector_column(column_name, vector_dimensions, true)?;
-    }
-    Ok(())
-}
-
 /// Try to extract a literal value directly from an expression without VM compilation.
 /// Returns Some(value) for simple literals, None for complex expressions that need VM.
 #[inline]
@@ -317,7 +296,7 @@ pub(crate) fn build_default_slots(schema: &crate::core::Schema) -> (Vec<Value>, 
         if let Some(literal) = try_extract_literal(&expr) {
             match literal.try_coerce_to_type(target) {
                 Ok(read) if !literal.is_null() && read.is_null() => {
-                    let error = super::utils::unconvertible_default(&literal, target, &c.name);
+                    let error = unconvertible_default(&literal, target, &c.name);
                     programs[i] = Some((Err(error), target, c.name.clone()));
                     continue;
                 }
@@ -4259,52 +4238,6 @@ impl Executor {
         Ok(result)
     }
 
-    /// The value of column `column`'s default text, evaluated once; an
-    /// error when the column's type cannot read it
-    pub(crate) fn evaluate_default_expr(
-        default_expr: &str,
-        column: &str,
-        target_type: crate::core::DataType,
-    ) -> Result<Value> {
-        let expr = parse_stored_expression(default_expr, "default", column)?;
-        Self::evaluate_parsed_default(&expr, column, target_type)
-    }
-
-    /// The value a DEFAULT text kept without its value gives, computed as
-    /// [`Self::evaluate_default_expr`] does; none for a text that does not
-    /// evaluate, or whose value depends on when it is evaluated
-    pub(crate) fn default_of_stored_text(
-        default_expr: &str,
-        column: &str,
-        target_type: crate::core::DataType,
-    ) -> Option<Value> {
-        let expr = parse_stored_expression(default_expr, "default", column).ok()?;
-        let registry = crate::functions::registry::global_registry();
-        if super::volatility::expression_volatility(&expr, registry)
-            != crate::functions::Volatility::Fixed
-        {
-            return None;
-        }
-        Self::evaluate_parsed_default(&expr, column, target_type).ok()
-    }
-
-    fn evaluate_parsed_default(
-        expr: &crate::parser::ast::Expression,
-        column: &str,
-        target_type: crate::core::DataType,
-    ) -> Result<Value> {
-        // Constant expression - no row context needed
-        let value = super::expression::evaluate_once(expr, None)?;
-        match value.try_coerce_to_type(target_type)? {
-            read if !value.is_null() && read.is_null() => Err(super::utils::unconvertible_default(
-                &value,
-                target_type,
-                column,
-            )),
-            read => Ok(read),
-        }
-    }
-
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn finish_returning(
@@ -4471,7 +4404,10 @@ mod tests {
             matches!(programs[1], Some((Err(_), ..))),
             "the DEFAULT, raised by a row that takes it"
         );
-        assert!(Executor::evaluate_default_expr("(((", "v", DataType::Integer).is_err());
+        assert!(
+            crate::expr::stored_default::evaluate_default_expr("(((", "v", DataType::Integer)
+                .is_err()
+        );
     }
 
     fn setup_test_table(executor: &Executor) {

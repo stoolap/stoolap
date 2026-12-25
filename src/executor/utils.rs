@@ -38,6 +38,7 @@ use crate::executor::operators::index_nested_loop::ColumnSource;
 pub use crate::expr::calls::derived_aggregate_column_name;
 pub(crate) use crate::expr::calls::modifier_outside_aggregate;
 pub use crate::expr::constant::{extract_literal_value, string_literal_value, string_to_datatype};
+use crate::expr::stored_default::unconvertible_default;
 use crate::parser::ast::{
     AliasedExpression, BetweenExpression, BooleanLiteral, CastExpression, Expression, FloatLiteral,
     FunctionCall, GroupByModifier, Identifier, InExpression, InfixExpression, InfixOperator,
@@ -2184,21 +2185,6 @@ pub(crate) fn for_each_qualified_star_column(
 fn qualified_name_start(column: &str, qualifier: &str) -> Option<usize> {
     let (q, _) = split_qualified(column)?;
     eq_names(q, qualifier).then_some(q.len() + QUALIFIER_SEP.len_utf8())
-}
-
-/// The error `validate_coercion` raises for a value `column_name`'s type
-/// cannot read, for a DEFAULT of that value
-#[cold]
-#[inline(never)]
-pub(crate) fn unconvertible_default(
-    value: &Value,
-    target_type: DataType,
-    column_name: &str,
-) -> Error {
-    let unread = Value::Null(target_type);
-    super::dml::validate_coercion(value, &unread, column_name, target_type, 0)
-        .err()
-        .unwrap_or_else(|| Error::internal("a NULL default is taken as it is"))
 }
 
 /// The value a DEFAULT's program gave, read as its column's type: an error

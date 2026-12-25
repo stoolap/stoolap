@@ -19,7 +19,7 @@ use crate::common::deadline::{Deadline, DeadlineSite, CHARGE_BEAT};
 use crate::common::CompactArc;
 use crate::core::types::DataType;
 use crate::core::{SumAccumulator, Value, NULL_VALUE};
-use crate::executor::expression::{ArgumentProgram, ArgumentRun, ExpressionBatch};
+use crate::expr::argument::{ArgumentProgram, ArgumentRun, ExpressionBatch};
 use crate::functions::aggregate::{
     CallTemplate, ColumnsKey, CompiledAggregate, GroupKey, GroupedAggregates,
 };

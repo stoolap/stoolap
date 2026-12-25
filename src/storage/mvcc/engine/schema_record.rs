@@ -172,7 +172,7 @@ pub(super) fn default_of_text(
     leap_seconds: bool,
 ) -> Option<Value> {
     try_parse_default_literal(expr, data_type, leap_seconds)
-        .or_else(|| crate::executor::Executor::default_of_stored_text(expr, column, data_type))
+        .or_else(|| crate::expr::stored_default::default_of_stored_text(expr, column, data_type))
 }
 
 /// Try to parse a default expression as a simple literal value.

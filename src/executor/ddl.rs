@@ -28,6 +28,7 @@ use crate::core::{
     is_condition_type, not_a_condition, DataType, Error, ForeignKeyAction, ForeignKeyConstraint,
     Result, SchemaBuilder,
 };
+use crate::expr::stored_default::evaluate_default_expr;
 use crate::parser::ast::*;
 use crate::storage::mvcc::engine::ViewDefinition;
 use crate::storage::traits::transaction::StatementTable;
@@ -1241,8 +1242,7 @@ impl Executor {
                     // Pre-compute the default value for schema evolution (backfilling existing rows)
                     // The default_expr string is also stored for new INSERTs
                     let default_value = if let Some(ref expr_str) = default_expr {
-                        let val =
-                            Self::evaluate_default_expr(expr_str, &col_def.name.value, data_type)?;
+                        let val = evaluate_default_expr(expr_str, &col_def.name.value, data_type)?;
                         if val.is_null() {
                             None
                         } else {

@@ -18,13 +18,18 @@
 
 use std::sync::Arc;
 
-use super::{ExecuteContext, ExprVM, SharedProgram};
+use super::program::{Program, SharedProgram};
+use super::vm::{ExecuteContext, ExprVM};
 use crate::common::CompactArc;
 use crate::core::{Error, ParamVec, Result, Row, Value};
 use crate::functions::aggregate::GroupedAggregates;
 
 /// Rows a reader holds before it computes their arguments
 pub const ARGUMENT_CHUNK: usize = 2048;
+
+/// The parameters of a program no context gave any, shared by every one
+pub(crate) static EMPTY_PARAMS: std::sync::LazyLock<CompactArc<ParamVec>> =
+    std::sync::LazyLock::new(|| CompactArc::new(ParamVec::new()));
 
 /// An argument compiled over the table columns it reads, `columns` in the
 /// order its program reads them, with the statement's parameters, the call
@@ -50,7 +55,7 @@ impl ArgumentProgram {
         Self {
             program,
             columns,
-            params: CompactArc::clone(params.unwrap_or(&super::bound_program::EMPTY_PARAMS)),
+            params: CompactArc::clone(params.unwrap_or(&EMPTY_PARAMS)),
             call,
             batched,
         }
@@ -59,7 +64,7 @@ impl ArgumentProgram {
     /// This program with `params` bound, as a run of its statement with
     /// those parameters compiles its literal twin
     pub fn bound_to(&self, params: &CompactArc<ParamVec>) -> Self {
-        let program = super::Program::bound(SharedProgram::clone(&self.program), params);
+        let program = Program::bound(SharedProgram::clone(&self.program), params);
         Self::new(
             program,
             self.columns.clone(),

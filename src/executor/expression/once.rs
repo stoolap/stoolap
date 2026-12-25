@@ -15,68 +15,13 @@
 //! Expressions a statement evaluates once, over no row: compiled for that
 //! one evaluation and kept nowhere, so they never enter a program cache
 
-use super::compiler::{literal_value, parameter_slot, CompileContext, CompileError, ExprCompiler};
-use super::program::Program;
-use super::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
-use crate::core::{Error, Result, Row, Value};
+use crate::core::{Result, Row, Value};
 use crate::executor::context::ExecutionContext;
+use crate::expr::once::{evaluate_with, run};
+use crate::expr::program::Program;
+use crate::expr::vm::{ExecuteContext, SubqueryExecutor};
 use crate::functions::{global_registry, FunctionRegistry};
 use crate::parser::ast::Expression;
-
-fn compile_error(e: CompileError) -> Error {
-    Error::internal(format!("Compile error: {}", e))
-}
-
-/// Compile `expr` over no columns, as a one-shot evaluation does, its
-/// subqueries answered by a statement's blocks when `blocks`
-pub(crate) fn compile_once(expr: &Expression, blocks: bool) -> Result<Program> {
-    compile_once_in(expr, global_registry(), blocks)
-}
-
-/// A one-shot program a prepared statement holds, compiled by its first run
-pub(crate) type HeldOnce = std::sync::OnceLock<Program>;
-
-/// What `held` holds, else what `compile` makes, held once it compiles: a
-/// compile that fails is tried again by the next run
-pub(crate) fn held_or_compile<T>(
-    held: &std::sync::OnceLock<T>,
-    compile: impl FnOnce() -> Result<T>,
-) -> Result<&T> {
-    if let Some(held) = held.get() {
-        return Ok(held);
-    }
-    let compiled = compile()?;
-    Ok(held.get_or_init(|| compiled))
-}
-
-/// `expr`'s program in `held`, compiled as [`compile_once`] compiles it on
-/// the first read
-pub(crate) fn held_once<'h>(
-    held: &'h HeldOnce,
-    expr: &Expression,
-    blocks: bool,
-) -> Result<&'h Program> {
-    held_or_compile(held, || compile_once(expr, blocks))
-}
-
-/// [`compile_once`] with the functions of `registry`
-fn compile_once_in(
-    expr: &Expression,
-    registry: &FunctionRegistry,
-    blocks: bool,
-) -> Result<Program> {
-    #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::one_shot_compiled();
-    let empty: &[String] = &[];
-    let compile = CompileContext::new(empty, registry);
-    let compile = match blocks {
-        true => compile.with_prepared_subqueries(),
-        false => compile,
-    };
-    ExprCompiler::new(&compile)
-        .compile(expr)
-        .map_err(compile_error)
-}
 
 /// The value of `expr` over no row, with `ctx`'s parameters and transaction
 pub(crate) fn evaluate_once(expr: &Expression, ctx: Option<&ExecutionContext>) -> Result<Value> {
@@ -89,19 +34,16 @@ pub(crate) fn evaluate_once_in(
     ctx: Option<&ExecutionContext>,
     registry: &FunctionRegistry,
 ) -> Result<Value> {
-    // A literal or a parameter is the value its program would load
-    if let Some(value) = literal_value(expr) {
-        #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::one_shot_literal_read();
-        return Ok(value);
+    let (params, transaction_id) = run_of(ctx);
+    evaluate_with(expr, registry, params, transaction_id)
+}
+
+/// The parameters and transaction `ctx` gives a run
+fn run_of(ctx: Option<&ExecutionContext>) -> (&[Value], Option<u64>) {
+    match ctx {
+        Some(ctx) => (ctx.params(), ctx.transaction_id()),
+        None => (&[], None),
     }
-    let row = Row::new();
-    let exec = execute_context(&row, ctx, None);
-    if let Expression::Parameter(param) = expr {
-        let index = parameter_slot(param).map_err(compile_error)?;
-        return exec.param_ref(index as usize).cloned();
-    }
-    run(&compile_once_in(expr, registry, false)?, &exec)
 }
 
 /// What [`evaluate_once`] does after compiling, the program's subqueries
@@ -122,16 +64,8 @@ pub(crate) fn execute_context<'a>(
     ctx: Option<&'a ExecutionContext>,
     blocks: Option<&'a dyn SubqueryExecutor>,
 ) -> ExecuteContext<'a> {
-    let (params, transaction_id) = match ctx {
-        Some(ctx) => (ctx.params(), ctx.transaction_id()),
-        None => (&[][..], None),
-    };
+    let (params, transaction_id) = run_of(ctx);
     ExecuteContext::new(row).with_run(params, transaction_id, blocks)
-}
-
-/// A VM of its own, dropped with every value it read: a new VM allocates nothing
-fn run(program: &Program, exec: &ExecuteContext) -> Result<Value> {
-    ExprVM::new().execute(program, exec)
 }
 
 /// A column-free expression's value for pushdown, or None when it reads

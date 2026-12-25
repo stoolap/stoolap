@@ -22,6 +22,7 @@ use crate::common::deadline::Deadline;
 use crate::common::names::eq_names;
 use crate::common::{CompactArc, SmartString};
 use crate::core::{DataType, Result, Row, Schema, Value};
+use crate::expr::stored_default::validate_coercion;
 use crate::parser::ast::{DeleteStatement, Expression, UpdateStatement};
 use crate::planner::ScanChoice;
 use crate::storage::expression::{ComparisonExpr, Expression as StorageExpression};
@@ -441,7 +442,7 @@ impl Executor {
                 }
             };
             let coerced = value.coerce_to_type(column.column_type);
-            super::dml::validate_coercion(
+            validate_coercion(
                 &value,
                 &coerced,
                 &plan.schema.columns[column.column_idx].name,
@@ -519,7 +520,7 @@ impl Executor {
                             for (idx, program, column_type, vector_dims) in programs {
                                 let value = vm.execute(program, &exec_ctx)?;
                                 let coerced = value.coerce_to_type(*column_type);
-                                super::dml::validate_coercion(
+                                validate_coercion(
                                     &value,
                                     &coerced,
                                     &plan.schema.columns[*idx].name,

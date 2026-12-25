@@ -12,58 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Compiled Expression VM - Complete Replacement for AST Evaluator
-//
-// This module provides a high-performance expression evaluation system that
-// completely replaces the recursive AST evaluator with a compiled, stack-based VM.
-//
-// Design Goals:
-// 1. ZERO RECURSION - All expressions compile to linear instruction sequences
-// 2. MINIMAL ALLOCATION - Reuse stack, pre-allocate everything possible
-// 3. FAST DISPATCH - Direct enum match, no string comparisons
-// 4. COMPLETE COVERAGE - Handle ALL expression types including subqueries
-//
-// Architecture:
-//
-//   ┌─────────────┐     ┌──────────────┐     ┌─────────────┐
-//   │ Expression  │ ──► │ ExprCompiler │ ──► │   Program   │
-//   │    (AST)    │     │              │     │  (bytecode) │
-//   └─────────────┘     └──────────────┘     └─────────────┘
-//                                                   │
-//                                                   ▼
-//   ┌─────────────┐     ┌──────────────┐     ┌─────────────┐
-//   │   Result    │ ◄── │    ExprVM    │ ◄── │  Row Data   │
-//   │   (Value)   │     │              │     │             │
-//   └─────────────┘     └──────────────┘     └─────────────┘
+//! The expression layer's programs run with a statement's parameters and
+//! transaction, and the paths the layer's types had before it
 
-mod argument;
 mod bound_program;
-mod compiler;
 mod join_filter;
 mod once;
-mod ops;
-mod program;
 mod row_filter;
-mod vm;
 
-pub use argument::{ArgumentProgram, ArgumentRun, ExpressionBatch};
-pub(crate) use compiler::literal_value;
-pub(crate) use compiler::parameter_slot;
-pub(crate) use compiler::Reference;
-pub use compiler::{CompileContext, CompileError, ExprCompiler};
+pub use crate::expr::argument::{ArgumentProgram, ArgumentRun, ExpressionBatch};
+pub(crate) use crate::expr::compiler::literal_value;
+pub(crate) use crate::expr::compiler::parameter_slot;
+pub(crate) use crate::expr::compiler::Reference;
+pub use crate::expr::compiler::{CompileContext, CompileError, ExprCompiler};
+pub(crate) use crate::expr::once::{compile_once, held_once, held_or_compile, HeldOnce};
+pub(crate) use crate::expr::ops::more_than_one_row;
+pub use crate::expr::ops::{CompareOp, Op, QuantifiedMembers, RowComparison, RowMembers, RowTest};
+pub(crate) use crate::expr::program::known_params;
+pub use crate::expr::program::{Program, SharedProgram};
+pub(crate) use crate::expr::vm::{concat_values, run_params};
+pub use crate::expr::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
 pub(crate) use join_filter::pair_passes;
 pub use join_filter::JoinFilter;
 pub(crate) use once::{
-    compile_once, evaluate_once, evaluate_once_in, execute_context, execute_once, held_once,
-    held_or_compile, try_eval_constant_expr_with_context, HeldOnce,
+    evaluate_once, evaluate_once_in, execute_context, execute_once,
+    try_eval_constant_expr_with_context,
 };
-pub(crate) use ops::more_than_one_row;
-pub use ops::{CompareOp, Op, QuantifiedMembers, RowComparison, RowMembers, RowTest};
-pub(crate) use program::known_params;
-pub use program::{Program, SharedProgram};
 pub use row_filter::RowFilter;
-pub(crate) use vm::{concat_values, run_params};
-pub use vm::{ExecuteContext, ExprVM, SubqueryExecutor};
-
-#[cfg(test)]
-mod tests;
