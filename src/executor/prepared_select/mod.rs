@@ -154,7 +154,9 @@ use names::{
     projected_aliases, qualified_star_columns, qualified_star_in, side_scopes, star_columns,
     star_width, view_names, Chain, Check, KeyReads, Level, Reach, Reads, ScopeTable, StatementWalk,
 };
-pub(crate) use paths::{KeyReadBy, KeyReadPath, ScanPath};
+#[cfg(any(feature = "parallel", test, feature = "test-failpoints"))]
+pub(crate) use paths::ScanPath;
+pub(crate) use paths::{KeyReadBy, KeyReadPath};
 use projection::Output;
 pub(crate) use projection::PreparedProjection;
 use rewrite::{
