@@ -49,6 +49,16 @@ fn chrono_free_timestamp() -> String {
     )
 }
 
+/// Where git keeps `name` for this checkout, if it exists.
+fn git_path(name: &str) -> Option<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--git-path", name])
+        .output()
+        .ok()?;
+    let path = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (output.status.success() && std::path::Path::new(&path).exists()).then_some(path)
+}
+
 fn main() {
     // Embed git commit hash at compile time
     if std::env::var("STOOLAP_GIT_COMMIT").is_err()
@@ -81,8 +91,12 @@ fn main() {
         println!("cargo:rustc-cdylib-link-arg=-Wl,-compatibility_version,{compat}");
     }
 
-    // Only re-run if HEAD changes or env var is set
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/refs/heads/");
+    // Only re-run if HEAD changes or env var is set. In a worktree .git is a
+    // file, so git names the paths. A missing path would re-run every build.
+    // The HEAD log grows with each commit; without one, watch the branches.
+    let head_log = git_path("logs/HEAD").or_else(|| git_path("refs/heads"));
+    for path in git_path("HEAD").into_iter().chain(head_log) {
+        println!("cargo:rerun-if-changed={path}");
+    }
     println!("cargo:rerun-if-env-changed=STOOLAP_GIT_COMMIT");
 }
