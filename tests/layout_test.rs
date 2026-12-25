@@ -193,21 +193,6 @@ const UPWARD_READS: &[(&str, &str, usize)] = &[
         1,
     ),
     (
-        "storage/mvcc/table.rs",
-        "executor::prepared_select::ScanPath",
-        1,
-    ),
-    (
-        "storage/mvcc/table.rs",
-        "executor::prepared_select::ScanPath::IndexStreamed",
-        1,
-    ),
-    (
-        "storage/mvcc/table.rs",
-        "executor::prepared_select::ScanPath::IndexWalked",
-        1,
-    ),
-    (
         "storage/mvcc/version_store/aggregate.rs",
         "executor::expression::{ArgumentProgram, ArgumentRun, ExpressionBatch}",
         1,

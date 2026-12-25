@@ -408,7 +408,7 @@ enum WriteAccess<'a> {
 /// Notes the read the table's rows took: the keys or an index, or every row
 #[inline]
 fn read_by(index: bool) {
-    use crate::executor::prepared_select::ScanPath;
+    use crate::storage::scan_path::ScanPath;
     match index {
         true => ScanPath::Index.taken(),
         false => ScanPath::Seq.taken(),
@@ -2944,7 +2944,7 @@ impl MVCCTable {
                 if let Some(rows) =
                     self.walk_range_with_limit(&**index, filter, limit, offset, deadline)?
                 {
-                    crate::executor::prepared_select::ScanPath::IndexWalked.taken();
+                    crate::storage::scan_path::ScanPath::IndexWalked.taken();
                     return Ok(Some(rows));
                 }
             }
@@ -4822,7 +4822,7 @@ impl Table for MVCCTable {
             read_by(false);
             return self.scan_every(schema, column_indices, where_expr, deadline);
         };
-        crate::executor::prepared_select::ScanPath::IndexStreamed.taken();
+        crate::storage::scan_path::ScanPath::IndexStreamed.taken();
         let Some(ids) = self.version_store.hot_ids(row_ids) else {
             return Ok(Box::new(MVCCScanner::empty(column_indices.to_vec())));
         };
