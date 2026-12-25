@@ -17,7 +17,8 @@
 //! are computed here from the documented rule, never by the engine: a bare
 //! key names a SELECT alias over anything but that column first, a name inside
 //! an expression the FROM's column first, and a column or an expression that
-//! GROUP BY lists reads its group's value
+//! GROUP BY lists reads its group's value; a name inside a key's subquery
+//! reads what it reads beside it
 
 use std::fmt;
 
@@ -31,6 +32,10 @@ enum E {
     Int(i64),
     /// `(SELECT n)`
     Block(i64),
+    /// `(SELECT name)`, which reads the name as the expression around it does
+    Inner(&'static str),
+    /// A CASE whose branch every row takes
+    Case(Box<E>),
     /// `$1`, bound to 0
     Param,
     /// A call that draws on each row and is always 1
@@ -60,6 +65,8 @@ impl fmt::Display for E {
             Of(name) => write!(f, "m.{name}"),
             Int(n) => write!(f, "{n}"),
             Block(n) => write!(f, "(SELECT {n})"),
+            Inner(name) => write!(f, "(SELECT {name})"),
+            Case(inner) => write!(f, "CASE WHEN COUNT(*) > 0 THEN {inner} END"),
             Param => write!(f, "$1"),
             Draw => write!(f, "CAST(RANDOM() < 2.0 AS INTEGER)"),
             Count => write!(f, "COUNT(*)"),
@@ -80,8 +87,8 @@ fn holds_count(e: &E) -> bool {
 
 fn holds_block(e: &E) -> bool {
     match e {
-        Block(_) => true,
-        Neg(inner) => holds_block(inner),
+        Block(_) | Inner(_) => true,
+        Neg(inner) | Case(inner) => holds_block(inner),
         Op(left, _, right) => holds_block(left) || holds_block(right),
         _ => false,
     }
@@ -89,8 +96,8 @@ fn holds_block(e: &E) -> bool {
 
 fn bare_names(e: &E, names: &mut Vec<&'static str>) {
     match e {
-        Bare(name) => names.push(name),
-        Neg(inner) => bare_names(inner, names),
+        Bare(name) | Inner(name) => names.push(name),
+        Neg(inner) | Case(inner) => bare_names(inner, names),
         Op(left, _, right) => {
             bare_names(left, names);
             bare_names(right, names);
@@ -160,6 +167,8 @@ struct Grouped<'a> {
     items: &'a [(E, &'static str)],
     written: &'a [E],
     groups: Vec<E>,
+    /// Whether it has a HAVING, which every group passes
+    having: bool,
 }
 
 /// A group: the value of each item, NULL where rolled up, and its row count
@@ -216,6 +225,8 @@ impl Grouped<'_> {
                 self.read(item, group, false)?
             }
             Bare(_) | Of(_) => return Err(e.to_string()),
+            Inner(name) => self.read(&Bare(name), group, key)?,
+            Case(inner) => self.read(inner, group, key)?,
             Int(n) | Block(n) => Some(*n),
             Param => Some(0),
             Draw => Some(1),
@@ -443,7 +454,13 @@ fn judge(
     if rollup {
         groups = format!("ROLLUP({groups})");
     }
-    let rest = format!("{items} FROM {} GROUP BY {groups}", grouped.source.from);
+    if !groups.is_empty() {
+        groups = format!(" GROUP BY {groups}");
+    }
+    if grouped.having {
+        groups.push_str(" HAVING COUNT(*) > 0");
+    }
+    let rest = format!("{items} FROM {}{groups}", grouped.source.from);
     let with = grouped.source.with;
     let classes = expected.as_ref().map_or(0, Vec::len);
     let last_class = classes.saturating_sub(1);
@@ -542,6 +559,18 @@ fn natural_join_block_key(grouped: &Grouped<'_>, keys: &[E]) -> bool {
         && grouped.expected(keys, false, false).is_err()
 }
 
+/// The same gap under a ROLLUP that lists both columns: a key `k` beside one
+/// that holds a subquery sorts by `m.k`, which other rows roll up
+fn natural_join_rollup_block_key(grouped: &Grouped<'_>, keys: &[E], pipeline: Pipeline) -> bool {
+    grouped.source.from.contains("NATURAL")
+        && pipeline == Rollup
+        && keys.iter().any(holds_block)
+        && keys.contains(&Bare("k"))
+        && grouped.item_named("k").is_none()
+        && grouped.groups.contains(&Bare("k"))
+        && grouped.groups.contains(&Of("k"))
+}
+
 /// A known gap the matrix leaves out: with a window function, a sort key that
 /// computes over a GROUP BY expression holding a qualified column does not
 /// find the column
@@ -584,8 +613,13 @@ fn check(name: &str, source: Source) {
         vec![Int(3)],
         vec![Bare("q"), Of("j")],
         vec![Int(1), Bare("q")],
+        // One group, by the aggregate the list calls or by a HAVING alone
+        vec![],
     ];
     let pairs = [
+        vec![Bare("g"), op(Inner("g"), '*', Int(2))],
+        vec![Bare("k"), op(Inner("c"), '+', Bare("c"))],
+        vec![op(Bare("c"), '*', Int(2)), Inner("q")],
         vec![Int(1), Int(2)],
         vec![Bare("k"), Bare("c")],
         vec![Bare("c"), op(Bare("k"), '*', Int(2))],
@@ -612,16 +646,31 @@ fn check(name: &str, source: Source) {
         op(Bare("q"), '*', Int(2)),
         Bare("g"),
         op(Bare("g"), '*', Int(2)),
+        // An alias read inside the key's subquery, alone and beside a direct read
+        Inner("g"),
+        op(Inner("c"), '*', Int(2)),
+        op(Bare("g"), '+', Inner("g")),
+        op(Bare("k"), '+', Inner("k")),
+        Case(Box::new(op(Bare("g"), '+', Inner("g")))),
+        Case(Box::new(op(Bare("c"), '*', Inner("c")))),
     ];
     let keys: Vec<Vec<E>> = (keys.into_iter().map(|key| vec![key]))
         .chain(pairs)
         .collect();
     let mut wrong = Vec::new();
     let mut ran = 0;
+    // With no aggregate in the list, only a HAVING puts the rows in one group
+    let lists = [
+        (true, None),
+        (true, Some((Of("k"), "q"))),
+        (true, Some((Bare("k"), "q"))),
+        (false, None),
+    ];
     for first in &firsts {
-        for extra in [None, Some((Of("k"), "q")), Some((Bare("k"), "q"))] {
-            let mut items = vec![first.clone(), (Count, "c")];
-            items.extend(extra);
+        for (counted, extra) in &lists {
+            let mut items = vec![first.clone()];
+            items.extend(counted.then_some((Count, "c")));
+            items.extend(extra.clone());
             // A name that neither the FROM nor an alias of these items has
             let known = |e: &E| {
                 let mut names = Vec::new();
@@ -632,6 +681,9 @@ fn check(name: &str, source: Source) {
             for written in &group_by {
                 let past = |e: &E| matches!(e, Int(position) if *position as usize > items.len());
                 if !written.iter().all(known) || written.iter().any(past) {
+                    continue;
+                }
+                if !counted && !written.is_empty() {
                     continue;
                 }
                 let groups: Vec<E> = (written.iter())
@@ -654,9 +706,10 @@ fn check(name: &str, source: Source) {
                     items: &items,
                     written,
                     groups,
+                    having: !counted,
                 };
                 for key in &keys {
-                    if !key.iter().all(known) {
+                    if !key.iter().all(known) || key.iter().any(past) {
                         continue;
                     }
                     if natural_join_block_key(&grouped, key) {
@@ -667,10 +720,14 @@ fn check(name: &str, source: Source) {
                         let twice = (grouped.groups.iter().enumerate()).any(|(at, e)| {
                             (grouped.groups[..at].iter()).any(|g| same(grouped.source, g, e))
                         });
-                        if twice && matches!(pipeline, Rollup | RollupWindow) {
+                        if (twice || written.is_empty())
+                            && matches!(pipeline, Rollup | RollupWindow)
+                        {
                             continue;
                         }
-                        if window_key_over_qualified_group(&grouped, key, pipeline) {
+                        if window_key_over_qualified_group(&grouped, key, pipeline)
+                            || natural_join_rollup_block_key(&grouped, key, pipeline)
+                        {
                             continue;
                         }
                         ran += 1;

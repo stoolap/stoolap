@@ -2375,7 +2375,8 @@ impl StatementWalk<'_> {
             && stmt.distinct_on.is_empty()
             && !grouped_block(stmt)
             && exists_rewrites_items(stmt, exists_drops_order(stmt));
-        let walked = self.statement_in_scope(stmt, enclosing, inside, (check, unused, exists));
+        let read = (check, unused, exists, false);
+        let walked = self.statement_in_scope(stmt, enclosing, inside, read);
         self.ctes.truncate(mark);
         walked
     }
@@ -2423,14 +2424,15 @@ impl StatementWalk<'_> {
     }
 
     /// [`Self::statement`] with the CTEs it reads in scope, of an EXISTS
-    /// when `exists`
+    /// when `exists`; with `reports`, each of its aliases a subquery of its
+    /// DISTINCT ON keys reads goes to `on`
     #[allow(clippy::type_complexity)]
     fn statement_in_scope(
         &mut self,
         stmt: &SelectStatement,
         enclosing: &[&ScopeTable],
         inside: usize,
-        (check, unused_items, exists): (Check, bool, bool),
+        (check, unused_items, exists, reports): (Check, bool, bool, bool),
     ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
         let with = match &stmt.with {
             Some(with) => Some(self.with_clause(with, enclosing, inside, check)?),
@@ -2566,7 +2568,7 @@ impl StatementWalk<'_> {
             },
         };
         let walked = SelectStatement {
-            distinct_on: if unused_items && !stmt.distinct_on.is_empty() {
+            distinct_on: if reports && !stmt.distinct_on.is_empty() {
                 let key_level = Level {
                     distinct_key: true,
                     ..level.clone()
@@ -3925,7 +3927,9 @@ fn written_slot(slot: usize, expr: &Expression) -> Expression {
 /// name as `stmt` does: WHERE, GROUP BY, HAVING and DISTINCT ON hold what
 /// their names were bound to, a bound integer as no position, and an item
 /// that stays is listed under a name no query can write, unless a key's
-/// subquery reads its alias, which then no column of the FROM has
+/// subquery reads its alias, which then no column of the FROM has. A grouped
+/// block with such a key keeps its clauses and its list as written: it runs
+/// as the statement does, whose keys read what the row shows
 fn existence(
     executor: &Executor,
     stmt: SelectStatement,
@@ -3989,6 +3993,12 @@ fn existence(
             }
         })
         .collect::<Result<Vec<_>>>()?;
+    if grouped && !(nested_aliases.is_empty() && named.is_empty()) {
+        return Ok(SelectStatement {
+            order_by: Vec::new(),
+            ..stmt
+        });
+    }
     // A key over an item that draws reads the value its row drew once: the
     // list keeps the items the keys read, the others read a value of the row
     let read = distinct_items(&stmt, from_names, nested_aliases);
@@ -7750,7 +7760,8 @@ impl Builder<'_> {
         };
         // Its own CTEs stay in scope for the join's binding below
         let unused_items = rewrites_items && !grouped_block(sq);
-        let walked = walk.statement_in_scope(sq, outer, 0, (Check::All, unused_items, exists));
+        let read = (Check::All, unused_items, exists, rewrites_items);
+        let walked = walk.statement_in_scope(sq, outer, 0, read);
         let ctes = std::mem::take(&mut walk.ctes);
         let (statement, _, own) = walked?;
         let width = form.width().unwrap_or(0);

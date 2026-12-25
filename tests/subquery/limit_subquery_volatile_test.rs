@@ -668,6 +668,70 @@ fn an_exists_groups_by_what_its_group_by_named_whatever_items_it_keeps() {
 }
 
 #[test]
+fn a_grouped_exists_answers_as_its_block_where_a_key_reads_an_alias_in_a_subquery() {
+    let db = Database::open("memory://exists_nested_alias").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2)", ()).unwrap();
+    let mut wrong = Vec::new();
+    // Each key has one value over all the groups, whatever the item draws
+    for item in ["RANDOM() < 0.5", "id < 5", "RANDOM() < 2"] {
+        for key in [
+            "r = (SELECT r)",
+            "(SELECT r) IS NOT NULL",
+            "r IS NOT NULL, (SELECT r) IS NOT NULL",
+            "CASE WHEN COUNT(*) > 0 THEN r = (SELECT r) END",
+            "r = (SELECT x.b FROM (SELECT r AS b) AS x)",
+            "EXISTS (SELECT r)",
+            "r = r, EXISTS (SELECT 1 FROM t AS u WHERE u.id = 1 AND r = (SELECT r))",
+        ] {
+            for (list, group) in [
+                ("", "GROUP BY id"),
+                ("", "GROUP BY id HAVING COUNT(*) > 0"),
+                (", id AS g", "GROUP BY g HAVING g > 0"),
+                (", id AS g", "GROUP BY 2"),
+                (", COUNT(*) AS n", "GROUP BY id ORDER BY n"),
+                (", COUNT(*) AS n", ""),
+                ("", "HAVING COUNT(*) > 0"),
+            ] {
+                // The one group of every row holds no id
+                if item == "id < 5" && !group.contains("GROUP BY") {
+                    continue;
+                }
+                let block = format!("SELECT DISTINCT ON ({key}) {item} AS r{list} FROM t {group}");
+                for (offset, want) in [(0, true), (1, false)] {
+                    let plain = db
+                        .query(&format!("{block} OFFSET {offset}"), ())
+                        .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
+                        .map(|rows| !rows.is_empty());
+                    let written = format!("SELECT EXISTS ({block} OFFSET {offset})");
+                    let bound = format!("SELECT EXISTS ({block} OFFSET $1)");
+                    let prepared = db
+                        .prepare(&bound)
+                        .and_then(|statement| statement.query_one::<bool, _>((offset,)));
+                    for (sql, got) in [
+                        (block.clone(), plain),
+                        (written.clone(), db.query_one::<bool, _>(&written, ())),
+                        (bound.clone(), db.query_one::<bool, _>(&bound, (offset,))),
+                        (format!("prepared {bound}"), prepared),
+                    ] {
+                        if !matches!(got, Ok(got) if got == want) {
+                            wrong.push(format!("{sql}, {offset}\n  got {got:?}, want {want}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
 fn a_draw_shared_by_keys_that_may_skip_its_item_keeps_the_items_error_there() {
     let db = Database::open("memory://exists_draw_shared_skipped").unwrap();
     for sql in [
