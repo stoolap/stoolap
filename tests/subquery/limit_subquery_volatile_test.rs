@@ -732,6 +732,84 @@ fn a_grouped_exists_answers_as_its_block_where_a_key_reads_an_alias_in_a_subquer
 }
 
 #[test]
+fn a_grouped_exists_computes_an_unread_item_only_where_a_keys_subquery_reads_an_alias() {
+    let db = Database::open("memory://exists_unread_item").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, r INTEGER)",
+        "INSERT INTO c VALUES (1, 7), (2, 7)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    for (item, error) in [
+        (
+            "CAST('x' || id AS INTEGER)",
+            "cannot cast TEXT 'x1' to INTEGER",
+        ),
+        ("9223372036854775807 + id", "Integer overflow"),
+    ] {
+        for (key, from, computed) in [
+            ("r = (SELECT r)", "t GROUP BY id", true),
+            ("r, (SELECT r)", "t GROUP BY id", true),
+            ("r", "t GROUP BY id", false),
+            // The key's `r` is the FROM's column, not the alias
+            ("r + (SELECT r)", "c GROUP BY id, c.r", false),
+        ] {
+            let block = format!("SELECT DISTINCT ON ({key}) id AS r, {item} AS unread FROM {from}");
+            let plain = db
+                .query(&block, ())
+                .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
+                .map(|rows| rows.len())
+                .unwrap_err()
+                .to_string();
+            assert!(plain.contains(error), "{block}: {plain}");
+            let sql = format!("SELECT EXISTS ({block})");
+            match db.query_one::<bool, _>(&sql, ()) {
+                Err(got) if computed => assert_eq!(got.to_string(), plain, "{sql}"),
+                got => assert!(
+                    !computed && got.as_ref().is_ok_and(|b| *b),
+                    "{sql}: {got:?}"
+                ),
+            }
+        }
+    }
+    // Both groups hold 7 in the column, and the alias has a value for each
+    for (offset, want) in [(0, true), (1, false)] {
+        let sql = format!(
+            "SELECT EXISTS (SELECT DISTINCT ON (r + (SELECT r)) id AS r FROM c \
+             GROUP BY id, c.r OFFSET {offset})"
+        );
+        assert_eq!(db.query_one::<bool, _>(&sql, ()).unwrap(), want, "{sql}");
+    }
+}
+
+/// A known limit, stated in distinct-operations.md: keys that may skip an
+/// item share its RANDOM(), not its subquery or an application's function
+#[test]
+fn a_function_in_an_item_runs_again_for_each_exists_key_that_may_skip_it() {
+    let _guard = counter();
+    let db = Database::open("memory://exists_skipped_function").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t SELECT value FROM generate_series(1, 20)", ())
+        .unwrap();
+    // Two keys over 20 groups; a subquery that reads no column runs once for each key
+    for (item, want) in [
+        ("NEXT_COUNT()", 40),
+        ("(SELECT NEXT_COUNT() + id * 0)", 40),
+        ("(SELECT NEXT_COUNT())", 2),
+    ] {
+        let sql = format!(
+            "SELECT COUNT(*) WHERE EXISTS (SELECT DISTINCT ON (CASE WHEN COUNT(*) > 0 THEN r END, \
+             CASE WHEN COUNT(*) > 0 THEN r + 0 END) {item} AS r FROM t GROUP BY id OFFSET 20)"
+        );
+        let (rows, calls) = counted(&db, &sql, vec![]);
+        assert_eq!((rows.unwrap(), calls), (vec![Some(0)], want), "{sql}");
+    }
+}
+
+#[test]
 fn a_draw_shared_by_keys_that_may_skip_its_item_keeps_the_items_error_there() {
     let db = Database::open("memory://exists_draw_shared_skipped").unwrap();
     for sql in [

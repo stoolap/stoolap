@@ -797,3 +797,69 @@ fn over_a_natural_join() {
     source.merged = true;
     check("natural", source);
 }
+
+/// What the known gaps give today, so that a change to one is seen. The
+/// matrix leaves the first, the fourth and the last out by name
+#[test]
+fn the_known_gaps_give_what_they_gave() {
+    let db = Database::open("memory://grouped_sort_key_gaps").unwrap();
+    for sql in [
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, k INTEGER)",
+        "INSERT INTO s VALUES (1, 3), (2, 2), (3, 2), (4, 1), (5, 1), (6, 1)",
+        "CREATE TABLE m (id INTEGER PRIMARY KEY, k INTEGER)",
+        "INSERT INTO m VALUES (1, 1), (2, 2)",
+        "CREATE TABLE q (qid INTEGER PRIMARY KEY, k INTEGER)",
+        "INSERT INTO q VALUES (1, 1), (2, 2)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let by_count = vec![[Some(1); 2], [Some(2); 2], [Some(3); 2]];
+    let by_mk = [
+        [Some(1), Some(1)],
+        [Some(2), Some(1)],
+        [None, Some(1)],
+        [None, Some(1)],
+        [None, Some(2)],
+    ];
+    for (sql, want) in [
+        // The rule reads the group's value
+        (
+            "SELECT COUNT(*) AS c, ROW_NUMBER() OVER (ORDER BY COUNT(*)) AS n FROM s \
+             GROUP BY s.k + 0 ORDER BY (s.k + 0) * 2",
+            Err("Column 's.k' not found"),
+        ),
+        // The rule finds no `k` in the group: the window reads the count
+        (
+            "SELECT COUNT(*) AS k, ROW_NUMBER() OVER (ORDER BY k) AS n FROM s \
+             GROUP BY s.k + 0 ORDER BY n",
+            Ok(by_count.clone()),
+        ),
+        (
+            "SELECT COUNT(*) AS k, ROW_NUMBER() OVER (ORDER BY s.k) AS n FROM s \
+             GROUP BY s.k + 0 ORDER BY n",
+            Ok(by_count),
+        ),
+        // The rule finds no `k` in the group, as without the subquery
+        (
+            "SELECT m.k AS g, COUNT(*) AS c FROM m NATURAL JOIN q GROUP BY m.k \
+             ORDER BY k + (SELECT 0)",
+            Ok(vec![[Some(1), Some(1)], [Some(2), Some(1)]]),
+        ),
+        (
+            "SELECT m.k AS g, COUNT(*) AS c FROM m NATURAL JOIN q GROUP BY m.k ORDER BY k + 0",
+            Err("Column 'k' not found"),
+        ),
+        // The rule sorts by the merged `k`, which puts a NULL after the 1
+        (
+            "SELECT m.k AS g, COUNT(*) AS c FROM m NATURAL JOIN q GROUP BY ROLLUP(k, m.k) \
+             ORDER BY k, c + (SELECT 0)",
+            Ok(by_mk.to_vec()),
+        ),
+    ] {
+        match (run(&db, sql, vec![]), want) {
+            (Ok(got), Ok(want)) => assert_eq!(got, want, "{sql}"),
+            (Err(got), Err(want)) => assert!(got.contains(want), "{sql}: {got}"),
+            (got, want) => panic!("{sql}: got {got:?}, want {want:?}"),
+        }
+    }
+}
