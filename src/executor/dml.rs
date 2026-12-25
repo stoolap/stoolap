@@ -26,6 +26,7 @@ use crate::common::KeyMap;
 use crate::common::SmartString;
 use crate::core::integer::integer_neg;
 use crate::core::{DataType, Error, Result, Row, RowVec, Schema, Value, ROWID_SLOT};
+use crate::expr::subquery::has_subqueries;
 use crate::parser::ast::*;
 use crate::storage::expression::{ComparisonExpr, Expression as StorageExpr};
 use crate::storage::mvcc::version_store::LayoutToken;
@@ -359,7 +360,7 @@ impl InsertPrograms {
             for (at, expr) in value_row.iter().enumerate() {
                 if matches!(expr, Expression::Default(_) | Expression::Parameter(_))
                     || try_extract_literal(expr).is_some()
-                    || Executor::has_subqueries(expr)
+                    || has_subqueries(expr)
                 {
                     continue;
                 }
@@ -372,19 +373,18 @@ impl InsertPrograms {
                 values.push(((row, at), index));
             }
         }
-        let returning = (!stmt.returning.is_empty()
-            && !stmt.returning.iter().any(Executor::has_subqueries))
-        .then(|| {
-            let widened = returns_slot(&stmt.returning, schema);
-            let columns = super::prepared_select::read_names(schema, widened);
-            let rowid = schema.rowid_column();
-            let at = rowid.or(widened.then_some(schema.columns.len()));
-            returning_programs(
-                &stmt.returning,
-                &columns,
-                at.map(|at| (at, schema.table_name.as_str())),
-            )
-        });
+        let returning = (!stmt.returning.is_empty() && !stmt.returning.iter().any(has_subqueries))
+            .then(|| {
+                let widened = returns_slot(&stmt.returning, schema);
+                let columns = super::prepared_select::read_names(schema, widened);
+                let rowid = schema.rowid_column();
+                let at = rowid.or(widened.then_some(schema.columns.len()));
+                returning_programs(
+                    &stmt.returning,
+                    &columns,
+                    at.map(|at| (at, schema.table_name.as_str())),
+                )
+            });
         Self {
             default_values,
             default_programs,
@@ -827,13 +827,13 @@ impl Executor {
         let returning = || {
             stmt.returning
                 .iter()
-                .any(Self::has_subqueries)
+                .any(has_subqueries)
                 .then(|| super::prepared_select::returning_values(&stmt.returning))
                 .into_iter()
                 .flatten()
         };
-        (values().any(Self::has_subqueries)
-            || conflict().any(Self::has_subqueries)
+        (values().any(has_subqueries)
+            || conflict().any(has_subqueries)
             || returning().next().is_some())
             && (self.holds_prepared_dml(plan_cache, ctx)
                 || self
@@ -975,13 +975,13 @@ impl Executor {
                     .update_expressions
                     .iter()
                     .chain(stmt.update_where.as_deref())
-                    .any(Self::has_subqueries);
+                    .any(has_subqueries);
             let sites = conflict_reads.then(|| super::prepared_select::ConflictSites {
                 table: table_name,
                 schema: &target,
                 stmt,
             });
-            let returning = stmt.returning.iter().any(Self::has_subqueries).then(|| {
+            let returning = stmt.returning.iter().any(has_subqueries).then(|| {
                 super::prepared_select::ReturningSites {
                     table: table_name,
                     schema: &target,
@@ -2119,7 +2119,7 @@ impl Executor {
         let mut answers = ValueAnswers::new();
         if reads_prepared {
             let target = table.schema_arc();
-            let returning = stmt.returning.iter().any(Self::has_subqueries).then(|| {
+            let returning = stmt.returning.iter().any(has_subqueries).then(|| {
                 super::prepared_select::ReturningSites {
                     table: table_name,
                     schema: &target,
@@ -2457,12 +2457,9 @@ impl Executor {
         let ctx = if active_tx.is_none()
             && ctx.statement_view().is_none()
             && ctx.statement_snapshot().is_none()
-            && (stmt
-                .where_clause
-                .as_deref()
-                .is_some_and(Self::has_subqueries)
-                || stmt.updates.values().any(Self::has_subqueries)
-                || stmt.returning.iter().any(Self::has_subqueries))
+            && (stmt.where_clause.as_deref().is_some_and(has_subqueries)
+                || stmt.updates.values().any(has_subqueries)
+                || stmt.returning.iter().any(has_subqueries))
             && self
                 .dml_family(
                     stmt.where_clause.as_deref(),
@@ -2472,7 +2469,7 @@ impl Executor {
                         .chain(
                             stmt.returning
                                 .iter()
-                                .any(Self::has_subqueries)
+                                .any(has_subqueries)
                                 .then(|| super::prepared_select::returning_values(&stmt.returning))
                                 .into_iter()
                                 .flatten(),
@@ -3131,11 +3128,8 @@ impl Executor {
 
         // A statement of the prepared family runs through one runner, whose
         // subqueries read the tables as the statement found them
-        let where_has_subqueries = stmt
-            .where_clause
-            .as_deref()
-            .is_some_and(Self::has_subqueries);
-        let returning_has_subqueries = stmt.returning.iter().any(Self::has_subqueries);
+        let where_has_subqueries = stmt.where_clause.as_deref().is_some_and(has_subqueries);
+        let returning_has_subqueries = stmt.returning.iter().any(has_subqueries);
         let family = || {
             let returning_values = super::prepared_select::returning_values(&stmt.returning);
             self.dml_family(stmt.where_clause.as_deref(), returning_values)

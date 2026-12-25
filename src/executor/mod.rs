@@ -86,7 +86,6 @@ mod set_ops;
 mod show;
 mod subquery;
 pub mod utils;
-mod volatility;
 mod window;
 
 use crate::common::KeyMap;
@@ -96,6 +95,8 @@ use std::sync::Arc;
 
 use crate::common::CompactArc;
 use crate::core::{Error, ParamVec, Result, Value};
+use crate::expr::subquery::has_subqueries;
+use crate::expr::volatility;
 pub(crate) use crate::parser::expr_key;
 use query_cache::CachedText;
 
@@ -236,9 +237,8 @@ fn changes_session(statement: &Statement) -> bool {
 /// through one statement view; the write and its target keep the newest
 fn reads_through_a_view(statement: &Statement) -> bool {
     use crate::parser::ast::Expression;
-    let any = |exprs: &[Expression]| exprs.iter().any(Executor::has_subqueries);
-    let maybe =
-        |expr: &Option<Box<Expression>>| expr.as_deref().is_some_and(Executor::has_subqueries);
+    let any = |exprs: &[Expression]| exprs.iter().any(has_subqueries);
+    let maybe = |expr: &Option<Box<Expression>>| expr.as_deref().is_some_and(has_subqueries);
     match statement {
         Statement::Select(_) => true,
         // An INSERT takes its own view, and takes a new one when it runs
@@ -247,7 +247,7 @@ fn reads_through_a_view(statement: &Statement) -> bool {
         Statement::Update(stmt) => {
             stmt.with.is_some()
                 || maybe(&stmt.where_clause)
-                || stmt.updates.values().any(Executor::has_subqueries)
+                || stmt.updates.values().any(has_subqueries)
                 || any(&stmt.returning)
         }
         Statement::Delete(stmt) => {
@@ -361,14 +361,11 @@ fn cte_read_as_of(statement: &Statement) -> Option<crate::common::SmartString> {
 /// [`reads_through_a_view`] for an INSERT: a query source, or a subquery in
 /// its values, its conflict update or its RETURNING
 pub(crate) fn insert_reads_through_a_view(stmt: &crate::parser::ast::InsertStatement) -> bool {
-    let any = |exprs: &[crate::parser::ast::Expression]| exprs.iter().any(Executor::has_subqueries);
+    let any = |exprs: &[crate::parser::ast::Expression]| exprs.iter().any(has_subqueries);
     stmt.select.is_some()
         || stmt.values.iter().any(|row| any(row))
         || any(&stmt.update_expressions)
-        || stmt
-            .update_where
-            .as_deref()
-            .is_some_and(Executor::has_subqueries)
+        || stmt.update_where.as_deref().is_some_and(has_subqueries)
         || any(&stmt.returning)
 }
 

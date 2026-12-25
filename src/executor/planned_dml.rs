@@ -347,7 +347,7 @@ impl Executor {
             Expression::IntegerLiteral(lit) => Some(PkValueSource::Literal(lit.value)),
             // Truncating 5.5 to 5 would write row 5 where the WHERE matches none
             Expression::FloatLiteral(lit) => {
-                Self::lossless_float_key(lit.value).map(PkValueSource::Literal)
+                crate::core::value::lossless_float_key(lit.value).map(PkValueSource::Literal)
             }
             Expression::Parameter(param) => {
                 Some(PkValueSource::Parameter(param.index.checked_sub(1)?))
@@ -413,7 +413,7 @@ impl Executor {
             PkValueSource::Literal(key) => *key,
             PkValueSource::Parameter(at) => match params.get(*at)? {
                 Value::Integer(key) => *key,
-                Value::Float(key) => Self::lossless_float_key(*key)?,
+                Value::Float(key) => crate::core::value::lossless_float_key(*key)?,
                 _ => return None,
             },
         };

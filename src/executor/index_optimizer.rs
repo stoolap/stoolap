@@ -367,7 +367,7 @@ impl Executor {
     ) -> impl Iterator<Item = i64> + 'v {
         members.filter_map(|value| match value {
             Value::Integer(id) => Some(*id),
-            Value::Float(f) => Self::lossless_float_key(*f),
+            Value::Float(f) => crate::core::value::lossless_float_key(*f),
             _ => None,
         })
     }

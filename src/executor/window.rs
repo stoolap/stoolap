@@ -549,7 +549,7 @@ impl<'w> CallArgs<'w> {
             .flatten()
             .map(|arg| arg.expr)
             .chain(once)
-            .any(Executor::has_subqueries)
+            .any(has_subqueries)
     }
 
     /// LAG and LEAD's default for the current `row`, NULL without one
@@ -817,6 +817,7 @@ type OrderByKey = SmallVec<[OrderByItemKey; 2]>;
 /// Identity of a whole OVER clause: partition items then ORDER BY items
 type OverClauseKey = (SmallVec<[ExprKey; 2]>, OrderByKey);
 
+use crate::expr::subquery::has_subqueries;
 use crate::functions::registry::{global_registry, FunctionRegistry};
 use crate::functions::{Volatility, WindowFunction};
 use crate::parser::ast::*;
@@ -1476,7 +1477,7 @@ impl Executor {
         let fixed = windows.iter().all(|window| {
             let arguments = &window.function.arguments;
             super::aggregation::extra_args_literal(arguments)
-                && !arguments.iter().any(Executor::has_subqueries)
+                && !arguments.iter().any(has_subqueries)
         });
         if !fixed {
             return Ok(None);

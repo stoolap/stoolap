@@ -852,8 +852,8 @@ impl Executor {
             && stmt
                 .order_by
                 .iter()
-                .any(|ob| Self::has_subqueries(&ob.expression));
-        let distinct_on = stmt.distinct_on.iter().any(Self::has_subqueries);
+                .any(|ob| has_subqueries(&ob.expression));
+        let distinct_on = stmt.distinct_on.iter().any(has_subqueries);
         let source = source_values(stmt.table_expr.as_deref()).is_some();
         (classification.has_aggregation || classification.has_window_functions)
             && (classification.grouped_has_subqueries

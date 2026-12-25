@@ -454,7 +454,7 @@ impl<'a> ExprCompiler<'a> {
         let mut builder = ProgramBuilder::new();
         self.compile_expr(expr, &mut builder)?;
         // A subquery a folding step dropped is still one no plan runs
-        if !self.ctx.prepared_subqueries && crate::executor::Executor::has_subqueries(expr) {
+        if !self.ctx.prepared_subqueries && crate::expr::subquery::has_subqueries(expr) {
             return Err(outside_plan("subquery"));
         }
         builder.emit(Op::Return);

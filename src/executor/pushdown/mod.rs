@@ -44,6 +44,7 @@ mod rules;
 use crate::core::{Schema, Value};
 use crate::executor::context::ExecutionContext;
 use crate::executor::expression::SharedProgram;
+pub(crate) use crate::expr::constant::{coerce_constant, read_as_column};
 use crate::parser::ast::{self as ast};
 use crate::storage::expression::Expression as StorageExpr;
 
@@ -148,78 +149,6 @@ pub(crate) fn scan_compares(data_type: crate::core::DataType) -> bool {
         data_type,
         crate::core::DataType::Json | crate::core::DataType::Vector
     )
-}
-
-/// A value compared with a column of `column_type` as the scan reads it,
-/// for a program that compares it itself. A value the comparison does not
-/// read as the column's type stays as it is for the comparison's own rule.
-/// Out of line: inlined into the VM's op loop, it costs every op registers
-#[inline(never)]
-pub(crate) fn read_as_column(column_type: crate::core::DataType, value: Value) -> Value {
-    if !reads_as_column(column_type, &value) {
-        return value;
-    }
-    coerce_constant(Some(column_type), value).unwrap_or_else(Value::null_unknown)
-}
-
-/// Whether the comparison reads `value` as a value of `column_type`, so
-/// converting it keeps the answer: a NULL, a value of that type or of the
-/// same number domain, or a TEXT read as a number, BOOLEAN or TIMESTAMP
-fn reads_as_column(column_type: crate::core::DataType, value: &Value) -> bool {
-    use crate::core::DataType;
-    match value {
-        Value::Null(_) => true,
-        Value::Integer(_) | Value::Float(_) => column_type.is_numeric(),
-        Value::Text(text) => match column_type {
-            DataType::Integer | DataType::Float => {
-                crate::core::predicate::parse_sql_number(text).is_some()
-            }
-            DataType::Text | DataType::Boolean | DataType::Timestamp => true,
-            _ => false,
-        },
-        other => other.data_type() == column_type,
-    }
-}
-
-/// A constant as an equality against a column of `column_type` reads it,
-/// by the rules `PushdownContext::coerce_to_column_type` states
-pub(crate) fn coerce_constant(
-    column_type: Option<crate::core::DataType>,
-    value: Value,
-) -> Option<Value> {
-    use crate::core::DataType;
-    // A value of the column's own type reads as it is
-    if column_type.is_some_and(|t| !value.is_null() && value.data_type() == t) {
-        return Some(value);
-    }
-    if column_type.is_some_and(|t| !reads_as_column(t, &value)) {
-        return None;
-    }
-    let value = match (column_type, value) {
-        (Some(DataType::Integer | DataType::Float), Value::Text(text)) => {
-            crate::core::predicate::parse_sql_number(&text)?
-        }
-        (_, value) => value,
-    };
-    Some(match (column_type, &value) {
-        (Some(DataType::Integer), Value::Float(f)) => {
-            match crate::executor::Executor::lossless_float_key(*f) {
-                Some(i) => Value::Integer(i),
-                None => value,
-            }
-        }
-        // Same rule in the other direction: `i as f64` rounds above
-        // 2^53, so a large integer constant against a FLOAT column
-        // stays an Integer and compares exactly downstream.
-        (Some(DataType::Float), Value::Integer(i)) => {
-            match crate::core::value::lossless_f64_from_i64(*i) {
-                Some(f) => Value::Float(f),
-                None => value,
-            }
-        }
-        (Some(col_type), _) => value.into_coerce_to_type(col_type),
-        (None, _) => value,
-    })
 }
 
 /// Trait for pushdown rules

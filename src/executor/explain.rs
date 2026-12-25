@@ -19,6 +19,7 @@
 
 use crate::common::SmartString;
 use crate::core::{Result, Row, RowVec, Value};
+use crate::expr::subquery::has_subqueries;
 use crate::parser::ast::*;
 use crate::planner::join::{pair_method, PairMethod};
 use crate::planner::ScanChoice;
@@ -425,10 +426,7 @@ impl Executor {
         if on_subqueries
             || classification.output_has_subqueries
             || grouped_output
-            || select
-                .where_clause
-                .as_deref()
-                .is_some_and(Self::has_subqueries)
+            || select.where_clause.as_deref().is_some_and(has_subqueries)
         {
             let prepared = match (grouped, join) {
                 (Some(grouped), _) => grouped,

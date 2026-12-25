@@ -19,6 +19,7 @@ use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::names::eq_names;
 use crate::common::SmartString;
 use crate::core::{DataType, Error, Result, Row, RowVec, Schema, Value};
+use crate::expr::subquery::has_subqueries;
 use crate::functions::global_registry;
 use crate::parser::ast::{Expression, GroupByModifier, SelectStatement};
 use crate::storage::expression::Expression as StorageExpr;
@@ -180,10 +181,7 @@ impl Executor {
             .all(|agg| agg.name == "COUNT" && agg.column == "*");
         grouped_names
             && !classification.has_order_by
-            && stmt
-                .having
-                .as_deref()
-                .is_none_or(|h| !Self::has_subqueries(h))
+            && stmt.having.as_deref().is_none_or(|h| !has_subqueries(h))
             && aggregations.iter().all(|agg| match agg.name.as_str() {
                 "COUNT" => agg.column == "*",
                 "SUM" | "AVG" | "MIN" | "MAX" => agg.column != "*",
@@ -347,7 +345,7 @@ impl Executor {
                 }
                 let having = stmt.having.as_deref();
                 names.iter().all(|name| grouped(name))
-                    && having.is_none_or(|having| !Self::has_subqueries(having))
+                    && having.is_none_or(|having| !has_subqueries(having))
             }
         };
         let one_column = groups.len() == 1 && buckets.is_empty();

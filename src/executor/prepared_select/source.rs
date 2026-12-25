@@ -53,7 +53,7 @@ pub(super) fn source_values(table_expr: Option<&Expression>) -> Option<&[Vec<Exp
     values
         .iter()
         .flatten()
-        .any(Executor::has_subqueries)
+        .any(has_subqueries)
         .then_some(values)
 }
 

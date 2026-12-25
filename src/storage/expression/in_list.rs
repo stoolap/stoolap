@@ -180,9 +180,7 @@ impl InListExpr {
                         // Only include floats with an exact i64 equivalent:
                         // 2^63 is whole but saturates to i64::MAX under the
                         // cast, matching a value no i64 equals.
-                        Value::Float(f)
-                            if crate::executor::Executor::lossless_float_key(*f).is_some() =>
-                        {
+                        Value::Float(f) if crate::core::value::lossless_float_key(*f).is_some() => {
                             set.insert(*f as i64);
                         }
                         Value::Float(_) => {
