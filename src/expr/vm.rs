@@ -36,7 +36,7 @@ use crate::core::pattern::Pattern;
 use crate::core::predicate::{sql_compare, sql_distinct, sql_eq, sql_rows_distinct};
 use crate::core::value::{f64_eq, f64_ge, f64_gt, f64_le, f64_lt, f64_ne};
 use crate::core::{condition_truth, DataType, Error, Result, Row, Value, NULL_VALUE};
-use crate::executor::context::KeptMembers;
+use crate::expr::members::KeptMembers;
 use crate::functions::scalar::extreme_position;
 use std::cmp::Ordering;
 
@@ -244,7 +244,7 @@ pub(crate) fn concat_values<'v>(parts: impl Iterator<Item = &'v Value> + Clone) 
 pub(crate) fn read_param(value: &Value, read_as: Option<DataType>) -> Cow<'_, Value> {
     match read_as {
         Some(column_type) if reads_otherwise(value, column_type) => Cow::Owned(
-            crate::executor::pushdown::read_as_column(column_type, value.clone()),
+            crate::expr::constant::read_as_column(column_type, value.clone()),
         ),
         _ => Cow::Borrowed(value),
     }
@@ -1842,7 +1842,7 @@ impl ExprVM {
 
             Op::ReadAsColumn(column_type) => {
                 let v = stack.pop().into_owned();
-                stack.push(crate::executor::pushdown::read_as_column(*column_type, v));
+                stack.push(crate::expr::constant::read_as_column(*column_type, v));
             }
 
             // Read when the program is bound; unbound, the function reads it

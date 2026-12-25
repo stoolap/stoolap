@@ -38,16 +38,16 @@ use crate::core::interval::IntervalUnit;
 use crate::core::pattern::Pattern;
 use crate::core::predicate::PredicateSet;
 use crate::core::{DataType, Row, Value, ValueSet, ROWID_SLOT};
-use crate::executor::expr_key::ExprKey;
-use crate::executor::pushdown::read_as_column;
-use crate::executor::utils::{
-    derived_aggregate_column_name, extract_literal_value, split_qualified, string_literal_value,
-    string_to_datatype,
+use crate::expr::calls::derived_aggregate_column_name;
+use crate::expr::constant::{
+    extract_literal_value, read_as_column, string_literal_value, string_to_datatype,
 };
-use crate::executor::volatility::expression_volatility;
+use crate::expr::volatility::expression_volatility;
 use crate::functions::scalar::vector::read_as_vector;
 use crate::functions::{global_registry, FunctionRegistry, Volatility};
 use crate::parser::ast::*;
+use crate::parser::expr_key::ExprKey;
+use crate::parser::text::split_qualified;
 use smallvec::SmallVec;
 
 /// Compilation error
@@ -199,7 +199,7 @@ pub struct CompileContext<'a> {
 
 impl<'a> CompileContext<'a> {
     /// Create a new compilation context over `columns`, a qualified one
-    /// named by [`crate::executor::utils::qualified`]
+    /// named by [`crate::parser::text::qualified`]
     pub fn new(columns: &[String], functions: &'a FunctionRegistry) -> Self {
         let mut col_map = StringMap::new();
         let mut qualified_map: StringMap<StringMap<ColumnSource>> = StringMap::new();
@@ -1462,9 +1462,7 @@ impl<'a> ExprCompiler<'a> {
                     .read_as
                     .and_then(|r| r.get(&(item as *const Expression as usize)))
                 {
-                    Some(&column_type) => {
-                        crate::executor::pushdown::read_as_column(column_type, value)
-                    }
+                    Some(&column_type) => crate::expr::constant::read_as_column(column_type, value),
                     None => value,
                 },
             )
@@ -1824,7 +1822,7 @@ impl<'a> ExprCompiler<'a> {
         builder: &mut ProgramBuilder,
     ) -> Result<(), CompileError> {
         if let Some(error) =
-            crate::executor::utils::modifier_outside_aggregate(func, self.ctx.functions)
+            crate::expr::calls::modifier_outside_aggregate(func, self.ctx.functions)
         {
             return Err(CompileError::InvalidExpression(error));
         }
@@ -1840,7 +1838,7 @@ impl<'a> ExprCompiler<'a> {
             // A call of several arguments reads each one's flag as a bit,
             // the first the most significant
             "GROUPING" if func.arguments.len() > 1 => {
-                let calls = crate::executor::aggregation::grouping_flag_calls(func);
+                let calls = crate::expr::calls::grouping_flag_calls(func);
                 for (at, call) in calls.into_iter().enumerate() {
                     if at > 0 {
                         builder.emit(Op::LoadConst(Value::Integer(2)));

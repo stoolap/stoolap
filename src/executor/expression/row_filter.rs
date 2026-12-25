@@ -20,10 +20,10 @@ use std::cell::RefCell;
 use crate::common::CompactArc;
 use crate::core::{ParamVec, Result, Row};
 use crate::executor::context::ExecutionContext;
+use crate::expr::program::SharedProgram;
+use crate::expr::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
 
 use super::bound_program::BoundProgram;
-use super::program::SharedProgram;
-use super::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
 
 thread_local! {
     /// The VM row filters run in on this thread

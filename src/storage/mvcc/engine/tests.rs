@@ -111,6 +111,11 @@ fn an_add_column_record_gives_the_default_it_carries_or_reads_its_expression() {
             None,
             "2024-01-01 12:00:00",
         ),
+        (
+            "CAST('2024-01-01' || ' 12:00:00' AS TIMESTAMP)",
+            None,
+            "2024-01-01 12:00:00",
+        ),
         ("NOW()", Some(&at_alter), "2020-02-02 02:02:02.123456789"),
     ];
     for (expr, carried, want) in cases {
@@ -134,6 +139,43 @@ fn an_add_column_record_gives_the_default_it_carries_or_reads_its_expression() {
         );
         engine.close_engine().unwrap();
     }
+}
+
+#[test]
+fn a_table_the_engine_makes_has_its_default_text_computed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db").display().to_string();
+    let schema = |name: &str, default: &str| {
+        let mut schema = SchemaBuilder::new(name)
+            .column("id", DataType::Integer, false, true)
+            .column("s", DataType::Text, true, false)
+            .build();
+        schema.columns[1].default_expr = Some(default.to_string());
+        schema
+    };
+    let engine = MVCCEngine::new(Config::with_path(&path));
+    engine.open_engine().unwrap();
+    engine.create_table(schema("t", "UPPER('a')")).unwrap();
+
+    // The text fits a schema, the value a reopen computes from it does not
+    let too_long = || schema("u", "REPEAT('a', 65536)");
+    let mut txn = engine.begin_transaction().unwrap();
+    let refused = [
+        engine.create_table(too_long()).err(),
+        txn.create_table("u", too_long()).err(),
+    ];
+    txn.rollback().unwrap();
+    for error in refused {
+        let error = error.expect("a value past the limit").to_string();
+        assert!(error.contains("the DEFAULT value of column s"), "{error}");
+    }
+    engine.close_engine().unwrap();
+
+    let reopened = MVCCEngine::new(Config::with_path(&path));
+    reopened.open_engine().unwrap();
+    let schema = reopened.get_table_schema("t").unwrap();
+    assert_eq!(schema.columns[1].default_value, Some(Value::text("A")));
+    reopened.close_engine().unwrap();
 }
 
 #[test]

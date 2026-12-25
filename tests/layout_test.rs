@@ -166,43 +166,11 @@ const ROOT_MACROS: &[&str] = &["validate_arg_count"];
 /// The reads of a higher layer still to be moved, as a file, the path it
 /// reads, each name of a group included, and how many times. A line leaves
 /// with its read; none is added
-const UPWARD_READS: &[(&str, &str, usize)] = &[
-    ("core/schema.rs", "executor::expr_key::ExprKey", 1),
-    ("core/schema.rs", "executor::expression::CompileContext", 1),
-    ("core/schema.rs", "executor::utils::visit_column_refs", 1),
-    ("core/schema.rs", "parser::ast::Expression", 2),
-    ("core/schema.rs", "parser::parse_stored_expression", 1),
-    (
-        "optimizer/simplify.rs",
-        "executor::expression::literal_value",
-        1,
-    ),
-    (
-        "optimizer/simplify.rs",
-        "executor::utils::{expressions_equivalent, infix_to_operator}",
-        1,
-    ),
-    (
-        "storage/expression/computed.rs",
-        "executor::expression::{ArgumentProgram, ArgumentRun}",
-        1,
-    ),
-    (
-        "storage/mvcc/engine/schema_record.rs",
-        "executor::Executor::default_of_stored_text",
-        1,
-    ),
-    (
-        "storage/mvcc/version_store/aggregate.rs",
-        "executor::expression::{ArgumentProgram, ArgumentRun, ExpressionBatch}",
-        1,
-    ),
-    (
-        "storage/volume/table/mod.rs",
-        "executor::expression::{ArgumentProgram, ArgumentRun, ExpressionBatch}",
-        1,
-    ),
-];
+const UPWARD_READS: &[(&str, &str, usize)] = &[(
+    "optimizer/simplify.rs",
+    "executor::utils::{expressions_equivalent, infix_to_operator}",
+    1,
+)];
 
 fn layer(module: &str) -> Option<usize> {
     LAYERS.iter().position(|layer| layer.contains(&module))

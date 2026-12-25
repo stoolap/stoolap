@@ -38,6 +38,7 @@ use smallvec::SmallVec;
 use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::{I64Map, I64Set};
 use crate::core::{Error, ForeignKeyAction, ForeignKeyConstraint, Result, Row, Schema, Value};
+use crate::expr::stored_default::validate_coercion;
 use crate::storage::expression::{Expression as StorageExpression, InListExpr, OrExpr};
 use crate::storage::mvcc::engine::MVCCEngine;
 use crate::storage::mvcc::version_store::LayoutToken;
@@ -1477,7 +1478,7 @@ fn run_update_action(
         } else {
             // A value the column cannot store is refused only if it is the one kept
             new_value.try_coerce_to_type(col_type).and_then(|new_val| {
-                super::dml::validate_coercion(
+                validate_coercion(
                     new_value,
                     &new_val,
                     col_name,

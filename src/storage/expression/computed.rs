@@ -23,7 +23,7 @@ use super::{find_column_index, resolve_alias, Expression};
 use crate::common::{KeyMap, SmartString};
 use crate::core::condition::condition_truth;
 use crate::core::{Error, Result, Row, Schema, Value};
-use crate::executor::expression::{ArgumentProgram, ArgumentRun};
+use crate::expr::argument::{ArgumentProgram, ArgumentRun};
 
 thread_local! {
     /// The VM and row a thread runs computed conditions with

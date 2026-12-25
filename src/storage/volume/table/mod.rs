@@ -69,7 +69,7 @@ use crate::core::value::compare_floats;
 use crate::core::{
     DataType, IndexType, Result, Row, RowVec, Schema, SumAccumulator, Value, ValueMap, ValueSet,
 };
-use crate::executor::expression::{ArgumentProgram, ArgumentRun, ExpressionBatch};
+use crate::expr::argument::{ArgumentProgram, ArgumentRun, ExpressionBatch};
 use crate::functions::aggregate::{CompiledAggregate, GroupedAggregates};
 use crate::storage::expression::{passes, ComputedConditionExpr, Expression};
 use crate::storage::index::id_list::GroupIds;

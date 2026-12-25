@@ -19,10 +19,10 @@ use std::cell::RefCell;
 
 use crate::core::{Result, Row};
 use crate::executor::context::ExecutionContext;
+use crate::expr::program::SharedProgram;
+use crate::expr::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
 
 use super::bound_program::BoundProgram;
-use super::program::SharedProgram;
-use super::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
 
 /// A filter for join condition evaluation between two rows.
 #[derive(Clone)]
