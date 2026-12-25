@@ -25,8 +25,10 @@ use super::columns::{
     bare_name, by_qualifier, eq_folded_qualified, extract_base_column_name, extract_column_name,
     extract_column_name_with_qualifier, find_column_index,
 };
-use super::syntax::{combine_predicates_with_and, dummy_token};
-use super::{eq_folded, eq_names, qualified, split_qualified, visit_column_refs_outside};
+use super::syntax::combine_predicates_with_and;
+use super::{
+    dummy_token, eq_folded, eq_names, qualified, split_qualified, visit_column_refs_outside,
+};
 
 /// Whether a table that keeps rows outside its index answers an equality
 /// probe of `column` key by key: a B-tree on it, or a hash on a TEXT column

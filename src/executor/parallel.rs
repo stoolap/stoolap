@@ -45,6 +45,7 @@ use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::{CompactArc, CompactVec};
 use crate::core::value::{compare_floats, NULL_VALUE};
 use crate::core::{Result, Row, RowVec, Value};
+pub use crate::planner::DistanceMetric;
 
 #[cfg(feature = "parallel")]
 use super::expression::RowFilter;
@@ -1204,14 +1205,6 @@ fn combine_build_with_nulls(
         }
     }
     combined
-}
-
-/// Distance metric for vector search
-#[derive(Debug, Clone, Copy)]
-pub enum DistanceMetric {
-    L2,
-    Cosine,
-    InnerProduct,
 }
 
 /// Parallel brute-force k-NN vector search

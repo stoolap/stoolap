@@ -21,14 +21,11 @@ use crate::common::names::eq_names;
 use crate::common::{CompactArc, SmartString};
 use crate::core::pattern::Pattern;
 use crate::core::{Operator, Schema};
-use crate::executor::expression::SharedProgram;
-use crate::executor::grouped_aggregate::GroupedSource;
-use crate::executor::planned_aggregate::GlobalSource;
-use crate::executor::prepared_select::PreparedComparison;
-use crate::executor::projection::Projection;
-use crate::executor::query_classification::QueryClassification;
-use crate::executor::utils::{extract_literal_value, flip_operator, infix_to_operator};
+use crate::expr::constant::extract_literal_value;
+use crate::expr::program::SharedProgram;
+use crate::expr::projection::Projection;
 use crate::parser::ast::{Expression, InfixOperator, SelectStatement};
+use crate::parser::comparison::{flip_operator, infix_to_operator};
 use crate::storage::mvcc::index_plan::{self, IndexPlan, IndexTerm, Term};
 use crate::storage::mvcc::version_store::LayoutToken;
 use crate::storage::mvcc::VersionStore;
@@ -36,7 +33,12 @@ use crate::storage::traits::{ScanAccess, Table};
 use smallvec::SmallVec;
 
 pub(crate) mod block;
+mod classification;
+pub(crate) mod comparison;
 pub(crate) mod join;
+
+pub(crate) use classification::QueryClassification;
+use comparison::PreparedComparison;
 
 /// What the planner decided for one statement: its steps, outermost first,
 /// over its read of the table. EXPLAIN prints it and nothing else
@@ -73,6 +75,37 @@ pub enum Step {
 
 /// The keys an aggregate groups by, each named
 pub type GroupColumns = [(SmartString, crate::storage::mvcc::version_store::GroupBy)];
+
+/// Where a statement that aggregates one table without grouping reads its
+/// one row from
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalSource {
+    /// Every call from what the table keeps of its rows: the row count, an
+    /// index's distinct count, a column's sum and bounds
+    Stats,
+    /// The one MIN or MAX of a column with an ordered index, from its first
+    /// or last key; a run the index cannot answer takes the stats
+    IndexBound,
+    /// Every call computed by the table over the rows its WHERE passes
+    StorageFiltered,
+    /// The rows read and fed to the calls
+    Scan,
+}
+
+/// Where a statement that groups one table by its columns reads its
+/// groups from
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupedSource {
+    /// Every group computed by the table over its rows; a run the table
+    /// declines walks the column's index when it may
+    Storage,
+    /// The groups in the order of the column's index, each read by its row
+    /// ids, stopping once the LIMIT's groups passed HAVING; a table whose
+    /// index keeps no order, or cannot answer for the run, declines it
+    SortedStream,
+    /// The rows read and grouped by their key
+    Hash,
+}
 
 /// How a plan reads its table; a scan without a choice is the table's to
 /// choose, as for a statement whose WHERE asks a block
@@ -138,13 +171,21 @@ pub enum Read {
     },
 }
 
+/// Distance metric for vector search
+#[derive(Debug, Clone, Copy)]
+pub enum DistanceMetric {
+    L2,
+    Cosine,
+    InnerProduct,
+}
+
 /// How the rows an ORDER BY of a vector distance under a LIMIT keeps are
 /// read nearest first, with no sort of every row
 #[derive(Debug, Clone)]
 pub struct NearestRead {
     /// The vector column, as the schema spells it
     pub column: SmartString,
-    pub metric: crate::executor::parallel::DistanceMetric,
+    pub metric: DistanceMetric,
     /// The column's HNSW index of the metric answers, its rows asked the
     /// WHERE; else every row the WHERE passes, the nearest kept
     pub hnsw: bool,
@@ -687,7 +728,6 @@ pub fn nearest_read(
     schema: &Schema,
     call: &crate::parser::ast::FunctionCall,
 ) -> Option<NearestRead> {
-    use crate::executor::parallel::DistanceMetric;
     let [column, query] = call.arguments.as_slice() else {
         return None;
     };
@@ -725,8 +765,7 @@ pub fn nearest_read(
 }
 
 /// `metric` as an HNSW index reports the one it was built for
-fn hnsw_metric(metric: crate::executor::parallel::DistanceMetric) -> u8 {
-    use crate::executor::parallel::DistanceMetric;
+fn hnsw_metric(metric: DistanceMetric) -> u8 {
     match metric {
         DistanceMetric::L2 => 0,
         DistanceMetric::Cosine => 1,
@@ -747,9 +786,9 @@ impl NearestRead {
             false => "NearestScan",
         };
         let metric = match self.metric {
-            crate::executor::parallel::DistanceMetric::L2 => "L2",
-            crate::executor::parallel::DistanceMetric::Cosine => "Cosine",
-            crate::executor::parallel::DistanceMetric::InnerProduct => "InnerProduct",
+            DistanceMetric::L2 => "L2",
+            DistanceMetric::Cosine => "Cosine",
+            DistanceMetric::InnerProduct => "InnerProduct",
         };
         match pushed {
             Some(pushed) => format!("{name} {table} {} {metric} {pushed}", self.column),

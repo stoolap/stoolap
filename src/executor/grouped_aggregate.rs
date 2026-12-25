@@ -22,6 +22,7 @@ use crate::core::{DataType, Error, Result, Row, RowVec, Schema, Value};
 use crate::expr::subquery::has_subqueries;
 use crate::functions::global_registry;
 use crate::parser::ast::{Expression, GroupByModifier, SelectStatement};
+pub(crate) use crate::planner::GroupedSource;
 use crate::storage::expression::Expression as StorageExpr;
 use crate::storage::index::id_list::GroupIds;
 use crate::storage::mvcc::version_store::GroupBy;
@@ -44,21 +45,6 @@ use super::query_classification::QueryClassification;
 use super::row_count::rows_needed;
 use super::volatility::statement_draws_per_call;
 use super::Executor;
-
-/// Where a statement that groups one table by its columns reads its
-/// groups from
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupedSource {
-    /// Every group computed by the table over its rows; a run the table
-    /// declines walks the column's index when it may
-    Storage,
-    /// The groups in the order of the column's index, each read by its row
-    /// ids, stopping once the LIMIT's groups passed HAVING; a table whose
-    /// index keeps no order, or cannot answer for the run, declines it
-    SortedStream,
-    /// The rows read and grouped by their key
-    Hash,
-}
 
 /// The names `expr` reads outside aggregate calls and outside the bucket
 /// keys `bucket` knows, into `names`

@@ -152,7 +152,8 @@ const LAYERS: &[&[&str]] = &[
     &["expr"],
     &["storage"],
     &["optimizer"],
-    &["executor", "planner"],
+    &["planner"],
+    &["executor"],
     &["api"],
     &["ffi", "wasm"],
 ];

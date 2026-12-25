@@ -19,8 +19,9 @@
 use crate::common::CompactArc;
 use crate::core::{Result, Row, Value, NULL_VALUE};
 
-use super::expression::SharedProgram;
-use super::expression::{concat_values, ExecuteContext, ExprVM, Op, Program};
+use super::ops::Op;
+use super::program::{Program, SharedProgram};
+use super::vm::{concat_values, ExecuteContext, ExprVM};
 
 /// One output item, as its compiled program reads
 #[derive(Debug, Clone)]

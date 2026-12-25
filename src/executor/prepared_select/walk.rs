@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+pub(super) use crate::planner::comparison::bound_column;
 
 /// Each column of the projected row `expr` reads past the statement's first
 /// `from` columns, by its position on that row
@@ -97,14 +98,6 @@ pub(super) fn spelled_columns(expr: &Expression, scope: &ScopeTable) -> Result<E
             Ok(Expression::Identifier(id))
         }
         _ => rebuild(expr, &mut |child| spelled_columns(child, scope)),
-    }
-}
-
-/// The column of its scope's row a name the builder bound reads
-pub(super) fn bound_column(expr: &Expression) -> Option<usize> {
-    match expr {
-        Expression::Column(c) => Some(c.index as usize),
-        _ => None,
     }
 }
 

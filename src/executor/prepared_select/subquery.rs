@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+pub(crate) use crate::planner::comparison::{PreparedComparison, PreparedValue};
 
 /// The subquery blocks of one statement and the slots they read, which a
 /// `PreparedRunner` runs for the statement's rows
@@ -804,111 +805,5 @@ impl KeyedPlan {
     /// Whether the WHERE asks more than the keys
     pub(super) fn asks_more(&self) -> bool {
         !self.pushdown.is_empty() || !self.pushed_whole
-    }
-}
-
-/// `column operator value` with the column resolved at preparation; only
-/// the value is bound per call
-#[derive(Debug, Clone)]
-pub struct PreparedComparison {
-    pub(super) column: SmartString,
-    pub(super) index: usize,
-    data_type: DataType,
-    pub(super) operator: Operator,
-    value: PreparedValue,
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum PreparedValue {
-    Const(Value),
-    /// A parameter or a slot, zero-based
-    Slot(usize),
-}
-
-impl PreparedComparison {
-    /// The conjunct as `own column operator value`, when it is one
-    pub(super) fn from_conjunct(conjunct: &Expression, schema: &Schema) -> Option<Self> {
-        let Expression::Infix(infix) = conjunct else {
-            return None;
-        };
-        let operator = infix_to_operator(infix.op_type)?;
-        for (column, value, operator) in [
-            (&infix.left, &infix.right, operator),
-            (&infix.right, &infix.left, flip_operator(operator)),
-        ] {
-            let Some(column) = bound_column(column) else {
-                continue;
-            };
-            let value = match value.as_ref() {
-                Expression::Parameter(p) if p.index > 0 => PreparedValue::Slot(p.index - 1),
-                other => PreparedValue::Const(extract_literal_value(other)?),
-            };
-            let read = schema.columns.get(column)?;
-            if !scan_compares(read.data_type) {
-                return None;
-            }
-            return Some(Self {
-                column: SmartString::new(&read.name),
-                index: column,
-                data_type: read.data_type,
-                operator,
-                value,
-            });
-        }
-        None
-    }
-
-    /// Whether it is `column = value` on the column at `index`
-    pub(crate) fn equates(&self, index: usize) -> bool {
-        self.index == index && self.operator == Operator::Eq
-    }
-
-    /// The position of the column compared
-    pub(crate) fn column(&self) -> usize {
-        self.index
-    }
-
-    /// The integer this call compares against, by [`Self::value`]'s rule;
-    /// an integer is read as it is
-    pub(crate) fn integer(&self, params: &[Value]) -> Option<i64> {
-        let value = match &self.value {
-            PreparedValue::Const(value) => value,
-            PreparedValue::Slot(slot) => params.get(*slot)?,
-        };
-        match value {
-            Value::Integer(key) => Some(*key),
-            _ => match self.value(params)? {
-                Value::Integer(key) => Some(key),
-                _ => None,
-            },
-        }
-    }
-
-    /// The comparison as EXPLAIN shows it
-    pub(crate) fn describe(&self) -> String {
-        match &self.value {
-            PreparedValue::Const(value) => {
-                format!("{} = {}", self.column, value_to_expression(value))
-            }
-            PreparedValue::Slot(slot) => format!("{} = ${}", self.column, slot + 1),
-        }
-    }
-
-    /// The value this call compares against, as the scan reads it, or
-    /// None when the scan cannot read it by the comparison's own rule
-    pub(crate) fn value(&self, params: &[Value]) -> Option<Value> {
-        let value = match &self.value {
-            PreparedValue::Const(value) => value.clone(),
-            PreparedValue::Slot(slot) => params.get(*slot)?.clone(),
-        };
-        coerce_constant(Some(self.data_type), value)
-    }
-
-    /// Whether the value compared with is NULL, which equals no row
-    pub(crate) fn compares_null(&self, params: &[Value]) -> bool {
-        match &self.value {
-            PreparedValue::Const(value) => value.is_null(),
-            PreparedValue::Slot(slot) => params.get(*slot).is_some_and(Value::is_null),
-        }
     }
 }

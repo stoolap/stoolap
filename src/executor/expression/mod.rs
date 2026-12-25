@@ -30,7 +30,7 @@ pub(crate) use crate::expr::ops::more_than_one_row;
 pub use crate::expr::ops::{CompareOp, Op, QuantifiedMembers, RowComparison, RowMembers, RowTest};
 pub(crate) use crate::expr::program::known_params;
 pub use crate::expr::program::{Program, SharedProgram};
-pub(crate) use crate::expr::vm::{concat_values, run_params};
+pub(crate) use crate::expr::vm::run_params;
 pub use crate::expr::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
 pub(crate) use join_filter::pair_passes;
 pub use join_filter::JoinFilter;

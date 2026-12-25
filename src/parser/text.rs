@@ -16,6 +16,7 @@
 //! a qualified name
 
 use super::ast::{Expression, InfixOperator};
+use super::token::{Position, Token, TokenType};
 
 /// `function_call_to_string` before `name_text`, as `written_text` nests it
 pub(crate) fn written_call(func: &crate::parser::ast::FunctionCall) -> String {
@@ -196,4 +197,10 @@ pub fn qualified(qualifier: &str, name: &str) -> String {
 #[inline]
 pub fn split_qualified(column: &str) -> Option<(&str, &str)> {
     column.split_once(QUALIFIER_SEP)
+}
+
+/// Helper to create a dummy token for internal AST construction.
+#[inline]
+pub fn dummy_token(literal: &str, token_type: TokenType) -> Token {
+    Token::new(token_type, literal, Position::default())
 }

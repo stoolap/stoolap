@@ -86,12 +86,11 @@ use super::result::{
 };
 use super::utils::{
     bare_name, build_column_index_map, combine_predicates_with_and, expr_names_rowid,
-    expression_contains_aggregate, extract_literal_value, flip_operator,
-    for_each_qualified_star_column, get_table_alias_from_expr, infix_to_operator,
-    is_aggregate_function, item_name, named_as_written, names_rowid, needed_columns,
-    order_by_names_an_alias, qualified, qualified_reference, rowids_respelled, split_qualified,
-    strip_table_qualifier, value_to_expression, visit_column_refs, visit_column_refs_outside,
-    where_without_aggregates, QUALIFIER_SEP,
+    expression_contains_aggregate, extract_literal_value, for_each_qualified_star_column,
+    get_table_alias_from_expr, is_aggregate_function, item_name, named_as_written, names_rowid,
+    needed_columns, order_by_names_an_alias, qualified, qualified_reference, rowids_respelled,
+    split_qualified, strip_table_qualifier, value_to_expression, visit_column_refs,
+    visit_column_refs_outside, where_without_aggregates, QUALIFIER_SEP,
 };
 use super::volatility::{
     expression_draws_per_call, expression_volatility, statement_constant, statement_draws_per_call,

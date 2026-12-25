@@ -16,7 +16,12 @@
 //! as the column it is compared with reads it
 
 use crate::core::{DataType, Value};
-use crate::parser::ast::{Expression, StringLiteral};
+use crate::parser::ast::{
+    BooleanLiteral, CastExpression, Expression, FloatLiteral, IntegerLiteral, NullLiteral,
+    StringLiteral,
+};
+use crate::parser::text::dummy_token;
+use crate::parser::token::TokenType;
 
 /// Extract a literal value from an expression.
 /// Converts AST literal expressions to runtime Values.
@@ -137,4 +142,65 @@ pub(crate) fn coerce_constant(
         (Some(col_type), _) => value.into_coerce_to_type(col_type),
         (None, _) => value,
     })
+}
+
+/// Whether the scan compares values of `data_type` by the predicate rule;
+/// a JSON or VECTOR comparison is left to the program
+pub(crate) fn scan_compares(data_type: crate::core::DataType) -> bool {
+    !matches!(
+        data_type,
+        crate::core::DataType::Json | crate::core::DataType::Vector
+    )
+}
+
+/// Convert a Value to an Expression for use in subquery result replacement
+/// and other internal AST manipulation.
+pub fn value_to_expression(v: &Value) -> Expression {
+    match v {
+        Value::Integer(i) => Expression::IntegerLiteral(IntegerLiteral {
+            token: dummy_token(&i.to_string(), TokenType::Integer),
+            value: *i,
+        }),
+        Value::Float(f) => Expression::FloatLiteral(FloatLiteral {
+            token: dummy_token(&f.to_string(), TokenType::Float),
+            value: *f,
+        }),
+        Value::Text(s) => Expression::StringLiteral(StringLiteral {
+            token: dummy_token(&format!("'{}'", s), TokenType::String),
+            value: s.as_str().into(),
+            type_hint: None,
+        }),
+        Value::Boolean(b) => Expression::BooleanLiteral(BooleanLiteral {
+            token: dummy_token(if *b { "TRUE" } else { "FALSE" }, TokenType::Keyword),
+            value: *b,
+        }),
+        Value::Null(_) => Expression::NullLiteral(NullLiteral {
+            token: dummy_token("NULL", TokenType::Keyword),
+        }),
+        // A timestamp keeps its type through the literal's hint, the way
+        // TIMESTAMP '...' does when written
+        Value::Timestamp(_) => Expression::StringLiteral(StringLiteral {
+            token: dummy_token(&format!("TIMESTAMP '{}'", v), TokenType::String),
+            value: v.to_string().into(),
+            type_hint: Some("TIMESTAMP".into()),
+        }),
+        // JSON and a vector keep theirs through an explicit CAST; a hint
+        // alone would read as the loose one the parser puts on any text
+        // shaped like an object
+        Value::Extension(_) => {
+            let type_name = match v.data_type() {
+                crate::core::DataType::Vector => "VECTOR",
+                _ => "JSON",
+            };
+            Expression::Cast(CastExpression {
+                token: dummy_token("CAST", TokenType::Keyword),
+                expr: Box::new(Expression::StringLiteral(StringLiteral {
+                    token: dummy_token(&format!("'{}'", v), TokenType::String),
+                    value: v.to_string().into(),
+                    type_hint: None,
+                })),
+                type_name: type_name.into(),
+            })
+        }
+    }
 }

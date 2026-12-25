@@ -32,13 +32,15 @@ mod values;
 pub(crate) use crate::common::names::{eq_folded, eq_names};
 pub use crate::expr::calls::derived_aggregate_column_name;
 pub(crate) use crate::expr::calls::modifier_outside_aggregate;
-pub use crate::expr::constant::{extract_literal_value, string_literal_value, string_to_datatype};
+pub use crate::expr::constant::{
+    extract_literal_value, string_literal_value, string_to_datatype, value_to_expression,
+};
 pub use crate::parser::comparison::{expressions_equivalent, flip_operator, infix_to_operator};
 pub use crate::parser::order_keys::order_by_names_an_alias;
 pub use crate::parser::reads::{expression_contains_aggregate, is_aggregate_function};
 pub(crate) use crate::parser::reads::{visit_column_refs, visit_column_refs_outside};
 pub use crate::parser::text::{
-    expression_to_string, item_spelled_name, qualified, split_qualified, QUALIFIER_SEP,
+    dummy_token, expression_to_string, item_spelled_name, qualified, split_qualified, QUALIFIER_SEP,
 };
 
 use super::{expression, Executor};
@@ -63,9 +65,9 @@ pub(crate) use join::{
 };
 pub use syntax::{
     add_table_qualifier, collect_table_qualifiers, collect_unqualified_columns,
-    combine_predicates_with_and, dummy_token, expression_has_parameters, extract_and_conditions,
+    combine_predicates_with_and, expression_has_parameters, extract_and_conditions,
     flatten_and_predicates, function_call_to_string, get_table_alias_from_expr, item_name,
-    named_as_written, strip_table_qualifier, value_to_expression,
+    named_as_written, strip_table_qualifier,
 };
 pub(crate) use syntax::{expr_names_rowid, names_rowid, qualified_reference, rowids_respelled};
 #[cfg(test)]

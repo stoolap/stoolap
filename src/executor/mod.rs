@@ -77,7 +77,7 @@ pub(crate) mod planned_dml;
 mod planned_join;
 mod prepared_join;
 pub(crate) mod prepared_select;
-pub(crate) mod projection;
+pub(crate) use crate::expr::projection;
 pub mod pushdown;
 mod query;
 pub(crate) mod query_classification;
