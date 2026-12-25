@@ -189,6 +189,26 @@ fn make_segment_mgr(schema: &Schema, rows: &[(i64, Row)]) -> Arc<SegmentManager>
     mgr
 }
 
+#[test]
+fn a_sealed_select_shares_columns_and_can_transfer_its_rows() {
+    let schema = test_schema();
+    let row = Row::from_values(vec![Value::Integer(1), Value::Float(10.0)]);
+    let mgr = make_segment_mgr(&schema, &[(1, row.clone())]);
+    let table = SegmentedTable::new(Box::new(MockHotTable::new(schema, vec![])), mgr);
+
+    let mut result = Table::select(&table, &["id", "value"], None).unwrap();
+    let columns = result.columns_arc().unwrap();
+    assert_eq!(columns.as_slice(), &["id", "value"]);
+    assert!(crate::common::CompactArc::ptr_eq(
+        &columns,
+        &result.columns_arc().unwrap()
+    ));
+    assert_eq!(result.exact_len(), Some(1));
+    let rows = result.try_into_arc_rows().unwrap();
+    assert_eq!(rows.as_slice(), &[row]);
+    assert!(!result.next());
+}
+
 /// Minimal test table for the hot buffer
 struct MockHotTable {
     schema: Schema,

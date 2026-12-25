@@ -1362,7 +1362,7 @@ fn a_delete_added_directly_leaves_its_index_entry_to_the_caller() {
         assert_eq!(index.get_row_ids_equal(&key).as_slice(), &[1], "{name}");
         if let Some(applied) = applied {
             store.unpublish_version(&applied, 2);
-            let head = store.head_for_delete(1, crate::executor::Deadline::NONE);
+            let head = store.head_for_delete(1, crate::common::deadline::Deadline::NONE);
             assert!(
                 matches!(head, Ok(Some(ref v)) if v.txn_id == 1 && !v.is_deleted()),
                 "{name}: undone to {head:?}"

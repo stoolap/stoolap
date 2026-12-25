@@ -3468,9 +3468,9 @@ impl Table for SegmentedTable {
         }
         let all_rows = self.collect_all_rows(expr)?;
         let col_names: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
-        Ok(Box::new(crate::executor::result::ExecutorResult::new(
-            col_names, all_rows,
-        )))
+        Ok(Box::new(
+            crate::storage::traits::result::ExecutorResult::new(col_names, all_rows),
+        ))
     }
 
     fn rows_at(
