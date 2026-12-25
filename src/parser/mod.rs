@@ -43,6 +43,7 @@ pub mod token;
 // Expression and statement parsing are implemented as impl blocks on Parser
 mod expressions;
 pub(crate) use expressions::{float_literal, integer_literal, string_literal};
+pub(crate) mod comparison;
 pub(crate) mod cte_reads;
 pub(crate) mod expr_key;
 pub(crate) mod order_keys;

@@ -166,11 +166,7 @@ const ROOT_MACROS: &[&str] = &["validate_arg_count"];
 /// The reads of a higher layer still to be moved, as a file, the path it
 /// reads, each name of a group included, and how many times. A line leaves
 /// with its read; none is added
-const UPWARD_READS: &[(&str, &str, usize)] = &[(
-    "optimizer/simplify.rs",
-    "executor::utils::{expressions_equivalent, infix_to_operator}",
-    1,
-)];
+const UPWARD_READS: &[(&str, &str, usize)] = &[];
 
 fn layer(module: &str) -> Option<usize> {
     LAYERS.iter().position(|layer| layer.contains(&module))
