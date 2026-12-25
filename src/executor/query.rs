@@ -63,7 +63,14 @@ pub(crate) struct OutputLayout {
     pub(crate) input_columns: CompactArc<Vec<String>>,
     /// Held inline up to eight columns, so a short layout costs no allocation
     pub(crate) sources: LayoutSources,
+    /// The input columns of the names that read another one than their
+    /// spelling finds, as [`bound_sort_inputs`] gives them
+    pub(crate) bound: BoundInputs,
 }
+
+/// The input column of each sort key name bound by more than its spelling;
+/// None, allocating nothing, when there is no such name
+pub(crate) type BoundInputs = Option<Box<KeyMap<ExprKey, usize>>>;
 
 pub(crate) type LayoutSources = smallvec::SmallVec<[ColumnSource; 8]>;
 
@@ -84,6 +91,7 @@ impl OutputLayout {
                     input: Some(idx),
                 })
                 .collect(),
+            bound: None,
         }
     }
 
@@ -101,9 +109,14 @@ impl OutputLayout {
         self.sources.iter().position(|s| s.item == Some(item))
     }
 
-    /// The output position of what `key` reads: the column its SELECT item
-    /// gives, or a column holding its input column unchanged
-    fn position(&self, key: &OrderKey) -> Option<usize> {
+    /// The output position of what `key`, written as `expr`, reads: the
+    /// column its SELECT item gives, or one holding its input column unchanged
+    fn position(&self, expr: &Expression, key: &OrderKey) -> Option<usize> {
+        if let (OrderKey::Input(..), Some(bound)) = (key, &self.bound)
+            && let Some(&input) = bound.get(&ExprKey::of(expr))
+        {
+            return self.sources.iter().position(|s| s.input == Some(input));
+        }
         Self::position_over(&self.sources, &self.input_columns, key)
     }
 
@@ -145,7 +158,7 @@ impl OutputLayout {
     fn sort_slots(&self, stmt: &SelectStatement, slots: &mut KeyMap<ExprKey, usize>) -> Result<()> {
         let mut missing = None;
         visit_order_by_inputs(stmt, &mut |column, key| {
-            if let Some(position) = self.position(&key) {
+            if let Some(position) = self.position(column, &key) {
                 slots.entry(ExprKey::of(column)).or_insert(position);
             } else if let OrderKey::Input(Some(qualifier), name) = key
                 && input_column_index(&self.input_columns, Some(qualifier), name).is_none()
@@ -269,23 +282,71 @@ fn visit_expression_inputs<'e>(
     })
 }
 
-/// The input columns `stmt`'s sort keys read, as indexes into `columns`;
-/// every one of them when its names do not say all it reads
-pub(crate) fn order_by_inputs(stmt: &SelectStatement, columns: &[String]) -> Vec<usize> {
+/// The input columns `stmt`'s sort keys read, as indexes into `columns`, a
+/// name `bound` holds as it says; None when the names do not say all it reads
+pub(crate) fn order_by_inputs(
+    stmt: &SelectStatement,
+    columns: &[String],
+    bound: &BoundInputs,
+) -> Option<Vec<usize>> {
     let mut inputs = Vec::new();
-    let read_all = visit_order_by_inputs(stmt, &mut |_, key| {
+    let read_all = visit_order_by_inputs(stmt, &mut |column, key| {
+        let held = (bound.as_ref()).and_then(|bound| bound.get(&ExprKey::of(column)).copied());
         if let OrderKey::Input(qualifier, name) = key
-            && let Some(input) = input_column_index(columns, qualifier, name)
+            && let Some(input) = held.or_else(|| input_column_index(columns, qualifier, name))
             && !inputs.contains(&input)
         {
             inputs.push(input);
         }
     });
-    if read_all {
-        inputs
-    } else {
-        (0..columns.len()).collect()
+    read_all.then_some(inputs)
+}
+
+/// Each column of the FROM, by its index into `from`, that `stmt`'s sort
+/// keys read and no SELECT item copies, once, with the name that reads it;
+/// false when the names do not say all the keys read
+pub(crate) fn uncopied_sort_inputs<'e>(
+    stmt: &'e SelectStatement,
+    from: &[String],
+) -> (Vec<(usize, &'e Expression)>, bool) {
+    let mut named: Vec<(usize, &Expression)> = Vec::new();
+    let read_all = visit_order_by_inputs(stmt, &mut |column, key| {
+        if let OrderKey::Input(qualifier, name) = key
+            && let Some(input) = input_column_index(from, qualifier, name)
+            && !named.iter().any(|(at, _)| *at == input)
+        {
+            named.push((input, column));
+        }
+    });
+    if !named.is_empty() {
+        let copied = Executor::select_sources(&stmt.columns, from, None);
+        named.retain(|(input, _)| !copied.iter().any(|source| source.input == Some(*input)));
     }
+    (named, read_all)
+}
+
+/// The names in `stmt`'s sort keys that `slots` binds to another column of
+/// the grouped rows than their spelling finds in `columns`: an aggregate's
+/// alias there may be spelled as a column a GROUP BY item holds
+pub(crate) fn bound_sort_inputs(
+    stmt: &SelectStatement,
+    columns: &[String],
+    slots: &KeyMap<ExprKey, usize>,
+) -> BoundInputs {
+    let mut bound: BoundInputs = None;
+    if slots.is_empty() {
+        return bound;
+    }
+    visit_order_by_inputs(stmt, &mut |column, key| {
+        let name = ExprKey::of(column);
+        if let OrderKey::Input(qualifier, spelled) = key
+            && let Some(&slot) = slots.get(&name)
+            && input_column_index(columns, qualifier, spelled) != Some(slot)
+        {
+            bound.get_or_insert_default().insert(name, slot);
+        }
+    });
+    bound
 }
 
 /// An error when `stmt` reads by name an input column of `columns` another
@@ -3008,16 +3069,57 @@ impl Executor {
     }
 
     /// The SELECT item computing `key`, aliased or not
-    fn item_computing(stmt: &SelectStatement, key: &Expression) -> Option<usize> {
+    pub(super) fn item_computing(stmt: &SelectStatement, key: &Expression) -> Option<usize> {
         stmt.columns
             .iter()
             .position(|c| ExprKey::of(unaliased_item(c)) == ExprKey::of(key))
     }
 
+    /// Whether `expr`, a DISTINCT ON key, reads a SELECT alias from the row
+    /// its statement returns. Its aggregates, windows and expressions of
+    /// `groups`, and the `aliases` of these, go into `parts`: only the slots
+    /// of a group hold them
+    fn alias_key_parts<'e>(
+        expr: &'e Expression,
+        aliases: &KeyMap<String, &Expression>,
+        groups: &KeySet<ExprKey>,
+        parts: &mut Vec<&'e Expression>,
+    ) -> bool {
+        let slot = |expr: &Expression| match expr {
+            Expression::FunctionCall(call) if global_registry().is_aggregate(&call.function) => {
+                true
+            }
+            // An integer in a GROUP BY is a position
+            Expression::IntegerLiteral(_) => false,
+            _ => !groups.is_empty() && groups.contains(&ExprKey::of(expr)),
+        };
+        match expr {
+            Expression::Identifier(id) => match aliases.get(id.value_lower.as_str()) {
+                Some(item) if !slot(item) => return true,
+                Some(_) => parts.push(expr),
+                None => {}
+            },
+            Expression::QualifiedIdentifier(_) => {}
+            Expression::Window(_) => parts.push(expr),
+            _ if slot(expr) => parts.push(expr),
+            _ => {
+                let mut reads = false;
+                let _ = super::prepared_select::for_each_child(expr, &mut |child| {
+                    reads |= Self::alias_key_parts(child, aliases, groups, parts);
+                    Ok(())
+                });
+                return reads;
+            }
+        }
+        false
+    }
+
     /// `stmt` with each DISTINCT ON key that is no SELECT position or alias
     /// appended as a hidden item named by its identity, when the aggregation
     /// or window path computes its rows: a key is then computed where its row
-    /// is, reading groups, aggregates and windows as a SELECT item does
+    /// is, reading groups, aggregates and windows as a SELECT item does. A
+    /// key over an alias is computed after, as an ORDER BY key is, reading
+    /// the value its row returns: only its other parts are appended
     pub(crate) fn with_distinct_on_items(
         stmt: &SelectStatement,
         classification: &QueryClassification,
@@ -3047,22 +3149,40 @@ impl Executor {
         {
             return None;
         }
-        let mut columns = stmt.columns.clone();
+        let aliases = Self::build_alias_map_excluding(&stmt.columns, None);
+        let alias = |name: &str| aliases.contains_key(name);
+        let groups = std::cell::OnceCell::new();
+        let mut computed = Vec::new();
         for key in &stmt.distinct_on {
-            // A key the SELECT list computes is read from that item
-            if Self::item_computing(stmt, key).is_some() {
-                continue;
-            }
-            let alias = |id: &Identifier| {
-                stmt.columns.iter().any(|c| {
-                    matches!(c, Expression::Aliased(a) if a.alias.value_lower == id.value_lower)
-                })
-            };
             match key {
                 Expression::IntegerLiteral(_) => continue,
-                Expression::Identifier(id) if alias(id) => continue,
+                Expression::Identifier(id) if alias(&id.value_lower) => continue,
+                // A key the SELECT list computes is read from that item
+                _ if Self::item_computing(stmt, key).is_some() => continue,
                 _ => {}
             }
+            let whole = computed.len();
+            let reads =
+                !Self::has_subqueries(key) && super::prepared_select::names_any(key, &alias) && {
+                    // An alias or a position there groups by its item
+                    let groups = groups.get_or_init(|| {
+                        (super::aggregation::grouping_items(stmt).into_iter())
+                            .map(|item| {
+                                super::aggregation::grouped_item(stmt, item)
+                                    .map_or(item, |at| unaliased_item(&stmt.columns[at]))
+                            })
+                            .map(ExprKey::of)
+                            .collect()
+                    });
+                    Self::alias_key_parts(key, &aliases, groups, &mut computed)
+                };
+            if !reads {
+                computed.truncate(whole);
+                computed.push(key);
+            }
+        }
+        let mut columns = stmt.columns.clone();
+        for key in computed {
             let name = ExprKey::of(key).hidden_column_name();
             if columns
                 .iter()
@@ -5824,6 +5944,7 @@ impl Executor {
                             SelectShape::laid_out(pushdown_sources.map(|sources| OutputLayout {
                                 input_columns: CompactArc::new(all_columns),
                                 sources,
+                                bound: None,
                             })),
                         ));
                     } else if !order_limit_applied
@@ -8990,7 +9111,9 @@ impl Executor {
             Expression::In(i) => check(&i.left) || check(&i.right),
             Expression::List(list) => list.elements.iter().any(check),
             Expression::ExpressionList(list) => list.expressions.iter().any(check),
-            Expression::Like(l) => check(&l.left) || check(&l.pattern),
+            Expression::Like(l) => {
+                check(&l.left) || check(&l.pattern) || l.escape.as_deref().is_some_and(check)
+            }
             Expression::Window(w) => w.function.arguments.iter().any(check),
             // Anything else is left to the sort, which reads the projected row
             _ => true,
@@ -9194,6 +9317,7 @@ impl Executor {
             OutputLayout {
                 input_columns: CompactArc::new(named.clone()),
                 sources,
+                bound: None,
             }
         };
         if extra_names.is_empty() {
@@ -9576,6 +9700,7 @@ impl Executor {
         OutputLayout {
             sources: Self::select_sources(select_exprs, &all_columns, table_alias),
             input_columns: all_columns,
+            bound: None,
         }
     }
 
@@ -9861,7 +9986,9 @@ impl Executor {
             match (&key, layout) {
                 (OrderKey::Ordinal(position), _) => Some(*position),
                 (OrderKey::Expression, _) => find_column_for(expr),
-                (_, Some(layout)) => layout.position(&key).or_else(|| find_column_for(expr)),
+                (_, Some(layout)) => {
+                    (layout.position(expr, &key)).or_else(|| find_column_for(expr))
+                }
                 // A set operation's rows carry only output names
                 (OrderKey::Item(_) | OrderKey::Input(..), None) => {
                     debug_assert!(

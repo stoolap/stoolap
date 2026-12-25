@@ -928,6 +928,19 @@ fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
     use InfixOperator as I;
     let read = |expr: &Expression| reads_always(expr, matches);
     let first = |expr: Option<&Expression>| expr.is_some_and(read);
+    let block_reads = |s: &SelectStatement| {
+        let whole = s.table_expr.is_none()
+            && s.with.is_none()
+            && s.where_clause.is_none()
+            && s.group_by.columns.is_empty()
+            && s.having.is_none()
+            && s.order_by.is_empty()
+            && s.limit.is_none()
+            && s.offset.is_none()
+            && s.set_operations.is_empty()
+            && s.prepared.is_none();
+        whole && s.columns.iter().any(read)
+    };
     match expr {
         Expression::Identifier(id) => matches(&id.value_lower),
         Expression::Aliased(aliased) => read(&aliased.expression),
@@ -958,9 +971,28 @@ fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
             | I::BitwiseXor
             | I::LeftShift
             | I::RightShift
-            | I::Xor => read(&infix.left) || read(&infix.right),
+            | I::Xor
+            | I::JsonAccess
+            | I::JsonAccessText
+            | I::VectorDistance => read(&infix.left) || read(&infix.right),
             _ => false,
         },
+        Expression::In(list) => match &*list.right {
+            Expression::ScalarSubquery(_) => read(&list.left) || read(&list.right),
+            // An empty list runs nothing
+            members => row_values(members).is_some_and(|members| {
+                !members.is_empty() && (read(&list.left) || members.iter().any(read))
+            }),
+        },
+        Expression::AllAny(set) => read(&set.left) || block_reads(&set.subquery),
+        Expression::Between(between) => {
+            read(&between.expr) || read(&between.lower) || read(&between.upper)
+        }
+        Expression::Like(like) => {
+            read(&like.left)
+                || read(&like.pattern)
+                || (like.reads_escape() && like.escape.as_deref().is_some_and(read))
+        }
         Expression::Case(case) => {
             first(case.value.as_deref()) || first(case.when_clauses.first().map(|w| &w.condition))
         }
@@ -976,21 +1008,43 @@ fn reads_always(expr: &Expression, matches: &impl Fn(&str) -> bool) -> bool {
             name if global_registry().is_scalar(name) => call.arguments.iter().any(read),
             _ => false,
         },
-        Expression::ScalarSubquery(block) => {
-            let s = &*block.subquery;
-            let whole = s.table_expr.is_none()
-                && s.with.is_none()
-                && s.where_clause.is_none()
-                && s.group_by.columns.is_empty()
-                && s.having.is_none()
-                && s.order_by.is_empty()
-                && s.limit.is_none()
-                && s.offset.is_none()
-                && s.set_operations.is_empty()
-                && s.prepared.is_none();
-            whole && s.columns.iter().any(read)
-        }
+        Expression::ScalarSubquery(block) => block_reads(&block.subquery),
         _ => false,
+    }
+}
+
+/// `expr` with what `hide` gives in place of each `RANDOM()` it calls outside
+/// aggregates, windows, subqueries and the expressions `grouped`, which a key
+/// reads whole from its group. The call cannot fail, so a row that draws it
+/// for a key that never reads it answers the same; one written with an
+/// argument is an error, left where the key reads it
+fn with_draws_hidden(
+    expr: &Expression,
+    grouped: &[ExprKey],
+    hide: &mut dyn FnMut(&Expression) -> Expression,
+) -> Expression {
+    if !grouped.is_empty() && grouped.contains(&ExprKey::of(expr)) {
+        return expr.clone();
+    }
+    match expr {
+        Expression::FunctionCall(call)
+            if call.arguments.is_empty() && call.function.eq_ignore_ascii_case("RANDOM") =>
+        {
+            hide(expr)
+        }
+        Expression::FunctionCall(call) if global_registry().is_aggregate(&call.function) => {
+            expr.clone()
+        }
+        Expression::Window(_) => expr.clone(),
+        _ => {
+            let mapped = expr.try_map_children(&mut |child| {
+                Ok::<_, std::convert::Infallible>(with_draws_hidden(child, grouped, hide))
+            });
+            match mapped {
+                Ok(mapped) => mapped,
+                Err(never) => match never {},
+            }
+        }
     }
 }
 
@@ -2321,7 +2375,8 @@ impl StatementWalk<'_> {
             && stmt.distinct_on.is_empty()
             && !grouped_block(stmt)
             && exists_rewrites_items(stmt, exists_drops_order(stmt));
-        let walked = self.statement_in_scope(stmt, enclosing, inside, (check, unused, exists));
+        let read = (check, unused, exists, false);
+        let walked = self.statement_in_scope(stmt, enclosing, inside, read);
         self.ctes.truncate(mark);
         walked
     }
@@ -2369,14 +2424,15 @@ impl StatementWalk<'_> {
     }
 
     /// [`Self::statement`] with the CTEs it reads in scope, of an EXISTS
-    /// when `exists`
+    /// when `exists`; with `reports`, each of its aliases a subquery of its
+    /// DISTINCT ON keys reads goes to `on`
     #[allow(clippy::type_complexity)]
     fn statement_in_scope(
         &mut self,
         stmt: &SelectStatement,
         enclosing: &[&ScopeTable],
         inside: usize,
-        (check, unused_items, exists): (Check, bool, bool),
+        (check, unused_items, exists, reports): (Check, bool, bool, bool),
     ) -> Result<(SelectStatement, Vec<String>, ScopeTable)> {
         let with = match &stmt.with {
             Some(with) => Some(self.with_clause(with, enclosing, inside, check)?),
@@ -2512,7 +2568,7 @@ impl StatementWalk<'_> {
             },
         };
         let walked = SelectStatement {
-            distinct_on: if unused_items && !stmt.distinct_on.is_empty() {
+            distinct_on: if reports && !stmt.distinct_on.is_empty() {
                 let key_level = Level {
                     distinct_key: true,
                     ..level.clone()
@@ -3864,8 +3920,16 @@ fn written_slot(slot: usize, expr: &Expression) -> Expression {
 /// The EXISTS block `stmt`, run as a statement, asked only whether it has
 /// a row: one value per row it returns in place of its SELECT items, each
 /// alias or position that read an item reading its expression, no ORDER
-/// BY; with an item that draws, a value a key reads on every row keeps its
-/// place. What it drops is still bound, as the general path does
+/// BY; with an item that draws, a value a key reads on every row stays
+/// listed. What it drops is still bound, as the general path does.
+///
+/// The run binds its clauses once more, over this list, and must bind each
+/// name as `stmt` does: WHERE, GROUP BY, HAVING and DISTINCT ON hold what
+/// their names were bound to, a bound integer as no position, and an item
+/// that stays is listed under a name no query can write, unless a key's
+/// subquery reads its alias, which then no column of the FROM has. A grouped
+/// block with such a key keeps its clauses and its list as written: it runs
+/// as the statement does, whose keys read what the row shows
 fn existence(
     executor: &Executor,
     stmt: SelectStatement,
@@ -3906,7 +3970,9 @@ fn existence(
         .as_deref()
         .map(|w| Box::new(with_aliases(w, &stmt.columns, from_names).into_owned()));
     let group_by = GroupByClause {
-        columns: group_by_expressions(executor, &stmt, from_names)?,
+        columns: (group_by_expressions(executor, &stmt, from_names)?.into_iter())
+            .map(no_position)
+            .collect(),
         modifier: stmt.group_by.modifier.clone(),
     };
     let having = stmt
@@ -3923,34 +3989,41 @@ fn existence(
                 Expression::IntegerLiteral(_) if std::ptr::eq(&*bound, key) => Err(
                     Error::invalid_argument(format!("DISTINCT ON key {key} names no column")),
                 ),
-                // An integer item puts every row in one group, which written
-                // as an integer would read as a position
-                Expression::IntegerLiteral(literal) => {
-                    Ok(Expression::BooleanLiteral(BooleanLiteral {
-                        token: literal.token.clone(),
-                        value: true,
-                    }))
-                }
-                _ => Ok(bound.into_owned()),
+                _ => Ok(no_position(bound.into_owned())),
             }
         })
         .collect::<Result<Vec<_>>>()?;
+    if grouped && !(nested_aliases.is_empty() && named.is_empty()) {
+        return Ok(SelectStatement {
+            order_by: Vec::new(),
+            ..stmt
+        });
+    }
     // A key over an item that draws reads the value its row drew once: the
-    // list keeps the items the keys read, the others read 1
+    // list keeps the items the keys read, the others read a value of the row
     let read = distinct_items(&stmt, from_names, nested_aliases);
-    let keeps_items = !grouped
-        && read
-            .iter()
-            .any(|&at| expression_draws_per_call(unaliased(&stmt.columns[at]), global_registry()));
+    let keeps_items = read
+        .iter()
+        .any(|&at| expression_draws_per_call(unaliased(&stmt.columns[at]), global_registry()));
     let token = |kind, text: &str| Token::new(kind, text, Position::default());
-    let one = || {
-        Expression::IntegerLiteral(IntegerLiteral {
+    let unread = || match grouped {
+        true => Expression::FunctionCall(Box::new(FunctionCall {
+            token: token(TokenType::Identifier, "COUNT"),
+            function: SmartString::from("COUNT"),
+            arguments: vec![Expression::Star(StarExpression {
+                token: token(TokenType::Operator, "*"),
+            })],
+            is_distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+        })),
+        false => Expression::IntegerLiteral(IntegerLiteral {
             token: token(TokenType::Integer, "1"),
             value: 1,
-        })
+        }),
     };
     if keeps_items {
-        // A value a key reads on every row stays listed; a drawing `(a, b)` so read, hidden
+        // A value a key reads on every row is listed once; a drawing `(a, b)` so read, by its values
         let aliased = Executor::build_alias_map_excluding(&stmt.columns, Some(from_names));
         let bound: SmallVec<[_; 2]> = (stmt.distinct_on.iter())
             .map(|key| bound_key(key, &stmt, from_names))
@@ -3966,6 +4039,7 @@ fn existence(
                 false => reads_always(key, &named),
             })
         };
+        let group_keys: SmallVec<[ExprKey; 2]> = group_by.columns.iter().map(ExprKey::of).collect();
         // Its place and what a key reads in its stead
         let mut written: SmallVec<[(usize, Expression); 2]> = SmallVec::new();
         let mut parts = Vec::new();
@@ -3976,27 +4050,33 @@ fn existence(
                 other => width(other),
             };
             let kept = always(item);
-            if values <= 1 && kept {
+            let nested = (nested_aliases.iter())
+                .any(|name| (aliased.get(name.as_str())).is_some_and(|i| std::ptr::eq(*i, item)));
+            if values <= 1 && kept && nested {
                 continue;
             }
+            let mut hide = |value: &Expression| {
+                let name = format!("\u{0}{at}.{}", parts.len());
+                let alias = Identifier::new(token(TokenType::Identifier, &name), &*name);
+                parts.push(Expression::Aliased(AliasedExpression {
+                    token: token(TokenType::Identifier, &name),
+                    expression: Box::new(value.clone()),
+                    alias: alias.clone(),
+                }));
+                Expression::Identifier(alias)
+            };
             let read_as = match row_values(item) {
                 Some(values) if kept && expression_draws_per_call(item, global_registry()) => {
-                    let names = values.iter().map(|value| {
-                        let name = format!("\u{0}{at}.{}", parts.len());
-                        let alias = Identifier::new(token(TokenType::Identifier, &name), &*name);
-                        parts.push(Expression::Aliased(AliasedExpression {
-                            token: token(TokenType::Identifier, &name),
-                            expression: Box::new(unaliased(value).clone()),
-                            alias: alias.clone(),
-                        }));
-                        Expression::Identifier(alias)
-                    });
+                    let names = values.iter().map(|value| hide(unaliased(value)));
                     Expression::ExpressionList(Box::new(ExpressionList {
                         token: token(TokenType::Punctuator, "("),
                         expressions: names.collect(),
                     }))
                 }
-                _ => item.clone(),
+                _ if kept && values <= 1 => hide(item),
+                _ if kept => item.clone(),
+                // A key that skips the item skips its errors, not its draws
+                _ => with_draws_hidden(item, &group_keys, &mut hide),
             };
             written.push((at, read_as));
         }
@@ -4024,7 +4104,7 @@ fn existence(
             .map(
                 |(at, item)| match read.contains(&at) && !written.iter().any(|w| w.0 == at) {
                     true => item.clone(),
-                    false => one(),
+                    false => unread(),
                 },
             )
             .chain(parts)
@@ -4045,25 +4125,14 @@ fn existence(
         return Ok(SelectStatement {
             columns,
             where_clause,
+            group_by,
+            having,
             distinct_on,
             order_by: Vec::new(),
             ..stmt
         });
     }
-    let row = match grouped {
-        true => Expression::FunctionCall(Box::new(FunctionCall {
-            token: token(TokenType::Identifier, "COUNT"),
-            function: SmartString::from("COUNT"),
-            arguments: vec![Expression::Star(StarExpression {
-                token: token(TokenType::Operator, "*"),
-            })],
-            is_distinct: false,
-            order_by: Vec::new(),
-            filter: None,
-        })),
-        false => one(),
-    };
-    let mut columns = vec![row];
+    let mut columns = vec![unread()];
     columns.extend(unlisted(&columns));
     Ok(SelectStatement {
         columns,
@@ -4074,6 +4143,19 @@ fn existence(
         order_by: Vec::new(),
         ..stmt
     })
+}
+
+/// `bound`, what a GROUP BY or DISTINCT ON key was bound to, to bind again:
+/// an integer puts every row in one group as any constant does, but would
+/// read as a position
+fn no_position(bound: Expression) -> Expression {
+    match bound {
+        Expression::IntegerLiteral(literal) => Expression::BooleanLiteral(BooleanLiteral {
+            token: literal.token,
+            value: true,
+        }),
+        other => other,
+    }
 }
 
 /// `sq`'s GROUP BY items as the general path binds a SELECT alias or a
@@ -7678,7 +7760,8 @@ impl Builder<'_> {
         };
         // Its own CTEs stay in scope for the join's binding below
         let unused_items = rewrites_items && !grouped_block(sq);
-        let walked = walk.statement_in_scope(sq, outer, 0, (Check::All, unused_items, exists));
+        let read = (Check::All, unused_items, exists, rewrites_items);
+        let walked = walk.statement_in_scope(sq, outer, 0, read);
         let ctes = std::mem::take(&mut walk.ctes);
         let (statement, _, own) = walked?;
         let width = form.width().unwrap_or(0);

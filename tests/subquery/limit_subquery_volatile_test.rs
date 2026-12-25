@@ -417,6 +417,456 @@ fn volatile_scalar_and_exists_blocks_two_levels_out_are_read_for_each_row() {
 }
 
 #[test]
+fn a_grouped_exists_draws_an_item_once_for_all_its_distinct_on_keys() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO o SELECT value FROM generate_series(1, 20)",
+        "INSERT INTO t SELECT value FROM generate_series(1, 20)",
+    ];
+    for db in both("grouped_exists_drawn_keys", &setup, &dir) {
+        for from in ["t", "generate_series(1, 20) AS t(id)"] {
+            for (item, keys) in [
+                ("RANDOM() < 0.5 AS r", "r"),
+                ("RANDOM() < 0.5 AS r", "r, r IS TRUE"),
+                ("RANDOM() < 0.5 AS r", "1, r IS TRUE"),
+                ("RANDOM() < 0.5 AS r, COUNT(*)", "r IS TRUE, NOT r"),
+                ("(SELECT RANDOM() < 0.5) AS r", "r, r IS TRUE"),
+                ("RANDOM() < 0.5 AS r", "r IN (TRUE), r IN (FALSE)"),
+                ("RANDOM() < 0.5 AS r", "t.id > 0 AND r, t.id > 0 AND NOT r"),
+                (
+                    "RANDOM() < 0.5 AS r",
+                    "CASE WHEN t.id > 0 THEN r END, CASE WHEN t.id > 0 THEN r IS TRUE END",
+                ),
+                (
+                    "RANDOM() + COUNT(*) * 0 < 0.5 AS r",
+                    "COALESCE(NULL, r), COALESCE(NULL, NOT r)",
+                ),
+            ] {
+                for (count, params, want) in [
+                    ("OFFSET 2", vec![], 0),
+                    ("OFFSET 2 + 0", vec![], 0),
+                    ("OFFSET $1", vec![Value::Integer(2)], 0),
+                    ("LIMIT 1 OFFSET 2", vec![], 0),
+                    ("", vec![], 20),
+                ] {
+                    for filter in ["", "WHERE o.id > 0"] {
+                        let sql = format!(
+                            "SELECT COUNT(*) FROM o WHERE EXISTS (SELECT DISTINCT ON ({keys}) \
+                             {item} FROM {from} {filter} GROUP BY t.id {count})"
+                        );
+                        let (rows, _) = counted(&db, &sql, params.clone());
+                        assert_eq!(rows.unwrap(), [Some(want)], "{sql}");
+                    }
+                }
+            }
+        }
+        // One draw for each of the 20 rows or groups
+        for (item, keys, skipped) in [
+            ("NEXT_COUNT()", "r, r + 0", 19),
+            ("NEXT_COUNT() % 2 = 0", "r IN (TRUE), r IN (FALSE)", 1),
+            (
+                "NEXT_COUNT() % 2 = 0",
+                "r NOT IN (TRUE, NULL), TRUE IN (r)",
+                1,
+            ),
+            (
+                "NEXT_COUNT() % 2",
+                "r BETWEEN 0 AND 0, 1 BETWEEN r AND r",
+                1,
+            ),
+            (
+                "CAST(NEXT_COUNT() % 2 AS TEXT)",
+                "r LIKE '0', '1' LIKE r, r GLOB '0'",
+                1,
+            ),
+            // The program runs every operand of these on each row
+            (
+                "CAST(NEXT_COUNT() % 2 AS TEXT)",
+                "'%a' LIKE '1%a' ESCAPE r, '%b' LIKE '1%b' ESCAPE r",
+                1,
+            ),
+            (
+                "CAST(NEXT_COUNT() % 2 AS TEXT)",
+                "'%a' ILIKE '1%A' ESCAPE r, '%b' NOT ILIKE '1%B' ESCAPE r",
+                1,
+            ),
+            (
+                "CAST(NEXT_COUNT() % 2 AS TEXT)",
+                "'0' GLOB r, r REGEXP '0', r RLIKE '1'",
+                1,
+            ),
+            (
+                "CAST(NEXT_COUNT() % 2 AS TEXT)",
+                "'{\"0\": 3, \"1\": 4}' -> r, '{\"0\": 5, \"1\": 6}' ->> r",
+                1,
+            ),
+            (
+                "'{\"a\": ' || CAST(NEXT_COUNT() % 2 AS TEXT) || '}'",
+                "r -> 'a', r ->> 'a'",
+                1,
+            ),
+            (
+                "'[' || CAST(NEXT_COUNT() % 2 AS TEXT) || ']'",
+                "r <=> '[0]', '[1]' <=> r",
+                1,
+            ),
+            (
+                "NEXT_COUNT() % 2",
+                "r IN (SELECT 1), r NOT IN (SELECT 0 UNION ALL SELECT 2)",
+                1,
+            ),
+            (
+                "NEXT_COUNT() % 2",
+                "r = ANY (SELECT 1), r > ALL (SELECT 0)",
+                1,
+            ),
+            (
+                "NEXT_COUNT() % 2",
+                "(r, 1) IN (SELECT 1, 1), (r, 1) = (SELECT 0, 1)",
+                1,
+            ),
+        ] {
+            for group in ["", "GROUP BY id"] {
+                for (offset, want) in [(skipped, 1), (skipped + 1, 0)] {
+                    let sql = format!(
+                        "SELECT COUNT(*) WHERE EXISTS (SELECT DISTINCT ON ({keys}) {item} AS r \
+                         FROM t {group} OFFSET {offset})"
+                    );
+                    let (rows, calls) = counted(&db, &sql, vec![]);
+                    assert_eq!(rows.unwrap(), [Some(want)], "{sql}");
+                    // A row past the OFFSET ends the read
+                    match (want, group) {
+                        (1, "") => assert!(calls <= 20, "{sql}: {calls} calls"),
+                        _ => assert_eq!(calls, 20, "{sql}"),
+                    }
+                }
+            }
+        }
+        // A member block without a FROM computes its item on every row too
+        for (offset, want) in [(1, 1), (2, 0)] {
+            let sql = format!(
+                "SELECT COUNT(*) WHERE EXISTS (SELECT DISTINCT ON (1 IN (SELECT r), \
+                 0 = ANY (SELECT r)) NEXT_COUNT() % 2 AS r FROM t OFFSET {offset})"
+            );
+            assert_eq!(counted(&db, &sql, vec![]).0.unwrap(), [Some(want)], "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_key_that_may_skip_an_item_reads_what_its_group_drew() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t SELECT value FROM generate_series(1, 20)",
+    ];
+    let reads = "CASE WHEN COUNT(*) > 0 THEN r END, CASE WHEN COUNT(*) > 0 THEN r + 0 END";
+    for db in both("exists_grouped_draw", &setup, &dir) {
+        // Each group drew its value once: 20 groups, or the 2 that RANDOM() < id % 2 makes
+        for (item, group, groups) in [
+            ("id * 10 + RANDOM()", "r", 20),
+            ("id * 10 + RANDOM()", "1", 20),
+            ("id * 10 + RANDOM()", "id * 10 + RANDOM()", 20),
+            ("(id * 10 + RANDOM()) * 2", "id * 10 + RANDOM()", 20),
+            ("id * 10 + RANDOM()", "ROLLUP(r)", 21),
+            ("CAST(RANDOM() < id % 2 AS INTEGER)", "r", 2),
+            ("CAST(RANDOM() < id % 2 AS INTEGER)", "RANDOM() < id % 2", 2),
+        ] {
+            for (offset, want) in [(groups - 1, true), (groups, false)] {
+                let sql = format!(
+                    "SELECT EXISTS (SELECT DISTINCT ON ({reads}) {item} AS r FROM t \
+                     GROUP BY {group} OFFSET {offset})"
+                );
+                assert_eq!(db.query_one::<bool, _>(&sql, ()).unwrap(), want, "{sql}");
+            }
+        }
+        // The groups' own calls, none for a key
+        let sql = format!(
+            "SELECT COUNT(*) WHERE EXISTS (SELECT DISTINCT ON ({reads}) id * 100 + NEXT_COUNT() \
+             AS r FROM t GROUP BY r OFFSET 19)"
+        );
+        let (rows, calls) = counted(&db, &sql, vec![]);
+        assert_eq!((rows.unwrap(), calls), (vec![Some(1)], 20), "{sql}");
+        // A column no group holds stays an error
+        let sql = format!(
+            "SELECT EXISTS (SELECT DISTINCT ON ({reads}) id * 10 + RANDOM() AS r FROM t \
+             GROUP BY id % 2)"
+        );
+        let error = db.query_one::<bool, _>(&sql, ()).unwrap_err().to_string();
+        assert!(error.contains("Column 'id' not found"), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn an_exists_groups_by_what_its_group_by_named_whatever_items_it_keeps() {
+    let db = Database::open("memory://exists_group_names").unwrap();
+    db.execute("CREATE TABLE t (k INTEGER)", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2), (2)", ())
+        .unwrap();
+    // Every value of an item is the same, so the counts 1 and 2 tell the rows apart
+    let mut wrong = Vec::new();
+    let mut check = |block: &str, rows: i64| {
+        for (offset, want) in [(rows - 1, true), (rows, false)] {
+            let written = format!("SELECT EXISTS ({block} OFFSET {offset})");
+            let bound = format!("SELECT EXISTS ({block} OFFSET $1)");
+            let prepared = db
+                .prepare(&bound)
+                .and_then(|statement| statement.query_one::<bool, _>((offset,)));
+            for (sql, got) in [
+                (written.clone(), db.query_one::<bool, _>(&written, ())),
+                (bound, prepared),
+            ] {
+                if !matches!(got, Ok(got) if got == want) {
+                    wrong.push(format!("{sql}\n  got {got:?}, want {want}"));
+                }
+            }
+        }
+    };
+    for item in ["RANDOM() < 2.0", "TRUE"] {
+        for (group, having, rows) in [
+            ("g", "", 2),
+            ("3", "", 2),
+            ("t.k", "", 2),
+            ("g", "HAVING g > 1", 1),
+            ("3", "HAVING t.k > 1", 1),
+        ] {
+            for keys in ["1, 2", "k, n", "n, CASE WHEN n > 0 THEN g END, 1"] {
+                check(
+                    &format!(
+                        "SELECT DISTINCT ON ({keys}) {item} AS k, COUNT(*) AS n, k AS g \
+                         FROM t GROUP BY {group} {having}"
+                    ),
+                    rows,
+                );
+            }
+        }
+        // An item that is an integer groups every row together, by no position
+        for (group, constant) in [("x", 5), ("x", 1), ("x", 2), ("1", 5), ("1", 2)] {
+            check(
+                &format!(
+                    "SELECT DISTINCT ON (r) {constant} AS x, {item} AS r, COUNT(*) AS n \
+                     FROM t GROUP BY {group}"
+                ),
+                1,
+            );
+            check(
+                &format!("SELECT {constant} AS x, COUNT(*) AS n FROM t GROUP BY {group}"),
+                1,
+            );
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_grouped_exists_answers_as_its_block_where_a_key_reads_an_alias_in_a_subquery() {
+    let db = Database::open("memory://exists_nested_alias").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2)", ()).unwrap();
+    let mut wrong = Vec::new();
+    // Each key has one value over all the groups, whatever the item draws
+    for item in ["RANDOM() < 0.5", "id < 5", "RANDOM() < 2"] {
+        for key in [
+            "r = (SELECT r)",
+            "(SELECT r) IS NOT NULL",
+            "r IS NOT NULL, (SELECT r) IS NOT NULL",
+            "CASE WHEN COUNT(*) > 0 THEN r = (SELECT r) END",
+            "r = (SELECT x.b FROM (SELECT r AS b) AS x)",
+            "EXISTS (SELECT r)",
+            "r, (SELECT r) IS NOT NULL",
+            "r = r, EXISTS (SELECT 1 FROM t AS u WHERE u.id = 1 AND r = (SELECT r))",
+        ] {
+            for (list, group) in [
+                ("", "GROUP BY id"),
+                ("", "GROUP BY id HAVING COUNT(*) > 0"),
+                (", id AS g", "GROUP BY g HAVING g > 0"),
+                (", id AS g", "GROUP BY 2"),
+                (", COUNT(*) AS n", "GROUP BY id ORDER BY n"),
+                (", COUNT(*) AS n", ""),
+                ("", "HAVING COUNT(*) > 0"),
+            ] {
+                // The one group of every row holds no id
+                if item == "id < 5" && !group.contains("GROUP BY") {
+                    continue;
+                }
+                // A bare `r` is one key for each value drawn
+                if item == "RANDOM() < 0.5" && key.starts_with("r,") {
+                    continue;
+                }
+                let block = format!("SELECT DISTINCT ON ({key}) {item} AS r{list} FROM t {group}");
+                for (offset, want) in [(0, true), (1, false)] {
+                    let plain = db
+                        .query(&format!("{block} OFFSET {offset}"), ())
+                        .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
+                        .map(|rows| !rows.is_empty());
+                    let written = format!("SELECT EXISTS ({block} OFFSET {offset})");
+                    let bound = format!("SELECT EXISTS ({block} OFFSET $1)");
+                    let prepared = db
+                        .prepare(&bound)
+                        .and_then(|statement| statement.query_one::<bool, _>((offset,)));
+                    for (sql, got) in [
+                        (block.clone(), plain),
+                        (written.clone(), db.query_one::<bool, _>(&written, ())),
+                        (bound.clone(), db.query_one::<bool, _>(&bound, (offset,))),
+                        (format!("prepared {bound}"), prepared),
+                    ] {
+                        if !matches!(got, Ok(got) if got == want) {
+                            wrong.push(format!("{sql}, {offset}\n  got {got:?}, want {want}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_grouped_exists_computes_an_unread_item_only_where_a_keys_subquery_reads_an_alias() {
+    let db = Database::open("memory://exists_unread_item").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1), (2)",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, r INTEGER)",
+        "INSERT INTO c VALUES (1, 7), (2, 7)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    for (item, error) in [
+        (
+            "CAST('x' || id AS INTEGER)",
+            "cannot cast TEXT 'x1' to INTEGER",
+        ),
+        ("9223372036854775807 + id", "Integer overflow"),
+    ] {
+        for (key, read, from, computed) in [
+            ("r = (SELECT r)", "id AS r", "t GROUP BY id", true),
+            ("r, (SELECT r)", "id AS r", "t GROUP BY id", true),
+            ("r", "id AS r", "t GROUP BY id", false),
+            ("r = r", "id AS r", "t GROUP BY id", false),
+            // The key reads the FROM's column, not the alias
+            ("r + (SELECT r)", "id AS r", "c GROUP BY id, c.r", false),
+            ("id = (SELECT id)", "-id AS id", "t GROUP BY t.id", false),
+        ] {
+            let block = format!("SELECT DISTINCT ON ({key}) {read}, {item} AS unread FROM {from}");
+            let plain = db
+                .query(&block, ())
+                .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
+                .map(|rows| rows.len())
+                .unwrap_err()
+                .to_string();
+            assert!(plain.contains(error), "{block}: {plain}");
+            let sql = format!("SELECT EXISTS ({block})");
+            match db.query_one::<bool, _>(&sql, ()) {
+                Err(got) if computed => assert_eq!(got.to_string(), plain, "{sql}"),
+                got => assert!(
+                    !computed && got.as_ref().is_ok_and(|b| *b),
+                    "{sql}: {got:?}"
+                ),
+            }
+        }
+    }
+    // Both groups hold 7 in the column, and the alias has a value for each
+    for (offset, want) in [(0, true), (1, false)] {
+        let sql = format!(
+            "SELECT EXISTS (SELECT DISTINCT ON (r + (SELECT r)) id AS r FROM c \
+             GROUP BY id, c.r OFFSET {offset})"
+        );
+        assert_eq!(db.query_one::<bool, _>(&sql, ()).unwrap(), want, "{sql}");
+    }
+}
+
+/// A known limit, stated in distinct-operations.md: keys that may skip an
+/// item share its RANDOM(), not its subquery or an application's function
+#[test]
+fn a_function_in_an_item_runs_again_for_each_exists_key_that_may_skip_it() {
+    let _guard = counter();
+    let db = Database::open("memory://exists_skipped_function").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t SELECT value FROM generate_series(1, 20)", ())
+        .unwrap();
+    // Two keys over 20 groups; a subquery that reads no column runs once for each key
+    for (item, want) in [
+        ("NEXT_COUNT()", 40),
+        ("(SELECT NEXT_COUNT() + id * 0)", 40),
+        ("(SELECT NEXT_COUNT())", 2),
+    ] {
+        let sql = format!(
+            "SELECT COUNT(*) WHERE EXISTS (SELECT DISTINCT ON (CASE WHEN COUNT(*) > 0 THEN r END, \
+             CASE WHEN COUNT(*) > 0 THEN r + 0 END) {item} AS r FROM t GROUP BY id OFFSET 20)"
+        );
+        let (rows, calls) = counted(&db, &sql, vec![]);
+        assert_eq!((rows.unwrap(), calls), (vec![Some(0)], want), "{sql}");
+    }
+}
+
+#[test]
+fn a_draw_shared_by_keys_that_may_skip_its_item_keeps_the_items_error_there() {
+    let db = Database::open("memory://exists_draw_shared_skipped").unwrap();
+    for sql in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, s TEXT)",
+        "INSERT INTO u SELECT value, CASE WHEN value % 2 = 0 THEN '1' ELSE 'bad' END \
+         FROM generate_series(1, 40)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    // An odd row reads no CAST, which fails on it; an even one draws TRUE or FALSE for both keys
+    for group in ["", "GROUP BY id, s"] {
+        for (offset, want) in [(1, true), (3, false)] {
+            let sql = format!(
+                "SELECT EXISTS (SELECT DISTINCT ON (id % 2 = 1 OR r = 1, id % 2 = 1 OR r = 2) \
+                 CAST(s AS INTEGER) + CAST(RANDOM() < 0.5 AS INTEGER) AS r \
+                 FROM u {group} OFFSET {offset})"
+            );
+            let got: bool = db.query_one(&sql, ()).unwrap();
+            assert_eq!(got, want, "{sql}");
+        }
+        // The program runs no ESCAPE but LIKE's
+        for operator in ["GLOB", "NOT GLOB", "REGEXP", "NOT REGEXP", "RLIKE"] {
+            let sql = format!(
+                "SELECT EXISTS (SELECT DISTINCT ON ('a' {operator} 'a' ESCAPE r) \
+                 CAST(s AS INTEGER) + RANDOM() AS r FROM u {group})"
+            );
+            assert!(db.query_one::<bool, _>(&sql, ()).unwrap(), "{sql}");
+        }
+        // A RANDOM call with an argument fails only on a row whose key reads it
+        for (argument, error) in [
+            ("1", "RANDOM requires no arguments, got 1"),
+            ("CAST('bad' AS INTEGER)", "bad"),
+        ] {
+            let sql = |skipped: &str| {
+                format!(
+                    "SELECT EXISTS (SELECT DISTINCT ON ({skipped} OR r) \
+                     RANDOM({argument}) < 0.5 AS r FROM u {group} OFFSET 1)"
+                )
+            };
+            // Every row's key is TRUE: one row, which the OFFSET skips
+            let skips = sql("id > 0");
+            assert!(!db.query_one::<bool, _>(&skips, ()).unwrap(), "{skips}");
+            let reads = sql("id < 0");
+            let got = db.query_one::<bool, _>(&reads, ()).unwrap_err().to_string();
+            assert!(got.contains(error), "{reads}: {got}");
+        }
+    }
+}
+
+#[test]
 #[cfg(feature = "test-failpoints")]
 fn a_deterministic_member_set_is_still_shared_by_the_parents_rows() {
     use stoolap::test_failpoints::in_subquery_runs;

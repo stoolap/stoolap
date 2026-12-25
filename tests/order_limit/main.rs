@@ -20,6 +20,7 @@ mod oracle;
 
 mod bug_contains_orderby_params_test;
 mod general_order_limit_test;
+mod grouped_sort_key_matrix_test;
 mod index_keys_order_test;
 mod join_top_rows_test;
 mod limit_volatile_once_test;

@@ -1657,8 +1657,7 @@ impl<'a> ExprCompiler<'a> {
         let op_upper = like.operator.to_uppercase();
         let case_insensitive = op_upper.contains("ILIKE");
         let negated = op_upper.contains("NOT");
-        let is_glob = op_upper.contains("GLOB");
-        let is_regexp = op_upper.contains("REGEXP") || op_upper.contains("RLIKE");
+        let reads_escape = like.reads_escape();
 
         // ESCAPE is baked in when it is a literal or folds to one. Anything else
         // is evaluated per row, never dropped.
@@ -1680,7 +1679,7 @@ impl<'a> ExprCompiler<'a> {
             }
         };
 
-        if let Some(escape_expr) = runtime_escape.filter(|_| !is_glob && !is_regexp) {
+        if let Some(escape_expr) = runtime_escape.filter(|_| reads_escape) {
             self.compile_expr(&like.pattern, builder)?;
             self.compile_expr(escape_expr, builder)?;
             builder.emit(Op::LikeDynamicEscapeExpr(case_insensitive));
@@ -1690,15 +1689,15 @@ impl<'a> ExprCompiler<'a> {
             return Ok(());
         }
 
-        let kind = if is_regexp {
-            PatternKind::Regexp
-        } else if is_glob {
-            PatternKind::Glob
-        } else {
+        let kind = if reads_escape {
             PatternKind::Like {
                 case_insensitive,
                 escape: escape_char,
             }
+        } else if op_upper.contains("GLOB") {
+            PatternKind::Glob
+        } else {
+            PatternKind::Regexp
         };
         self.compile_pattern(&like.pattern, kind, builder)?;
         if negated {

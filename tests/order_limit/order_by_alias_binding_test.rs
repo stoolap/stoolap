@@ -311,6 +311,266 @@ fn a_grouped_order_by_name_binds_the_output_column() {
     );
 }
 
+/// `m.k` holds 1 three times, 2 once and 3 twice; `n` and `q` join each once
+fn grouped_tables(name: &str) -> Database {
+    grouped_tables_at(&format!("memory://{name}"))
+}
+
+fn grouped_tables_at(dsn: &str) -> Database {
+    let db = Database::open(dsn).unwrap();
+    for sql in [
+        "CREATE TABLE m (id INTEGER PRIMARY KEY, k INTEGER)",
+        "INSERT INTO m VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, 3), (6, 3)",
+        "CREATE TABLE n (id INTEGER PRIMARY KEY)",
+        "INSERT INTO n VALUES (1), (2), (3)",
+        "CREATE TABLE q (qid INTEGER PRIMARY KEY, k INTEGER)",
+        "INSERT INTO q VALUES (1, 1), (2, 2), (3, 3)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    db
+}
+
+const GROUPED_SOURCES: [&str; 3] = ["m", "m JOIN n ON n.id = m.k", "n LEFT JOIN m ON n.id = m.k"];
+
+#[test]
+fn a_grouped_sort_expression_reads_the_column_an_aggregates_alias_is_spelled_as() {
+    let db = grouped_tables("order_by_alias_over_aggregate");
+    let mut wrong = Vec::new();
+    for source in GROUPED_SOURCES {
+        for window in ["", ", SUM(COUNT(*)) OVER () AS w"] {
+            for (list, rest, want) in [
+                ("", "GROUP BY m.k ORDER BY k + 0", vec![3, 1, 2]),
+                ("", "GROUP BY k ORDER BY k + 0", vec![3, 1, 2]),
+                ("", "GROUP BY m.k ORDER BY -k LIMIT 2", vec![2, 1]),
+                ("", "GROUP BY m.k ORDER BY k + (SELECT 0)", vec![3, 1, 2]),
+                ("", "GROUP BY ROLLUP(m.k) ORDER BY k + 0", vec![3, 1, 2, 6]),
+                ("", "GROUP BY m.k ORDER BY k", vec![1, 2, 3]),
+                (", m.k AS g", "GROUP BY g ORDER BY k + 0", vec![3, 1, 2]),
+                (", k AS g", "GROUP BY g ORDER BY m.k + 0", vec![3, 1, 2]),
+                (", k AS g", "GROUP BY 2 ORDER BY g + 0", vec![3, 1, 2]),
+            ] {
+                let sql = format!("SELECT COUNT(*) AS k{list}{window} FROM {source} {rest}");
+                let got = first_column(&db, &sql, &[]);
+                if got != Ok(want.clone()) {
+                    wrong.push(format!("{sql}\n  got  {got:?}\n  want {want:?}"));
+                }
+            }
+            // The keys 1 and 3 are odd, though the counts 3 and 1 are the odd ones
+            let sql = format!(
+                "SELECT DISTINCT ON (k % 2) COUNT(*) AS k{window} FROM {source} \
+                 GROUP BY m.k ORDER BY k % 2, m.k DESC"
+            );
+            let got = first_column(&db, &sql, &[]);
+            if got != Ok(vec![1, 2]) {
+                wrong.push(format!("{sql}\n  got  {got:?}\n  want [1, 2]"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_sort_key_tells_two_group_by_items_shown_under_one_name() {
+    let db = grouped_tables("order_by_two_items_one_name");
+    let mut wrong = Vec::new();
+    for source in GROUPED_SOURCES {
+        for window in ["", ", SUM(COUNT(*)) OVER () AS w"] {
+            for (rest, want) in [
+                // The item shown as `k` is -m.k, the key's `k` the column
+                ("GROUP BY 1, m.k ORDER BY k * 2", vec![-1, -2, -3]),
+                ("GROUP BY k, m.k ORDER BY k * 2", vec![-1, -2, -3]),
+                ("GROUP BY m.k, 1 ORDER BY k * 2", vec![-1, -2, -3]),
+                ("GROUP BY 1, m.k ORDER BY m.k", vec![-1, -2, -3]),
+                ("GROUP BY 1, m.k ORDER BY k", vec![-3, -2, -1]),
+            ] {
+                let sql = format!("SELECT -m.k AS k, COUNT(*){window} FROM {source} {rest}");
+                check(&db, &sql, Ok(want), &mut wrong);
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_sort_key_over_a_group_by_expression_reads_its_groups_value() {
+    let db = grouped_tables("order_by_group_expression");
+    let mut wrong = Vec::new();
+    for source in GROUPED_SOURCES {
+        for window in ["", ", SUM(COUNT(*)) OVER () AS w"] {
+            for alias in ["k", "c"] {
+                for (item, rest, want) in [
+                    ("m.k + 0", "ORDER BY m.k + 0", vec![3, 1, 2]),
+                    ("k + 0", "ORDER BY k + 0", vec![3, 1, 2]),
+                    ("k + 0", "ORDER BY -(k + 0)", vec![2, 1, 3]),
+                    ("ABS(k)", "ORDER BY ABS(k) * 2 DESC", vec![2, 1, 3]),
+                    ("ROLLUP(k + 0)", "ORDER BY k + 0", vec![3, 1, 2, 6]),
+                ] {
+                    let sql = format!(
+                        "SELECT COUNT(*) AS {alias}{window} FROM {source} GROUP BY {item} {rest}"
+                    );
+                    let got = first_column(&db, &sql, &[]);
+                    if got != Ok(want.clone()) {
+                        wrong.push(format!("{sql}\n  got  {got:?}\n  want {want:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_windowed_query_refuses_an_ungrouped_column_an_aggregates_alias_is_spelled_as() {
+    let db = grouped_tables("order_by_alias_ungrouped");
+    let mut wrong = Vec::new();
+    for source in GROUPED_SOURCES {
+        for window in ["", ", SUM(COUNT(*)) OVER () AS w"] {
+            for (list, rest, name) in [
+                ("", "ORDER BY k + 0", "k"),
+                ("", "ORDER BY m.k * 2", "m.k"),
+                (", k AS g", "ORDER BY 1", "k"),
+                (", m.k * 2 AS g", "ORDER BY 1", "m.k"),
+            ] {
+                let sql = format!(
+                    "SELECT COUNT(*) AS k{list}{window} FROM {source} GROUP BY m.k + 0 {rest}"
+                );
+                let got = first_column(&db, &sql, &[]);
+                let want = format!("Column '{name}' not found");
+                if !got.as_ref().is_err_and(|e| e.contains(&want)) {
+                    wrong.push(format!("{sql}\n  got  {got:?}\n  want {want}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_prepared_grouped_sort_expression_reads_its_groups_hot_and_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let hot = grouped_tables("order_by_alias_over_aggregate_prepared");
+    let sealed = grouped_tables_at(&format!("file://{}/db", dir.path().display()));
+    sealed.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let mut wrong = Vec::new();
+    for (mode, db) in [("hot", &hot), ("sealed", &sealed)] {
+        for source in GROUPED_SOURCES {
+            for window in ["", ", SUM(COUNT(*)) OVER () AS w"] {
+                for (rest, params, want) in [
+                    ("GROUP BY m.k ORDER BY k + $1", vec![0], vec![3, 1, 2]),
+                    (
+                        "WHERE m.k > $1 GROUP BY m.k ORDER BY k + $1",
+                        vec![0],
+                        vec![3, 1, 2],
+                    ),
+                    (
+                        "GROUP BY m.k HAVING COUNT(*) > $1 ORDER BY k + $1",
+                        vec![1],
+                        vec![3, 2],
+                    ),
+                    (
+                        "GROUP BY m.k ORDER BY CASE WHEN k = $1 THEN $2 ELSE k END",
+                        vec![3, 0],
+                        vec![2, 3, 1],
+                    ),
+                    ("GROUP BY k + $1 ORDER BY k + $1", vec![0], vec![3, 1, 2]),
+                ] {
+                    let sql = format!("SELECT COUNT(*) AS k{window} FROM {source} {rest}");
+                    let values: Vec<_> = params.into_iter().map(stoolap::Value::Integer).collect();
+                    let got = db
+                        .prepare(&sql)
+                        .and_then(|statement| statement.query(values))
+                        .and_then(|rows| {
+                            rows.map(|row| row.and_then(|row| row.get::<i64>(0)))
+                                .collect::<stoolap::Result<Vec<_>>>()
+                        })
+                        .map_err(|e| e.to_string());
+                    if got != Ok(want.clone()) {
+                        wrong.push(format!("{mode}: {sql}\n  got  {got:?}\n  want {want:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_grouped_query_tells_a_merged_column_from_its_sides() {
+    let db = grouped_tables("order_by_merged_column");
+    let mut wrong = Vec::new();
+    for source in ["m JOIN q USING (k)", "m NATURAL JOIN q"] {
+        for window in ["", ", SUM(COUNT(*)) OVER () AS w"] {
+            for (rest, want) in [
+                ("GROUP BY k ORDER BY k + 0", Ok(vec![3, 1, 2])),
+                ("GROUP BY m.k ORDER BY m.k + 0", Ok(vec![3, 1, 2])),
+                ("GROUP BY k ORDER BY m.k", Err("m.k")),
+                ("GROUP BY k ORDER BY m.k + 0", Err("m.k")),
+                ("GROUP BY k HAVING m.k > 1", Err("m.k")),
+                ("GROUP BY m.k ORDER BY k + 0", Err("k")),
+            ] {
+                let sql = format!("SELECT COUNT(*) AS c{window} FROM {source} {rest}");
+                check(&db, &sql, want, &mut wrong);
+            }
+        }
+    }
+    // The right side's k = 9 has no row of m, so m.k is not the merged value there
+    db.execute("INSERT INTO q VALUES (4, 9)", ()).unwrap();
+    for window in ["", ", SUM(COUNT(*)) OVER () AS w"] {
+        for (item, want) in [("k", Ok(vec![1, 2, 3, 9])), ("m.k", Err("m.k"))] {
+            let sql = format!(
+                "SELECT {item}, COUNT(*) AS c{window} FROM m RIGHT JOIN q USING (k) \
+                 GROUP BY k ORDER BY k"
+            );
+            check(&db, &sql, want, &mut wrong);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// `want` is the first column's values, or the name the statement does not find
+fn check(db: &Database, sql: &str, want: Result<Vec<i64>, &str>, wrong: &mut Vec<String>) {
+    let got = first_column(db, sql, &[]);
+    let right = match (&got, &want) {
+        (Ok(got), Ok(want)) => got == want,
+        (Err(got), Err(name)) => got.contains(&format!("Column '{name}' not found")),
+        _ => false,
+    };
+    if !right {
+        wrong.push(format!("{sql}\n  got  {got:?}\n  want {want:?}"));
+    }
+}
+
 #[test]
 fn a_prepared_order_by_name_binds_the_output_column() {
     let db = tables("order_by_alias_prepared");

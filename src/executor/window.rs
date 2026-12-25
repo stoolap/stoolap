@@ -829,7 +829,9 @@ use super::expression::{
     evaluate_once, execute_once, held_once, held_or_compile, literal_value, ExprVM, HeldOnce,
     Program, SharedProgram, SubqueryExecutor,
 };
-use super::query::{order_by_inputs, refuse_ambiguous_inputs, ColumnSource, OutputLayout};
+use super::query::{
+    bound_sort_inputs, order_by_inputs, refuse_ambiguous_inputs, ColumnSource, OutputLayout,
+};
 use super::result::{ColumnarResult, ExecutorResult};
 use super::utils::{
     build_column_index_map, derived_aggregate_column_name, for_each_qualified_star_column,
@@ -1893,11 +1895,21 @@ impl Executor {
                 item: (item < written_items).then_some(item),
                 input: match select_item.source {
                     SelectItemSource::BaseColumn(idx) => Some(idx),
-                    _ => None,
+                    _ => (stmt.columns.get(item))
+                        .and_then(|item| super::aggregation::item_slot(item, group_slots)),
                 },
             })
             .collect();
-        for idx in order_by_inputs(stmt, base_columns) {
+        let bound = bound_sort_inputs(stmt, base_columns, group_slots);
+        // A GROUPING() call or an aggregate ORDER BY or DISTINCT ON writes
+        // reads its group's value from a column named after the call
+        let calls = super::aggregation::sort_key_call_slots(stmt, group_slots);
+        let inputs = order_by_inputs(stmt, base_columns, &bound).unwrap_or_else(|| {
+            (0..base_columns.len())
+                .filter(|idx| !calls.iter().any(|(_, slot)| slot == idx))
+                .collect()
+        });
+        for idx in inputs {
             if sources.iter().any(|source| source.input == Some(idx)) {
                 continue;
             }
@@ -1913,9 +1925,7 @@ impl Executor {
                 input: Some(idx),
             });
         }
-        // A GROUPING() call or an aggregate ORDER BY or DISTINCT ON writes
-        // reads its group's value from a column named after the call
-        for (key, slot) in super::aggregation::sort_key_call_slots(stmt, group_slots) {
+        for (key, slot) in calls {
             result_columns.push(key.hidden_column_name());
             column_data.push(
                 base_rows
@@ -1931,6 +1941,7 @@ impl Executor {
         let layout = laid_out.then(|| OutputLayout {
             input_columns: crate::common::CompactArc::new(base_columns.to_vec()),
             sources,
+            bound,
         });
         // The rows reach the statement's ORDER BY in row id order, which its
         // ties keep, whatever order the windows read them in

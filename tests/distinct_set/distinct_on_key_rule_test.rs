@@ -106,6 +106,93 @@ const SHAPES: &[(&str, &str)] = &[
 ];
 
 #[test]
+fn a_grouped_or_windowed_key_reads_an_alias_from_its_row() {
+    let db = Database::open("memory://distinct_on_key_rule_alias").unwrap();
+    fill(&db);
+    // Each group of `a` holds six rows, SUM(id) odd in all five
+    let shapes: &[(&str, &[Option<i64>])] = &[
+        // An alias alone, then beside a column, an aggregate, a GROUP BY
+        // expression or a window the list does not show
+        (
+            "SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY a ORDER BY r",
+            &[Some(0), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (r + a) a % 2 AS r FROM t GROUP BY a ORDER BY a",
+            &[Some(0), Some(1), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (r + SUM(id) % 2) a % 2 AS r FROM t GROUP BY a ORDER BY a",
+            &[Some(0), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (r + a % 4) COUNT(*) % 5 AS r FROM t GROUP BY a % 4 \
+             ORDER BY r, a % 4",
+            &[Some(1), Some(1), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (a % 2 + r) a % 2 AS r FROM t GROUP BY r ORDER BY r",
+            &[Some(0), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY ROLLUP(a) \
+             ORDER BY r NULLS LAST",
+            &[Some(0), Some(1), None],
+        ),
+        (
+            "SELECT DISTINCT ON (r + 1) ROW_NUMBER() OVER (ORDER BY id) % 2 AS r FROM t \
+             ORDER BY r",
+            &[Some(0), Some(1)],
+        ),
+        (
+            "SELECT DISTINCT ON (r + RANK() OVER (ORDER BY a)) a % 2 AS r FROM t GROUP BY a \
+             ORDER BY a",
+            &[Some(0), Some(1), Some(1)],
+        ),
+        (
+            "SELECT (SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY a \
+             ORDER BY r DESC LIMIT 1)",
+            &[Some(1)],
+        ),
+        (
+            "SELECT COUNT(*) FROM (SELECT DISTINCT ON (r + 1) a % 2 AS r FROM t GROUP BY a) s",
+            &[Some(2)],
+        ),
+        // An ESCAPE reads an alias as any operand does, grouped or not
+        (
+            "SELECT DISTINCT ON (LENGTH(r), 'a' LIKE 'a' ESCAPE r) LENGTH('x') AS n, 'x' AS r \
+             FROM t",
+            &[Some(1)],
+        ),
+        (
+            "SELECT id, 'x' AS r FROM t WHERE id < 3 ORDER BY 'a' LIKE 'a' ESCAPE r, id",
+            &[Some(1), Some(2)],
+        ),
+        // A column of the FROM comes before an alias of its name
+        (
+            "SELECT DISTINCT ON (a + 0) COUNT(*) AS a FROM t GROUP BY a",
+            &[Some(6); 5],
+        ),
+        (
+            "SELECT DISTINCT ON (a + 0) COUNT(*) AS a FROM t JOIN w ON w.id = t.id GROUP BY t.a",
+            &[Some(6); 5],
+        ),
+        (
+            "SELECT DISTINCT ON (a + 0) t.a % 2 AS a FROM t GROUP BY t.a ORDER BY t.a",
+            &[Some(0), Some(1), Some(0), Some(1), Some(0)],
+        ),
+    ];
+    for (sql, want) in shapes {
+        let got: Vec<Option<i64>> = db
+            .query(sql, ())
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert_eq!(got, *want, "{sql}");
+    }
+}
+
+#[test]
 fn a_key_reads_the_source_and_the_groups_without_an_order_by() {
     let db = Database::open("memory://distinct_on_key_rule_sources").unwrap();
     fill(&db);
@@ -259,6 +346,140 @@ fn a_key_reads_parameters_in_a_prepared_statement() {
             .collect();
         assert_eq!(got, want, "a % {modulus}");
     }
+}
+
+fn error(db: &Database, sql: &str) -> String {
+    db.query(sql, ())
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .err()
+        .unwrap_or_else(|| panic!("must fail: {sql}"))
+        .to_string()
+}
+
+#[test]
+fn a_grouped_key_reads_a_drawing_alias_as_its_row_returned_it() {
+    let db = Database::open("memory://distinct_on_key_rule_drawn").unwrap();
+    fill(&db);
+    for item in [
+        "RANDOM() < 0.5",
+        "(SELECT RANDOM() < 0.5)",
+        "RANDOM() + COUNT(*) * 0 < 0.5",
+    ] {
+        for keys in ["r, r IS TRUE", "r IS TRUE, NOT r, COUNT(*) * 0"] {
+            for from in ["t", "t JOIN w ON w.id = t.id"] {
+                let sql =
+                    format!("SELECT DISTINCT ON ({keys}) {item} AS r FROM {from} GROUP BY t.id");
+                for _ in 0..5 {
+                    assert!(rows(&db, &sql).len() <= 2, "{sql}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_reads_a_group_expression_holding_a_subquery() {
+    let db = Database::open("memory://distinct_on_key_rule_group_subquery").unwrap();
+    fill(&db);
+    // `a` holds 0 to 4, so each expression makes five groups and a key over it as many rows
+    for (from, a) in [("t", "a"), ("t JOIN w ON w.id = t.id", "t.a")] {
+        for item in [
+            format!("(SELECT 0) + {a}"),
+            format!("{a} + (SELECT MAX(id) FROM t)"),
+        ] {
+            for window in ["", ", SUM(COUNT(*)) OVER () AS s"] {
+                for (list, group, key) in [
+                    ("COUNT(*)", item.as_str(), item.as_str()),
+                    (item.as_str(), item.as_str(), item.as_str()),
+                    ("COUNT(*)", item.as_str(), &format!("({item}) * 2")),
+                    (&format!("{item} AS r"), "r", "r"),
+                    (&format!("{item} AS r"), "r", item.as_str()),
+                ] {
+                    let sql = format!(
+                        "SELECT DISTINCT ON ({key}) {list}{window} FROM {from} GROUP BY {group}"
+                    );
+                    assert_eq!(rows(&db, &sql).len(), 5, "{sql}");
+                    let sql =
+                        format!("SELECT EXISTS ({sql} OFFSET 4), NOT EXISTS ({sql} OFFSET 5)");
+                    let got: Vec<(bool, bool)> = db
+                        .query(&sql, ())
+                        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                        .map(|row| row.map(|r| (r.get(0).unwrap(), r.get(1).unwrap())).unwrap())
+                        .collect();
+                    assert_eq!(got, [(true, true)], "{sql}");
+                }
+                let sql = format!(
+                    "SELECT DISTINCT ON ({item}) COUNT(*){window} FROM {from} GROUP BY {a} % 2"
+                );
+                let got = error(&db, &sql);
+                assert!(
+                    got.contains(&format!("Column '{a}' not found")),
+                    "{sql}: {got}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_key_over_an_ungrouped_column_never_reads_the_alias_it_shares_a_name_with() {
+    let db = Database::open("memory://distinct_on_key_rule_ungrouped").unwrap();
+    fill(&db);
+    for (sql, name) in [
+        (
+            "SELECT DISTINCT ON (b + 0) 0 - a AS b FROM t GROUP BY a",
+            "'b'",
+        ),
+        (
+            "SELECT DISTINCT ON (b + 0) RANK() OVER (ORDER BY SUM(id)) AS b FROM t GROUP BY a",
+            "'b'",
+        ),
+        // An aggregate's alias hides the column no more than a window's
+        (
+            "SELECT DISTINCT ON (r + b) ROW_NUMBER() OVER (ORDER BY a) AS r, COUNT(*) AS b \
+             FROM t GROUP BY a",
+            "'b'",
+        ),
+        (
+            "SELECT EXISTS (SELECT DISTINCT ON (r + b) ROW_NUMBER() OVER (ORDER BY a) AS r, \
+             COUNT(*) AS b FROM t GROUP BY a)",
+            "'b'",
+        ),
+        // The clause read first names its column: the list, HAVING, the key, ORDER BY
+        ("SELECT DISTINCT ON (b + 0) id, a FROM t GROUP BY a", "'id'"),
+        (
+            "SELECT DISTINCT ON (b + 0) a FROM t GROUP BY a HAVING id > 0",
+            "'id'",
+        ),
+        (
+            "SELECT DISTINCT ON (b + 0) a FROM t GROUP BY a ORDER BY id + 0",
+            "'b'",
+        ),
+        (
+            "SELECT DISTINCT ON (r + nope) a % 2 AS r FROM t GROUP BY a",
+            "'nope'",
+        ),
+    ] {
+        let got = error(&db, sql);
+        assert!(
+            got.contains(&format!("Column {name} not found")),
+            "{sql}: {got}"
+        );
+    }
+    // An EXISTS no row asks checks its keys as its other clauses, when prepared
+    db.execute("CREATE TABLE e (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    for block in [
+        "SELECT DISTINCT ON (b + 0) a FROM t WHERE e.id > 0 GROUP BY a",
+        "SELECT DISTINCT ON (b + 0) 0 - a AS b FROM t WHERE e.id > 0 GROUP BY a",
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM e WHERE EXISTS ({block})");
+        let got = error(&db, &sql);
+        assert!(got.contains("Column 'b' not found"), "{sql}: {got}");
+    }
+    // The same column written two ways is grouped
+    let sql = "SELECT EXISTS (SELECT DISTINCT ON (a + 1) t.a AS a FROM t GROUP BY a, id OFFSET 4)";
+    assert_eq!(rows(&db, sql), ["Boolean(true)"]);
 }
 
 #[test]
