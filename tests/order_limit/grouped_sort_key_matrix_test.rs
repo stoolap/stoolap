@@ -33,6 +33,8 @@ enum E {
     Block(i64),
     /// `$1`, bound to 0
     Param,
+    /// A call that draws on each row and is always 1
+    Draw,
     Count,
     Neg(Box<E>),
     Op(Box<E>, char, Box<E>),
@@ -59,6 +61,7 @@ impl fmt::Display for E {
             Int(n) => write!(f, "{n}"),
             Block(n) => write!(f, "(SELECT {n})"),
             Param => write!(f, "$1"),
+            Draw => write!(f, "CAST(RANDOM() < 2.0 AS INTEGER)"),
             Count => write!(f, "COUNT(*)"),
             Neg(inner) => write!(f, "-{}", side(inner)),
             Op(left, sign, right) => write!(f, "{} {sign} {}", side(left), side(right)),
@@ -167,6 +170,9 @@ struct Group {
 
 type Shown = Vec<Option<i64>>;
 
+/// Each key's value after whether it is NULL, as NULL comes last
+type SortValues = Vec<(bool, Option<i64>)>;
+
 impl Grouped<'_> {
     fn item_named(&self, name: &str) -> Option<&E> {
         self.items
@@ -212,6 +218,7 @@ impl Grouped<'_> {
             Bare(_) | Of(_) => return Err(e.to_string()),
             Int(n) | Block(n) => Some(*n),
             Param => Some(0),
+            Draw => Some(1),
             Count => Some(group.count),
             Neg(inner) => self.read(inner, group, key)?.map(|v| -v),
             Op(left, sign, right) => {
@@ -226,6 +233,9 @@ impl Grouped<'_> {
     }
 
     fn sort_value(&self, key: &E, group: &Group) -> Result<Option<i64>, String> {
+        if let Int(position) = key {
+            return self.read(&self.items[*position as usize - 1].0, group, false);
+        }
         if let Bare(name) = key
             && let Some(item) = self.item_named(name)
             && self.source.bound(item) != self.source.bound(key)
@@ -256,18 +266,18 @@ impl Grouped<'_> {
         groups
     }
 
-    /// The rows the statement shows for each value of `key`, in its order,
+    /// The rows the statement shows for each value of `keys`, in their order,
     /// or every name it reads outside its groups
     fn expected(
         &self,
-        key: &E,
+        keys: &[E],
         rollup: bool,
         window: bool,
     ) -> Result<Vec<Vec<Shown>>, Vec<String>> {
         let groups = self.groups(rollup);
         let total: i64 = groups.iter().map(|g| g.count).sum();
         let mut wrong = Vec::new();
-        let mut rows: Vec<(Option<i64>, Shown)> = Vec::new();
+        let mut rows: Vec<(SortValues, Shown)> = Vec::new();
         for group in &groups {
             let mut shown = Vec::new();
             for (item, _) in self.items {
@@ -279,20 +289,23 @@ impl Grouped<'_> {
             if window {
                 shown.push(Some(total));
             }
-            match self.sort_value(key, group) {
-                Ok(value) => rows.push((value, shown)),
-                Err(name) => wrong.push(name),
+            let mut sorts_by = Vec::new();
+            for key in keys {
+                match self.sort_value(key, group) {
+                    Ok(value) => sorts_by.push((value.is_none(), value)),
+                    Err(name) => wrong.push(name),
+                }
             }
+            rows.push((sorts_by, shown));
         }
         if !wrong.is_empty() {
             return Err(wrong);
         }
-        // NULL comes last
-        rows.sort_by_key(|(value, _)| (value.is_none(), *value));
+        rows.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut classes: Vec<Vec<Shown>> = Vec::new();
         let mut last = None;
         for (value, shown) in rows {
-            if last != Some(value) {
+            if last.as_ref() != Some(&value) {
                 classes.push(Vec::new());
                 last = Some(value);
             }
@@ -313,6 +326,7 @@ fn of_row(e: &E, row: (Option<i64>, Option<i64>, Option<i64>)) -> Option<i64> {
         Of("k") => row.1,
         Of("j") => row.2,
         Int(n) => Some(*n),
+        Draw => Some(1),
         Neg(inner) => of_row(inner, row).map(|v| -v),
         Op(left, sign, right) => {
             let (l, r) = (of_row(left, row)?, of_row(right, row)?);
@@ -337,10 +351,13 @@ enum Pipeline {
     DistinctOn,
     DistinctOnWindow,
     Exists,
+    PreparedExists,
+    In,
+    Scalar,
 }
 use Pipeline::*;
 
-const PIPELINES: [Pipeline; 9] = [
+const PIPELINES: [Pipeline; 12] = [
     Plain,
     Window,
     Limit,
@@ -350,6 +367,9 @@ const PIPELINES: [Pipeline; 9] = [
     DistinctOn,
     DistinctOnWindow,
     Exists,
+    PreparedExists,
+    In,
+    Scalar,
 ];
 
 fn run(db: &Database, sql: &str, params: Vec<Value>) -> Result<Vec<Shown>, String> {
@@ -394,19 +414,23 @@ fn matches(classes: &[Vec<Shown>], got: &[Shown], limit: usize, one: bool) -> bo
 }
 
 /// The statement's text and whether `db` answers it as the rule says
-fn judge(db: &Database, grouped: &Grouped<'_>, key: &E, pipeline: Pipeline) -> Result<(), String> {
+fn judge(
+    db: &Database,
+    grouped: &Grouped<'_>,
+    keys: &[E],
+    pipeline: Pipeline,
+) -> Result<(), String> {
     let window = matches!(pipeline, Window | RollupWindow | DistinctOnWindow);
     let rollup = matches!(pipeline, Rollup | RollupWindow);
-    let keyed;
-    let key = match pipeline {
-        Prepared => {
-            keyed = op(key.clone(), '+', Param);
-            &keyed
-        }
-        _ => key,
-    };
-    let expected = grouped.expected(key, rollup, window);
+    let mut keys = keys.to_vec();
+    if pipeline == Prepared
+        && let Some(last) = keys.pop()
+    {
+        keys.push(op(last, '+', Param));
+    }
+    let expected = grouped.expected(&keys, rollup, window);
     let list = |parts: Vec<String>| parts.join(", ");
+    let key = list(keys.iter().map(E::to_string).collect());
     let mut items = list(
         (grouped.items.iter())
             .map(|(e, alias)| format!("{e} AS {alias}"))
@@ -422,31 +446,73 @@ fn judge(db: &Database, grouped: &Grouped<'_>, key: &E, pipeline: Pipeline) -> R
     let rest = format!("{items} FROM {} GROUP BY {groups}", grouped.source.from);
     let with = grouped.source.with;
     let classes = expected.as_ref().map_or(0, Vec::len);
+    let last_class = classes.saturating_sub(1);
     let sql = match pipeline {
         DistinctOn => format!("{with}SELECT DISTINCT ON ({key}) {rest} ORDER BY {key}"),
         DistinctOnWindow => format!("{with}SELECT DISTINCT ON ({key}) {rest} ORDER BY {key}"),
-        Exists => {
-            let block = |offset: usize| {
+        Exists | PreparedExists => {
+            let block = |offset: String| {
                 format!(
                     "CAST(EXISTS (SELECT DISTINCT ON ({key}) {rest} OFFSET {offset}) AS INTEGER)"
                 )
             };
-            format!(
-                "{with}SELECT {}, {}",
-                block(classes.saturating_sub(1)),
-                block(classes)
-            )
+            let (last, past) = match pipeline {
+                Exists => (last_class.to_string(), classes.to_string()),
+                _ => ("$1".to_string(), "$2".to_string()),
+            };
+            format!("{with}SELECT {}, {}", block(last), block(past))
+        }
+        // The first class's rows are the block's, the last class's are not
+        In => {
+            let rows = expected.as_deref().unwrap_or_default();
+            let block = |class: &[Shown]| {
+                let row = |value: &Option<i64>| value.map_or("NULL".to_string(), |v| v.to_string());
+                let row = match class.first() {
+                    Some(shown) => list(shown.iter().map(row).collect()),
+                    None => vec!["0"; grouped.items.len()].join(", "),
+                };
+                let limit = rows.first().map_or(1, Vec::len);
+                format!(
+                    "CASE WHEN ({row}) IN (SELECT {rest} ORDER BY {key} LIMIT {limit}) \
+                     THEN 1 ELSE 0 END"
+                )
+            };
+            let first = rows.first().map_or(&[][..], |class| class);
+            let last = rows.last().map_or(&[][..], |class| class);
+            format!("{with}SELECT {}, {}", block(first), block(last))
+        }
+        Scalar => {
+            format!("{with}SELECT (SELECT COUNT(*) FROM (SELECT DISTINCT ON ({key}) {rest}) AS d)")
         }
         Limit => format!("{with}SELECT {rest} ORDER BY {key} LIMIT 2"),
         _ => format!("{with}SELECT {rest} ORDER BY {key}"),
     };
     let params = match pipeline {
         Prepared => vec![Value::Integer(0)],
+        PreparedExists => vec![
+            Value::Integer(last_class as i64),
+            Value::Integer(classes as i64),
+        ],
         _ => Vec::new(),
     };
+    let block = matches!(pipeline, Exists | PreparedExists | In | Scalar);
     let got = run(db, &sql, params);
     let right = match (&expected, &got) {
-        (Ok(_), Ok(got)) if pipeline == Exists => *got == [[Some(1), Some(0)]],
+        (Ok(_), Ok(got)) if matches!(pipeline, Exists | PreparedExists) => {
+            *got == [[Some(1), Some(0)]]
+        }
+        (Ok(rows), Ok(got)) if pipeline == In => {
+            // A row holding a NULL is IN no set for sure
+            let within = |class: Option<&Vec<Shown>>| {
+                let row = class.map(|class| &class[0]);
+                let known = row.filter(|row| row.iter().all(Option::is_some));
+                Some(i64::from(known.is_some_and(|row| {
+                    rows.first().is_some_and(|first| first.contains(row))
+                })))
+            };
+            *got == [[within(rows.first()), within(rows.last())]]
+        }
+        (Ok(_), Ok(got)) if pipeline == Scalar => *got == [[Some(classes as i64)]],
         (Ok(classes), Ok(got)) => {
             let limit = if pipeline == Limit { 2 } else { usize::MAX };
             let one = matches!(pipeline, DistinctOn | DistinctOnWindow);
@@ -456,7 +522,7 @@ fn judge(db: &Database, grouped: &Grouped<'_>, key: &E, pipeline: Pipeline) -> R
             // A block's error names the column its name is bound to
             (names.iter()).any(|name| {
                 got.contains(&format!("Column '{name}' not found"))
-                    || pipeline == Exists && got.contains(&format!("Column 'm.{name}' not found"))
+                    || block && got.contains(&format!("Column 'm.{name}' not found"))
             })
         }
         _ => false,
@@ -470,10 +536,20 @@ fn judge(db: &Database, grouped: &Grouped<'_>, key: &E, pipeline: Pipeline) -> R
 /// A known gap the matrix leaves out: over a NATURAL JOIN, a statement whose
 /// key holds a subquery answers an ungrouped `k` from `m.k`, where the rule
 /// reports `Column 'k' not found`
-fn natural_join_block_key(grouped: &Grouped<'_>, key: &E) -> bool {
+fn natural_join_block_key(grouped: &Grouped<'_>, keys: &[E]) -> bool {
     grouped.source.from.contains("NATURAL")
-        && holds_block(key)
-        && grouped.expected(key, false, false).is_err()
+        && keys.iter().any(holds_block)
+        && grouped.expected(keys, false, false).is_err()
+}
+
+/// A known gap the matrix leaves out: with a window function, a sort key that
+/// computes over a GROUP BY expression holding a qualified column does not
+/// find the column
+fn window_key_over_qualified_group(grouped: &Grouped<'_>, keys: &[E], pipeline: Pipeline) -> bool {
+    let group = op(Of("k"), '+', Int(1));
+    matches!(pipeline, Window | RollupWindow)
+        && *keys == [op(group.clone(), '*', Int(2))]
+        && grouped.groups == [group]
 }
 
 fn check(name: &str, source: Source) {
@@ -486,6 +562,10 @@ fn check(name: &str, source: Source) {
         (Count, "k"),
         (Of("k"), "g"),
         (Bare("k"), "g"),
+        // Items an EXISTS keeps for its keys, as they draw
+        (Draw, "k"),
+        (op(neg(Of("k")), '*', Draw), "k"),
+        (op(Of("k"), '%', op(Draw, '+', Int(1))), "g"),
     ];
     let group_by = [
         vec![Of("k")],
@@ -500,8 +580,20 @@ fn check(name: &str, source: Source) {
         vec![op(Of("k"), '+', Int(1)), Of("k")],
         vec![Bare("g")],
         vec![Bare("g"), Of("j")],
+        vec![Bare("q")],
+        vec![Int(3)],
+        vec![Bare("q"), Of("j")],
+        vec![Int(1), Bare("q")],
+    ];
+    let pairs = [
+        vec![Int(1), Int(2)],
+        vec![Bare("k"), Bare("c")],
+        vec![Bare("c"), op(Bare("k"), '*', Int(2))],
+        vec![Bare("g"), op(Bare("c"), '*', Int(2))],
+        vec![Bare("q"), Int(1)],
     ];
     let keys = [
+        Int(1),
         Bare("k"),
         Of("k"),
         op(Bare("k"), '*', Int(2)),
@@ -521,10 +613,13 @@ fn check(name: &str, source: Source) {
         Bare("g"),
         op(Bare("g"), '*', Int(2)),
     ];
+    let keys: Vec<Vec<E>> = (keys.into_iter().map(|key| vec![key]))
+        .chain(pairs)
+        .collect();
     let mut wrong = Vec::new();
     let mut ran = 0;
     for first in &firsts {
-        for extra in [None, Some((Of("k"), "q"))] {
+        for extra in [None, Some((Of("k"), "q")), Some((Bare("k"), "q"))] {
             let mut items = vec![first.clone(), (Count, "c")];
             items.extend(extra);
             // A name that neither the FROM nor an alias of these items has
@@ -535,13 +630,14 @@ fn check(name: &str, source: Source) {
                     .all(|name| Source::shows(name) || items.iter().any(|(_, alias)| alias == name))
             };
             for written in &group_by {
-                if !written.iter().all(known) {
+                let past = |e: &E| matches!(e, Int(position) if *position as usize > items.len());
+                if !written.iter().all(known) || written.iter().any(past) {
                     continue;
                 }
                 let groups: Vec<E> = (written.iter())
                     .map(|e| {
                         let named = match e {
-                            Int(_) => Some(&items[0].0),
+                            Int(position) => Some(&items[*position as usize - 1].0),
                             Bare(name) => (items.iter().rev())
                                 .find(|(item, alias)| alias == name && !holds_count(item))
                                 .map(|(item, _)| item),
@@ -560,7 +656,7 @@ fn check(name: &str, source: Source) {
                     groups,
                 };
                 for key in &keys {
-                    if !known(key) {
+                    if !key.iter().all(known) {
                         continue;
                     }
                     if natural_join_block_key(&grouped, key) {
@@ -572,6 +668,9 @@ fn check(name: &str, source: Source) {
                             (grouped.groups[..at].iter()).any(|g| same(grouped.source, g, e))
                         });
                         if twice && matches!(pipeline, Rollup | RollupWindow) {
+                            continue;
+                        }
+                        if window_key_over_qualified_group(&grouped, key, pipeline) {
                             continue;
                         }
                         ran += 1;

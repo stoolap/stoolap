@@ -602,6 +602,72 @@ fn a_key_that_may_skip_an_item_reads_what_its_group_drew() {
 }
 
 #[test]
+fn an_exists_groups_by_what_its_group_by_named_whatever_items_it_keeps() {
+    let db = Database::open("memory://exists_group_names").unwrap();
+    db.execute("CREATE TABLE t (k INTEGER)", ()).unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2), (2)", ())
+        .unwrap();
+    // Every value of an item is the same, so the counts 1 and 2 tell the rows apart
+    let mut wrong = Vec::new();
+    let mut check = |block: &str, rows: i64| {
+        for (offset, want) in [(rows - 1, true), (rows, false)] {
+            let written = format!("SELECT EXISTS ({block} OFFSET {offset})");
+            let bound = format!("SELECT EXISTS ({block} OFFSET $1)");
+            let prepared = db
+                .prepare(&bound)
+                .and_then(|statement| statement.query_one::<bool, _>((offset,)));
+            for (sql, got) in [
+                (written.clone(), db.query_one::<bool, _>(&written, ())),
+                (bound, prepared),
+            ] {
+                if !matches!(got, Ok(got) if got == want) {
+                    wrong.push(format!("{sql}\n  got {got:?}, want {want}"));
+                }
+            }
+        }
+    };
+    for item in ["RANDOM() < 2.0", "TRUE"] {
+        for (group, having, rows) in [
+            ("g", "", 2),
+            ("3", "", 2),
+            ("t.k", "", 2),
+            ("g", "HAVING g > 1", 1),
+            ("3", "HAVING t.k > 1", 1),
+        ] {
+            for keys in ["1, 2", "k, n", "n, CASE WHEN n > 0 THEN g END, 1"] {
+                check(
+                    &format!(
+                        "SELECT DISTINCT ON ({keys}) {item} AS k, COUNT(*) AS n, k AS g \
+                         FROM t GROUP BY {group} {having}"
+                    ),
+                    rows,
+                );
+            }
+        }
+        // An item that is an integer groups every row together, by no position
+        for (group, constant) in [("x", 5), ("x", 1), ("x", 2), ("1", 5), ("1", 2)] {
+            check(
+                &format!(
+                    "SELECT DISTINCT ON (r) {constant} AS x, {item} AS r, COUNT(*) AS n \
+                     FROM t GROUP BY {group}"
+                ),
+                1,
+            );
+            check(
+                &format!("SELECT {constant} AS x, COUNT(*) AS n FROM t GROUP BY {group}"),
+                1,
+            );
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
 fn a_draw_shared_by_keys_that_may_skip_its_item_keeps_the_items_error_there() {
     let db = Database::open("memory://exists_draw_shared_skipped").unwrap();
     for sql in [

@@ -3918,8 +3918,14 @@ fn written_slot(slot: usize, expr: &Expression) -> Expression {
 /// The EXISTS block `stmt`, run as a statement, asked only whether it has
 /// a row: one value per row it returns in place of its SELECT items, each
 /// alias or position that read an item reading its expression, no ORDER
-/// BY; with an item that draws, a value a key reads on every row keeps its
-/// place. What it drops is still bound, as the general path does
+/// BY; with an item that draws, a value a key reads on every row stays
+/// listed. What it drops is still bound, as the general path does.
+///
+/// The run binds its clauses once more, over this list, and must bind each
+/// name as `stmt` does: WHERE, GROUP BY, HAVING and DISTINCT ON hold what
+/// their names were bound to, a bound integer as no position, and an item
+/// that stays is listed under a name no query can write, unless a key's
+/// subquery reads its alias, which then no column of the FROM has
 fn existence(
     executor: &Executor,
     stmt: SelectStatement,
@@ -3960,7 +3966,9 @@ fn existence(
         .as_deref()
         .map(|w| Box::new(with_aliases(w, &stmt.columns, from_names).into_owned()));
     let group_by = GroupByClause {
-        columns: group_by_expressions(executor, &stmt, from_names)?,
+        columns: (group_by_expressions(executor, &stmt, from_names)?.into_iter())
+            .map(no_position)
+            .collect(),
         modifier: stmt.group_by.modifier.clone(),
     };
     let having = stmt
@@ -3977,15 +3985,7 @@ fn existence(
                 Expression::IntegerLiteral(_) if std::ptr::eq(&*bound, key) => Err(
                     Error::invalid_argument(format!("DISTINCT ON key {key} names no column")),
                 ),
-                // An integer item puts every row in one group, which written
-                // as an integer would read as a position
-                Expression::IntegerLiteral(literal) => {
-                    Ok(Expression::BooleanLiteral(BooleanLiteral {
-                        token: literal.token.clone(),
-                        value: true,
-                    }))
-                }
-                _ => Ok(bound.into_owned()),
+                _ => Ok(no_position(bound.into_owned())),
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -4013,7 +4013,7 @@ fn existence(
         }),
     };
     if keeps_items {
-        // A value a key reads on every row stays listed; a drawing `(a, b)` so read, hidden
+        // A value a key reads on every row is listed once; a drawing `(a, b)` so read, by its values
         let aliased = Executor::build_alias_map_excluding(&stmt.columns, Some(from_names));
         let bound: SmallVec<[_; 2]> = (stmt.distinct_on.iter())
             .map(|key| bound_key(key, &stmt, from_names))
@@ -4040,7 +4040,9 @@ fn existence(
                 other => width(other),
             };
             let kept = always(item);
-            if values <= 1 && kept {
+            let nested = (nested_aliases.iter())
+                .any(|name| (aliased.get(name.as_str())).is_some_and(|i| std::ptr::eq(*i, item)));
+            if values <= 1 && kept && nested {
                 continue;
             }
             let mut hide = |value: &Expression| {
@@ -4061,6 +4063,7 @@ fn existence(
                         expressions: names.collect(),
                     }))
                 }
+                _ if kept && values <= 1 => hide(item),
                 _ if kept => item.clone(),
                 // A key that skips the item skips its errors, not its draws
                 _ => with_draws_hidden(item, &group_keys, &mut hide),
@@ -4130,6 +4133,19 @@ fn existence(
         order_by: Vec::new(),
         ..stmt
     })
+}
+
+/// `bound`, what a GROUP BY or DISTINCT ON key was bound to, to bind again:
+/// an integer puts every row in one group as any constant does, but would
+/// read as a position
+fn no_position(bound: Expression) -> Expression {
+    match bound {
+        Expression::IntegerLiteral(literal) => Expression::BooleanLiteral(BooleanLiteral {
+            token: literal.token,
+            value: true,
+        }),
+        other => other,
+    }
 }
 
 /// `sq`'s GROUP BY items as the general path binds a SELECT alias or a
