@@ -26,6 +26,7 @@ pub mod expression;
 pub mod index;
 pub(crate) mod lz4;
 pub mod mvcc;
+pub(crate) mod scan_path;
 pub mod statistics;
 pub mod traits;
 pub mod volume;

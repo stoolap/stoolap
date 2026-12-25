@@ -29,6 +29,7 @@ pub mod hash;
 pub mod i64_map;
 pub mod maps;
 pub(crate) mod names;
+pub(crate) mod path_trace;
 pub mod smart_string;
 pub mod time_compat;
 pub mod version;
