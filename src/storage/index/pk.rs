@@ -1379,7 +1379,7 @@ mod tests {
     #[cfg(feature = "test-failpoints")]
     #[test]
     fn far_keys_left_in_a_kept_table_are_charged_by_its_slots() {
-        use crate::executor::DeadlineSite;
+        use crate::common::deadline::DeadlineSite;
         use crate::test_failpoints::{count_deadline_charges, deadline_charges, keep_deadlines};
         let _guard = crate::test_failpoints::FailpointGuard::new();
         let idx = make_idx();

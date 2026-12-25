@@ -15,8 +15,9 @@
 //! Result trait for query results
 //!
 
+use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::CompactArc;
-use crate::core::{Result, Row};
+use crate::core::{Result, Row, RowVec};
 
 /// QueryResult represents the result of a SQL query
 ///
@@ -194,6 +195,214 @@ impl QueryResult for MemoryResult {
 
     fn rows_affected(&self) -> i64 {
         self.rows_affected
+    }
+}
+
+/// Memory-based result for SELECT queries
+///
+/// This result type stores all rows in memory, suitable for
+/// small to medium result sets.
+/// Storage for result rows - either owned (pooled) or shared via Arc
+enum RowStorage {
+    /// Owned rows - pooled, returns to thread-local cache on drop
+    Owned(RowVec),
+    /// Shared rows from cache - read-only, clone on take
+    Shared(CompactArc<Vec<Row>>),
+}
+
+impl RowStorage {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            RowStorage::Owned(rv) => rv.len(),
+            RowStorage::Shared(rows) => rows.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<&Row> {
+        match self {
+            RowStorage::Owned(rv) => rv.get(index).map(|(_, row)| row),
+            RowStorage::Shared(rows) => rows.get(index),
+        }
+    }
+
+    #[inline]
+    fn take(&mut self, index: usize) -> Row {
+        match self {
+            RowStorage::Owned(rv) => std::mem::take(&mut rv[index].1),
+            // For shared storage, we must clone since we can't take ownership
+            RowStorage::Shared(rows) => rows[index].clone(),
+        }
+    }
+}
+
+pub struct ExecutorResult {
+    /// Column names (Arc for zero-copy sharing with API layer)
+    columns: CompactArc<Vec<String>>,
+    /// Result rows - either owned or shared
+    rows: RowStorage,
+    /// Cached row count to avoid repeated match in next()
+    len: usize,
+    /// Current row index (None before first next())
+    current_index: Option<usize>,
+    /// Whether the result is closed
+    closed: bool,
+    /// Rows affected (0 for SELECT)
+    affected: i64,
+    /// The call's deadline, charged each row, for rows read ahead for it
+    deadline: Deadline,
+    /// The rows stopped at their deadline
+    pub(crate) cancelled: bool,
+}
+
+impl ExecutorResult {
+    /// Create a new memory result with columns and pooled rows
+    pub fn new(columns: Vec<String>, rows: RowVec) -> Self {
+        let len = rows.len();
+        Self {
+            columns: CompactArc::new(columns),
+            rows: RowStorage::Owned(rows),
+            len,
+            current_index: None,
+            closed: false,
+            affected: 0,
+            deadline: Deadline::NONE,
+            cancelled: false,
+        }
+    }
+
+    /// Create a new memory result with Arc columns (zero-copy)
+    pub fn with_arc_columns(columns: CompactArc<Vec<String>>, rows: RowVec) -> Self {
+        let len = rows.len();
+        Self {
+            columns,
+            rows: RowStorage::Owned(rows),
+            len,
+            current_index: None,
+            closed: false,
+            affected: 0,
+            deadline: Deadline::NONE,
+            cancelled: false,
+        }
+    }
+
+    /// Create a new memory result with Arc columns and shared rows (zero-copy for both)
+    pub fn with_arc_columns_shared_rows(
+        columns: CompactArc<Vec<String>>,
+        rows: CompactArc<Vec<Row>>,
+    ) -> Self {
+        let len = rows.len();
+        Self {
+            columns,
+            rows: RowStorage::Shared(rows),
+            len,
+            current_index: None,
+            closed: false,
+            affected: 0,
+            deadline: Deadline::NONE,
+            cancelled: false,
+        }
+    }
+
+    /// Create with columns only (no rows yet)
+    pub fn with_columns(columns: Vec<String>) -> Self {
+        Self::new(columns, RowVec::new())
+    }
+
+    /// Stop the rows with a cancel error once `deadline` has passed, as the
+    /// read they came from would
+    pub(crate) fn with_deadline(mut self, deadline: Deadline) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    /// No more rows: those given within a charge's beat still end at the
+    /// deadline
+    #[cold]
+    #[inline(never)]
+    fn end(&mut self) -> bool {
+        self.closed = true;
+        self.cancelled = self.deadline.check().is_err();
+        false
+    }
+}
+
+impl QueryResult for ExecutorResult {
+    fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
+    fn columns_arc(&self) -> Option<CompactArc<Vec<String>>> {
+        Some(CompactArc::clone(&self.columns))
+    }
+
+    #[inline]
+    fn next(&mut self) -> bool {
+        if self.closed {
+            return false;
+        }
+
+        let next_index = match self.current_index {
+            None => 0,
+            Some(i) => i + 1,
+        };
+
+        if next_index < self.len {
+            if self.deadline.charge(DeadlineSite::Result, 1).is_err() {
+                self.cancelled = true;
+                self.closed = true;
+                return false;
+            }
+            self.current_index = Some(next_index);
+            true
+        } else {
+            self.end()
+        }
+    }
+
+    fn row(&self) -> &Row {
+        match self.current_index {
+            Some(i) => self
+                .rows
+                .get(i)
+                .expect("row() called without successful next()"),
+            _ => panic!("row() called without successful next()"),
+        }
+    }
+
+    fn take_row(&mut self) -> Row {
+        match self.current_index {
+            Some(i) if i < self.rows.len() => self.rows.take(i),
+            _ => panic!("take_row() called without successful next()"),
+        }
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.closed = true;
+        Ok(())
+    }
+
+    fn last_error(&mut self) -> Option<crate::core::Error> {
+        self.cancelled.then_some(crate::core::Error::QueryCancelled)
+    }
+
+    fn rows_affected(&self) -> i64 {
+        self.affected
+    }
+
+    fn exact_len(&self) -> Option<usize> {
+        self.current_index.is_none().then_some(self.len)
+    }
+
+    fn try_into_arc_rows(&mut self) -> Option<CompactArc<Vec<Row>>> {
+        // Take ownership of rows and return as Arc
+        let rows = std::mem::replace(&mut self.rows, RowStorage::Owned(RowVec::new()));
+        self.closed = true; // Mark as consumed
+        match rows {
+            RowStorage::Owned(mut rv) => Some(CompactArc::new(rv.drain_rows().collect())),
+            RowStorage::Shared(arc) => Some(arc),
+        }
     }
 }
 
