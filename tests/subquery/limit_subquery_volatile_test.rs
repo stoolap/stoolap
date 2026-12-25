@@ -683,6 +683,7 @@ fn a_grouped_exists_answers_as_its_block_where_a_key_reads_an_alias_in_a_subquer
             "CASE WHEN COUNT(*) > 0 THEN r = (SELECT r) END",
             "r = (SELECT x.b FROM (SELECT r AS b) AS x)",
             "EXISTS (SELECT r)",
+            "r, (SELECT r) IS NOT NULL",
             "r = r, EXISTS (SELECT 1 FROM t AS u WHERE u.id = 1 AND r = (SELECT r))",
         ] {
             for (list, group) in [
@@ -696,6 +697,10 @@ fn a_grouped_exists_answers_as_its_block_where_a_key_reads_an_alias_in_a_subquer
             ] {
                 // The one group of every row holds no id
                 if item == "id < 5" && !group.contains("GROUP BY") {
+                    continue;
+                }
+                // A bare `r` is one key for each value drawn
+                if item == "RANDOM() < 0.5" && key.starts_with("r,") {
                     continue;
                 }
                 let block = format!("SELECT DISTINCT ON ({key}) {item} AS r{list} FROM t {group}");
@@ -749,14 +754,16 @@ fn a_grouped_exists_computes_an_unread_item_only_where_a_keys_subquery_reads_an_
         ),
         ("9223372036854775807 + id", "Integer overflow"),
     ] {
-        for (key, from, computed) in [
-            ("r = (SELECT r)", "t GROUP BY id", true),
-            ("r, (SELECT r)", "t GROUP BY id", true),
-            ("r", "t GROUP BY id", false),
-            // The key's `r` is the FROM's column, not the alias
-            ("r + (SELECT r)", "c GROUP BY id, c.r", false),
+        for (key, read, from, computed) in [
+            ("r = (SELECT r)", "id AS r", "t GROUP BY id", true),
+            ("r, (SELECT r)", "id AS r", "t GROUP BY id", true),
+            ("r", "id AS r", "t GROUP BY id", false),
+            ("r = r", "id AS r", "t GROUP BY id", false),
+            // The key reads the FROM's column, not the alias
+            ("r + (SELECT r)", "id AS r", "c GROUP BY id, c.r", false),
+            ("id = (SELECT id)", "-id AS id", "t GROUP BY t.id", false),
         ] {
-            let block = format!("SELECT DISTINCT ON ({key}) id AS r, {item} AS unread FROM {from}");
+            let block = format!("SELECT DISTINCT ON ({key}) {read}, {item} AS unread FROM {from}");
             let plain = db
                 .query(&block, ())
                 .and_then(|rows| rows.collect::<stoolap::Result<Vec<_>>>())
