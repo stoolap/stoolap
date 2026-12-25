@@ -42,14 +42,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use smallvec::SmallVec;
 
 use crate::common::SmartString;
+pub use crate::core::ParamVec;
 use crate::core::Value;
-
-/// Type alias for parameter vectors.
-/// Uses SmallVec to avoid heap allocation for queries with ≤8 parameters (the common case).
-pub type ParamVec = SmallVec<[Value; 8]>;
 
 /// Trait for types that can be converted to SQL parameters
 ///

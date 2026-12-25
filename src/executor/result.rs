@@ -459,7 +459,7 @@ pub struct ProjectionResult {
     current_row: Row,
     output_columns: Vec<String>,
     /// The statement's parameters and transaction, for the programs
-    params: Option<crate::common::CompactArc<crate::ParamVec>>,
+    params: Option<crate::common::CompactArc<crate::core::ParamVec>>,
     transaction_id: Option<u64>,
     /// Pending error from a program, reported by `last_error`
     pending_error: Option<crate::core::Error>,

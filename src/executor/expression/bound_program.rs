@@ -15,8 +15,8 @@
 //! A compiled program with the parameters and transaction a statement's run
 //! gives it
 
-use crate::api::params::ParamVec;
 use crate::common::CompactArc;
+use crate::core::ParamVec;
 use crate::executor::context::ExecutionContext;
 
 use super::program::{Program, SharedProgram};

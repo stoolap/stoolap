@@ -147,9 +147,7 @@ impl Parser<'_> {
     /// Parse a SELECT statement
     pub fn parse_select_statement(&mut self) -> Option<SelectStatement> {
         let stmt = self.parse_select_parts()?;
-        Some(crate::executor::prepared_select::set_operation_ordered(
-            stmt,
-        ))
+        Some(super::order_keys::set_operation_ordered(stmt))
     }
 
     /// A SELECT statement as written: a recursive CTE's body keeps its set
@@ -990,10 +988,10 @@ impl Parser<'_> {
         let query = query?;
         // Under WITH RECURSIVE, a body that does not read its own name is an ordinary CTE
         let is_recursive =
-            is_recursive && crate::executor::cte::statement_reads_cte(&query, &name.value);
+            is_recursive && super::cte_reads::statement_reads_cte(&query, &name.value);
         let query = match is_recursive {
             true => query,
-            false => crate::executor::prepared_select::set_operation_ordered(query),
+            false => super::order_keys::set_operation_ordered(query),
         };
 
         // Expect )

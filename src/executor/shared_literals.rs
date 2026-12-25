@@ -22,9 +22,8 @@ use std::sync::Arc;
 use crate::common::KeyMap;
 use smallvec::SmallVec;
 
-use crate::api::params::ParamVec;
 use crate::common::SmartString;
-use crate::core::{Result, Value};
+use crate::core::{ParamVec, Result, Value};
 use crate::parser::ast::{
     Expression, InfixOperator, ParamSlots, Parameter, PrefixOperator, Statement,
 };

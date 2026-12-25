@@ -30,10 +30,9 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, LazyLock};
 
-use crate::api::params::ParamVec;
 use crate::common::{CompactArc, StringMap};
 use crate::core::predicate::PredicateSet;
-use crate::core::{Result, Row, Value};
+use crate::core::{ParamVec, Result, Row, Value};
 
 // Static defaults for ExecutionContext to avoid allocations for empty values.
 // These are shared across all contexts and only require Arc refcount bump on clone.

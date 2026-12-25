@@ -77,7 +77,7 @@ impl ExprKey {
     pub(crate) fn column(name: &str) -> Self {
         let mut hasher = KeyHasher::new();
         hasher.tag(b'I');
-        match super::utils::split_qualified(name) {
+        match super::text::split_qualified(name) {
             Some((qualifier, own)) => hasher.qualified_name(qualifier, own),
             None => hasher.name(name),
         }
@@ -160,7 +160,7 @@ impl KeyHasher {
     /// A qualified column's name, each part lowered on its own
     fn qualified_name(&mut self, qualifier: &str, name: &str) {
         self.lowered(qualifier);
-        self.write_u32(super::utils::QUALIFIER_SEP as u32);
+        self.write_u32(super::text::QUALIFIER_SEP as u32);
         self.name(name);
     }
 
@@ -502,9 +502,9 @@ fn write_statement(stmt: &SelectStatement, hasher: &mut KeyHasher) {
         }
         // A kept plan keeps its output's names, which keep the spelling
         if hasher.exact {
-            match super::utils::item_spelled_name(column) {
+            match super::text::item_spelled_name(column) {
                 Some(name) => hasher.text(name),
-                None => hasher.text(&super::utils::expression_to_string(column)),
+                None => hasher.text(&super::text::expression_to_string(column)),
             }
         }
     }
@@ -685,7 +685,7 @@ mod tests {
 
     #[test]
     fn test_a_column_key_is_the_identifier_key() {
-        use crate::executor::utils::qualified;
+        use crate::parser::text::qualified;
         assert_eq!(ExprKey::column("A'B"), select_key("\"a'b\""));
         assert_eq!(ExprKey::column(&qualified("T", "v")), select_key("t.V"));
         assert_eq!(ExprKey::column(&qualified("a", "Σ")), select_key("a.\"Σ\""));

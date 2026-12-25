@@ -188,9 +188,8 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::params::ParamVec;
     use crate::common::CompactArc;
-    use crate::core::Value;
+    use crate::core::{ParamVec, Value};
     use crate::executor::expression::{CompileContext, ExprCompiler};
     use crate::functions::global_registry;
 
