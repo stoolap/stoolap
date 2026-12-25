@@ -32,12 +32,12 @@
 use crate::core::integer::{integer_neg, integer_op, IntegerOp};
 use crate::core::predicate::sql_compare_op;
 use crate::core::{Operator, Value};
-use crate::executor::utils::{expressions_equivalent, infix_to_operator};
 use crate::expr::compiler::literal_value;
 use crate::parser::ast::{
     BooleanLiteral, Expression, InfixExpression, InfixOperator, IntegerLiteral, PrefixExpression,
     PrefixOperator,
 };
+use crate::parser::comparison::{expressions_equivalent, infix_to_operator};
 use crate::parser::token::{Position, Token, TokenType};
 
 /// Expression simplifier that applies optimization rules
