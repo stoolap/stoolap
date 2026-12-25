@@ -111,7 +111,7 @@ pub(crate) fn number_key(number: &Value) -> Option<Value> {
     match number {
         Value::Integer(_) => Some(number.clone()),
         Value::Float(f) if f.is_nan() => None,
-        Value::Float(f) => Some(match crate::executor::Executor::lossless_float_key(*f) {
+        Value::Float(f) => Some(match crate::core::value::lossless_float_key(*f) {
             Some(i) => Value::Integer(i),
             None => number.clone(),
         }),
@@ -672,7 +672,7 @@ impl<'a> IndexNestedLoopJoinOperator<'a> {
                     // Only a losslessly integral float can equal a PK;
                     // truncation would join 5.5 against row 5
                     Value::Float(f) => {
-                        if let Some(id) = crate::executor::Executor::lossless_float_key(*f) {
+                        if let Some(id) = crate::core::value::lossless_float_key(*f) {
                             self.row_id_buffer.push(id);
                         }
                     }
@@ -1500,7 +1500,7 @@ impl Operator for BatchIndexNestedLoopJoinOperator<'_> {
                     // Only a losslessly integral float can equal a PK;
                     // truncation would join 5.5 against row 5
                     Value::Float(f) => {
-                        if let Some(id) = crate::executor::Executor::lossless_float_key(*f) {
+                        if let Some(id) = crate::core::value::lossless_float_key(*f) {
                             self.row_id_buffer.push(id);
                         }
                     }

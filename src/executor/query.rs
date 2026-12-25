@@ -34,6 +34,7 @@ use crate::storage::traits::transaction::{StatementTable, TableUse};
 use crate::common::{CompactArc, CompactVec, StringMap};
 use crate::core::predicate::{kind, KeySide};
 use crate::core::{DataType, Error, Result, Row, RowVec, Schema, Value, ValueSet, ROWID_SLOT};
+use crate::expr::subquery::has_subqueries;
 use crate::optimizer::ExpressionSimplifier;
 use crate::parser::ast::*;
 use crate::parser::order_keys::{bind_order_key, reads_input, OrderKey};
@@ -1926,7 +1927,7 @@ impl Executor {
                 Expression::IntegerLiteral(_) | Expression::Parameter(_)
             ) && expression_volatility(count, global_registry()) == Volatility::PerCall
         });
-        if !volatile || counts.into_iter().flatten().any(Self::has_subqueries) {
+        if !volatile || counts.into_iter().flatten().any(has_subqueries) {
             return Ok(None);
         }
         self.read_row_counts(stmt, ctx, None).map(Some)
@@ -1951,7 +1952,7 @@ impl Executor {
         ];
         let counts = clauses.iter().filter_map(|(count, _)| *count);
         // Counts without a subquery are evaluated as they are written
-        if !counts.clone().any(Self::has_subqueries) {
+        if !counts.clone().any(has_subqueries) {
             let mut read = smallvec::SmallVec::new();
             for (count, clause) in clauses {
                 if let Some(count) = count {
@@ -2114,7 +2115,7 @@ impl Executor {
         let reads_blocks = [stmt.limit.as_deref(), stmt.offset.as_deref()]
             .into_iter()
             .flatten()
-            .any(Self::has_subqueries);
+            .any(has_subqueries);
         let snapshot_ctx;
         let ctx = if reads_blocks && ctx.statement_snapshot().is_none() {
             snapshot_ctx = self.with_counts_snapshot(ctx)?;
@@ -3118,20 +3119,19 @@ impl Executor {
                 _ => {}
             }
             let whole = computed.len();
-            let reads =
-                !Self::has_subqueries(key) && super::prepared_select::names_any(key, &alias) && {
-                    // An alias or a position there groups by its item
-                    let groups = groups.get_or_init(|| {
-                        (super::aggregation::grouping_items(stmt).into_iter())
-                            .map(|item| {
-                                super::aggregation::grouped_item(stmt, item)
-                                    .map_or(item, |at| unaliased_item(&stmt.columns[at]))
-                            })
-                            .map(ExprKey::of)
-                            .collect()
-                    });
-                    Self::alias_key_parts(key, &aliases, groups, &mut computed)
-                };
+            let reads = !has_subqueries(key) && super::prepared_select::names_any(key, &alias) && {
+                // An alias or a position there groups by its item
+                let groups = groups.get_or_init(|| {
+                    (super::aggregation::grouping_items(stmt).into_iter())
+                        .map(|item| {
+                            super::aggregation::grouped_item(stmt, item)
+                                .map_or(item, |at| unaliased_item(&stmt.columns[at]))
+                        })
+                        .map(ExprKey::of)
+                        .collect()
+                });
+                Self::alias_key_parts(key, &aliases, groups, &mut computed)
+            };
             if !reads {
                 computed.truncate(whole);
                 computed.push(key);
@@ -3197,7 +3197,7 @@ impl Executor {
             };
             if read
                 || Self::item_computing(stmt, key).is_some()
-                || Self::has_subqueries(key)
+                || has_subqueries(key)
                 || super::prepared_select::names_any(key, &alias)
                 || super::prepared_select::qualifies_outside_aggregates(key, registry)
             {
@@ -3592,7 +3592,7 @@ impl Executor {
                 // An expression is read from a column of its own, unless a
                 // SELECT item computes it. A subquery reads
                 // the parent row per row, which the sort does for itself
-                other if !Self::has_subqueries(other) => {
+                other if !has_subqueries(other) => {
                     let key = ExprKey::of(other);
                     if !stmt
                         .columns
@@ -3603,7 +3603,7 @@ impl Executor {
                     }
                 }
                 // One the sort evaluates reads its input columns from the row
-                other if Self::has_subqueries(other) => {
+                other if has_subqueries(other) => {
                     let mut names_input = false;
                     visit_expression_inputs(other, stmt.table_expr.as_deref(), &mut |_, key| {
                         if let OrderKey::Input(qualifier, name) = key {
@@ -4086,7 +4086,7 @@ impl Executor {
                 combine_predicates_with_and(
                     flatten_and_predicates(filter)
                         .into_iter()
-                        .filter(|part| !Self::has_subqueries(part))
+                        .filter(|part| !has_subqueries(part))
                         .collect(),
                 )
             }),
@@ -4243,7 +4243,7 @@ impl Executor {
             Expression::JoinSource(join) => Self::ons_hold_subqueries(join),
             _ => false,
         };
-        join.condition.as_deref().is_some_and(Self::has_subqueries)
+        join.condition.as_deref().is_some_and(has_subqueries)
             || nested(&join.left)
             || nested(&join.right)
     }
@@ -4270,7 +4270,7 @@ impl Executor {
         if let Some(on) = join_source
             .condition
             .as_deref()
-            .filter(|on| Self::has_subqueries(on))
+            .filter(|on| has_subqueries(on))
         {
             self.join_where_family(on)?;
         }
@@ -4294,7 +4294,7 @@ impl Executor {
         };
         let parts = [opened(left), opened(right), opened(cross)];
         for part in parts.iter().flatten() {
-            if Self::has_subqueries(part) {
+            if has_subqueries(part) {
                 self.join_where_family(part)?;
             }
         }
@@ -4304,11 +4304,7 @@ impl Executor {
     /// Why the subqueries of the ON of `join`, a joined side, or of a join it
     /// holds are not all of the forms the prepared blocks run
     fn joined_side_family(&self, join: &JoinTableSource) -> std::result::Result<(), OutOfFamily> {
-        if let Some(on) = join
-            .condition
-            .as_deref()
-            .filter(|on| Self::has_subqueries(on))
-        {
+        if let Some(on) = join.condition.as_deref().filter(|on| has_subqueries(on)) {
             self.join_where_family(on)?;
         }
         for side in [&*join.left, &*join.right] {
@@ -4347,7 +4343,7 @@ impl Executor {
             .chain(&stmt.distinct_on);
         let mut found = false;
         for expr in items.chain(keys) {
-            if Self::has_subqueries(expr) {
+            if has_subqueries(expr) {
                 self.join_where_family(expr)?;
                 found = true;
             }
@@ -4460,17 +4456,17 @@ impl Executor {
             let select: Vec<Option<&Expression>> = stmt
                 .columns
                 .iter()
-                .map(|c| Some(unaliased_item(c)).filter(|e| output && Self::has_subqueries(e)))
+                .map(|c| Some(unaliased_item(c)).filter(|e| output && has_subqueries(e)))
                 .collect();
             let keys: Vec<Option<&Expression>> = stmt
                 .order_by
                 .iter()
-                .map(|ob| Some(&ob.expression).filter(|e| output && Self::has_subqueries(e)))
+                .map(|ob| Some(&ob.expression).filter(|e| output && has_subqueries(e)))
                 .collect();
             let distinct: Vec<Option<&Expression>> = stmt
                 .distinct_on
                 .iter()
-                .map(|key| Some(key).filter(|e| output && Self::has_subqueries(e)))
+                .map(|key| Some(key).filter(|e| output && has_subqueries(e)))
                 .collect();
             let blocks = self.prepare_join_blocks(
                 (join_source, on, Self::inner_on(join_source, join_type)),
@@ -4513,10 +4509,7 @@ impl Executor {
 
         // The plan holds what the join compiles. A join whose ON and WHERE
         // subqueries the blocks run runs them so
-        let on_subqueries = join_source
-            .condition
-            .as_deref()
-            .is_some_and(Self::has_subqueries);
+        let on_subqueries = join_source.condition.as_deref().is_some_and(has_subqueries);
         let plan = compiled.and_then(|slot| self.prepared_join(slot, stmt, ctx));
         let block_sides = plan.as_ref().and_then(|plan| {
             plan.sides(|| self.join_side_schemas(join_source, ctx, true))
@@ -5006,7 +4999,7 @@ impl Executor {
                     combine_predicates_with_and(
                         flatten_and_predicates(right_f)
                             .into_iter()
-                            .filter(|pred| !Self::has_subqueries(pred))
+                            .filter(|pred| !has_subqueries(pred))
                             .collect(),
                     )
                 });
@@ -8277,7 +8270,7 @@ impl Executor {
         // inner fetch, built once so every chunk sees the same predicate; a
         // partial or refused one stays a residual on the joined row
         let inner_filter = right_filter
-            .filter(|rf| run.is_none() || !Self::has_subqueries(rf))
+            .filter(|rf| run.is_none() || !has_subqueries(rf))
             .and_then(|rf| {
                 let rf = crate::executor::utils::strip_table_qualifier(rf, inner_alias);
                 match pushdown::try_pushdown(&rf, inner_table.schema(), Some(ctx)) {
@@ -8603,7 +8596,7 @@ impl Executor {
             let mut programs = BuiltPrograms::new();
             for ob in &stmt.order_by {
                 // A subquery runs only in a prepared plan, never here
-                if Self::has_subqueries(&ob.expression) {
+                if has_subqueries(&ob.expression) {
                     return Ok(None);
                 }
                 let Ok(key) =
@@ -9214,7 +9207,7 @@ impl Executor {
                 .blocks_output(stmt, all_columns, sorted, blocks)
                 .map(Some);
         }
-        if stmt.columns.iter().any(Self::has_subqueries) {
+        if stmt.columns.iter().any(has_subqueries) {
             return Ok(None);
         }
         let mut columns = self.get_output_column_names(&stmt.columns, all_columns, None);
@@ -9502,7 +9495,7 @@ impl Executor {
                     if !matches!(
                         other,
                         Expression::Identifier(_) | Expression::QualifiedIdentifier(_)
-                    ) && match Self::has_subqueries(other) {
+                    ) && match has_subqueries(other) {
                         // The blocks' family keeps out a key naming an alias
                         true => computes_subqueries,
                         false => !Self::reads_a_select_alias(
@@ -9529,7 +9522,7 @@ impl Executor {
                 }
                 // An expression the sort evaluates carries the input columns
                 // it names, which the sort reads by the layout
-                other if Self::has_subqueries(other) => {
+                other if has_subqueries(other) => {
                     visit_expression_inputs(other, from, &mut |_, key| {
                         if let OrderKey::Input(qualifier, name) = key
                             && let Some(idx) = input_column_index(all_columns, qualifier, name)

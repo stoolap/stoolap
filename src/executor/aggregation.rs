@@ -28,6 +28,8 @@ use rayon::prelude::*;
 use crate::common::deadline::DeadlineSite;
 use crate::common::{CompactArc, CompactVec, StringMap};
 use crate::core::{condition_truth, Result, Row, RowVec, Value};
+pub(crate) use crate::expr::calls::grouping_flag_calls;
+use crate::expr::subquery::has_subqueries;
 use crate::functions::aggregate::{
     AggregateState, CallTemplate, ColumnsKey, CompiledAggregate, GroupKey, GroupedAggregates,
 };
@@ -577,7 +579,7 @@ fn ungrouped_read(
     }
     // A set operation's DISTINCT ON keys read its first branch's items alone
     for key in (stmt.distinct_on.iter()).filter(|_| stmt.set_operations.is_empty()) {
-        if !is_alias(key) && !(keyed && Executor::has_subqueries(key)) {
+        if !is_alias(key) && !(keyed && has_subqueries(key)) {
             super::utils::visit_column_refs_outside(key, &skip, &mut |r| check(r, false));
         }
     }
@@ -728,30 +730,6 @@ fn function_calls<'e>(expr: &'e Expression, out: &mut Vec<&'e FunctionCall>) {
         function_calls(child, out);
         Ok(())
     });
-}
-
-/// The one-argument GROUPING() calls whose flags `call` reads: itself, or
-/// one per argument of a GROUPING() call of several, whose value is their
-/// bits; any other call is itself
-pub(crate) fn grouping_flag_calls(
-    call: &FunctionCall,
-) -> smallvec::SmallVec<[std::borrow::Cow<'_, FunctionCall>; 1]> {
-    use std::borrow::Cow;
-    if call.arguments.len() < 2 || !call.function.eq_ignore_ascii_case("GROUPING") {
-        return smallvec::smallvec![Cow::Borrowed(call)];
-    }
-    (call.arguments.iter())
-        .map(|arg| {
-            Cow::Owned(FunctionCall {
-                token: call.token.clone(),
-                function: call.function.clone(),
-                arguments: vec![arg.clone()],
-                is_distinct: false,
-                order_by: Vec::new(),
-                filter: None,
-            })
-        })
-        .collect()
 }
 
 /// Whether the sort computes `key` of `stmt` over its rows: not a name, a
@@ -4142,7 +4120,7 @@ mod tests {
         // A key's subquery that rides as an item gives its value there
         for item in &mut stmt.columns {
             if let Expression::Aliased(aliased) = item
-                && Executor::has_subqueries(&aliased.expression)
+                && has_subqueries(&aliased.expression)
             {
                 *aliased.expression = Expression::NullLiteral(NullLiteral {
                     token: aliased.token.clone(),

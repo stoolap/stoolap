@@ -3610,11 +3610,9 @@ fn stored_key<'k>(
                 .find(|c| eq_names(&c.name_lower, column))
                 .map(|c| c.data_type)?;
             Some(match (data_type, key) {
-                (DataType::Integer, Value::Float(f)) => {
-                    crate::executor::Executor::lossless_float_key(*f)
-                        .map(|i| Cow::Owned(Value::Integer(i)))
-                        .ok_or(())
-                }
+                (DataType::Integer, Value::Float(f)) => crate::core::value::lossless_float_key(*f)
+                    .map(|i| Cow::Owned(Value::Integer(i)))
+                    .ok_or(()),
                 (DataType::Float, Value::Integer(i)) => {
                     crate::core::value::lossless_f64_from_i64(*i)
                         .map(|f| Cow::Owned(Value::Float(f)))

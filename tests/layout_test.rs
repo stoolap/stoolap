@@ -149,6 +149,7 @@ const LAYERS: &[&[&str]] = &[
     &["common", "core"],
     &["functions"],
     &["parser"],
+    &["expr"],
     &["storage"],
     &["optimizer"],
     &["executor", "planner"],
@@ -187,18 +188,8 @@ const UPWARD_READS: &[(&str, &str, usize)] = &[
         1,
     ),
     (
-        "storage/expression/in_list.rs",
-        "executor::Executor::lossless_float_key",
-        1,
-    ),
-    (
         "storage/mvcc/engine/schema_record.rs",
         "executor::Executor::default_of_stored_text",
-        1,
-    ),
-    (
-        "storage/mvcc/table.rs",
-        "executor::Executor::lossless_float_key",
         1,
     ),
     (

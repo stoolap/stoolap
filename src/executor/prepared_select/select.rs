@@ -444,7 +444,7 @@ impl PreparedSelect {
     pub(super) fn constant_where(stmt: &SelectStatement, registry: &FunctionRegistry) -> bool {
         stmt.where_clause
             .as_deref()
-            .is_some_and(|w| !Executor::has_subqueries(w) && has_constant_term(w, registry))
+            .is_some_and(|w| !has_subqueries(w) && has_constant_term(w, registry))
     }
 
     /// The calls of `written`, a later argument not written as a value kept

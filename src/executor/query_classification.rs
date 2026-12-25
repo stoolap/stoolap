@@ -33,6 +33,7 @@ use parking_lot::Mutex;
 
 use crate::executor::utils::expression_contains_aggregate;
 use crate::executor::volatility::expression_volatility;
+use crate::expr::subquery::has_subqueries;
 use crate::functions::Volatility;
 use crate::parser::ast::{
     Expression, FunctionCall, GroupByModifier, SelectStatement, WindowDefinition,
@@ -225,13 +226,13 @@ impl QueryClassification {
             .chain(&stmt.group_by.columns)
             .chain(grouping_set_items(stmt))
             .chain(window_def_items(&windows))
-            .any(super::Executor::has_subqueries);
+            .any(has_subqueries);
         let output_has_subqueries = stmt
             .columns
             .iter()
             .chain(stmt.order_by.iter().map(|ob| &ob.expression))
             .chain(&stmt.distinct_on)
-            .any(super::Executor::has_subqueries);
+            .any(has_subqueries);
 
         // ORDER BY correlated subquery analysis
         let order_by_has_correlated_subqueries = stmt

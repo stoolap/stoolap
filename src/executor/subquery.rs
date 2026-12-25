@@ -15,6 +15,7 @@
 //! Which subqueries an expression or a statement holds, and whether they
 //! read an enclosing row: the rules the prepared families decide by
 
+use crate::expr::subquery::has_subqueries;
 use crate::functions::{global_registry, Volatility};
 use crate::parser::ast::*;
 
@@ -23,62 +24,6 @@ use super::volatility::expression_volatility_in;
 use super::Executor;
 
 impl Executor {
-    /// Check if an expression contains EXISTS or other subqueries that need processing
-    pub(crate) fn has_subqueries(expr: &Expression) -> bool {
-        match expr {
-            Expression::Exists(_) => true,
-            Expression::ScalarSubquery(_) => true,
-            Expression::AllAny(_) => true,
-            Expression::Prefix(prefix) => Self::has_subqueries(&prefix.right),
-            Expression::Infix(infix) => {
-                Self::has_subqueries(&infix.left) || Self::has_subqueries(&infix.right)
-            }
-            Expression::In(in_expr) => {
-                Self::has_subqueries(&in_expr.left) || Self::has_subqueries(&in_expr.right)
-            }
-            Expression::Between(between) => {
-                Self::has_subqueries(&between.expr)
-                    || Self::has_subqueries(&between.lower)
-                    || Self::has_subqueries(&between.upper)
-            }
-            Expression::Aliased(aliased) => Self::has_subqueries(&aliased.expression),
-            Expression::FunctionCall(func) => {
-                func.arguments.iter().any(Self::has_subqueries)
-                    || func.filter.as_deref().is_some_and(Self::has_subqueries)
-                    || func
-                        .order_by
-                        .iter()
-                        .any(|order| Self::has_subqueries(&order.expression))
-            }
-            Expression::Case(case) => {
-                case.value.as_deref().is_some_and(Self::has_subqueries)
-                    || case.when_clauses.iter().any(|w| {
-                        Self::has_subqueries(&w.condition) || Self::has_subqueries(&w.then_result)
-                    })
-                    || case.else_value.as_deref().is_some_and(Self::has_subqueries)
-            }
-            Expression::Cast(cast) => Self::has_subqueries(&cast.expr),
-            Expression::Like(like) => {
-                Self::has_subqueries(&like.left)
-                    || Self::has_subqueries(&like.pattern)
-                    || like.escape.as_deref().is_some_and(Self::has_subqueries)
-            }
-            Expression::List(list) => list.elements.iter().any(Self::has_subqueries),
-            Expression::ExpressionList(list) => list.expressions.iter().any(Self::has_subqueries),
-            Expression::Window(window) => window
-                .function
-                .arguments
-                .iter()
-                .chain(window.function.filter.as_deref())
-                .chain(window.function.order_by.iter().map(|o| &o.expression))
-                .chain(window.partition_by.iter())
-                .chain(window.order_by.iter().map(|o| &o.expression))
-                .chain(window.frame_offsets())
-                .any(Self::has_subqueries),
-            _ => false,
-        }
-    }
-
     /// Check if an expression contains correlated subqueries that reference outer columns.
     /// A correlated subquery references columns from outer tables that are not defined
     /// in the subquery's own FROM clause.
@@ -169,12 +114,12 @@ impl Executor {
     /// True when the SELECT list, HAVING or ORDER BY holds a subquery, which
     /// an aggregation path that reads them raw cannot run
     pub(crate) fn aggregates_hold_subquery(stmt: &SelectStatement) -> bool {
-        stmt.columns.iter().any(Self::has_subqueries)
-            || stmt.having.as_deref().is_some_and(Self::has_subqueries)
+        stmt.columns.iter().any(has_subqueries)
+            || stmt.having.as_deref().is_some_and(has_subqueries)
             || stmt
                 .order_by
                 .iter()
-                .any(|order| Self::has_subqueries(&order.expression))
+                .any(|order| has_subqueries(&order.expression))
     }
 
     /// Whether a subquery under `ctx` reads committed rows no older than a
@@ -204,13 +149,13 @@ impl Executor {
 
     /// Whether a window function, its OVER clause or a named window holds a subquery
     pub(crate) fn windows_hold_subquery(stmt: &SelectStatement) -> bool {
-        stmt.columns.iter().any(Self::has_subqueries)
+        stmt.columns.iter().any(has_subqueries)
             || stmt.window_defs.iter().any(|window| {
-                window.partition_by.iter().any(Self::has_subqueries)
+                window.partition_by.iter().any(has_subqueries)
                     || window
                         .order_by
                         .iter()
-                        .any(|order| Self::has_subqueries(&order.expression))
+                        .any(|order| has_subqueries(&order.expression))
             })
     }
 

@@ -35,6 +35,9 @@ use crate::common::StringMap;
 use crate::core::predicate::kind;
 use crate::core::{DataType, Error, Operator, Row, Schema, Value};
 use crate::executor::operators::index_nested_loop::ColumnSource;
+pub use crate::expr::calls::derived_aggregate_column_name;
+pub(crate) use crate::expr::calls::modifier_outside_aggregate;
+pub use crate::expr::constant::{extract_literal_value, string_literal_value, string_to_datatype};
 use crate::parser::ast::{
     AliasedExpression, BetweenExpression, BooleanLiteral, CastExpression, Expression, FloatLiteral,
     FunctionCall, GroupByModifier, Identifier, InExpression, InfixExpression, InfixOperator,
@@ -416,33 +419,6 @@ pub fn column_name_of(expr: &Expression) -> Option<&SmartString> {
         Expression::Column(column) => Some(&column.name.value),
         _ => None,
     }
-}
-
-/// Extract a literal value from an expression.
-/// Converts AST literal expressions to runtime Values.
-/// Note: double-quoted identifiers are NOT treated as literals here.
-/// They may refer to actual column names, so pushdown should not assume
-/// they are string constants. The VM/compiler handles them correctly via
-/// column-resolution-first-then-string-fallback.
-#[inline]
-pub fn extract_literal_value(expr: &Expression) -> Option<Value> {
-    match expr {
-        Expression::IntegerLiteral(i) => Some(Value::Integer(i.value)),
-        Expression::FloatLiteral(f) => Some(Value::Float(f.value)),
-        Expression::StringLiteral(s) => Some(string_literal_value(s)),
-        Expression::BooleanLiteral(b) => Some(Value::Boolean(b.value)),
-        Expression::NullLiteral(_) => Some(Value::Null(DataType::Text)),
-        _ => None,
-    }
-}
-
-/// The value a string literal stands for: a TIMESTAMP for `TIMESTAMP '...'`,
-/// `DATETIME '...'` and `DATE '...'` when the text parses, a TEXT otherwise
-pub fn string_literal_value(lit: &StringLiteral) -> Value {
-    lit.type_hint
-        .as_deref()
-        .and_then(|hint| crate::core::value::typed_literal_timestamp(hint, &lit.value))
-        .unwrap_or_else(|| Value::Text(lit.value.clone()))
 }
 
 /// Flip a comparison operator for when column and value are swapped.
@@ -1063,22 +1039,6 @@ pub fn add_table_qualifier(expr: &Expression, table_alias: &str) -> Expression {
 // Aggregate Function Utilities
 // ============================================================================
 
-/// The error of `call` written with DISTINCT, ORDER BY or FILTER to a
-/// function `registry` holds no aggregate of: those modifiers shape the
-/// rows an aggregate reads, and no other call reads rows
-pub(crate) fn modifier_outside_aggregate(
-    call: &FunctionCall,
-    registry: &crate::functions::FunctionRegistry,
-) -> Option<String> {
-    let modifier = call.aggregate_modifier()?;
-    (!registry.is_aggregate(&call.function)).then(|| {
-        format!(
-            "{modifier} is allowed only in an aggregate call, and {} is not an aggregate function",
-            call.function.to_uppercase()
-        )
-    })
-}
-
 /// The first form in `statement`, at any depth, that no path answers: a call
 /// [`modifier_outside_aggregate`] refuses, a window function outside a SELECT
 /// list, DISTINCT ON and ORDER BY or inside another call's input, ANY or ALL
@@ -1446,28 +1406,6 @@ pub fn find_sole_column(name: &str, columns: &[String]) -> Option<usize> {
 // Type Conversion Utilities
 // ============================================================================
 
-/// Convert type string to DataType.
-/// Handles common SQL type names like INTEGER, VARCHAR, BOOLEAN, etc.
-pub fn string_to_datatype(type_str: &str) -> DataType {
-    let upper = type_str.to_uppercase();
-    match upper.as_str() {
-        "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "TINYINT" => DataType::Integer,
-        "FLOAT" | "DOUBLE" | "REAL" | "DECIMAL" | "NUMERIC" => DataType::Float,
-        "TEXT" | "VARCHAR" | "CHAR" | "STRING" => DataType::Text,
-        "BOOLEAN" | "BOOL" => DataType::Boolean,
-        "TIMESTAMP" | "DATETIME" | "DATE" | "TIME" => DataType::Timestamp,
-        "JSON" | "JSONB" => DataType::Json,
-        _ => {
-            // Handle VECTOR or VECTOR(N) pattern
-            if upper.starts_with("VECTOR") {
-                DataType::Vector
-            } else {
-                DataType::Text
-            }
-        }
-    }
-}
-
 /// Parse vector dimension from a type string like "VECTOR(768)".
 /// Returns 0 if no dimension is specified.
 pub fn parse_vector_dimension(type_str: &str) -> u16 {
@@ -1485,72 +1423,6 @@ pub fn parse_vector_dimension(type_str: &str) -> u16 {
 // ============================================================================
 // Expression Display Utilities
 // ============================================================================
-
-/// The name a derived table gives an aggregate column it leaves unaliased,
-/// unless a TEXT literal in it would match a column of the other case
-pub fn derived_aggregate_column_name(expr: &Expression) -> Option<String> {
-    let Expression::FunctionCall(func) = expr else {
-        return None;
-    };
-    if !is_aggregate_function(&func.function) || holds_text_literal(expr) {
-        return None;
-    }
-    Some(expression_to_string(expr))
-}
-
-/// Whether a TEXT literal may sit anywhere in `expr`; a kind not walked here counts as holding one
-fn holds_text_literal(expr: &Expression) -> bool {
-    match expr {
-        Expression::StringLiteral(_) => true,
-        Expression::Identifier(_)
-        | Expression::QualifiedIdentifier(_)
-        | Expression::IntegerLiteral(_)
-        | Expression::FloatLiteral(_)
-        | Expression::BooleanLiteral(_)
-        | Expression::NullLiteral(_)
-        | Expression::IntervalLiteral(_)
-        | Expression::Parameter(_)
-        | Expression::Star(_) => false,
-        Expression::FunctionCall(func) => {
-            func.arguments.iter().any(holds_text_literal)
-                || func.filter.as_deref().is_some_and(holds_text_literal)
-                || func
-                    .order_by
-                    .iter()
-                    .any(|o| holds_text_literal(&o.expression))
-        }
-        Expression::Infix(infix) => {
-            holds_text_literal(&infix.left) || holds_text_literal(&infix.right)
-        }
-        Expression::Prefix(prefix) => holds_text_literal(&prefix.right),
-        Expression::Cast(cast) => holds_text_literal(&cast.expr),
-        Expression::Aliased(aliased) => holds_text_literal(&aliased.expression),
-        Expression::Case(case) => {
-            case.value.as_deref().is_some_and(holds_text_literal)
-                || case
-                    .when_clauses
-                    .iter()
-                    .any(|w| holds_text_literal(&w.condition) || holds_text_literal(&w.then_result))
-                || case.else_value.as_deref().is_some_and(holds_text_literal)
-        }
-        Expression::Between(between) => {
-            holds_text_literal(&between.expr)
-                || holds_text_literal(&between.lower)
-                || holds_text_literal(&between.upper)
-        }
-        Expression::In(in_expr) => {
-            holds_text_literal(&in_expr.left) || holds_text_literal(&in_expr.right)
-        }
-        Expression::List(list) => list.elements.iter().any(holds_text_literal),
-        Expression::ExpressionList(list) => list.expressions.iter().any(holds_text_literal),
-        Expression::Like(like) => {
-            holds_text_literal(&like.left)
-                || holds_text_literal(&like.pattern)
-                || like.escape.as_deref().is_some_and(holds_text_literal)
-        }
-        _ => true,
-    }
-}
 
 /// A function call as a result column names it: `COUNT(DISTINCT g)`
 pub fn function_call_to_string(func: &crate::parser::ast::FunctionCall) -> String {

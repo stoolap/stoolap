@@ -104,6 +104,7 @@ use super::{
     query_classification, result, row_count, utils, window, Executor,
 };
 use crate::common::deadline::{Deadline, DeadlineSite};
+use crate::expr::subquery::has_subqueries;
 use crate::planner::block::{self as block_plan, BlockRuns, CallRead};
 use crate::planner::{
     distinct_values_column, keys_ordered_read, nearest_read, ordered_read, scan_choice, KeyRead,

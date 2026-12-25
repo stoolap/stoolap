@@ -82,6 +82,7 @@ pub mod api;
 pub mod common;
 pub mod core;
 pub mod executor;
+pub(crate) mod expr;
 pub mod functions;
 mod heap_profile;
 pub(crate) mod optimizer;
