@@ -44,7 +44,7 @@ mod rules;
 use crate::core::{Schema, Value};
 use crate::executor::context::ExecutionContext;
 use crate::executor::expression::SharedProgram;
-pub(crate) use crate::expr::constant::{coerce_constant, read_as_column};
+pub(crate) use crate::expr::constant::{coerce_constant, read_as_column, scan_compares};
 use crate::parser::ast::{self as ast};
 use crate::storage::expression::Expression as StorageExpr;
 
@@ -140,15 +140,6 @@ impl<'a> PushdownContext<'a> {
         }
         coerce_constant(column_type, value)
     }
-}
-
-/// Whether the scan compares values of `data_type` by the predicate rule;
-/// a JSON or VECTOR comparison is left to the program
-pub(crate) fn scan_compares(data_type: crate::core::DataType) -> bool {
-    !matches!(
-        data_type,
-        crate::core::DataType::Json | crate::core::DataType::Vector
-    )
 }
 
 /// Trait for pushdown rules

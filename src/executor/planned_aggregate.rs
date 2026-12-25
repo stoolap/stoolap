@@ -22,6 +22,7 @@ use crate::common::names::eq_names;
 use crate::common::{CompactArc, CompactVec, SmartString};
 use crate::core::{IndexType, Result, Row, RowVec, Schema, SumAccumulator, Value};
 use crate::parser::ast::{Expression, GroupByModifier, SelectStatement};
+pub(crate) use crate::planner::GlobalSource;
 use crate::storage::expression::Expression as StorageExpr;
 use crate::storage::mvcc::version_store::{AggregateInput, GroupBy};
 use crate::storage::traits::transaction::{StatementTable, TableUse};
@@ -34,22 +35,6 @@ use super::grouped_aggregate::GroupedSource;
 use super::prepared_select::PreparedCalls;
 use super::query_classification::{get_classification, QueryClassification};
 use super::Executor;
-
-/// Where a statement that aggregates one table without grouping reads its
-/// one row from
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GlobalSource {
-    /// Every call from what the table keeps of its rows: the row count, an
-    /// index's distinct count, a column's sum and bounds
-    Stats,
-    /// The one MIN or MAX of a column with an ordered index, from its first
-    /// or last key; a run the index cannot answer takes the stats
-    IndexBound,
-    /// Every call computed by the table over the rows its WHERE passes
-    StorageFiltered,
-    /// The rows read and fed to the calls
-    Scan,
-}
 
 /// The column a call reads, without the table naming it
 fn bare_column(agg: &SqlAggregateFunction) -> &str {

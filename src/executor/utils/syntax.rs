@@ -13,83 +13,15 @@
 // limitations under the License.
 
 use crate::common::{KeySet, SmartString};
-use crate::core::Value;
 use crate::parser::ast::{
-    AliasedExpression, BetweenExpression, BooleanLiteral, CastExpression, Expression, FloatLiteral,
-    FunctionCall, Identifier, InExpression, InfixExpression, InfixOperator, IntegerLiteral,
-    LikeExpression, ListExpression, NullLiteral, PrefixExpression, QualifiedIdentifier,
-    SelectStatement, StringLiteral,
+    AliasedExpression, BetweenExpression, Expression, FunctionCall, Identifier, InExpression,
+    InfixExpression, InfixOperator, LikeExpression, ListExpression, PrefixExpression,
+    QualifiedIdentifier, SelectStatement,
 };
 use crate::parser::text::{name_text, written_call};
 use crate::parser::token::{Position, Token, TokenType};
 
-use super::{expression_to_string, item_spelled_name};
-
-// ============================================================================
-// Token Creation Utilities
-// ============================================================================
-
-/// Helper to create a dummy token for internal AST construction.
-#[inline]
-pub fn dummy_token(literal: &str, token_type: TokenType) -> Token {
-    Token::new(token_type, literal, Position::default())
-}
-
-// ============================================================================
-// Value-to-Expression Conversion
-// ============================================================================
-
-/// Convert a Value to an Expression for use in subquery result replacement
-/// and other internal AST manipulation.
-pub fn value_to_expression(v: &Value) -> Expression {
-    match v {
-        Value::Integer(i) => Expression::IntegerLiteral(IntegerLiteral {
-            token: dummy_token(&i.to_string(), TokenType::Integer),
-            value: *i,
-        }),
-        Value::Float(f) => Expression::FloatLiteral(FloatLiteral {
-            token: dummy_token(&f.to_string(), TokenType::Float),
-            value: *f,
-        }),
-        Value::Text(s) => Expression::StringLiteral(StringLiteral {
-            token: dummy_token(&format!("'{}'", s), TokenType::String),
-            value: s.as_str().into(),
-            type_hint: None,
-        }),
-        Value::Boolean(b) => Expression::BooleanLiteral(BooleanLiteral {
-            token: dummy_token(if *b { "TRUE" } else { "FALSE" }, TokenType::Keyword),
-            value: *b,
-        }),
-        Value::Null(_) => Expression::NullLiteral(NullLiteral {
-            token: dummy_token("NULL", TokenType::Keyword),
-        }),
-        // A timestamp keeps its type through the literal's hint, the way
-        // TIMESTAMP '...' does when written
-        Value::Timestamp(_) => Expression::StringLiteral(StringLiteral {
-            token: dummy_token(&format!("TIMESTAMP '{}'", v), TokenType::String),
-            value: v.to_string().into(),
-            type_hint: Some("TIMESTAMP".into()),
-        }),
-        // JSON and a vector keep theirs through an explicit CAST; a hint
-        // alone would read as the loose one the parser puts on any text
-        // shaped like an object
-        Value::Extension(_) => {
-            let type_name = match v.data_type() {
-                crate::core::DataType::Vector => "VECTOR",
-                _ => "JSON",
-            };
-            Expression::Cast(CastExpression {
-                token: dummy_token("CAST", TokenType::Keyword),
-                expr: Box::new(Expression::StringLiteral(StringLiteral {
-                    token: dummy_token(&format!("'{}'", v), TokenType::String),
-                    value: v.to_string().into(),
-                    type_hint: None,
-                })),
-                type_name: type_name.into(),
-            })
-        }
-    }
-}
+use super::{dummy_token, expression_to_string, item_spelled_name};
 
 // ============================================================================
 // Expression Analysis Utilities

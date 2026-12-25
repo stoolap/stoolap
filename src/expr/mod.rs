@@ -48,6 +48,7 @@ pub(crate) mod members;
 pub(crate) mod once;
 pub(crate) mod ops;
 pub(crate) mod program;
+pub(crate) mod projection;
 mod rename_column;
 pub(crate) mod stored_default;
 pub(crate) mod subquery;
