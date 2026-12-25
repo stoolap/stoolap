@@ -793,8 +793,8 @@ fn held_expressions(
 
 /// Each call `stmt`'s ORDER BY or DISTINCT ON writes whose value `slots`
 /// holds per group, a GROUPING() flag or an aggregate, and each GROUP BY
-/// expression a computed key writes, once, with its slot, but one a hidden
-/// SELECT item computes already
+/// expression a computed key writes, once, with its slot, but one whose
+/// SELECT item the sort reads it from: a hidden one, or an aggregate
 pub(crate) fn sort_key_call_slots(
     stmt: &SelectStatement,
     slots: &KeyMap<ExprKey, usize>,
@@ -819,24 +819,28 @@ pub(crate) fn sort_key_call_slots(
             held_expressions(key, slots, &mut read);
         }
     }
-    // A part of a DISTINCT ON key that rides as a hidden item is carried there
-    read.retain(|(key, _)| !(stmt.columns.iter()).any(|item| hidden_item_key(item) == Some(*key)));
+    let read_from = |item: &Expression, key: ExprKey| match item {
+        Expression::Aliased(aliased) => {
+            ExprKey::from_hidden_column_name(&aliased.alias.value) == Some(key)
+                || is_aggregate_call(&aliased.expression) && ExprKey::of(item) == key
+        }
+        _ => is_aggregate_call(item) && ExprKey::of(item) == key,
+    };
+    read.retain(|(key, _)| !stmt.columns.iter().any(|item| read_from(item, *key)));
     read
 }
 
-/// The expression the hidden SELECT item `item` computes, by which the sort
-/// finds its column; None for an item of the statement as written
-fn hidden_item_key(item: &Expression) -> Option<ExprKey> {
-    match item {
-        Expression::Aliased(aliased) => ExprKey::from_hidden_column_name(&aliased.alias.value),
-        _ => None,
-    }
+fn is_aggregate_call(expr: &Expression) -> bool {
+    matches!(expr, Expression::FunctionCall(call) if is_aggregate_function(&call.function))
 }
 
-/// The slot of `slots` whose value the hidden SELECT item `item` carries to
-/// the sort, which is not collected for it again
-pub(crate) fn hidden_item_slot(item: &Expression, slots: &KeyMap<ExprKey, usize>) -> Option<usize> {
-    slots.get(&hidden_item_key(item)?).copied()
+/// The slot of `slots`, the group items and the aggregates, whose value the
+/// SELECT item `item` shows: the sort's rows hold it there, once
+pub(crate) fn item_slot(item: &Expression, slots: &KeyMap<ExprKey, usize>) -> Option<usize> {
+    match slots.is_empty() {
+        true => None,
+        false => slots.get(&ExprKey::of(item)).copied(),
+    }
 }
 
 /// The column references `expr` writes outside its subqueries, at any depth
@@ -2336,7 +2340,7 @@ impl Executor {
         let hidden_order_by_columns = self.sort_key_columns(
             stmt,
             source_columns,
-            (group_by_count, aggregations.len()),
+            (group_by_count, aggregations),
             (&having_columns, &having_rows),
         )?;
 
@@ -2440,12 +2444,13 @@ impl Executor {
     /// each column of the FROM, `from`, under its name there, from the GROUP
     /// BY item it binds to; and in a column named after its identity, each
     /// GROUP BY expression a computed key writes and, under ROLLUP, CUBE or
-    /// grouping sets, the flag of each GROUPING() call
+    /// grouping sets, the flag of each GROUPING() call. The hidden ones of
+    /// `aggregations` have columns of their own
     fn sort_key_columns(
         &self,
         stmt: &SelectStatement,
         from: &[String],
-        (groups, aggregations): (usize, usize),
+        (groups, aggregations): (usize, &[SqlAggregateFunction]),
         (columns, rows): (&[String], &RowVec),
     ) -> Result<Vec<(String, Vec<Value>)>> {
         let mut keys =
@@ -2458,9 +2463,10 @@ impl Executor {
         let (named, read_all) = uncopied_sort_inputs(stmt, from);
         let mut carried: Vec<(String, usize)> = Vec::new();
         let mut slots = KeyMap::default();
-        if groups > 0 && (computed || !named.is_empty() || !read_all) {
+        let aggregate_at = |slot: usize| aggregations.get(slot.checked_sub(groups)?);
+        if !read_all || groups > 0 && (computed || !named.is_empty()) {
             let group_by = self.parse_group_by(stmt, columns)?;
-            slots = aggregate_slot_keys(&group_by, &[], &[]);
+            slots = aggregate_slot_keys(&group_by, aggregations, &[]);
             if !named.is_empty() {
                 let items = columns.get(..groups).unwrap_or_default();
                 Self::bind_group_columns(stmt, from, &group_by, items, &mut slots);
@@ -2470,9 +2476,11 @@ impl Executor {
                 }));
             }
             if computed {
-                self.bind_grouping_flags(stmt, (&group_by, aggregations), &mut slots, flags_held);
+                let held = (&group_by[..], aggregations.len());
+                self.bind_grouping_flags(stmt, held, &mut slots, flags_held);
                 carried.extend(
                     (sort_key_call_slots(stmt, &slots).into_iter())
+                        .filter(|(_, slot)| aggregate_at(*slot).is_none())
                         .map(|(key, slot)| (key.hidden_column_name(), slot)),
                 );
             }
@@ -2482,9 +2490,9 @@ impl Executor {
             let copied = Self::select_sources(&stmt.columns, columns, None);
             for (slot, name) in columns.iter().enumerate() {
                 if !carried.iter().any(|(_, held)| *held == slot)
+                    && !aggregate_at(slot).is_some_and(|call| call.hidden)
                     && !copied.iter().any(|source| source.input == Some(slot))
-                    && !(stmt.columns.iter())
-                        .any(|item| hidden_item_slot(item, &slots) == Some(slot))
+                    && !(stmt.columns.iter()).any(|item| item_slot(item, &slots) == Some(slot))
                 {
                     carried.push((name.clone(), slot));
                 }
@@ -4119,23 +4127,123 @@ mod tests {
         ] {
             assert_eq!(carried(sql), want, "{sql}");
         }
-        // A key whose names do not say all it reads has the sort carry each slot no item does
-        let sql = "SELECT DISTINCT ON (r + a % 4) COUNT(*) % 5 AS r FROM t GROUP BY a % 4, id \
-                   ORDER BY (SELECT 1)";
+    }
+
+    /// How often the rows the sort reads hold the value of each group item
+    /// and aggregate of `sql`, by its name
+    fn held_for_the_sort(executor: &Executor, sql: &str) -> Vec<(String, usize)> {
         let mut statements = crate::parser::parse_sql(sql).unwrap();
         let Statement::Select(stmt) = statements.remove(0) else {
             panic!("{sql} is no SELECT");
         };
         let classification = crate::executor::query_classification::get_classification(&stmt);
-        let stmt = Executor::with_distinct_on_items(&stmt, &classification).unwrap();
-        let columns = ["a % 4", "id", "COUNT(*)"].map(String::from);
+        let keyed = Executor::with_distinct_on_items(&stmt, &classification);
+        let mut stmt = keyed.unwrap_or(stmt);
+        // A key's subquery that rides as an item gives its value there
+        for item in &mut stmt.columns {
+            if let Expression::Aliased(aliased) = item
+                && Executor::has_subqueries(&aliased.expression)
+            {
+                *aliased.expression = Expression::NullLiteral(NullLiteral {
+                    token: aliased.token.clone(),
+                });
+            }
+        }
+        let stmt = &stmt;
         let from = ["id", "a"].map(String::from);
-        let rows = RowVec::new();
-        let carried = executor
-            .sort_key_columns(&stmt, &from, (2, 1), (&columns, &rows))
-            .unwrap();
-        let names: Vec<&str> = carried.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["id", "COUNT(*)"], "{sql}");
+        let items = executor.parse_group_by(stmt, &from).unwrap();
+        let (aggregations, _) = executor.parse_aggregations(stmt, None).unwrap();
+        let names = items.iter().map(|item| match item {
+            GroupByItem::Column(name) => name.clone(),
+            GroupByItem::Expression { display_name, .. } => display_name.to_string(),
+        });
+        let columns: Vec<String> = names
+            .chain(aggregations.iter().map(|agg| agg.get_column_name()))
+            .collect();
+        // Values no item computes from another
+        let values: Vec<Value> = (0..columns.len() as i64)
+            .map(|at| Value::Integer(1001 + at))
+            .collect();
+        let row = Row::from_values(values.clone());
+        let ctx = ExecutionContext::new();
+        let mut result = if classification.has_window_functions {
+            let mut slots = aggregate_slot_keys(&items, &aggregations, &stmt.columns);
+            let item_names = &columns[..items.len()];
+            Executor::bind_group_columns(stmt, &from, &items, item_names, &mut slots);
+            let groups = [(0, row)];
+            executor
+                .execute_select_with_window_functions_over_groups(
+                    stmt,
+                    &ctx,
+                    (&groups, &columns),
+                    &slots,
+                    (None, None),
+                )
+                .unwrap()
+                .0
+        } else {
+            let slots = AggregateSlots {
+                stmt,
+                written_stmt: stmt,
+                aggregations: &aggregations,
+                group_by_count: items.len(),
+                source_columns: &from,
+                blocks: None,
+                alone: None,
+                held: None,
+            };
+            let mut groups = RowVec::new();
+            groups.push((0, row));
+            executor
+                .finish_aggregation(AggregatePath::General, slots, &ctx, columns.clone(), groups)
+                .unwrap()
+        };
+        assert!(result.next(), "{sql}");
+        let held = result.row();
+        let copies = values
+            .iter()
+            .map(|value| held.iter().filter(|v| *v == value).count());
+        columns.into_iter().zip(copies).collect()
+    }
+
+    #[test]
+    fn a_sort_that_reads_every_slot_holds_each_value_once() {
+        let executor = create_test_executor();
+        let mut wrong = Vec::new();
+        for value in ["a", "a % 4", "COUNT(*)", "SUM(id)"] {
+            for grouped in [" GROUP BY a, a % 4", " GROUP BY a % 4, a", ""] {
+                if grouped.is_empty() && value.starts_with('a') {
+                    continue;
+                }
+                // What has the sort read every slot, and whether windows run
+                for (every, window) in [
+                    ("(SELECT 1)", ""),
+                    ("(SELECT 1)", ", ROW_NUMBER() OVER () AS n"),
+                    ("ROW_NUMBER() OVER ()", ", ROW_NUMBER() OVER () AS n"),
+                ] {
+                    let rest = format!("{window} FROM t{grouped} ORDER BY {every}");
+                    for sql in [
+                        // A hidden item holds the value, a listed one or none
+                        format!("SELECT DISTINCT ON (r + {value}) COUNT(*) % 5 AS r{rest}"),
+                        format!(
+                            "SELECT DISTINCT ON (r + {value}, {every}) COUNT(*) % 5 AS r{window} \
+                             FROM t{grouped}"
+                        ),
+                        format!("SELECT {value} AS x{rest}"),
+                        format!("SELECT {value}{rest}"),
+                        format!("SELECT COUNT(*) % 5 AS r{rest}, r + {value}"),
+                        format!("SELECT COUNT(*) % 5 AS r{rest}, {value}"),
+                    ] {
+                        for (name, copies) in held_for_the_sort(&executor, &sql) {
+                            if copies != 1 {
+                                wrong.push(format!("{copies} of {name}: {sql}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     #[test]

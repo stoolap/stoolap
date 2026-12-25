@@ -1896,13 +1896,19 @@ impl Executor {
                 input: match select_item.source {
                     SelectItemSource::BaseColumn(idx) => Some(idx),
                     _ => (stmt.columns.get(item))
-                        .and_then(|item| super::aggregation::hidden_item_slot(item, group_slots)),
+                        .and_then(|item| super::aggregation::item_slot(item, group_slots)),
                 },
             })
             .collect();
         let bound = bound_sort_inputs(stmt, base_columns, group_slots);
-        let inputs = order_by_inputs(stmt, base_columns, &bound)
-            .unwrap_or_else(|| (0..base_columns.len()).collect());
+        // A GROUPING() call or an aggregate ORDER BY or DISTINCT ON writes
+        // reads its group's value from a column named after the call
+        let calls = super::aggregation::sort_key_call_slots(stmt, group_slots);
+        let inputs = order_by_inputs(stmt, base_columns, &bound).unwrap_or_else(|| {
+            (0..base_columns.len())
+                .filter(|idx| !calls.iter().any(|(_, slot)| slot == idx))
+                .collect()
+        });
         for idx in inputs {
             if sources.iter().any(|source| source.input == Some(idx)) {
                 continue;
@@ -1919,9 +1925,7 @@ impl Executor {
                 input: Some(idx),
             });
         }
-        // A GROUPING() call or an aggregate ORDER BY or DISTINCT ON writes
-        // reads its group's value from a column named after the call
-        for (key, slot) in super::aggregation::sort_key_call_slots(stmt, group_slots) {
+        for (key, slot) in calls {
             result_columns.push(key.hidden_column_name());
             column_data.push(
                 base_rows
@@ -4867,53 +4871,6 @@ mod tests {
         executor
             .execute("INSERT INTO employees VALUES (5, 'Eve', 'Engineering', 95000)")
             .unwrap();
-    }
-
-    #[test]
-    fn a_group_value_a_hidden_item_carries_is_copied_once_for_the_sort() {
-        let executor = create_test_executor();
-        // A window in ORDER BY has the sort carry each group value no column copies
-        let sql = "SELECT DISTINCT ON (r + a % 4) COUNT(*) % 5 AS r, ROW_NUMBER() OVER () AS n \
-                   FROM t GROUP BY a % 4, id ORDER BY ROW_NUMBER() OVER ()";
-        let mut statements = crate::parser::parse_sql(sql).unwrap();
-        let Statement::Select(stmt) = statements.remove(0) else {
-            panic!("{sql} is no SELECT");
-        };
-        let classification = crate::executor::query_classification::get_classification(&stmt);
-        let stmt = Executor::with_distinct_on_items(&stmt, &classification).unwrap();
-        // The slots of the groups: a % 4, id and the count
-        let Expression::Infix(key) = &stmt.distinct_on[0] else {
-            panic!("the key of {sql} adds two values");
-        };
-        let mut slots = KeyMap::default();
-        slots.insert(ExprKey::of(&key.right), 0);
-        slots.insert(ExprKey::column("id"), 1);
-        slots.insert(ExprKey::of(&stmt.columns[0]), 2);
-        let columns = ["a % 4", "id", "COUNT(*)"].map(String::from);
-        let groups = [(
-            0,
-            Row::from_values([10, 20, 1].map(Value::Integer).to_vec()),
-        )];
-        let ctx = ExecutionContext::new();
-        let (mut result, _) = executor
-            .execute_select_with_window_functions_internal(
-                &stmt,
-                &ctx,
-                &groups,
-                &columns,
-                &slots,
-                None,
-                None,
-                (None, None),
-            )
-            .unwrap();
-        assert!(result.next());
-        for value in [10, 20] {
-            let copies = (result.row().iter())
-                .filter(|held| **held == Value::Integer(value))
-                .count();
-            assert_eq!(copies, 1, "{value} of {sql}: {:?}", result.row());
-        }
     }
 
     #[test]
