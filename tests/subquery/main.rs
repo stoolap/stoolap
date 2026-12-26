@@ -56,6 +56,7 @@ mod point_block_answer_test;
 mod quantified_subquery_bounds_test;
 mod row_count_rule_test;
 mod scalar_subquery_test;
+mod set_first_use_test;
 mod statement_form_blocks_test;
 mod statement_form_rule_test;
 mod subquery_advanced_test;
