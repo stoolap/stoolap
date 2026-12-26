@@ -1437,6 +1437,11 @@ mod alloc_tests {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use stoolap::functions::scalar::SleepFunction;
+    use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
+
     use super::*;
 
     fn split(text: &str) -> Vec<(usize, String)> {
@@ -1640,6 +1645,73 @@ mod tests {
             ..one
         };
         assert_eq!(none.spread(), None);
+    }
+
+    /// Passes `PASSES_LEFT` times, then fails
+    #[derive(Default)]
+    struct PassesThenFails;
+
+    static PASSES_LEFT: AtomicI64 = AtomicI64::new(0);
+
+    impl ScalarFunction for PassesThenFails {
+        fn name(&self) -> &str {
+            "PASSES_THEN_FAILS"
+        }
+
+        fn info(&self) -> FunctionInfo {
+            FunctionInfo {
+                name: "PASSES_THEN_FAILS".into(),
+                ..SleepFunction.info()
+            }
+        }
+
+        fn evaluate(&self, _args: &[Value]) -> stoolap::Result<Value> {
+            match PASSES_LEFT.fetch_sub(1, Ordering::Relaxed) {
+                1.. => Ok(Value::Integer(0)),
+                _ => Err(stoolap::Error::internal("no pass left")),
+            }
+        }
+
+        fn clone_box(&self) -> Box<dyn ScalarFunction> {
+            Box::new(Self)
+        }
+    }
+
+    #[test]
+    fn a_failed_repeat_counts_the_runs_that_passed() {
+        global_registry()
+            .register_scalar::<PassesThenFails>()
+            .unwrap();
+        let db = Database::open("memory://failed_repeat_counts").unwrap();
+        // Three warmup runs and two measured ones, after a first run
+        for (passes, warmup, runs, failed) in [
+            (0, 0, 1, true),
+            (2, 2, 1, true),
+            (3, 3, 1, true),
+            (4, 3, 2, true),
+            (5, 3, 3, false),
+        ] {
+            PASSES_LEFT.store(passes, Ordering::Relaxed);
+            let repeats = repeat(
+                &mut Session::Database(&db),
+                "SELECT PASSES_THEN_FAILS()",
+                &[],
+                Duration::ZERO,
+                (3, 2),
+            );
+            let mut json = Vec::new();
+            repeats.write_json(&mut json).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            assert_eq!(
+                (&json["warmup"], &json["runs"]),
+                (&warmup.into(), &runs.into()),
+                "{passes} passes: {json}"
+            );
+            // Only a measured run gives times
+            assert_eq!(json.get("min_us").is_some(), runs > 1, "{json}");
+            let message = json["failed"].as_str().unwrap_or("");
+            assert_eq!(message.contains("no pass left"), failed, "{json}");
+        }
     }
 
     #[test]

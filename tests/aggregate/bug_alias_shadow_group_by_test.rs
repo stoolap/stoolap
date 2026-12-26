@@ -20,7 +20,6 @@
 //! - Full table scans instead of index seeks
 //! - Correct results but 1650x slower performance
 
-use std::time::Instant;
 use stoolap::Database;
 
 /// Helper: count result rows
@@ -159,63 +158,31 @@ fn test_alias_shadow_correctness() {
 }
 
 #[test]
-fn test_alias_shadow_performance() {
-    // This test verifies the performance difference when alias shadows column
-    let db = setup_candlestick_db("alias_shadow_perf");
+fn a_shadowing_alias_still_reads_through_the_time_index() {
+    let db = setup_candlestick_db("alias_shadow_read_path");
+    // Four rows a minute from midnight: the last 20 of the 500 match
+    insert_test_data(&db, 500);
 
-    // Insert enough data to show performance difference
-    // Use ~2000 rows: enough to see difference but fast for CI
-    insert_test_data(&db, 2000);
-
-    let warmup_count = count_rows(
-        &db,
-        "SELECT COUNT(*) FROM candlesticks WHERE time >= '2026-03-13T00:00:00Z'",
-    );
-    eprintln!("Rows matching WHERE: {}", warmup_count);
-
-    // Benchmark non-shadowing alias
-    let start = Instant::now();
-    for _ in 0..5 {
-        let _ = count_rows(
-            &db,
-            "SELECT TIME_TRUNC('3m', time) AS t, exchange, symbol, MAX(close)
+    for alias in ["t", "time"] {
+        let sql = format!(
+            "SELECT TIME_TRUNC('3m', time) AS {alias}, exchange, symbol, MAX(close)
              FROM candlesticks
-             WHERE time >= '2026-03-13T00:00:00Z'
-             GROUP BY TIME_TRUNC('3m', time), exchange, symbol",
+             WHERE time >= '2026-03-10T02:00:00Z'
+             GROUP BY TIME_TRUNC('3m', time), exchange, symbol"
+        );
+        assert_eq!(count_rows(&db, &sql), 8, "AS {alias}");
+
+        // The paths line names the reads the run took
+        let plan = collect_col0(&db, &format!("EXPLAIN ANALYZE {sql}"));
+        let paths = plan.last().unwrap();
+        assert!(
+            paths.starts_with("Paths: ")
+                && paths.contains("scan.index")
+                && !paths.contains("scan.seq")
+                && plan.iter().any(|line| line.contains("Index idx_time")),
+            "AS {alias}: {plan:#?}"
         );
     }
-    let no_shadow_time = start.elapsed();
-
-    // Benchmark shadowing alias
-    let start = Instant::now();
-    for _ in 0..5 {
-        let _ = count_rows(
-            &db,
-            "SELECT TIME_TRUNC('3m', time) AS time, exchange, symbol, MAX(close)
-             FROM candlesticks
-             WHERE time >= '2026-03-13T00:00:00Z'
-             GROUP BY TIME_TRUNC('3m', time), exchange, symbol",
-        );
-    }
-    let shadow_time = start.elapsed();
-
-    eprintln!(
-        "Non-shadowing: {:?}, Shadowing: {:?}, ratio: {:.1}x",
-        no_shadow_time,
-        shadow_time,
-        shadow_time.as_secs_f64() / no_shadow_time.as_secs_f64()
-    );
-
-    // The shadowing version should not be dramatically slower
-    // Allow 3x overhead as tolerance (the user reports 1650x)
-    let ratio = shadow_time.as_secs_f64() / no_shadow_time.as_secs_f64();
-    assert!(
-        ratio < 10.0,
-        "Alias shadowing causes {:.1}x slowdown (expected < 10x), shadow={:?} vs non-shadow={:?}",
-        ratio,
-        shadow_time,
-        no_shadow_time
-    );
 }
 
 #[test]
