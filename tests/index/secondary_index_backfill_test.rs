@@ -650,14 +650,16 @@ fn a_built_file_left_unattached_is_attached_at_reopen() {
 fn the_maintenance_thread_covers_the_volumes_without_a_pragma() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    // A one-second cycle from the start
-    let db = open(dir.path(), "&checkpoint_interval=1");
+    let db = open(dir.path(), "&cleanup=off");
     create(&db);
     seal_volumes(&db, 2);
     let volumes = files(dir.path(), "t", "vol");
     assert_eq!(volumes.len(), 2);
     db.execute("CREATE INDEX idx_t_k ON t(k)", ()).unwrap();
     assert_eq!(served(&db, 100, 103), (0, 2));
+    db.close().unwrap();
+
+    let db = open(dir.path(), "&cleanup_interval=1");
     let start = std::time::Instant::now();
     loop {
         if served(&db, 100, 103) == (2, 0) {
