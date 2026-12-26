@@ -3577,9 +3577,9 @@ dependencies = [
 
 [[package]]
 name = "stoolap-jemalloc"
-version = "0.1.6"
+version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "775ad052d82e2e6c076e64bd6908996c0ae0a86897c04f4bcfa52f721317f548"
+checksum = "ad627d2d264b861fcd9319eb48673185d7682e47b89b59dfa2b92b2219249b30"
 dependencies = [
  "backtrace",
  "libc",
