@@ -484,15 +484,36 @@ pub fn item_name(expr: &Expression) -> String {
 /// Whether `expr`, or a statement inside it, names an unquoted rowid, or the
 /// row id slot a spelled one reads
 pub(crate) fn expr_names_rowid(expr: &Expression) -> bool {
-    let names = expr_names_rowid;
+    expr_names(expr, &is_rowid_reference)
+}
+
+/// Whether `stmt`, or a statement inside it, names an unquoted rowid
+pub(crate) fn names_rowid(stmt: &SelectStatement) -> bool {
+    statement_names(stmt, &is_rowid_reference)
+}
+
+fn is_rowid_reference(expr: &Expression) -> bool {
     let rowid = |name: &str| crate::core::is_rowid_name(name) || name == crate::core::ROWID_SLOT;
     match expr {
         Expression::Identifier(id) => !id.quoted && rowid(&id.value_lower),
         Expression::QualifiedIdentifier(q) => !q.name.quoted && rowid(&q.name.value_lower),
-        Expression::ScalarSubquery(sq) => names_rowid(&sq.subquery),
-        Expression::Exists(exists) => names_rowid(&exists.subquery),
-        Expression::AllAny(all_any) => names(&all_any.left) || names_rowid(&all_any.subquery),
-        Expression::SubquerySource(source) => names_rowid(&source.subquery),
+        _ => false,
+    }
+}
+
+/// Whether `takes` holds for a part of `expr`, or of a statement inside it,
+/// that has no part of its own, as a name or a qualified star
+pub(crate) fn expr_names(expr: &Expression, takes: &impl Fn(&Expression) -> bool) -> bool {
+    let names = |expr: &Expression| expr_names(expr, takes);
+    let inside = |stmt: &SelectStatement| statement_names(stmt, takes);
+    match expr {
+        Expression::Identifier(_)
+        | Expression::QualifiedIdentifier(_)
+        | Expression::QualifiedStar(_) => takes(expr),
+        Expression::ScalarSubquery(sq) => inside(&sq.subquery),
+        Expression::Exists(exists) => inside(&exists.subquery),
+        Expression::AllAny(all_any) => names(&all_any.left) || inside(&all_any.subquery),
+        Expression::SubquerySource(source) => inside(&source.subquery),
         Expression::JoinSource(join) => {
             names(&join.left) || names(&join.right) || join.condition.as_deref().is_some_and(names)
         }
@@ -507,9 +528,9 @@ pub(crate) fn expr_names_rowid(expr: &Expression) -> bool {
     }
 }
 
-/// Whether `stmt`, or a statement inside it, names an unquoted rowid
-pub(crate) fn names_rowid(stmt: &SelectStatement) -> bool {
-    let names = expr_names_rowid;
+/// [`expr_names`] of any clause of `stmt`
+fn statement_names(stmt: &SelectStatement, takes: &impl Fn(&Expression) -> bool) -> bool {
+    let inside = |stmt: &SelectStatement| statement_names(stmt, takes);
     stmt.columns
         .iter()
         .chain(&stmt.distinct_on)
@@ -519,13 +540,13 @@ pub(crate) fn names_rowid(stmt: &SelectStatement) -> bool {
         .chain(stmt.having.as_deref())
         .chain(stmt.order_by.iter().map(|o| &o.expression))
         .chain(stmt.window_defs.iter().flat_map(|w| w.expressions()))
-        .any(names)
+        .any(|expr| expr_names(expr, takes))
         || stmt
             .with
             .iter()
             .flat_map(|w| &w.ctes)
-            .any(|cte| names_rowid(&cte.query))
-        || stmt.set_operations.iter().any(|op| names_rowid(&op.right))
+            .any(|cte| inside(&cte.query))
+        || stmt.set_operations.iter().any(|op| inside(&op.right))
 }
 
 /// `expr` with each unquoted rowid name outside its subqueries replaced by

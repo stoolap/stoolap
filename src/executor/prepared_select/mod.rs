@@ -95,7 +95,7 @@ use super::result::{
     ScannerResult,
 };
 use super::utils::{
-    bare_name, build_column_index_map, combine_predicates_with_and, expr_names_rowid,
+    bare_name, build_column_index_map, combine_predicates_with_and, expr_names, expr_names_rowid,
     for_each_qualified_star_column, get_table_alias_from_expr, item_name, named_as_written,
     names_rowid, needed_columns, qualified_reference, rowids_respelled, strip_table_qualifier,
     where_without_aggregates,

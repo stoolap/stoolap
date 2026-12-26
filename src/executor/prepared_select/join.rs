@@ -235,9 +235,10 @@ impl JoinBlocks {
 
     /// The columns `stmt`, as `classification` says, reads once more after
     /// the joined row when it aggregates: the table's column each of the
-    /// join's own merged columns reads. A bare name and the table's are two
-    /// columns to a GROUP BY, so each has a place of its own. None where a
-    /// `*` shows each pair once, in one place
+    /// join's own merged columns reads, when `stmt` names both it and the
+    /// merged one. The two are apart to a GROUP BY, so each has a place of
+    /// its own; a statement naming one alone reads it from the one place both
+    /// have. None where a `*` shows each pair once
     pub(crate) fn merged_copies(
         &self,
         stmt: &SelectStatement,
@@ -247,8 +248,30 @@ impl JoinBlocks {
         if !classification.has_aggregation || stmt.columns.iter().any(star) {
             return SmallVec::new();
         }
+        let named = |takes: &dyn Fn(&Expression) -> bool| {
+            (stmt.columns.iter())
+                .chain(&stmt.distinct_on)
+                .chain(&stmt.group_by.columns)
+                .chain(stmt.having.as_deref())
+                .chain(stmt.order_by.iter().map(|ob| &ob.expression))
+                .chain(stmt.window_defs.iter().flat_map(|w| w.expressions()))
+                .any(|expr| expr_names(expr, &takes))
+        };
         self.copied_merges()
             .map(|at| self.scope.merged[at].2)
+            .filter(|&read| {
+                let column = &*self.scope.lower[read];
+                let table = self.scope.table(read).0.map_or("", |table| table.as_str());
+                named(
+                    &|name| matches!(name, Expression::Identifier(id) if id.value_lower == column),
+                ) && named(&|name| match name {
+                    Expression::QualifiedIdentifier(q) => {
+                        q.name.value_lower == column && q.qualifier.value_lower == table
+                    }
+                    Expression::QualifiedStar(star) => eq_names(&star.qualifier, table),
+                    _ => false,
+                })
+            })
             .collect()
     }
 
@@ -267,8 +290,10 @@ impl JoinBlocks {
     /// columns, each merged column with a copy read there
     pub(crate) fn merges_with(&self, copies: &[usize]) -> SmallVec<[(usize, usize, usize); 1]> {
         let mut merges = self.scope.merged.clone();
-        for (copy, at) in (0..copies.len()).zip(self.copied_merges()) {
-            merges[at].2 = self.scope.lower.len() + copy;
+        for at in self.copied_merges() {
+            if let Some(copy) = copies.iter().position(|&read| read == merges[at].2) {
+                merges[at].2 = self.scope.lower.len() + copy;
+            }
         }
         merges
     }

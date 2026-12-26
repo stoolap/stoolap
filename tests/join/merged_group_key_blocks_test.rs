@@ -16,46 +16,77 @@
 //! are two columns to a GROUP BY, and a subquery elsewhere in the statement
 //! changes neither which names it accepts nor the order of its rows.
 
-use stoolap::Database;
+use stoolap::{Database, Value};
+use tempfile::TempDir;
 
-/// Each join, with the table whose column the merged `k` reads
-const JOINS: [(&str, &str); 7] = [
-    ("m NATURAL JOIN q", "m"),
-    ("m JOIN q USING (k)", "m"),
-    ("m NATURAL LEFT JOIN q", "m"),
-    ("m LEFT JOIN q USING (k)", "m"),
-    ("m RIGHT JOIN q USING (k)", "q"),
-    ("m FULL JOIN q USING (k)", "m"),
-    ("m JOIN q USING (k) JOIN r USING (k)", "m"),
+type Row = [Option<i64>; 2];
+
+/// Both sides' keys 1 and 2, which `m` holds twice and once
+const INNER: &[Row] = &[[Some(1), Some(2)], [Some(2), Some(1)]];
+/// And what `m` alone has
+const LEFT: &[Row] = &[
+    [Some(1), Some(2)],
+    [Some(2), Some(1)],
+    [Some(7), Some(1)],
+    [None, Some(1)],
+];
+/// And what `q` alone has
+const RIGHT: &[Row] = &[[Some(1), Some(2)], [Some(2), Some(1)], [Some(9), Some(1)]];
+
+/// Each join, with the table whose column the merged `k` reads and the rows
+/// of a count by either
+const JOINS: [(&str, &str, &[Row]); 6] = [
+    ("m NATURAL JOIN q", "m", INNER),
+    ("m JOIN q USING (k)", "m", INNER),
+    ("m NATURAL LEFT JOIN q", "m", LEFT),
+    ("m LEFT JOIN q USING (k)", "m", LEFT),
+    ("m RIGHT JOIN q USING (k)", "q", RIGHT),
+    ("m JOIN q USING (k) JOIN r USING (k)", "m", INNER),
 ];
 
-type Rows = Result<Vec<Vec<Option<i64>>>, String>;
+const FULL: &str = "m FULL JOIN q USING (k)";
 
-fn setup(name: &str) -> Database {
-    let db = Database::open(&format!("memory://{name}")).unwrap();
-    for sql in [
-        "CREATE TABLE m (id INTEGER PRIMARY KEY, k INTEGER)",
-        "CREATE TABLE q (qid INTEGER PRIMARY KEY, k INTEGER)",
-        "CREATE TABLE r (rid INTEGER PRIMARY KEY, k INTEGER)",
-        "INSERT INTO m VALUES (1, 2), (2, 1), (3, 1), (4, 7), (5, NULL)",
-        "INSERT INTO q VALUES (1, 1), (2, 2), (3, 9)",
-        "INSERT INTO r VALUES (1, 1), (2, 2)",
-        "CREATE TABLE o (oid INTEGER PRIMARY KEY)",
-        "INSERT INTO o VALUES (1), (2)",
-    ] {
-        db.execute(sql, ()).unwrap();
-    }
-    db
+/// The tables in memory, and sealed in a file
+fn setup(name: &str) -> [(Database, TempDir); 2] {
+    let open = |dsn: &str, dir: TempDir, seal: bool| {
+        let db = Database::open(dsn).unwrap();
+        for sql in [
+            "CREATE TABLE m (id INTEGER PRIMARY KEY, k INTEGER)",
+            "CREATE TABLE q (qid INTEGER PRIMARY KEY, k INTEGER)",
+            "CREATE TABLE r (rid INTEGER PRIMARY KEY, k INTEGER)",
+            "INSERT INTO m VALUES (1, 2), (2, 1), (3, 1), (4, 7), (5, NULL)",
+            "INSERT INTO q VALUES (1, 1), (2, 2), (3, 9)",
+            "INSERT INTO r VALUES (1, 1), (2, 2)",
+            "CREATE TABLE o (oid INTEGER PRIMARY KEY)",
+            "INSERT INTO o VALUES (1), (2)",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        if seal {
+            db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        }
+        (db, dir)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let sealed = format!(
+        "file://{}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    );
+    let hot = format!("memory://{name}");
+    [
+        open(&hot, tempfile::tempdir().unwrap(), false),
+        open(&sealed, dir, true),
+    ]
 }
 
-/// The first two columns of each row `sql` returns, or its error
-fn run(db: &Database, sql: &str) -> Rows {
-    let rows = db.query(sql, ()).map_err(|e| e.to_string())?;
+/// The first two columns of each row the prepared `sql` returns, or its error
+fn run(db: &Database, sql: &str, params: Vec<Value>) -> Result<Vec<Row>, String> {
+    let statement = db.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = statement.query(params).map_err(|e| e.to_string())?;
     rows.map(|row| {
         let row = row.map_err(|e| e.to_string())?;
-        (0..2)
-            .map(|at| row.get::<Option<i64>>(at).map_err(|e| e.to_string()))
-            .collect()
+        let value = |at| row.get::<Option<i64>>(at).map_err(|e| e.to_string());
+        Ok([value(0)?, value(1)?])
     })
     .collect()
 }
@@ -72,19 +103,74 @@ fn forms(item: &str, from: &str, group: &str, key: &str) -> [String; 4] {
 
 #[test]
 fn an_ungrouped_merged_column_is_refused_beside_a_subquery() {
-    let db = setup("merged_group_key_refused");
-    for (from, table) in JOINS {
-        let of = format!("{table}.k");
-        for (item, group, key, missing) in [
-            (&*of, &*of, "k + 0", "k"),
-            ("k", &of, "COUNT(*)", "k"),
-            ("k", "k", &format!("{of} + 0"), &of),
-            (&of, "k", "COUNT(*)", &of),
-        ] {
-            for sql in forms(item, from, group, key) {
-                let error = run(&db, &sql).expect_err(&sql);
-                let wanted = format!("Column '{missing}' not found");
-                assert!(error.contains(&wanted), "{sql}\n  got  {error}");
+    let joins = JOINS.iter().map(|&(from, table, _)| (from, table));
+    for (db, _dir) in &setup("merged_group_key_refused") {
+        for (from, table) in joins.clone().chain([(FULL, "m")]) {
+            let of = format!("{table}.k");
+            for (item, group, key, missing) in [
+                (&*of, &*of, "k + 0", "k"),
+                ("k", &of, "COUNT(*)", "k"),
+                ("k", "k", &format!("{of} + 0"), &of),
+                (&of, "k", "COUNT(*)", &of),
+            ] {
+                for sql in forms(item, from, group, key) {
+                    let error = run(db, &sql, vec![]).expect_err(&sql);
+                    let wanted = format!("Column '{missing}' not found");
+                    assert!(error.contains(&wanted), "{sql}\n  got  {error}");
+                }
+            }
+        }
+    }
+}
+
+/// Every clause over the groups reads the grouped name alone; a WHERE reads
+/// the rows, which have both
+#[test]
+fn each_clause_over_the_groups_refuses_the_ungrouped_name() {
+    let one = [[Some(1), Some(2)]];
+    let clauses: [(&str, &str, &str, &[Row]); 5] = [
+        ("{g}", "", "HAVING {n} < $1", &one),
+        ("{g}", "", "HAVING CASE WHEN {n} < $1 THEN TRUE END", &one),
+        (
+            "CASE WHEN {n} < $1 THEN 5 END",
+            "",
+            "ORDER BY 1",
+            &[[Some(5), Some(2)], [None, Some(1)]],
+        ),
+        (
+            "{g}",
+            "",
+            "ORDER BY {n} * (1 - $1)",
+            &[[Some(2), Some(1)], [Some(1), Some(2)]],
+        ),
+        ("{g}", "WHERE {n} < $1", "", &one),
+    ];
+    for (db, _dir) in &setup("merged_group_key_clauses") {
+        for (grouped, other) in [("m.k", "k"), ("k", "m.k")] {
+            for (item, where_, last, wanted) in clauses {
+                let sql = |name: &str| {
+                    format!(
+                        "SELECT {item}, COUNT(*), (SELECT 0) FROM m JOIN q USING (k) {where_} \
+                         GROUP BY {{g}} {last}"
+                    )
+                    .replace("{g}", grouped)
+                    .replace("{n}", name)
+                };
+                let two = || vec![Value::Integer(2)];
+                assert_eq!(
+                    run(db, &sql(grouped), two()).as_deref(),
+                    Ok(wanted),
+                    "{}",
+                    sql(grouped)
+                );
+                let got = run(db, &sql(other), two());
+                if where_.is_empty() {
+                    let error = got.expect_err(&sql(other));
+                    let missing = format!("Column '{other}' not found");
+                    assert!(error.contains(&missing), "{}: {error}", sql(other));
+                } else {
+                    assert_eq!(got.as_deref(), Ok(wanted), "{}", sql(other));
+                }
             }
         }
     }
@@ -92,38 +178,60 @@ fn an_ungrouped_merged_column_is_refused_beside_a_subquery() {
 
 #[test]
 fn a_subquery_reading_the_ungrouped_name_is_refused() {
-    let db = setup("merged_group_key_correlated");
-    let from = "m JOIN q USING (k)";
-    for (item, group, read) in [("m.k", "m.k", "k"), ("k", "k", "m.k")] {
-        let read_of = |read: &str| {
-            format!(
-                "SELECT {item}, (SELECT COUNT(*) FROM o WHERE oid = {read}) \
-                 FROM {from} GROUP BY {group} ORDER BY 1"
-            )
-        };
-        let error = run(&db, &read_of(read)).expect_err(read);
-        assert!(error.contains(&format!("Column '{read}' not found")));
-        let grouped = run(&db, &read_of(group)).unwrap();
-        assert_eq!(grouped, [[Some(1), Some(1)], [Some(2), Some(1)]]);
+    for (db, _dir) in &setup("merged_group_key_correlated") {
+        for (item, group, read) in [("m.k", "m.k", "k"), ("k", "k", "m.k")] {
+            let read_of = |read: &str| {
+                format!(
+                    "SELECT {item}, (SELECT COUNT(*) FROM o WHERE oid = {read}) \
+                     FROM m JOIN q USING (k) GROUP BY {group} ORDER BY 1"
+                )
+            };
+            let error = run(db, &read_of(read), vec![]).expect_err(read);
+            assert!(error.contains(&format!("Column '{read}' not found")));
+            let grouped = run(db, &read_of(group), vec![]).unwrap();
+            assert_eq!(grouped, [[Some(1), Some(1)], [Some(2), Some(1)]]);
+        }
     }
 }
 
 #[test]
 fn a_grouped_name_answers_alike_with_and_without_a_subquery() {
-    let db = setup("merged_group_key_grouped");
-    for (from, table) in JOINS {
-        let of = format!("{table}.k");
-        for (item, group, key) in [
-            ("k", "k", "k"),
-            (&*of, &*of, &*of),
-            ("k", &format!("k, {of}"), &format!("{of}, k")),
-            (&of, &format!("{of}, k"), "k"),
-        ] {
-            let [plain, blocks @ ..] = forms(item, from, group, key);
-            let wanted = run(&db, &plain).expect(&plain);
-            assert!(!wanted.is_empty(), "{plain}");
-            for sql in blocks {
-                assert_eq!(run(&db, &sql).as_ref(), Ok(&wanted), "{sql}");
+    // Of a full join `m.k` is NULL on `q`'s own row, whose merged `k` is 9
+    let merged: &[Row] = &[
+        [Some(1), Some(2)],
+        [Some(2), Some(1)],
+        [Some(7), Some(1)],
+        [Some(9), Some(1)],
+        [None, Some(1)],
+    ];
+    let table: &[Row] = &[
+        [Some(1), Some(2)],
+        [Some(2), Some(1)],
+        [Some(7), Some(1)],
+        [None, Some(2)],
+    ];
+    let table_by_both: &[Row] = &[
+        [Some(1), Some(2)],
+        [Some(2), Some(1)],
+        [Some(7), Some(1)],
+        [None, Some(1)],
+        [None, Some(1)],
+    ];
+    let full = (FULL, "m", [merged, table, merged, table_by_both]);
+    let joins = JOINS.map(|(from, table, rows)| (from, table, [rows; 4]));
+    for (db, _dir) in &setup("merged_group_key_grouped") {
+        for (from, table, wanted) in joins.into_iter().chain([full]) {
+            let of = format!("{table}.k");
+            let shapes = [
+                ("k", "k", "k"),
+                (&*of, &*of, &*of),
+                ("k", &format!("k, {of}"), &format!("{of}, k")),
+                (&of, &format!("{of}, k"), "k"),
+            ];
+            for ((item, group, key), wanted) in shapes.into_iter().zip(wanted) {
+                for sql in forms(item, from, group, key) {
+                    assert_eq!(run(db, &sql, vec![]).as_deref(), Ok(wanted), "{sql}");
+                }
             }
         }
     }
@@ -133,7 +241,6 @@ fn a_grouped_name_answers_alike_with_and_without_a_subquery() {
 /// key sorts by the column it names
 #[test]
 fn a_rollup_over_both_columns_sorts_by_the_one_named() {
-    let db = setup("merged_group_key_rollup");
     let rollup = |list: &str, last: &str| {
         format!(
             "SELECT k, COUNT(*){list} FROM m JOIN q USING (k) GROUP BY ROLLUP(k, m.k) \
@@ -148,11 +255,13 @@ fn a_rollup_over_both_columns_sorts_by_the_one_named() {
         [Some(1), Some(2)],
         [None, Some(3)],
     ];
-    for sql in [
-        rollup("", ""),
-        rollup(", (SELECT 0) AS z", ""),
-        rollup("", " + (SELECT 0)"),
-    ] {
-        assert_eq!(run(&db, &sql).expect(&sql), wanted, "{sql}");
+    for (db, _dir) in &setup("merged_group_key_rollup") {
+        for sql in [
+            rollup("", ""),
+            rollup(", (SELECT 0) AS z", ""),
+            rollup("", " + (SELECT 0)"),
+        ] {
+            assert_eq!(run(db, &sql, vec![]).expect(&sql), wanted, "{sql}");
+        }
     }
 }
