@@ -77,6 +77,9 @@ pub(super) struct Rewritten {
     /// The slot of each enclosing column read, by scope depth and column,
     /// and by its spelling when the holes are kept as written
     outer: KeyMap<(usize, usize, Option<ExprKey>), usize>,
+    /// Each block prepared directly in the block's expressions: its id, and
+    /// the first id past those of the blocks in it
+    blocks: SmallVec<[(u16, u16); 1]>,
 }
 
 impl Builder<'_> {
@@ -1168,9 +1171,57 @@ impl Builder<'_> {
         }
     }
 
+    /// The block `work` holds that was prepared from the same place of the
+    /// statement as `sq` and is asked as `form` asks: an item its SELECT alias
+    /// is read as in several places. One that may draw a value, itself or in
+    /// a block or source it reads, is none, as each read draws its own
+    fn prepared_copy(&self, sq: &SelectStatement, form: Form<'_>, work: &Rewritten) -> Option<u16> {
+        let registry = global_registry();
+        // A view's query is not looked into; a CTE's rows are drawn once
+        let view = |name: &str| {
+            !self.ctes.iter().any(|(cte, _)| cte == name)
+                && !matches!(
+                    self.executor.named(self.ctx, name),
+                    Ok(Named::Cte(_) | Named::Table)
+                )
+        };
+        let fixed_source = |source: &BlockSource| match source {
+            BlockSource::Cte(_) => true,
+            BlockSource::View(..) => false,
+            BlockSource::Derived(run) => !statement_may_draw(&run.statement, registry, &view),
+            BlockSource::Values(values, _) => {
+                !(values.rows.iter().flatten()).any(|v| expression_draws_per_call(v, registry))
+            }
+            BlockSource::AsOf(_, as_of) => !expression_draws_per_call(&as_of.value, registry),
+            BlockSource::Function(function, _) => {
+                registry.table_volatility(&function.function.value) != Volatility::PerCall
+                    && !(function.arguments.iter()).any(|a| expression_draws_per_call(a, registry))
+            }
+        };
+        let fixed = |block: &PreparedSubquery| {
+            !block.draws
+                && block.source.as_ref().is_none_or(fixed_source)
+                && match &block.answer {
+                    Answer::Statement(_, block) => {
+                        !statement_may_draw(&block.run.statement, registry, &view)
+                    }
+                    _ => true,
+                }
+        };
+        work.blocks.iter().find_map(|&(id, end)| {
+            let blocks = &self.subqueries[usize::from(id)..usize::from(end)];
+            let block = blocks.first()?.as_ref()?;
+            // Tokens hold their places, so only a copy is equal
+            (block.asked_as(form) && block.written()? == sq)
+                .then(|| blocks.iter().flatten().all(fixed))
+                .and_then(|fixed| fixed.then_some(id))
+        })
+    }
+
     /// Prepare the block `sq` nested in the block whose chain is `chain`,
-    /// passing on what it reads beyond that block. Returns the mark the
-    /// program compiles by its id: a mark, not a copy of the block
+    /// passing on what it reads beyond that block; a copy of one prepared for
+    /// that block already is that one. Returns the mark the program compiles
+    /// by its id: a mark, not a copy of the block
     fn nested(
         &mut self,
         chain: &Chain<'_>,
@@ -1179,21 +1230,32 @@ impl Builder<'_> {
         form: Form<'_>,
         work: &mut Rewritten,
     ) -> Result<Box<SelectStatement>> {
-        let (nested_id, delegated, reads_this_row) = self.subquery(sq, chain.scopes, id, form)?;
-        work.reads_row |= reads_this_row;
-        // A block run once per run gives every call the values it drew
-        work.draws |= self.subqueries[usize::from(nested_id)]
-            .as_ref()
-            .is_some_and(|nested| nested.draws && nested.runs != BlockRuns::Once);
-        for (slot, value, depth, written) in delegated {
-            if depth == 2 {
-                work.reads_parent = true;
-                work.holes.push((slot, value));
-                work.written.push((slot, written));
-            } else {
-                work.delegated.push((slot, value, depth - 1, written));
+        let nested_id = match id.and_then(|_| self.prepared_copy(sq, form, work)) {
+            // What it reads beyond the block is in `work` already
+            Some(prepared) => prepared,
+            None => {
+                let (nested_id, delegated, reads_this_row) =
+                    self.subquery(sq, chain.scopes, id, form)?;
+                work.reads_row |= reads_this_row;
+                // A block run once per run gives every call the values it drew
+                work.draws |= self.subqueries[usize::from(nested_id)]
+                    .as_ref()
+                    .is_some_and(|nested| nested.draws && nested.runs != BlockRuns::Once);
+                for (slot, value, depth, written) in delegated {
+                    if depth == 2 {
+                        work.reads_parent = true;
+                        work.holes.push((slot, value));
+                        work.written.push((slot, written));
+                    } else {
+                        work.delegated.push((slot, value, depth - 1, written));
+                    }
+                }
+                if let Ok(end) = u16::try_from(self.subqueries.len()) {
+                    work.blocks.push((nested_id, end));
+                }
+                nested_id
             }
-        }
+        };
         let mark = Box::new(SelectStatement {
             param_count: 0,
             token: sq.token.clone(),
@@ -1977,6 +2039,7 @@ impl Builder<'_> {
         let item_keys: KeySet<ExprKey> = items.iter().map(ExprKey::of).collect();
         let mut unread = Rewritten {
             outer: work.outer.clone(),
+            blocks: work.blocks.clone(),
             ..Rewritten::default()
         };
         let mut listed = Vec::new();

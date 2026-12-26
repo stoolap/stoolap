@@ -22,7 +22,7 @@ use stoolap::functions::scalar::SleepFunction;
 use stoolap::functions::{global_registry, FunctionInfo, ScalarFunction};
 use stoolap::Database;
 
-static CALLS: AtomicI64 = AtomicI64::new(0);
+pub(crate) static CALLS: AtomicI64 = AtomicI64::new(0);
 static SERIAL: Mutex<()> = Mutex::new(());
 static REGISTER: Once = Once::new();
 

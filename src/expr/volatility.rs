@@ -29,7 +29,7 @@ use crate::parser::ast::{
 pub(crate) fn expression_volatility(expr: &Expression, registry: &FunctionRegistry) -> Volatility {
     Walk {
         registry,
-        statement_rows: &|_| false,
+        table: &|_| Volatility::Fixed,
         constant: false,
         whole_blocks: false,
         draws: true,
@@ -48,6 +48,25 @@ pub(crate) fn statement_draws_per_call(
     draws_walk(registry).statement(stmt) == Volatility::PerCall
 }
 
+/// Whether `stmt` draws as [`statement_draws_per_call`] asks, or reads at any
+/// depth a table `name` for which `unseen(name)` holds: a view, whose query
+/// its text does not hold
+pub(crate) fn statement_may_draw(
+    stmt: &SelectStatement,
+    registry: &FunctionRegistry,
+    unseen: &dyn Fn(&str) -> bool,
+) -> bool {
+    let table = |name: &str| match unseen(name) {
+        true => Volatility::PerCall,
+        false => Volatility::Fixed,
+    };
+    let walk = Walk {
+        table: &table,
+        ..draws_walk(registry)
+    };
+    walk.statement(stmt) == Volatility::PerCall
+}
+
 /// Whether a call anywhere in `expr`, at any depth of the blocks nested in
 /// it, draws a new value each time `expr` runs
 pub(crate) fn expression_draws_per_call(expr: &Expression, registry: &FunctionRegistry) -> bool {
@@ -57,7 +76,7 @@ pub(crate) fn expression_draws_per_call(expr: &Expression, registry: &FunctionRe
 fn draws_walk(registry: &FunctionRegistry) -> Walk<'_> {
     Walk {
         registry,
-        statement_rows: &|_| false,
+        table: &|_| Volatility::Fixed,
         constant: false,
         whole_blocks: true,
         draws: true,
@@ -72,7 +91,7 @@ fn draws_walk(registry: &FunctionRegistry) -> Walk<'_> {
 pub(crate) fn statement_constant(expr: &Expression, registry: &FunctionRegistry) -> bool {
     Walk {
         registry,
-        statement_rows: &|_| false,
+        table: &|_| Volatility::Fixed,
         constant: true,
         whole_blocks: false,
         draws: true,
@@ -100,7 +119,7 @@ pub(crate) fn statement_constant_in(
 ) -> bool {
     let walk = Walk {
         registry,
-        statement_rows: &|_| false,
+        table: &|_| Volatility::Fixed,
         constant: true,
         whole_blocks: false,
         draws,
@@ -133,7 +152,7 @@ pub(crate) fn expression_volatility_in(
 ) -> Volatility {
     Walk {
         registry,
-        statement_rows,
+        table: &own_rows(statement_rows),
         constant: false,
         whole_blocks: false,
         draws: true,
@@ -142,10 +161,19 @@ pub(crate) fn expression_volatility_in(
     .expression(expr)
 }
 
+/// The volatility of a table's rows: one per statement for the running
+/// statement's own, by `statement_rows`
+fn own_rows(statement_rows: &dyn Fn(&str) -> bool) -> impl Fn(&str) -> Volatility + '_ {
+    |name| match statement_rows(name) {
+        true => Volatility::PerStatement,
+        false => Volatility::Fixed,
+    }
+}
+
 struct Walk<'a> {
     registry: &'a FunctionRegistry,
-    /// Whether a table, by its lowercase name, is a CTE of the running statement
-    statement_rows: &'a dyn Fn(&str) -> bool,
+    /// What the rows of a table, by its lowercase name, count as
+    table: &'a dyn Fn(&str) -> Volatility,
     /// Asked by [`statement_constant`]: what is not one value for the
     /// statement answers PerCall
     constant: bool,
@@ -216,14 +244,8 @@ impl Walk<'_> {
                 .max(self.all(&window.partition_by))
                 .max(self.ordered(&window.order_by))
                 .max(self.frame(window.frame.as_ref())),
-            Expression::TableSource(table) => {
-                let own = if (self.statement_rows)(&table.name.value_lower) {
-                    Volatility::PerStatement
-                } else {
-                    Volatility::Fixed
-                };
-                own.max(optional(table.as_of.as_ref().map(|as_of| &*as_of.value)))
-            }
+            Expression::TableSource(table) => (self.table)(&table.name.value_lower)
+                .max(optional(table.as_of.as_ref().map(|as_of| &*as_of.value))),
             Expression::JoinSource(join) => one(&join.left)
                 .max(one(&join.right))
                 .max(optional(join.condition.as_deref())),
@@ -362,7 +384,7 @@ mod tests {
     ) -> Volatility {
         Walk {
             registry,
-            statement_rows,
+            table: &own_rows(statement_rows),
             constant: false,
             whole_blocks: false,
             draws: true,
