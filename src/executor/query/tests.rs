@@ -65,6 +65,39 @@ fn test_show_tables() {
     assert!(found);
 }
 
+/// `last_error` is the last `next`'s: the error of a row a streaming read
+/// judged in the call is not told before the rows that come first, and once
+#[test]
+fn an_error_met_in_the_call_is_told_at_the_row_that_raised_it() {
+    let executor = create_test_executor();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "INSERT INTO t VALUES (1, '1'), (2, '1'), (3, 'bad'), (4, '1')",
+        "INSERT INTO u VALUES (1)",
+    ] {
+        executor.execute(sql).unwrap();
+    }
+    for item in ["t.id", "t.*", "DISTINCT t.id", "DISTINCT t.*"] {
+        // No row needs the set, so the call reads on to the third row's cast
+        let sql = format!(
+            "SELECT {item} FROM t \
+             WHERE CAST(t.note AS INTEGER) = 1 OR t.id IN (SELECT id + 10 FROM u)"
+        );
+        let mut rows = executor.execute(&sql).unwrap();
+        for id in [1, 2] {
+            assert!(rows.next(), "{sql}");
+            assert!(rows.last_error().is_none(), "row {id}: {sql}");
+            assert_eq!(rows.row().get(0), Some(&Value::Integer(id)), "{sql}");
+        }
+        assert!(!rows.next(), "{sql}");
+        let error = rows.last_error().map(|error| error.to_string());
+        assert!(error.is_some_and(|error| error.contains("bad")), "{sql}");
+        assert!(rows.last_error().is_none() && !rows.next(), "{sql}");
+        assert!(rows.last_error().is_none(), "{sql}");
+    }
+}
+
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_statement_snapshot_is_protected_with_its_sequence() {

@@ -350,6 +350,31 @@ fn a_long_run_from_the_least_to_the_greatest_row_id_reads_its_rows() {
     assert!(scan_paths_taken().contains(&"index_streamed"));
 }
 
+/// The side's scan is open, its index's rows read in steps, when a row has
+/// the set read, which walks the same index of the same table
+#[test]
+fn a_set_read_while_its_own_index_is_streamed_reads_it_without_waiting() {
+    let db = open("memory://limited_index_read_set", 50);
+    db.execute(
+        "INSERT INTO b SELECT value, value FROM generate_series(19950, 19960)",
+        (),
+    )
+    .unwrap();
+    let expected: Vec<i64> = (1..=50).chain(19950..=19960).collect();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        reset_scan_paths();
+        let range = "v > 0 AND (v <= 100 OR v IN (SELECT q.v FROM p AS q WHERE q.v > 19900))";
+        let answer = ids(&db, &join(range, "LIMIT 61"));
+        done.send((answer, scan_paths_taken())).unwrap();
+    });
+    let (answer, paths) = finished
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the read waits for its own scan");
+    assert_eq!(answer, expected);
+    assert!(paths.contains(&"index_streamed"), "{paths:?}");
+}
+
 /// The rows of `sql` in the order it answers them
 fn ordered(db: &Database, sql: &str) -> Vec<i64> {
     let rows = db.query(sql, ()).unwrap();

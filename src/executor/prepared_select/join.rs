@@ -1083,7 +1083,7 @@ impl Executor {
         if limit != Some(0) {
             let mut keep = |id: i64, _: u64, row: Row| kept.keep(id, row);
             let stream = match limit.is_none() && offset == 0 && run.failed_slots.is_none() {
-                true => Take::Stream,
+                true => Take::Ahead,
                 false => Take::Kept,
             };
             // The scan's own answers stop at the rows wanted, which the extra
@@ -1123,7 +1123,7 @@ impl Executor {
                     #[cfg(feature = "test-failpoints")]
                     crate::executor::failpoints::bound_side_read();
                     let rows = Box::new(ScannerResult::new(scan, columns));
-                    let mut filter = RowFilter::from_program(bound).with_context(ctx);
+                    let mut filter = RowFilter::from_program(bound.program).with_context(ctx);
                     // The values the run computed once sit past the statement's own
                     if run.base.len() > ctx.params().len() {
                         filter = filter.with_params(CompactArc::new(run.base.clone()));

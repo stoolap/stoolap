@@ -64,6 +64,15 @@ pub(crate) struct Bound {
     pub(super) pending: SmallVec<[Op; 2]>,
 }
 
+impl Bound {
+    /// Whether the program still asks the run a block: one that does not
+    /// answers a row without it
+    #[inline]
+    pub(super) fn asks_the_run(&self) -> bool {
+        self.program.has_subqueries()
+    }
+}
+
 /// What one run keeps for one subquery
 struct BlockState {
     buffer: RefCell<ParamVec>,
@@ -614,11 +623,7 @@ impl<'a> PreparedRunner<'a> {
     /// The rows of `scan` that `bound` passes, each row read charged against
     /// the deadline; as many rows as the parallel filter takes are judged on
     /// the thread pool, as the general path judges them
-    pub(super) fn drain(
-        &self,
-        mut scan: Box<dyn Scanner>,
-        bound: Option<SharedProgram>,
-    ) -> Result<RowVec> {
+    pub(super) fn drain(&self, mut scan: Box<dyn Scanner>, bound: Option<Bound>) -> Result<RowVec> {
         let mut rows = RowVec::with_capacity(scan.estimated_count().unwrap_or(64));
         while scan.next() {
             self.ctx.charge(DeadlineSite::Scan, 1)?;
@@ -627,8 +632,8 @@ impl<'a> PreparedRunner<'a> {
         if let Some(err) = scan.err() {
             return Err(err.clone());
         }
-        if let Some(bound) = bound {
-            self.judge(&mut rows, &bound, None)?;
+        if let Some(mut bound) = bound {
+            self.judge(&mut rows, &mut bound, None)?;
         }
         Ok(rows)
     }
@@ -636,38 +641,56 @@ impl<'a> PreparedRunner<'a> {
     /// Keeps the rows of `rows` that `bound` passes, in order, or moves them
     /// onto `onto`, leaving `rows` an empty buffer; as many rows as the
     /// parallel filter takes are judged on the thread pool, as the general
-    /// path judges them
+    /// path judges them. Rows are judged here, in order, until the sets
+    /// `bound` asks are read, each by the row that first needs it
     pub(super) fn judge(
         &self,
         rows: &mut RowVec,
-        bound: &SharedProgram,
+        bound: &mut Bound,
         onto: Option<&mut RowVec>,
     ) -> Result<()> {
+        let mut vm = ExprVM::new();
+        // Of the rows judged, those that passed are moved to the front
+        let (mut judged, mut passed) = (0, 0);
+        while judged < rows.len() && bound.asks_the_run() {
+            if self.matches(&mut vm, &bound.program, &rows[judged].1)? {
+                rows.swap(passed, judged);
+                passed += 1;
+            }
+            judged += 1;
+            self.rebound(bound);
+        }
         // A filter on the pool reads no failed slot, so a run with one judges here
         #[cfg(feature = "parallel")]
         if self.failed_slots.is_none()
-            && super::parallel::ParallelConfig::default().should_parallel_filter(rows.len())
+            && super::parallel::ParallelConfig::default()
+                .should_parallel_filter(rows.len() - judged)
         {
-            let mut filter = RowFilter::from_program(bound.clone()).with_context(&self.ctx);
+            let mut filter = RowFilter::from_program(bound.program.clone()).with_context(&self.ctx);
             // The values the run computed once sit past the statement's own
             if self.base.len() > self.ctx.params().len() {
                 filter = filter.with_params(CompactArc::new(self.base.clone()));
             }
             crate::storage::scan_path::ScanPath::ParallelFilter.taken();
+            let front = (judged, passed);
             if let Some(out) = onto {
-                return super::parallel::filter_onto(rows, &filter, out);
+                return super::parallel::filter_onto(rows, front, &filter, out);
             }
             let mut kept = Vec::new();
-            super::parallel::filter_onto(rows, &filter, &mut kept)?;
+            super::parallel::filter_onto(rows, front, &filter, &mut kept)?;
             std::mem::replace(rows, RowVec::from_vec(kept)).into_vec();
             return Ok(());
         }
-        let mut vm = ExprVM::new();
         let mut failed = None;
+        let mut place = 0;
         // No row is judged after the first error
         rows.retain(|(_, row)| {
+            place += 1;
+            if place <= judged {
+                return place <= passed;
+            }
             failed.is_none()
-                && match self.matches(&mut vm, bound, row) {
+                && match self.matches(&mut vm, &bound.program, row) {
                     Ok(keep) => keep,
                     Err(e) => {
                         failed = Some(e);
@@ -718,6 +741,18 @@ impl<'a> PreparedRunner<'a> {
     ) -> Result<bool> {
         let exec = self.exec_over(row, &self.base).with_subquery_executor(self);
         vm.execute_bool_checked(condition, &exec)
+    }
+
+    /// Whether `row` passes `bound`'s program, bound again first when a set
+    /// it asks was read since
+    #[inline]
+    pub(super) fn bound_matches(
+        &self,
+        vm: &mut ExprVM,
+        bound: &mut Bound,
+        row: &Row,
+    ) -> Result<bool> {
+        self.matches(vm, self.current(bound), row)
     }
 
     /// Whether `row` passes `program`, see [`Self::passes`]. Out of line: a
@@ -1388,11 +1423,15 @@ impl<'a> PreparedRunner<'a> {
                             if stream && scanned_whole && extra_whole {
                                 return Ok(Passing::Scan(scan));
                             }
-                            if stream
-                                && extra_whole
-                                && let Some(bound) = self.bound_program(&where_.rest(rest).program)
-                            {
-                                return Ok(Passing::Filtered(scan, bound));
+                            if stream && extra_whole {
+                                let program = &where_.rest(rest).program;
+                                let bound = match take {
+                                    Take::Ahead => self.bound_ahead(program),
+                                    _ => self.bound_as_read(program),
+                                };
+                                if let Some(bound) = bound {
+                                    return Ok(Passing::Filtered(scan, bound));
+                                }
                             }
                             (None, Some(scan), false, scanned_whole)
                         }
@@ -1464,21 +1503,21 @@ impl<'a> PreparedRunner<'a> {
     }
 
     /// Whether a source's stream is read as a table's scan, for a caller
-    /// that takes its rows as they come: with the WHERE bound to the run
-    /// when `filtered`; None when each row is handed to a `keep`
+    /// that takes its rows as they come: with the WHERE bound to what the
+    /// run knows when `filtered`; None when each row is handed to a `keep`
     pub(super) fn source_scan(
         &self,
         where_: &PreparedWhere,
         filtered: bool,
         take: Take,
-    ) -> Option<Option<SharedProgram>> {
+    ) -> Option<Option<Bound>> {
         let plain =
             where_.sets.is_empty() && where_.narrowing_set.is_none() && self.failed_slots.is_none();
         if take == Take::Kept || !plain {
             return None;
         }
         match filtered {
-            true => self.bound_program(&where_.whole.program).map(Some),
+            true => self.bound_as_read(&where_.whole.program).map(Some),
             false => Some(None),
         }
     }
@@ -2105,19 +2144,23 @@ impl<'a> PreparedRunner<'a> {
         compute: impl FnOnce() -> Result<BlockAnswer>,
     ) -> Result<BlockAnswer> {
         let (origin, key, stamp) = self.kept_origin(existence);
-        if let Some(stamp) = &stamp {
-            // A probes' budget is no answer: the set read past it replaces it
-            if let Some(answer) = get_cached_block_answer(&origin, key, stamp)
-                .filter(|answer| !matches!(answer, BlockAnswer::ProbeBudget(_)))
-            {
-                return Ok(answer);
-            }
+        if let Some(answer) = Self::kept_before((&origin, key, stamp.as_ref())) {
+            return Ok(answer);
         }
         let answer = compute()?;
         if let Some(stamp) = stamp {
             cache_block_answer(&origin, key, stamp, answer.clone());
         }
         Ok(answer)
+    }
+
+    /// The answer a run before kept under `origin` and a stamp that still
+    /// holds; a probes' budget is none: the set read past it replaces it
+    fn kept_before(
+        (origin, key, stamp): (&BlockOrigin<'_>, u64, Option<&SubqueryStamp>),
+    ) -> Option<BlockAnswer> {
+        get_cached_block_answer(origin, key, stamp?)
+            .filter(|answer| !matches!(answer, BlockAnswer::ProbeBudget(_)))
     }
 
     /// [`Self::kept`] for value block `index`. A call that reads one row by

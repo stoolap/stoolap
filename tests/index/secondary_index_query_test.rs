@@ -1091,6 +1091,23 @@ fn an_open_walk_holds_its_reader_and_a_second_does_not_wait_for_it() {
     drop(open_walk(RANGE));
     assert_eq!(held(), 0, "dropped with rows still to come");
 
+    // A row of the walk has a set read that would walk the same index
+    let cached = INDEX_PAGES.stats().charged_bytes as u64;
+    INDEX_PAGES.set_budget_bytes(cached + reader_bytes(SIDE_WINDOW) as u64 + 1000);
+    let before = reads(&db);
+    let own_set = format!(
+        "{RANGE} AND (id = {first} OR id IN \
+         (SELECT q.id FROM t AS q WHERE q.k >= 105 AND q.k <= 106))"
+    );
+    let mut own_ids = expected_range(105, 106);
+    own_ids.push(first);
+    own_ids.sort_unstable();
+    own_ids.dedup();
+    assert_eq!(ids_db(&db, &own_set, &[100, 110]), own_ids);
+    assert_eq!(delta(&reads(&db), &before, "refused"), 1);
+    INDEX_PAGES.set_budget_bytes(16 * 1024 * 1024);
+    assert_eq!(held(), 0, "the walk and its set have ended");
+
     // A later row's error ends the walk, and the result is not dropped yet
     let last = want[want.len() - 1];
     let (first, mut rows) = open_walk(&format!(

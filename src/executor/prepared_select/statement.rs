@@ -875,7 +875,7 @@ impl Executor {
     fn distinct_scan(
         &self,
         mut scan: Box<dyn Scanner>,
-        bound: Option<SharedProgram>,
+        mut bound: Option<Bound>,
         runner: &PreparedRunner<'_>,
         projection: &PreparedProjection,
         mut distinct: DistinctRows,
@@ -889,8 +889,8 @@ impl Executor {
         while scan.next() {
             ctx.charge(DeadlineSite::Scan, 1)?;
             let row = scan.row();
-            if let Some(bound) = &bound
-                && !runner.matches(&mut filter_vm, bound, row)?
+            if let Some(bound) = &mut bound
+                && !runner.bound_matches(&mut filter_vm, bound, row)?
             {
                 continue;
             }
@@ -928,6 +928,109 @@ impl Executor {
         }
         ctx.check_deadline()?;
         Ok(kept)
+    }
+
+    /// The first of `rows` that pass a flowing read's WHERE `bound`, judged
+    /// in the call while it asks `runner` a set: up to the row that has the
+    /// last set read, and what follows them. Of a `distinct` read, the rows
+    /// whose output is new, which is their `columns` or all of the row, as
+    /// many as `wanted` at most. An error of a row's own comes after the rows
+    /// before it; one that ends the statement or has it run again is
+    /// returned here
+    fn flowing_front(
+        rows: &mut dyn QueryResult,
+        (runner, bound): (&PreparedRunner<'_>, &mut Bound),
+        columns: Option<&[usize]>,
+        mut distinct: Option<&mut DistinctRows>,
+        wanted: Option<usize>,
+    ) -> Result<(RowVec, After)> {
+        let mut vm = ExprVM::new();
+        let mut front = RowVec::new();
+        while bound.asks_the_run() {
+            if !rows.next() {
+                return match rows.last_error() {
+                    Some(error) => Err(error),
+                    None => Ok((front, After::Nothing)),
+                };
+            }
+            let row = rows.row();
+            match runner.matches(&mut vm, &bound.program, row) {
+                Ok(passes) => {
+                    let new = passes
+                        && match (&mut distinct, columns) {
+                            (None, _) => true,
+                            (Some(seen), None) => seen.is_new(row),
+                            (Some(seen), Some(columns)) => {
+                                seen.are_new(columns.iter().map(|&column| &row[column]))
+                            }
+                        };
+                    if new {
+                        front.push((0, rows.take_row()));
+                    }
+                }
+                Err(error) if matches!(error, Error::QueryCancelled) || error.is_retryable() => {
+                    return Err(error)
+                }
+                Err(error) => return Ok((front, After::Error(error))),
+            }
+            if wanted.is_some_and(|wanted| front.len() >= wanted) {
+                return Ok((front, After::Nothing));
+            }
+            runner.rebound(bound);
+        }
+        Ok((front, After::Rest))
+    }
+
+    /// The `rows` of a flowing read that pass its WHERE `bound`: those
+    /// [`Self::flowing_front`] judged in the call when it asks `runner` a
+    /// set, then the rest as they are read; and how many come from the call,
+    /// which `distinct` has told apart
+    #[inline(never)]
+    fn flowing_filter(
+        mut rows: Box<dyn QueryResult>,
+        (runner, mut bound): (&PreparedRunner<'_>, Bound),
+        projection: &PreparedProjection,
+        distinct: Option<&mut DistinctRows>,
+        wanted: Option<usize>,
+        ctx: &ExecutionContext,
+    ) -> Result<(Box<dyn QueryResult>, usize)> {
+        let front = match bound.asks_the_run() {
+            true => {
+                let run = (runner, &mut bound);
+                // The output of a statement that asks a set flows only as
+                // columns of the row or as the whole of it
+                let columns = projection.columns.as_deref();
+                let columns = columns.filter(|_| !projection.whole_row);
+                let front = Self::flowing_front(&mut *rows, run, columns, distinct, wanted)?;
+                Some(front)
+            }
+            false => None,
+        };
+        let known = front.as_ref().map_or(0, |(front, _)| front.len());
+        let filtered = |rows: Box<dyn QueryResult>| {
+            let mut filter = RowFilter::from_program(bound.program).with_context(ctx);
+            // The values the run computed once sit past the statement's own
+            if runner.base.len() > ctx.params().len() {
+                filter = filter.with_params(CompactArc::new(runner.base.clone()));
+            }
+            FilteredResult::from_filter(rows, filter)
+        };
+        let names = |rows: &dyn QueryResult| {
+            let shared = rows.columns_arc();
+            shared.unwrap_or_else(|| CompactArc::new(rows.columns().to_vec()))
+        };
+        let rows: Box<dyn QueryResult> = match front {
+            None => Box::new(filtered(rows)),
+            Some((front, After::Rest)) => Box::new(filtered(rows).after(front, None)),
+            Some((front, After::Nothing)) => {
+                Box::new(ExecutorResult::with_arc_columns(names(&*rows), front))
+            }
+            Some((front, After::Error(error))) => {
+                let none = ExecutorResult::with_arc_columns(names(&*rows), RowVec::new());
+                Box::new(filtered(Box::new(none)).after(front, Some(error)))
+            }
+        };
+        Ok((rows, known))
     }
 
     /// The rows of the grouped statement `held` over its `table`, the run
@@ -1916,7 +2019,14 @@ impl Executor {
             (false, true) => Take::Stream,
             (false, false) => Take::Kept,
         };
-        let streamed = |flow: Flow, bound: Option<SharedProgram>| -> Result<PreparedOutput> {
+        // The rows a DISTINCT keeps of a read that ends once it has them: a
+        // LIMIT's without an ORDER BY; a set operation's LIMIT counts its own
+        // rows, not the branch's
+        let wanted = || {
+            let first = stmt.order_by.is_empty() && stmt.set_operations.is_empty();
+            super::row_count::rows_needed(stmt, ctx).filter(|_| first)
+        };
+        let streamed = |flow: Flow, bound: Option<Bound>| -> Result<PreparedOutput> {
             // A flowing read: the general path's scan, filter and projection,
             // and its DISTINCT over them
             let Some(distinct) = distinct.filter(|_| !distinct_flows) else {
@@ -1949,13 +2059,12 @@ impl Executor {
                     }
                     Flow::Source(rows) => rows,
                 };
+                let mut seen = distinct_flows.then(|| DistinctRows::new(prepared.visible));
+                let mut known = 0;
                 if let Some(bound) = bound {
-                    let mut filter = RowFilter::from_program(bound).with_context(ctx);
-                    // The values the run computed once sit past the statement's own
-                    if runner.base.len() > ctx.params().len() {
-                        filter = filter.with_params(CompactArc::new(runner.base.clone()));
-                    }
-                    rows = Box::new(FilteredResult::from_filter(rows, filter));
+                    let (run, seen) = ((&runner, bound), seen.as_mut());
+                    let wanted = seen.as_ref().and_then(|_| wanted());
+                    (rows, known) = Self::flowing_filter(rows, run, projection, seen, wanted, ctx)?;
                 }
                 if offset > 0 {
                     rows = Box::new(LimitedResult::with_offset(rows, offset));
@@ -1976,9 +2085,8 @@ impl Executor {
                             .with_context(ctx),
                     );
                 }
-                if distinct_flows {
-                    let visible = Some(prepared.visible);
-                    rows = Box::new(DistinctResult::with_column_count(rows, visible));
+                if let Some(seen) = seen {
+                    rows = Box::new(DistinctResult::resumed(rows, seen, known));
                 }
                 return Ok((
                     rows,
@@ -1993,12 +2101,8 @@ impl Executor {
                 Flow::Scan(scan) => scan,
                 Flow::Source(rows) => Box::new(SourceScanner::new(rows)),
             };
-            // Without an ORDER BY the first rows a LIMIT keeps end the read;
-            // a set operation's LIMIT counts its own rows, not the branch's
-            let branch = !stmt.set_operations.is_empty();
-            let wanted = super::row_count::rows_needed(stmt, ctx)
-                .filter(|_| stmt.order_by.is_empty() && !branch);
             let projection = &prepared.projection;
+            let wanted = wanted();
             let rows =
                 self.distinct_scan(scan, bound, &runner, projection, distinct, wanted, ctx)?;
             let result = ExecutorResult::with_arc_columns(CompactArc::clone(&output_columns), rows);
@@ -2108,6 +2212,16 @@ impl Executor {
 enum Flow {
     Scan(Box<dyn Scanner>),
     Source(Box<dyn QueryResult>),
+}
+
+/// What follows the rows of a flowing read the call judged
+enum After {
+    /// The rest of the read, whose WHERE answers without the run
+    Rest,
+    /// Nothing: the read ended, or its DISTINCT has the rows it wants
+    Nothing,
+    /// The error the next row raises
+    Error(Error),
 }
 
 /// The rows a sort reads: collected, or a scan that took the whole WHERE

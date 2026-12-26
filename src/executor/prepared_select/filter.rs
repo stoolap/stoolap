@@ -197,6 +197,9 @@ pub(super) enum Take {
     Kept,
     /// The scan itself, its rows as they come
     Stream,
+    /// The scan itself, for a reader that cannot ask the run of a row: the
+    /// sets its WHERE asks are read before it is handed back
+    Ahead,
     /// The rows read at once, for a sort that reads every one; a scan
     /// that reads only some columns streams instead
     Collected,
@@ -212,9 +215,10 @@ pub(super) enum Passing {
     /// for a caller that takes them as they come
     Scan(Box<dyn Scanner>),
     /// The scan took the extra conditions, and its rows need the WHERE,
-    /// bound to the sets the run read: the rows and that program, for a
-    /// caller that asks it of each row as it comes
-    Filtered(Box<dyn Scanner>, SharedProgram),
+    /// bound to what the run knows: the rows and that program, for a caller
+    /// that asks it of each row as it comes, and of the run until the sets
+    /// it asks are read
+    Filtered(Box<dyn Scanner>, Bound),
     /// Every row read that passes went to the caller
     Read,
 }
@@ -224,7 +228,7 @@ pub(super) enum Passing {
 /// for a caller that takes the rows as they come
 pub(super) enum SourceRead {
     Passing(Passing),
-    Stream(Box<dyn QueryResult>, Option<SharedProgram>),
+    Stream(Box<dyn QueryResult>, Option<Bound>),
 }
 
 /// The rows of a scan a statement's WHERE passes, as an aggregation reads
@@ -232,7 +236,7 @@ pub(super) enum SourceRead {
 /// take it whole, each row read charged against the deadline
 pub(super) struct PassedRows<'r, 'a> {
     scan: Box<dyn Scanner>,
-    bound: Option<SharedProgram>,
+    bound: Option<Bound>,
     runner: &'r PreparedRunner<'a>,
     ctx: &'r ExecutionContext,
     vm: ExprVM,
@@ -241,7 +245,7 @@ pub(super) struct PassedRows<'r, 'a> {
 impl<'r, 'a> PassedRows<'r, 'a> {
     pub(super) fn new(
         scan: Box<dyn Scanner>,
-        bound: Option<SharedProgram>,
+        bound: Option<Bound>,
         runner: &'r PreparedRunner<'a>,
         ctx: &'r ExecutionContext,
     ) -> Self {
@@ -300,8 +304,10 @@ impl RowSource for PassedRows<'_, '_> {
                 };
             }
             self.ctx.charge(DeadlineSite::Scan, 1)?;
-            if let Some(bound) = &self.bound
-                && !self.runner.matches(&mut self.vm, bound, self.scan.row())?
+            if let Some(bound) = &mut self.bound
+                && !self
+                    .runner
+                    .bound_matches(&mut self.vm, bound, self.scan.row())?
             {
                 continue;
             }
@@ -332,7 +338,7 @@ impl RowSource for PassedRows<'_, '_> {
                 self.ctx.charge(DeadlineSite::Scan, 1)?;
                 read.push((self.scan.current_row_id(), self.scan.take_row()));
             }
-            match &self.bound {
+            match &mut self.bound {
                 Some(bound) => self.runner.judge(&mut read, bound, Some(&mut passed))?,
                 None => passed.append(&mut read),
             }

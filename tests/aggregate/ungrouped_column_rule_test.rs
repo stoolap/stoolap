@@ -257,7 +257,8 @@ fn check(db: &Database, place: &str) {
         );
         let prepared = db
             .prepare(sql)
-            .and_then(|stmt| stmt.query(()).map(|rows| rows.count()))
+            .and_then(|stmt| stmt.query(())?.collect::<Result<Vec<_>, _>>())
+            .map(|rows| rows.len())
             .map_err(|e| e.to_string());
         assert!(
             matches!(&prepared, Err(e) if e.contains("Column 'u.v' not found")),
