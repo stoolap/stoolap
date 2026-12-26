@@ -871,6 +871,31 @@ fn a_mismatch_names_the_kind_of_value_it_found() {
     }
 }
 
+/// A JSON key that is not the boolean a map asks for is named in the error,
+/// and the error stays valid text when the key starts with a non-ASCII letter
+#[test]
+fn a_json_key_that_is_no_boolean_gives_an_error_of_valid_text() {
+    let db = db();
+    db.execute(
+        "UPDATE users SET profile = $1 WHERE id = 1",
+        (r#"{"éx": 1}"#,),
+    )
+    .unwrap();
+    let result: Result<Vec<(HashMap<bool, i64>,)>, Error> =
+        db.query_as_serde("SELECT profile FROM users WHERE id = 1", ());
+    match result {
+        Err(Error::InvalidArgument(m)) => {
+            assert!(
+                std::str::from_utf8(m.as_bytes()).is_ok(),
+                "{:?}",
+                m.as_bytes()
+            );
+            assert!(m.contains("in JSON column"), "{}", m);
+        }
+        other => panic!("expected InvalidArgument, got {:?}", other),
+    }
+}
+
 #[test]
 fn a_query_error_surfaces_through_the_deserializing_iterator() {
     let db = db();
