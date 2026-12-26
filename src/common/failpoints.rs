@@ -12,6 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use parking_lot::{Mutex, MutexGuard};
+
+// Serializes tests that use process-wide failpoints.
+static FAILPOINT_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) struct ResetGuard {
+    _lock: MutexGuard<'static, ()>,
+    reset: fn(),
+}
+
+impl ResetGuard {
+    pub(crate) fn new(reset: fn()) -> Self {
+        let lock = FAILPOINT_LOCK.lock();
+        reset();
+        Self { _lock: lock, reset }
+    }
+}
+
+impl Drop for ResetGuard {
+    fn drop(&mut self) {
+        (self.reset)();
+    }
+}
+
 /// Deadlines a test has passed: 0 none, 1 every one, 2 plus a site's
 /// number those charged at that site alone
 static DEADLINES_PASSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -103,6 +127,11 @@ pub fn deadline_charges() -> usize {
 pub fn keep_deadlines() {
     DEADLINES_PASSED.store(0, std::sync::atomic::Ordering::Release);
     DEADLINE_HERE.with(|here| here.set(None));
+}
+
+#[cfg(test)]
+pub(crate) fn deadline_override_is_set_here() -> bool {
+    DEADLINE_HERE.with(|here| here.get().is_some())
 }
 
 /// Whether a test passes some deadlines, so a charge reads them at once

@@ -3967,7 +3967,9 @@ mod tests {
 
     #[test]
     fn a_replay_reads_no_file_its_boundary_covers() {
-        let _guard = crate::test_failpoints::FailpointGuard::new();
+        use crate::storage::failpoints::persistence::WAL_SCAN_READ_FAIL;
+
+        let _guard = crate::storage::failpoints::guard();
         let dir = tempdir().unwrap();
         let wal_path = dir.path().join("wal");
         let insert =
@@ -3998,7 +4000,7 @@ mod tests {
         fs::write(&covered, &bytes).unwrap();
 
         let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
-        crate::test_failpoints::WAL_SCAN_READ_FAIL.store(true, Ordering::Release);
+        WAL_SCAN_READ_FAIL.store(true, Ordering::Release);
         let mut rows = Vec::new();
         let replayed = wal.replay_two_phase(covered_end, |entry| {
             if !entry.is_commit_marker() {
@@ -4006,7 +4008,7 @@ mod tests {
             }
             Ok(())
         });
-        crate::test_failpoints::WAL_SCAN_READ_FAIL.store(false, Ordering::Release);
+        WAL_SCAN_READ_FAIL.store(false, Ordering::Release);
         replayed.unwrap();
         assert_eq!(rows, vec![4]);
         wal.close().unwrap();

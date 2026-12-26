@@ -12,6 +12,55 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::common::failpoints::keep_deadlines;
+
 pub(crate) mod mvcc;
 pub(crate) mod persistence;
 pub(crate) mod volume;
+
+pub(crate) fn reset_storage() {
+    keep_deadlines();
+    persistence::reset();
+    mvcc::reset();
+    volume::reset();
+}
+
+#[cfg(test)]
+pub(crate) fn guard() -> crate::common::failpoints::ResetGuard {
+    crate::common::failpoints::ResetGuard::new(reset_storage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{guard, mvcc, persistence, volume};
+    use crate::common::failpoints::{deadline_override_is_set_here, pass_deadline_checks_here};
+
+    #[test]
+    fn the_storage_guard_resets_deadlines_and_storage_hooks() {
+        pass_deadline_checks_here();
+        persistence::before_wal_sync(|| panic!("WAL hook survived guard entry"));
+        mvcc::after_version_root(|| panic!("MVCC hook survived guard entry"));
+        volume::after_as_of_hot_read(|| panic!("volume hook survived guard entry"));
+        let guard = guard();
+        assert!(
+            !deadline_override_is_set_here(),
+            "deadline survived guard entry"
+        );
+        persistence::wal_sync_starting();
+        mvcc::version_root_captured();
+        volume::as_of_hot_read();
+
+        pass_deadline_checks_here();
+        persistence::before_wal_sync(|| panic!("WAL hook survived guard drop"));
+        mvcc::after_version_root(|| panic!("MVCC hook survived guard drop"));
+        volume::after_as_of_hot_read(|| panic!("volume hook survived guard drop"));
+        drop(guard);
+        assert!(
+            !deadline_override_is_set_here(),
+            "deadline survived guard drop"
+        );
+        persistence::wal_sync_starting();
+        mvcc::version_root_captured();
+        volume::as_of_hot_read();
+    }
+}

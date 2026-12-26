@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicBool;
 use super::mvcc::{run_hook, FlagHook, HookSlot};
 
 thread_local! {
-    pub(crate) static AS_OF_HOT_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static AS_OF_HOT_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next read AS OF of a table with
@@ -201,31 +201,31 @@ pub(crate) fn side_files_built() {
 }
 
 thread_local! {
-    pub(crate) static SEAL_VOLUMES_BUILT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COMPACTION_OUTPUTS_BUILT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COMPACTION_PLANNED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COMPACTION_CANDIDATES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static SEAL_CANDIDATES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static SEAL_MANAGER_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COMPACTION_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static BETWEEN_COUNT_CAPTURES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static SEGMENTS_CLEARING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static TRUNCATE_COLD_CLEARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static DESTRUCTION_WAIT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static HOT_COLD_READS_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COLD_VIEW_BEGUN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COLD_VIEW_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static UNSEALED_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static CLEAR_GENERATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static TRUNCATE_MARKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COUNT_CAPTURED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static BLOOM_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static EQUALITY_READER_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static ADOPTION_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static ADOPTION_DIRECTORY_MOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static RETYPE_OUTPUTS_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static RETYPE_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static SEAL_PASSED_CHANGING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SEAL_VOLUMES_BUILT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COMPACTION_OUTPUTS_BUILT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COMPACTION_PLANNED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COMPACTION_CANDIDATES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SEAL_CANDIDATES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SEAL_MANAGER_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COMPACTION_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static BETWEEN_COUNT_CAPTURES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SEGMENTS_CLEARING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static TRUNCATE_COLD_CLEARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static DESTRUCTION_WAIT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static HOT_COLD_READS_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLD_VIEW_BEGUN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLD_VIEW_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static UNSEALED_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static CLEAR_GENERATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static TRUNCATE_MARKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COUNT_CAPTURED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static BLOOM_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static EQUALITY_READER_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static ADOPTION_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static ADOPTION_DIRECTORY_MOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static RETYPE_OUTPUTS_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static RETYPE_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SEAL_PASSED_CHANGING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 static STALE_PUBLICATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -582,7 +582,7 @@ pub(crate) fn retype_manifest_written() {
 }
 
 thread_local! {
-    pub(crate) static TIMESTAMP_CHECK_READ_FAILS: std::cell::Cell<bool> =
+    static TIMESTAMP_CHECK_READ_FAILS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
@@ -620,10 +620,10 @@ pub(crate) fn stale_publication_discarded() {
 }
 
 thread_local! {
-    pub(crate) static KEY_ORDER_MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static ROW_ORDERS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static COUNT_IDS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static COUNT_BOUNDS_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEY_ORDER_MERGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROW_ORDERS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COUNT_IDS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COUNT_BOUNDS_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COLD_UPDATE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COLD_DELETE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITE_HOT_ID_GATHERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1059,7 +1059,7 @@ pub(crate) fn volume_file_path_resolved() {
 }
 
 thread_local! {
-    pub(crate) static READ_PATHS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    static READ_PATHS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Notes on this thread that the read entry `path` ran
@@ -1078,7 +1078,7 @@ pub fn take_read_paths() -> Vec<&'static str> {
 }
 
 thread_local! {
-    pub(crate) static INDEX_BOUND_HOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INDEX_BOUND_HOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next index MIN or MAX over hot and
@@ -1123,9 +1123,9 @@ pub(crate) fn volumes_listed_for_delete() {
 }
 
 thread_local! {
-    pub(crate) static VOLUME_LOAD_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static VOLUME_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static SEGMENT_MAP_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VOLUME_LOAD_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VOLUME_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEGMENT_MAP_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ROW_ID_ORDER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_COLD_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_SIDE_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1135,15 +1135,15 @@ thread_local! {
     static TOP_K_WALK_JUDGMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SEAL_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ESTIMATE_COLD_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static ESTIMATE_COLD_VIEW_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static ESTIMATE_COLD_VIEW_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static GROUP_CACHE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static GROUP_COLUMN_DECODES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
-    pub(crate) static COLD_MAP_CAPTURED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLD_MAP_CAPTURED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 thread_local! {
-    pub(crate) static STATEMENT_CAPTURED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COLD_ROUND_PREPARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static STATEMENT_CAPTURED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLD_ROUND_PREPARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next statement snapshot is captured
@@ -1177,13 +1177,13 @@ pub(crate) fn cold_round_prepared() {
 type BatchRowHook = (usize, Box<dyn FnOnce()>);
 
 thread_local! {
-    pub(crate) static STATEMENT_ADMITTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static BATCH_ROW_HOOK: RefCell<Option<BatchRowHook>> = RefCell::new(None);
-    pub(crate) static HOT_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static STATEMENT_ADMITTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static BATCH_ROW_HOOK: RefCell<Option<BatchRowHook>> = RefCell::new(None);
+    static HOT_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 thread_local! {
-    pub(crate) static INSERT_COLD_SNAPSHOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INSERT_COLD_SNAPSHOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next INSERT took the cold snapshot it
@@ -1197,7 +1197,7 @@ pub(crate) fn insert_cold_snapshot_taken() {
 }
 
 thread_local! {
-    pub(crate) static INSERT_ROW_CLASSIFIED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INSERT_ROW_CLASSIFIED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next INSERT found its row has nothing
@@ -1214,9 +1214,9 @@ thread_local! {
     static LIVE_VOLUME_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BLOCK_STORE_DROPS: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
-    pub(crate) static INDEX_SEALED_KEYS_HOOK: HookSlot = RefCell::new(None);
-    pub(crate) static INDEX_SEALED_FILL_HOOK: HookSlot = RefCell::new(None);
-    pub(crate) static SEAL_GENERATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INDEX_SEALED_KEYS_HOOK: HookSlot = RefCell::new(None);
+    static INDEX_SEALED_FILL_HOOK: HookSlot = RefCell::new(None);
+    static SEAL_GENERATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RECHECK_FENCE_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PENDING_SET_LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static VOLUME_FILE_DROPS: std::cell::Cell<(usize, usize)> =
@@ -1386,8 +1386,8 @@ pub(crate) fn hot_published() {
 }
 
 thread_local! {
-    pub(crate) static COLD_ROUND_SETTLED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COLD_ROUND_SNAPSHOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLD_ROUND_SETTLED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLD_ROUND_SNAPSHOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when an UPDATE's cold round has read its
@@ -1530,7 +1530,7 @@ pub(crate) fn side_scan_decided() {
 }
 
 thread_local! {
-    pub(crate) static COLD_CLAIM_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLD_CLAIM_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next cold UPDATE has claimed a
@@ -1677,7 +1677,7 @@ pub(crate) fn block_decoded() {
 }
 
 thread_local! {
-    pub(crate) static UNIQUE_INDEX_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static UNIQUE_INDEX_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next read has taken a built unique
@@ -1910,4 +1910,67 @@ pub fn volume_file_opens() -> usize {
 
 pub(crate) fn volume_file_opened() {
     VOLUME_FILE_OPENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn reset() {
+    use std::sync::atomic::Ordering::Release;
+    SNAPSHOT_RENAMES_BEFORE_FAIL.store(0, Release);
+    RESTORE_LOADS_BEFORE_FAIL.store(0, Release);
+    MANIFEST_WRITE_FAIL.store(false, Release);
+    RETYPE_READS_BEFORE_FAIL.store(0, Release);
+    SEAL_REGISTRATION_STALE_ROUNDS.store(0, Release);
+    VOLUME_LOAD_REQUESTS.with(|n| n.set(0));
+    KEY_ORDER_MERGES.with(|n| n.set(0));
+    ROW_ORDERS_BUILT.with(|n| n.set(0));
+    COUNT_IDS_WALKED.with(|n| n.set(0));
+    COUNT_BOUNDS_PROBES.with(|n| n.set(0));
+    VOLUME_FILE_READS.with(|n| n.set(0));
+    SEGMENT_MAP_CLONES.with(|n| n.set(0));
+    COLD_MAP_CAPTURED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    UNIQUE_INDEX_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    STATEMENT_CAPTURED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    ESTIMATE_COLD_VIEW_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLD_ROUND_PREPARED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SEAL_VOLUMES_BUILT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMPACTION_OUTPUTS_BUILT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMPACTION_PLANNED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMPACTION_CANDIDATES_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SEAL_CANDIDATES_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SEAL_MANAGER_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMPACTION_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    BETWEEN_COUNT_CAPTURES_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SEGMENTS_CLEARING_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TRUNCATE_COLD_CLEARED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    hold_volume_clock(None);
+    DESTRUCTION_WAIT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    HOT_COLD_READS_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLD_VIEW_BEGUN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLD_VIEW_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    UNSEALED_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+    CLEAR_GENERATION_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TRUNCATE_MARKED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COUNT_CAPTURED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    BLOOM_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+    EQUALITY_READER_HOOK.with(|slot| *slot.borrow_mut() = None);
+    fail_group_decode(None);
+    ADOPTION_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    ADOPTION_DIRECTORY_MOVED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    RETYPE_OUTPUTS_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    RETYPE_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TIMESTAMP_CHECK_READ_FAILS.with(|slot| slot.set(false));
+    AS_OF_HOT_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SEAL_PASSED_CHANGING_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_SEALED_KEYS_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_SEALED_FILL_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SEAL_GENERATION_HOOK.with(|slot| *slot.borrow_mut() = None);
+    STATEMENT_ADMITTED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    BATCH_ROW_HOOK.with(|slot| *slot.borrow_mut() = None);
+    HOT_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLD_ROUND_SETTLED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLD_ROUND_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INSERT_COLD_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INSERT_ROW_CLASSIFIED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    READ_PATHS.with(|paths| paths.borrow_mut().clear());
+    INDEX_BOUND_HOT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLD_CLAIM_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
 }
