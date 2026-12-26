@@ -167,8 +167,13 @@ fn run(db: &Database, mode: Mode, sql: &str, params: &[i64]) -> Got {
 
 /// A database in memory and one sealed in a file, `SET_COUNT()` registered
 fn databases(name: &str, dir: &tempfile::TempDir) -> [Database; 2] {
+    databases_with(name, &[], dir)
+}
+
+/// [`databases`] with what the statements of `more` make
+fn databases_with(name: &str, more: &[&str], dir: &tempfile::TempDir) -> [Database; 2] {
     REGISTER.call_once(|| global_registry().register_scalar::<SetCount>().unwrap());
-    both(name, &SETUP, dir)
+    both(name, &[&SETUP, more].concat(), dir)
 }
 
 /// A name, a WHERE with what follows it, `{set}` standing for a subquery of
@@ -434,6 +439,154 @@ fn a_set_is_read_when_a_row_first_needs_it() {
     assert!(missed.is_empty(), "{}", missed.join("\n"));
     let listed: usize = AHEAD.iter().map(|(s, r, _)| s.len() * r.len()).sum();
     assert_eq!(ahead, listed, "a listed shape or read is not in the matrix");
+}
+
+/// The WHERE of a read that ends in the call follows the rule too: an
+/// aggregate's, a sort's, a window's and the nearest rows'
+#[test]
+fn a_read_that_ends_in_the_call_reads_its_set_when_a_row_first_needs_it() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let near = [
+        "CREATE TABLE near (id INTEGER, e VECTOR(1))",
+        "INSERT INTO near VALUES (1, '[1]'), (2, '[2]'), (3, '[3]')",
+    ];
+    let dbs = databases_with("set_first_use_whole", &near, &dir);
+    let sources = ["t", "v AS t", "(SELECT id, note FROM t) AS t"];
+    let function = "generate_series(1, (SELECT 3)) AS t(id)";
+    // Each read over every row, then over the first and the third
+    let reads: [(&str, &[i64], &[i64]); 6] = [
+        ("SELECT COUNT(*) FROM {from} WHERE {where}", &[3], &[2]),
+        ("SELECT SUM(t.id) FROM {from} WHERE {where}", &[6], &[4]),
+        (
+            "SELECT t.id FROM {from} WHERE {where} ORDER BY 0 - t.id",
+            &[3, 2, 1],
+            &[3, 1],
+        ),
+        (
+            "SELECT t.id FROM {from} WHERE {where} ORDER BY 0 - t.id LIMIT 2",
+            &[3, 2],
+            &[3, 1],
+        ),
+        (
+            "SELECT SUM(t.id) OVER () FROM {from} WHERE {where}",
+            &[6, 6, 6],
+            &[4, 4],
+        ),
+        (
+            "SELECT t.id FROM near AS t WHERE {where} \
+             ORDER BY VEC_DISTANCE_L2(t.e, '[9]') LIMIT 2",
+            &[3, 2],
+            &[3, 1],
+        ),
+    ];
+    let mut missed = Vec::new();
+    for (read, every, first_and_third) in reads {
+        let cases: [(&str, Answer); 6] = [
+            (
+                "NEXT_COUNT() <= 3 OR t.id IN (SELECT SET_COUNT() + 1000 FROM u)",
+                (Ok(every), 0),
+            ),
+            (
+                "NEXT_COUNT() <= 3 OR t.id > ALL (SELECT SET_COUNT() + 1000 FROM u)",
+                (Ok(every), 0),
+            ),
+            (
+                "t.id <= 3 OR t.id IN (SELECT SET_COUNT() + CAST(note AS INTEGER) FROM bad)",
+                (Ok(every), 0),
+            ),
+            (
+                "NEXT_COUNT() <= 1 OR t.id IN (SELECT SET_COUNT() FROM u)",
+                (Ok(first_and_third), 1),
+            ),
+            (
+                "NEXT_COUNT() <= 1 OR t.id >= ANY (SELECT SET_COUNT() FROM u)",
+                (Ok(first_and_third), 1),
+            ),
+            (
+                "NEXT_COUNT() <= 2 OR t.id IN (SELECT SET_COUNT() + CAST(note AS INTEGER) FROM bad)",
+                (Err((BAD_CAST, 3)), 1),
+            ),
+        ];
+        let from_none = !read.contains("{from}");
+        for from in sources.into_iter().chain([function]) {
+            for (clause, want) in &cases {
+                let sql = read.replace("{from}", from).replace("{where}", clause);
+                missed.extend(misses(&dbs, &sql, &[], want));
+            }
+            if from_none {
+                break;
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+/// Rows enough for the thread pool: those before the set is read are judged
+/// one at a time, the rest on the pool, and all of them one at a time when
+/// no row needs it
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn the_pool_judges_the_rows_after_the_set_is_read() {
+    use stoolap::test_failpoints::{reset_scan_paths, scan_paths_taken};
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let big = [
+        "CREATE TABLE big (id INTEGER PRIMARY KEY)",
+        "INSERT INTO big SELECT value FROM generate_series(1, 30000)",
+    ];
+    let dbs = databases_with("set_first_use_pool", &big, &dir);
+    // The set holds 20001
+    let set = "b.id IN (SELECT SET_COUNT() + 20000 FROM u)";
+    for (db, sealed) in dbs.iter().zip([false, true]) {
+        for (clause, want, calls, pooled) in [
+            // Of the first ten rows the odd ones pass; the eleventh reads the set
+            (
+                "CASE WHEN b.id <= 10 THEN b.id % 2 = 1 ELSE {set} END",
+                &[1, 3, 5, 7, 9, 20001][..],
+                1,
+                true,
+            ),
+            // The set is read by a row past which too few are left for the pool
+            (
+                "CASE WHEN b.id <= 20000 THEN b.id IN (7, 8) ELSE {set} END",
+                &[7, 8, 20001],
+                1,
+                false,
+            ),
+            (
+                "CASE WHEN b.id <= 30000 THEN b.id IN (7, 8) ELSE {set} END",
+                &[7, 8],
+                0,
+                false,
+            ),
+        ] {
+            let clause = clause.replace("{set}", set);
+            for (sql, want, pooled) in [
+                (
+                    format!(
+                        "SELECT SUM(b.id) OVER (PARTITION BY b.id) FROM big AS b \
+                         WHERE {clause} ORDER BY 1"
+                    ),
+                    want,
+                    pooled,
+                ),
+                // Sealed rows are fed to an aggregate as they are decoded
+                (
+                    format!("SELECT COUNT(*) FROM big AS b WHERE {clause}"),
+                    &[want.len() as i64],
+                    pooled && !sealed,
+                ),
+            ] {
+                reset_scan_paths();
+                let got = run(db, Mode::Autocommit, &sql, &[]);
+                let on_the_pool = scan_paths_taken().contains(&"parallel_filter");
+                let answered = got.0.as_deref() == Ok(want) && got.1 == calls;
+                assert!(answered, "{got:?}, not {want:?}: {sql}");
+                assert_eq!(on_the_pool, pooled, "{sql}");
+            }
+        }
+    }
 }
 
 /// The set a SELECT item, an aggregate's or a window's programs test, and the

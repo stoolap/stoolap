@@ -828,6 +828,65 @@ impl PreparedRunner<'_> {
         (!bound.has_subqueries()).then_some(bound)
     }
 
+    /// `program` as [`Self::bound_program`] binds it, for a scan's caller
+    pub(super) fn bound_ahead(&self, program: &SharedProgram) -> Option<Bound> {
+        self.bound_program(program).map(|program| Bound {
+            source: CompactArc::clone(&program),
+            program,
+            pending: SmallVec::new(),
+        })
+    }
+
+    /// `program` bound to what this run knows, for a caller that asks it of
+    /// each row in order and binds it again once a row read a set it asks;
+    /// None when it asks a block whose answer is no such set. A set a run
+    /// before kept is taken now, and none is read
+    pub(super) fn bound_as_read(&self, program: &SharedProgram) -> Option<Bound> {
+        if program.has_subqueries() {
+            let mut sets: SmallVec<[usize; 2]> = SmallVec::new();
+            for op in program.ops() {
+                match *op {
+                    Op::ExecScalarSubquery(_) | Op::ExecExists(_) => drop(self.known_op(op)?),
+                    Op::ExecInSubquery(index) | Op::ExecQuantified(index, ..) => {
+                        let index = index as usize;
+                        let sq = self.prepared.subqueries.get(index)?;
+                        let test = sq.member_set_test()?;
+                        if sq.member_width() > 1 || matches!(test, MemberTest::One(_)) {
+                            return None;
+                        }
+                        sets.push(index);
+                    }
+                    Op::ExecRowMembers(..) => return None,
+                    _ => {}
+                }
+            }
+            sets.into_iter().for_each(|index| self.take_kept_set(index));
+        }
+        Some(self.bind(program))
+    }
+
+    /// Uncorrelated block `index`'s members, taken from a run before when
+    /// their stamp still holds
+    fn take_kept_set(&self, index: usize) {
+        let members = &self.blocks[index].members;
+        let (Answer::Members(kept, _) | Answer::Statement(kept, _)) =
+            &self.prepared.subqueries[index].answer
+        else {
+            return;
+        };
+        if members.get().is_none() {
+            let (origin, key, stamp) = self.kept_origin(kept);
+            if let Some(answer) = Self::kept_before((&origin, key, stamp.as_ref())) {
+                #[cfg(feature = "test-failpoints")]
+                if matches!(self.prepared.subqueries[index].answer, Answer::Members(..)) {
+                    use crate::executor::failpoints::{prepared_strategy_ran, PreparedStrategy};
+                    prepared_strategy_ran(PreparedStrategy::MemberSet);
+                }
+                let _ = members.set(answer);
+            }
+        }
+    }
+
     /// Whether binding would need a set the row evaluator has not read yet.
     pub(in crate::executor::prepared_select) fn needs_member_set(
         &self,

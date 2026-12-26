@@ -875,7 +875,7 @@ impl Executor {
     fn distinct_scan(
         &self,
         mut scan: Box<dyn Scanner>,
-        bound: Option<SharedProgram>,
+        mut bound: Option<Bound>,
         runner: &PreparedRunner<'_>,
         projection: &PreparedProjection,
         mut distinct: DistinctRows,
@@ -889,8 +889,8 @@ impl Executor {
         while scan.next() {
             ctx.charge(DeadlineSite::Scan, 1)?;
             let row = scan.row();
-            if let Some(bound) = &bound
-                && !runner.matches(&mut filter_vm, bound, row)?
+            if let Some(bound) = &mut bound
+                && !runner.bound_matches(&mut filter_vm, bound, row)?
             {
                 continue;
             }
@@ -1461,7 +1461,7 @@ impl Executor {
             StatementSource::Stream(_, mut result) => {
                 let filtered = stmt.where_clause.is_some();
                 match runner.source_scan(prepared.where_, filtered, take) {
-                    Some(bound) if take == Take::Stream => {
+                    Some(bound) if take != Take::Collected => {
                         return Ok(SourceRead::Stream(result, bound))
                     }
                     Some(None) => Ok(Passing::Scan(Box::new(SourceScanner::new(result)))),
@@ -1911,12 +1911,13 @@ impl Executor {
             && !stmt.order_by.is_empty()
             && distinct.is_none()
             && !prepared.asks_blocks();
-        let take = match (sorts || sorts_all, distinct.is_some() || flows) {
-            (true, _) => Take::Collected,
-            (false, true) => Take::Stream,
-            (false, false) => Take::Kept,
+        let take = match (sorts || sorts_all, distinct.is_some(), flows) {
+            (true, ..) => Take::Collected,
+            (false, _, true) => Take::Ahead,
+            (false, true, false) => Take::Stream,
+            (false, false, false) => Take::Kept,
         };
-        let streamed = |flow: Flow, bound: Option<SharedProgram>| -> Result<PreparedOutput> {
+        let streamed = |flow: Flow, bound: Option<Bound>| -> Result<PreparedOutput> {
             // A flowing read: the general path's scan, filter and projection,
             // and its DISTINCT over them
             let Some(distinct) = distinct.filter(|_| !distinct_flows) else {
@@ -1950,7 +1951,7 @@ impl Executor {
                     Flow::Source(rows) => rows,
                 };
                 if let Some(bound) = bound {
-                    let mut filter = RowFilter::from_program(bound).with_context(ctx);
+                    let mut filter = RowFilter::from_program(bound.program).with_context(ctx);
                     // The values the run computed once sit past the statement's own
                     if runner.base.len() > ctx.params().len() {
                         filter = filter.with_params(CompactArc::new(runner.base.clone()));

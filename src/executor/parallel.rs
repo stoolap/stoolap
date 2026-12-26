@@ -123,28 +123,34 @@ impl ParallelConfig {
 }
 
 /// Moves the rows of `rows` that `filter` keeps onto `out`, in their order,
-/// each judged on the thread pool; `rows` keeps its buffer, emptied
+/// each judged on the thread pool; `rows` keeps its buffer, emptied. Of the
+/// first `judged` rows, judged already, the first `passed` are kept
 #[cfg(feature = "parallel")]
 pub(crate) fn filter_onto(
     rows: &mut Vec<(i64, Row)>,
+    (judged, passed): (usize, usize),
     filter: &RowFilter,
     out: &mut Vec<(i64, Row)>,
 ) -> Result<()> {
     // Mark-and-extract: compute a parallel boolean mask (1 byte per row),
     // then single-pass extract kept rows in original order.
     // This avoids materializing an N-sized Option<(i64,Row)> intermediate.
+    let unjudged = &rows[judged..];
     let keep: Result<Vec<bool>> = match filter.shares_across_threads() {
-        true => rows
+        true => unjudged
             .par_iter()
             .map(|(_, row)| filter.matches_checked(row))
             .collect(),
-        false => filter_by_workers(rows, filter),
+        false => filter_by_workers(unjudged, filter),
     };
     let keep = keep?;
 
     // Single-pass extract: move kept rows onto `out`, preserving order
-    out.reserve(keep.iter().filter(|&&b| b).count());
-    for (i, entry) in rows.drain(..).enumerate() {
+    out.reserve(passed + keep.iter().filter(|&&b| b).count());
+    let mut entries = rows.drain(..);
+    out.extend(entries.by_ref().take(passed));
+    entries.by_ref().take(judged - passed).for_each(drop);
+    for (i, entry) in entries.enumerate() {
         if keep[i] {
             out.push(entry);
         }
