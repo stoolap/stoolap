@@ -439,9 +439,15 @@ pub(crate) fn cache_block_answer(
     BLOCK_ANSWER_CACHE.with(|cache| cache.borrow_mut().put(key, (kept, stamp, answer)));
 }
 
-/// Clear ALL thread-local caches to release memory.
-/// Call this when a database is dropped to prevent memory leaks.
+/// Clears every cache of this thread and of the process to release memory
 pub fn clear_all_thread_local_caches() {
+    clear_thread_caches();
+    clear_process_caches();
+}
+
+/// Clears this thread's caches, which may hold parts of an engine. Called
+/// when a session on a database is dropped
+pub(crate) fn clear_thread_caches() {
     clear_block_answer_cache();
 
     // Clear storage expression caches (regex patterns)
@@ -450,7 +456,11 @@ pub fn clear_all_thread_local_caches() {
     // Clear RowVec and RowIdVec thread-local pools
     crate::core::row_vec::clear_row_vec_pool();
     crate::core::row_vec::clear_row_id_vec_pool();
+}
 
+/// Clears the caches that every database in the process shares. They hold
+/// nothing of an engine and are bounded, so they stay while any is open
+pub(crate) fn clear_process_caches() {
     // Clear global transaction version map pools
     crate::storage::mvcc::clear_version_map_pools();
 
