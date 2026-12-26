@@ -500,7 +500,7 @@ impl<'a> IndexNestedLoopJoinOperator<'a> {
     }
 
     /// The statement's subquery blocks the residual calls
-    pub fn with_blocks(mut self, blocks: Option<&'a dyn SubqueryExecutor>) -> Self {
+    pub(crate) fn with_blocks(mut self, blocks: Option<&'a dyn SubqueryExecutor>) -> Self {
         self.blocks = blocks;
         self
     }
@@ -1205,7 +1205,7 @@ impl<'a> BatchIndexNestedLoopJoinOperator<'a> {
     }
 
     /// The statement's subquery blocks the residual calls
-    pub fn with_blocks(mut self, blocks: Option<&'a dyn SubqueryExecutor>) -> Self {
+    pub(crate) fn with_blocks(mut self, blocks: Option<&'a dyn SubqueryExecutor>) -> Self {
         self.blocks = blocks;
         self
     }
