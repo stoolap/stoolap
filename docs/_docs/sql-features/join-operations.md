@@ -15,6 +15,8 @@ Stoolap supports SQL JOIN operations to combine data from multiple tables based 
 
 When a join's `WHERE` contains no subqueries and the whole predicate or a top-level `AND` term is a statement constant that evaluates to `FALSE` or `NULL`, column names are still checked. Table functions on either side, including in nested joins, do not evaluate arguments or produce rows. Nested joins skip row evaluation just as a two-source join does; sources that are read to obtain their columns, such as derived tables or `VALUES`, can still report errors.
 
+In a join with `LIMIT 0`, table functions can validate and evaluate their arguments without producing rows, including with `ORDER BY`. Column names are still checked. This shortcut does not apply to grouped, aggregate, window, or `DISTINCT` queries, or when a `WHERE` term must be evaluated on the joined row. A term on both sides of a join, or on the side an outer join pads with `NULL`, can require that evaluation.
+
 ## Supported JOIN Types
 
 Stoolap supports the following JOIN types:
