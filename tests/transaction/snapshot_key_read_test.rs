@@ -58,7 +58,7 @@ fn open_with(place: Place, more: &[&str]) -> (Database, Option<tempfile::TempDir
             NEXT.fetch_add(1, Ordering::Relaxed)
         )),
         Some(dir) => Database::open(&format!(
-            "file://{}?checkpoint_interval=3600&sync_mode=full",
+            "file://{}?checkpoint_interval=3600&sync_mode=none&checkpoint_on_close=off",
             dir.path().display()
         )),
     }
