@@ -16,7 +16,8 @@
 //! reads no enclosing query. The rule: once, when a row first needs it, and
 //! never when none does. [`SHAPES`] holds each answer by the rule, and
 //! [`AHEAD`] the reads that bind the set before their first row instead, with
-//! the answer they give.
+//! the answer they give. [`IN_THE_CALL`] holds what a caller that takes only
+//! the first row has paid for.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Once;
@@ -125,15 +126,34 @@ fn read(rows: Result<Rows>) -> std::result::Result<Vec<i64>, String> {
 
 /// `sql`'s answer in `mode`, both counters from zero
 fn run(db: &Database, mode: Mode, sql: &str, params: &[i64]) -> Got {
+    let rows = run_with(db, mode, sql, params, read);
+    let (asked, set_calls) = calls();
+    (rows.map_err(|error| (error, asked)), set_calls)
+}
+
+/// The calls of `NEXT_COUNT()` and of `SET_COUNT()` since a statement began
+fn calls() -> (i64, i64) {
+    let set_calls = SET_CALLS.load(Ordering::Relaxed);
+    (CALLS.load(Ordering::Relaxed) - set_calls, set_calls)
+}
+
+/// What `take` makes of `sql`'s result in `mode`, both counters from zero
+fn run_with<T>(
+    db: &Database,
+    mode: Mode,
+    sql: &str,
+    params: &[i64],
+    take: impl FnOnce(Result<Rows>) -> T,
+) -> T {
     let params: Vec<Value> = params.iter().map(|&n| Value::Integer(n)).collect();
     let reset = || {
         CALLS.store(0, Ordering::Relaxed);
         SET_CALLS.store(0, Ordering::Relaxed);
     };
-    let rows = match mode {
+    match mode {
         Mode::Autocommit => {
             reset();
-            read(db.query(sql, params))
+            take(db.query(sql, params))
         }
         Mode::Session | Mode::Wrote => {
             db.execute("BEGIN", ()).unwrap();
@@ -148,21 +168,18 @@ fn run(db: &Database, mode: Mode, sql: &str, params: &[i64]) -> Got {
                 }
             }
             reset();
-            let rows = read(db.query(sql, params));
+            let taken = take(db.query(sql, params));
             db.execute("ROLLBACK", ()).unwrap();
-            rows
+            taken
         }
         Mode::Handle => {
             let mut tx = db.begin().unwrap();
             reset();
-            let rows = read(tx.query(sql, params));
+            let taken = take(tx.query(sql, params));
             tx.rollback().unwrap();
-            rows
+            taken
         }
-    };
-    let set_calls = SET_CALLS.load(Ordering::Relaxed);
-    let asked = CALLS.load(Ordering::Relaxed) - set_calls;
-    (rows.map_err(|error| (error, asked)), set_calls)
+    }
 }
 
 /// A database in memory and one sealed in a file, `SET_COUNT()` registered
@@ -333,8 +350,6 @@ const SHAPES: &[Shape] = &[
 
 const BAD_CAST: &str = "cannot cast TEXT 'bad' to INTEGER";
 
-const SCANS: &[&str] = &["table", "function"];
-
 const SIDES: &[&str] = &[
     "join left",
     "join right",
@@ -346,50 +361,19 @@ const SIDES: &[&str] = &[
 /// What does not follow the rule today: shapes over reads, and the answer
 /// they give. A change that makes one follow the rule takes it off
 const AHEAD: &[(&[&str], &[&str], Answer)] = &[
-    // The set is read before the first row
-    (
-        &[
-            "or in",
-            "or not in",
-            "or any",
-            "or all",
-            "not and",
-            "case",
-            "coalesce",
-            "parameter",
-            "nested",
-            "statement",
-        ],
-        SCANS,
-        (Ok(&[1, 2]), 1),
-    ),
-    (&["or plain", "error unneeded"], SCANS, (Ok(&[1, 2, 3]), 1)),
-    (&["and computed"], SCANS, (Ok(&[3]), 1)),
-    (&["distinct limit"], &["table"], (Ok(&[2]), 1)),
-    (&["each row in"], SCANS, (Ok(&[1]), 1)),
-    (
-        &["each row any", "each row all"],
-        SCANS,
-        (Ok(&[1, 2, 3]), 1),
-    ),
-    (
-        &["later row", "parameter, later row", "statement, later row"],
-        SCANS,
-        (Ok(&[1]), 1),
-    ),
-    (&["nested, later row"], SCANS, (Ok(&[]), 1)),
-    // The read ahead took the counter's 1, so the second row needs the set
-    (&["error, third row"], SCANS, (Err((BAD_CAST, 2)), 1)),
     (&["or plain", "error unneeded"], SIDES, (Ok(&[1, 2, 3]), 1)),
     (&["and computed"], SIDES, (Ok(&[3]), 1)),
     (&["distinct limit"], SIDES, (Err((BAD_CAST, 0)), 1)),
-    // The set is not read, but the source's rows are, all before the LIMIT
-    (
-        &["distinct limit"],
-        &["view", "derived", "sorted"],
-        (Err((BAD_CAST, 0)), 0),
-    ),
 ];
+
+/// What reads more rows than the rule needs by design: a source's rows are
+/// all read, and asked the WHERE, before a DISTINCT's LIMIT counts them. The
+/// set itself is not read
+const WHOLE_SOURCES: &[(&[&str], &[&str], Answer)] = &[(
+    &["distinct limit"],
+    &["view", "derived", "sorted"],
+    (Err((BAD_CAST, 0)), 0),
+)];
 
 /// Where `sql`, run twice in each mode on each of `dbs`, does not answer `want`
 fn misses(dbs: &[Database; 2], sql: &str, params: &[i64], want: &Answer) -> Vec<String> {
@@ -424,6 +408,7 @@ fn a_set_is_read_when_a_row_first_needs_it() {
             }
             let today = AHEAD
                 .iter()
+                .chain(WHOLE_SOURCES)
                 .find(|(shapes, reads, _)| shapes.contains(shape) && reads.contains(&read));
             ahead += today.iter().count();
             let distinct = match shape.starts_with("distinct") {
@@ -437,8 +422,363 @@ fn a_set_is_read_when_a_row_first_needs_it() {
         }
     }
     assert!(missed.is_empty(), "{}", missed.join("\n"));
-    let listed: usize = AHEAD.iter().map(|(s, r, _)| s.len() * r.len()).sum();
+    let listed = AHEAD.iter().chain(WHOLE_SOURCES);
+    let listed: usize = listed.map(|(s, r, _)| s.len() * r.len()).sum();
     assert_eq!(ahead, listed, "a listed shape or read is not in the matrix");
+}
+
+/// 1,000 rows, and a table whose set has a row that fails
+const MORE: [&str; 4] = [
+    "CREATE TABLE many (id INTEGER PRIMARY KEY)",
+    "INSERT INTO many SELECT value FROM generate_series(1, 1000)",
+    "CREATE TABLE mixed (note TEXT)",
+    "INSERT INTO mixed VALUES ('2'), ('bad'), ('902')",
+];
+
+/// What a statement whose caller drops it after its first row had asked by
+/// then: the rows its WHERE was asked of and the calls of `SET_COUNT()`. The
+/// call reads on until the sets the WHERE asks are read, so where no row
+/// needs one it reads every row
+const IN_THE_CALL: &[(&str, (i64, i64))] = &[
+    (
+        "NEXT_COUNT() <= 1000 OR t.id IN (SELECT SET_COUNT() FROM u)",
+        (1000, 0),
+    ),
+    // The row that reads the set is the last one the call reads
+    (
+        "NEXT_COUNT() <= 7 OR t.id IN (SELECT SET_COUNT() + 5000 FROM u)",
+        (8, 1),
+    ),
+    (EACH_ROW, (1, 1)),
+    // Of two sets the later one ends it
+    (
+        "NEXT_COUNT() <= 3 OR t.id IN (SELECT SET_COUNT() + 5000 FROM u) \
+         OR t.id > 9 AND t.id IN (SELECT SET_COUNT() + 5000 FROM u WHERE id = 1)",
+        (10, 2),
+    ),
+];
+
+/// A WHERE every row passes by the set
+const EACH_ROW: &str = "NEXT_COUNT() < ALL (SELECT SET_COUNT() + 5000 FROM u)";
+
+#[test]
+fn the_call_reads_on_to_the_row_that_reads_the_last_set() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let dbs = databases_with("set_first_use_front", &MORE, &dir);
+    let function = "generate_series(1, (SELECT 1000)) AS t(id)";
+    for (db, from) in dbs
+        .iter()
+        .flat_map(|db| [(db, "many AS t"), (db, function)])
+    {
+        // Past the call each row is asked as it is read
+        let sql = format!("SELECT t.id FROM {from} WHERE {EACH_ROW}");
+        for mode in MODES {
+            let asked = run_with(db, mode, &sql, &[], |rows| {
+                rows.unwrap().take(20).for_each(|row| drop(row.unwrap()));
+                calls()
+            });
+            assert_eq!(asked, (20, 1), "{mode:?}: {sql}");
+        }
+        for (clause, want) in IN_THE_CALL {
+            for item in ["t.id", "t.*"] {
+                let sql = format!("SELECT {item} FROM {from} WHERE {clause}");
+                for mode in MODES {
+                    let case = format!("{mode:?}: {sql}");
+                    let first = run_with(db, mode, &sql, &[], |rows| {
+                        let mut rows = rows.unwrap();
+                        assert_eq!(calls(), *want, "the call, {case}");
+                        rows.next().unwrap().unwrap().get::<i64>(0).unwrap()
+                    });
+                    assert_eq!(first, 1, "{case}");
+                    assert_eq!(calls(), *want, "dropped, {case}");
+                }
+            }
+        }
+    }
+}
+
+/// A set an earlier run kept is taken before the first row, so the rest of
+/// the read is not made in the call; a run that may not keep one reads on
+#[test]
+fn a_set_kept_by_an_earlier_run_ends_the_reading_ahead() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let dbs = databases_with("set_first_use_kept", &MORE, &dir);
+    let sql = "SELECT t.id FROM many AS t \
+               WHERE NEXT_COUNT() <= $1 OR t.id IN (SELECT id + 5000 FROM u)";
+    for db in &dbs {
+        let asked = |passing: i64| {
+            MODES.map(|mode| {
+                run_with(db, mode, sql, &[passing], |rows| {
+                    let first = rows.unwrap().next().unwrap().unwrap();
+                    assert_eq!(first.get::<i64>(0).unwrap(), 1);
+                    calls().0
+                })
+            })
+        };
+        // No run reads the set, so none keeps it
+        assert_eq!(asked(1000), [1000; 4]);
+        assert_eq!(asked(1000), [1000; 4]);
+        // The second row reads it, and only an autocommit run keeps it
+        assert_eq!(asked(1), [2; 4]);
+        assert_eq!(asked(1000), [1, 1000, 1000, 1000]);
+        db.execute("INSERT INTO u VALUES (2)", ()).unwrap();
+        assert_eq!(asked(1000), [1000; 4]);
+    }
+}
+
+/// An error a row raises comes after the rows before it, in the rows the
+/// call read and past them, and ends the read
+#[test]
+fn a_rows_error_comes_after_the_rows_before_it() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let dbs = databases_with("set_first_use_error", &MORE, &dir);
+    let mut missed = Vec::new();
+    for (clause, want) in [
+        // The third row's own cast, before any row needs the set
+        (
+            "CAST(t.note AS INTEGER) = 1 OR t.id IN (SELECT SET_COUNT() FROM u)",
+            ("bad", 0),
+        ),
+        // Past the row that read the set, in the stream
+        (
+            "t.id = 1 AND t.id + 0 NOT IN (SELECT SET_COUNT() + 5 FROM u) \
+             OR CAST(t.note AS INTEGER) = 1",
+            ("bad", 1),
+        ),
+        // The set's own
+        (
+            "t.id <= 2 OR t.id IN (SELECT SET_COUNT() + CAST(note AS INTEGER) FROM bad)",
+            ("bad", 1),
+        ),
+        // A failed candidate of a set that is read once, and does not match
+        (
+            "t.id <= 2 AND NEXT_COUNT() > 0 \
+             OR t.id IN (SELECT 0 * SET_COUNT() + CAST(note AS INTEGER) FROM mixed)",
+            ("bad", 3),
+        ),
+    ] {
+        for item in ["t.id", "t.*", "DISTINCT t.id"] {
+            let sql = format!("SELECT {item} FROM t WHERE {clause}");
+            for (db, mode) in dbs.iter().flat_map(|db| MODES.map(|mode| (db, mode))) {
+                let got = run_with(db, mode, &sql, &[], |rows| {
+                    let mut rows = match rows {
+                        Ok(rows) => rows,
+                        Err(error) => return Err(format!("the call: {error}")),
+                    };
+                    let mut ids = Vec::new();
+                    let error = loop {
+                        match rows.next() {
+                            Some(Ok(row)) => ids.push(row.get::<i64>(0).unwrap()),
+                            Some(Err(error)) => break error.to_string(),
+                            None => break "none".to_string(),
+                        }
+                    };
+                    Ok((ids, error, rows.next().is_none(), calls().1))
+                });
+                let as_wanted = matches!(&got, Ok((ids, error, true, set_calls))
+                    if *ids == [1, 2] && error.contains(want.0) && *set_calls == want.1);
+                if !as_wanted {
+                    missed.push(format!("{mode:?}: {got:?}, not {want:?}: {sql}"));
+                }
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+/// A DISTINCT gives each value once over the rows the call judged and those
+/// after them, and its LIMIT ends the reading in both. Each answer comes with
+/// the rows its WHERE was asked of and the calls of `SET_COUNT()`
+#[test]
+fn a_distinct_tells_the_rows_of_the_call_and_those_after_it_apart_once() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    // The fourth row reads the set: 1 and 2 come before it, 3 after it
+    let twins = [
+        "CREATE TABLE twins (n INTEGER, k INTEGER)",
+        "INSERT INTO twins VALUES (0, 1), (0, 1), (0, 2), (0, 1), (0, 2), (0, 3), (0, 1), (0, 3)",
+        "CREATE TABLE alone (k INTEGER)",
+        "INSERT INTO alone SELECT k FROM twins",
+    ];
+    let dbs = databases_with("set_first_use_twins", &twins, &dir);
+    let clause = "NEXT_COUNT() < 4 OR t.k < ANY (SELECT SET_COUNT() + 90 FROM u)";
+    let mut missed = Vec::new();
+    for (tail, want, asked) in [
+        ("", &[1, 2, 3][..], (8, 1)),
+        ("LIMIT 1", &[1], (1, 0)),
+        // The third row is the second value's first
+        ("LIMIT 2", &[1, 2], (3, 0)),
+        ("LIMIT 1 OFFSET 1", &[2], (3, 0)),
+        // The sixth is the third value's
+        ("LIMIT 3", &[1, 2, 3], (6, 1)),
+        ("LIMIT 1 OFFSET 2", &[3], (6, 1)),
+        ("LIMIT 9", &[1, 2, 3], (8, 1)),
+        ("UNION SELECT 1", &[1, 2, 3], (8, 1)),
+    ] {
+        for select in [
+            "t.k FROM twins",
+            "t.k, t.n, t.k FROM twins",
+            "* FROM alone",
+            "t.k FROM alone",
+        ] {
+            if tail.starts_with("UNION") && select.contains("t.n") {
+                continue;
+            }
+            let sql = format!("SELECT DISTINCT {select} AS t WHERE {clause} {tail}");
+            for (db, mode) in dbs.iter().flat_map(|db| MODES.map(|mode| (db, mode))) {
+                let got = run_with(db, mode, &sql, &[], |rows| (read(rows), calls()));
+                if got != (Ok(want.to_vec()), asked) {
+                    missed.push(format!("{mode:?}: {got:?}, not {want:?}, {asked:?}: {sql}"));
+                }
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+/// A set one of whose candidates failed never answers for the run, so each
+/// row is judged in the call, once, and the set is read once: a match
+/// decides, and the error is the first row's that has none
+#[test]
+fn a_failed_candidate_is_the_error_of_a_row_no_match_decides() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let dbs = databases_with("set_first_use_failed", &MORE, &dir);
+    let set = "(SELECT 0 * SET_COUNT() + CAST(note AS INTEGER) FROM mixed)";
+    let mut missed = Vec::new();
+    for (clause, want) in [
+        // The second row's is a match, the others pass before it
+        (
+            "NEXT_COUNT() <> 2 OR t.id IN {set}",
+            (Ok(&[1, 2, 3][..]), 3),
+        ),
+        (
+            "NEXT_COUNT() < 3 AND t.id + 0 IN {set}",
+            (Err((BAD_CAST, 1)), 3),
+        ),
+        (
+            "NEXT_COUNT() <> 3 OR t.id IN {set}",
+            (Err((BAD_CAST, 3)), 3),
+        ),
+    ] {
+        for item in ["t.id", "DISTINCT t.id"] {
+            let sql = format!("SELECT {item} FROM t WHERE {clause}").replace("{set}", set);
+            missed.extend(misses(&dbs, &sql, &[], &want));
+        }
+        let sql = format!("SELECT COUNT(*) FROM t WHERE {clause}").replace("{set}", set);
+        let count = want.0.map(|ids| [ids.len() as i64]);
+        let count = (
+            count.as_ref().map(|count| &count[..]).map_err(|e| *e),
+            want.1,
+        );
+        for (db, mode) in dbs.iter().flat_map(|db| MODES.map(|mode| (db, mode))) {
+            let got = run(db, mode, &sql, &[]);
+            let same = match (&got.0, &count.0) {
+                (Ok(got), Ok(want)) => got == want,
+                (Err((got, asked)), Err((want, rows))) => got.contains(want) && asked == rows,
+                _ => false,
+            };
+            if !same || got.1 != count.1 {
+                missed.push(format!("{mode:?}: {got:?}, not {count:?}: {sql}"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+/// The order of the calls of a WHERE and of a drawing SELECT item: an item is
+/// computed once every row is judged, since the statement asks a subquery,
+/// and row by row under a DISTINCT, as without a subquery
+#[test]
+fn an_item_draws_after_the_where_of_its_row() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let dbs = databases("set_first_use_draws", &dir);
+    let mut missed = Vec::new();
+    for (sql, want) in [
+        (
+            "SELECT NEXT_COUNT() FROM t WHERE NEXT_COUNT() < 100",
+            (Ok(&[2, 4, 6][..]), 0),
+        ),
+        (
+            "SELECT NEXT_COUNT() FROM t \
+             WHERE NEXT_COUNT() < 100 OR t.id IN (SELECT SET_COUNT() FROM u)",
+            (Ok(&[4, 5, 6]), 0),
+        ),
+        // The first row reads the set, with the counter at 1
+        (
+            "SELECT NEXT_COUNT() FROM t WHERE NEXT_COUNT() < ALL (SELECT SET_COUNT() + 90 FROM u)",
+            (Ok(&[5, 6, 7]), 1),
+        ),
+        (
+            "SELECT DISTINCT NEXT_COUNT() FROM t \
+             WHERE NEXT_COUNT() < 100 OR t.id IN (SELECT SET_COUNT() FROM u)",
+            (Ok(&[2, 4, 6]), 0),
+        ),
+        // The second row reads it, with the counter at 3
+        (
+            "SELECT DISTINCT NEXT_COUNT() FROM t \
+             WHERE NEXT_COUNT() < 3 OR t.id < ANY (SELECT SET_COUNT() + 90 FROM u)",
+            (Ok(&[2, 5, 7]), 1),
+        ),
+    ] {
+        missed.extend(misses(&dbs, sql, &[], &want));
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+/// A WHERE that also asks a scalar subquery, an EXISTS or a row of values
+/// is judged in the call row by row, whatever its other sets
+#[test]
+fn a_where_that_asks_another_kind_of_subquery_is_judged_in_the_call() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let dbs = databases_with("set_first_use_kinds", &MORE, &dir);
+    let single = "t.id IN (SELECT SET_COUNT() + 5000 FROM u)";
+    for (other, own_calls) in [
+        ("t.id + 0 = (SELECT 0 * SET_COUNT() + 5000 FROM u)", 1),
+        ("EXISTS (SELECT 1 FROM u WHERE SET_COUNT() < 0)", 1),
+        (
+            "(t.id, t.id) IN (SELECT 0 * SET_COUNT() + 5000, 5000 FROM u)",
+            1,
+        ),
+        // Asked of each row
+        ("t.id IN (SELECT u.id + 5000 FROM u WHERE u.id = t.id)", 0),
+    ] {
+        for (clause, want) in [
+            // No row reaches either, then the ninth row reaches both
+            (format!("NEXT_COUNT() <= 1000 OR {other}"), (1000, 0)),
+            (
+                format!("NEXT_COUNT() <= 1000 OR {single} OR {other}"),
+                (1000, 0),
+            ),
+            (format!("NEXT_COUNT() <= 8 OR {other}"), (1000, own_calls)),
+            (
+                format!("NEXT_COUNT() <= 8 OR {single} OR {other}"),
+                (1000, own_calls + 1),
+            ),
+        ] {
+            let sql = format!("SELECT t.id FROM many AS t WHERE {clause}");
+            for (db, mode) in dbs.iter().flat_map(|db| MODES.map(|mode| (db, mode))) {
+                let rows = run_with(db, mode, &sql, &[], |rows| {
+                    let rows = rows.unwrap();
+                    assert_eq!(calls(), want, "{mode:?}: {sql}");
+                    rows.count()
+                });
+                assert_eq!(
+                    rows,
+                    if want.1 == 0 && clause.contains("1000 OR") {
+                        1000
+                    } else {
+                        8
+                    }
+                );
+            }
+        }
+    }
 }
 
 /// The WHERE of a read that ends in the call follows the rule too: an
@@ -583,7 +923,8 @@ fn the_pool_judges_the_rows_after_the_set_is_read() {
                 let on_the_pool = scan_paths_taken().contains(&"parallel_filter");
                 let answered = got.0.as_deref() == Ok(want) && got.1 == calls;
                 assert!(answered, "{got:?}, not {want:?}: {sql}");
-                assert_eq!(on_the_pool, pooled, "{sql}");
+                // Without the pool every row is judged one at a time
+                assert_eq!(on_the_pool, pooled && cfg!(feature = "parallel"), "{sql}");
             }
         }
     }

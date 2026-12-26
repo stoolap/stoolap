@@ -1516,10 +1516,8 @@ impl<'a> PreparedRunner<'a> {
         if take == Take::Kept || !plain {
             return None;
         }
-        let program = &where_.whole.program;
         match filtered {
-            true if take == Take::Ahead => self.bound_ahead(program).map(Some),
-            true => self.bound_as_read(program).map(Some),
+            true => self.bound_as_read(&where_.whole.program).map(Some),
             false => Some(None),
         }
     }

@@ -82,10 +82,22 @@ fn values(rows: stoolap::Result<stoolap::Rows>) -> stoolap::Result<Vec<i64>> {
 #[test]
 fn a_select_overtaken_after_its_view_runs_again_with_a_new_one() {
     let dir = tempfile::tempdir().unwrap();
-    for (name, db) in [("hot", memory("again_hot")), ("sealed", file(dir.path()))] {
-        let ran = after_the_view(&db, TRUNCATE_AND_ADD);
+    let dbs = [("hot", memory("again_hot")), ("sealed", file(dir.path()))];
+    let sqls = [
+        "SELECT v FROM t ORDER BY v",
+        // Its first rows are judged in the call, until one has the set read
+        "SELECT v FROM t WHERE v = 20 OR v > ALL (SELECT id FROM other)",
+    ];
+    for ((name, db), sql) in dbs.iter().flat_map(|db| sqls.map(|sql| (db, sql))) {
+        db.execute("TRUNCATE TABLE t", ()).unwrap();
+        db.execute("INSERT INTO t VALUES (1, 20), (2, 10)", ())
+            .unwrap();
+        if *name == "sealed" {
+            db.engine().seal_for_test().unwrap();
+        }
+        let ran = after_the_view(db, TRUNCATE_AND_ADD);
         let taken = fp::statement_views_taken();
-        let seen = values(db.query("SELECT v FROM t ORDER BY v", ()));
+        let seen = values(db.query(sql, ()));
         assert!(
             ran.get(),
             "{name}: the truncate did not land after the view"

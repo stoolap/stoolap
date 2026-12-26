@@ -368,12 +368,18 @@ pub struct FilteredResult {
     columns: Vec<String>,
     /// Pending error from filter evaluation (e.g. invalid REGEXP pattern)
     pending_error: Option<crate::core::Error>,
+    /// Rows of the result judged before the filter was made, given first,
+    /// and the error of the row after them
+    front: Option<(
+        <RowVec as IntoIterator>::IntoIter,
+        Option<crate::core::Error>,
+    )>,
 }
 
 // SAFETY: FilteredResult is Send because all fields are Send:
 // - Box<dyn QueryResult> is Send (trait bound)
 // - RowFilter is Send+Sync (uses Arc internally)
-// - Option<Row> and Vec<String> are Send
+// - Option<Row>, Vec<String> and the rows given first are Send
 unsafe impl Send for FilteredResult {}
 
 impl FilteredResult {
@@ -389,7 +395,15 @@ impl FilteredResult {
             current_row: None,
             columns,
             pending_error: None,
+            front: None,
         }
+    }
+
+    /// The same rows after `front`, which came before them and passed, and
+    /// after `error`, which the row that follows `front` raised
+    pub(crate) fn after(mut self, front: RowVec, error: Option<crate::core::Error>) -> Self {
+        self.front = Some((front.into_iter(), error));
+        self
     }
 }
 
@@ -399,6 +413,18 @@ impl QueryResult for FilteredResult {
     }
 
     fn next(&mut self) -> bool {
+        if let Some((front, error)) = &mut self.front {
+            if let Some((_, row)) = front.next() {
+                self.current_row = Some(row);
+                return true;
+            }
+            self.pending_error = error.take();
+            self.front = None;
+            if self.pending_error.is_some() {
+                self.current_row = None;
+                return false;
+            }
+        }
         // Keep advancing until we find a row that passes the filter
         while self.inner.next() {
             let row = self.inner.row();
@@ -433,6 +459,7 @@ impl QueryResult for FilteredResult {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.front = None;
         self.inner.close()
     }
 
@@ -1243,29 +1270,30 @@ impl DistinctRows {
 
     /// Whether `row` is the first row with its values, kept as seen if so
     pub(crate) fn is_new(&mut self, row: &Row) -> bool {
+        self.are_new(row.as_slice().iter())
+    }
+
+    /// [`Self::is_new`] of the row holding `values`
+    #[inline]
+    pub(crate) fn are_new<'v>(
+        &mut self,
+        values: impl ExactSizeIterator<Item = &'v Value> + Clone,
+    ) -> bool {
         use std::hash::{Hash, Hasher};
+        let values = values.take(self.distinct_column_count);
         let mut hasher = KeyHasher::default();
-        for value in row.iter().take(self.distinct_column_count) {
+        for value in values.clone() {
             value.hash(&mut hasher);
         }
         let hash = hasher.finish();
         // Compare by reference so duplicate rows allocate nothing
-        let prefix_len = row.len().min(self.distinct_column_count);
         let is_dup = self.seen.get(&hash).is_some_and(|seen_rows| {
             seen_rows.iter().any(|seen| {
-                seen.len() == prefix_len
-                    && seen
-                        .iter()
-                        .zip(row.iter().take(self.distinct_column_count))
-                        .all(|(a, b)| a == b)
+                seen.len() == values.len() && seen.iter().zip(values.clone()).all(|(a, b)| a == b)
             })
         });
         if !is_dup {
-            let values = row
-                .iter()
-                .take(self.distinct_column_count)
-                .cloned()
-                .collect();
+            let values = values.cloned().collect();
             self.seen.entry(hash).or_default().push(values);
         }
         !is_dup
@@ -1285,6 +1313,8 @@ pub struct DistinctResult {
     columns: Vec<String>,
     /// The rows passed so far
     seen: DistinctRows,
+    /// How many of the next rows `seen` already told apart
+    known: usize,
     /// Current row (stored for row() method)
     current_row: Row,
     /// Whether we have a valid current row
@@ -1304,14 +1334,19 @@ impl DistinctResult {
     /// - The result has columns [a, b] for sorting
     /// - But distinctness should only compare column `[a]`
     pub fn with_column_count(inner: Box<dyn QueryResult>, distinct_columns: Option<usize>) -> Self {
-        let columns = inner.columns().to_vec();
-        let distinct_column_count = distinct_columns.unwrap_or(columns.len());
-        DistinctPath::Rows.taken();
+        let count = distinct_columns.unwrap_or(inner.columns().len());
+        Self::resumed(inner, DistinctRows::new(count), 0)
+    }
 
+    /// The distinct rows of `inner` after the `known` it gives first, which
+    /// `seen` told apart already
+    pub(crate) fn resumed(inner: Box<dyn QueryResult>, seen: DistinctRows, known: usize) -> Self {
+        DistinctPath::Rows.taken();
         Self {
+            columns: inner.columns().to_vec(),
             inner,
-            columns,
-            seen: DistinctRows::new(distinct_column_count),
+            seen,
+            known,
             current_row: Row::new(),
             has_current: false,
         }
@@ -1326,7 +1361,9 @@ impl QueryResult for DistinctResult {
     fn next(&mut self) -> bool {
         // Keep getting rows until we find a non-duplicate
         while self.inner.next() {
-            if self.seen.is_new(self.inner.row()) {
+            let known = self.known > 0;
+            self.known -= usize::from(known);
+            if known || self.seen.is_new(self.inner.row()) {
                 // New unique row found - take ownership
                 self.current_row = self.inner.take_row();
                 self.has_current = true;
