@@ -28,12 +28,12 @@ use crate::planner::join::JoinPlan;
 
 use super::aggregation::HeldFeed;
 use super::context::CteScope;
-use super::expression::SharedProgram;
 use super::join_executor::JoinAnalysis;
 use super::prepared_select::{JoinBlocks, PreparedGrouped};
 use super::query::JoinOutput;
 use super::query_cache::{NestedPlan, PlanValidity};
 use super::utils::KeyPair;
+use crate::expr::program::SharedProgram;
 
 /// The programs one compile builds, shared only once they are held
 pub type BuiltPrograms = SmallVec<[SharedProgram; 2]>;
@@ -214,7 +214,7 @@ impl JoinSide {
     /// without one
     pub(crate) fn column_texts(&self) -> impl Iterator<Item = String> + '_ {
         self.columns().map(|(table, name)| match table {
-            Some(table) => super::utils::qualified(table, name),
+            Some(table) => crate::parser::text::qualified(table, name),
             None => name.to_string(),
         })
     }
@@ -291,7 +291,7 @@ pub struct PreparedJoin {
 type HeldArms = (u64, Arc<SideArms>);
 
 /// The share arms of each side's conditions, None for a side with none
-pub(crate) type SideArms = [Option<super::planner::ShareArms>; 2];
+pub(crate) type SideArms = [Option<crate::planner::estimates::ShareArms>; 2];
 
 impl PreparedJoin {
     pub fn new(validity: PlanValidity, cte_scope: CteScope) -> Self {

@@ -31,16 +31,18 @@ use crate::storage::traits::transaction::{StatementTable, TableUse};
 use crate::storage::traits::{Engine, QueryResult};
 
 use super::context::ExecutionContext;
-use super::expression::{ExecuteContext, ExprVM, Program};
 use super::prepared_select::{
     first_branch_of, prepared_branch, KeyReadBy, KeyReadPath, PreparedSelect,
 };
 use super::query_cache::{check_compiled_token, or_normal_path, CompiledExecution};
-use super::query_classification::{get_classification, QueryClassification};
-use super::result::ExecutorResult;
+use super::query_classification::get_classification;
 use super::row_count::static_row_counts;
 use super::utils::where_without_aggregates;
 use super::Executor;
+use crate::expr::program::Program;
+use crate::expr::vm::{ExecuteContext, ExprVM};
+use crate::planner::QueryClassification;
+use crate::storage::traits::result::ExecutorResult;
 
 /// The most rows a non-unique index key read takes; past them the work per
 /// row outweighs the statement setup the read saves

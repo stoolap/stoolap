@@ -47,9 +47,9 @@ use crate::core::ParamVec;
 use crate::parser::ast::{ParamSlots, SelectStatement, Statement, WithClause};
 use crate::storage::mvcc::version_store::LayoutToken;
 
-use super::expr_key::ExprKey;
-use super::query_classification::QueryClassification;
 use super::shared_literals::SharedPlan;
+use crate::parser::expr_key::ExprKey;
+use crate::planner::QueryClassification;
 use smallvec::SmallVec;
 
 /// When a plan holds: at the schema epoch it last held at, or at a later
@@ -173,7 +173,7 @@ pub enum UpdateValueSource {
     Parameter(usize),
     /// Value is a row expression (e.g. SET n = n + 1), compiled once per
     /// plan and executed per update against the current row
-    Expression(crate::executor::expression::SharedProgram),
+    Expression(crate::expr::program::SharedProgram),
 }
 
 impl std::fmt::Debug for UpdateValueSource {
@@ -393,7 +393,7 @@ impl NestedPlan {
             let counts = [stmt.limit.as_deref(), stmt.offset.as_deref()];
             Box::new(CountsSlot {
                 compiled: NestedPlan::default(),
-                keys: counts.map(|count| count.map(super::expr_key::ExprKey::of)),
+                keys: counts.map(|count| count.map(ExprKey::of)),
             })
         })
     }
@@ -463,7 +463,7 @@ pub struct CountsSlot {
     /// The subqueries' prepared blocks
     pub(crate) compiled: NestedPlan,
     /// The identity of the LIMIT and of the OFFSET expression
-    pub(crate) keys: [Option<super::expr_key::ExprKey>; 2],
+    pub(crate) keys: [Option<ExprKey>; 2],
 }
 
 /// Represents a parsed and prepared statement stored in the cache

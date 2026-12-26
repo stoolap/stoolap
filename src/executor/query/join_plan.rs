@@ -15,24 +15,26 @@
 use crate::common::{CompactArc, KeySet, SmartString};
 use crate::core::{Result, Row, Schema, Value};
 use crate::executor::context::ExecutionContext;
-use crate::executor::expression::SharedProgram;
 use crate::executor::planned_join::JoinShape;
 use crate::executor::prepared_join::{JoinFilters, JoinSide, JoinSides, PreparedJoin, WhereSite};
 use crate::executor::prepared_select::{joined_aliases, JoinBlocks, OutOfFamily};
 use crate::executor::query_cache::CompiledExecution;
-use crate::executor::query_classification::{get_classification, QueryClassification};
+use crate::executor::query_classification::get_classification;
 use crate::executor::row_count::{row_counts, rows_needed, static_row_counts};
 use crate::executor::utils::{
     add_table_qualifier, collect_table_qualifiers, collect_unqualified_columns,
     combine_predicates_with_and, flatten_and_predicates, get_table_alias_from_expr, needed_columns,
-    split_qualified, strip_table_qualifier,
+    strip_table_qualifier,
 };
 use crate::executor::volatility::{expression_volatility, statement_constant};
 use crate::executor::Executor;
+use crate::expr::program::SharedProgram;
 use crate::expr::subquery::has_subqueries;
 use crate::functions::{global_registry, FunctionRegistry, Volatility};
 use crate::parser::ast::*;
+use crate::parser::text::split_qualified;
 use crate::parser::token::{Position, Token, TokenType};
+use crate::planner::QueryClassification;
 use crate::storage::mvcc::version_store::LayoutToken;
 use crate::storage::traits::Engine;
 

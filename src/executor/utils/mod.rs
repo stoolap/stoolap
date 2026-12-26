@@ -29,21 +29,9 @@ mod syntax;
 mod tests;
 mod values;
 
-pub(crate) use crate::common::names::{eq_folded, eq_names};
-pub use crate::expr::calls::derived_aggregate_column_name;
-pub(crate) use crate::expr::calls::modifier_outside_aggregate;
-pub use crate::expr::constant::{
-    extract_literal_value, string_literal_value, string_to_datatype, value_to_expression,
-};
-pub use crate::parser::comparison::{expressions_equivalent, flip_operator, infix_to_operator};
-pub use crate::parser::order_keys::order_by_names_an_alias;
-pub use crate::parser::reads::{expression_contains_aggregate, is_aggregate_function};
-pub(crate) use crate::parser::reads::{visit_column_refs, visit_column_refs_outside};
-pub use crate::parser::text::{
-    dummy_token, expression_to_string, item_spelled_name, qualified, split_qualified, QUALIFIER_SEP,
-};
+pub use crate::parser::text::qualified;
 
-use super::{expression, Executor};
+use super::Executor;
 pub use columns::{
     bare_name, build_column_index_map, column_name_of, extract_base_column_name,
     extract_column_name, extract_column_name_with_qualifier, find_column_index, find_sole_column,

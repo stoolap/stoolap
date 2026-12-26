@@ -13,19 +13,22 @@
 // limitations under the License.
 
 use crate::common::deadline::DeadlineSite;
+use crate::common::names::{eq_folded, eq_names};
 use crate::common::{CompactArc, CompactVec, KeyMap};
 use crate::core::{Result, Row, RowVec, Value};
 use crate::executor::context::ExecutionContext;
-use crate::executor::expr_key::ExprKey;
-use crate::executor::expression::{run_params, SubqueryExecutor};
 use crate::executor::prepared_select::PreparedCalls;
 use crate::executor::query::uncopied_sort_inputs;
-use crate::executor::result::ExecutorResult;
-use crate::executor::utils::{
-    build_column_index_map, eq_folded, eq_names, item_name, item_spelled_name, qualified,
-    qualified_index, split_qualified,
-};
+use crate::executor::utils::{build_column_index_map, item_name, qualified_index};
+use crate::expr::calls::grouping_flag_calls;
+use crate::expr::compiler::{CompileContext, CompileError, ExprCompiler};
+use crate::expr::program::{Program, SharedProgram};
+use crate::expr::vm::{run_params, ExecuteContext, ExprVM, SubqueryExecutor};
 use crate::parser::ast::*;
+use crate::parser::expr_key::ExprKey;
+use crate::parser::reads::{expression_contains_aggregate, is_aggregate_function};
+use crate::parser::text::{item_spelled_name, qualified, split_qualified};
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::QueryResult;
 
 use super::calls::SqlAggregateFunction;
@@ -33,10 +36,7 @@ use super::grouping::{
     aggregate_slot_keys, column_parts, group_item_read, same_column, ungrouped_column,
     ungrouped_read, GroupByItem,
 };
-use super::{
-    expression_contains_aggregate, grouping_flag_calls, is_aggregate_function, AggregatePath,
-    Executor,
-};
+use super::{AggregatePath, Executor};
 
 /// What the slot rows of an aggregate result stand for
 #[derive(Clone, Copy)]
@@ -72,7 +72,7 @@ pub(crate) enum PostProjection {
 pub(crate) enum SlotRead {
     /// The slot's value, NULL for None or past the row
     Slot(Option<usize>),
-    Program(super::expression::SharedProgram),
+    Program(SharedProgram),
 }
 
 /// A program over aggregate slot rows: `aliases` read a group item or
@@ -86,7 +86,7 @@ pub(crate) fn compile_over_slots(
     aliases: Option<&KeyMap<ExprKey, usize>>,
     blocks: bool,
     params: Option<&[Value]>,
-) -> Result<super::expression::SharedProgram> {
+) -> Result<SharedProgram> {
     compile_over(
         expr,
         (columns, &[]),
@@ -107,7 +107,7 @@ pub(crate) fn compile_over_groups(
     slots: &KeyMap<ExprKey, usize>,
     blocks: bool,
     params: Option<&[Value]>,
-) -> Result<super::expression::SharedProgram> {
+) -> Result<SharedProgram> {
     let grouped = has_group_by(stmt);
     compile_over(
         expr,
@@ -133,7 +133,7 @@ pub(super) fn compile_over_source(
     registry: &crate::functions::FunctionRegistry,
     blocks: bool,
     params: Option<&[Value]>,
-) -> Result<super::expression::SharedProgram> {
+) -> Result<SharedProgram> {
     compile_over(
         expr,
         (columns, repeated),
@@ -153,9 +153,8 @@ fn compile_over(
     blocks: bool,
     params: Option<&[Value]>,
     grouped: bool,
-) -> Result<super::expression::SharedProgram> {
-    let mut compile =
-        super::expression::CompileContext::new(columns, registry).refusing_repeated(repeated);
+) -> Result<SharedProgram> {
+    let mut compile = CompileContext::new(columns, registry).refusing_repeated(repeated);
     if blocks {
         compile = compile.with_prepared_subqueries();
     }
@@ -173,13 +172,11 @@ fn compile_over(
                 .collect(),
         );
     }
-    super::expression::ExprCompiler::new(&compile)
+    ExprCompiler::new(&compile)
         .compile(expr)
         .map(CompactArc::new)
         .map_err(|e| match e {
-            super::expression::CompileError::Ambiguous(name) => {
-                super::prepared_select::ambiguous_column(&name)
-            }
+            CompileError::Ambiguous(name) => super::prepared_select::ambiguous_column(&name),
             e => crate::core::Error::internal(format!("Compile error: {}", e)),
         })
 }
@@ -190,20 +187,17 @@ pub(crate) fn compile_over_pair(
     expr: &Expression,
     left: &[String],
     right: &[String],
-) -> Result<super::expression::SharedProgram> {
+) -> Result<SharedProgram> {
     let registry = crate::functions::registry::global_registry();
-    let compile = super::expression::CompileContext::new(left, registry).with_second_row(right);
-    super::expression::ExprCompiler::new(&compile)
+    let compile = CompileContext::new(left, registry).with_second_row(right);
+    ExprCompiler::new(&compile)
         .compile(expr)
         .map(CompactArc::new)
         .map_err(|e| crate::core::Error::internal(format!("Compile error: {}", e)))
 }
 
 /// The VM context for one slot row of `ctx`'s statement
-pub(crate) fn slot_context<'a>(
-    row: &'a Row,
-    ctx: &'a ExecutionContext,
-) -> super::expression::ExecuteContext<'a> {
+pub(crate) fn slot_context<'a>(row: &'a Row, ctx: &'a ExecutionContext) -> ExecuteContext<'a> {
     run_context(row, ctx, None)
 }
 
@@ -214,8 +208,8 @@ pub(crate) fn run_context<'a>(
     row: &'a Row,
     ctx: &'a ExecutionContext,
     blocks: Option<&'a dyn SubqueryExecutor>,
-) -> super::expression::ExecuteContext<'a> {
-    super::expression::ExecuteContext::new(row).with_run(ctx.params(), ctx.transaction_id(), blocks)
+) -> ExecuteContext<'a> {
+    ExecuteContext::new(row).with_run(ctx.params(), ctx.transaction_id(), blocks)
 }
 
 /// The parameters a slot row's programs read, see [`run_params`]
@@ -235,7 +229,7 @@ fn grouping_calls<'e>(expr: &'e Expression, out: &mut Vec<&'e FunctionCall>) {
         Expression::Aliased(aliased) => return grouping_calls(&aliased.expression, out),
         _ => {}
     }
-    let _ = super::prepared_select::for_each_child(expr, &mut |child| {
+    let _ = crate::parser::reads::for_each_child(expr, &mut |child| {
         grouping_calls(child, out);
         Ok(())
     });
@@ -267,7 +261,7 @@ fn function_calls<'e>(expr: &'e Expression, out: &mut Vec<&'e FunctionCall>) {
         Expression::Aliased(aliased) => return function_calls(&aliased.expression, out),
         _ => {}
     }
-    let _ = super::prepared_select::for_each_child(expr, &mut |child| {
+    let _ = crate::parser::reads::for_each_child(expr, &mut |child| {
         function_calls(child, out);
         Ok(())
     });
@@ -304,7 +298,7 @@ fn held_expressions(
         }
         return;
     }
-    let _ = super::prepared_select::for_each_child(expr, &mut |child| {
+    let _ = crate::parser::reads::for_each_child(expr, &mut |child| {
         held_expressions(child, slots, read);
         Ok(())
     });
@@ -367,7 +361,7 @@ pub(crate) fn column_refs<'e>(expr: &'e Expression, out: &mut Vec<&'e Expression
     if let Expression::Identifier(_) | Expression::QualifiedIdentifier(_) = expr {
         return out.push(expr);
     }
-    let _ = super::prepared_select::for_each_child(expr, &mut |child| {
+    let _ = crate::parser::reads::for_each_child(expr, &mut |child| {
         column_refs(child, out);
         Ok(())
     });
@@ -970,13 +964,13 @@ impl Executor {
 
         // A program binds this run's parameters and sets once, not per group
         let params = slot_params(ctx, blocks);
-        let bind = |program: &super::expression::SharedProgram| {
-            let program = super::expression::Program::bound(program.clone(), params);
+        let bind = |program: &SharedProgram| {
+            let program = Program::bound(program.clone(), params);
             blocks
                 .and_then(|blocks| blocks.bind_members(&program))
                 .unwrap_or(program)
         };
-        let programs: smallvec::SmallVec<[Option<super::expression::SharedProgram>; 8]> = reads
+        let programs: smallvec::SmallVec<[Option<SharedProgram>; 8]> = reads
             .iter()
             .map(|read| match read {
                 SlotRead::Program(program) => Some(bind(program)),
@@ -986,7 +980,7 @@ impl Executor {
 
         // Evaluate each row
         let mut final_rows = RowVec::with_capacity(agg_rows.len());
-        let mut vm = super::expression::ExprVM::new();
+        let mut vm = ExprVM::new();
 
         for (id, row) in agg_rows {
             ctx.charge(DeadlineSite::Aggregate, 1)?;
@@ -1114,7 +1108,7 @@ impl Executor {
         }));
         let registry = crate::functions::registry::global_registry();
         let source = columns_named(source, &spelled);
-        let source = super::expression::CompileContext::new(&source, registry);
+        let source = CompileContext::new(&source, registry);
         let column_of = |reference: &Expression| {
             source
                 .reference(reference)
@@ -1138,7 +1132,7 @@ impl Executor {
             })
             .collect();
         let item_keys = aggregate_slot_keys(items, &[], &stmt.columns);
-        let item_names = super::expression::CompileContext::new(names, registry);
+        let item_names = CompileContext::new(names, registry);
         for reference in refs {
             let Some(column) = column_of(reference) else {
                 continue;

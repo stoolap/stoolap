@@ -155,7 +155,7 @@ const _: () = {
 mod tests {
     use super::*;
     use crate::core::Value;
-    use crate::executor::expression::{CompileContext, ExprCompiler};
+    use crate::expr::compiler::{CompileContext, ExprCompiler};
     use crate::parser::ast::Expression;
 
     fn where_of(sql: &str) -> Expression {

@@ -20,14 +20,17 @@ use crate::common::deadline::DeadlineSite;
 use crate::common::{CompactArc, CompactVec, KeyMap, StringMap};
 use crate::core::{Result, Row, RowVec, Value};
 use crate::executor::context::ExecutionContext;
-use crate::executor::expr_key::ExprKey;
-use crate::executor::expression::{ExprVM, SubqueryExecutor};
 use crate::executor::prepared_select::PreparedCalls;
-use crate::executor::utils::{build_column_index_map, shown_name, split_qualified};
+use crate::executor::utils::{build_column_index_map, shown_name};
+use crate::expr::once::held_or_compile;
+use crate::expr::program::{Program, SharedProgram};
+use crate::expr::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
 use crate::functions::aggregate::{
     CallTemplate, ColumnsKey, CompiledAggregate, GroupKey, GroupedAggregates,
 };
 use crate::parser::ast::*;
+use crate::parser::expr_key::ExprKey;
+use crate::parser::text::split_qualified;
 
 use super::calls::{CallInputs, Modifiers, SqlAggregateFunction, COUNT_STAR};
 use super::grouping::{
@@ -62,7 +65,7 @@ const PARALLEL_ROWS: usize = 100_000;
 #[derive(Clone, Debug)]
 enum KeyItem {
     Column(usize),
-    Program(super::expression::SharedProgram),
+    Program(SharedProgram),
 }
 
 /// A group key's items within the key of every item, for a grouping set
@@ -167,15 +170,11 @@ impl<'b> RowReads<'b> {
     }
 
     #[inline(always)]
-    fn exec<'a>(self, row: &'a Row) -> super::expression::ExecuteContext<'a>
+    fn exec<'a>(self, row: &'a Row) -> ExecuteContext<'a>
     where
         'b: 'a,
     {
-        super::expression::ExecuteContext::new(row).with_run(
-            self.params,
-            self.transaction_id,
-            self.blocks,
-        )
+        ExecuteContext::new(row).with_run(self.params, self.transaction_id, self.blocks)
     }
 }
 
@@ -229,7 +228,7 @@ impl<'a> RowFeed<'a> {
         let registry = crate::functions::registry::global_registry();
         let feed = match held {
             Some(held) => {
-                let compiled = super::expression::held_or_compile(held, || {
+                let compiled = held_or_compile(held, || {
                     let repeated = repeated_columns(columns);
                     let at = (group_items, stmt, col_index_map, &repeated[..]);
                     CompiledFeed::compile(aggregations, at, |expr| {
@@ -272,7 +271,7 @@ impl CompiledFeed {
             &StringMap<usize>,
             &[usize],
         ),
-        compile: impl Fn(&Expression) -> Result<super::expression::SharedProgram>,
+        compile: impl Fn(&Expression) -> Result<SharedProgram>,
     ) -> Result<Self> {
         // A column a name reads by the map, refused when another carries its name
         let unique = |idx: usize, name: &str| match repeated.contains(&idx) {
@@ -357,8 +356,8 @@ impl CompiledFeed {
         if params.is_empty() && blocks.is_none() {
             return std::borrow::Cow::Borrowed(self);
         }
-        let bind = |program: &super::expression::SharedProgram| {
-            let program = super::expression::Program::bound(program.clone(), params);
+        let bind = |program: &SharedProgram| {
+            let program = Program::bound(program.clone(), params);
             blocks
                 .and_then(|blocks| blocks.bind_members(&program))
                 .unwrap_or(program)
@@ -382,7 +381,7 @@ impl CompiledFeed {
     }
 
     /// Every program of the feed: each call's inputs, then the key's
-    fn programs(&self) -> impl Iterator<Item = &super::expression::SharedProgram> {
+    fn programs(&self) -> impl Iterator<Item = &SharedProgram> {
         let inputs = self.inputs.iter().flat_map(|inputs| {
             (inputs.filter.iter())
                 .chain(&inputs.argument)
@@ -396,7 +395,7 @@ impl CompiledFeed {
     }
 
     /// Every program of the feed, in the order `programs` hands them over
-    fn programs_mut(&mut self) -> impl Iterator<Item = &mut super::expression::SharedProgram> {
+    fn programs_mut(&mut self) -> impl Iterator<Item = &mut SharedProgram> {
         let inputs = self.inputs.iter_mut().flat_map(|inputs| {
             (inputs.filter.iter_mut())
                 .chain(&mut inputs.argument)
@@ -412,12 +411,7 @@ impl CompiledFeed {
 
 impl<'a> RowFeed<'a> {
     /// Reads every item of the row's key into `key`
-    fn read_key(
-        &self,
-        row: &Row,
-        exec: &super::expression::ExecuteContext<'_>,
-        state: &mut FeedState,
-    ) -> Result<()> {
+    fn read_key(&self, row: &Row, exec: &ExecuteContext<'_>, state: &mut FeedState) -> Result<()> {
         state.key.clear();
         for item in &self.items {
             let value = match item {
@@ -438,7 +432,7 @@ impl<'a> RowFeed<'a> {
         &self,
         runs: &mut [CompiledAggregate],
         row: &Row,
-        exec: &super::expression::ExecuteContext<'_>,
+        exec: &ExecuteContext<'_>,
         vm: &mut Option<ExprVM>,
     ) -> Result<()> {
         for (i, run) in runs.iter_mut().enumerate() {

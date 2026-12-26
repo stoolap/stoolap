@@ -31,11 +31,12 @@ mod update;
 use crate::common::SmartString;
 use crate::core::{Error, Result, Row, Schema, Value};
 use crate::parser::ast::{Expression, Parameter};
+use crate::parser::expr_key;
 use crate::storage::traits::Table;
 
 use super::{
-    aggregation, expr_key, expression, foreign_key, insert_reads_through_a_view, prepared_select,
-    query, result, utils, volatility, Executor,
+    aggregation, foreign_key, insert_reads_through_a_view, prepared_select, query, utils,
+    volatility, Executor,
 };
 pub(crate) use checks::{
     checks_reading, compile_check, compile_check_programs, run_check, run_check_on_values,

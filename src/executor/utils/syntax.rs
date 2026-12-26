@@ -18,10 +18,10 @@ use crate::parser::ast::{
     InfixExpression, InfixOperator, LikeExpression, ListExpression, PrefixExpression,
     QualifiedIdentifier, SelectStatement,
 };
-use crate::parser::text::{name_text, written_call};
+use crate::parser::text::{
+    dummy_token, expression_to_string, item_spelled_name, name_text, written_call,
+};
 use crate::parser::token::{Position, Token, TokenType};
-
-use super::{dummy_token, expression_to_string, item_spelled_name};
 
 // ============================================================================
 // Expression Analysis Utilities

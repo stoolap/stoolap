@@ -43,8 +43,8 @@ mod rules;
 
 use crate::core::{Schema, Value};
 use crate::executor::context::ExecutionContext;
-use crate::executor::expression::SharedProgram;
-pub(crate) use crate::expr::constant::{coerce_constant, read_as_column, scan_compares};
+use crate::expr::constant::{coerce_constant, scan_compares};
+use crate::expr::program::SharedProgram;
 use crate::parser::ast::{self as ast};
 use crate::storage::expression::Expression as StorageExpr;
 

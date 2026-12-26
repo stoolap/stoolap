@@ -17,8 +17,9 @@ use crate::common::names::eq_names;
 use crate::common::{CompactArc, I64Set, KeyMap};
 use crate::core::{DataType, Error, Result, Row, Value, ROWID_SLOT};
 use crate::executor::context::ExecutionContext;
-use crate::executor::utils::qualified;
+use crate::expr::program::SharedProgram;
 use crate::parser::ast::{Expression, Identifier, InsertStatement};
+use crate::parser::text::qualified;
 use crate::storage::expression::{ComparisonExpr, Expression as StorageExpr};
 use crate::storage::traits::{ScanAccess, SetRow, Table};
 use smallvec::SmallVec;
@@ -127,9 +128,9 @@ fn held_index(
 /// and kept in the statement's plan cache
 pub(crate) struct CompiledUpsert {
     /// (column_index, column_type, vector_dimensions, compiled_program)
-    compiled_updates: Vec<(usize, DataType, u16, super::expression::SharedProgram)>,
+    compiled_updates: Vec<(usize, DataType, u16, SharedProgram)>,
     /// DO UPDATE ... WHERE, read against the row met and the EXCLUDED row
-    compiled_where: Option<super::expression::SharedProgram>,
+    compiled_where: Option<SharedProgram>,
     /// CHECK constraints of the updated columns
     compiled_checks: Vec<CompiledCheck>,
     /// Whether the programs read the row met with its row id past its columns
@@ -158,7 +159,7 @@ impl Executor {
         schema: &crate::core::Schema,
         stmt: &InsertStatement,
     ) -> Result<CompiledUpsert> {
-        use super::expression::{CompileContext, ExprCompiler, SharedProgram};
+        use crate::expr::compiler::{CompileContext, ExprCompiler};
         use crate::functions::registry::global_registry;
 
         let (update_specs, update_where) = Self::conflict_sets(schema, stmt)?;
@@ -273,8 +274,8 @@ impl Executor {
     /// with the CHECK constraints of those columns
     pub(in crate::executor) fn upsert_of(
         schema: &crate::core::Schema,
-        compiled_updates: Vec<(usize, DataType, u16, super::expression::SharedProgram)>,
-        compiled_where: Option<super::expression::SharedProgram>,
+        compiled_updates: Vec<(usize, DataType, u16, SharedProgram)>,
+        compiled_where: Option<SharedProgram>,
         widens: bool,
     ) -> Result<CompiledUpsert> {
         // The CHECK constraints reading an updated column, shared immutably:
@@ -366,7 +367,7 @@ impl Executor {
             None
         };
 
-        use super::expression::{ExecuteContext, ExprVM};
+        use crate::expr::vm::{ExecuteContext, ExprVM};
 
         let effective = insert_plan.upsert(schema, stmt)?;
 

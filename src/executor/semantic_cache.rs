@@ -88,7 +88,8 @@ use crate::core::Row;
 use crate::common::names::{eq_names, to_lowercase_cow};
 use crate::parser::ast::{Expression, InfixOperator};
 
-use super::utils::{column_name_of, expressions_equivalent, extract_and_conditions};
+use super::utils::{column_name_of, extract_and_conditions};
+use crate::parser::comparison::expressions_equivalent;
 
 /// Maximum number of cached query results per table+column combination.
 ///

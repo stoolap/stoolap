@@ -15,13 +15,17 @@
 use crate::common::KeySet;
 use crate::core::{condition_truth, Result, Value};
 use crate::executor::context::ExecutionContext;
-use crate::executor::expr_key::ExprKey;
-use crate::executor::expression::{ExprVM, SubqueryExecutor};
-use crate::executor::utils::qualified;
+use crate::expr::constant::extract_literal_value;
+use crate::expr::once::{compile_once, held_once, HeldOnce};
+use crate::expr::program::SharedProgram;
+use crate::expr::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
 use crate::functions::aggregate::{AggregateState, CallTemplate, CompiledAggregate};
 use crate::parser::ast::*;
+use crate::parser::expr_key::ExprKey;
+use crate::parser::text::qualified;
 
-use super::{expression_contains_aggregate, is_aggregate_function, Executor};
+use super::Executor;
+use crate::parser::reads::{expression_contains_aggregate, is_aggregate_function};
 
 /// Represents an aggregate function call in a SELECT list
 #[derive(Clone, Debug)]
@@ -297,7 +301,7 @@ pub(crate) fn aggregate_extra_args(
     extra: &[Expression],
     ctx: Option<&ExecutionContext>,
     blocks: Option<&dyn SubqueryExecutor>,
-    held: Option<&[super::expression::HeldOnce]>,
+    held: Option<&[HeldOnce]>,
 ) -> Result<ExtraArgs> {
     let mut values = Vec::with_capacity(extra.len());
     let mut failed = None;
@@ -307,9 +311,9 @@ pub(crate) fn aggregate_extra_args(
             None => {
                 let compiled;
                 let program = match held.and_then(|held| held.get(at)) {
-                    Some(held) => super::expression::held_once(held, arg, blocks.is_some())?,
+                    Some(held) => held_once(held, arg, blocks.is_some())?,
                     None => {
-                        compiled = super::expression::compile_once(arg, blocks.is_some())?;
+                        compiled = compile_once(arg, blocks.is_some())?;
                         &compiled
                     }
                 };
@@ -340,7 +344,7 @@ fn is_literal_extra_arg(arg: &Expression) -> bool {
 /// The value of an extra argument written as its value
 fn literal_extra_arg(arg: &Expression) -> Option<Value> {
     match is_literal_extra_arg(arg) {
-        true => super::utils::extract_literal_value(arg),
+        true => extract_literal_value(arg),
         false => None,
     }
 }
@@ -382,17 +386,17 @@ pub(crate) fn row_args(
 /// call's own ORDER BY
 #[derive(Clone, Debug)]
 pub(crate) struct CallInputs {
-    pub(super) filter: Option<super::expression::SharedProgram>,
-    pub(super) argument: Option<super::expression::SharedProgram>,
-    pub(super) args: Vec<super::expression::SharedProgram>,
-    pub(super) order: Vec<super::expression::SharedProgram>,
+    pub(super) filter: Option<SharedProgram>,
+    pub(super) argument: Option<SharedProgram>,
+    pub(super) args: Vec<SharedProgram>,
+    pub(super) order: Vec<SharedProgram>,
 }
 
 impl CallInputs {
     /// The inputs of every call, each program made by `compile`
     pub(crate) fn compile_with(
         aggregations: &[SqlAggregateFunction],
-        compile: impl Fn(&Expression) -> Result<super::expression::SharedProgram>,
+        compile: impl Fn(&Expression) -> Result<SharedProgram>,
     ) -> Result<Vec<CallInputs>> {
         aggregations
             .iter()
@@ -422,7 +426,7 @@ impl CallInputs {
         state: &mut CompiledAggregate,
         column: Option<&Value>,
         vm: &mut Option<ExprVM>,
-        row: &super::expression::ExecuteContext<'_>,
+        row: &ExecuteContext<'_>,
         agg: &SqlAggregateFunction,
     ) -> Result<()> {
         let programs = self.filter.is_some() || self.argument.is_some();
@@ -442,7 +446,7 @@ impl CallInputs {
         state: &mut CompiledAggregate,
         column: Option<&Value>,
         vm: &mut Option<ExprVM>,
-        row: &super::expression::ExecuteContext<'_>,
+        row: &ExecuteContext<'_>,
         agg: &SqlAggregateFunction,
     ) -> Result<()> {
         if let Some(filter) = &self.filter {
@@ -488,7 +492,7 @@ impl CallInputs {
         state: &mut CompiledAggregate,
         value: &Value,
         vm: &mut ExprVM,
-        row: &super::expression::ExecuteContext<'_>,
+        row: &ExecuteContext<'_>,
     ) -> Result<()> {
         let mut args = smallvec::SmallVec::<[Value; 1]>::new();
         for program in &self.args {

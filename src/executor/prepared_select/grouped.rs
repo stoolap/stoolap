@@ -59,7 +59,7 @@ pub struct PreparedGrouped {
     /// item comes from
     star_items: Option<Box<[usize]>>,
     pub(crate) stmt: SelectStatement,
-    pub(crate) classification: Arc<super::query_classification::QueryClassification>,
+    pub(crate) classification: Arc<QueryClassification>,
 }
 
 /// Keys a grouped statement computes over each row its run returns, each
@@ -286,7 +286,8 @@ impl PreparedGrouped {
                 .tables
                 .iter()
                 .find(|(name, _)| {
-                    (name.as_ref()).is_some_and(|n| super::utils::eq_folded(&q.qualifier, n))
+                    (name.as_ref())
+                        .is_some_and(|n| crate::common::names::eq_folded(&q.qualifier, n))
                 })
                 .map_or(0, |(_, start)| scope.shown(scope.table(*start).1).len()),
             Expression::Star(_) => star_width(&scope, width),
@@ -512,7 +513,7 @@ impl PreparedGrouped {
         };
         let reads_alias = |written: &Expression, which: &dyn Fn(usize) -> bool| {
             let mut found = false;
-            super::utils::visit_column_refs_outside(written, &|_| false, &mut |name| {
+            visit_column_refs_outside(written, &|_| false, &mut |name| {
                 found |= alias_at(name).is_some_and(which);
             });
             found
@@ -594,7 +595,7 @@ impl PreparedGrouped {
                         continue;
                     }
                     let mut names = Vec::new();
-                    super::utils::visit_column_refs_outside(written, &|_| false, &mut |name| {
+                    visit_column_refs_outside(written, &|_| false, &mut |name| {
                         if alias_at(name).is_none() {
                             names.push(name.clone());
                         }

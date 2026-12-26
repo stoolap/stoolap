@@ -83,9 +83,7 @@ use crate::core::predicate::{kind, KeySide};
 use crate::core::{Result, Row, RowVec, Schema, Value};
 use crate::executor::aggregation::compile_over_pair;
 use crate::executor::context::ExecutionContext;
-use crate::executor::expression::{
-    ExecuteContext, ExprVM, JoinFilter, Program, SharedProgram, SubqueryExecutor,
-};
+use crate::executor::expression::JoinFilter;
 use crate::executor::hash_table::{ComputedKeys, JoinHashTable, SideKeys};
 use crate::executor::operator::{MaterializedOperator, Operator, RowRef};
 use crate::executor::operators::hash_join::{HashJoinOperator, JoinSide, JoinType};
@@ -100,6 +98,8 @@ use crate::executor::parallel::{
 use crate::executor::prepared_join::{BuiltPrograms, Held, JoinProgramKey, PreparedJoin};
 use crate::executor::prepared_select::{JoinBlocks, PreparedRunner, SiteRunner};
 use crate::executor::utils::{bare_name, column_kinds, join_keys, KeyPair};
+use crate::expr::program::{Program, SharedProgram};
+use crate::expr::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
 use crate::functions::registry::global_registry;
 use crate::parser::ast::Expression;
 use crate::planner::join::{pair_method, PairMethod};
@@ -128,7 +128,7 @@ impl JoinPath {
     pub(crate) fn taken(self) {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::join_path_taken(self as usize);
-        super::path_trace::note("join", self.name());
+        crate::common::path_trace::note("join", self.name());
     }
 
     pub(crate) const fn name(self) -> &'static str {
@@ -1956,7 +1956,7 @@ mod tests {
         .into_iter()
         .map(|(k, w)| Row::from_values(vec![k, Value::integer(w)]))
         .collect();
-        use crate::executor::utils::qualified;
+        use crate::parser::text::qualified;
         let left_cols = vec![qualified("a", "k"), qualified("a", "v")];
         let right_cols = vec![qualified("b", "k"), qualified("b", "w")];
         let ctx = ExecutionContext::new();

@@ -27,11 +27,12 @@ use crate::storage::traits::Engine;
 use std::sync::Arc;
 
 use super::context::ExecutionContext;
-use super::planner::QueryPlanner;
 use super::query::CteNames;
 use super::query_cache::NestedPlan;
-use super::utils::{combine_predicates_with_and, extract_and_conditions, visit_column_refs};
+use super::utils::{combine_predicates_with_and, extract_and_conditions};
 use super::Executor;
+use crate::parser::reads::visit_column_refs;
+use crate::planner::estimates::QueryPlanner;
 
 /// How many times cheaper the chosen order must be estimated than the
 /// written one before the written one is left

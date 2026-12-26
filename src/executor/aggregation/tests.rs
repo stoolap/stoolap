@@ -15,9 +15,10 @@
 use super::*;
 use crate::core::{Row, RowVec, Value};
 use crate::executor::context::ExecutionContext;
-use crate::executor::expr_key::ExprKey;
 use crate::expr::subquery::has_subqueries;
 use crate::parser::ast::*;
+use crate::parser::expr_key::ExprKey;
+use crate::parser::reads::is_aggregate_function;
 use crate::storage::mvcc::engine::MVCCEngine;
 use std::sync::Arc;
 

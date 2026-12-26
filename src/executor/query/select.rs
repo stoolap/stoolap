@@ -15,30 +15,33 @@
 use std::sync::Arc;
 
 use crate::common::deadline::DeadlineSite;
+use crate::common::names::eq_folded;
 use crate::common::{CompactArc, SmartString};
 use crate::core::{Error, Result, Row, RowVec, Value};
 use crate::executor::context::{ExecutionContext, StatementSnapshot};
-use crate::executor::expr_key::ExprKey;
-use crate::executor::expression::ExprVM;
-use crate::executor::prepared_select::{ambiguous_column, set_operation_key_column};
+use crate::executor::prepared_select::ambiguous_column;
 use crate::executor::query_cache::NestedPlan;
-use crate::executor::query_classification::{get_classification, QueryClassification};
+use crate::executor::query_classification::get_classification;
 use crate::executor::result::{
-    AliasedResult, DistinctResult, ExecutorResult, LimitedResult, OrderLimitPath, OrderedResult,
-    ProjectedResult, RadixOrderSpec, TopNResult,
+    AliasedResult, DistinctResult, LimitedResult, OrderLimitPath, OrderedResult, ProjectedResult,
+    RadixOrderSpec, TopNResult,
 };
 use crate::executor::row_count::{row_counts, RowCounts};
-use crate::executor::utils::{
-    bare_name, dummy_token, eq_folded, item_name, shown_name, split_qualified, visit_column_refs,
-    where_without_aggregates,
-};
+use crate::executor::utils::{bare_name, item_name, shown_name, where_without_aggregates};
 use crate::executor::volatility::expression_volatility;
 use crate::executor::Executor;
 use crate::expr::subquery::has_subqueries;
+use crate::expr::vm::ExprVM;
 use crate::functions::{global_registry, Volatility};
 use crate::optimizer::ExpressionSimplifier;
 use crate::parser::ast::*;
+use crate::parser::expr_key::ExprKey;
+use crate::parser::order_keys::set_operation_key_column;
+use crate::parser::reads::visit_column_refs;
+use crate::parser::text::{dummy_token, split_qualified};
 use crate::parser::token::TokenType;
+use crate::planner::QueryClassification;
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::QueryResult;
 
 use super::aliases::is_star_item;
@@ -140,7 +143,7 @@ impl Executor {
             ctx,
         )?;
         let run = super::prepared_select::DmlRunner::new(self, &prepared, ctx, tables, 0)?;
-        let mut vm = super::expression::ExprVM::new();
+        let mut vm = ExprVM::new();
         let no_row = Row::new();
         let exec = run.context(&no_row);
         // A plan keeps the expressions' identities; only a statement run
@@ -819,7 +822,7 @@ impl Executor {
                     #[allow(clippy::type_complexity)]
                     let key_sources: Vec<(
                         Option<usize>,
-                        Option<super::expression::SharedProgram>,
+                        Option<crate::expr::program::SharedProgram>,
                     )> = stmt
                         .order_by
                         .iter()

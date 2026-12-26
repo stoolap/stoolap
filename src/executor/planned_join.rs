@@ -27,9 +27,11 @@ use super::aggregation::grouped_item;
 use super::operators::index_nested_loop::IndexLookupStrategy;
 use super::prepared_join::{JoinSide, JoinSides, PreparedJoin, SideArms, SideLeaf};
 use super::query::{CteNames, HOT_INNER_ROWS_PER_KEY, SMALL_OUTER_ROWS};
-use super::query_classification::QueryClassification;
-use super::utils::{bare_name, eq_names, probes_by_equality, qualified, split_qualified};
+use super::utils::{bare_name, probes_by_equality};
 use super::Executor;
+use crate::common::names::eq_names;
+use crate::parser::text::{qualified, split_qualified};
+use crate::planner::QueryClassification;
 
 /// What a join's plan is decided from: the statement, and its WHERE as the
 /// join split it over the sides

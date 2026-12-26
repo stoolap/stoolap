@@ -192,9 +192,7 @@ impl Executor {
             .iter()
             .map(|ob| &ob.expression)
             .filter(|expr| {
-                super::query_classification::QueryClassification::expression_has_window_function(
-                    expr,
-                )
+                crate::planner::QueryClassification::expression_has_window_function(expr)
             })
             .filter_map(|expr| {
                 // Named by its identity, which the sort reads, so a visible
@@ -408,7 +406,7 @@ impl Executor {
             match col_expr {
                 Expression::Window(_) => {
                     // Window function - use pre-computed values, named as written
-                    let output_name = super::utils::expression_to_string(col_expr);
+                    let output_name = crate::parser::text::expression_to_string(col_expr);
                     let key = if wf_idx < window_functions.len() {
                         window_functions[wf_idx].column_name.to_lowercase()
                     } else {

@@ -17,8 +17,7 @@
 //! This module provides the execution context for SQL queries, including
 //! parameter handling, transaction state, and query options.
 
-use crate::common::deadline::Deadline;
-pub use crate::common::deadline::DeadlineSite;
+use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::time_compat::Instant;
 use crate::common::KeyMap;
 use crate::storage::mvcc::commit_log::HistoricalCut;
@@ -32,7 +31,7 @@ use std::sync::{Arc, LazyLock};
 
 use crate::common::{CompactArc, StringMap};
 use crate::core::{ParamVec, Result, Row, Value};
-pub use crate::expr::members::{KeptMembers, MemberSet};
+use crate::expr::members::KeptMembers;
 
 // Static defaults for ExecutionContext to avoid allocations for empty values.
 // These are shared across all contexts and only require Arc refcount bump on clone.
@@ -340,7 +339,7 @@ pub enum BlockAnswer {
 /// around it its names bind in, and the statement's parameter values it
 /// reads: those at `read`, or every one
 pub(crate) struct BlockOrigin<'a> {
-    pub block_key: super::expr_key::ExprKey,
+    pub block_key: crate::parser::expr_key::ExprKey,
     pub scopes: &'a Arc<str>,
     pub params: &'a [Value],
     pub read: Option<&'a [usize]>,
@@ -348,7 +347,7 @@ pub(crate) struct BlockOrigin<'a> {
 
 /// An `BlockOrigin` as its cache entry keeps it
 struct KeptBlockOrigin {
-    block_key: super::expr_key::ExprKey,
+    block_key: crate::parser::expr_key::ExprKey,
     scopes: Arc<str>,
     params: Vec<Value>,
 }
@@ -690,7 +689,7 @@ pub(crate) struct ReadCounts {
 pub(crate) struct ReadCount {
     pub(crate) clause: &'static str,
     pub(crate) address: usize,
-    pub(crate) key: super::expr_key::ExprKey,
+    pub(crate) key: crate::parser::expr_key::ExprKey,
     pub(crate) count: usize,
 }
 
@@ -1099,7 +1098,7 @@ impl ExecutionContext {
         if let Some(read) = counts.clone().find(|read| read.address == address) {
             return Some(read.count);
         }
-        let key = super::expr_key::ExprKey::of(expr);
+        let key = crate::parser::expr_key::ExprKey::of(expr);
         counts.find(|read| read.key == key).map(|read| read.count)
     }
 

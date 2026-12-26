@@ -25,8 +25,9 @@
 use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::core::value::NULL_VALUE;
 use crate::core::{Result, Row};
-use crate::executor::expression::{JoinFilter, SubqueryExecutor};
+use crate::executor::expression::JoinFilter;
 use crate::executor::operator::{Operator, RowRef};
+use crate::expr::vm::SubqueryExecutor;
 
 use super::hash_join::JoinType;
 

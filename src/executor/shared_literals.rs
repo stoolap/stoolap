@@ -30,9 +30,9 @@ use crate::parser::ast::{
 use crate::parser::token::{Keyword, Token, TokenType};
 use crate::parser::{float_literal, integer_literal, string_literal, Lexer};
 
-use super::expression::literal_value;
 use super::prepared_select::rebuild;
 use super::query_cache::CachedPlanRef;
+use crate::expr::compiler::literal_value;
 
 /// A text with each literal replaced by a mark of its kind, its literals,
 /// and every token the lexer read, for the parser

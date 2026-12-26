@@ -17,10 +17,9 @@ use crate::parser::ast::{
     Expression, GroupByModifier, Identifier, QualifiedIdentifier, SelectStatement,
 };
 
-use super::{
-    eq_folded, eq_names, qualified, split_qualified, visit_column_refs, visit_column_refs_outside,
-    QUALIFIER_SEP,
-};
+use crate::common::names::{eq_folded, eq_names};
+use crate::parser::reads::{visit_column_refs, visit_column_refs_outside};
+use crate::parser::text::{qualified, split_qualified, QUALIFIER_SEP};
 
 // ============================================================================
 // Column Index Utilities

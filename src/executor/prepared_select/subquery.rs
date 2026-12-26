@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-pub(crate) use crate::planner::comparison::{PreparedComparison, PreparedValue};
 
 /// The subquery blocks of one statement and the slots they read, which a
 /// `PreparedRunner` runs for the statement's rows
@@ -552,8 +551,7 @@ pub(super) struct Grouping {
 /// a cached statement keeps its own
 pub(super) struct StatementRun {
     pub(super) statement: SelectStatement,
-    pub(super) classification:
-        std::sync::OnceLock<Arc<super::query_classification::QueryClassification>>,
+    pub(super) classification: std::sync::OnceLock<Arc<QueryClassification>>,
     pub(super) compiled: NestedPlan,
 }
 

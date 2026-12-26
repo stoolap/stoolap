@@ -26,9 +26,9 @@ use super::columns::{
     extract_column_name_with_qualifier, find_column_index,
 };
 use super::syntax::combine_predicates_with_and;
-use super::{
-    dummy_token, eq_folded, eq_names, qualified, split_qualified, visit_column_refs_outside,
-};
+use crate::common::names::{eq_folded, eq_names};
+use crate::parser::reads::visit_column_refs_outside;
+use crate::parser::text::{dummy_token, qualified, split_qualified};
 
 /// Whether a table that keeps rows outside its index answers an equality
 /// probe of `column` key by key: a B-tree on it, or a hash on a TEXT column

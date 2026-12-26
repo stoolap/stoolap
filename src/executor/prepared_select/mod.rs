@@ -32,13 +32,29 @@ use crate::core::{
     is_rowid_name, DataType, Error, Operator, ParamVec, Result, Row, RowVec, Schema, SchemaColumn,
     Value, ROWID_NAME, ROWID_SLOT,
 };
+use crate::expr::compiler::{parameter_slot, CompileContext, CompileError, ExprCompiler};
+use crate::expr::constant::{
+    coerce_constant, extract_literal_value, read_as_column, scan_compares, value_to_expression,
+};
+use crate::expr::members::{KeptMembers, MemberSet};
+use crate::expr::once::HeldOnce;
+use crate::expr::ops::{
+    more_than_one_row, CompareOp, Op, QuantifiedMembers, RowComparison, RowMembers, RowTest,
+};
+use crate::expr::program::{known_params, Program, SharedProgram};
+use crate::expr::projection::{Item, Projection};
+use crate::expr::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
 use crate::functions::aggregate::{CallTemplate, ColumnsKey, CompiledAggregate, GroupedAggregates};
 use crate::functions::{global_registry, FunctionRegistry, Volatility};
 use crate::parser::ast::*;
-pub(crate) use crate::parser::order_keys::{set_operation_key_column, set_operation_key_item};
-pub(super) use crate::parser::reads::for_each_child;
-pub(crate) use crate::parser::reads::mentions_subquery;
+use crate::parser::expr_key::ExprKey;
+use crate::parser::order_keys::order_by_names_an_alias;
+use crate::parser::reads::{
+    expression_contains_aggregate, for_each_child, is_aggregate_function, mentions_subquery,
+    visit_column_refs, visit_column_refs_outside,
+};
 use crate::parser::scope::unknown_qualifier;
+use crate::parser::text::{qualified, split_qualified, QUALIFIER_SEP};
 use crate::parser::token::{Position, Token, TokenType};
 use crate::storage::expression::InListExpr;
 use crate::storage::expression::{
@@ -47,6 +63,7 @@ use crate::storage::expression::{
 use crate::storage::mvcc::engine::ViewDefinition;
 use crate::storage::mvcc::index_plan;
 use crate::storage::mvcc::version_store::LayoutToken;
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::transaction::TableUse;
 use crate::storage::traits::{
     CappedEqual, Engine, ProbeScratch, QueryResult, ScanAccess, Scanner, Table, Transaction,
@@ -60,37 +77,28 @@ use super::aggregation::{
 };
 use super::context::{
     cache_block_answer, get_cached_block_answer, subquery_cache_tables, BlockAnswer, BlockOrigin,
-    CteScope, ExecutionContext, ExistsKeys, ExistsOutcome, KeptMembers, MemberKeys, MemberSet,
-    SubqueryStamp,
+    CteScope, ExecutionContext, ExistsKeys, ExistsOutcome, MemberKeys, SubqueryStamp,
 };
-use super::expr_key::ExprKey;
-use super::expression::{
-    known_params, more_than_one_row, parameter_slot, CompareOp, CompileContext, CompileError,
-    ExecuteContext, ExprCompiler, ExprVM, HeldOnce, Op, Program, QuantifiedMembers, RowComparison,
-    RowFilter, RowMembers, RowTest, SharedProgram, SubqueryExecutor,
-};
+use super::expression::RowFilter;
 use super::operators::index_nested_loop::{crosses_inner_key, EQUALITY_CANDIDATE_CAP};
-use super::planned_aggregate::{AggregatePlan, AggregateRead, GlobalSource};
+use super::planned_aggregate::{AggregatePlan, AggregateRead};
 use super::prepared_join::{JoinSide, JoinSides, Shelf, SideLeaf};
-use super::projection::{Item, Projection};
-use super::pushdown::{self, coerce_constant, read_as_column, scan_compares};
+use super::pushdown;
 use super::query::{
     any_constant_term, has_constant_term, true_for_no_row, ColumnSource, FunctionRows,
     OutputLayout, ReadAhead,
 };
 use super::query_cache::{CompiledExecution, NestedPlan, PlanValidity};
-use super::query_classification::{get_classification, QueryClassification};
+use super::query_classification::get_classification;
 use super::result::{
-    AliasedResult, DistinctResult, DistinctRows, ExecutorResult, FilteredResult, LimitedResult,
-    ProjectionResult, ScannerResult,
+    AliasedResult, DistinctResult, DistinctRows, FilteredResult, LimitedResult, ProjectionResult,
+    ScannerResult,
 };
 use super::utils::{
     bare_name, build_column_index_map, combine_predicates_with_and, expr_names_rowid,
-    expression_contains_aggregate, extract_literal_value, for_each_qualified_star_column,
-    get_table_alias_from_expr, is_aggregate_function, item_name, named_as_written, names_rowid,
-    needed_columns, order_by_names_an_alias, qualified, qualified_reference, rowids_respelled,
-    split_qualified, strip_table_qualifier, value_to_expression, visit_column_refs,
-    visit_column_refs_outside, where_without_aggregates, QUALIFIER_SEP,
+    for_each_qualified_star_column, get_table_alias_from_expr, item_name, named_as_written,
+    names_rowid, needed_columns, qualified_reference, rowids_respelled, strip_table_qualifier,
+    where_without_aggregates,
 };
 use super::volatility::{
     expression_draws_per_call, expression_volatility, statement_constant, statement_draws_per_call,
@@ -99,15 +107,18 @@ use super::window::{
     HeldWindow, WindowOutput, WindowPreGroupedState, WindowPreSortedState, WindowRows,
 };
 use super::{
-    aggregation, cte, dml, expression, parallel, path_trace, planned_aggregate, query,
-    query_classification, result, row_count, utils, window, Executor,
+    aggregation, cte, dml, expression, parallel, planned_aggregate, query, query_classification,
+    result, row_count, utils, window, Executor,
 };
 use crate::common::deadline::{Deadline, DeadlineSite};
+use crate::common::path_trace;
 use crate::expr::subquery::has_subqueries;
 use crate::planner::block::{self as block_plan, BlockRuns, CallRead};
+use crate::planner::comparison::{bound_column, PreparedComparison, PreparedValue};
 use crate::planner::{
-    distinct_values_column, keys_ordered_read, nearest_read, ordered_read, scan_choice, KeyRead,
-    NearestRead, OrderedRead, Plan, PlanText, Read, ScanChoice, Step,
+    distinct_values_column, keys_ordered_read, nearest_read, ordered_read, scan_choice,
+    GlobalSource, KeyRead, NearestRead, OrderedRead, Plan, PlanText, QueryClassification, Read,
+    ScanChoice, Step,
 };
 use crate::storage::mvcc::VersionStore;
 
@@ -153,8 +164,6 @@ use names::{
     projected_aliases, qualified_star_columns, qualified_star_in, side_scopes, star_columns,
     star_width, view_names, Chain, Check, KeyReads, Level, Reach, Reads, ScopeTable, StatementWalk,
 };
-#[cfg(any(feature = "parallel", test, feature = "test-failpoints"))]
-pub(crate) use paths::ScanPath;
 pub(crate) use paths::{KeyReadBy, KeyReadPath};
 use projection::Output;
 pub(crate) use projection::PreparedProjection;
@@ -182,19 +191,19 @@ use statement::{
     reference_name, result_rows, with_key_windows, Named, OpenedSource, SortInput, SourceRow,
     StatementSource,
 };
+pub(crate) use subquery::explain_held_blocks;
 use subquery::{
     deferred, Answer, BlockOrder, BlockSource, CutReader, FailedSlots, Form, FromEntry,
     GroupedKeys, Grouping, HeldRow, Hole, HoleSet, Kept, KeyReader, KeyedPlan, MemberGroup,
-    MemberTest, Members, NamedSource, Narrowing, PreparedBlocks, PreparedSubquery, PreparedValue,
-    SideReading, SideSource, StatementBlock, StatementForm, StatementRun,
+    MemberTest, Members, NamedSource, Narrowing, PreparedBlocks, PreparedSubquery, SideReading,
+    SideSource, StatementBlock, StatementForm, StatementRun,
 };
-pub(crate) use subquery::{explain_held_blocks, PreparedComparison};
 pub(crate) use walk::parameters_as_literals;
 use walk::{
-    asks_per_row, bind_aliases, bind_own, bound_column, compare_as_scan, conjunction, conjuncts,
-    filter_takes, function_range, in_joined, is_comparison, is_leaf, needs_folding,
-    projected_columns, reads_row_column, scans_whole, slot_compared, slot_keys, slot_parameter,
-    slots_read, spelled_columns, true_literal, volatile, written_slot,
+    asks_per_row, bind_aliases, bind_own, compare_as_scan, conjunction, conjuncts, filter_takes,
+    function_range, in_joined, is_comparison, is_leaf, needs_folding, projected_columns,
+    reads_row_column, scans_whole, slot_compared, slot_keys, slot_parameter, slots_read,
+    spelled_columns, true_literal, volatile, written_slot,
 };
 pub(super) use walk::{narrowing_filter, rebuild};
 use writes::DmlTables;

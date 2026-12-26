@@ -21,10 +21,13 @@ use crate::executor::query_cache::{
     CompiledConflictInsert, CompiledExecution, CompiledInsert, NestedPlan, PlanValidity,
 };
 use crate::executor::result::ExecResult;
+use crate::expr::program::SharedProgram;
 use crate::expr::stored_default::{unconvertible_default, validate_coercion};
 use crate::expr::subquery::has_subqueries;
+use crate::expr::vm::{ExecuteContext, ExprVM};
 use crate::parser::ast::{Expression, InsertStatement};
 use crate::storage::mvcc::version_store::LayoutToken;
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::transaction::StatementTable;
 use crate::storage::traits::{Engine, QueryResult, Table};
 use parking_lot::RwLock;
@@ -43,7 +46,7 @@ fn try_extract_literal(expr: &Expression) -> Option<Value> {
     match expr {
         Expression::IntegerLiteral(lit) => Some(Value::Integer(lit.value)),
         Expression::FloatLiteral(lit) => Some(Value::Float(lit.value)),
-        Expression::StringLiteral(lit) => Some(super::utils::string_literal_value(lit)),
+        Expression::StringLiteral(lit) => Some(crate::expr::constant::string_literal_value(lit)),
         Expression::BooleanLiteral(lit) => Some(Value::Boolean(lit.value)),
         Expression::NullLiteral(_) => Some(Value::null_unknown()),
         // Negative numbers: -5, -3.14
@@ -77,8 +80,8 @@ fn try_extract_simple_value(expr: &Expression, ctx: &ExecutionContext) -> Option
 /// default is non-literal, else clone the constant template value. A value
 /// the column's type cannot read is an error, never a NULL
 pub(crate) fn eval_default_slot(
-    vm: &mut super::expression::ExprVM,
-    exec_ctx: &super::expression::ExecuteContext,
+    vm: &mut ExprVM,
+    exec_ctx: &ExecuteContext,
     program: &DefaultSlot,
     template_val: &Value,
 ) -> Result<Value> {
@@ -94,7 +97,7 @@ pub(crate) fn eval_default_slot(
 /// A non-literal default's program, or the error it failed to compile
 /// with, raised only when a row takes the default; with the column's type
 /// and name
-pub(crate) type DefaultSlot = Option<(Result<super::expression::SharedProgram>, DataType, String)>;
+pub(crate) type DefaultSlot = Option<(Result<SharedProgram>, DataType, String)>;
 
 use crate::parser::parse_stored_expression;
 
@@ -153,9 +156,9 @@ pub(crate) struct InsertPrograms {
     /// The VALUES positions (row, value) a program computes, in order, each
     /// with its program's index; equal expressions share one program
     values: Vec<((usize, usize), usize)>,
-    programs: Vec<Result<super::expression::SharedProgram>>,
+    programs: Vec<Result<SharedProgram>>,
     /// The RETURNING's programs, when it holds no subquery
-    returning: Option<Vec<Result<super::expression::SharedProgram>>>,
+    returning: Option<Vec<Result<SharedProgram>>>,
 }
 
 impl InsertPrograms {
@@ -204,7 +207,7 @@ impl InsertPrograms {
         }
     }
 
-    pub(crate) fn returning(&self) -> Option<&[Result<super::expression::SharedProgram>]> {
+    pub(crate) fn returning(&self) -> Option<&[Result<SharedProgram>]> {
         self.returning.as_deref()
     }
 
@@ -212,8 +215,8 @@ impl InsertPrograms {
     /// nor an answer gives
     fn value(
         &self,
-        vm: &mut super::expression::ExprVM,
-        exec: &super::expression::ExecuteContext,
+        vm: &mut ExprVM,
+        exec: &ExecuteContext,
         at: (usize, usize),
         expr: &Expression,
     ) -> Result<Value> {
@@ -228,7 +231,7 @@ impl InsertPrograms {
 }
 
 /// A VALUES expression's program: it reads no column
-fn compile_value(expr: &Expression) -> Result<super::expression::SharedProgram> {
+fn compile_value(expr: &Expression) -> Result<SharedProgram> {
     super::aggregation::compile_over_slots(
         expr,
         &[],
@@ -420,7 +423,7 @@ impl Executor {
         if !run.values().iter().flatten().any(Option::is_some) {
             return Ok(answers);
         }
-        let mut vm = super::expression::ExprVM::new();
+        let mut vm = ExprVM::new();
         let no_row = Row::new();
         let exec = run.context(&no_row);
         for (row, programs) in run.values().iter().enumerate() {
@@ -649,7 +652,7 @@ impl Executor {
         let programs: Arc<InsertPrograms>;
         let mut insert_plan: InsertPlan<'_>;
         let check_programs: Arc<Vec<CompiledCheck>>;
-        let mut check_vm = super::expression::ExprVM::new();
+        let mut check_vm = ExprVM::new();
         {
             let schema = table.schema();
             schema_column_count = schema.columns.len();
@@ -726,7 +729,6 @@ impl Executor {
         let mut update_plans = super::foreign_key::UpdatePlans::default();
 
         // Create VM for constant expression evaluation (reused for all INSERT values)
-        use super::expression::{ExecuteContext, ExprVM};
         let mut vm = ExprVM::new();
         let mut check_row = None;
         let params = ctx.params();
@@ -779,7 +781,7 @@ impl Executor {
                 // before any inserts, preventing partial writes in the transaction.
                 let columns = select_result.columns().to_vec();
                 let rows = Self::materialize_result(select_result, ctx.deadline_of_call())?;
-                select_result = Box::new(super::result::ExecutorResult::new(columns, rows));
+                select_result = Box::new(ExecutorResult::new(columns, rows));
             }
 
             // Process each row from the SELECT result (streaming or materialized)
@@ -1735,7 +1737,6 @@ impl Executor {
         let mut pending_parents = super::foreign_key::PendingParents::new(table_name);
 
         // Create VM for constant expression evaluation (reused for all INSERT values)
-        use super::expression::{ExecuteContext, ExprVM};
         let mut vm = ExprVM::new();
         let mut check_row = None;
         let params = ctx.params();
@@ -1778,7 +1779,7 @@ impl Executor {
                 // Explicit tx: fully materialize before writes for atomicity
                 let columns = select_result.columns().to_vec();
                 let rows = Self::materialize_result(select_result, ctx.deadline_of_call())?;
-                select_result = Box::new(super::result::ExecutorResult::new(columns, rows));
+                select_result = Box::new(ExecutorResult::new(columns, rows));
             }
 
             // Process each row from the SELECT result

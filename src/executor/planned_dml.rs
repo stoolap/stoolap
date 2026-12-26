@@ -33,13 +33,16 @@ use crate::storage::traits::{Engine, QueryResult, ScanAccess, SetRow, Table, Tra
 
 use super::context::ExecutionContext;
 use super::dml::StatementRollback;
-use super::expression::SharedProgram;
 use super::query_cache::{
     check_compiled_token, or_normal_path, CompiledExecution, CompiledUpdateColumn, PkValueSource,
     PlanValidity, UpdateValueSource,
 };
 use super::result::ExecResult;
 use super::Executor;
+use crate::expr::compiler::{CompileContext, ExprCompiler};
+use crate::expr::constant::string_literal_value;
+use crate::expr::program::SharedProgram;
+use crate::expr::vm::ExprVM;
 
 /// The table a planned write goes through, the autocommit transaction to
 /// commit after it if any, and the rollback of the statement on failure
@@ -246,10 +249,8 @@ impl Executor {
             _ if matches!(write, DmlWrite::Delete) => return Ok(None),
             _ if Self::expr_contains_subquery(where_clause) => return Ok(None),
             _ => {
-                let compile = super::expression::CompileContext::with_global_registry(
-                    schema.column_names_owned(),
-                );
-                match super::expression::ExprCompiler::new(&compile).compile(where_clause) {
+                let compile = CompileContext::with_global_registry(schema.column_names_owned());
+                match ExprCompiler::new(&compile).compile(where_clause) {
                     Ok(program) => Some(CompactArc::new(program)),
                     Err(_) => return Ok(None),
                 }
@@ -366,9 +367,7 @@ impl Executor {
                 UpdateValueSource::Literal(Value::Integer(lit.value))
             }
             Expression::FloatLiteral(lit) => UpdateValueSource::Literal(Value::Float(lit.value)),
-            Expression::StringLiteral(lit) => {
-                UpdateValueSource::Literal(super::utils::string_literal_value(lit))
-            }
+            Expression::StringLiteral(lit) => UpdateValueSource::Literal(string_literal_value(lit)),
             Expression::BooleanLiteral(lit) => {
                 UpdateValueSource::Literal(Value::Boolean(lit.value))
             }
@@ -388,10 +387,8 @@ impl Executor {
             }
             _ if Self::expr_contains_subquery(expr) => return None,
             _ => {
-                let compile = super::expression::CompileContext::with_global_registry(columns);
-                let program = super::expression::ExprCompiler::new(&compile)
-                    .compile(expr)
-                    .ok()?;
+                let compile = CompileContext::with_global_registry(columns);
+                let program = ExprCompiler::new(&compile).compile(expr).ok()?;
                 UpdateValueSource::Expression(CompactArc::new(program))
             }
         })
@@ -505,7 +502,7 @@ impl Executor {
         let written = match plan.write {
             DmlWrite::Delete => table.delete(access, Some(&pk_expr), deadline),
             DmlWrite::Update(_) => {
-                let mut vm = super::expression::ExprVM::new();
+                let mut vm = ExprVM::new();
                 let mut setter = |_: i64, mut row: Row| -> Result<(Row, SetRow)> {
                     if let Some(where_) = &plan.where_ {
                         let exec_ctx = super::expression::execute_context(&row, ctx, None);

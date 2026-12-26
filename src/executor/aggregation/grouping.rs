@@ -12,18 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::common::names::{eq_folded, eq_names};
 use crate::common::{KeyMap, KeySet, StringMap};
 use crate::core::Result;
-use crate::executor::expr_key::ExprKey;
-use crate::executor::utils::{
-    bare_name, eq_folded, eq_names, qualified, qualified_key_index, split_qualified,
-};
+use crate::executor::utils::{bare_name, qualified_key_index};
 use crate::expr::subquery::has_subqueries;
 use crate::functions::scalar::TimeBucket;
 use crate::parser::ast::*;
+use crate::parser::expr_key::ExprKey;
+use crate::parser::text::{qualified, split_qualified};
 
 use super::calls::SqlAggregateFunction;
-use super::{expression_contains_aggregate, is_aggregate_function, Executor};
+use super::Executor;
+use crate::expr::compiler::{CompileContext, CompileError};
+use crate::parser::order_keys::order_by_names_an_alias;
+use crate::parser::reads::{
+    expression_contains_aggregate, is_aggregate_function, visit_column_refs_outside,
+};
 
 /// A GROUP BY key a table can read: a column by its lowercase name, its
 /// bucket when the key is a DATE_TRUNC or TIME_TRUNC of it, or the
@@ -126,7 +131,7 @@ pub(super) fn group_by_item_key(item: &GroupByItem) -> ExprKey {
 pub(crate) fn ungrouped_column(name: &str) -> crate::core::Error {
     crate::core::Error::internal(format!(
         "Compile error: {}",
-        super::expression::CompileError::ColumnNotFound(name.to_string())
+        CompileError::ColumnNotFound(name.to_string())
     ))
 }
 
@@ -221,13 +226,10 @@ pub(super) fn ungrouped_read(
             _ => false,
         })
     };
-    let compile: OnceCell<super::expression::CompileContext<'_>> = OnceCell::new();
+    let compile: OnceCell<CompileContext<'_>> = OnceCell::new();
     let column_of = |reference: &Expression| {
         let compile = compile.get_or_init(|| {
-            super::expression::CompileContext::new(
-                source,
-                crate::functions::registry::global_registry(),
-            )
+            CompileContext::new(source, crate::functions::registry::global_registry())
         });
         compile.reference(reference).and_then(|r| r.row_column())
     };
@@ -273,22 +275,22 @@ pub(super) fn ungrouped_read(
         }
     };
     for column in &stmt.columns {
-        super::utils::visit_column_refs_outside(column, &skip, &mut |r| check(r, false));
+        visit_column_refs_outside(column, &skip, &mut |r| check(r, false));
     }
     if let Some(having) = stmt.having.as_deref() {
-        super::utils::visit_column_refs_outside(having, &skip, &mut |r| check(r, true));
+        visit_column_refs_outside(having, &skip, &mut |r| check(r, true));
     }
     // A set operation's DISTINCT ON keys read its first branch's items alone
     for key in (stmt.distinct_on.iter()).filter(|_| stmt.set_operations.is_empty()) {
         if !is_alias(key) && !(keyed && has_subqueries(key)) {
-            super::utils::visit_column_refs_outside(key, &skip, &mut |r| check(r, false));
+            visit_column_refs_outside(key, &skip, &mut |r| check(r, false));
         }
     }
     for ob in &stmt.order_by {
-        if super::utils::order_by_names_an_alias(&ob.expression, stmt) {
+        if order_by_names_an_alias(&ob.expression, stmt) {
             continue;
         }
-        super::utils::visit_column_refs_outside(&ob.expression, &skip, &mut |r| check(r, false));
+        visit_column_refs_outside(&ob.expression, &skip, &mut |r| check(r, false));
     }
     found
 }
@@ -340,7 +342,7 @@ pub(crate) fn group_item_read(
     column: usize,
     held: &[Option<usize>],
     item_keys: &KeyMap<ExprKey, usize>,
-    item_names: &super::expression::CompileContext<'_>,
+    item_names: &CompileContext<'_>,
 ) -> Option<usize> {
     let holds = |item: &usize| held.get(*item) == Some(&Some(column));
     let named = item_keys.get(&ExprKey::of(reference)).copied().or_else(|| {

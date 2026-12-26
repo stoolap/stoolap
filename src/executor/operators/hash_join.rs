@@ -39,13 +39,14 @@ use crate::common::CompactArc;
 use crate::core::predicate::{sql_eq, KeySide, TextReading};
 use crate::core::value::NULL_VALUE;
 use crate::core::{Result, Row, Value, ValueMap};
-use crate::executor::expression::{pair_passes, JoinFilter, SubqueryExecutor};
+use crate::executor::expression::{pair_passes, JoinFilter};
 use crate::executor::hash_table::{
     computed_read, hash_key_value, hash_keys_of, hash_row_keys, verify_key_equality,
     verify_keys_of, ComputedKeys, JoinHashTable,
 };
 use crate::executor::operator::{Operator, RowRef};
 use crate::executor::operators::index_nested_loop::reading_key;
+use crate::expr::vm::SubqueryExecutor;
 
 /// Which side of the join to use as the build side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

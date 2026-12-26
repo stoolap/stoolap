@@ -14,11 +14,12 @@
 
 use std::sync::Arc;
 
+use crate::common::names::eq_names;
 use crate::common::{CompactArc, SmartString};
 use crate::core::{Error, Result, Row, RowVec, Value};
 use crate::executor::aggregation::{FeedInput, RowSource};
 use crate::executor::context::ExecutionContext;
-use crate::executor::expression::{ExprVM, JoinFilter, SubqueryExecutor};
+use crate::executor::expression::JoinFilter;
 use crate::executor::join_executor::JoinPath;
 use crate::executor::operator::{Operator, QueryResultOperator};
 use crate::executor::operators::hash_join::JoinType as OperatorJoinType;
@@ -26,18 +27,20 @@ use crate::executor::operators::index_nested_loop::IndexNestedLoopJoinOperator;
 use crate::executor::prepared_join::{PreparedJoin, WhereSite};
 use crate::executor::prepared_select::JoinBlocks;
 use crate::executor::pushdown;
-use crate::executor::query_classification::QueryClassification;
-use crate::executor::result::ExecutorResult;
 use crate::executor::utils::{
-    add_table_qualifier, bare_name, combine_predicates_with_and, eq_names, find_sole_column,
-    get_table_alias_from_expr, index_join_residual, qualified,
+    add_table_qualifier, bare_name, combine_predicates_with_and, find_sole_column,
+    get_table_alias_from_expr, index_join_residual,
 };
 use crate::executor::window::WindowOutput;
 use crate::executor::Executor;
 use crate::expr::subquery::has_subqueries;
+use crate::expr::vm::{ExprVM, SubqueryExecutor};
 use crate::functions::global_registry;
 use crate::parser::ast::*;
+use crate::parser::text::qualified;
 use crate::planner::join::IndexProbe;
+use crate::planner::QueryClassification;
+use crate::storage::traits::result::ExecutorResult;
 
 use super::join::{next_left_chunk, same_outer_source, JoinedRows, JoinedWhere, LeftWindow};
 use super::join_columns::merged_names;
@@ -701,7 +704,7 @@ impl Executor {
                     false,
                     None,
                 )?;
-                Some(super::expression::Program::bound(program, ctx.params()))
+                Some(crate::expr::program::Program::bound(program, ctx.params()))
             }
             None => None,
         };

@@ -32,8 +32,8 @@ use crate::storage::traits::{ScanAccess, Table};
 use smallvec::SmallVec;
 
 use super::expression::RowFilter;
-use super::utils::order_by_names_an_alias;
 use super::Executor;
+use crate::parser::order_keys::order_by_names_an_alias;
 
 /// The table column an ORDER BY key names as written; None for an
 /// expression or a SELECT alias
