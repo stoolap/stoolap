@@ -517,4 +517,725 @@ impl SegmentedTable {
         }
         Ok(!unkeyed || keep.worst_is_keyed())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn scan_top_k_impl(
+        &self,
+        walk: Option<&IndexPlan>,
+        walked_only: bool,
+        where_expr: Option<&dyn Expression>,
+        column_name: &str,
+        ascending: bool,
+        nulls_first: bool,
+        limit: usize,
+        offset: usize,
+        columns: Option<&[bool]>,
+        deadline: Deadline,
+    ) -> Result<Option<RowVec>> {
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::volume::note_read("seg.scan_top_k");
+        if self.snapshot.is_some() {
+            return Ok(None);
+        }
+        // Without volumes the hot store answers alone, from its index or not
+        // at all. No seal fence here, a query must not wait out a seal: a seal
+        // registers its volume before it removes a hot row, so an answer taken
+        // while the generation held saw every row hot; if a seal registered
+        // meanwhile, the path below reads hot and volumes together.
+        if !self.segment_mgr.has_segments() {
+            let begun = self.segment_mgr.destructions_begun();
+            let generation = self.segment_mgr.seal_generation();
+            if !self.segment_mgr.is_destruction_in_progress() {
+                let answer = self.hot.scan_top_k(
+                    walk,
+                    walked_only,
+                    where_expr,
+                    column_name,
+                    ascending,
+                    nulls_first,
+                    limit,
+                    offset,
+                    columns,
+                    deadline,
+                )?;
+                if self.segment_mgr.seal_generation() == generation
+                    && !self.destruction_since(begun)
+                    && !self.segment_mgr.has_segments()
+                {
+                    return Ok(answer);
+                }
+            }
+        }
+        let needed = limit.saturating_add(offset);
+        if needed == 0 {
+            return Ok(Some(RowVec::new()));
+        }
+        let schema = self.hot.schema();
+        let col_lower = column_name.to_lowercase();
+        let Some(col_idx) = schema
+            .columns
+            .iter()
+            .position(|c| c.name_lower == col_lower)
+        else {
+            return Ok(None);
+        };
+        let null_free = !schema.columns[col_idx].nullable
+            || where_expr.is_some_and(|w| index_plan::excludes_null(w, schema, column_name));
+        let bounded = self.bounds_order(Some(col_idx));
+
+        self.newest_across_seals(|generation| {
+            #[cfg(any(test, feature = "test-failpoints"))]
+            crate::storage::failpoints::volume::merged_read_began();
+            // The hot store answers from an index when it can; then only its
+            // best rows are read, and a sealed copy of a hot row is recognised
+            // per candidate instead of through a set of every matching hot row
+            let cut = self.read_cut();
+            let hot_top = self.hot.scan_top_k(
+                walk,
+                walked_only,
+                where_expr,
+                column_name,
+                ascending,
+                nulls_first,
+                needed,
+                0,
+                columns,
+                deadline,
+            )?;
+            let sealed_copies_checked = hot_top.is_some();
+            let hot_rows = match hot_top {
+                Some(rows) => rows,
+                // Hot rows no walk reads would be read whole
+                None if walked_only => match self.hot.fast_row_count()? {
+                    Some(0) => RowVec::new(),
+                    _ => return Ok(Some(None)),
+                },
+                None => self
+                    .hot
+                    .collect_access_rows(ScanAccess::Seq, where_expr, deadline)?,
+            };
+            let comparisons = where_expr
+                .map(|e| e.collect_comparisons())
+                .unwrap_or_default();
+            // With no hot row left the volumes answer, but for a NULL bound,
+            // which the WHERE's own read takes as before
+            if walked_only
+                && !sealed_copies_checked
+                && comparisons.iter().any(|(_, _, v)| v.is_null())
+            {
+                return Ok(Some(None));
+            }
+            // A WHERE that keeps few rows has the walk pass most of the table
+            // before it finds `needed` sealed rows, past which no row it
+            // reads can be kept. When an equality reads another indexed
+            // column and the WHERE cannot fail, the volumes' own read of the
+            // WHERE answers once the walk costs more than it. Both are judged
+            // over the sealed rows alone, the hot ones kept either way
+            let switchable = !walked_only
+                && where_expr.is_some_and(|w| !w.can_fail())
+                && comparisons.iter().any(|&(column, op, value)| {
+                    op == crate::core::Operator::Eq
+                        && !value.is_null()
+                        && !eq_names(column, column_name)
+                        && self.hot.has_index_on_column(column)
+                });
+            // What the volumes' own read of the WHERE would read of each
+            // volume in bound order, the range its zone maps, blooms and
+            // sorted columns leave and its cost, taken a volume at a time
+            // while the walk left costs more than the volumes priced
+            let mut asks: Option<ReachAsks<'_>> = None;
+            let mut priced: Vec<(usize, PrunedReach)> = Vec::new();
+            let (mut walked, mut found) = (0usize, 0usize);
+            // Judged at the budget and again each time the rows walked
+            // double, so the judgments cost the walk a share of its rows
+            let mut judged_at = TOP_K_WALK_BUDGET;
+            let wanted = needed;
+            let mut hot_skip: KeySet<i64> =
+                KeySet::with_capacity_and_hasher(hot_rows.len(), Default::default());
+            let mut keep = TopK::new(needed, col_idx, ascending, nulls_first);
+            for (row_id, row) in hot_rows {
+                hot_skip.insert(row_id);
+                keep.offer(row_id, row);
+            }
+            // Cold rows this transaction deleted or updated are not in the volumes'
+            // committed tombstones yet
+            self.segment_mgr
+                .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+
+            // The tombstones before the volumes, since a compaction removes
+            // those it applied only after it published
+            let tombstones_arc = self.segment_mgr.tombstone_set_arc();
+            let volumes = {
+                let volumes =
+                    self.born_volumes(self.segment_mgr.get_volumes_newest_first_lazy(), &cut);
+                #[cfg(feature = "test-failpoints")]
+                crate::storage::failpoints::volume::top_k_volumes_taken();
+                volumes
+            };
+            // A NaN, which no zone map bounds, comes first descending
+            let nan_first =
+                |vol: &FrozenVolume, vcol: usize| !ascending && vol.meta.nan_count(vcol) != Some(0);
+            // Every volume must carry the column: one sealed before it was
+            // added reads its default, which no zone map bounds
+            let mut ordered: Vec<(usize, usize, Option<&Value>)> =
+                Vec::with_capacity(volumes.len());
+            for (i, (_, cs)) in volumes.iter().enumerate() {
+                let vol = &cs.volume;
+                // Through the mapping, so a renamed column's bounds and stop
+                // key come from the column the schema means
+                let Some(vcol) = cs.mapping.volume_column(vol, &col_lower) else {
+                    return Ok(Some(None));
+                };
+                let bound = match vol.meta.zone_maps.get(vcol) {
+                    Some(zm) if bounded && !nan_first(vol, vcol) => keep.zone_bound(zm, null_free),
+                    _ => ZoneBound::Unbounded,
+                };
+                match bound {
+                    ZoneBound::Empty => {}
+                    ZoneBound::Unbounded => ordered.push((i, vcol, None)),
+                    ZoneBound::Key(key) => ordered.push((i, vcol, Some(key))),
+                }
+            }
+            ordered.sort_by(|a, b| keep.bound_order(a.2, b.2));
+
+            let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
+            #[cfg(any(test, feature = "test-failpoints"))]
+            crate::storage::failpoints::volume::merged_read_collected();
+            if self.seal_moved(generation) {
+                return Ok(None);
+            }
+            let hot_skip_arc = Arc::new(hot_skip);
+            let current_schema = self.hot.schema();
+            let all_cols: Vec<usize> = (0..current_schema.columns.len()).collect();
+            let prepared_filter = where_expr.map(|expr| {
+                let mut filter = expr.with_aliases(&Default::default());
+                filter.prepare_for_schema(current_schema);
+                filter
+            });
+            // A sealed row is built from the key and the WHERE's columns, and
+            // whole only once kept; whole from the start when the WHERE's
+            // columns are not known
+            let mut read_cols = vec![col_idx];
+            let key_first = prepared_filter
+                .as_ref()
+                .is_none_or(|filter| filter.collect_column_indices(&mut read_cols));
+            let needed: Option<Vec<bool>> = key_first.then(|| {
+                let mut mask = vec![false; current_schema.columns.len()];
+                for &ci in &read_cols {
+                    if let Some(read) = mask.get_mut(ci) {
+                        *read = true;
+                    }
+                }
+                mask
+            });
+            let mut kept_from: Vec<(Arc<FrozenVolume>, super::writer::ColumnMapping)> = Vec::new();
+            // A volume's best keys come from its side file first when the WHERE
+            // reads the order column alone: other columns prune by row group.
+            // A scan after the rounds passes the rows they kept, which only a
+            // key-first read tells apart by volume
+            let order_def = (needed.is_some() && read_cols.iter().all(|&c| c == col_idx))
+                .then(|| self.order_side_def(col_idx))
+                .flatten();
+            let mut held_here: Vec<i64> = Vec::new();
+            let open_scanner = |vol: &Arc<FrozenVolume>,
+                                cs: &super::manifest::ColdSegment,
+                                mapping: &super::writer::ColumnMapping,
+                                (start, end): (usize, usize),
+                                (walk, positions): (
+                Option<super::secondary::SidePlan>,
+                Option<Vec<usize>>,
+            ),
+                                ordered: Option<bool>|
+             -> Result<VolumeScanner> {
+                let mut scanner =
+                    VolumeScanner::with_range(Arc::clone(vol), all_cols.clone(), start, end, None)?;
+                scanner.deadline = deadline;
+                scanner.set_skip_sets(Arc::clone(&tombstones_arc), Arc::clone(&hot_skip_arc));
+                scanner.set_visibility_bitmap(cs.visible.clone());
+                scanner.view = self.view.clone();
+                scanner.cut = cut.clone();
+                scanner.set_column_mapping(mapping.clone());
+                if let Some(mask) = &needed {
+                    scanner.set_needed_cols(mask);
+                }
+                if let Some(walk) = walk {
+                    scanner.set_side_plan(walk);
+                }
+                if let Some(positions) = positions {
+                    scanner.set_positions(positions);
+                }
+                if let Some(ascending) = ordered {
+                    scanner.set_ordered_walk(ascending);
+                }
+                if let Some(filter) = &prepared_filter {
+                    scanner.set_filter(filter.clone_box());
+                }
+                Ok(scanner)
+            };
+            // Offers the scanner's rows; `held` names the rows of its volume
+            // already kept, which a scan after the volume's side rounds meets again
+            let take_rows = |scanner: &mut VolumeScanner,
+                             keep: &mut TopK,
+                             (slot, vcol, sorted): (usize, usize, bool),
+                             held: &[i64],
+                             cut: &mut TieCut|
+             -> Result<usize> {
+                if let Some(worst) = keep.worst_key() {
+                    if sorted {
+                        scanner.set_stop_key(vcol, worst, ascending);
+                    } else {
+                        scanner.set_skip_key(vcol, worst, ascending);
+                    }
+                }
+                let mut found = 0usize;
+                while scanner.next() {
+                    found += 1;
+                    #[cfg(feature = "test-failpoints")]
+                    crate::storage::failpoints::volume::top_k_cold_row_built();
+                    // Taken only when kept, so a passed row leaves its buffer
+                    let row_id = scanner.current_row_id();
+                    let Some(key) = scanner.row().get(col_idx) else {
+                        continue;
+                    };
+                    if let TieCut::Mark(at) = cut
+                        && keep.worst_key() == Some(key)
+                    {
+                        // The run's read offers this row
+                        *at = Some(scanner.position());
+                        found -= 1;
+                        break;
+                    }
+                    if !keep.admits(key, row_id) {
+                        if matches!(cut, TieCut::Refused) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if sealed_copies_checked && self.hot.has_row_id(row_id)? {
+                        continue;
+                    }
+                    if held.binary_search(&row_id).is_ok() {
+                        continue;
+                    }
+                    if needed.is_some() {
+                        let (key, position) = (key.clone(), scanner.position());
+                        let (row_id, row) = scanner.take_row_with_id();
+                        keep.keep(key, row_id, Held::Sealed(slot, position, row));
+                    } else {
+                        let (row_id, row) = scanner.take_row_with_id();
+                        keep.offer(row_id, row);
+                    }
+                    if let Some(worst) = keep.worst_key() {
+                        if sorted {
+                            scanner.set_stop_key(vcol, worst, ascending);
+                        } else {
+                            scanner.set_skip_key(vcol, worst, ascending);
+                        }
+                    }
+                }
+                match scanner.err() {
+                    Some(e) => Err(e.clone()),
+                    None => Ok(found),
+                }
+            };
+
+            // The rows of the groups a walk would open in volume `i`'s
+            // `range` that `keep` could still use, less those the zone maps
+            // rule out
+            let rows_open = |keep: &TopK, i: usize, vcol: usize, range: (usize, usize)| {
+                let cs = &volumes[i].1;
+                let vol = &cs.volume;
+                let column = |name: &str| cs.mapping.volume_column(vol, name);
+                let group_bounds = bounded && !nan_first(vol, vcol);
+                let shift = vol.meta.group_shift();
+                keep.walk_groups(vol, vcol, (group_bounds, null_free), range)
+                    .into_iter()
+                    .take_while(|&(.., bound)| bound.is_none_or(|b| !keep.cannot_improve(b)))
+                    .filter(|&(start, ..)| {
+                        vol.meta.row_groups.get(start >> shift).is_none_or(|rg| {
+                            !zone_rules_out(vol, &rg.zone_maps, &comparisons, column)
+                        })
+                    })
+                    .map(|(start, end, _)| end - start)
+                    .sum::<usize>()
+            };
+            // Whether the walk left for the volumes' own read of the WHERE
+            let mut by_index = false;
+            'walk: for (at, &(i, vcol, bound)) in ordered.iter().enumerate() {
+                if bound.is_some_and(|bound| keep.cannot_improve(bound)) {
+                    break;
+                }
+                let (seg_id, cs) = &volumes[i];
+                let (should_skip, mut narrow_start, mut narrow_end) =
+                    Self::prune_volume(&cs.volume, &cs.mapping, &comparisons, &bloom_hashes)?;
+                if should_skip {
+                    continue;
+                }
+                let loaded;
+                let vol: &Arc<FrozenVolume> = if cs.volume.is_cold() {
+                    // Through the file the list captured, so a compaction
+                    // since leaves the volume readable
+                    loaded = match self.load_captured(*seg_id, cs.file.as_ref())? {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    // Only a loaded volume can narrow the range through the sorted
+                    // columns' binary search; a warm one already did above
+                    (_, narrow_start, narrow_end) =
+                        Self::prune_volume(&loaded, &cs.mapping, &comparisons, &bloom_hashes)?;
+                    &loaded
+                } else {
+                    &cs.volume
+                };
+                let sorted = vol.is_sorted(vcol);
+                let mapping = cs.mapping.clone();
+                let slot = kept_from.len();
+                if needed.is_some() {
+                    kept_from.push((Arc::clone(vol), mapping.clone()));
+                }
+                held_here.clear();
+                if let Some(def) = order_def.as_ref().filter(|_| !sorted) {
+                    let nulls = !null_free
+                        && vol
+                            .meta
+                            .zone_maps
+                            .get(vcol)
+                            .is_none_or(|zm| zm.null_count > 0);
+                    // A NULL first comes before every key the side file holds
+                    if !(nulls_first && nulls) {
+                        let unkeyed = nulls || Self::may_hold_unkeyed_nan(cs, def);
+                        let done = self.top_k_side_rounds(
+                            cs,
+                            def,
+                            &comparisons,
+                            unkeyed,
+                            &mut keep,
+                            &mut |keep, walk| {
+                                #[cfg(feature = "test-failpoints")]
+                                crate::storage::failpoints::volume::top_k_side_round();
+                                let rows = (0, vol.meta.row_count);
+                                let mut scanner = open_scanner(
+                                    vol,
+                                    cs,
+                                    &mapping,
+                                    rows,
+                                    (Some(walk), None),
+                                    None,
+                                )?;
+                                keep.held_from(slot, &mut held_here);
+                                let cut = &mut TieCut::Off;
+                                take_rows(
+                                    &mut scanner,
+                                    keep,
+                                    (slot, vcol, sorted),
+                                    &held_here,
+                                    cut,
+                                )?;
+                                Ok(scanner.side_walked())
+                            },
+                        )?;
+                        if done {
+                            continue;
+                        }
+                        keep.held_from(slot, &mut held_here);
+                    }
+                }
+                let group_bounds = bounded && !nan_first(vol, vcol);
+                let groups = keep.walk_groups(
+                    vol,
+                    vcol,
+                    (group_bounds, null_free),
+                    (narrow_start, narrow_end),
+                );
+
+                for (g, &(start, end, group_bound)) in groups.iter().enumerate() {
+                    if let Some(bound) = group_bound
+                        && keep.cannot_improve(bound)
+                    {
+                        break;
+                    }
+                    // In a sorted volume the rows come in key order: walk from the
+                    // best end and stop at the first key the heap cannot use
+                    // Otherwise unusable rows pass unbuilt; DESC walks newest first
+                    let walk_order = (sorted || !ascending).then_some(sorted && ascending);
+                    #[cfg(feature = "test-failpoints")]
+                    crate::storage::failpoints::volume::top_k_group_scanned();
+                    let mut scanner =
+                        open_scanner(vol, cs, &mapping, (start, end), (None, None), walk_order)?;
+                    let mut cut = match (sorted, ascending) {
+                        (true, false) => TieCut::Mark(None),
+                        _ => TieCut::Off,
+                    };
+                    let mut passed = take_rows(
+                        &mut scanner,
+                        &mut keep,
+                        (slot, vcol, sorted),
+                        &held_here,
+                        &mut cut,
+                    )?;
+                    // A reverse walk stopped at a row tying the worst key:
+                    // the key's run up to it is read from its first row, or
+                    // the rest of the group from its start when no search
+                    // finds the run
+                    let mut run_from = None;
+                    if let TieCut::Mark(Some(at)) = cut {
+                        let worst = keep.worst_key().cloned();
+                        let found_run = match &worst {
+                            Some(worst) => sorted_run_start(vol, vcol, worst, (start, at))?,
+                            None => None,
+                        };
+                        let from = found_run.unwrap_or(start);
+                        let mut run = open_scanner(
+                            vol,
+                            cs,
+                            &mapping,
+                            (from, at + 1),
+                            (None, None),
+                            Some(true),
+                        )?;
+                        let mut cut = match (found_run, vol.row_order()) {
+                            (Some(_), None) => TieCut::Refused,
+                            _ => TieCut::Off,
+                        };
+                        // Walked forward, a smaller key is passed, not a stop:
+                        // the read from the group's start meets them first
+                        passed += take_rows(
+                            &mut run,
+                            &mut keep,
+                            (slot, vcol, false),
+                            &held_here,
+                            &mut cut,
+                        )?;
+                        run_from = Some(from);
+                    }
+                    if switchable && found < wanted {
+                        found += passed;
+                        // A walk its stop key ended passed the rows before
+                        // it; a group the zone maps rule out, none
+                        walked += match (run_from, scanner.stopped_at(), walk_order) {
+                            (Some(from), ..) => end - from,
+                            (None, Some(at), Some(false)) => end.saturating_sub(at + 1),
+                            (None, Some(at), _) => at.saturating_sub(start),
+                            (None, None, _) if scanner.skips_group_of(start) => 0,
+                            (None, None, _) => end - start,
+                        };
+                        if found >= wanted || walked < judged_at {
+                            continue;
+                        }
+                        judged_at = walked.saturating_mul(2);
+                        #[cfg(feature = "test-failpoints")]
+                        crate::storage::failpoints::volume::top_k_walk_judged();
+                        let can_improve =
+                            |bound: Option<&Value>| bound.is_none_or(|b| !keep.cannot_improve(b));
+                        // The groups the walk would still open, by the
+                        // metadata it holds: the current volume's ahead,
+                        // then each volume ahead the heap's cut leaves
+                        let mut left: usize = groups[g + 1..]
+                            .iter()
+                            .take_while(|group| can_improve(group.2))
+                            .filter(|group| !scanner.skips_group_of(group.0))
+                            .map(|group| group.1 - group.0)
+                            .sum();
+                        let rows_in = |i: usize, vcol: usize, range: (usize, usize)| {
+                            rows_open(&keep, i, vcol, range)
+                        };
+                        // A volume's rows by its zone maps alone, an upper
+                        // bound read from no file
+                        let zone_rows = |i: usize, vcol: usize| {
+                            let cs = &volumes[i].1;
+                            let vol = &cs.volume;
+                            let column = |name: &str| cs.mapping.volume_column(vol, name);
+                            if zone_rules_out(vol, &vol.meta.zone_maps, &comparisons, column) {
+                                0
+                            } else {
+                                rows_in(i, vcol, (0, vol.meta.row_count))
+                            }
+                        };
+                        // A volume priced already counts the range its
+                        // zone maps, blooms and sorted columns leave, as
+                        // the walk's own read; one not priced yet, by its
+                        // zone maps alone
+                        let mut ahead: Vec<usize> = Vec::new();
+                        for (pos, &(i, vcol, bound)) in ordered.iter().enumerate().skip(at + 1) {
+                            if !can_improve(bound) {
+                                break;
+                            }
+                            ahead.push(match priced.get(pos) {
+                                Some(&(_, (range, _))) => {
+                                    range.map_or(0, |range| rows_in(i, vcol, range))
+                                }
+                                None => zone_rows(i, vcol),
+                            });
+                        }
+                        left += ahead.iter().sum::<usize>();
+                        // A volume priced counts its read only while the
+                        // heap's cut leaves a group of its range open
+                        let mut read: usize = (priced.iter().zip(&ordered))
+                            .take_while(|(_, volume)| can_improve(volume.2))
+                            .filter(|&(&(_, (range, _)), &(i, vcol, _))| {
+                                range.is_some_and(|range| rows_in(i, vcol, range) > 0)
+                            })
+                            .map(|(&(cost, _), _)| cost)
+                            .sum();
+                        // Each volume in bound order as the WHERE's own read
+                        // would take it, while the walk left costs more than
+                        // those priced: the rows a side file or a unique
+                        // index finds, or the range it scans. A volume the
+                        // heap's cut rules out is never read, as the walk
+                        // never reads it
+                        while walk_costs_more((found, wanted), (walked, left), read) {
+                            let pos = priced.len();
+                            let Some(&(i, vcol, _)) =
+                                ordered.get(pos).filter(|volume| can_improve(volume.2))
+                            else {
+                                by_index = true;
+                                break 'walk;
+                            };
+                            // A volume whose zone maps leave the walk no
+                            // group, ahead of it or passed, holds no row the
+                            // WHERE passes the heap could keep: neither
+                            // priced nor read
+                            let rows = match pos.checked_sub(at + 1) {
+                                Some(n) => ahead.get(n).copied(),
+                                None => Some(zone_rows(i, vcol)),
+                            };
+                            if rows == Some(0) {
+                                priced.push((0, (None, None)));
+                                continue;
+                            }
+                            let asks = match &mut asks {
+                                Some(asks) => &*asks,
+                                slot @ None => &*slot.insert(self.reach_asks(&comparisons)?),
+                            };
+                            // Before the volume's bloom and side file, which
+                            // may be read from its file
+                            deadline.check()?;
+                            // A range the read narrows to no group the walk
+                            // would open holds no row the heap could keep:
+                            // no index is asked for it
+                            let (range, reach) =
+                                self.volume_reach_pruned(&volumes[i].1, asks, &|range| {
+                                    rows_in(i, vcol, range) > 0
+                                })?;
+                            let narrowed = range.map_or(0, |range| rows_in(i, vcol, range));
+                            let cost = reach.as_ref().map_or(0, |reach| {
+                                match (&reach.positions, &reach.walk) {
+                                    (Some(positions), _) => {
+                                        TOP_K_WALK_ROWS_PER_READ * positions.len()
+                                    }
+                                    (None, Some(walk)) => {
+                                        TOP_K_WALK_ROWS_PER_READ * walk.candidates() as usize
+                                    }
+                                    (None, None) => reach.end - reach.start,
+                                }
+                            });
+                            read += cost;
+                            if let Some(rows) =
+                                pos.checked_sub(at + 1).and_then(|n| ahead.get_mut(n))
+                            {
+                                left = left - *rows + narrowed;
+                                *rows = narrowed;
+                            }
+                            priced.push((cost, (range, reach)));
+                            #[cfg(feature = "test-failpoints")]
+                            crate::storage::failpoints::volume::top_k_volume_priced();
+                        }
+                    }
+                }
+            }
+            // The volumes' rows the WHERE passes, read as the walk priced
+            // them, beside the hot rows and the sealed ones already kept.
+            // Rows are kept as the walk keeps them, built whole only once
+            // past the offset
+            if let Some(asks) = asks.filter(|_| by_index) {
+                // Before the rows held are gathered
+                deadline.check()?;
+                #[cfg(feature = "test-failpoints")]
+                crate::storage::failpoints::volume::top_k_index_read();
+                let mut held: Vec<i64> = keep.row_ids().collect();
+                held.sort_unstable();
+                for ((_, (range, reach)), &(at, vcol, bound)) in priced.into_iter().zip(&ordered) {
+                    if bound.is_some_and(|bound| keep.cannot_improve(bound)) {
+                        break;
+                    }
+                    // A volume none of whose groups in its range the rows
+                    // kept so far leave open is not read
+                    let Some(reach) = reach.filter(|_| {
+                        range.is_some_and(|range| rows_open(&keep, at, vcol, range) > 0)
+                    }) else {
+                        continue;
+                    };
+                    // Before the volume's file, side file or index window
+                    deadline.check()?;
+                    let (seg_id, cs) = &volumes[at];
+                    let loaded;
+                    let vol: &Arc<FrozenVolume> = if cs.volume.is_cold() {
+                        loaded = match self.load_captured(*seg_id, cs.file.as_ref())? {
+                            Some(v) => v,
+                            None => continue,
+                        };
+                        &loaded
+                    } else {
+                        &cs.volume
+                    };
+                    let Some(range) = Self::reach_range(cs, vol, (&reach, false), &asks)? else {
+                        continue;
+                    };
+                    // A cold volume, loaded, may narrow its range by its
+                    // sorted columns to no group left open
+                    if rows_open(&keep, at, vcol, range) == 0 {
+                        continue;
+                    }
+                    let Some(vcol) = cs.mapping.volume_column(vol, &col_lower) else {
+                        return Ok(Some(None));
+                    };
+                    #[cfg(feature = "test-failpoints")]
+                    crate::storage::failpoints::volume::top_k_index_volume_opened();
+                    let slot = kept_from.len();
+                    if needed.is_some() {
+                        kept_from.push((Arc::clone(vol), cs.mapping.clone()));
+                    }
+                    let VolumeReach {
+                        walk, positions, ..
+                    } = reach;
+                    let mut scanner = open_scanner(
+                        vol,
+                        cs,
+                        &cs.mapping,
+                        range,
+                        (walk.map(|walk| *walk), positions),
+                        None,
+                    )?;
+                    take_rows(
+                        &mut scanner,
+                        &mut keep,
+                        (slot, vcol, false),
+                        &held,
+                        &mut TieCut::Off,
+                    )?;
+                    #[cfg(feature = "test-failpoints")]
+                    crate::storage::failpoints::volume::top_k_volume_index_read();
+                }
+            }
+            self.check_cold()?;
+            // A kept row reads the columns the statement reads that the scan
+            // did not; the others stay as the scan left them, typed NULLs
+            let as_scanned: Option<Vec<bool>> = needed.as_ref().map(|read| {
+                read.iter()
+                    .enumerate()
+                    .map(|(ci, &read)| read || columns.is_some_and(|c| !c.get(ci).unwrap_or(&true)))
+                    .collect()
+            });
+            let mut kept = KeptRows {
+                volumes: &kept_from,
+                known: as_scanned.as_deref().unwrap_or_default(),
+                reader: None,
+            };
+            let rows = keep.into_rows(offset, |slot, position, row| {
+                deadline.charge(DeadlineSite::StorageRead, 1)?;
+                kept.fill(slot, position, row)
+            })?;
+            Ok(Some(Some(rows)))
+        })
+    }
 }

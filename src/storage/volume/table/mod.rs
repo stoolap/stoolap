@@ -27,10 +27,13 @@
 //! of whether data lives in memory or frozen segments.
 
 mod aggregates;
+mod column_aggregates;
 mod estimate;
+mod grouped;
 mod indexes;
 mod lookup;
 mod operations;
+mod ordered;
 mod reach;
 mod scan;
 #[cfg(test)]
@@ -52,10 +55,6 @@ use reach::{
     ReachAsks, SideAdmission, SideDecision, VolumeReach, WalkVolume, SIDE_SCAN_SHARE,
 };
 use scan::{before_any_failure, ROW_COUNT_TRIES};
-use top_k::{
-    sorted_run_start, walk_costs_more, Held, KeptRows, TieCut, TopK, ZoneBound, TOP_K_WALK_BUDGET,
-    TOP_K_WALK_ROWS_PER_READ,
-};
 use visibility::{shown_count, ChargedPositions, ShownPositions};
 
 use std::sync::Arc;

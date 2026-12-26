@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::super::writer::VolumeBuilder;
+use super::top_k::{KeptRows, TopK};
 use super::*;
 use crate::core::SchemaBuilder;
 use std::path::PathBuf;
