@@ -50,9 +50,9 @@ use crate::optimizer::bloom::RuntimeBloomFilter;
 ///
 /// This is a streaming filter that sits between the probe source and
 /// the hash join operator, eliminating rows that definitely won't match.
-pub struct BloomFilterOperator {
+pub struct BloomFilterOperator<'a> {
     /// Child operator (probe source)
-    child: Box<dyn Operator>,
+    child: Box<dyn Operator + 'a>,
     /// Bloom filter built from join build side
     bloom_filter: RuntimeBloomFilter,
     /// Column indices of the join keys in the probe schema
@@ -67,7 +67,7 @@ pub struct BloomFilterOperator {
     deadline: Deadline,
 }
 
-impl BloomFilterOperator {
+impl<'a> BloomFilterOperator<'a> {
     /// Create a new bloom filter operator.
     ///
     /// # Arguments
@@ -76,7 +76,7 @@ impl BloomFilterOperator {
     /// * `bloom_filter` - Bloom filter built from join build side
     /// * `key_indices` - Indices of the join key columns in probe schema
     pub fn new(
-        child: Box<dyn Operator>,
+        child: Box<dyn Operator + 'a>,
         bloom_filter: RuntimeBloomFilter,
         key_indices: Vec<usize>,
     ) -> Self {
@@ -110,7 +110,7 @@ impl BloomFilterOperator {
     }
 }
 
-impl Operator for BloomFilterOperator {
+impl Operator for BloomFilterOperator<'_> {
     fn open(&mut self) -> Result<()> {
         self.child.open()?;
         self.opened = true;

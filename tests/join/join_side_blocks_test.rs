@@ -455,40 +455,30 @@ fn an_index_join_fetches_its_inner_rows_through_their_conditions() {
 }
 
 #[test]
-fn a_side_whose_rows_need_the_where_streams_it_bound_to_its_sets() {
+fn a_side_whose_rows_need_the_where_streams_even_when_its_set_fails() {
     let db = Database::open("memory://join_side_blocks_bound").unwrap();
     fill(&db);
     db.execute("INSERT INTO s VALUES (91, NULL, 77), (92, 2, 77)", ())
         .unwrap();
     db.execute("UPDATE l SET g = 9223372036854775807 WHERE id = 33", ())
         .unwrap();
-    for (condition, bound) in [
-        ("l.g + 0 > ANY (SELECT s.a FROM s WHERE s.b = 33)", true),
-        ("l.g + 1 > ANY (SELECT s.a FROM s WHERE s.b = 33)", true),
-        ("l.k + 0 > ANY (SELECT s.a FROM s WHERE s.b = 33)", true),
-        ("l.k + 0 NOT IN (SELECT s.a FROM s WHERE s.b < 20)", true),
-        ("l.k + 0 NOT IN (SELECT s.a FROM s WHERE s.b = 77)", true),
-        ("l.k + 0 IN (SELECT s.a FROM s WHERE s.b = 77)", true),
-        ("l.k + 0 <= ALL (SELECT s.a FROM s WHERE s.b = 33)", true),
-        (
-            "l.k + 0 IN (SELECT s.a * 9223372036854775807 FROM s WHERE s.b = 33)",
-            false,
-        ),
-        (
-            "l.g + 0 > 0 AND l.k + 0 IN (SELECT s.a FROM s WHERE s.b < 30)",
-            true,
-        ),
+    for condition in [
+        "l.g + 0 > ANY (SELECT s.a FROM s WHERE s.b = 33)",
+        "l.g + 1 > ANY (SELECT s.a FROM s WHERE s.b = 33)",
+        "l.k + 0 > ANY (SELECT s.a FROM s WHERE s.b = 33)",
+        "l.k + 0 NOT IN (SELECT s.a FROM s WHERE s.b < 20)",
+        "l.k + 0 NOT IN (SELECT s.a FROM s WHERE s.b = 77)",
+        "l.k + 0 IN (SELECT s.a FROM s WHERE s.b = 77)",
+        "l.k + 0 <= ALL (SELECT s.a FROM s WHERE s.b = 33)",
+        "l.k + 0 IN (SELECT s.a * 9223372036854775807 FROM s WHERE s.b = 33)",
+        "l.g + 0 > 0 AND l.k + 0 IN (SELECT s.a FROM s WHERE s.b < 30)",
     ] {
         let sql =
             format!("SELECT l.id, r.id FROM {{l}} JOIN {{r}} ON r.id = l.k WHERE {condition}");
         let plain = sql.replace("{l}", "l").replace("{r}", "r");
         let before = bound_side_reads();
         let got = rows(&db, &plain);
-        assert_eq!(
-            bound_side_reads() > before,
-            bound,
-            "{plain}: streamed bound"
-        );
+        assert!(bound_side_reads() > before, "{plain}: streamed with blocks");
         if let Err(e) = &got {
             assert!(e.contains("overflow"), "{plain}: {e}");
         }

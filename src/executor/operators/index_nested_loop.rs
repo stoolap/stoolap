@@ -257,7 +257,7 @@ pub struct JoinProjection {
 /// using an index. This avoids full table scans of the inner table.
 pub struct IndexNestedLoopJoinOperator<'a> {
     // Outer input operator
-    outer: Box<dyn Operator>,
+    outer: Box<dyn Operator + 'a>,
 
     // Inner table (accessed via index)
     inner_table: Box<dyn Table>,
@@ -389,7 +389,7 @@ impl<'a> IndexNestedLoopJoinOperator<'a> {
     /// * `lookup_strategy` - How to find matching inner rows
     /// * `residual_filter` - Optional additional filter after key match
     pub fn new(
-        outer: Box<dyn Operator>,
+        outer: Box<dyn Operator + 'a>,
         inner_table: Box<dyn Table>,
         inner_width: usize,
         join_type: JoinType,
@@ -1103,7 +1103,7 @@ fn combine_into(
 /// from O(N) to O(1) for the inner table access.
 pub struct BatchIndexNestedLoopJoinOperator<'a> {
     // Outer input operator
-    outer: Box<dyn Operator>,
+    outer: Box<dyn Operator + 'a>,
 
     // Inner table
     inner_table: Box<dyn Table>,
@@ -1148,7 +1148,7 @@ pub struct BatchIndexNestedLoopJoinOperator<'a> {
 impl<'a> BatchIndexNestedLoopJoinOperator<'a> {
     /// Create a new batch index nested loop join operator.
     pub fn new(
-        outer: Box<dyn Operator>,
+        outer: Box<dyn Operator + 'a>,
         inner_table: Box<dyn Table>,
         inner_width: usize,
         join_type: JoinType,

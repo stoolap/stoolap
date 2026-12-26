@@ -1426,7 +1426,7 @@ impl<'a> PreparedRunner<'a> {
                             if stream && extra_whole {
                                 let program = &where_.rest(rest).program;
                                 let bound = match take {
-                                    Take::Ahead => self.bound_ahead(program),
+                                    Take::Join => Some(self.bind(program)),
                                     _ => self.bound_as_read(program),
                                 };
                                 if let Some(bound) = bound {

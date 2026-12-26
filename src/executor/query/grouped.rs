@@ -21,7 +21,7 @@ use crate::executor::aggregation::{FeedInput, RowSource};
 use crate::executor::context::ExecutionContext;
 use crate::executor::expression::JoinFilter;
 use crate::executor::join_executor::JoinPath;
-use crate::executor::operator::{Operator, QueryResultOperator};
+use crate::executor::operator::Operator;
 use crate::executor::operators::hash_join::JoinType as OperatorJoinType;
 use crate::executor::operators::index_nested_loop::IndexNestedLoopJoinOperator;
 use crate::executor::prepared_join::{PreparedJoin, WhereSite};
@@ -541,7 +541,7 @@ impl Executor {
         join_source: &JoinTableSource,
         join_type: &str,
         right_alias: Option<&str>,
-        left: SideRead<'_>,
+        left: SideRead<'_, '_>,
         right_filter: Option<&Expression>,
         cross_filter: Option<&Expression>,
         prepared: Option<&PreparedJoin>,
@@ -859,8 +859,7 @@ impl Executor {
         let mut fetched = 0usize;
         let mut consistent = false;
         loop {
-            let outer_op: Box<dyn Operator> =
-                Box::new(QueryResultOperator::new(outer_result, outer_cols.len()));
+            let outer_op = outer_result.operator(outer_cols.len());
             let table = match inner_table.take() {
                 Some(table) => table,
                 None => match self.index_join_inner(

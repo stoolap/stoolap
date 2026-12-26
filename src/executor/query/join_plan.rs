@@ -17,7 +17,7 @@ use crate::core::{Result, Row, Schema, Value};
 use crate::executor::context::ExecutionContext;
 use crate::executor::planned_join::JoinShape;
 use crate::executor::prepared_join::{JoinFilters, JoinSide, JoinSides, PreparedJoin, WhereSite};
-use crate::executor::prepared_select::{joined_aliases, JoinBlocks, OutOfFamily};
+use crate::executor::prepared_select::{is_comparison, joined_aliases, JoinBlocks, OutOfFamily};
 use crate::executor::query_cache::CompiledExecution;
 use crate::executor::query_classification::get_classification;
 use crate::executor::row_count::{row_counts, rows_needed, static_row_counts};
@@ -237,7 +237,11 @@ fn partition_where_for_join(
     let mut right_preds = Vec::new();
     let mut cross_preds = Vec::new();
 
+    let mut after_volatile = false;
     for pred in predicates {
+        let volatile = expression_volatility(&pred, global_registry()) == Volatility::PerCall;
+        let guarded = after_volatile && has_subqueries(&pred) && !column_block_test(&pred);
+        after_volatile |= volatile;
         let qualifiers = collect_table_qualifiers(&pred);
         let mut unqualified = KeySet::default();
         collect_unqualified_columns(&pred, &mut unqualified);
@@ -259,7 +263,8 @@ fn partition_where_for_join(
         if (refs_left && refs_right)
             || unowned
             || Executor::has_correlated_subqueries(&pred)
-            || expression_volatility(&pred, global_registry()) == Volatility::PerCall
+            || volatile
+            || guarded
         {
             // References both tables - must be applied post-join
             cross_preds.push(pred);
@@ -280,6 +285,25 @@ fn partition_where_for_join(
         combine_predicates_with_and(right_preds),
         combine_predicates_with_and(cross_preds),
     )
+}
+
+/// A direct column test that may read its block to narrow the scan
+fn column_block_test(expr: &Expression) -> bool {
+    let column = |expr: &Expression| {
+        matches!(
+            expr,
+            Expression::Identifier(_) | Expression::QualifiedIdentifier(_)
+        )
+    };
+    let scalar = |expr: &Expression| matches!(expr, Expression::ScalarSubquery(_));
+    match expr {
+        Expression::In(test) => column(&test.left) && scalar(&test.right),
+        Expression::AllAny(test) => column(&test.left),
+        Expression::Infix(test) if is_comparison(test.op_type) => {
+            column(&test.left) && scalar(&test.right) || column(&test.right) && scalar(&test.left)
+        }
+        _ => false,
+    }
 }
 
 /// The index join operator a statement's join runs on, for EXPLAIN

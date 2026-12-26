@@ -137,6 +137,7 @@ mod projection;
 mod rewrite;
 mod runner;
 mod select;
+mod side_rows;
 mod source;
 mod statement;
 mod subquery;
@@ -183,6 +184,7 @@ pub(super) use rewrite::{names_any, qualifies_outside_aggregates};
 pub(crate) use runner::{Bound, PreparedRunner, SiteRunner};
 use select::{HeldCalls, RowsRead, SourcePrograms};
 pub(crate) use select::{PreparedCalls, PreparedSelect};
+pub(crate) use side_rows::SideRows;
 pub(crate) use source::{read_names, widened, JoinLeaf, NO_COLUMNS};
 use source::{
     source_fits, source_programs, source_values, untyped_schema, widened_rows, BlockInput,
@@ -201,13 +203,13 @@ use subquery::{
     MemberTest, Members, NamedSource, Narrowing, PreparedBlocks, PreparedSubquery, SideReading,
     SideSource, StatementBlock, StatementForm, StatementRun,
 };
-pub(crate) use walk::parameters_as_literals;
 use walk::{
     asks_per_row, bind_aliases, bind_own, compare_as_scan, conjunction, conjuncts, filter_takes,
-    function_range, in_joined, is_comparison, is_leaf, needs_folding, projected_columns,
-    reads_row_column, scans_whole, slot_compared, slot_keys, slot_parameter, slots_read,
-    spelled_columns, true_literal, volatile, written_slot,
+    function_range, in_joined, is_leaf, needs_folding, projected_columns, reads_row_column,
+    scans_whole, slot_compared, slot_keys, slot_parameter, slots_read, spelled_columns,
+    true_literal, volatile, written_slot,
 };
+pub(crate) use walk::{is_comparison, parameters_as_literals};
 pub(super) use walk::{narrowing_filter, rebuild};
 use writes::DmlTables;
 pub(crate) use writes::{

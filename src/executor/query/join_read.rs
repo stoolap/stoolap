@@ -23,6 +23,7 @@ use crate::executor::expression::RowFilter;
 use crate::executor::index_optimizer::IN_CANDIDATE_CAP;
 use crate::executor::join_executor::StatementRun;
 use crate::executor::operators::index_nested_loop::IndexLookupStrategy;
+use crate::executor::prepared_select::SideRows;
 use crate::executor::query_cache::{CompiledExecution, NestedPlan};
 use crate::executor::query_classification::get_classification;
 use crate::executor::result::FilteredResult;
@@ -49,19 +50,19 @@ use super::semantic::CacheReadAhead;
 
 /// An outer side fetched for a join: the result, its qualified columns,
 /// whether the limit and offset were applied, and the layout of a table
-type OuterFetch = (Box<dyn QueryResult>, Vec<String>, bool, Option<LayoutToken>);
+type OuterFetch<'a> = (SideRows<'a>, Vec<String>, bool, Option<LayoutToken>);
 
 /// How a join reads one of its sides: its conditions as the WHERE gives
 /// them, and the statement's run with the side's number when the blocks
 /// hold those conditions
 #[derive(Clone, Copy)]
-pub(super) struct SideRead<'a> {
-    pub(super) filter: Option<&'a Expression>,
+pub(super) struct SideRead<'p, 'a> {
+    pub(super) filter: Option<&'p Expression>,
     pub(super) run: Option<(StatementRun<'a>, usize)>,
     /// The join's plan of the side, when the side runs as a statement
-    pub(super) plan: Option<&'a NestedPlan>,
+    pub(super) plan: Option<&'p NestedPlan>,
     /// The join's plan of the side run as a statement without `filter`
-    pub(super) bare: Option<&'a NestedPlan>,
+    pub(super) bare: Option<&'p NestedPlan>,
     /// A side that is a join keeps both columns of a pair it merges
     pub(super) apart: bool,
     pub(super) zero_tvf_rows: bool,
@@ -78,8 +79,8 @@ pub(in crate::executor) const SMALL_OUTER_ROWS: usize = 1024;
 pub(in crate::executor) const HOT_INNER_ROWS_PER_KEY: usize = 64;
 
 /// A small outer side the join ran and handed on to the standard join
-pub(super) struct PreparedSide {
-    pub(super) rows: PreparedRows,
+pub(super) struct PreparedSide<'a> {
+    pub(super) rows: PreparedRows<'a>,
     pub(super) columns: Vec<String>,
     /// The side is the join's right side
     pub(super) is_right: bool,
@@ -87,33 +88,31 @@ pub(super) struct PreparedSide {
 
 /// A prepared side's rows: unread, read in part with the rest still in
 /// its result, or held for more than one reader
-pub(super) enum PreparedRows {
-    Unread(Box<dyn QueryResult>),
-    Partial(Vec<Row>, Box<dyn QueryResult>),
+pub(super) enum PreparedRows<'a> {
+    Unread(SideRows<'a>),
+    Partial(Vec<Row>, SideRows<'a>),
     Shared(CompactArc<Vec<Row>>),
 }
 
-impl PreparedRows {
+impl<'a> PreparedRows<'a> {
     /// The rows of `result` held when there are at most `SMALL_OUTER_ROWS`,
     /// else the result as far as it was read. A result that knows its length
     /// is taken whole or not at all; any other is read one row past the cap
-    pub(super) fn read_small(mut result: Box<dyn QueryResult>) -> Result<Self> {
-        match result.exact_len() {
-            Some(len) if len > SMALL_OUTER_ROWS => return Ok(PreparedRows::Unread(result)),
-            Some(_) => {
-                if let Some(rows) = result.try_into_arc_rows() {
-                    return Ok(PreparedRows::Shared(rows));
-                }
-                return Ok(PreparedRows::Unread(result));
+    pub(super) fn read_small(mut result: SideRows<'a>) -> Result<Self> {
+        if let SideRows::Plain(plain) = &mut result
+            && let Some(len) = plain.exact_len()
+        {
+            if len <= SMALL_OUTER_ROWS
+                && let Some(rows) = plain.try_into_arc_rows()
+            {
+                return Ok(PreparedRows::Shared(rows));
             }
-            None => {}
+            return Ok(PreparedRows::Unread(result));
         }
         let mut head = Vec::new();
-        while head.len() <= SMALL_OUTER_ROWS && result.next() {
-            head.push(result.take_row());
-        }
-        if let Some(error) = result.last_error() {
-            return Err(error);
+        while head.len() <= SMALL_OUTER_ROWS {
+            let Some(row) = result.next_row()? else { break };
+            head.push(row);
         }
         if head.len() <= SMALL_OUTER_ROWS {
             Ok(PreparedRows::Shared(CompactArc::new(head)))
@@ -124,18 +123,38 @@ impl PreparedRows {
 
     pub(super) fn into_rows(self, deadline: Deadline) -> Result<CompactArc<Vec<Row>>> {
         match self {
-            PreparedRows::Unread(result) => Executor::materialize_result_arc(result, deadline),
+            PreparedRows::Unread(result) => result.into_arc(deadline, None),
             PreparedRows::Partial(mut rows, mut rest) => {
-                while rest.next() {
+                while let Some(row) = rest.next_row()? {
                     deadline.charge(DeadlineSite::Result, 1)?;
-                    rows.push(rest.take_row());
-                }
-                if let Some(error) = rest.last_error() {
-                    return Err(error);
+                    rows.push(row);
                 }
                 Ok(CompactArc::new(rows))
             }
             PreparedRows::Shared(rows) => Ok(rows),
+        }
+    }
+}
+
+impl SideRows<'_> {
+    pub(super) fn into_arc(
+        self,
+        deadline: Deadline,
+        cap: Option<usize>,
+    ) -> Result<CompactArc<Vec<Row>>> {
+        match self {
+            Self::Plain(result) => match cap {
+                Some(cap) => Executor::first_rows(result, cap),
+                None => Executor::materialize_result_arc(result, deadline),
+            },
+            Self::Filtered(mut source) => {
+                let mut rows = Vec::new();
+                while cap.is_none_or(|cap| rows.len() < cap) {
+                    let Some(row) = source.next_row()? else { break };
+                    rows.push(row);
+                }
+                Ok(CompactArc::new(rows))
+            }
         }
     }
 }
@@ -302,14 +321,14 @@ impl Executor {
     /// The `window` of a GROUP BY + LIMIT join's left side `expr`. Unless
     /// read `consistent`, its boundary row is read again first, and a commit
     /// that moved it gives None
-    pub(super) fn left_chunk(
+    pub(super) fn left_chunk<'a>(
         &self,
         expr: &Expression,
         ctx: &ExecutionContext,
-        side: SideRead<'_>,
+        side: SideRead<'_, 'a>,
         window: &LeftWindow,
         consistent: bool,
-    ) -> Result<Option<OuterFetch>> {
+    ) -> Result<Option<OuterFetch<'a>>> {
         if consistent || window.offset == 0 {
             let read = Some(window.cap);
             return self
@@ -322,7 +341,9 @@ impl Executor {
         let read = Some(window.cap.saturating_add(1));
         let (mut more, columns, bounded, token) =
             self.read_join_side(expr, ctx, side, None, read, window.offset - 1)?;
-        let unmoved = more.next() && more.row().as_slice() == boundary.as_slice();
+        let unmoved = more
+            .next_row()?
+            .is_some_and(|row| row.as_slice() == boundary.as_slice());
         Ok(unmoved.then_some((more, columns, bounded, token)))
     }
 
@@ -334,15 +355,15 @@ impl Executor {
     /// A join side's rows with the `extra` conditions the join adds: read
     /// through the statement's blocks when they hold the side's conditions,
     /// else with its filter, from the `offset`-th up to `limit` rows
-    pub(super) fn read_join_side(
+    pub(super) fn read_join_side<'a>(
         &self,
         expr: &Expression,
         ctx: &ExecutionContext,
-        side: SideRead<'_>,
+        side: SideRead<'_, 'a>,
         extra: Option<&Expression>,
         limit: Option<usize>,
         offset: usize,
-    ) -> Result<OuterFetch> {
+    ) -> Result<OuterFetch<'a>> {
         let zero = side.zero_tvf_rows && matches!(expr, Expression::FunctionTableSource(_));
         // A side the blocks read as rows is read by the one read below, as the
         // general path reads it, with its conditions without a block; the
@@ -384,11 +405,11 @@ impl Executor {
                     })
                     .collect();
                 let Some(extra) = extra else {
-                    return Ok((result, columns, bounded, None));
+                    return Ok((SideRows::Plain(result), columns, bounded, None));
                 };
                 let filter = Self::side_filter(extra, &columns, ctx)?;
                 let result = Box::new(FilteredResult::from_filter(result, filter));
-                return Ok((result, columns, false, None));
+                return Ok((SideRows::Plain(result), columns, false, None));
             }
         }
         if zero && let Expression::FunctionTableSource(function) = expr {
@@ -426,7 +447,7 @@ impl Executor {
             let result = if let Some((run, index)) = rows {
                 self.join_source_side_rows(run.blocks, run.run, index, (expr, result), ctx)?
             } else {
-                result
+                SideRows::Plain(result)
             };
             return Ok((result, columns, true, None));
         }
@@ -521,17 +542,18 @@ impl Executor {
                 self.join_source_side_rows(run.blocks, run.run, index, (expr, result), ctx)?;
             return Ok((result, columns, bounded, None));
         }
-        Ok(fetched)
+        let (result, columns, bounded, token) = fetched;
+        Ok((SideRows::Plain(result), columns, bounded, token))
     }
 
     /// Read a pruned side for its columns, not a nested join's rows or a TVF's arguments.
-    pub(super) fn read_pruned_join_side(
+    pub(super) fn read_pruned_join_side<'a>(
         &self,
         expr: &Expression,
         ctx: &ExecutionContext,
-        side: SideRead<'_>,
+        side: SideRead<'_, 'a>,
         none: &Expression,
-    ) -> Result<Box<dyn QueryResult>> {
+    ) -> Result<SideRows<'a>> {
         if let Expression::JoinSource(join) = expr {
             let mode = JoinReadMode {
                 apart: side.apart,
@@ -541,7 +563,7 @@ impl Executor {
             let plan = side.bare.map(NestedPlan::slot);
             return self
                 .joined_side_rows(join, ctx, None, plan, mode)
-                .map(|(rows, _)| rows);
+                .map(|(rows, _)| SideRows::Plain(rows));
         }
         let function = matches!(expr, Expression::FunctionTableSource(_));
         if function && Self::side_with_subquery(expr).is_some() {
