@@ -220,14 +220,16 @@ jobs:
           exit 0
         fi
         git diff "$base" HEAD -- 'src/**/*.rs' > "$RUNNER_TEMP/day.diff"
+        # A filter with a slash must match the whole path: a bare directory
+        # matches no file
         files=(
-          -f src/executor/expression/
-          -f src/executor/aggregation.rs
+          -f 'src/executor/expression/**/*.rs'
+          -f 'src/executor/aggregation/**/*.rs'
           -f src/executor/subquery.rs
-          -f src/expr/
-          -f src/functions/scalar/
+          -f 'src/expr/**/*.rs'
+          -f 'src/functions/scalar/**/*.rs'
           -f src/storage/mvcc/transaction.rs
-          -f src/storage/mvcc/registry.rs
+          -f 'src/storage/mvcc/registry/**/*.rs'
         )
         count=$(cargo mutants --list --in-diff "$RUNNER_TEMP/day.diff" "${files[@]}" | wc -l)
         echo "Mutants in the last day's changes: $count" | tee -a "$GITHUB_STEP_SUMMARY"
