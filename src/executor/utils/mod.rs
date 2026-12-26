@@ -57,7 +57,9 @@ pub use syntax::{
     flatten_and_predicates, function_call_to_string, get_table_alias_from_expr, item_name,
     named_as_written, strip_table_qualifier,
 };
-pub(crate) use syntax::{expr_names_rowid, names_rowid, qualified_reference, rowids_respelled};
+pub(crate) use syntax::{
+    expr_names, expr_names_rowid, names_rowid, qualified_reference, rowids_respelled,
+};
 #[cfg(test)]
 pub use values::compare_values;
 pub(crate) use values::default_read;

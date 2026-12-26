@@ -42,7 +42,9 @@ use crate::planner::join::IndexProbe;
 use crate::planner::QueryClassification;
 use crate::storage::traits::result::ExecutorResult;
 
-use super::join::{next_left_chunk, same_outer_source, JoinedRows, JoinedWhere, LeftWindow};
+use super::join::{
+    next_left_chunk, same_outer_source, JoinedRows, JoinedWhere, LeftWindow, MergedValues,
+};
 use super::join_columns::merged_names;
 use super::join_plan::{CteNames, SemijoinReduction};
 use super::join_read::SideRead;
@@ -196,9 +198,21 @@ impl Executor {
         let in_family = self.in_grouped_family(plan, stmt, classification);
         let apart = blocks.filter(|_| in_family);
         let mut merge = Some(merge);
-        // Apart, a bare name reads each pair's left column, as the blocks do
         let (columns, rows) = match apart {
-            Some(blocks) => (merged_names(columns, blocks.merges()), rows),
+            Some(blocks) => {
+                let copies = blocks.merged_copies(stmt, classification);
+                let mut rows = rows;
+                if !copies.is_empty() {
+                    let merged = MergedValues {
+                        coalesced: &[],
+                        appended: &copies,
+                    };
+                    for (_, row) in rows.iter_mut() {
+                        merged.push_onto(row);
+                    }
+                }
+                (Self::apart_names(columns, blocks, &copies), rows)
+            }
             None => match merge.take() {
                 Some(merge) => merge(columns, rows),
                 None => (columns, rows),
@@ -221,6 +235,19 @@ impl Executor {
         self.grouped_select(stmt, ctx, classification, rows, &columns, None, held)
     }
 
+    /// The names of joined rows of `columns`, each pair `blocks` merges
+    /// apart, that hold `copies` after them: a merged column's bare name is
+    /// its copy's, else the column's it reads, as the blocks bind it
+    fn apart_names(mut columns: Vec<String>, blocks: &JoinBlocks, copies: &[usize]) -> Vec<String> {
+        if copies.is_empty() {
+            return merged_names(columns, blocks.merges());
+        }
+        for &at in copies {
+            columns.push(columns[at].clone());
+        }
+        merged_names(columns, &blocks.merges_with(copies))
+    }
+
     /// How a joined `stmt` of the grouped family reads the joined rows of
     /// `columns`: in parts through its grouped blocks, over the names the
     /// gathered family reads, each pair its `blocks` merge apart; gathered
@@ -240,7 +267,10 @@ impl Executor {
             return Ok(FamilyParts::Gathered);
         }
         let names = blocks.filter(|held| !held.merges().is_empty()).map(|held| {
-            let name = || merged_names(columns.to_vec(), held.merges());
+            let name = || {
+                let copies = held.merged_copies(stmt, classification);
+                Self::apart_names(columns.to_vec(), held, &copies)
+            };
             match plan {
                 Some(plan) => plan.apart_names(columns, name),
                 None => Arc::new(name()),

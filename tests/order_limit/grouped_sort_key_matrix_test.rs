@@ -85,15 +85,6 @@ fn holds_count(e: &E) -> bool {
     }
 }
 
-fn holds_block(e: &E) -> bool {
-    match e {
-        Block(_) | Inner(_) => true,
-        Neg(inner) | Case(inner) => holds_block(inner),
-        Op(left, _, right) => holds_block(left) || holds_block(right),
-        _ => false,
-    }
-}
-
 fn bare_names(e: &E, names: &mut Vec<&'static str>) {
     match e {
         Bare(name) | Inner(name) => names.push(name),
@@ -550,27 +541,6 @@ fn judge(
     }
 }
 
-/// A known gap the matrix leaves out: over a NATURAL JOIN, a statement whose
-/// key holds a subquery answers an ungrouped `k` from `m.k`, where the rule
-/// reports `Column 'k' not found`
-fn natural_join_block_key(grouped: &Grouped<'_>, keys: &[E]) -> bool {
-    grouped.source.from.contains("NATURAL")
-        && keys.iter().any(holds_block)
-        && grouped.expected(keys, false, false).is_err()
-}
-
-/// The same gap under a ROLLUP that lists both columns: a key `k` beside one
-/// that holds a subquery sorts by `m.k`, which other rows roll up
-fn natural_join_rollup_block_key(grouped: &Grouped<'_>, keys: &[E], pipeline: Pipeline) -> bool {
-    grouped.source.from.contains("NATURAL")
-        && pipeline == Rollup
-        && keys.iter().any(holds_block)
-        && keys.contains(&Bare("k"))
-        && grouped.item_named("k").is_none()
-        && grouped.groups.contains(&Bare("k"))
-        && grouped.groups.contains(&Of("k"))
-}
-
 /// A known gap the matrix leaves out: with a window function, a sort key that
 /// computes over a GROUP BY expression holding a qualified column does not
 /// find the column
@@ -712,9 +682,6 @@ fn check(name: &str, source: Source) {
                     if !key.iter().all(known) || key.iter().any(past) {
                         continue;
                     }
-                    if natural_join_block_key(&grouped, key) {
-                        continue;
-                    }
                     for pipeline in PIPELINES {
                         // One column twice in a ROLLUP: no rule says which one a name reads
                         let twice = (grouped.groups.iter().enumerate()).any(|(at, e)| {
@@ -725,9 +692,7 @@ fn check(name: &str, source: Source) {
                         {
                             continue;
                         }
-                        if window_key_over_qualified_group(&grouped, key, pipeline)
-                            || natural_join_rollup_block_key(&grouped, key, pipeline)
-                        {
+                        if window_key_over_qualified_group(&grouped, key, pipeline) {
                             continue;
                         }
                         ran += 1;
@@ -799,28 +764,17 @@ fn over_a_natural_join() {
 }
 
 /// What the known gaps give today, so that a change to one is seen. The
-/// matrix leaves the first, the fourth and the last out by name
+/// matrix leaves the first out by name
 #[test]
 fn the_known_gaps_give_what_they_gave() {
     let db = Database::open("memory://grouped_sort_key_gaps").unwrap();
     for sql in [
         "CREATE TABLE s (id INTEGER PRIMARY KEY, k INTEGER)",
         "INSERT INTO s VALUES (1, 3), (2, 2), (3, 2), (4, 1), (5, 1), (6, 1)",
-        "CREATE TABLE m (id INTEGER PRIMARY KEY, k INTEGER)",
-        "INSERT INTO m VALUES (1, 1), (2, 2)",
-        "CREATE TABLE q (qid INTEGER PRIMARY KEY, k INTEGER)",
-        "INSERT INTO q VALUES (1, 1), (2, 2)",
     ] {
         db.execute(sql, ()).unwrap();
     }
     let by_count = vec![[Some(1); 2], [Some(2); 2], [Some(3); 2]];
-    let by_mk = [
-        [Some(1), Some(1)],
-        [Some(2), Some(1)],
-        [None, Some(1)],
-        [None, Some(1)],
-        [None, Some(2)],
-    ];
     for (sql, want) in [
         // The rule reads the group's value
         (
@@ -838,22 +792,6 @@ fn the_known_gaps_give_what_they_gave() {
             "SELECT COUNT(*) AS k, ROW_NUMBER() OVER (ORDER BY s.k) AS n FROM s \
              GROUP BY s.k + 0 ORDER BY n",
             Ok(by_count),
-        ),
-        // The rule finds no `k` in the group, as without the subquery
-        (
-            "SELECT m.k AS g, COUNT(*) AS c FROM m NATURAL JOIN q GROUP BY m.k \
-             ORDER BY k + (SELECT 0)",
-            Ok(vec![[Some(1), Some(1)], [Some(2), Some(1)]]),
-        ),
-        (
-            "SELECT m.k AS g, COUNT(*) AS c FROM m NATURAL JOIN q GROUP BY m.k ORDER BY k + 0",
-            Err("Column 'k' not found"),
-        ),
-        // The rule sorts by the merged `k`, which puts a NULL after the 1
-        (
-            "SELECT m.k AS g, COUNT(*) AS c FROM m NATURAL JOIN q GROUP BY ROLLUP(k, m.k) \
-             ORDER BY k, c + (SELECT 0)",
-            Ok(by_mk.to_vec()),
         ),
     ] {
         match (run(&db, sql, vec![]), want) {
