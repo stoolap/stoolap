@@ -33,7 +33,7 @@ use crate::common::StringMap;
 use crate::storage::traits::transaction::{StatementTable, TableUse};
 
 use crate::core::{Operator, Result, Value};
-use crate::executor::pushdown::{coerce_constant, scan_compares};
+use crate::expr::constant::{coerce_constant, scan_compares};
 use crate::parser::ast::Expression;
 use crate::storage::mvcc::engine::MVCCEngine;
 use crate::storage::mvcc::version_store::VersionStore;
@@ -842,7 +842,7 @@ impl QueryPlanner {
     fn unique_key_equality(&self, table_name: &str, a: &Expression, b: &Expression) -> bool {
         let reads_none = |expr: &Expression| {
             let mut refs = 0;
-            crate::executor::utils::visit_column_refs(expr, &mut |_| refs += 1) && refs == 0
+            crate::parser::reads::visit_column_refs(expr, &mut |_| refs += 1) && refs == 0
         };
         let column = match (self.extract_column_name(a), self.extract_column_name(b)) {
             (Some(column), None) if reads_none(b) => column,
@@ -1027,7 +1027,7 @@ impl QueryPlanner {
             Expression::IntegerLiteral(lit) => Some(Value::Integer(lit.value)),
             Expression::FloatLiteral(lit) => Some(Value::Float(lit.value)),
             Expression::StringLiteral(lit) => {
-                Some(crate::executor::utils::string_literal_value(lit))
+                Some(crate::expr::constant::string_literal_value(lit))
             }
             Expression::BooleanLiteral(lit) => Some(Value::Boolean(lit.value)),
             Expression::NullLiteral(_) => None, // NULL doesn't have a comparable value

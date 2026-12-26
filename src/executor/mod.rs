@@ -51,7 +51,7 @@ pub mod join_executor;
 pub mod operator;
 pub mod operators;
 pub mod parallel;
-pub mod planner;
+pub use crate::planner::estimates as planner;
 pub mod query_cache;
 pub mod result;
 pub mod semantic_cache;
