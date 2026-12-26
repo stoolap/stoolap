@@ -26,6 +26,7 @@ use std::rc::Rc;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+use stoolap::executor::DeadlineSite;
 use stoolap::test_failpoints as fp;
 use stoolap::{Database, Error, IsolationLevel, Rows};
 
@@ -386,7 +387,8 @@ fn held(db: &Database) -> (usize, usize, usize, bool) {
 
 #[test]
 fn an_open_result_moves_between_threads_and_ends_with_nothing_held() {
-    const TIMEOUT: u64 = 500;
+    // An hour: only the hook passes it
+    const TIMEOUT: u64 = 3_600_000;
     for sealed in [false, true] {
         for (sql, streamed) in PATHS {
             let case = format!("sealed {sealed}: {sql}");
@@ -436,15 +438,22 @@ fn an_open_result_moves_between_threads_and_ends_with_nothing_held() {
 
             // Past its deadline: rows read in the call still come
             let mut rows = start(sql);
-            std::thread::sleep(Duration::from_millis(TIMEOUT + 50));
+            let (read, mut rows) = without_waiting(&case, move || {
+                // The hook is this thread's alone and ends with it
+                fp::pass_deadline_after_here(DeadlineSite::Result, 0);
+                let read: Vec<_> = std::iter::from_fn(|| next(&mut rows)).take(2).collect();
+                (read, rows)
+            });
             if streamed {
-                let error = next(&mut rows).unwrap().unwrap_err();
-                assert!(matches!(error, Error::QueryCancelled), "{case}: {error:?}");
+                assert!(
+                    matches!(read[..], [Err(Error::QueryCancelled)]),
+                    "{case}: {read:?}"
+                );
                 assert_eq!(held(&db), idle, "{case}: cancelled, not dropped");
-                assert!(next(&mut rows).is_none(), "{case}");
             } else {
-                assert_rest(rows, &[2800, 2900], false, false, &case);
+                assert!(matches!(read[..], [Ok(2800), Ok(2900)]), "{case}: {read:?}");
             }
+            assert!(next(&mut rows).is_none(), "{case}");
         }
     }
 }
