@@ -426,7 +426,7 @@ fn a_read_of_a_higher_layer_is_seen_in_each_spelling() {
 
 #[test]
 fn a_super_chain_that_reaches_the_root_is_read_as_crate() {
-    // As src/parser/ast.rs spells them, two modules down
+    // As src/parser/ast/mod.rs spells them, two modules down
     let read = |text: &str| root_paths(text, 2);
     assert_eq!(read("use super::super::Database;"), ["Database"]);
     assert_eq!(read("use super::super::*;"), ["*"]);
