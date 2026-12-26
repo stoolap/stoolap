@@ -126,8 +126,20 @@ fn table(db: &Database) -> Vec<Vec<Value>> {
     rows(db.query("SELECT id, v, s, g FROM t ORDER BY id", ())).unwrap()
 }
 
-/// `t` and `u` in their first state, sealed when `sealed`
+/// `t` and `u` in their first state, sealed when `sealed`. No statement
+/// writes `u`, and one that wrote changed `t`: without a change both are
+/// still as the last reset left them
 fn reset(db: &Database, sealed: bool) {
+    let first = [
+        (1, 10, "a", 1),
+        (2, 20, "b", 1),
+        (3, 30, "c", 2),
+        (4, 40, "d", 2),
+    ]
+    .map(|(id, v, s, g)| vec![id.into(), v.into(), Value::text(s), g.into()]);
+    if table(db) == first {
+        return;
+    }
     db.execute("DELETE FROM t", ()).unwrap();
     db.execute("DELETE FROM u", ()).unwrap();
     db.execute(
@@ -334,6 +346,9 @@ fn every_shape_answers_alike_on_every_path_over_hot_rows() {
 #[test]
 fn every_shape_answers_alike_on_every_path_over_sealed_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let dsn = format!("file://{}", dir.path().join("db").display());
+    let dsn = format!(
+        "file://{}?sync_mode=none&checkpoint_on_close=off",
+        dir.path().join("db").display()
+    );
     matrix(&open(&dsn), true);
 }

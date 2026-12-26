@@ -30,7 +30,11 @@ enum Rows {
 
 /// t(id, u UNIQUE, w) and s(id, a, b, UNIQUE (a, b)), laid out as `rows` says
 fn database(rows: Rows, dir: &tempfile::TempDir) -> Database {
-    let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
+    let db = Database::open(&format!(
+        "file://{}?sync_mode=none&checkpoint_on_close=off",
+        dir.path().display()
+    ))
+    .unwrap();
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, w INTEGER)",
         "CREATE TABLE s (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, UNIQUE (a, b))",

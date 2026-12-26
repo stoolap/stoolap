@@ -220,14 +220,17 @@ fn a_key_named_after_a_using_merge_narrows_by_the_value_the_join_reads() {
     ];
     let mut wrong = Vec::new();
     for seal in [true, false] {
-        for (rows, sides, on, want) in cases {
+        // The cases only read, so those over the same rows share a database
+        for shared in [&full[..], &right, &cross] {
             let dir = tempfile::tempdir().unwrap();
-            let db = using_tables(&dir, seal, rows);
-            let sql = format!("SELECT COUNT(*) FROM {sides} ON {on}");
-            let row = db.query(&sql, ()).unwrap().next().unwrap().unwrap();
-            let got: i64 = row.get(0).unwrap();
-            if got != want {
-                wrong.push(format!("seal={seal}: {sql}: {got}, want {want}"));
+            let db = using_tables(&dir, seal, shared);
+            for (_, sides, on, want) in cases.iter().filter(|(rows, ..)| *rows == shared) {
+                let sql = format!("SELECT COUNT(*) FROM {sides} ON {on}");
+                let row = db.query(&sql, ()).unwrap().next().unwrap().unwrap();
+                let got: i64 = row.get(0).unwrap();
+                if got != *want {
+                    wrong.push(format!("seal={seal}: {sql}: {got}, want {want}"));
+                }
             }
         }
     }

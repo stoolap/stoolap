@@ -46,7 +46,7 @@ const STATES: [State; 5] = [
 
 fn open(dir: &std::path::Path, state: &State) -> (Database, Model) {
     let db = Database::open(&format!(
-        "file://{}?checkpoint_interval=0&sync_mode=none",
+        "file://{}?checkpoint_interval=0&sync_mode=none&checkpoint_on_close=off",
         dir.display()
     ))
     .unwrap();
