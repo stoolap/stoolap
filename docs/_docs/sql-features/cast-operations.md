@@ -248,7 +248,7 @@ SELECT COALESCE(CAST(NULL AS INTEGER), 0);  -- 0
 Stoolap implements CAST operations in various components:
 
 - The parser (`src/parser/`) recognizes CAST expressions
-- The scalar function implementation (`src/functions/scalar/cast.rs`) handles the CAST logic
-- Type-specific cast expressions (`src/storage/expression/cast_expression.rs`) optimize CAST operations in storage layer
+- The scalar function implementation (`src/functions/scalar/conversion.rs`) handles the CAST logic
+- Type-specific cast expressions (`src/storage/expression/cast.rs`) optimize CAST operations in storage layer
 
 Parallel execution is applied where possible to improve CAST performance for large result sets.
