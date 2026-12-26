@@ -98,18 +98,22 @@ enum Mode {
 
 const MODES: [Mode; 4] = [Mode::Autocommit, Mode::Session, Mode::Handle, Mode::Wrote];
 
-/// The ids a statement gives, or a part of its error, and the calls of
-/// `SET_COUNT()`
-type Answer = (std::result::Result<&'static [i64], &'static str>, i64);
+/// The ids a statement gives, or a part of its error with the calls of
+/// `NEXT_COUNT()` when it was raised, one for each row the WHERE had asked;
+/// and the calls of `SET_COUNT()`
+type Answer = (
+    std::result::Result<&'static [i64], (&'static str, i64)>,
+    i64,
+);
 
 /// As [`Answer`], of a run
-type Got = (std::result::Result<Vec<i64>, String>, i64);
+type Got = (std::result::Result<Vec<i64>, (String, i64)>, i64);
 
 fn is(got: &Got, want: &Answer) -> bool {
     got.1 == want.1
         && match (&got.0, want.0) {
             (Ok(got), Ok(want)) => got == want,
-            (Err(got), Err(want)) => got.contains(want),
+            (Err((got, asked)), Err((want, rows))) => got.contains(want) && *asked == rows,
             _ => false,
         }
 }
@@ -156,7 +160,9 @@ fn run(db: &Database, mode: Mode, sql: &str, params: &[i64]) -> Got {
             rows
         }
     };
-    (rows, SET_CALLS.load(Ordering::Relaxed))
+    let set_calls = SET_CALLS.load(Ordering::Relaxed);
+    let asked = CALLS.load(Ordering::Relaxed) - set_calls;
+    (rows.map_err(|error| (error, asked)), set_calls)
 }
 
 /// A database in memory and one sealed in a file, `SET_COUNT()` registered
@@ -310,7 +316,13 @@ const SHAPES: &[Shape] = &[
         "error needed",
         "t.id <= 2 OR t.id IN (SELECT SET_COUNT() + CAST(note AS INTEGER) FROM bad)",
         &[],
-        (Err(BAD_CAST), 1),
+        (Err((BAD_CAST, 0)), 1),
+    ),
+    (
+        "error, third row",
+        "NEXT_COUNT() <= 2 OR t.id IN (SELECT SET_COUNT() + CAST(note AS INTEGER) FROM bad)",
+        &[],
+        (Err((BAD_CAST, 3)), 1),
     ),
 ];
 
@@ -361,14 +373,16 @@ const AHEAD: &[(&[&str], &[&str], Answer)] = &[
         (Ok(&[1]), 1),
     ),
     (&["nested, later row"], SCANS, (Ok(&[]), 1)),
+    // The read ahead took the counter's 1, so the second row needs the set
+    (&["error, third row"], SCANS, (Err((BAD_CAST, 2)), 1)),
     (&["or plain", "error unneeded"], SIDES, (Ok(&[1, 2, 3]), 1)),
     (&["and computed"], SIDES, (Ok(&[3]), 1)),
-    (&["distinct limit"], SIDES, (Err(BAD_CAST), 1)),
+    (&["distinct limit"], SIDES, (Err((BAD_CAST, 0)), 1)),
     // The set is not read, but the source's rows are, all before the LIMIT
     (
         &["distinct limit"],
         &["view", "derived", "sorted"],
-        (Err(BAD_CAST), 0),
+        (Err((BAD_CAST, 0)), 0),
     ),
 ];
 
