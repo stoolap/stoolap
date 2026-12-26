@@ -817,7 +817,7 @@ Subqueries:
   1: EXISTS over w, per call: a keyed set, or where the index on k makes probing cheaper: its pushed conditions
 ```
 
-A subquery's clauses may read one of its `SELECT` aliases in several places. The subqueries of that item are listed once for all of them, or once for each when they may draw a new value at each read, as with `RANDOM()`, or read a view.
+A subquery's clauses may read one of its `SELECT` aliases in several places. The subqueries of that item are listed once for all of them, or once for each when they may draw a new value at each read, as with `RANDOM()`, or name a source as a view is named, even a CTE of their own.
 
 | Answer | Meaning |
 |--------|---------|

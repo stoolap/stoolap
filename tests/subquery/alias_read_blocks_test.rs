@@ -147,6 +147,16 @@ fn ten_levels_of_two_sort_keys_answer() {
     }
 }
 
+/// An item's own CTE hides the view of its name
+#[test]
+fn an_item_reads_its_own_cte_before_a_view() {
+    let db = setup("alias_read_hidden_view");
+    db.execute("CREATE VIEW z AS SELECT 2 AS n", ()).unwrap();
+    let item = "(WITH z AS (SELECT 1 AS n) SELECT n FROM z)";
+    let sql = format!("SELECT {}", nested(TWO_KEYS, item, 2));
+    assert_eq!(run(&db, &sql, vec![]), Ok(vec![Some(1)]));
+}
+
 /// One row `n` holding what `NEXT_COUNT()` gives
 struct NextCountRows;
 
