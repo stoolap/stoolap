@@ -233,6 +233,57 @@ impl JoinBlocks {
         &self.scope.merged
     }
 
+    /// The columns `stmt`, as `classification` says, reads once more after
+    /// the joined row when it aggregates: the table's column each of the
+    /// join's own merged columns reads. A bare name and the table's are two
+    /// columns to a GROUP BY, so each has a place of its own. None where a
+    /// `*` shows each pair once, in one place
+    pub(crate) fn merged_copies(
+        &self,
+        stmt: &SelectStatement,
+        classification: &QueryClassification,
+    ) -> SmallVec<[usize; 1]> {
+        let star = |item: &Expression| matches!(item, Expression::Star(_));
+        if !classification.has_aggregation || stmt.columns.iter().any(star) {
+            return SmallVec::new();
+        }
+        self.copied_merges()
+            .map(|at| self.scope.merged[at].2)
+            .collect()
+    }
+
+    /// Where in [`Self::merges`] the join's own pairs stand whose merged
+    /// column reads a table's column
+    fn copied_merges(&self) -> impl Iterator<Item = usize> + '_ {
+        let left_width = self.left.len();
+        (self.scope.merged.iter().enumerate())
+            .filter(move |&(_, &(left, right, read))| {
+                (left < left_width) != (right < left_width) && self.scope.table(read).0.is_some()
+            })
+            .map(|(at, _)| at)
+    }
+
+    /// [`Self::merges`] over joined rows that hold `copies` after their own
+    /// columns, each merged column with a copy read there
+    pub(crate) fn merges_with(&self, copies: &[usize]) -> SmallVec<[(usize, usize, usize); 1]> {
+        let mut merges = self.scope.merged.clone();
+        for (copy, at) in (0..copies.len()).zip(self.copied_merges()) {
+            merges[at].2 = self.scope.lower.len() + copy;
+        }
+        merges
+    }
+
+    /// The scope of the joined rows that hold `copies` after their own
+    /// columns, read by position
+    pub(super) fn scope_with(&self, copies: &[usize]) -> ScopeTable {
+        match copies.is_empty() {
+            true => self.scope.by_position(),
+            false => (self.scope)
+                .with_copies(copies, self.merges_with(copies))
+                .by_position(),
+        }
+    }
+
     /// The columns of the joined row a `*` the blocks project shows
     pub(crate) fn star_columns(&self) -> Vec<usize> {
         star_columns(&self.scope, self.all.len())

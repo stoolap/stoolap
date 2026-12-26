@@ -2499,12 +2499,16 @@ impl Executor {
         };
         let in_parts = parts_shape && family.in_parts();
         // The family over the blocks reads each pair apart, as gathered
-        let apart_family = matches!(family, FamilyParts::Blocks(..)) && blocks.is_some();
-        let appended: Vec<usize> = match in_parts && !apart_family {
-            true => (appended_merges(&all_columns, &join_col_renames))
+        let family_blocks = blocks
+            .as_deref()
+            .filter(|_| matches!(family, FamilyParts::Blocks(..)));
+        let apart_family = family_blocks.is_some();
+        let appended: smallvec::SmallVec<[usize; 1]> = match (in_parts, family_blocks) {
+            (true, Some(held)) => held.merged_copies(stmt, classification),
+            (true, None) => (appended_merges(&all_columns, &join_col_renames))
                 .map(|(_, read, _)| *read)
                 .collect(),
-            false => Vec::new(),
+            (false, _) => smallvec::SmallVec::new(),
         };
 
         // Execute join using JoinExecutor (takes ownership of rows), each row

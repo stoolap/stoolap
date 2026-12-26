@@ -977,8 +977,9 @@ impl Executor {
         blocks: Option<&JoinBlocks>,
         ctx: &ExecutionContext,
     ) -> Result<Option<PreparedGrouped>> {
+        let classification = get_classification(stmt);
         let scope = match blocks {
-            Some(blocks) => Some(blocks.scope.by_position()),
+            Some(blocks) => Some(blocks.scope_with(&blocks.merged_copies(stmt, &classification))),
             None => ScopeTable::of_join_columns(columns, leaves, sides),
         };
         let Some(scope) = scope else {
@@ -986,7 +987,6 @@ impl Executor {
         };
         // The windows lay out the rows by the stars written out, as a
         // statement that does not group shows them
-        let classification = get_classification(stmt);
         let stars = match blocks {
             Some(blocks) if !classification.has_aggregation && !classification.has_group_by => {
                 blocks.written_stars(stmt, columns)?

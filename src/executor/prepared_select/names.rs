@@ -213,6 +213,32 @@ impl ScopeTable {
         self.bare = self.lower.len();
     }
 
+    /// This scope with each of its columns `copies` once more after its own,
+    /// under no table, where `merged` has the merged columns read them
+    pub(super) fn with_copies(
+        &self,
+        copies: &[usize],
+        merged: SmallVec<[(usize, usize, usize); 1]>,
+    ) -> Self {
+        let copied = |names: &[String]| {
+            let past = copies.iter().map(|&at| names[at].clone());
+            CompactArc::new(names.iter().cloned().chain(past).collect::<Vec<_>>())
+        };
+        let mut tables = self.tables.clone();
+        tables.push((None, self.lower.len()));
+        Self {
+            tables,
+            columns: copied(&self.columns),
+            lower: copied(&self.lower),
+            types: (self.types.iter().copied())
+                .chain(copies.iter().map(|&at| self.types[at]))
+                .collect(),
+            bare: self.lower.len() + copies.len(),
+            merged,
+            rowids: self.rowids.clone(),
+        }
+    }
+
     /// The scope of the FROM entry `side`, its tables `leaves` in turn and
     /// each join among them merging columns as [`Self::joined`] does
     fn of_side(
