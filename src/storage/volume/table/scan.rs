@@ -1098,4 +1098,216 @@ impl SegmentedTable {
         }
         Ok(Some(rows))
     }
+
+    pub(super) fn collect_access_rows_with_limit_impl(
+        &self,
+        access: ScanAccess<'_>,
+        where_expr: Option<&dyn Expression>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<RowVec> {
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::volume::note_read("seg.collect_rows_with_limit");
+        if let Some(result) = self
+            .unsealed(|hot| hot.collect_access_rows_with_limit(access, where_expr, limit, offset))
+        {
+            return result;
+        }
+
+        let target = limit + offset;
+        let fallible = where_expr.is_some_and(|expr| expr.can_fail());
+
+        // The cold view is taken before the hot rows are read, so a seal
+        // landing between them would leave its rows in neither
+        self.settled_across_seals(|| {
+            // The volumes are read before the hot rows, so without a view a
+            // commit publishing here in between could show a row in both;
+            // such a read takes the path that reads the hot rows first
+            let quiet = (!self.reads_back_in_time()).then(|| self.hot.publish_epoch_if_quiet());
+            let none = Deadline::NONE;
+            if quiet == Some(None) {
+                return self
+                    .limited_cold_and_hot_unordered(where_expr, limit, offset, access, none);
+            }
+            let cut = self.read_cut();
+            // Lazy: no ensure_columns. Phase 1 uses metadata only; Phase 2
+            // loads cold volumes on demand after pruning.
+            self.segment_mgr
+                .check_schema_generation(self.schema_generation)?;
+            let view = self.born_snapshot(&cut);
+            self.segment_mgr
+                .check_schema_generation(self.schema_generation)?;
+            #[cfg(any(test, feature = "test-failpoints"))]
+            crate::storage::failpoints::volume::cold_volumes_taken();
+            if view.seg_ids.is_empty() {
+                return self
+                    .hot
+                    .collect_access_rows_with_limit(access, where_expr, limit, offset);
+            }
+
+            // Phase 1: Build authority map (row_id → volume index).
+            // Iterates cold row_ids newest-first so newer volumes win dedup.
+            // Collect hot row_ids from actual hot scan results to prevent the
+            // seal race (remove_moved_rows between check and hot scan).
+            let tombstones_arc = &view.ts;
+            let mut hot_skip: KeySet<i64> =
+                KeySet::with_capacity_and_hasher(10_000, Default::default());
+            self.hot.collect_hot_row_ids_into(&mut hot_skip);
+            self.segment_mgr
+                .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+
+            let total_cold_rows: usize =
+                view.volumes().map(|(_, cs)| cs.volume.meta.row_count).sum();
+            let mut authority: KeyMap<i64, usize> = KeyMap::with_capacity_and_hasher(
+                total_cold_rows.min(500_000) * 8 / 7 + 16,
+                Default::default(),
+            );
+            for (nf_idx, seg_id) in view.seg_ids.iter().enumerate() {
+                let Some(cs) = view.segs.get(seg_id) else {
+                    continue;
+                };
+                for (pos, rid) in cs.volume.row_ids()?.iter().enumerate() {
+                    if cs.is_dead(pos)
+                        || hot_skip.contains(&rid)
+                        || self.is_row_tombstoned(tombstones_arc, rid, &cut)
+                    {
+                        continue;
+                    }
+                    authority.entry(rid).or_insert(nf_idx);
+                }
+            }
+
+            // Phase 2: Iterate oldest-first, materialize only authoritative
+            // rows, stop as soon as we have `target` matches.
+            let mut cold_rows = RowVec::with_capacity(target.min(1024));
+
+            let comparisons = where_expr
+                .map(|e| e.collect_comparisons())
+                .unwrap_or_default();
+            let asks = self.reach_asks(&comparisons)?;
+
+            'done: for (nf_idx, seg_id) in view.seg_ids.iter().enumerate().rev() {
+                let Some(cs) = view.segs.get(seg_id) else {
+                    continue;
+                };
+                let vol = &cs.volume;
+                // The rows a read of the filter reads, decided before the
+                // volume's data is touched; the authority map keeps deciding
+                // which copy of a row is read. The executor calls again with a
+                // larger offset, so the walk's positions are sorted first: the
+                // order is the scan's whatever the admission decides per call
+                let Some(reach) = self.volume_reach(cs, &asks)? else {
+                    continue;
+                };
+                let candidates: Option<(Vec<u32>, super::secondary::Reservation)> = match reach
+                    .walk
+                    .as_deref()
+                {
+                    None => None,
+                    Some(plan) => match start_walk(plan)? {
+                        // The positions are admitted beside the reader and
+                        // charged as long as they live; refused, the scan
+                        // reads the same order
+                        Some(mut walk) => match super::secondary::INDEX_PAGES
+                            .try_reserve(plan.candidates() as usize * std::mem::size_of::<u32>())
+                        {
+                            Some(held) => {
+                                let mut positions = Vec::with_capacity(plan.candidates() as usize);
+                                while let Some(i) = walk.next_position().map_err(|error| {
+                                    crate::core::Error::internal(format!(
+                                        "side index read failed: {error}"
+                                    ))
+                                })? {
+                                    positions.push(i as u32);
+                                }
+                                positions.sort_unstable();
+                                Some((positions, held))
+                            }
+                            None => {
+                                super::secondary::READS.count(&super::secondary::READS.refused, 1);
+                                None
+                            }
+                        },
+                        None => None,
+                    },
+                };
+
+                // Load cold volume on demand after pruning.
+                let loaded;
+                let vol: &Arc<FrozenVolume> = if vol.is_cold() {
+                    if candidates.is_some() {
+                        super::secondary::READS.count(&super::secondary::READS.reloads, 1);
+                    }
+                    loaded = match self.load_volume_of_view(&view, *seg_id)? {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    &loaded
+                } else {
+                    vol.mark_accessed();
+                    vol
+                };
+
+                let indexed = candidates.is_some();
+                let Some((start, end)) = Self::reach_range(cs, vol, (&reach, indexed), &asks)?
+                else {
+                    continue;
+                };
+                let unique = reach.positions;
+                let mut reader = super::writer::RowReader::new(Arc::clone(vol));
+                let row_ids = vol.row_ids()?;
+                let mut served = 0u64;
+                let mut at = 0usize;
+                // A built unique index's positions, sorted already, or the
+                // walk's; else every position of the range in turn
+                let mut next_position = move || -> Option<usize> {
+                    let position = match (unique.as_ref(), candidates.as_ref()) {
+                        (Some(positions), _) => positions.get(at).copied(),
+                        (None, Some((positions, _))) => positions.get(at).map(|&p| p as usize),
+                        (None, None) => (start + at < end).then_some(start + at),
+                    };
+                    at += 1;
+                    position
+                };
+
+                while let Some(i) = next_position() {
+                    let rid = row_ids.at(i);
+                    if authority.get(&rid) != Some(&nf_idx) {
+                        continue;
+                    }
+                    let row = reader.row(i, &cs.mapping)?;
+                    if let Some(expr) = where_expr
+                        && !passes(expr, fallible, &row)?
+                    {
+                        continue;
+                    }
+                    if indexed {
+                        served += 1;
+                    }
+                    cold_rows.push((rid, row));
+                    if cold_rows.len() >= target {
+                        super::secondary::READS.count(&super::secondary::READS.rows, served);
+                        break 'done;
+                    }
+                }
+                super::secondary::READS.count(&super::secondary::READS.rows, served);
+            }
+
+            // Phase 3: If cold didn't fill the target, materialize hot rows
+            // for the remainder only.
+            if cold_rows.len() < target {
+                let remaining = target - cold_rows.len();
+                let hot_rows = self
+                    .hot
+                    .collect_access_rows_with_limit(access, where_expr, remaining, 0)?;
+                cold_rows.extend(hot_rows);
+            }
+            if quiet.is_some_and(|quiet| quiet != self.hot.publish_epoch_if_quiet()) {
+                return self
+                    .limited_cold_and_hot_unordered(where_expr, limit, offset, access, none);
+            }
+
+            Ok(cold_rows.into_iter().skip(offset).take(limit).collect())
+        })
+    }
 }
