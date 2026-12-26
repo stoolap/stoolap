@@ -253,7 +253,7 @@ pub struct StreamingJoinRequest<'a> {
     /// Build side column names.
     pub build_columns: &'a [String],
     /// Probe side as streaming operator (NOT materialized).
-    pub probe_source: Box<dyn Operator>,
+    pub probe_source: Box<dyn Operator + 'a>,
     /// Probe side column names.
     pub probe_columns: Vec<String>,
     /// Join condition (if any).
@@ -1021,7 +1021,7 @@ impl JoinExecutor {
                 request.build_columns.len(),
             ));
 
-            let (left_op, right_op): (Box<dyn Operator>, Box<dyn Operator>) =
+            let (left_op, right_op): (Box<dyn Operator + '_>, Box<dyn Operator + '_>) =
                 if request.build_is_left {
                     (build_op, probe_op)
                 } else {

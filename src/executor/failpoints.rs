@@ -1263,8 +1263,7 @@ pub(crate) fn grouped_table_opening() {
     run_hook(&GROUPED_TABLE_HOOK);
 }
 
-/// Join side reads on this thread that streamed their rows through the
-/// WHERE bound to the sets the run read, so far
+/// Join side reads that stream their rows through a prepared WHERE
 pub fn bound_side_reads() -> usize {
     BOUND_SIDE_READS.with(std::cell::Cell::get)
 }

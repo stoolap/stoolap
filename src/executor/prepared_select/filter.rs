@@ -197,9 +197,8 @@ pub(super) enum Take {
     Kept,
     /// The scan itself, its rows as they come
     Stream,
-    /// The scan itself, for a reader that cannot ask the run of a row: the
-    /// sets its WHERE asks are read before it is handed back
-    Ahead,
+    /// The scan itself, for a join side that can ask any block as it reads
+    Join,
     /// The rows read at once, for a sort that reads every one; a scan
     /// that reads only some columns streams instead
     Collected,

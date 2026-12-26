@@ -15,8 +15,8 @@
 //! When a statement reads the set of an `IN`, `ANY` or `ALL` subquery that
 //! reads no enclosing query. The rule: once, when a row first needs it, and
 //! never when none does. [`SHAPES`] holds each answer by the rule, and
-//! [`AHEAD`] the reads that bind the set before their first row instead, with
-//! the answer they give. [`IN_THE_CALL`] holds what a caller that takes only
+//! [`WHOLE_SOURCES`] the reads that ask the WHERE of every row before LIMIT.
+//! [`IN_THE_CALL`] holds what a caller that takes only
 //! the first row has paid for.
 
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -358,22 +358,17 @@ const SIDES: &[&str] = &[
     "left join",
 ];
 
-/// What does not follow the rule today: shapes over reads, and the answer
-/// they give. A change that makes one follow the rule takes it off
-const AHEAD: &[(&[&str], &[&str], Answer)] = &[
-    (&["or plain", "error unneeded"], SIDES, (Ok(&[1, 2, 3]), 1)),
-    (&["and computed"], SIDES, (Ok(&[3]), 1)),
-    (&["distinct limit"], SIDES, (Err((BAD_CAST, 0)), 1)),
-];
-
 /// What reads more rows than the rule needs by design: a source's rows are
 /// all read, and asked the WHERE, before a DISTINCT's LIMIT counts them. The
 /// set itself is not read
-const WHOLE_SOURCES: &[(&[&str], &[&str], Answer)] = &[(
-    &["distinct limit"],
-    &["view", "derived", "sorted"],
-    (Err((BAD_CAST, 0)), 0),
-)];
+const WHOLE_SOURCES: &[(&[&str], &[&str], Answer)] = &[
+    (
+        &["distinct limit"],
+        &["view", "derived", "sorted"],
+        (Err((BAD_CAST, 0)), 0),
+    ),
+    (&["distinct limit"], SIDES, (Err((BAD_CAST, 0)), 0)),
+];
 
 /// Where `sql`, run twice in each mode on each of `dbs`, does not answer `want`
 fn misses(dbs: &[Database; 2], sql: &str, params: &[i64], want: &Answer) -> Vec<String> {
@@ -399,32 +394,33 @@ fn a_set_is_read_when_a_row_first_needs_it() {
     let dir = tempfile::tempdir().unwrap();
     let dbs = databases("set_first_use", &dir);
     let mut missed = Vec::new();
-    let mut ahead = 0;
+    let mut whole = 0;
     for (shape, clause, params, rule) in SHAPES {
         for (read, from) in READS {
             // A function's rows have no such column
             if read == "function" && clause.contains("t.note") {
                 continue;
             }
-            let today = AHEAD
+            let by_design = WHOLE_SOURCES
                 .iter()
-                .chain(WHOLE_SOURCES)
                 .find(|(shapes, reads, _)| shapes.contains(shape) && reads.contains(&read));
-            ahead += today.iter().count();
+            whole += by_design.iter().count();
             let distinct = match shape.starts_with("distinct") {
                 true => "DISTINCT ",
                 false => "",
             };
             let clause = clause.replace("{set}", "(SELECT SET_COUNT() + 1000 FROM u)");
             let sql = format!("SELECT {distinct}t.id FROM {from} WHERE {clause}");
-            let want = today.map_or(rule, |(.., answer)| answer);
+            let want = by_design.map_or(rule, |(.., answer)| answer);
             missed.extend(misses(&dbs, &sql, params, want));
         }
     }
     assert!(missed.is_empty(), "{}", missed.join("\n"));
-    let listed = AHEAD.iter().chain(WHOLE_SOURCES);
-    let listed: usize = listed.map(|(s, r, _)| s.len() * r.len()).sum();
-    assert_eq!(ahead, listed, "a listed shape or read is not in the matrix");
+    let listed: usize = WHOLE_SOURCES
+        .iter()
+        .map(|(s, r, _)| s.len() * r.len())
+        .sum();
+    assert_eq!(whole, listed, "a listed shape or read is not in the matrix");
 }
 
 /// 1,000 rows, and a table whose set has a row that fails
@@ -633,6 +629,29 @@ fn a_distinct_tells_the_rows_of_the_call_and_those_after_it_apart_once() {
                 if got != (Ok(want.to_vec()), asked) {
                     missed.push(format!("{mode:?}: {got:?}, not {want:?}, {asked:?}: {sql}"));
                 }
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+#[test]
+fn a_join_side_reads_scalar_and_exists_blocks_only_when_a_row_needs_them() {
+    let _guard = counter();
+    let dir = tempfile::tempdir().unwrap();
+    let dbs = databases("join_value_first_use", &dir);
+    let mut missed = Vec::new();
+    for (name, from) in READS {
+        if !SIDES.contains(&name) {
+            continue;
+        }
+        for block in [
+            "t.id = (SELECT SET_COUNT() + CAST(note AS INTEGER) FROM bad)",
+            "EXISTS (SELECT 1 FROM bad WHERE SET_COUNT() > 0 AND CAST(note AS INTEGER) = 1)",
+        ] {
+            for (test, answer) in [("t.id <= 3", ALL), ("t.id <= 2", (Err((BAD_CAST, 0)), 1))] {
+                let sql = format!("SELECT t.id FROM {from} WHERE {test} OR {block}");
+                missed.extend(misses(&dbs, &sql, &[], &answer));
             }
         }
     }
@@ -930,6 +949,138 @@ fn the_pool_judges_the_rows_after_the_set_is_read() {
     }
 }
 
+#[test]
+fn a_join_keeps_a_subquery_test_after_its_volatile_guard() {
+    let db = Database::open("memory://join_subquery_volatile_guard").unwrap();
+    for sql in SETUP {
+        db.execute(sql, ()).unwrap();
+    }
+    for (where_clause, at_join) in [
+        ("RANDOM() < 2 AND t.id + 0 IN (SELECT u.id FROM u)", true),
+        ("t.id + 0 IN (SELECT u.id FROM u) AND RANDOM() < 2", false),
+        (
+            "RANDOM() < 2 AND t.id + 0 IN (SELECT u.id FROM u WHERE u.id = t.id)",
+            true,
+        ),
+        ("RANDOM() < 2 AND t.id IN (SELECT u.id FROM u)", false),
+        ("RANDOM() < 2 AND t.id = (SELECT u.id FROM u)", false),
+    ] {
+        let sql = format!("SELECT t.id FROM t JOIN r ON r.k = t.one WHERE {where_clause}");
+        assert_eq!(read(db.query(&sql, ())).unwrap(), [1], "{sql}");
+        let plan: Vec<_> = db
+            .query(&format!("EXPLAIN {sql}"), ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<String>(0).unwrap())
+            .collect();
+        let filter = if at_join { "Join Filter:" } else { "Filter:" };
+        assert!(
+            plan.iter().any(|line| {
+                let line = line.trim_start();
+                line.starts_with(filter)
+                    && line.contains("SELECT u.id FROM u")
+                    && (!at_join || line.contains("(RANDOM() < 2) AND"))
+            }),
+            "{sql}: {plan:?}"
+        );
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_limit_hash_join_does_not_ask_a_probe_condition_past_its_limit() {
+    use stoolap::test_failpoints::{
+        hot_scan_step_rows, join_paths_taken, reset_join_paths, reset_scan_paths, scan_paths_taken,
+    };
+
+    let _guard = counter();
+    REGISTER.call_once(|| global_registry().register_scalar::<SetCount>().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let setup = [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, one INTEGER, note TEXT)",
+        "CREATE TABLE r (k INTEGER PRIMARY KEY, one INTEGER)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+        "CREATE INDEX t_v ON t (v)",
+        "INSERT INTO t SELECT value, value, 1, CASE WHEN value = 401 THEN '1' ELSE 'bad' END \
+         FROM generate_series(1, 3000)",
+        "INSERT INTO r VALUES (1, 1)",
+        "INSERT INTO u VALUES (1)",
+    ];
+    let sql = "SELECT r.k FROM t JOIN r ON r.one = t.one \
+               WHERE t.v BETWEEN 401 AND 600 AND (CAST(t.note AS INTEGER) = 1 OR t.id IN \
+               (SELECT SET_COUNT() + 1000 FROM u)) LIMIT 1";
+    for (db, hot) in both("join_probe_first_use", &setup, &dir)
+        .into_iter()
+        .zip([true, false])
+    {
+        reset_join_paths();
+        reset_scan_paths();
+        let stepped = hot_scan_step_rows();
+        let got = run(&db, Mode::Autocommit, sql, &[]);
+        let paths = join_paths_taken();
+        assert!(paths.contains(&"limit_hash"), "{paths:?}");
+        assert!(is(&got, &(Ok(&[1]), 0)), "{got:?}");
+        if hot {
+            let scans = scan_paths_taken();
+            assert!(scans.contains(&"index_streamed"), "{scans:?}");
+            let read = hot_scan_step_rows() - stepped;
+            assert!((1..=65).contains(&read), "{read} rows: {scans:?}");
+        }
+    }
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_join_probe_reads_its_own_table_in_a_set_while_its_index_scan_is_open() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use stoolap::test_failpoints::{before_join_side_opened, join_paths_taken, scan_paths_taken};
+
+    let _guard = counter();
+    REGISTER.call_once(|| global_registry().register_scalar::<SetCount>().unwrap());
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let db = Database::open("memory://join_probe_set_own_table").unwrap();
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, one INTEGER)",
+            "CREATE TABLE r (k INTEGER PRIMARY KEY, one INTEGER)",
+            "CREATE INDEX t_v ON t (v)",
+            "INSERT INTO t SELECT value, value, 1 FROM generate_series(1, 3000)",
+            "INSERT INTO r VALUES (1, 1)",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        let build_opened = Rc::new(Cell::new(None));
+        let calls_at_open = Rc::clone(&build_opened);
+        before_join_side_opened(move || {
+            before_join_side_opened(move || {
+                calls_at_open.set(Some(SET_CALLS.load(Ordering::Relaxed)))
+            });
+        });
+        let got = run(
+            &db,
+            Mode::Autocommit,
+            "SELECT t.id FROM t JOIN r ON r.one = t.one \
+             WHERE t.v BETWEEN 401 AND 420 AND (t.v < 0 OR t.id + 0 IN \
+               (SELECT id + SET_COUNT() - 1 FROM t WHERE v = 401)) LIMIT 1",
+            &[],
+        );
+        done.send((
+            got,
+            join_paths_taken(),
+            scan_paths_taken(),
+            build_opened.get(),
+        ))
+        .unwrap();
+    });
+    let (got, joins, scans, build_opened) = finished.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(joins.contains(&"limit_hash"), "{joins:?}");
+    assert!(scans.contains(&"index_streamed"), "{scans:?}");
+    assert!(is(&got, &(Ok(&[401]), 1)), "{got:?}");
+    assert_eq!(build_opened, Some(0));
+}
+
 /// The set a SELECT item, an aggregate's or a window's programs test, and the
 /// one a top-level AND tests a column against, is read before the first row,
 /// which finds the counter at 1, so the third row's own count is 4
@@ -960,6 +1111,11 @@ fn these_sets_are_read_before_the_first_row() {
         // A column's test in a top-level AND
         (
             "SELECT t.id FROM t WHERE NEXT_COUNT() > 3 AND t.one IN (SELECT SET_COUNT() FROM u)",
+            &[3],
+        ),
+        (
+            "SELECT t.id FROM t JOIN r ON r.k = t.one WHERE NEXT_COUNT() > 3 \
+             AND t.one IN (SELECT SET_COUNT() FROM u)",
             &[3],
         ),
         (

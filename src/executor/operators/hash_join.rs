@@ -187,8 +187,8 @@ impl JoinType {
 /// rows are returned with NULL padding.
 pub struct HashJoinOperator<'a> {
     // Input operators
-    left: Box<dyn Operator>,
-    right: Box<dyn Operator>,
+    left: Box<dyn Operator + 'a>,
+    right: Box<dyn Operator + 'a>,
 
     // Join configuration
     join_type: JoinType,
@@ -276,8 +276,8 @@ impl<'a> HashJoinOperator<'a> {
     /// * `right_key_indices` - Column indices for right join keys
     /// * `build_side` - Which side to use as build (typically smaller)
     pub fn new(
-        left: Box<dyn Operator>,
-        right: Box<dyn Operator>,
+        left: Box<dyn Operator + 'a>,
+        right: Box<dyn Operator + 'a>,
         join_type: JoinType,
         left_key_indices: Vec<usize>,
         right_key_indices: Vec<usize>,
@@ -343,7 +343,7 @@ impl<'a> HashJoinOperator<'a> {
     /// * `build_key_indices` - Key indices for build side
     /// * `build_is_left` - Whether build side is left (for column ordering)
     pub fn with_prebuilt(
-        probe: Box<dyn Operator>,
+        probe: Box<dyn Operator + 'a>,
         build_rows: CompactArc<Vec<Row>>,
         hash_table: crate::executor::hash_table::JoinHashTable,
         join_type: JoinType,
