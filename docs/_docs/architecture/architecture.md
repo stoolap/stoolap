@@ -35,7 +35,7 @@ Stoolap's architecture consists of the following major components:
 1. **Parser** - Converts SQL text into an abstract syntax tree (AST)
    - Lexical analyzer (lexer.rs)
    - Syntax parser (parser.rs)
-   - AST builder (ast.rs)
+   - AST builder (ast/)
 
 2. **Planner** - Converts the AST into the plan the executor runs
    - Reads chosen by rules over the statement, the schema and the indexes
