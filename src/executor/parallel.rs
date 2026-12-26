@@ -1214,7 +1214,7 @@ fn combine_build_with_nulls(
 /// then merges chunk heaps. Zero-copy on Extension(Vector) values.
 ///
 /// Returns (row_id, row, distance) sorted by distance (ascending).
-pub fn parallel_topn_vector_search(
+pub(crate) fn parallel_topn_vector_search(
     rows: RowVec,
     vector_col_idx: usize,
     query_bytes: &[u8],
