@@ -18,6 +18,7 @@
 #[path = "../oracle/mod.rs"]
 mod oracle;
 
+mod alias_read_blocks_test;
 mod block_cache_identity_test;
 mod block_join_sources_test;
 mod block_later_arguments_test;

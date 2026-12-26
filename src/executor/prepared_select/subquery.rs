@@ -247,6 +247,42 @@ impl PreparedSubquery {
         self.runs == BlockRuns::Once
     }
 
+    /// Whether the block answers what `form` asks
+    pub(super) fn asked_as(&self, form: Form<'_>) -> bool {
+        let asked = match &self.answer {
+            Answer::Value(..) => StatementForm::Value,
+            Answer::Exists(_) => StatementForm::Exists,
+            Answer::Members(_, members) => StatementForm::Members(members.read_as, members.test),
+            Answer::Statement(_, block) => block.form,
+        };
+        match (asked, form) {
+            (StatementForm::Value, Form::Scalar) | (StatementForm::Exists, Form::Exists(_)) => true,
+            (
+                StatementForm::Members(own_read_as, own_test),
+                Form::Members {
+                    read_as,
+                    test,
+                    width,
+                    ..
+                },
+            ) => (own_read_as, own_test, self.member_width()) == (read_as, test, width),
+            _ => false,
+        }
+    }
+
+    /// The block as the statement wrote it
+    pub(super) fn written(&self) -> Option<&SelectStatement> {
+        let (Answer::Value(_, kept)
+        | Answer::Exists(kept)
+        | Answer::Members(kept, _)
+        | Answer::Statement(kept, _)) = &self.answer;
+        match &*kept.identity {
+            Expression::ScalarSubquery(block) => Some(&block.subquery),
+            Expression::Exists(block) => Some(&block.subquery),
+            _ => None,
+        }
+    }
+
     /// The statements the block runs whose plans hold blocks of their own:
     /// its own, an uncorrelated grouped one's, a derived table's
     fn statement_runs(&self) -> impl Iterator<Item = &StatementRun> {

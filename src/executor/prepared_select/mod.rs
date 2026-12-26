@@ -102,6 +102,7 @@ use super::utils::{
 };
 use super::volatility::{
     expression_draws_per_call, expression_volatility, statement_constant, statement_draws_per_call,
+    statement_may_draw,
 };
 use super::window::{
     HeldWindow, WindowOutput, WindowPreGroupedState, WindowPreSortedState, WindowRows,
