@@ -1033,6 +1033,89 @@ fn the_ordered_collectors_positions_are_admitted_against_the_budget() {
     );
 }
 
+/// A result still being read holds the reader of its side file walk, until
+/// it is read to its end, fails, passes its deadline or is dropped. A second
+/// read the budget has no room for is refused at once and scans. Run in a
+/// process of its own: every walk of the process is charged to one ledger.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn an_open_walk_holds_its_reader_and_a_second_does_not_wait_for_it() {
+    use stoolap::executor::DeadlineSite;
+    use stoolap::storage::volume::secondary::{reader_bytes, INDEX_PAGES, SIDE_WINDOW};
+    use stoolap::Error;
+    const NAME: &str = "secondary_index_query_test::\
+        an_open_walk_holds_its_reader_and_a_second_does_not_wait_for_it";
+    if std::env::var_os("OPEN_WALK_CHILD").is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads", "1"])
+            .env("OPEN_WALK_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "");
+    create(&db);
+    db.execute("CREATE INDEX idx_t_k ON t(k)", ()).unwrap();
+    insert(&db, 1, ROWS);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let want = expected_range(100, 110);
+    let held = || {
+        let stats = INDEX_PAGES.stats();
+        stats.charged_bytes - stats.cached_bytes
+    };
+    let open_walk = |sql: &str| {
+        // An hour: only the hook passes it
+        let mut rows = db.query_with_timeout(sql, (100, 110), 3_600_000).unwrap();
+        let first: i64 = rows.next().unwrap().unwrap().get(0).unwrap();
+        assert_eq!(held(), reader_bytes(SIDE_WINDOW), "one reader, still open");
+        (first, rows)
+    };
+    INDEX_PAGES.clear();
+    assert_eq!(held(), 0);
+
+    let (first, mut rows) = open_walk(RANGE);
+    let before = reads(&db);
+    INDEX_PAGES.set_budget_bytes(INDEX_PAGES.stats().charged_bytes as u64 + 1000);
+    let second = ids_db(&db, RANGE, &[100, 110]);
+    INDEX_PAGES.set_budget_bytes(16 * 1024 * 1024);
+    assert_eq!(second, want, "the refused read scans");
+    assert_eq!(delta(&reads(&db), &before, "refused"), 1);
+    assert_eq!(held(), reader_bytes(SIDE_WINDOW), "the first still holds");
+    let mut ids = vec![first];
+    ids.extend(rows.by_ref().map(|row| row.unwrap().get::<i64>(0).unwrap()));
+    ids.sort_unstable();
+    assert_eq!(ids, want);
+    assert_eq!(held(), 0, "read to its end, not dropped");
+    drop(rows);
+
+    drop(open_walk(RANGE));
+    assert_eq!(held(), 0, "dropped with rows still to come");
+
+    // A later row's error ends the walk, and the result is not dropped yet
+    let last = want[want.len() - 1];
+    let (first, mut rows) = open_walk(&format!(
+        "{RANGE} AND CAST(CASE WHEN id = {last} THEN 'bad' ELSE '1' END AS INTEGER) = 1"
+    ));
+    assert_ne!(first, last);
+    let error = rows.find_map(|row| row.err()).unwrap();
+    assert!(matches!(error, Error::Type(_)), "{error:?}");
+    assert_eq!(held(), 0, "failed, not dropped");
+    drop(rows);
+
+    let (_, mut rows) = open_walk(RANGE);
+    stoolap::test_failpoints::pass_deadline_after_here(DeadlineSite::Result, 0);
+    let error = rows.next().unwrap().unwrap_err();
+    assert!(matches!(error, Error::QueryCancelled), "{error:?}");
+    assert_eq!(held(), 0, "cancelled, not dropped");
+}
+
 /// Small volumes are probed from the cache or not at all: under a budget
 /// that cannot hold their pages, they keep the scan's cost instead of a
 /// file read per volume; with room, every one is probed.
