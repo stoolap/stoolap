@@ -146,6 +146,34 @@ impl Reference {
     }
 }
 
+/// Extra column identities at the end of a layout that read existing slots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RowAliases {
+    first: usize,
+    reads: smallvec::SmallVec<[usize; 1]>,
+}
+
+impl RowAliases {
+    pub(crate) fn new(first: usize, reads: smallvec::SmallVec<[usize; 1]>) -> Self {
+        debug_assert!(reads.iter().all(|&at| at < first));
+        Self {
+            first: if reads.is_empty() { 0 } else { first },
+            reads,
+        }
+    }
+
+    pub(crate) fn physical(&self, logical: usize) -> usize {
+        logical
+            .checked_sub(self.first)
+            .and_then(|at| self.reads.get(at).copied())
+            .unwrap_or(logical)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reads.is_empty()
+    }
+}
+
 /// Compilation context
 ///
 /// Contains all the information needed to compile expressions:
@@ -195,6 +223,8 @@ pub struct CompileContext<'a> {
     /// The first row's columns whose name another column carries: a name
     /// that resolves to one is ambiguous
     repeated: &'a [usize],
+
+    row_aliases: Option<&'a RowAliases>,
 }
 
 impl<'a> CompileContext<'a> {
@@ -236,6 +266,7 @@ impl<'a> CompileContext<'a> {
             params: None,
             bound: None,
             repeated: &[],
+            row_aliases: None,
         }
     }
 
@@ -327,6 +358,16 @@ impl<'a> CompileContext<'a> {
     pub(crate) fn refusing_repeated(mut self, repeated: &'a [usize]) -> Self {
         self.repeated = repeated;
         self
+    }
+
+    pub(crate) fn with_row_aliases(mut self, aliases: Option<&'a RowAliases>) -> Self {
+        self.row_aliases = aliases;
+        self
+    }
+
+    fn physical(&self, index: u16) -> u16 {
+        self.row_aliases
+            .map_or(index, |aliases| aliases.physical(index.into()) as u16)
     }
 
     /// Fold what reads only `params` and constants, for a program compiled
@@ -570,7 +611,7 @@ impl<'a> ExprCompiler<'a> {
             derived_aggregate_column_name(expr).and_then(|name| self.ctx.resolve_column(&name))
         {
             match source {
-                ColumnSource::Row1(idx) => builder.emit(Op::LoadColumn(idx)),
+                ColumnSource::Row1(idx) => builder.emit(Op::LoadColumn(self.ctx.physical(idx))),
                 ColumnSource::Row2(idx) => builder.emit(Op::LoadColumn2(idx)),
             }
             return Ok(());
@@ -651,8 +692,10 @@ impl<'a> ExprCompiler<'a> {
                     })?;
                     builder.emit(match second {
                         true => Op::LoadColumn2(at),
-                        false if column.name.value_lower == ROWID_SLOT => Op::LoadRowId(at),
-                        false => Op::LoadColumn(at),
+                        false if column.name.value_lower == ROWID_SLOT => {
+                            Op::LoadRowId(self.ctx.physical(at))
+                        }
+                        false => Op::LoadColumn(self.ctx.physical(at)),
                     });
                 }
                 None => {
@@ -846,9 +889,11 @@ impl<'a> ExprCompiler<'a> {
         };
         match self.ctx.reference(expr) {
             Some(Reference::Column(ColumnSource::Row1(idx))) if slot => {
-                builder.emit(Op::LoadRowId(idx))
+                builder.emit(Op::LoadRowId(self.ctx.physical(idx)))
             }
-            Some(Reference::Column(ColumnSource::Row1(idx))) => builder.emit(Op::LoadColumn(idx)),
+            Some(Reference::Column(ColumnSource::Row1(idx))) => {
+                builder.emit(Op::LoadColumn(self.ctx.physical(idx)))
+            }
             Some(Reference::Column(ColumnSource::Row2(idx))) => builder.emit(Op::LoadColumn2(idx)),
             Some(Reference::Missing(name)) => return Err(CompileError::ColumnNotFound(name)),
             Some(Reference::Ambiguous(name)) => return Err(CompileError::Ambiguous(name)),

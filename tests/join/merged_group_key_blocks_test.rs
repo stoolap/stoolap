@@ -265,3 +265,69 @@ fn a_rollup_over_both_columns_sorts_by_the_one_named() {
         }
     }
 }
+
+#[test]
+fn an_inner_join_keeps_the_type_of_the_other_sides_key() {
+    for (db, _dir) in &setup("merged_group_key_other_type") {
+        db.execute("CREATE TABLE f (fid INTEGER PRIMARY KEY, k FLOAT)", ())
+            .unwrap();
+        db.execute("INSERT INTO f VALUES (1, 1.0), (2, 2.0)", ())
+            .unwrap();
+        for scalar in ["", ", (SELECT 0)"] {
+            let sql = format!(
+                "SELECT k, f.k, COUNT(*){scalar} FROM m JOIN f USING (k) GROUP BY k, f.k ORDER BY k"
+            );
+            let rows = db.prepare(&sql).unwrap().query(()).unwrap();
+            let got: Vec<_> = rows
+                .map(|row| {
+                    let row = row.unwrap();
+                    (row.get::<Value>(0).unwrap(), row.get::<Value>(1).unwrap())
+                })
+                .collect();
+            assert!(
+                matches!(
+                    got.as_slice(),
+                    [
+                        (Value::Integer(1), Value::Float(1.0)),
+                        (Value::Integer(2), Value::Float(2.0))
+                    ]
+                ),
+                "{sql}: {got:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn correlated_blocks_read_both_names_before_and_after_grouping() {
+    let sql = "SELECT SUM((SELECT k + m.k)), (SELECT k + m.k) \
+               FROM m JOIN q USING (k) WHERE m.k > $1 \
+               GROUP BY k, m.k HAVING k + m.k > 0 ORDER BY k";
+    for (db, _dir) in &setup("merged_group_key_correlated_both") {
+        assert_eq!(
+            run(db, sql, vec![Value::Integer(0)]).unwrap(),
+            [[Some(4), Some(2)], [Some(4), Some(4)]]
+        );
+    }
+}
+
+#[test]
+fn windows_keep_the_rollup_slots_of_both_names_separate() {
+    let wanted = [
+        [Some(1), Some(1)],
+        [Some(2), Some(2)],
+        [Some(1), Some(3)],
+        [Some(2), Some(3)],
+        [None, Some(3)],
+    ];
+    for (db, _dir) in &setup("merged_group_key_rollup_window") {
+        for scalar in ["", ", (SELECT 0)"] {
+            let sql = format!(
+                "SELECT k, RANK() OVER (ORDER BY GROUPING(m.k), m.k){scalar} \
+                 FROM m JOIN q USING (k) GROUP BY ROLLUP(k, m.k) \
+                 ORDER BY GROUPING(k), GROUPING(m.k), k, m.k"
+            );
+            assert_eq!(run(db, &sql, vec![]).unwrap(), wanted, "{sql}");
+        }
+    }
+}

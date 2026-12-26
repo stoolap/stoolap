@@ -782,7 +782,7 @@ impl PreparedGrouped {
             where_,
             read,
             calls,
-            feed: HeldFeed::new(),
+            feed: HeldFeed::of(scope.row_aliases, true),
             windows,
             constant_where,
             window,
@@ -972,15 +972,18 @@ impl Executor {
     pub(crate) fn prepare_grouped_join(
         &self,
         stmt: &SelectStatement,
-        columns: &[String],
+        (columns, aliases): (&[String], &RowAliases),
         (leaves, sides): (&[JoinLeaf], (usize, usize)),
         blocks: Option<&JoinBlocks>,
         ctx: &ExecutionContext,
     ) -> Result<Option<PreparedGrouped>> {
         let classification = get_classification(stmt);
         let scope = match blocks {
-            Some(blocks) => Some(blocks.scope_with(&blocks.merged_copies(stmt, &classification))),
-            None => ScopeTable::of_join_columns(columns, leaves, sides),
+            Some(blocks) => Some(blocks.scope_with(blocks.merged_aliases(stmt, &classification))),
+            None => ScopeTable::of_join_columns(columns, leaves, sides).map(|mut scope| {
+                scope.row_aliases = aliases.clone();
+                scope
+            }),
         };
         let Some(scope) = scope else {
             return Ok(None);

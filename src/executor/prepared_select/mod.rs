@@ -32,7 +32,9 @@ use crate::core::{
     is_rowid_name, DataType, Error, Operator, ParamVec, Result, Row, RowVec, Schema, SchemaColumn,
     Value, ROWID_NAME, ROWID_SLOT,
 };
-use crate::expr::compiler::{parameter_slot, CompileContext, CompileError, ExprCompiler};
+use crate::expr::compiler::{
+    parameter_slot, CompileContext, CompileError, ExprCompiler, RowAliases,
+};
 use crate::expr::constant::{
     coerce_constant, extract_literal_value, read_as_column, scan_compares, value_to_expression,
 };

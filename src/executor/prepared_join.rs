@@ -33,6 +33,7 @@ use super::prepared_select::{JoinBlocks, PreparedGrouped};
 use super::query::JoinOutput;
 use super::query_cache::{NestedPlan, PlanValidity};
 use super::utils::KeyPair;
+use crate::expr::compiler::RowAliases;
 use crate::expr::program::SharedProgram;
 
 /// The programs one compile builds, shared only once they are held
@@ -120,6 +121,13 @@ struct OutputKey {
 struct GroupedKey {
     columns: Vec<String>,
     params: usize,
+    aliases: RowAliases,
+}
+
+#[derive(Debug)]
+struct FeedKey {
+    columns: Vec<String>,
+    aliases: RowAliases,
 }
 
 /// A value held with the plan, or built for this execution alone
@@ -265,7 +273,7 @@ pub struct PreparedJoin {
     grouped_blocks: Shelf<GroupedKey, Option<PreparedGrouped>>,
     /// The programs feeding the calls of a grouped statement its grouped
     /// blocks do not run, by the joined rows' columns
-    feeds: Shelf<Vec<String>, HeldFeed>,
+    feeds: Shelf<FeedKey, HeldFeed>,
     /// The names a grouped statement's blocks read the joined rows by, each
     /// merged pair apart, by the joined rows' columns
     apart_names: Shelf<Vec<String>, Vec<String>>,
@@ -402,10 +410,13 @@ impl PreparedJoin {
     pub(crate) fn grouped_blocks(
         &self,
         columns: &[String],
+        aliases: &RowAliases,
         params: usize,
         build: impl FnOnce() -> Result<Option<PreparedGrouped>>,
     ) -> Result<Arc<Option<PreparedGrouped>>> {
-        let wanted = |held: &GroupedKey| held.params == params && held.columns == columns;
+        let wanted = |held: &GroupedKey| {
+            held.params == params && held.columns == columns && held.aliases == *aliases
+        };
         if let Some(held) = self.grouped_blocks.find(wanted) {
             return Ok(held);
         }
@@ -415,23 +426,36 @@ impl PreparedJoin {
             || GroupedKey {
                 columns: columns.to_vec(),
                 params,
+                aliases: aliases.clone(),
             },
             || Arc::clone(&built),
         );
         Ok(built)
     }
 
-    /// The feed held for a grouped statement's calls over joined rows of
-    /// `columns`; one for this run alone when no more are held
-    pub(crate) fn feed(&self, columns: &[String]) -> Arc<HeldFeed> {
-        let wanted = |held: &Vec<String>| held == columns;
-        if let Some(held) = self.feeds.find(wanted) {
-            return held;
+    /// The feed for this logical and physical input layout, held with `plan`.
+    pub(crate) fn feed(
+        plan: Option<&Self>,
+        columns: &[String],
+        aliases: RowAliases,
+    ) -> Option<Held<HeldFeed>> {
+        let Some(plan) = plan else {
+            return (!aliases.is_empty()).then(|| Held::Own(HeldFeed::of(aliases, false)));
+        };
+        let wanted = |held: &FeedKey| held.columns == columns && held.aliases == aliases;
+        if let Some(held) = plan.feeds.find(wanted) {
+            return Some(Held::Shared(held));
         }
-        let feed = Arc::new(HeldFeed::new());
-        self.feeds
-            .hold(wanted, || columns.to_vec(), || Arc::clone(&feed));
-        feed
+        let feed = Arc::new(HeldFeed::of(aliases.clone(), true));
+        plan.feeds.hold(
+            wanted,
+            || FeedKey {
+                columns: columns.to_vec(),
+                aliases: aliases.clone(),
+            },
+            || Arc::clone(&feed),
+        );
+        Some(Held::Shared(feed))
     }
 
     /// The names held for joined rows of `columns` with each merged pair
