@@ -26,19 +26,11 @@ use stoolap::storage::volume::secondary::IndexFile;
 use stoolap::storage::volume::side_index::Capability;
 use stoolap::Database;
 
+use crate::serial;
+
 /// The directory of `table`'s files, empty when it has none
 fn table_dir(dir: &Path, table: &str) -> std::path::PathBuf {
     table_dir_named(&dir.join("volumes"), table).unwrap_or_default()
-}
-
-/// The budgets and counters are process-wide, so the tests run one at a
-/// time whatever the runner does.
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn open(dir: &Path, extra: &str) -> Database {

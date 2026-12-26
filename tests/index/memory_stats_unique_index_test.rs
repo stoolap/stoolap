@@ -41,6 +41,7 @@ fn fill(db: &Database, table: &str) {
 
 #[test]
 fn a_sealed_unique_index_is_counted_in_volume_bytes() {
+    let _serial = crate::serial();
     let dir = tempdir().expect("tempdir");
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=3600",

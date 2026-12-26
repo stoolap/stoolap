@@ -83,6 +83,7 @@ fn n(id: i64) -> Vec<(i64, String)> {
 #[test]
 fn a_unique_equality_reads_its_row_hot_and_sealed() {
     for cold in [false, true] {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("unique_get_reads", cold, &dir);
         assert_eq!(read(&db, BY_CODE, (14,)), n(2), "cold {cold}");
@@ -99,6 +100,7 @@ fn a_unique_equality_reads_its_row_hot_and_sealed() {
 #[test]
 fn an_update_and_a_delete_over_a_sealed_row_hide_its_old_value() {
     for cold in [false, true] {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("unique_get_rewritten", cold, &dir);
         db.execute("UPDATE u SET code = 1000 WHERE id = 2", ())
@@ -117,6 +119,7 @@ fn an_update_and_a_delete_over_a_sealed_row_hide_its_old_value() {
 #[test]
 fn a_value_of_another_type_answers_as_sql_equality_does() {
     for cold in [false, true] {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("unique_get_types", cold, &dir);
         assert_eq!(rows(&db, BY_CODE, (14.0,)), n(2), "cold {cold}");
@@ -133,6 +136,7 @@ fn a_value_of_another_type_answers_as_sql_equality_does() {
 #[test]
 fn a_transaction_reads_its_own_writes() {
     for cold in [false, true] {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("unique_get_transaction", cold, &dir);
         db.execute("BEGIN", ()).unwrap();
@@ -151,6 +155,7 @@ fn a_transaction_reads_its_own_writes() {
 
 #[test]
 fn explain_names_the_unique_read() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = table("unique_get_explain", false, &dir);
     assert_eq!(
@@ -215,6 +220,7 @@ fn a_dropped_unique_index_leaves_the_statement_to_the_scan() {
 #[test]
 fn a_false_constant_term_keeps_every_row_out_before_a_key_read() {
     for cold in [false, true] {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("unique_get_constant", cold, &dir);
         for sql in [
@@ -267,6 +273,7 @@ mod windows {
     #[test]
     fn a_commit_moving_a_value_between_rows_is_not_read_half_done() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("unique_get_moving_value", false, &dir);
         assert_eq!(ids(&db, 14), vec![2]);
@@ -294,6 +301,7 @@ mod windows {
     #[test]
     fn a_seal_moving_a_row_again_does_not_hide_it_halfway() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("unique_get_resealed", true, &dir);
         db.execute("UPDATE u SET v = 99.0 WHERE id = 2", ())
@@ -323,6 +331,7 @@ mod windows {
     #[test]
     fn a_volume_compacted_after_the_snapshot_still_holds_the_row() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&format!(
             "file://{}?checkpoint_interval=3600&compact_threshold=1000",

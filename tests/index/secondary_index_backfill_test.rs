@@ -20,22 +20,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Mutex;
 
 use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
 
+use crate::serial;
+
 /// The directory of `table`'s files, empty when it has none
 fn table_dir(dir: &Path, table: &str) -> std::path::PathBuf {
     table_dir_named(&dir.join("volumes"), table).unwrap_or_default()
-}
-
-/// The budgets and counters are process-wide, so the tests run one at a
-/// time whatever the runner does.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 const ROWS: i64 = 20_000;

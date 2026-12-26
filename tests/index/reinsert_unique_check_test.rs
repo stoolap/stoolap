@@ -44,6 +44,7 @@ fn count(db: &Database, sql: &str) -> i64 {
 
 #[test]
 fn a_reinserted_key_is_checked_against_the_other_unique_keys() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path());
     let mut txn = db.begin().unwrap();
@@ -59,6 +60,7 @@ fn a_reinserted_key_is_checked_against_the_other_unique_keys() {
 
 #[test]
 fn a_reinserted_key_in_a_batch_is_checked_against_the_other_unique_keys() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path());
     let mut txn = db.begin().unwrap();
@@ -74,6 +76,7 @@ fn a_reinserted_key_in_a_batch_is_checked_against_the_other_unique_keys() {
 
 #[test]
 fn a_deleted_key_is_inserted_again_with_a_free_unique_value() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path());
     let mut txn = db.begin().unwrap();

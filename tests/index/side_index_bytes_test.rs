@@ -15,14 +15,9 @@
 //! Sealed reads of TEXT and composite keys through the side file: each
 //! answer matches the scan of a twin table without indexes
 
-use std::sync::Mutex;
-
 use stoolap::core::{DataType, Value};
 use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
-
-/// The read counters are process-wide
-static SERIAL: Mutex<()> = Mutex::new(());
 
 const ROWS: i64 = 3000;
 
@@ -136,7 +131,7 @@ fn text(s: &str) -> Value {
 
 #[test]
 fn text_keys_answer_as_the_scan() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let eq = "SELECT id FROM t WHERE s = $1";
@@ -186,7 +181,7 @@ fn text_keys_answer_as_the_scan() {
 
 #[test]
 fn composite_keys_answer_as_the_scan() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let int = Value::Integer;
@@ -265,7 +260,7 @@ fn composite_keys_answer_as_the_scan() {
 fn text_entries_record_their_kind_and_composites_hold_none() {
     use stoolap::storage::volume::secondary::IndexFile;
     use stoolap::storage::volume::side_index::{Domain, KeyKind, Outcome};
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let table_dir = table_dir_named(&dir.path().join("volumes"), "t").unwrap();
@@ -298,7 +293,7 @@ fn text_entries_record_their_kind_and_composites_hold_none() {
 
 #[test]
 fn text_reads_survive_a_reopen() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     drop(open(dir.path()));
     let db = Database::open(&format!(
@@ -335,7 +330,7 @@ fn backfill(db: &Database) -> (i64, i64) {
 
 #[test]
 fn a_text_index_created_after_the_seal_is_backfilled_beside_the_integer_one() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=3600",
@@ -387,7 +382,7 @@ fn a_text_index_created_after_the_seal_is_backfilled_beside_the_integer_one() {
 fn a_key_longer_than_a_page_leaves_its_index_unsupported_and_not_rebuilt() {
     use stoolap::storage::volume::secondary::IndexFile;
     use stoolap::storage::volume::side_index::Outcome;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=3600",
@@ -462,7 +457,7 @@ fn a_key_longer_than_a_page_leaves_its_index_unsupported_and_not_rebuilt() {
 
 #[test]
 fn text_key_probes_are_answered_by_the_side_file() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     for form in ["BTREE", "HASH"] {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&format!(

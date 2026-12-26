@@ -19,18 +19,9 @@
 //! than the cap, and nothing moved its index across the probe; a join it
 //! stops answering runs once more on the hash path.
 
-use std::sync::Mutex;
-
 use stoolap::Database;
 
-/// The index page ledger is process-wide, so the tests that read side
-/// files run one at a time, and a budget a test lowers is restored when
-/// the test ends, however it ends
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-}
+use crate::serial;
 
 const SELF_JOIN: &str = "SELECT u1.id, u2.id, u1.age FROM users u1 \
     INNER JOIN users u2 ON u1.age = u2.age AND u1.id < u2.id LIMIT 100";
@@ -696,15 +687,7 @@ mod hot_index {
 
         let sql = "SELECT p.id, u.id, p.age FROM people p \
             INNER JOIN users u ON p.age = u.age LIMIT 1000";
-        // One reader's space plus the pages it reads, and no more; the
-        // budget goes back when the test ends, however it ends
-        struct Budget(u64);
-        impl Drop for Budget {
-            fn drop(&mut self) {
-                INDEX_PAGES.set_budget_bytes(self.0);
-            }
-        }
-        let _budget = Budget(INDEX_PAGES.stats().budget_bytes);
+        // One reader's space plus the pages it reads, and no more
         INDEX_PAGES.clear();
         INDEX_PAGES.set_budget_bytes((INDEX_PAGES.stats().charged_bytes + 200_000) as u64);
         let before = super::reads(&db);

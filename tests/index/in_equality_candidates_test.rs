@@ -16,18 +16,9 @@
 //! reads the members by the table's candidates under one capture, checks
 //! each row against the members, and otherwise answers as the scan does
 
-use std::sync::{Mutex, MutexGuard};
-
 use stoolap::Database;
 
-// The index page ledger and the failpoint counters are process-wide
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+use crate::serial;
 
 const ROWS: i64 = 20_000;
 

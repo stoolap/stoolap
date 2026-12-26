@@ -116,6 +116,7 @@ fn a_non_ascii_index_name_is_matched_as_the_schema_matches_names() {
 
 #[test]
 fn a_refused_create_writes_no_record() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!("file://{}?sync_mode=full", dir.path().display())).unwrap();
     setup(&db);
@@ -129,6 +130,7 @@ fn a_refused_create_writes_no_record() {
 
 #[test]
 fn a_drop_by_another_spelling_survives_replay() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!(
         "file://{}?checkpoint_on_close=off&checkpoint_interval=0",
@@ -151,6 +153,7 @@ fn a_drop_by_another_spelling_survives_replay() {
 fn an_existing_pair_of_spellings_is_kept_and_dropped_one_by_one() {
     let both = pairs(&[("IdxK", "a"), ("idxk", "b")]);
     for fixture in ["index_case_pair_checkpoint", "index_case_pair_wal"] {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         copy_dir(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
