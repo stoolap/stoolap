@@ -32,7 +32,7 @@ use stoolap::Database;
 use tempfile::tempdir;
 
 // ============================================================================
-// WAL binary format constants (must match wal_manager.rs)
+// WAL binary format constants (must match wal_manager/record.rs)
 // ============================================================================
 
 const WAL_ENTRY_MAGIC: u32 = 0x454C4157;
