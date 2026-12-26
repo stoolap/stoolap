@@ -165,6 +165,191 @@ fn a_join_that_keeps_no_row_answers_with_its_columns_and_no_row() {
 }
 
 #[test]
+fn a_false_where_still_binds_the_names_of_nested_join_sides() {
+    let db = open("memory://join_where_false_nested_names");
+    let mut wrong = Vec::new();
+    for from in [
+        "t CROSS JOIN u CROSS JOIN w",
+        "t CROSS JOIN u CROSS JOIN w CROSS JOIN u AS v",
+        "t JOIN u ON u.id = t.id JOIN w ON w.k = t.id",
+        "t JOIN u ON u.id = t.id JOIN w ON w.k = t.id JOIN u AS v ON v.id = t.id",
+        "t LEFT JOIN u ON u.id = t.id LEFT JOIN w ON w.k = t.id",
+        "t LEFT JOIN u ON u.id = t.id LEFT JOIN w ON w.k = t.id LEFT JOIN u AS v ON v.id = t.id",
+    ] {
+        for condition in ["FALSE", "1 = 2"] {
+            for where_ in [
+                format!("t.missing = 1 AND {condition}"),
+                format!("{condition} AND t.missing = 1"),
+            ] {
+                let sql = format!("SELECT t.id FROM {from} WHERE {where_}");
+                let got = answer(&db, &sql);
+                if got.as_ref().err().map(String::as_str) != Some("column 't.missing' not found") {
+                    wrong.push(format!("{sql}: {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_false_where_does_not_compute_a_joined_table_functions_arguments() {
+    let db = open("memory://join_where_false_nested_tvf");
+    let function = "generate_series(CAST('bad' AS INTEGER), 3) AS s";
+    let mut wrong = Vec::new();
+    for from in [
+        format!("{function} CROSS JOIN t"),
+        format!("t CROSS JOIN {function}"),
+        format!("{function} JOIN t ON t.id = s.value"),
+        format!("t JOIN {function} ON t.id = s.value"),
+        format!("{function} LEFT JOIN t ON t.id = s.value"),
+        format!("t LEFT JOIN {function} ON t.id = s.value"),
+        format!("{function} CROSS JOIN t CROSS JOIN u"),
+        format!("{function} CROSS JOIN t CROSS JOIN u CROSS JOIN w"),
+        format!("{function} LEFT JOIN t ON t.id = s.value CROSS JOIN u"),
+        format!("t LEFT JOIN {function} ON t.id = s.value CROSS JOIN u"),
+    ] {
+        let sql = format!("SELECT s.value FROM {from} WHERE FALSE");
+        let got = answer(&db, &sql);
+        if got != Ok((vec!["value".to_string()], Vec::new())) {
+            wrong.push(format!("{sql}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_false_where_keeps_the_same_source_contract_at_every_join_depth() {
+    let db = open("memory://join_where_false_nested_source_kinds");
+    let overflow =
+        "type error: Integer overflow in arithmetic operation: 1 and 9223372036854775807";
+    let empty = Ok((vec!["id".to_string()], Vec::new()));
+    let mut wrong = Vec::new();
+    for (with, source, want) in [
+        ("", "u AS s", empty.clone()),
+        ("", "uo AS s", empty.clone()),
+        ("WITH c AS (SELECT id FROM u) ", "c AS s", empty.clone()),
+        (
+            "",
+            "(SELECT id + 9223372036854775807 AS x FROM u) AS s",
+            Err(overflow.to_string()),
+        ),
+        (
+            "",
+            "(VALUES (1 + 9223372036854775807)) AS s(x)",
+            Err(overflow.to_string()),
+        ),
+        (
+            "",
+            "generate_series(CAST('bad' AS INTEGER), 3) AS s",
+            empty.clone(),
+        ),
+        (
+            "",
+            "generate_series((SELECT CAST('bad' AS INTEGER)), 3) AS s",
+            empty.clone(),
+        ),
+    ] {
+        for sides in [&["t", "w"][..1], &["t", "w"][..], &["t", "w", "u"]] {
+            for pos in 0..=sides.len() {
+                let mut from = sides.to_vec();
+                from.insert(pos, source);
+                let sql = format!(
+                    "{with}SELECT t.id FROM {} WHERE FALSE",
+                    from.join(" CROSS JOIN ")
+                );
+                let got = answer(&db, &sql);
+                if got != want {
+                    wrong.push(format!("{sql}: {got:?}, expected {want:?}"));
+                }
+            }
+        }
+    }
+    for from in [
+        "t JOIN u ON CAST('bad' AS INTEGER) = u.id",
+        "t JOIN u ON CAST('bad' AS INTEGER) = u.id CROSS JOIN w",
+        "t JOIN u ON CAST('bad' AS INTEGER) = u.id CROSS JOIN w CROSS JOIN u AS v",
+    ] {
+        let sql = format!("SELECT t.id FROM {from} WHERE FALSE");
+        let got = answer(&db, &sql);
+        if got != empty {
+            wrong.push(format!("{sql}: {got:?}, expected {empty:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_false_where_binds_a_name_left_to_a_table_function_side() {
+    let db = open("memory://join_where_false_tvf_side_where_name");
+    let function = "generate_series((SELECT 1), 3) AS s";
+    let mut wrong = Vec::new();
+    for sides in [&["t", "w"][..1], &["t", "w"][..], &["t", "w", "u"]] {
+        for pos in 0..=sides.len() {
+            let mut from = sides.to_vec();
+            from.insert(pos, function);
+            let sql = format!(
+                "SELECT s.value FROM {} WHERE s.missing = 2 AND FALSE",
+                from.join(" CROSS JOIN ")
+            );
+            let got = answer(&db, &sql);
+            if got.as_ref().err().map(String::as_str) != Some("column 's.missing' not found") {
+                wrong.push(format!("{sql}: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_prepared_join_does_not_reuse_a_pruned_sides_plan_for_a_read() {
+    let db = open("memory://join_where_false_prepared_side");
+    let stmt = db
+        .prepare("SELECT t.id FROM t CROSS JOIN w CROSS JOIN u WHERE t.id = 2 AND $1 ORDER BY u.id")
+        .unwrap();
+    for (condition, want) in [(false, &[][..]), (true, &[2, 2][..]), (false, &[][..])] {
+        let ids: Vec<i64> = stmt
+            .query((condition,))
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert_eq!(ids, want, "parameter: {condition}");
+    }
+}
+
+#[test]
+fn a_false_where_binds_the_names_of_a_joined_table_function_without_running_its_argument_block() {
+    let db = open("memory://join_where_false_tvf_names");
+    for (argument, error) in [
+        ("(SELECT CAST('bad' AS INTEGER))", None),
+        (
+            "(SELECT missing FROM w)",
+            Some("column 'missing' not found"),
+        ),
+    ] {
+        let function = format!("generate_series({argument}, 3) AS s");
+        for from in [
+            format!("{function} CROSS JOIN t"),
+            format!("t CROSS JOIN {function}"),
+            format!("t CROSS JOIN {function} CROSS JOIN u"),
+        ] {
+            let sql = format!("SELECT s.value FROM {from} WHERE FALSE");
+            let got = answer(&db, &sql);
+            match error {
+                Some(error) => assert_eq!(got, Err(error.to_string()), "{sql}"),
+                None => assert_eq!(got, Ok((vec!["value".to_string()], Vec::new())), "{sql}"),
+            }
+        }
+    }
+    for sql in [
+        "SELECT s.missing FROM generate_series(1, 3) AS s CROSS JOIN t CROSS JOIN u WHERE FALSE",
+        "SELECT t.id FROM generate_series(1, 3) AS s JOIN t ON t.id = s.missing CROSS JOIN u WHERE FALSE",
+    ] {
+        assert_eq!(answer(&db, sql), Err("column 's.missing' not found".into()), "{sql}");
+    }
+}
+
+#[test]
 fn a_join_that_keeps_no_row_reads_its_other_sides_for_their_errors() {
     let _guard = serial();
     let db = open("memory://join_where_false_side_errors");

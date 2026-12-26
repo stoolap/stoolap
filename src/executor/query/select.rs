@@ -1121,7 +1121,14 @@ impl Executor {
         match table_expr {
             Expression::JoinSource(join_source) => {
                 let slot = compiled.map(NestedPlan::slot);
-                self.execute_join_source(join_source, stmt, ctx, classification, slot, false)
+                self.execute_join_source(
+                    join_source,
+                    stmt,
+                    ctx,
+                    classification,
+                    slot,
+                    Default::default(),
+                )
             }
             _ => Err(Error::internal(
                 "a statement over one source ran without its plan",

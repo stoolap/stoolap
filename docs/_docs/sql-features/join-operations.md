@@ -13,6 +13,8 @@ Stoolap supports SQL JOIN operations to combine data from multiple tables based 
 
 Stoolap supports SQL JOIN operations to combine data from multiple tables based on related columns. These operations are fundamental for relational data operations and complex queries.
 
+When a join's `WHERE` contains no subqueries and the whole predicate or a top-level `AND` term is a statement constant that evaluates to `FALSE` or `NULL`, column names are still checked. Table functions on either side, including in nested joins, do not evaluate arguments or produce rows. Nested joins skip row evaluation just as a two-source join does; sources that are read to obtain their columns, such as derived tables or `VALUES`, can still report errors.
+
 ## Supported JOIN Types
 
 Stoolap supports the following JOIN types:

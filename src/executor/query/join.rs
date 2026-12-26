@@ -365,6 +365,12 @@ pub(super) struct LeftWindow {
     pub(super) boundary: Option<Row>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct JoinReadMode {
+    pub(super) apart: bool,
+    pub(super) no_rows: bool,
+}
+
 impl Executor {
     /// Execute a JOIN source. A GROUP BY + LIMIT join reads its left side in
     /// chunks, each group from one left row: while the groups fall short of
@@ -378,7 +384,7 @@ impl Executor {
         ctx: &ExecutionContext,
         classification: &std::sync::Arc<QueryClassification>,
         compiled: Option<&parking_lot::RwLock<CompiledExecution>>,
-        apart: bool,
+        mode: JoinReadMode,
     ) -> SelectResult {
         let reduction = std::cell::Cell::new(None);
         let mut window: Option<(LeftWindow, bool)> = None;
@@ -400,7 +406,7 @@ impl Executor {
                 run_ctx,
                 classification,
                 compiled,
-                (sent, apart),
+                (sent, mode),
                 &reduction,
             )?;
             let Some(pass) = reduction.take() else {
@@ -477,10 +483,11 @@ impl Executor {
         ctx: &ExecutionContext,
         classification: &std::sync::Arc<QueryClassification>,
         compiled: Option<&parking_lot::RwLock<CompiledExecution>>,
-        (left_window, apart): (Option<(LeftWindow, bool)>, bool),
+        (left_window, mode): (Option<(LeftWindow, bool)>, JoinReadMode),
         reduction: &std::cell::Cell<Option<ReductionPass>>,
     ) -> SelectResult {
         // classification is passed from caller to avoid redundant cache lookups
+        let JoinReadMode { apart, no_rows } = mode;
 
         // Get table aliases for filter pushdown
         let left_alias = get_table_alias_from_expr(&join_source.left);
@@ -664,10 +671,11 @@ impl Executor {
         };
         // A WHERE that keeps no row joins no rows whatever the join type; the
         // sides run with no rows only to name their columns
-        let never = where_for_join
-            .as_ref()
-            .filter(|_| !classification.where_has_subqueries)
-            .is_some_and(|w| true_for_no_row(w, ctx, global_registry()));
+        let never = no_rows
+            || where_for_join
+                .as_ref()
+                .filter(|_| !classification.where_has_subqueries)
+                .is_some_and(|w| true_for_no_row(w, ctx, global_registry()));
 
         let shape = JoinShape {
             stmt,
@@ -715,8 +723,6 @@ impl Executor {
                 self.read_join_side(expr, ctx, side, Some(&none), Some(0), 0)
                     .map(|(_, columns, _, _)| columns)
             };
-            // The blocks name the sides' columns and bound the WHERE when
-            // they prepared; without them each side is read for its names
             let (left_cols, right_cols) = match (statement_run, block_sides.as_ref()) {
                 (Some(run), Some(sides)) => {
                     let reads = [
@@ -739,6 +745,7 @@ impl Executor {
                                     i,
                                     (name.as_str(), ctx),
                                     (Some(0), 0),
+                                    Some(&none),
                                 )?;
                                 if read.is_none() {
                                     let side = SideRead {
@@ -747,13 +754,8 @@ impl Executor {
                                         apart: side.apart || rows_sides[i],
                                         ..side
                                     };
-                                    // A table function generates no row, as the
-                                    // source read above takes one
-                                    let limit =
-                                        matches!(&**entry, Expression::FunctionTableSource(_))
-                                            .then_some(0);
-                                    let (rows, ..) =
-                                        self.read_join_side(entry, ctx, side, None, limit, 0)?;
+                                    let rows =
+                                        self.read_pruned_join_side(entry, ctx, side, &none)?;
                                     run.blocks.rows_fit(i, &name, rows.columns())?;
                                     if let Expression::SubquerySource(_) = &**entry {
                                         Self::materialize_result(rows, ctx.deadline_of_call())?;
@@ -761,6 +763,11 @@ impl Executor {
                                 }
                             }
                         }
+                    }
+                    // Errors keep the qualifiers that the pushed filters strip.
+                    if let Some(where_clause) = where_for_join {
+                        run.blocks
+                            .bind_joined(where_clause, &|id| select_alias(stmt, id))?;
                     }
                     let names = |side: &JoinSide| -> Vec<String> { side.column_texts().collect() };
                     (names(&sides[0]), names(&sides[1]))

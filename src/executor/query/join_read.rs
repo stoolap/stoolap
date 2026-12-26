@@ -41,7 +41,7 @@ use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::transaction::{StatementTable, TableUse};
 use crate::storage::traits::QueryResult;
 
-use super::join::LeftWindow;
+use super::join::{JoinReadMode, LeftWindow};
 use super::join_columns::side_column;
 use super::join_plan::true_for_no_row;
 use super::semantic::CacheReadAhead;
@@ -177,12 +177,12 @@ impl Executor {
         ctx: &ExecutionContext,
         filter: Option<&Expression>,
         compiled: Option<&parking_lot::RwLock<CompiledExecution>>,
-        apart: bool,
+        mode: JoinReadMode,
     ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
         let select_all = Self::joined_side_statement(join, filter);
         let classification = get_classification(&select_all);
         let (result, columns, _, _) =
-            self.execute_join_source(join, &select_all, ctx, &classification, compiled, apart)?;
+            self.execute_join_source(join, &select_all, ctx, &classification, compiled, mode)?;
         Ok((result, columns.to_vec()))
     }
 
@@ -434,8 +434,12 @@ impl Executor {
         let fetched = match (nested, derived) {
             (Some((join, apart)), _) => {
                 let compiled = side.plan.map(NestedPlan::slot);
+                let mode = JoinReadMode {
+                    apart,
+                    ..JoinReadMode::default()
+                };
                 let (result, columns) =
-                    self.joined_side_rows(join, ctx, side.filter, compiled, apart)?;
+                    self.joined_side_rows(join, ctx, side.filter, compiled, mode)?;
                 (result, columns, false, None)
             }
             (None, Some((ss, plan))) => {
@@ -474,6 +478,41 @@ impl Executor {
             return Ok((result, columns, bounded, None));
         }
         Ok(fetched)
+    }
+
+    /// Read a pruned side for its columns, not a nested join's rows or a TVF's arguments.
+    pub(super) fn read_pruned_join_side(
+        &self,
+        expr: &Expression,
+        ctx: &ExecutionContext,
+        side: SideRead<'_>,
+        none: &Expression,
+    ) -> Result<Box<dyn QueryResult>> {
+        if let Expression::JoinSource(join) = expr {
+            let mode = JoinReadMode {
+                apart: side.apart,
+                no_rows: true,
+            };
+            let plan = side.bare.map(NestedPlan::slot);
+            return self
+                .joined_side_rows(join, ctx, None, plan, mode)
+                .map(|(rows, _)| rows);
+        }
+        let function = matches!(expr, Expression::FunctionTableSource(_));
+        if function && Self::side_with_subquery(expr).is_some() {
+            // The synthetic FALSE is not the side's cached WHERE.
+            let plan = NestedPlan::default();
+            let side = SideRead {
+                filter: Some(none),
+                plan: Some(&plan),
+                ..side
+            };
+            self.read_join_side(expr, ctx, side, None, Some(0), 0)
+                .map(|(rows, ..)| rows)
+        } else {
+            self.read_join_side(expr, ctx, side, None, function.then_some(0), 0)
+                .map(|(rows, ..)| rows)
+        }
     }
 
     /// A SELECT * of `source`, with `filter` as its WHERE
