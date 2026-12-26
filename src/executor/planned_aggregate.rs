@@ -403,7 +403,7 @@ impl Executor {
         }
         #[cfg(feature = "test-failpoints")]
         if value.is_some() {
-            crate::test_failpoints::min_max_index_answered();
+            crate::executor::failpoints::min_max_index_answered();
         }
         Ok(value)
     }

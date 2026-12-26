@@ -76,7 +76,7 @@ fn a_statement_snapshot_is_protected_with_its_sequence() {
         .unwrap();
     executor.execute("INSERT INTO t VALUES (1, 0)").unwrap();
     let writer = Executor::new(Arc::clone(&engine));
-    crate::test_failpoints::after_transaction_begun(move || {
+    crate::storage::failpoints::mvcc::after_transaction_begun(move || {
         writer.execute("UPDATE t SET v = 10 WHERE id = 1").unwrap();
     });
     let snapshot = executor

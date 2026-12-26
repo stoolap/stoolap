@@ -52,7 +52,7 @@ impl SegmentedTable {
         deadline: Deadline,
     ) -> Result<RowVec> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.collect_rows_with_limit_unordered");
+        crate::storage::failpoints::volume::note_read("seg.collect_rows_with_limit_unordered");
         let hot_rows = |hot: &dyn Table, target: usize, offset: usize| {
             hot.collect_access_rows_with_limit_unordered(
                 access, where_expr, target, offset, deadline,
@@ -76,7 +76,7 @@ impl SegmentedTable {
                 return Ok(hot_rows.into_iter().skip(offset).take(limit).collect());
             }
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::hot_rows_taken();
+            crate::storage::failpoints::volume::hot_rows_taken();
 
             // Need cold rows. Build hot_skip and scan with early termination.
             // Optimization: avoid materializing rows that fall within the offset.
@@ -104,7 +104,7 @@ impl SegmentedTable {
             self.segment_mgr
                 .check_schema_generation(self.schema_generation)?;
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::cold_volumes_taken();
+            crate::storage::failpoints::volume::cold_volumes_taken();
             let tombstones_arc = &view.ts;
             self.segment_mgr
                 .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
@@ -242,7 +242,7 @@ impl SegmentedTable {
 
         self.across_seals(|generation| {
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::merged_read_began();
+            crate::storage::failpoints::volume::merged_read_began();
             // Scan hot FIRST to get a consistent snapshot. The skip set is
             // derived from actual hot results, not a separate B-tree read.
             // This prevents the race where remove_moved_rows runs between
@@ -274,7 +274,7 @@ impl SegmentedTable {
     /// rows, and the sealed rows counted by their ids, no row built for them
     pub(super) fn count_cold_and_hot(&self, deadline: Deadline) -> Result<usize> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.count_cold_and_hot");
+        crate::storage::failpoints::volume::note_read("seg.count_cold_and_hot");
         if let Some(result) = self.unsealed(|hot| {
             hot.collect_access_rows(ScanAccess::Seq, None, deadline)
                 .map(|r| r.len())
@@ -284,7 +284,7 @@ impl SegmentedTable {
 
         self.across_seals(|generation| {
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::merged_read_began();
+            crate::storage::failpoints::volume::merged_read_began();
             let cut = self.read_cut();
             let hot_rows = self.hot_rows(None, ScanAccess::Seq, deadline)?;
 
@@ -318,12 +318,12 @@ impl SegmentedTable {
         self.segment_mgr
             .check_schema_generation(self.schema_generation)?;
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::merged_read_collected();
+        crate::storage::failpoints::volume::merged_read_collected();
         if self.seal_moved(generation) {
             return Ok(None);
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::cold_volumes_taken();
+        crate::storage::failpoints::volume::cold_volumes_taken();
 
         let tombstones = &view.ts;
         let volumes: Vec<_> = view.volumes().collect();
@@ -362,7 +362,7 @@ impl SegmentedTable {
         deadline: Deadline,
     ) -> Result<Option<Vec<i64>>> {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::merged_read_began();
+        crate::storage::failpoints::volume::merged_read_began();
         let cut = self.read_cut();
         let hot_ids = self.hot.get_active_row_ids(deadline)?;
 
@@ -375,7 +375,7 @@ impl SegmentedTable {
         let volumes = self.born_volumes(self.segment_mgr.get_volumes_newest_first()?, &cut);
         let tombstones_arc = self.segment_mgr.tombstone_set_arc();
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::merged_read_collected();
+        crate::storage::failpoints::volume::merged_read_collected();
         if self.seal_moved(generation) {
             return Ok(None);
         }
@@ -638,7 +638,7 @@ impl SegmentedTable {
         deadline: Deadline,
     ) -> Result<Box<dyn Scanner>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.scan_cold_and_hot");
+        crate::storage::failpoints::volume::note_read("seg.scan_cold_and_hot");
         let unsealed = self
             .unsealed(|hot| hot.scan_access(access, column_indices, None, where_expr, deadline));
         if let Some(result) = unsealed {
@@ -646,7 +646,7 @@ impl SegmentedTable {
         }
         self.across_seals(|generation| {
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::merged_read_began();
+            crate::storage::failpoints::volume::merged_read_began();
 
             // Collect hot rows FIRST to get a consistent snapshot of hot row_ids.
             // The skip set for cold scanners is derived from these actual results,
@@ -712,12 +712,12 @@ impl SegmentedTable {
         self.segment_mgr
             .check_schema_generation(self.schema_generation)?;
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::merged_read_collected();
+        crate::storage::failpoints::volume::merged_read_collected();
         if self.seal_moved(generation) {
             return Ok(None);
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::cold_volumes_taken();
+        crate::storage::failpoints::volume::cold_volumes_taken();
         if view.seg_ids.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -762,7 +762,7 @@ impl SegmentedTable {
             } = reach;
             #[cfg(feature = "test-failpoints")]
             if !positioned {
-                crate::test_failpoints::volume_range_pruned(end.saturating_sub(start));
+                crate::storage::failpoints::volume::volume_range_pruned(end.saturating_sub(start));
             }
 
             // VolumeScanner constructor calls mark_accessed. A side walk's
@@ -837,7 +837,7 @@ impl SegmentedTable {
         deadline: Deadline,
     ) -> Result<Option<RowVec>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.collect_cold_rows");
+        crate::storage::failpoints::volume::note_read("seg.collect_cold_rows");
         self.segment_mgr
             .check_schema_generation(self.schema_generation)?;
         // A filter evaluates by column position and rejects every row until
@@ -857,12 +857,12 @@ impl SegmentedTable {
         self.segment_mgr
             .check_schema_generation(self.schema_generation)?;
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::merged_read_collected();
+        crate::storage::failpoints::volume::merged_read_collected();
         if self.seal_moved(generation) {
             return Ok(None);
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::cold_volumes_taken();
+        crate::storage::failpoints::volume::cold_volumes_taken();
 
         let tombstones_arc = &view.ts;
 
@@ -924,7 +924,9 @@ impl SegmentedTable {
                 let positions = reach.positions;
                 #[cfg(feature = "test-failpoints")]
                 if !positioned {
-                    crate::test_failpoints::volume_range_pruned(end.saturating_sub(start));
+                    crate::storage::failpoints::volume::volume_range_pruned(
+                        end.saturating_sub(start),
+                    );
                 }
 
                 let mut start = start;

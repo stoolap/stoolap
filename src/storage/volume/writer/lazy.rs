@@ -269,7 +269,7 @@ impl LazyColumns {
     fn load_column(&self, idx: usize) -> std::io::Result<&ColumnData> {
         let col = self.slots[idx].get_or_init(|| {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::column_decoded_whole();
+            crate::storage::failpoints::volume::column_decoded_whole();
             let store = self.compressed_store.as_ref().ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "column data is not loaded")
             })?;

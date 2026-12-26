@@ -279,6 +279,86 @@ fn source_files(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+fn misplaced_failpoint_read(read: &str, own: usize) -> bool {
+    let group = read.strip_prefix('{').unwrap_or(read);
+    let mut braces = 0;
+    group
+        .split(|c| {
+            braces += i32::from(c == '{') - i32::from(c == '}');
+            c == ',' && braces == 0
+        })
+        .any(|path| {
+            let path = path
+                .trim()
+                .trim_end_matches('}')
+                .trim_end()
+                .trim_start_matches("super::");
+            let (module, rest) = path.split_once("::").unwrap_or((path, ""));
+            let module = module.split_whitespace().next().unwrap_or("");
+            module == "test_failpoints"
+                || layer(module).is_some_and(|from| from > own)
+                    && rest
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .any(|name| name == "failpoints")
+        })
+}
+
+#[test]
+fn grouped_failpoint_imports_obey_the_layer_boundary() {
+    let own = layer("storage").unwrap();
+    let misplaced = |text: &str| {
+        root_paths(text, 2)
+            .iter()
+            .any(|read| misplaced_failpoint_read(read, own))
+    };
+    let forbidden = [
+        "use crate::{storage, test_failpoints as fp};",
+        "use super::{super::test_failpoints::count_ids_walked, Other};",
+        "use super::{super::executor::failpoints::program_statement_done, Other};",
+    ];
+    let rejected: Vec<_> = forbidden
+        .into_iter()
+        .filter(|text| misplaced(text))
+        .collect();
+    assert_eq!(rejected, forbidden);
+    assert!(!misplaced(
+        "use super::{super::common::failpoints as fp, Other};"
+    ));
+}
+
+#[test]
+fn layers_read_failpoints_only_from_their_own_layer_or_below() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    source_files(&src, &mut files);
+    let mut invalid = Vec::new();
+    for path in files {
+        let relative = path.strip_prefix(&src).unwrap();
+        let module = relative.iter().next().unwrap().to_str().unwrap();
+        let Some(own) = layer(module.trim_end_matches(".rs")) else {
+            continue;
+        };
+        let depth = relative.iter().count() - usize::from(path.ends_with("mod.rs"));
+        let text = fs::read_to_string(&path).unwrap();
+        let text: String = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        for read in root_paths(&text, depth) {
+            if misplaced_failpoint_read(&read, own) {
+                invalid.push(format!("{}: {read}", relative.display()));
+            }
+        }
+    }
+    invalid.sort_unstable();
+    assert!(
+        invalid.is_empty(),
+        "read failpoints from defining modules in the same layer or below:\n{}",
+        invalid.join("\n")
+    );
+}
+
 #[test]
 fn no_module_reads_a_layer_above_its_own() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

@@ -242,8 +242,8 @@ pub(crate) fn share(
             });
         #[cfg(feature = "test-failpoints")]
         if shared[i] {
-            use crate::test_failpoints::SharedLiteral;
-            crate::test_failpoints::literal_shared(match _place {
+            use crate::executor::failpoints::SharedLiteral;
+            crate::executor::failpoints::literal_shared(match _place {
                 Place::Comparison => SharedLiteral::Comparison,
                 Place::Range => SharedLiteral::Range,
                 Place::List => SharedLiteral::List,

@@ -120,7 +120,7 @@ impl VolumeLoad {
             for at in 0..volume.meta.row_count {
                 insert(volume.get_row(at)?)?;
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::volume_load_row_drained();
+                crate::storage::failpoints::mvcc::volume_load_row_drained();
             }
         }
         Ok(())
@@ -187,7 +187,7 @@ impl MVCCEngine {
         checked: &CompactArc<Schema>,
     ) -> Result<Option<VolumeLoad>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::volume_load_beginning();
+        crate::storage::failpoints::mvcc::volume_load_beginning();
         if !self
             .persistence
             .as_ref()
@@ -340,14 +340,14 @@ impl MVCCEngine {
             .collect();
 
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::volume_load_publishing();
+        crate::storage::failpoints::mvcc::volume_load_publishing();
         // The last point the statement may still stop at
         deadline()?;
         // The DDL guard is held to the marker: a checkpoint writes its
         // manifests under it, so none lists the volumes before the marker
         let ddl = self.ddl_guard();
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::volume_load_ddl_held();
+        crate::storage::failpoints::mvcc::volume_load_ddl_held();
         let commit_fence = self.seal_fence.read();
         let commit_seq = self.registry.start_commit(load.txn_id);
         let publish = store.begin_publish(commit_seq);
@@ -408,7 +408,7 @@ impl MVCCEngine {
             }
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::commit_marker_next();
+        crate::storage::failpoints::mvcc::commit_marker_next();
         if let Err(error) = pm.record_commit(load.txn_id) {
             let ids: Vec<u64> = (load.written.iter()).map(|(_, _, id)| *id).collect();
             mgr.remove_segments(&ids);

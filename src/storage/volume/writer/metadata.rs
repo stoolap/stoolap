@@ -302,7 +302,7 @@ impl VolumeBlooms {
             reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::bloom_filter_read();
+        crate::storage::failpoints::volume::bloom_filter_read();
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(place.words * 8)

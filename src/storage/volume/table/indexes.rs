@@ -211,7 +211,7 @@ impl SegmentedTable {
         };
         #[cfg(feature = "test-failpoints")]
         if is_unique {
-            crate::test_failpoints::index_sealed_keys_read();
+            crate::storage::failpoints::volume::index_sealed_keys_read();
         }
         let mut check = |hot: &[(i64, Vec<Value>)]| match &sealed {
             Some(sealed) => self.judge_hot_against_sealed(name, columns, sealed, hot),
@@ -231,9 +231,9 @@ impl SegmentedTable {
             return Ok(());
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::index_sealed_fill();
+        crate::storage::failpoints::volume::index_sealed_fill();
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::index_filled_from_cold();
+        crate::storage::failpoints::volume::index_filled_from_cold();
         let schema = self.hot.schema();
         let col_indices: Vec<usize> = index
             .column_names()
@@ -383,7 +383,7 @@ impl SegmentedTable {
                         return Ok(false);
                     }
                     #[cfg(any(test, feature = "test-failpoints"))]
-                    crate::test_failpoints::text_probe_key_held(buf.reserved_bytes());
+                    crate::storage::failpoints::volume::text_probe_key_held(buf.reserved_bytes());
                     if refused_by(buf.bytes()) {
                         return Ok(false);
                     }
@@ -498,7 +498,9 @@ impl SegmentedTable {
                     return Ok(None);
                 };
                 #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::text_probe_key_held(scratch.key.reserved_bytes());
+                crate::storage::failpoints::volume::text_probe_key_held(
+                    scratch.key.reserved_bytes(),
+                );
                 (def, 0, 0, Some(split))
             }
         };
@@ -559,7 +561,7 @@ impl SegmentedTable {
                 SideAdmission::Probe(side) => side,
             };
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::equality_probe_reader_taken();
+            crate::storage::failpoints::volume::equality_probe_reader_taken();
             let mut reader = match side.reader_in(def.identity, window, &mut scratch.reader) {
                 Ok(reader) => reader,
                 Err(error) if is_refused(&error) => {

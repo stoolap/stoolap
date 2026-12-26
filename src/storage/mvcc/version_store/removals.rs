@@ -371,7 +371,7 @@ impl VersionStore {
                 return;
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::restore_add_refused();
+            crate::storage::failpoints::mvcc::restore_add_refused();
             std::thread::yield_now();
         }
     }
@@ -401,13 +401,13 @@ impl VersionStore {
     ) -> bool {
         if self.removal_seq.load(Ordering::SeqCst) <= view.floor() {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::removal_history_read(0);
+            crate::storage::failpoints::mvcc::removal_history_read(0);
             return true;
         }
         let history = self.removal_history.read();
         if history.evicted_stamp >= view.seq() {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::removal_history_read(2);
+            crate::storage::failpoints::mvcc::removal_history_read(2);
             return false;
         }
         let from = history
@@ -430,11 +430,11 @@ impl VersionStore {
             .sum();
         if publishing + (history.appended - before) as usize > REMOVAL_PROBE_CAP {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::removal_history_read(3);
+            crate::storage::failpoints::mvcc::removal_history_read(3);
             return false;
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::removal_history_read(1);
+        crate::storage::failpoints::mvcc::removal_history_read(1);
         out.extend(
             history
                 .publishing

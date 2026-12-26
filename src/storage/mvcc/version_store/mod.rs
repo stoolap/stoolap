@@ -672,7 +672,7 @@ impl VersionStore {
     fn snapshot_versions(&self) -> crate::common::CowBTree<VersionChainEntry> {
         let versions = self.versions.read().clone();
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::version_root_captured();
+        crate::storage::failpoints::mvcc::version_root_captured();
         versions
     }
 
@@ -727,7 +727,7 @@ impl VersionStore {
         while self.inserters.fetch_add(1, Ordering::AcqRel) & LOWERING != 0 {
             self.inserters.fetch_sub(1, Ordering::AcqRel);
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::inserter_waiting();
+            crate::storage::failpoints::mvcc::inserter_waiting();
             drop(self.lowering.lock());
         }
     }
@@ -746,7 +746,7 @@ impl VersionStore {
             .ok()?;
         let _closed = InsertersClosed(&self.inserters);
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::inserters_closed();
+        crate::storage::failpoints::mvcc::inserters_closed();
         Some(lower())
     }
 
@@ -775,7 +775,7 @@ impl VersionStore {
             live
         };
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::live_rows_read();
+        crate::storage::failpoints::mvcc::live_rows_read();
         let open_at = deleted.iter().position(|&(_, txn_id)| open(txn_id));
         // A deletion seen ended may have been taken back since, its commit
         // putting the row back before the transaction ends, and the row
@@ -1024,7 +1024,7 @@ impl VersionStore {
     #[inline]
     pub fn release_row_claims_batch(&self, row_ids: &[i64], txn_id: i64) {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::claim_batch_released(row_ids.len());
+        crate::storage::failpoints::mvcc::claim_batch_released(row_ids.len());
         let mut map = self.uncommitted_writes.write();
         for &row_id in row_ids {
             if let Some(&v) = map.get(row_id)

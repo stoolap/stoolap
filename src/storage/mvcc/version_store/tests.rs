@@ -229,7 +229,7 @@ fn gathering_seen_ids_holds_no_lock_a_writer_waits_on() {
     }
     let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (writer, done) = (Arc::clone(&store), Arc::clone(&wrote));
-    crate::test_failpoints::after_version_root(move || {
+    crate::storage::failpoints::mvcc::after_version_root(move || {
         assert!(writer.versions.try_write().is_some(), "lock held");
         writer.add_version(5_000, RowVersion::new(1, Row::from(vec![Value::from(0)])));
         done.store(true, Ordering::SeqCst);
@@ -832,7 +832,7 @@ fn test_multi_column_grouped_pass_stops_soon_after_a_commit_begins_publishing() 
 
     let hold = std::rc::Rc::new(std::cell::RefCell::new(None));
     let (publisher, handle) = (Arc::clone(&store), std::rc::Rc::clone(&hold));
-    crate::test_failpoints::on_grouped_slot(100, move || {
+    crate::storage::failpoints::mvcc::on_grouped_slot(100, move || {
         *handle.borrow_mut() = Some(publisher.begin_publish(0));
     });
     let results = store
@@ -843,7 +843,7 @@ fn test_multi_column_grouped_pass_stops_soon_after_a_commit_begins_publishing() 
             Deadline::NONE,
         )
         .unwrap();
-    let after = crate::test_failpoints::grouped_slots_after_hook();
+    let after = crate::storage::failpoints::mvcc::grouped_slots_after_hook();
     drop(hold.borrow_mut().take().expect("the pass reached the slot"));
     assert!(results.is_none(), "a pass a commit published into answers");
     let after = after.expect("the multi-column pass reached the slot");
@@ -3149,7 +3149,7 @@ fn gc_clears_a_slots_identity_under_the_versions_lock() {
 
     let held = Arc::new(std::sync::Mutex::new(None));
     let (seen, gc_store) = (held.clone(), store.clone());
-    crate::test_failpoints::after_arena_meta_cleared(move || {
+    crate::storage::failpoints::mvcc::after_arena_meta_cleared(move || {
         *seen.lock().unwrap() = Some(gc_store.versions.try_write().is_none());
     });
     assert_eq!(store.cleanup_deleted_rows(std::time::Duration::ZERO), 1);
@@ -3176,7 +3176,7 @@ fn gc_releases_no_slot_a_truncate_gave_a_new_row() {
     // The new row takes the reclaimed row's slot between the versions
     // lock and the release of the slots
     let gc_store = store.clone();
-    crate::test_failpoints::after_gc_rows_removed(move || {
+    crate::storage::failpoints::mvcc::after_gc_rows_removed(move || {
         gc_store.truncate_all().unwrap();
         gc_store.add_version(5, RowVersion::new(3, Row::from(vec![Value::from(5)])));
     });

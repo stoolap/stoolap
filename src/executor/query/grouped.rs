@@ -483,7 +483,7 @@ impl Executor {
             return Err(Error::internal("a grouped statement without its table"));
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::grouped_table_opening();
+        crate::executor::failpoints::grouped_table_opening();
         let name = &table_source.name.value_lower;
         let table = self.prepared_table(name, ctx, None)?;
         held.table_fits(&table.schema_arc())?;
@@ -635,7 +635,7 @@ impl Executor {
             Some(plan.cap)
         };
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::join_side_ran();
+        crate::executor::failpoints::join_side_ran();
         let (outer_result, outer_cols, outer_bounded, outer_token) =
             self.read_join_side(&join_source.left, &ctx_join, left, None, outer_limit, 0)?;
         if outer_cols[..] != all_columns[..outer_len] {
@@ -929,7 +929,7 @@ impl Executor {
             let next = next_left_chunk(fetched, groups.len(), want);
             outer_limit = Some(next);
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::join_next_chunk();
+            crate::executor::failpoints::join_next_chunk();
             let window = LeftWindow {
                 offset: fetched,
                 cap: next,

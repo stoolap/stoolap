@@ -221,7 +221,7 @@ impl Executor {
         let write = match stmt {
             DmlStatement::Update(update) => {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::compile_schema_read();
+                crate::executor::failpoints::compile_schema_read();
                 let Some(columns) = self.planned_sets(update, &schema, (table, pk))? else {
                     return Ok(None);
                 };
@@ -416,7 +416,7 @@ impl Executor {
             },
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::compiled_epoch_checked();
+        crate::executor::failpoints::compiled_epoch_checked();
         let DmlWrite::Update(columns) = &plan.write else {
             return or_normal_path(self.write_planned_dml(plan, key, Vec::new(), &[], ctx, in_txn));
         };

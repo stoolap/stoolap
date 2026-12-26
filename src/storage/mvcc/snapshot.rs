@@ -910,7 +910,9 @@ impl SnapshotWriter {
     /// Append a single row version with its row_id
     pub fn append_row(&mut self, row_id: i64, version: &RowVersion) -> Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
-        if crate::test_failpoints::SNAPSHOT_WRITE_FAIL.load(std::sync::atomic::Ordering::Acquire) {
+        if crate::storage::failpoints::persistence::SNAPSHOT_WRITE_FAIL
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return Err(Error::internal("failpoint: snapshot write"));
         }
 
@@ -988,7 +990,9 @@ impl SnapshotWriter {
     /// the entire file, which significantly improves performance for large snapshots.
     pub fn finalize(&mut self) -> Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
-        if crate::test_failpoints::SNAPSHOT_SYNC_FAIL.load(std::sync::atomic::Ordering::Acquire) {
+        if crate::storage::failpoints::persistence::SNAPSHOT_SYNC_FAIL
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return Err(Error::internal("failpoint: snapshot sync"));
         }
 

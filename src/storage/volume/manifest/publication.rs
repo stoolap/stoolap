@@ -332,7 +332,8 @@ impl SegmentManager {
                         .is_some_and(|cs| same_visible(&cs.visible, base))
                 });
             #[cfg(feature = "test-failpoints")]
-            let fresh = fresh && !crate::test_failpoints::seal_registration_forced_stale();
+            let fresh =
+                fresh && !crate::storage::failpoints::volume::seal_registration_forced_stale();
             if !fresh {
                 return Ok(Err((volumes, prepared)));
             }
@@ -399,7 +400,7 @@ impl SegmentManager {
             *segments = Arc::new(new_map);
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::seal_generation_moved();
+        crate::storage::failpoints::volume::seal_generation_moved();
         self.invalidate_count();
         self.has_segments_flag
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -492,7 +493,7 @@ impl SegmentManager {
                     .store(false, std::sync::atomic::Ordering::Relaxed);
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::segments_clearing();
+            crate::storage::failpoints::volume::segments_clearing();
             *self.tombstones.write() = Arc::new(KeyMap::default());
         }
         self.key_order_verdicts.lock().clear();
@@ -502,7 +503,7 @@ impl SegmentManager {
         self.has_unborn
             .store(false, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::clear_before_generation();
+        crate::storage::failpoints::volume::clear_before_generation();
         // Clearing takes rows away as much as a seal does, so a reader that
         // took the generation before it must see the change after
         self.seal_generation

@@ -103,7 +103,7 @@ impl Table for MVCCTable {
             #[cfg(feature = "test-failpoints")]
             {
                 written += 1;
-                crate::test_failpoints::batch_rows_written(written);
+                crate::storage::failpoints::volume::batch_rows_written(written);
             }
         }
         Ok(())
@@ -533,14 +533,15 @@ impl Table for MVCCTable {
                 if !rows_to_delete.is_empty() {
                     #[cfg(feature = "test-failpoints")]
                     if hot_start < rows_to_delete.len() {
-                        crate::test_failpoints::delete_rows_passed();
+                        crate::storage::failpoints::mvcc::delete_rows_passed();
                     }
                     #[cfg(feature = "test-failpoints")]
                     for (&(row_id, _), writer) in rows_to_delete.as_slice()[hot_start..]
                         .iter()
                         .zip(remaining_row_ids.iter_mut())
                     {
-                        *writer = crate::test_failpoints::delete_writer_read(row_id, *writer);
+                        *writer =
+                            crate::storage::failpoints::mvcc::delete_writer_read(row_id, *writer);
                     }
                     let mut writes = self.writes()?;
                     let payloads = rows_to_delete
@@ -618,10 +619,13 @@ impl Table for MVCCTable {
                 }
 
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::delete_rows_passed();
+                crate::storage::failpoints::mvcc::delete_rows_passed();
                 #[cfg(feature = "test-failpoints")]
                 let version = crate::storage::mvcc::RowVersion {
-                    txn_id: crate::test_failpoints::delete_writer_read(row_id, version.txn_id),
+                    txn_id: crate::storage::failpoints::mvcc::delete_writer_read(
+                        row_id,
+                        version.txn_id,
+                    ),
                     ..version
                 };
                 let mut writes = self.writes()?;
@@ -892,7 +896,7 @@ impl Table for MVCCTable {
                 ascending,
                 &mut |row_id, key_value| {
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::hot_top_k_visited();
+                    crate::storage::failpoints::mvcc::hot_top_k_visited();
                     if timed {
                         unpaid += 1;
                         if unpaid == CHARGE_BEAT {
@@ -1130,7 +1134,7 @@ impl Table for MVCCTable {
             return Ok(None);
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("tbl.walk_btree_groups");
+        crate::storage::failpoints::volume::note_read("tbl.walk_btree_groups");
         // No volume can ever move a row out of this table's index, so the walk
         // reads it directly and the callback runs under the index lock
         match index.for_each_group(f) {
@@ -1442,7 +1446,7 @@ impl Table for MVCCTable {
             index.add_batch_slice(&entry_refs)?;
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::index_filled();
+        crate::storage::failpoints::mvcc::index_filled();
         judge.fill(&*index)?;
         self.check_local_unique(&*index, &col_indices)?;
         judge.judge(&entries)?;
@@ -1558,7 +1562,7 @@ impl Table for MVCCTable {
             index.add_batch_slice(&entry_refs)?;
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::index_filled();
+        crate::storage::failpoints::mvcc::index_filled();
         judge.fill(&*index)?;
         self.check_local_unique(&*index, &[col_idx])?;
 
@@ -1896,7 +1900,7 @@ impl Table for MVCCTable {
             index.add_batch_slice(&entry_refs)?;
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::index_filled();
+        crate::storage::failpoints::mvcc::index_filled();
         self.check_local_unique(&index, &[col_idx])?;
         judge.judge(&entries)?;
 
@@ -2073,7 +2077,7 @@ impl Table for MVCCTable {
             return Ok(None);
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::ordered_values_sorted(all_values.len());
+        crate::storage::failpoints::mvcc::ordered_values_sorted(all_values.len());
 
         // No value leaves ORDER BY + LIMIT to the regular query execution path
         if all_values.is_empty() {
@@ -2193,7 +2197,7 @@ impl Table for MVCCTable {
         let walked =
             index.walk_keys_ordered(ascending, &nulls_first, tied_most, &mut |row_id, key| {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::hot_top_k_visited();
+                crate::storage::failpoints::mvcc::hot_top_k_visited();
                 visits += 1;
                 if visits % 100 == 0 && deadline.charge(DeadlineSite::IndexWalk, 100).is_err() {
                     cancel = true;

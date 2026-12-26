@@ -65,7 +65,7 @@ fn compile_once_in(
     blocks: bool,
 ) -> Result<Program> {
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::one_shot_compiled();
+    crate::expr::failpoints::one_shot_compiled();
     let empty: &[String] = &[];
     let compile = CompileContext::new(empty, registry);
     let compile = match blocks {
@@ -88,7 +88,7 @@ pub(crate) fn evaluate_with(
     // A literal or a parameter is the value its program would load
     if let Some(value) = literal_value(expr) {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::one_shot_literal_read();
+        crate::expr::failpoints::one_shot_literal_read();
         return Ok(value);
     }
     let row = Row::new();

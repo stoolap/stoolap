@@ -238,7 +238,7 @@ impl ColumnDict {
                 return Arc::from(Vec::new());
             };
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::dictionary_built();
+            crate::storage::failpoints::volume::dictionary_built();
             let mut from = dict.start_of(start);
             dict.ends[start..end]
                 .iter()
@@ -262,7 +262,7 @@ impl ColumnDict {
                     let entry = &dict.text.as_bytes()[from..to as usize];
                     from = to as usize;
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::dictionary_text_visited();
+                    crate::storage::failpoints::volume::dictionary_text_visited();
                     entry
                 }));
             }
@@ -350,7 +350,7 @@ fn next_store_id() -> usize {
 impl Drop for CompressedBlockStore {
     fn drop(&mut self) {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::block_store_dropped();
+        crate::storage::failpoints::volume::block_store_dropped();
         super::group_cache::DECODED_GROUPS.remove_store(self.id);
     }
 }
@@ -423,7 +423,7 @@ impl CompressedBlockStore {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "group index out of range")
         })?;
         #[cfg(feature = "test-failpoints")]
-        if crate::test_failpoints::group_decode_fails(col_idx, group_idx) {
+        if crate::storage::failpoints::volume::group_decode_fails(col_idx, group_idx) {
             return Err(std::io::Error::other("damaged group block"));
         }
         super::group_cache::DECODED_GROUPS.get_or_decode((self.id, key_col, key_group), || {
@@ -434,7 +434,7 @@ impl CompressedBlockStore {
             self.decoded_groups
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::group_column_decoded(col_idx, group_idx);
+            crate::storage::failpoints::volume::group_column_decoded(col_idx, group_idx);
             self.decompress_group_in(col_idx, group_idx, ahead)
         })
     }
@@ -745,7 +745,7 @@ impl CompressedBlockStore {
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
                 scratch.resize(len, 0);
                 #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::block_file_read();
+                crate::storage::failpoints::volume::block_file_read();
                 let reader = file.block_reader()?;
                 if let (Some(ahead), Some(offsets), Some(lens)) =
                     (ahead, offsets.get(col_idx), lens.get(col_idx))
@@ -1099,7 +1099,7 @@ impl CompressedBlockStore {
         ext_type: DataType,
     ) -> std::io::Result<ColumnData> {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::block_decoded();
+        crate::storage::failpoints::volume::block_decoded();
         let (decomp_len, group_rows) = self.block_layout(col_idx, gi, type_tag, num_groups)?;
         let raw_bytes = if block.len() == decomp_len {
             return deserialize_column_block(
@@ -1198,7 +1198,7 @@ impl CompressedBlockStore {
         bytes_offsets_out: Option<&mut Vec<(u64, u64)>>,
     ) -> std::io::Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::block_decoded();
+        crate::storage::failpoints::volume::block_decoded();
         let (decomp_len, group_rows) = self.block_layout(col_idx, gi, type_tag, num_groups)?;
         if block.len() == decomp_len {
             return deserialize_column_block_into(

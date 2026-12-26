@@ -271,7 +271,7 @@ impl RowArena {
             self.resets.load(Ordering::Relaxed)
         };
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::arena_meta_cleared();
+        crate::storage::failpoints::mvcc::arena_meta_cleared();
         resets
     }
 

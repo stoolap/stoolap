@@ -783,7 +783,7 @@ impl ExprVM {
         ctx: &'a ExecuteContext<'a>,
     ) -> Result<Value> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::program_ran(program);
+        crate::expr::failpoints::program_ran(program);
         let mut stack = Stack::new();
 
         let ops = program.ops();
@@ -1905,7 +1905,7 @@ impl ExprVM {
     #[inline]
     pub fn execute_bool(&mut self, program: &Program, ctx: &ExecuteContext) -> bool {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::program_ran(program);
+        crate::expr::failpoints::program_ran(program);
         if Self::runs_chain(program, ctx) {
             return Self::chain(program.ops(), ctx) == Some(true);
         }
@@ -1950,7 +1950,7 @@ impl ExprVM {
         ctx: &ExecuteContext,
     ) -> crate::core::Result<bool> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::program_ran(program);
+        crate::expr::failpoints::program_ran(program);
         if Self::runs_chain(program, ctx) {
             return Ok(Self::chain(program.ops(), ctx) == Some(true));
         }

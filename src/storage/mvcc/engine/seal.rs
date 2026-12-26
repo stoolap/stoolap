@@ -261,7 +261,7 @@ impl MVCCEngine {
         const REMOVE_BATCH_SIZE: usize = 50_000;
 
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::seal_candidates_chosen();
+        crate::storage::failpoints::volume::seal_candidates_chosen();
         for (table_name, store, has_segments) in candidates {
             // The manager and the schema are the store's table's: taken
             // together under the DDL guard, while the name still names it
@@ -275,12 +275,12 @@ impl MVCCEngine {
             let generation = mgr.schema_generation();
             if generation & 1 != 0 {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::seal_passed_changing_table();
+                crate::storage::failpoints::volume::seal_passed_changing_table();
                 continue;
             }
             let definition = mgr.definition_epoch();
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::seal_manager_taken();
+            crate::storage::failpoints::volume::seal_manager_taken();
             let (schema, sealed_schema_version) = {
                 let schemas = self.schemas.read();
                 match schemas.get(&table_name) {
@@ -293,7 +293,7 @@ impl MVCCEngine {
             };
             drop(ddl);
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::maintenance_schema_taken();
+            crate::storage::failpoints::volume::maintenance_schema_taken();
 
             // Extract rows AND a CowBTree snapshot (O(1) Arc clone).
             // The snapshot records each row's txn_id at extraction time.
@@ -304,7 +304,7 @@ impl MVCCEngine {
             // that starts between those points would otherwise cause phantom reads.
             let per_table_cutoff = self.registry.min_reader_seq();
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::seal_cutoff_read();
+            crate::storage::failpoints::volume::seal_cutoff_read();
             let (mut all_rows, extraction_snapshot) = if let Some(cutoff) = per_table_cutoff {
                 store.extract_for_seal_with_cutoff(cutoff)
             } else {
@@ -438,9 +438,9 @@ impl MVCCEngine {
             // index after the cleanup took its list of indexes. Index and
             // column DDL wait for the whole fence section meanwhile.
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::side_files_built();
+            crate::storage::failpoints::volume::side_files_built();
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::seal_volumes_built();
+            crate::storage::failpoints::volume::seal_volumes_built();
             let ddl = self.ddl_guard();
             // Built before a change of a column's definition, or of the
             // table the name names, since: the volumes go and the rows stay
@@ -456,7 +456,7 @@ impl MVCCEngine {
                     crate::storage::volume::secondary::retire_side_of(path);
                 }
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::stale_publication_discarded();
+                crate::storage::failpoints::volume::stale_publication_discarded();
                 continue;
             }
             let mut stale_sides: Vec<Arc<crate::storage::volume::secondary::IndexFile>> =
@@ -473,7 +473,7 @@ impl MVCCEngine {
                 }
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::side_files_compared();
+            crate::storage::failpoints::volume::side_files_compared();
             // The rows of older segments the new volumes hold again, and the
             // entries to publish, decided before the fence; under it only the
             // seal sequence is stamped
@@ -617,7 +617,7 @@ impl MVCCEngine {
                     index_cleanups.push(cleanup);
                 }
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::seal_rows_removed();
+                crate::storage::failpoints::volume::seal_rows_removed();
 
                 if let Some(max_id) = all_rows.iter().map(|(id, _)| *id).max() {
                     let current = store.get_auto_increment_counter();
@@ -632,7 +632,7 @@ impl MVCCEngine {
                     store.remove_sealed_index_entries(cleanup, &all_rows, &mut cleaners);
                 }
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::seal_indexes_cleaned();
+                crate::storage::failpoints::volume::seal_indexes_cleaned();
 
                 // Clear tombstones for sealed row_ids INSIDE the fence.
                 {

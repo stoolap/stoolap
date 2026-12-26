@@ -308,7 +308,7 @@ impl HotScanner {
                         .map_or(Ok(true), |filter| filter.passes(row))
                 })?;
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::hot_ids_stepped();
+                crate::storage::failpoints::mvcc::hot_ids_stepped();
                 more
             }
         };
@@ -353,7 +353,7 @@ impl HotScanner {
 #[inline(always)]
 fn stepped() {
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::hot_scan_stepped();
+    crate::storage::failpoints::mvcc::hot_scan_stepped();
 }
 
 impl Scanner for HotScanner {

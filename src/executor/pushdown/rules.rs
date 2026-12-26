@@ -64,8 +64,8 @@ fn extract_literal_with_ctx(expr: &ast::Expression, ctx: &PushdownContext<'_>) -
     if matches!(expr, ast::Expression::Infix(_) | ast::Expression::Prefix(_))
         || matches!(expr, ast::Expression::FunctionCall(fc) if fc.arguments.is_empty())
     {
-        crate::test_failpoints::general_path_reached(
-            crate::test_failpoints::GeneralPath::PushdownConstant,
+        crate::executor::failpoints::general_path_reached(
+            crate::executor::failpoints::GeneralPath::PushdownConstant,
         );
     }
     match expr {

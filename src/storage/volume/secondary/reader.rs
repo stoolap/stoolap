@@ -846,7 +846,7 @@ impl Reader {
         let col = column_of(self)?;
         let room = KEYS_PER_PAGE.min(col.n_keys as usize);
         #[cfg(feature = "test-failpoints")]
-        if crate::test_failpoints::key_copies_refused() {
+        if crate::storage::failpoints::volume::key_copies_refused() {
             return Err(refused("a key page's copy, by the test"));
         }
         let _copies = INDEX_PAGES
@@ -1290,7 +1290,7 @@ fn next_window_with(
 
 fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(any(test, feature = "test-failpoints"))]
-    crate::test_failpoints::side_file_read();
+    crate::storage::failpoints::volume::side_file_read();
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;

@@ -244,7 +244,7 @@ impl SegmentedTable {
             self.sealed_rows_into(row_ids, sealed, &lookup, buffer, held)?;
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::row_ids_classified();
+        crate::storage::failpoints::volume::row_ids_classified();
 
         if !hot_ids.is_empty() {
             self.hot
@@ -276,7 +276,7 @@ impl SegmentedTable {
         deadline: Deadline,
     ) -> Result<()> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.fetch_rows_by_ids_into");
+        crate::storage::failpoints::volume::note_read("seg.fetch_rows_by_ids_into");
         // Taken before the hot-only attempt, so a refused one's rows go too
         let start = buffer.len();
         if let Some(result) =
@@ -326,7 +326,7 @@ impl SegmentedTable {
             return Ok(None);
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::segment_row_hot_checked();
+        crate::storage::failpoints::volume::segment_row_hot_checked();
         // Check committed tombstones (snapshot-aware: newer tombstones are invisible)
         if self.is_row_tombstoned(&view.ts, row_id, cut) {
             return Ok(None);

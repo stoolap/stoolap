@@ -595,7 +595,7 @@ impl QuantifiedMembers {
             None => {
                 for member in self.members.iter() {
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::quantified_member_compared();
+                    crate::expr::failpoints::quantified_member_compared();
                     match by_contract(member, value) {
                         Some(result) if result == decides => return Some(decides),
                         Some(_) => {}

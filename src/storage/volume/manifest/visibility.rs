@@ -391,7 +391,7 @@ pub(super) fn tombstoned_visible(
         let k = bounds
             .binary_search_by(|b| {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::count_bounds_probe();
+                crate::storage::failpoints::volume::count_bounds_probe();
                 b.0.cmp(id)
             })
             .ok()?;
@@ -418,7 +418,7 @@ pub(super) fn tombstoned_visible(
         }
         let ids = &cs.volume.meta.row_ids;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::count_ids_walk(ids.len());
+        crate::storage::failpoints::volume::count_ids_walk(ids.len());
         let mut live = 0usize;
         for (i, row_id) in ids.iter().enumerate() {
             if !cs.is_visible(i) {

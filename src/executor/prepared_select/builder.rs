@@ -170,9 +170,9 @@ impl Builder<'_> {
                 .collect(),
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_slots(self.next_slot);
+        crate::executor::failpoints::prepared_slots(self.next_slot);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_blocks(subqueries.len());
+        crate::executor::failpoints::prepared_blocks(subqueries.len());
         let blocks = PreparedBlocks {
             param_count,
             slot_count: self.next_slot,
@@ -692,7 +692,7 @@ impl Builder<'_> {
             .map_err(|_| Error::internal("too many prepared subqueries"))?;
         self.subqueries.push(None);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::block_bound();
+        crate::executor::failpoints::block_bound();
         let unnamed = ScopeTable::unnamed();
         let mut scopes = Vec::with_capacity(outer.len() + 1);
         scopes.push(&unnamed);
@@ -1490,7 +1490,7 @@ impl Builder<'_> {
             .map_err(|_| Error::internal("too many prepared subqueries"))?;
         self.subqueries.push(None);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::block_bound();
+        crate::executor::failpoints::block_bound();
 
         let mut scopes: Vec<&ScopeTable> = Vec::with_capacity(outer.len() + 1);
         scopes.push(&scope);

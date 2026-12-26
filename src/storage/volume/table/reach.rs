@@ -185,7 +185,7 @@ impl WalkVolume<'_> {
                 charged_end = to;
                 for i in from..to {
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::write_group_visibility_probed();
+                    crate::storage::failpoints::volume::write_group_visibility_probed();
                     if shows(i)? {
                         charged_end = i + 1;
                         shown = true;
@@ -223,7 +223,7 @@ impl WalkVolume<'_> {
             }
             if decided {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::write_group_narrowed(candidates.len());
+                crate::storage::failpoints::volume::write_group_narrowed(candidates.len());
                 // Charge only unprobed rows that `each` will not visit.
                 let first_uncharged = candidates.partition_point(|&i| i < charged_end);
                 let skipped = hi - charged_end - (candidates.len() - first_uncharged);
@@ -421,7 +421,7 @@ impl SegmentedTable {
             self.hot.collect_hot_row_ids_into(&mut hot_skip);
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::hot_ids_gathered_for_write();
+        crate::storage::failpoints::volume::hot_ids_gathered_for_write();
         self.segment_mgr
             .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
         Ok(HotDecides::Gathered(hot_skip))
@@ -539,13 +539,13 @@ impl SegmentedTable {
         if count * SIDE_SCAN_SHARE > rows.max(1) {
             #[cfg(feature = "test-failpoints")]
             if last {
-                crate::test_failpoints::side_scan_decided();
+                crate::storage::failpoints::volume::side_scan_decided();
             }
             return scanned(&READS.cost_scans);
         }
         READS.count(&READS.candidates, count);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::side_walk_decided(count);
+        crate::storage::failpoints::volume::side_walk_decided(count);
         drop(reader);
         Ok(SideDecision::Walk(Box::new(SidePlan::new(
             Arc::clone(&side),
@@ -673,7 +673,7 @@ impl SegmentedTable {
                 }
                 UniqueCandidates::Positions(positions) => {
                     #[cfg(any(test, feature = "test-failpoints"))]
-                    crate::test_failpoints::unique_read_candidates(positions.len());
+                    crate::storage::failpoints::volume::unique_read_candidates(positions.len());
                     return UniqueDecision::Positions(positions);
                 }
             }
@@ -916,7 +916,7 @@ impl SegmentedTable {
         if estimate * SIDE_SCAN_SHARE > rows.max(1) {
             #[cfg(feature = "test-failpoints")]
             if last {
-                crate::test_failpoints::side_scan_decided();
+                crate::storage::failpoints::volume::side_scan_decided();
             }
             return scanned(&READS.cost_scans);
         }

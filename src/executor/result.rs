@@ -959,7 +959,7 @@ impl OrderLimitPath {
     #[inline]
     pub(crate) fn taken(self) {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::order_limit_path_taken(self as usize);
+        crate::executor::failpoints::order_limit_path_taken(self as usize);
         crate::common::path_trace::note("order_limit", self.name());
     }
 
@@ -1198,7 +1198,7 @@ impl DistinctPath {
     #[inline]
     pub(crate) fn taken(self) {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::distinct_path_taken(self as usize);
+        crate::executor::failpoints::distinct_path_taken(self as usize);
         crate::common::path_trace::note("distinct", self.name());
     }
 

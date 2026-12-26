@@ -100,7 +100,7 @@ impl MVCCEngine {
         // Fall back to cold segments for rows not found in hot
         if result.len() < row_ids.len() {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::pk_hot_rows_fetched();
+            crate::storage::failpoints::mvcc::pk_hot_rows_fetched();
             let mgr = self.get_or_create_segment_manager(table_name);
             // Hot rows found before the truncate count are read again after
             // it, and a truncate around the cold read is waited out and retried,
@@ -112,7 +112,7 @@ impl MVCCEngine {
                 if mgr.is_destruction_in_progress() {
                     while mgr.is_destruction_in_progress() {
                         #[cfg(feature = "test-failpoints")]
-                        crate::test_failpoints::destruction_waited();
+                        crate::storage::failpoints::volume::destruction_waited();
                         std::thread::yield_now();
                     }
                     stale = true;
@@ -279,7 +279,7 @@ impl MVCCEngine {
         }
         self.ddl.check_reserved(store)?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::before_index_get_manager();
+        crate::storage::failpoints::mvcc::before_index_get_manager();
         // Taken before the name is checked, so a write the table takes under
         // another name after the check ends the read
         let Some(epoch) = store.publish_epoch_if_quiet() else {
@@ -291,7 +291,7 @@ impl MVCCEngine {
         let mgr = mgrs.get(table_name).cloned();
         drop(mgrs);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::index_get_manager_taken();
+        crate::storage::failpoints::mvcc::index_get_manager_taken();
         if !self
             .get_version_store(table_name)
             .is_ok_and(|named| Arc::ptr_eq(&named, store))
@@ -304,7 +304,7 @@ impl MVCCEngine {
             return Ok(None);
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::index_get_name_checked();
+        crate::storage::failpoints::mvcc::index_get_name_checked();
         // Ids taken in a settled state; only a persisting database seals
         let generation = match &mgr {
             Some(mgr) => {
@@ -348,7 +348,7 @@ impl MVCCEngine {
             return Ok(None);
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::index_get_ids_taken();
+        crate::storage::failpoints::mvcc::index_get_ids_taken();
         // The rows are hot as their ids were; one gone, sealed or deleted, ends the read
         let rows = store.get_visible_versions_batch(&ids, (INVALID_TRANSACTION_ID + 1).into());
         if rows.len() < ids.len()
@@ -420,7 +420,7 @@ impl MVCCEngine {
             return Ok(None);
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::index_get_ids_taken();
+        crate::storage::failpoints::mvcc::index_get_ids_taken();
         let key = ComparisonExpr::eq(name, value.clone()).with_column_index(column);
         let mut rows = crate::core::RowVec::with_capacity(ids.len());
         table.fetch_rows_needed_into(
@@ -519,7 +519,7 @@ impl MVCCEngine {
                     .map_or(Value::null_unknown(), super::table::absent_cell);
                 let snapshot = mgr.cold_snapshot();
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::unique_read_cold_snapshot_taken();
+                crate::storage::failpoints::mvcc::unique_read_cold_snapshot_taken();
                 let loads = crate::storage::volume::manifest::ColdLoads::default();
                 let found = mgr.find_row_id_by_values_with_snapshot(
                     &snapshot,
@@ -566,7 +566,7 @@ impl MVCCEngine {
             view: Some(view),
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("engine.fetch_hot_rows_at");
+        crate::storage::failpoints::volume::note_read("engine.fetch_hot_rows_at");
         let result = match deadline.is_none() {
             true => store.get_visible_versions_batch(row_ids, reader),
             false => store.get_visible_versions_batch_charged(row_ids, reader, deadline)?,

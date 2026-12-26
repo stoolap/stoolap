@@ -170,7 +170,7 @@ impl SegmentedTable {
         }
         let out = f(&*self.hot);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::unsealed_read();
+        crate::storage::failpoints::volume::unsealed_read();
         // A truncate that took volumes away under this call leaves it None
         (!self.destruction_since(begun)).then_some(out)
     }
@@ -195,7 +195,7 @@ impl SegmentedTable {
         while self.segment_mgr.is_destruction_in_progress() {
             if !noted {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::destruction_waited();
+                crate::storage::failpoints::volume::destruction_waited();
                 noted = true;
             }
             std::thread::yield_now();
@@ -279,7 +279,7 @@ impl SegmentedTable {
                     self.view_held()?;
                 }
                 #[cfg(feature = "test-failpoints")]
-                None => crate::test_failpoints::seal_retried(),
+                None => crate::storage::failpoints::volume::seal_retried(),
                 #[cfg(not(feature = "test-failpoints"))]
                 None => {}
             }
@@ -307,14 +307,14 @@ impl SegmentedTable {
     pub(super) fn cold_volumes(&self, lazy: bool) -> Result<ColdView> {
         let tombstones = self.segment_mgr.tombstone_set_arc();
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::cold_view_begun();
+        crate::storage::failpoints::volume::cold_view_begun();
         let volumes = if lazy {
             self.segment_mgr.get_volumes_newest_first_lazy()
         } else {
             self.segment_mgr.get_volumes_newest_first()?
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::cold_view_taken();
+        crate::storage::failpoints::volume::cold_view_taken();
         Ok((tombstones, self.newest_born(volumes)))
     }
 
@@ -322,7 +322,7 @@ impl SegmentedTable {
     /// sealed copies, read after the volumes they hide rows of
     fn hide_hot_copies(&self, hot_skip: &mut KeySet<i64>) {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.hide_hot_copies");
+        crate::storage::failpoints::volume::note_read("seg.hide_hot_copies");
         self.hot.collect_hot_row_ids_into(hot_skip);
         self.segment_mgr
             .insert_pending_tombstones_into(self.pending(), hot_skip);

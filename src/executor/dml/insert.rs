@@ -430,8 +430,8 @@ impl Executor {
             for (at, program) in programs.iter().enumerate() {
                 if let Some(program) = program {
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::prepared_dml_site_ran(
-                        crate::test_failpoints::PreparedDmlSite::InsertValues,
+                    crate::executor::failpoints::prepared_dml_site_ran(
+                        crate::executor::failpoints::PreparedDmlSite::InsertValues,
                     );
                     answers.push(((row, at), vm.execute(program, &exec)?));
                 }
@@ -522,7 +522,7 @@ impl Executor {
         // Drop the lock before doing work
         drop(active_tx);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::dml_table_opened();
+        crate::executor::failpoints::dml_table_opened();
         // An upsert judges each row's keys against the rows before it, its
         // own earlier rows included; ON CONFLICT DO UPDATE refuses a row it
         // inserted or updated
@@ -1046,7 +1046,7 @@ impl Executor {
             if should_auto_commit && let Some(mut tx) = standalone_tx {
                 #[cfg(feature = "test-failpoints")]
                 if stmt.on_duplicate || stmt.do_nothing {
-                    crate::test_failpoints::insert_autocommitting();
+                    crate::executor::failpoints::insert_autocommitting();
                 }
                 match tx.commit() {
                     Ok(()) => {}
@@ -1436,7 +1436,7 @@ impl Executor {
         if should_auto_commit && let Some(mut tx) = standalone_tx {
             #[cfg(feature = "test-failpoints")]
             if stmt.on_duplicate || stmt.do_nothing {
-                crate::test_failpoints::insert_autocommitting();
+                crate::executor::failpoints::insert_autocommitting();
             }
             match tx.commit() {
                 Ok(()) => {}
@@ -1571,7 +1571,7 @@ impl Executor {
         // Drop the lock before doing work
         drop(active_tx);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::dml_table_opened();
+        crate::executor::failpoints::dml_table_opened();
 
         // Use cached metadata or compile fresh; a rename since the plan was
         // read keeps the token but not the epoch

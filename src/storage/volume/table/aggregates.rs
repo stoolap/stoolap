@@ -37,10 +37,10 @@ impl SegmentedTable {
             return Ok(None);
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.distinct_column");
+        crate::storage::failpoints::volume::note_read("seg.distinct_column");
         self.newest_across_seals(|generation| {
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::merged_read_began();
+            crate::storage::failpoints::volume::merged_read_began();
             let schema = self.hot.schema();
             let Some(column) = schema.columns.get(col_idx) else {
                 return Ok(Some(None));
@@ -58,11 +58,11 @@ impl SegmentedTable {
                 None => {}
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::hot_and_cold_reads_split();
+            crate::storage::failpoints::volume::hot_and_cold_reads_split();
             let mut hot_skip: KeySet<i64> = KeySet::default();
             let (tombstones, volumes) = self.cold_view(&mut hot_skip, false)?;
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::merged_read_collected();
+            crate::storage::failpoints::volume::merged_read_collected();
             if self.seal_moved(generation) {
                 return Ok(None);
             }

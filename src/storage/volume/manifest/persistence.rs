@@ -558,7 +558,7 @@ impl SegmentManager {
         let _reload = self.reloading.lock();
         let path = self.table_dir()?.join(format!("vol_{:016x}.vol", seg_id));
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::volume_file_path_resolved();
+        crate::storage::failpoints::volume::volume_file_path_resolved();
         Some(super::writer::VolumeFile::shared(&path))
     }
 
@@ -624,7 +624,7 @@ impl SegmentManager {
         let _reload = self.reloading.lock();
         move_dir()?;
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::rename_directory_moved();
+        crate::storage::failpoints::volume::rename_directory_moved();
         self.rename(new_name);
         Ok(())
     }
@@ -650,7 +650,7 @@ impl SegmentManager {
         let _ = self.table_id.set(id);
         self.persist_manifest_only()?;
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::adoption_manifest_written();
+        crate::storage::failpoints::volume::adoption_manifest_written();
         Ok(())
     }
 
@@ -679,7 +679,7 @@ impl SegmentManager {
         self.awaits_move
             .store(false, std::sync::atomic::Ordering::Release);
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::adoption_directory_moved();
+        crate::storage::failpoints::volume::adoption_directory_moved();
         Ok(())
     }
 
@@ -728,9 +728,11 @@ impl SegmentManager {
         };
         drop(loaded);
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::manifest_captured();
+        crate::storage::failpoints::volume::manifest_captured();
         #[cfg(feature = "test-failpoints")]
-        if crate::test_failpoints::MANIFEST_WRITE_FAIL.load(std::sync::atomic::Ordering::Acquire) {
+        if crate::storage::failpoints::volume::MANIFEST_WRITE_FAIL
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return Err(crate::core::Error::internal(
                 "failpoint: manifest write failed",
             ));

@@ -225,7 +225,7 @@ impl FrozenVolume {
                 let order = ids.sorted_order();
                 #[cfg(feature = "test-failpoints")]
                 if order.is_some() {
-                    crate::test_failpoints::row_order_built();
+                    crate::storage::failpoints::volume::row_order_built();
                 }
                 order
             })
@@ -403,7 +403,7 @@ impl FrozenVolume {
             Arc::clone(entries)
         };
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::unique_index_taken();
+        crate::storage::failpoints::volume::unique_index_taken();
         let hash = unique_key_hash(values.iter().map(|&value| unique_cell_hash(value)));
         let matches = unique_matches(&entries, hash);
         if matches.len() > max {
@@ -557,7 +557,7 @@ impl FrozenVolume {
             return Ok(entries);
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::unique_index_built();
+        crate::storage::failpoints::volume::unique_index_built();
         let rows = self.meta.row_count;
         let resident: smallvec::SmallVec<[Option<&ColumnData>; 4]> = col_indices
             .iter()

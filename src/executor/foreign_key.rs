@@ -240,7 +240,7 @@ fn parent_row_exists(
     // transaction, or has committed and the read misses the row
     let key = key_value(&parent_schema, ref_idx, value);
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::fk_parent_hold_next();
+    crate::executor::failpoints::fk_parent_hold_next();
     let column = &parent_schema.columns[ref_idx].name;
     engine.hold_key(txn_id, parent_table, (column, ref_idx), &key, false)?;
     // A snapshot's handle took its view before the hold, so it is taken again,
@@ -568,7 +568,7 @@ impl DeletePlan {
     /// NULL keys reach, once the statement's own rows are gone
     pub(crate) fn write(self, engine: &MVCCEngine, txn_id: i64) -> Result<()> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::cascade_targets_read();
+        crate::executor::failpoints::cascade_targets_read();
         for reached in &self.tables {
             if !reached.cascades.is_empty() {
                 self.deadline
@@ -864,7 +864,7 @@ fn child_rows_exist(
     parent_pk_value: &Value,
 ) -> Result<bool> {
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::fk_child_probe_next();
+    crate::executor::failpoints::fk_child_probe_next();
     let child = engine.get_table_to_check(txn_id, child_table)?;
     let child_schema = child.schema();
 
@@ -1042,7 +1042,7 @@ pub(crate) fn enforce_update_actions(
         return Err(cascade_depth_exceeded());
     }
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::cascade_targets_read();
+    crate::executor::failpoints::cascade_targets_read();
     write_changed(engine, txn_id, &columns[roots..], deadline)?;
     check_changed(engine, txn_id, &columns[roots..], pending, deadline)
 }

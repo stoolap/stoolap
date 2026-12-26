@@ -522,7 +522,7 @@ impl Index for BTreeIndex {
                 found.push((rows, rows));
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::in_member_probed();
+            crate::storage::failpoints::mvcc::in_member_probed();
         }
         super::each_entry_once(&found, |rows| rows.copy_into(buffer));
     }
@@ -782,7 +782,7 @@ impl Index for BTreeIndex {
             }
             debug_assert_eq!(room, (ids.capacity(), keys.capacity()));
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::btree_walk_chunk(ids.len(), ids.capacity());
+            crate::storage::failpoints::mvcc::btree_walk_chunk(ids.len(), ids.capacity());
             let mut from = 0;
             for (key, upto) in &keys {
                 for &row_id in &ids[from..*upto] {

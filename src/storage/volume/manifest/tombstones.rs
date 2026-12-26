@@ -219,7 +219,7 @@ impl SegmentManager {
         loop {
             let pending = self.pending_txn_tombstones.read();
             #[cfg(feature = "test-failpoints")]
-            let locked = crate::test_failpoints::PendingSetLock::enter();
+            let locked = crate::storage::failpoints::volume::PendingSetLock::enter();
             found.clear();
             let Some(set) = pending.get(&of.txn_id) else {
                 return found;

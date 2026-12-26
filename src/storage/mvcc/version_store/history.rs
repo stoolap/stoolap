@@ -290,7 +290,7 @@ impl VersionStore {
             return 0;
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::gc_rows_chosen();
+        crate::storage::failpoints::mvcc::gc_rows_chosen();
 
         // Second pass: acquire write lock and re-validate before removing.
         // Between the snapshot (first pass) and now, a concurrent transaction may have
@@ -329,7 +329,7 @@ impl VersionStore {
         }
         admitted.removed = true;
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::gc_rows_removed();
+        crate::storage::failpoints::mvcc::gc_rows_removed();
 
         // Commit and replay already removed the reclaimed rows' index entries.
         // Removing them again here could erase a newer row that reused the
@@ -389,7 +389,7 @@ impl VersionStore {
             return 0;
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::trim_lock_starting();
+        crate::storage::failpoints::mvcc::trim_lock_starting();
         let mut dropped = 0;
         let mut versions = self.versions.write();
         // Read under the lock, so no commit can replace a head a newer snapshot reads

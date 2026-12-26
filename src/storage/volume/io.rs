@@ -902,7 +902,7 @@ pub fn delete_all_volumes(table_dir: &Path) -> Result<()> {
     // is already gone go the same way
     let sides = super::secondary::SideFiles::in_dir(table_dir);
     #[cfg(any(test, feature = "test-failpoints"))]
-    crate::test_failpoints::volumes_listed_for_delete();
+    crate::storage::failpoints::volume::volumes_listed_for_delete();
     for path in paths {
         match super::writer::VolumeFile::retire_path(&path) {
             // Gone since the listing, as a seal's unpublished volume goes
@@ -935,7 +935,7 @@ pub fn next_volume_id() -> u64 {
         .unwrap_or_default()
         .as_micros() as u64;
     #[cfg(any(test, feature = "test-failpoints"))]
-    let micros = crate::test_failpoints::held_volume_clock().unwrap_or(micros);
+    let micros = crate::storage::failpoints::volume::held_volume_clock().unwrap_or(micros);
     loop {
         let current = NEWEST_VOLUME_ID.load(Ordering::Acquire);
         // New ID is at least micros, or current+1 if clock hasn't advanced
@@ -1082,7 +1082,7 @@ mod tests {
             std::fs::write(super::super::secondary::side_path(volume), b"side").unwrap();
         }
         let first = volumes[0].clone();
-        crate::test_failpoints::after_volumes_listed_for_delete(move || {
+        crate::storage::failpoints::volume::after_volumes_listed_for_delete(move || {
             std::fs::remove_file(first).unwrap();
         });
         delete_all_volumes(&table_dir).unwrap();

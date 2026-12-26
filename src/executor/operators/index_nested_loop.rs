@@ -193,7 +193,7 @@ struct ViewKeys(ValueMap<SmallVec<[i64; 2]>>);
 impl ViewKeys {
     fn scan(table: &dyn Table, column: usize, deadline: Deadline) -> Result<Self> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::join_view_keys_scanned();
+        crate::executor::failpoints::join_view_keys_scanned();
         let width = table.schema().columns.len();
         let columns: Vec<usize> = (0..width).collect();
         let mut needed = vec![false; width];
@@ -786,7 +786,7 @@ impl<'a> IndexNestedLoopJoinOperator<'a> {
                 let outer_row = row_ref.into_owned();
                 self.outer_rows_seen += 1;
                 #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::index_join_outer_row();
+                crate::executor::failpoints::index_join_outer_row();
 
                 // Get the join key value from the outer row
                 let key_value = match outer_row.get(self.outer_key_idx) {
@@ -1342,7 +1342,7 @@ impl<'a> BatchIndexNestedLoopJoinOperator<'a> {
                 residual_failed(residual_filter, f.condition_failed)?;
                 f.matched[outer_idx] = true;
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::join_part_held(1);
+                crate::executor::failpoints::join_part_held(1);
                 return Ok(Some(make(
                     projection,
                     *outer_on_right,

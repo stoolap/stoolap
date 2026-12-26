@@ -991,7 +991,7 @@ impl Executor {
         offset: usize,
     ) -> Result<(Box<dyn crate::storage::traits::QueryResult>, LayoutToken)> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::join_side_opening();
+        crate::executor::failpoints::join_side_opening();
         // A table the side was prepared for and is gone changed under it
         let table = self.join_side_table(held, side, name, ctx)?;
         let token = table.layout_token();
@@ -1050,7 +1050,7 @@ impl Executor {
                 }
                 Passing::Filtered(scan, bound) => {
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::bound_side_read();
+                    crate::executor::failpoints::bound_side_read();
                     let rows = Box::new(ScannerResult::new(scan, columns));
                     let mut filter = RowFilter::from_program(bound).with_context(ctx);
                     // The values the run computed once sit past the statement's own
@@ -1172,7 +1172,7 @@ impl Executor {
         ctx: &ExecutionContext,
     ) -> Result<Box<dyn crate::storage::traits::QueryResult>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::join_side_opening();
+        crate::executor::failpoints::join_side_opening();
         let alias = get_table_alias_from_expr(expr).unwrap_or_default();
         let columns = CompactArc::new(result.columns().to_vec());
         held.rows_fit(side, &alias, &columns)?;

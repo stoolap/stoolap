@@ -125,7 +125,7 @@ impl MVCCTable {
             self.try_claim_row(*row_id)?;
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::cold_only_rows_claimed();
+        crate::storage::failpoints::mvcc::cold_only_rows_claimed();
 
         // Step 4: Batch delete all rows
         let delete_count =
@@ -445,7 +445,7 @@ impl MVCCTable {
                 let ended = self.version_store.removals_ended();
                 let mut entries = index.find(&values)?;
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::unique_index_found();
+                crate::storage::failpoints::mvcc::unique_index_found();
                 // A commit not yet visible took the key out: its row holds it
                 if let Some(row_id) = self.version_store.removed_key_holder(&**index, &values, 0) {
                     entries.push(crate::core::IndexEntry {
@@ -997,7 +997,7 @@ impl MVCCTable {
         }
         #[cfg(feature = "test-failpoints")]
         if !plan.hot_same.is_empty() || !plan.own_same.is_empty() {
-            crate::test_failpoints::same_rows_holding();
+            crate::storage::failpoints::mvcc::same_rows_holding();
         }
         let mut txn_versions = self.writes()?;
         let layout = txn_versions.check_planned(plan)?;
@@ -1103,7 +1103,7 @@ impl MVCCTable {
         deadline: Deadline,
     ) -> Result<i32> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::key_delete_read();
+        crate::storage::failpoints::mvcc::key_delete_read();
         // Direct O(1) lookup by primary key
         // Use get_local_version to preserve delete signal. txn_versions.get()
         // swallows deletes as None, causing fallback to committed store and

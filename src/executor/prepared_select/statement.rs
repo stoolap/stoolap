@@ -468,7 +468,7 @@ impl Executor {
             other => other,
         })?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::select_table_opened();
+        crate::executor::failpoints::select_table_opened();
         Ok(table)
     }
 
@@ -520,7 +520,7 @@ impl Executor {
             keyed_branch,
         )?);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_select_built();
+        crate::executor::failpoints::prepared_select_built();
         if let Some(slot) = compiled {
             {
                 let mut guard = slot.write();
@@ -729,7 +729,7 @@ impl Executor {
                         (ctx.params().len(), epoch, true),
                     )?);
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::prepared_dml_was_built();
+                    crate::executor::failpoints::prepared_dml_was_built();
                     if let Some(mut guard) = compiled.map(|slot| slot.write()) {
                         match &mut *guard {
                             CompiledExecution::Insert(insert) => {
@@ -1585,7 +1585,7 @@ impl Executor {
                 (fresh, true),
             )?;
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::prepared_plan_taken();
+            crate::executor::failpoints::prepared_plan_taken();
             if let Some(tables) =
                 PreparedRunner::open_tables(self, &prepared.blocks, &inner_ctx, None)?
             {
@@ -1827,7 +1827,7 @@ impl Executor {
         let read_in_order = ordered.is_some();
         if read_in_order {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::prepared_ordered_read();
+            crate::executor::failpoints::prepared_ordered_read();
         }
         // A DISTINCT whose output asks no block keeps the first row of each
         // value as the scan passes it; one that does is told its rows first.
@@ -2069,7 +2069,7 @@ impl Executor {
             limit_applied = true;
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_projection_ran();
+        crate::executor::failpoints::prepared_projection_ran();
         // The output's blocks are asked of these rows, not of the table's
         runner.ask_rows(Some(rows.len()));
         let rows = match order.filter(|_| !limit_applied) {

@@ -173,7 +173,7 @@ fn filter_by_workers(rows: &[(i64, Row)], filter: &RowFilter) -> Result<Vec<bool
                     return false;
                 }
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::worker_row_filtered();
+                crate::executor::failpoints::worker_row_filtered();
                 match worker.matches_checked(row) {
                     Ok(keep) => keep,
                     Err(error) => {
@@ -720,8 +720,8 @@ fn probe_chunk_rows(rows: usize, config: &ParallelConfig) -> usize {
     let chunk_rows = rows.div_ceil(threads).clamp(1, config.chunk_size.max(1000));
     #[cfg(feature = "test-failpoints")]
     {
-        crate::test_failpoints::join_probe_chunks(rows, chunk_rows, threads);
-        crate::test_failpoints::parallel_probed();
+        crate::executor::failpoints::join_probe_chunks(rows, chunk_rows, threads);
+        crate::executor::failpoints::parallel_probed();
     }
     chunk_rows
 }
@@ -961,7 +961,7 @@ impl<P: KeyRead, B: KeyRead> Probe<'_, P, B> {
         let mut result_rows = matched_rows;
         result_rows.extend(unmatched_probe_rows);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::parallel_join_made(result_rows.len());
+        crate::executor::failpoints::parallel_join_made(result_rows.len());
         Ok((result_rows, rejected))
     }
 

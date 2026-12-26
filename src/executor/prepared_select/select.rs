@@ -329,7 +329,7 @@ impl PreparedSelect {
             return;
         }
         #[cfg(feature = "test-failpoints")]
-        if crate::test_failpoints::key_reads_off() {
+        if crate::executor::failpoints::key_reads_off() {
             return;
         }
         let Some(items) = self.output_items() else {

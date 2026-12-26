@@ -127,7 +127,7 @@ impl JoinPath {
     #[inline]
     pub(crate) fn taken(self) {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::join_path_taken(self as usize);
+        crate::executor::failpoints::join_path_taken(self as usize);
         crate::common::path_trace::note("join", self.name());
     }
 
@@ -1549,7 +1549,7 @@ const JOIN_PART_ROWS: usize = 262_144;
 /// `JOIN_PART_ROWS`, or the size a test sets
 pub(crate) fn join_part_rows() -> usize {
     #[cfg(feature = "test-failpoints")]
-    if let Some(rows) = crate::test_failpoints::join_part_rows() {
+    if let Some(rows) = crate::executor::failpoints::join_part_rows() {
         return rows;
     }
     JOIN_PART_ROWS
@@ -1709,7 +1709,7 @@ fn next_slice(
 ) -> Result<bool> {
     let slice = slices.next_slice(join_part_rows(), residual)?;
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::join_part_held(slice.len());
+    crate::executor::failpoints::join_part_held(slice.len());
     if slice.is_empty() {
         return Ok(false);
     }
