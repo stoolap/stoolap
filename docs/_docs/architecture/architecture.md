@@ -64,7 +64,7 @@ Stoolap's architecture consists of the following major components:
   - B-tree indexes (btree.rs) - Range queries, sorting
   - Hash indexes (hash.rs) - O(1) equality lookups
   - Bitmap indexes (bitmap.rs) - Low-cardinality columns
-  - HNSW indexes (hnsw.rs) - Vector similarity search
+  - HNSW indexes (hnsw/) - Vector similarity search
   - Multi-column indexes (multi_column.rs)
 
 - **Persistence Layer** - Optional disk storage

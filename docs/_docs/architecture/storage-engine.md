@@ -193,7 +193,7 @@ src/storage/
 │   ├── hash.rs         # Hash index
 │   ├── bitmap.rs       # Bitmap index
 │   ├── multi_column.rs # Multi-column index
-│   └── hnsw.rs         # HNSW vector index
+│   └── hnsw/           # HNSW vector index
 ├── volume/             # Immutable volume storage
 │   ├── manifest/       # Segment manager, tombstones, manifest I/O
 │   ├── table/          # Volume-backed table operations
