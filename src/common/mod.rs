@@ -25,6 +25,8 @@ pub mod compact_arc;
 pub mod compact_vec;
 pub mod cow_btree;
 pub(crate) mod deadline;
+#[cfg(any(test, feature = "test-failpoints"))]
+pub(crate) mod failpoints;
 pub mod hash;
 pub mod i64_map;
 pub mod maps;

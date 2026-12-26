@@ -22,6 +22,8 @@
 //! - [`FunctionRegistry`] - Registry for function lookup and validation
 
 pub mod aggregate;
+#[cfg(any(test, feature = "test-failpoints"))]
+pub(crate) mod failpoints;
 pub mod registry;
 pub mod scalar;
 pub mod tvf;

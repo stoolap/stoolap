@@ -1,0 +1,320 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use parking_lot::Mutex;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicI64};
+
+use super::mvcc::run_hook;
+
+/// Fail WAL `write_to_file()` with an I/O error
+pub static WAL_WRITE_FAIL: AtomicBool = AtomicBool::new(false);
+
+/// Nanoseconds added to the wall clock the commit log reads: a negative
+/// shift steps the clock back
+pub static COMMIT_CLOCK_SHIFT: AtomicI64 = AtomicI64::new(0);
+
+pub(crate) fn commit_clock_shift() -> i64 {
+    COMMIT_CLOCK_SHIFT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Slots of the commit log a registry created from now on keeps; 0 keeps
+/// the default
+pub static COMMIT_LOG_CAPACITY: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn commit_log_capacity() -> Option<usize> {
+    match COMMIT_LOG_CAPACITY.load(std::sync::atomic::Ordering::Acquire) {
+        0 => None,
+        slots => Some(slots),
+    }
+}
+
+thread_local! {
+    pub(crate) static COMMIT_LOG_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next search of the commit log has
+/// taken the ring's bounds and not yet read a slot
+pub fn before_commit_log_slots_read(hook: impl FnOnce() + 'static) {
+    COMMIT_LOG_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn commit_log_slots_read() {
+    let hook = COMMIT_LOG_READ_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Write the WAL buffer but its last 5 bytes, then fail the write
+pub static WAL_WRITE_PARTIAL: AtomicBool = AtomicBool::new(false);
+
+/// Fail the cut of a WAL file back to a length after a failure
+pub static WAL_CUT_FAIL: AtomicBool = AtomicBool::new(false);
+
+/// Fail WAL `sync_locked()` (fsync) with an I/O error
+pub static WAL_SYNC_FAIL: AtomicBool = AtomicBool::new(false);
+
+/// The directory whose databases alone fail their WAL syncs, so tests
+/// beside the one failing them keep theirs
+static WAL_SYNC_FAIL_UNDER: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// Fail the WAL syncs of the databases under `dir` from now on; None stops it
+pub fn fail_wal_syncs_under(dir: Option<&std::path::Path>) {
+    *WAL_SYNC_FAIL_UNDER.lock() = dir.map(std::path::Path::to_path_buf);
+}
+
+pub(crate) fn wal_sync_fails_at(wal: &std::path::Path) -> bool {
+    WAL_SYNC_FAIL_UNDER
+        .lock()
+        .as_deref()
+        .is_some_and(|dir| wal.starts_with(dir))
+}
+
+/// Fail the search for the next WAL record past a damaged one with an I/O error
+pub static WAL_SCAN_READ_FAIL: AtomicBool = AtomicBool::new(false);
+
+/// Fail snapshot `append_row()` write with an I/O error
+pub static SNAPSHOT_WRITE_FAIL: AtomicBool = AtomicBool::new(false);
+
+/// Fail snapshot `finalize()` sync with an I/O error
+pub static SNAPSHOT_SYNC_FAIL: AtomicBool = AtomicBool::new(false);
+
+/// Fail checkpoint metadata write
+pub static CHECKPOINT_WRITE_FAIL: AtomicBool = AtomicBool::new(false);
+
+/// The sync of a WAL file retired by a file start fails.
+pub static RETIRED_WAL_SYNC_FAIL: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    pub(crate) static WAL_SYNC_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread right before its next WAL fsync takes the file lock.
+pub fn before_wal_sync(hook: impl FnOnce() + 'static) {
+    WAL_SYNC_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn wal_sync_starting() {
+    let hook = WAL_SYNC_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    pub(crate) static WAL_SWAP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next WAL file start has the new file
+/// ready, before the swap takes the locks.
+pub fn before_wal_swap(hook: impl FnOnce() + 'static) {
+    WAL_SWAP_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn wal_swap_starting() {
+    let hook = WAL_SWAP_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    pub(crate) static MANIFESTS_PERSISTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    pub(crate) static CHECKPOINT_CUT_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    pub(crate) static CHECKPOINT_MANAGERS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    pub(crate) static WAL_LISTING_FAILS_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
+    pub(crate) static CATALOG_COPIES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    pub(crate) static CATALOG_COPIES_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    pub(crate) static COLUMN_PINS_NEXT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next checkpoint wrote the manifests,
+/// before it truncates the log and compacts
+pub fn after_checkpoint_manifests_persisted(hook: impl FnOnce() + 'static) {
+    MANIFESTS_PERSISTED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn checkpoint_manifests_persisted() {
+    let hook = MANIFESTS_PERSISTED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next checkpoint took the cut it will
+/// publish, with the seal fence let go
+pub fn after_checkpoint_cut_taken(hook: impl FnOnce() + 'static) {
+    CHECKPOINT_CUT_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn checkpoint_cut_taken() {
+    let hook = CHECKPOINT_CUT_TAKEN_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next checkpoint took the managers whose
+/// manifests it persists, before it writes any of them
+pub fn after_checkpoint_managers_taken(hook: impl FnOnce() + 'static) {
+    CHECKPOINT_MANAGERS_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn checkpoint_managers_taken() {
+    run_hook(&CHECKPOINT_MANAGERS_TAKEN_HOOK);
+}
+
+/// On this thread, the listing of the log files fails for each entry whose
+/// name holds `part`, as a directory read that errs at it would; None ends it
+pub fn fail_wal_listing_of(part: Option<&str>) {
+    WAL_LISTING_FAILS_FOR.with(|slot| *slot.borrow_mut() = part.map(str::to_string));
+}
+
+pub(crate) fn wal_listing_fails_for(name: &str) -> bool {
+    WAL_LISTING_FAILS_FOR
+        .with(|slot| (slot.borrow().as_deref()).is_some_and(|part| name.contains(part)))
+}
+
+/// Run once on this thread when its next checkpoint took the catalog it
+/// copies into the log, before it writes the copies
+pub fn after_catalog_copies_taken(hook: impl FnOnce() + 'static) {
+    CATALOG_COPIES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn catalog_copies_taken() {
+    run_hook(&CATALOG_COPIES_TAKEN_HOOK);
+}
+
+/// Run once on this thread when its next checkpoint wrote the catalog
+/// copies and let the DDL guard go, before it takes the seal fence
+pub fn after_catalog_copies_written(hook: impl FnOnce() + 'static) {
+    CATALOG_COPIES_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn catalog_copies_written() {
+    run_hook(&CATALOG_COPIES_WRITTEN_HOOK);
+}
+
+/// Run once on this thread when its next open is about to pin column
+/// names, before it takes the DDL guard
+pub fn before_column_pins(hook: impl FnOnce() + 'static) {
+    COLUMN_PINS_NEXT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn column_pins_next() {
+    let hook = COLUMN_PINS_NEXT_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    pub(crate) static WAL_SWAPPED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+thread_local! {
+    pub(crate) static FAILURE_CLEANUP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next WAL failure cleanup has the file
+/// lock and is about to take the retired file
+pub fn before_wal_failure_cleanup(hook: impl FnOnce() + 'static) {
+    FAILURE_CLEANUP_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn wal_failure_cleanup_starting() {
+    let hook = FAILURE_CLEANUP_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    pub(crate) static RECORD_BUFFERED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next WAL record that flushes is in the
+/// buffer and the buffer lock is released, before its own flush
+pub fn after_record_buffered(hook: impl FnOnce() + 'static) {
+    RECORD_BUFFERED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn record_buffered() {
+    let hook = RECORD_BUFFERED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread right after its next WAL file swap releases the
+/// locks, before the retired file is settled.
+pub fn after_wal_swap(hook: impl FnOnce() + 'static) {
+    WAL_SWAPPED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn wal_swapped() {
+    let hook = WAL_SWAPPED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    pub(crate) static RETIRED_SETTLING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    pub(crate) static RETIRED_AWAITED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next settlement of a retired WAL file
+/// has taken the debt, before its syncs.
+pub fn before_retired_settle(hook: impl FnOnce() + 'static) {
+    RETIRED_SETTLING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn retired_settling() {
+    let hook = RETIRED_SETTLING_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next WAL sync, under the file lock
+/// with its records drained, is about to wait for a retired file.
+pub fn before_retired_wait(hook: impl FnOnce() + 'static) {
+    RETIRED_AWAITED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn retired_awaited() {
+    let hook = RETIRED_AWAITED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    pub(crate) static WAL_DIRECTORY_SYNC_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when it next syncs the WAL directory.
+pub fn on_wal_directory_sync(hook: impl FnOnce() + 'static) {
+    WAL_DIRECTORY_SYNC_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn wal_directory_syncing() {
+    let hook = WAL_DIRECTORY_SYNC_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
