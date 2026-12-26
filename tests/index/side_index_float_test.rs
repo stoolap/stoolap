@@ -16,14 +16,9 @@
 //! values, through the side file: each answer matches the scan of a twin
 //! table without indexes
 
-use std::sync::Mutex;
-
 use stoolap::core::{DataType, Value};
 use stoolap::storage::volume::manifest::table_dir_named;
 use stoolap::Database;
-
-/// The read counters are process-wide
-static SERIAL: Mutex<()> = Mutex::new(());
 
 const ROWS: i64 = 3000;
 const P53: f64 = 9_007_199_254_740_992.0;
@@ -151,7 +146,7 @@ fn check(db: &Database, cases: &[(&str, Vec<Value>, Option<bool>)]) {
 
 #[test]
 fn float_keys_answer_as_the_scan() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), true);
     let f = Value::Float;
@@ -209,7 +204,7 @@ fn float_keys_answer_as_the_scan() {
 
 #[test]
 fn float_ranges_are_estimated_over_their_values() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), true);
     let f = Value::Float;
@@ -237,7 +232,7 @@ fn float_ranges_are_estimated_over_their_values() {
 
 #[test]
 fn integer_keys_compared_with_floats_answer_as_the_scan() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), true);
     let f = Value::Float;
@@ -277,7 +272,7 @@ fn integer_keys_compared_with_floats_answer_as_the_scan() {
 
 #[test]
 fn nan_keys_keep_the_join_and_subquery_contracts() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), false);
     let members = vec![Value::Float(f64::NAN), Value::Float(10.5)];
@@ -309,7 +304,7 @@ fn nan_keys_keep_the_join_and_subquery_contracts() {
 
 #[test]
 fn indexes_the_side_file_does_not_hold_are_scanned() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=3600",
@@ -360,7 +355,7 @@ fn indexes_the_side_file_does_not_hold_are_scanned() {
 fn a_float_entry_holds_no_nan_and_records_its_domain() {
     use stoolap::storage::volume::secondary::IndexFile;
     use stoolap::storage::volume::side_index::Domain;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), true);
     let identity = db.engine().index_identity("t", "t_f").unwrap();
@@ -381,7 +376,7 @@ fn a_float_entry_holds_no_nan_and_records_its_domain() {
 
 #[test]
 fn probes_find_sealed_keys_stored_another_way() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=3600",
@@ -488,7 +483,7 @@ fn float_entry_recorded(db: &Database, dir: &std::path::Path, table: &str, index
 
 #[test]
 fn float_keys_are_served_after_a_reopen() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     drop(open(dir.path(), true));
     let db = reopen(dir.path());
@@ -498,7 +493,7 @@ fn float_keys_are_served_after_a_reopen() {
 
 #[test]
 fn a_float_index_created_after_the_seal_is_backfilled_and_survives_a_reopen() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = reopen(dir.path());
     for table in ["t", "u"] {
@@ -534,7 +529,7 @@ fn a_float_index_created_after_the_seal_is_backfilled_and_survives_a_reopen() {
 
 #[test]
 fn an_indexed_integer_column_retyped_to_float_is_served_as_float_keys() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = reopen(dir.path());
     for table in ["t", "u"] {

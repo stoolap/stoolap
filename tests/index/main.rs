@@ -14,6 +14,37 @@
 
 //! Indexes of every kind and the primary key paths
 
+use std::sync::{Mutex, MutexGuard};
+
+use stoolap::storage::volume::group_cache::{self, DECODED_GROUPS};
+use stoolap::storage::volume::secondary::{INDEX_BUILDS, INDEX_PAGES};
+
+/// Held by a test that reads or seals a table's files: the budgets of index
+/// pages, of side file builds and of decoded groups are the process's, and so
+/// are their charges and the read counters. A test takes it after a
+/// `FailpointGuard`, never before. When it ends, also when it fails, the
+/// budgets go back to their defaults, and the index pages it left cached go:
+/// small volumes are probed only while the cache has room for theirs.
+struct Serial {
+    _lock: MutexGuard<'static, ()>,
+}
+
+fn serial() -> Serial {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    Serial {
+        _lock: SERIAL.lock().unwrap_or_else(|e| e.into_inner()),
+    }
+}
+
+impl Drop for Serial {
+    fn drop(&mut self) {
+        INDEX_PAGES.set_budget_bytes(16 * 1024 * 1024);
+        INDEX_PAGES.clear();
+        INDEX_BUILDS.set_budget_bytes(64 * 1024 * 1024);
+        DECODED_GROUPS.set_budget_bytes(group_cache::DEFAULT_BUDGET_BYTES);
+    }
+}
+
 mod bitmap_index_range_test;
 mod bitmap_index_sql_test;
 mod bitmap_negative_row_id_test;

@@ -132,6 +132,7 @@ fn an_insert_after_the_view_leaves_the_lookup_to_the_index() {
 #[test]
 fn an_insert_after_the_view_leaves_a_file_tables_equality_candidates_to_the_index() {
     let mut wrong = Vec::new();
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open_file(dir.path());
     let (seen, _, scans) = overtaken(&db, JOIN, &["INSERT INTO t VALUES (6, 2, 60)"]);

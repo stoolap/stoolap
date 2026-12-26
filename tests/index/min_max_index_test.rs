@@ -149,6 +149,7 @@ fn min_and_max_through_an_index_answer_as_without_it() {
         let db = Database::open(&format!("memory://min_max_index_{ty}_{using}")).unwrap();
         twin(&db, ty, using);
         exercise(&db, ty, false, &mut wrong);
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&format!(
             "file://{}?checkpoint_interval=0",
@@ -170,6 +171,7 @@ fn min_and_max_through_an_index_answer_as_without_it() {
 fn min_and_max_after_sealed_extremes_are_updated_and_sealed_again() {
     let mut wrong = Vec::new();
     for ty in ["INTEGER", "TEXT", "FLOAT", "TIMESTAMP"] {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&format!(
             "file://{}?checkpoint_interval=0",
@@ -263,6 +265,7 @@ fn min_and_max_with_a_seal_publishing_inside_the_bound_answer_as_without_an_inde
     let mut wrong = Vec::new();
     // (aggregate, hot value sealed, value it moves to); the sealed row holds 5
     for (f, sealed, moved) in [("MIN", 0, 9), ("MAX", 10, 1)] {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&format!(
             "file://{}?checkpoint_interval=0",
@@ -340,6 +343,7 @@ fn min_and_max_of_an_indexed_column_read_the_index() {
         value(&db, sql);
         assert_eq!(min_max_index_answers() - before, 0, "{sql}");
     }
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=0",

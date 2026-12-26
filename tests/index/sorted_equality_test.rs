@@ -15,13 +15,8 @@
 //! An equality on a column a volume holds sorted scans only that value's
 //! rows, found by binary search, and answers as on an unsorted volume
 
-use std::sync::Mutex;
-
 use stoolap::core::Value;
 use stoolap::Database;
-
-/// The pruning counter is process-wide
-static SERIAL: Mutex<()> = Mutex::new(());
 
 /// Seven rows per key, so key 9362 spans the first two row groups
 const ROWS: i64 = 140_000;
@@ -101,7 +96,7 @@ fn check(db: &Database, phase: &str) {
 
 #[test]
 fn an_equality_on_a_sorted_column_answers_as_on_an_unsorted_one() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     create(&db);
@@ -115,7 +110,7 @@ fn an_equality_on_a_sorted_column_answers_as_on_an_unsorted_one() {
 #[test]
 fn an_equality_on_a_sorted_column_scans_only_its_rows() {
     use stoolap::test_failpoints::volume_rows_left;
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     // The plan's range, not the key read a single equality takes
     stoolap::test_failpoints::plan_without_key_reads();
     let dir = tempfile::tempdir().unwrap();
@@ -145,7 +140,7 @@ fn an_equality_on_a_sorted_column_scans_only_its_rows() {
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn equalities_on_two_sorted_columns_with_no_common_row_skip_a_loaded_cold_volume() {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     db.execute(

@@ -85,6 +85,7 @@ fn planned(db: &Database, sql: &str, param: impl Into<Value>) -> Vec<i64> {
 
 #[test]
 fn sealed_and_hot_rows_are_read_by_the_key() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(&dir);
     assert_eq!(keyed(&db, BY_G, 7), (filled(7), true));
@@ -109,6 +110,7 @@ fn sealed_and_hot_rows_are_read_by_the_key() {
 
 #[test]
 fn a_sealed_row_updated_or_deleted_leaves_its_key() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(&dir);
     // The volume keeps the old copies, under the old key
@@ -127,6 +129,7 @@ fn a_sealed_row_updated_or_deleted_leaves_its_key() {
 
 #[test]
 fn an_open_transaction_s_writes_are_its_own() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(&dir);
     let other = db.clone();
@@ -157,6 +160,7 @@ fn an_open_transaction_s_writes_are_its_own() {
 
 #[test]
 fn a_snapshot_or_a_past_point_is_read_by_the_plan() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(&dir);
     let at: String = db.query_one("SELECT CAST(NOW() AS TEXT)", ()).unwrap();
@@ -200,6 +204,7 @@ fn a_snapshot_or_a_past_point_is_read_by_the_plan() {
 
 #[test]
 fn an_index_made_after_the_seal_is_read_once_its_side_files_are_built() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(&dir);
     db.execute("CREATE INDEX s_tf ON s(t, f)", ()).unwrap();
@@ -228,6 +233,7 @@ fn an_index_made_after_the_seal_is_read_once_its_side_files_are_built() {
 
 #[test]
 fn a_row_updated_in_its_key_is_read_once() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(&dir);
     // New copies sealed beside the old ones, both under their keys; the key
@@ -244,6 +250,7 @@ fn a_row_updated_in_its_key_is_read_once() {
 
 #[test]
 fn a_key_holding_more_rows_than_the_read_takes_is_left_to_the_plan() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=3600&compact_threshold=1000",
@@ -272,6 +279,7 @@ fn a_key_holding_more_rows_than_the_read_takes_is_left_to_the_plan() {
 
 #[test]
 fn a_value_of_another_type_answers_as_sql_equality_does() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(&dir);
     // Recorded answers, each the plan's too
@@ -317,6 +325,7 @@ fn a_value_of_another_type_answers_as_sql_equality_does() {
 
 #[test]
 fn a_column_added_after_the_seal_reads_its_default() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(&dir);
     let sql = "SELECT id, d FROM s WHERE g = $1";
@@ -343,6 +352,7 @@ fn a_column_added_after_the_seal_reads_its_default() {
 
 #[test]
 fn a_row_that_left_the_key_is_not_asked_the_where() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(&dir);
     // The volume keeps 207 under the key 7; its new copy overflows the sum
@@ -376,6 +386,7 @@ mod windows {
     #[test]
     fn a_volume_without_a_side_file_leaves_the_read_to_the_plan_before_any_page_is_read() {
         use stoolap::test_failpoints::equality_probe_readers;
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&format!(
             "file://{}?checkpoint_interval=3600&compact_threshold=1000",
@@ -408,6 +419,7 @@ mod windows {
     #[test]
     fn a_commit_moving_a_sealed_row_between_the_ids_and_the_rows_is_not_read_half_done() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         assert_eq!(keyed(&db, BY_G, 7), (filled(7), true));
@@ -430,6 +442,7 @@ mod windows {
     #[test]
     fn a_seal_between_the_ids_and_the_rows_reads_the_rows_once() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         db.execute(MORE, ()).unwrap();
@@ -452,6 +465,7 @@ mod windows {
     #[test]
     fn a_compaction_between_the_ids_and_the_rows_reads_the_rows_once() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         db.execute("UPDATE s SET g = 999 WHERE id = 207", ())
@@ -484,6 +498,7 @@ mod windows {
     #[test]
     fn a_table_renamed_and_made_again_after_its_manager_is_taken_is_not_read_by_its_new_layout() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         let sql = "SELECT id, t FROM s WHERE g = $1";
@@ -557,6 +572,7 @@ mod windows {
     fn renamed_away_and_back(fill: &[&str]) {
         use stoolap::test_failpoints::before_index_get_manager_taken;
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         for sql in [
@@ -590,6 +606,7 @@ mod windows {
     fn a_row_written_under_another_name_after_the_name_is_checked_is_not_read_by_it() {
         use stoolap::test_failpoints::after_index_get_name_checked;
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         assert_eq!(keyed(&db, BY_G, 7), (filled(7), true));
@@ -624,6 +641,7 @@ mod windows {
 
     #[test]
     fn a_key_read_counts_the_rows_it_keeps_and_each_volume_it_reloads_once() {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         // The first volume keeps 207 under the key 7, the second its new copy
@@ -644,6 +662,7 @@ mod windows {
     #[test]
     fn a_volume_another_read_loads_first_is_not_counted_reloaded() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         db.execute("UPDATE s SET g = 8 WHERE id = 207", ()).unwrap();
@@ -671,6 +690,7 @@ mod windows {
     #[test]
     fn a_hot_row_sealed_after_its_id_is_taken_is_not_counted_a_side_file_row() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         // The volume's zone map prunes the key 999: the hot index alone names 2500
@@ -696,6 +716,7 @@ mod windows {
     #[test]
     fn a_column_the_statement_does_not_name_is_not_decoded() {
         use stoolap::test_failpoints::take_group_column_decodes;
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         drop(sealed(&dir));
         // Reopened, the volume is read group by group
@@ -728,6 +749,7 @@ mod windows {
             take_read_paths,
         };
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         assert_eq!(keyed(&db, BY_G, 7), (filled(7), true));
@@ -789,6 +811,7 @@ mod windows {
             before_index_get_manager_taken, bloom_filter_reads, keep_deadlines, pass_deadlines,
         };
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = even_volumes(&dir);
         let blooms = bloom_filter_reads();
@@ -815,6 +838,7 @@ mod windows {
     fn a_deadline_passing_while_a_side_file_is_read_ends_the_read_before_the_next() {
         use stoolap::test_failpoints::{after_equality_probe_reader_taken, equality_probe_readers};
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         // Three more volumes filled as the first: the key 7 is in each
@@ -851,6 +875,7 @@ mod windows {
     fn a_deadline_passing_while_a_bloom_filter_is_read_ends_the_read_before_the_next() {
         use stoolap::test_failpoints::{after_bloom_filter_read, bloom_filter_reads};
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = even_volumes(&dir);
         let blooms = bloom_filter_reads();
@@ -871,6 +896,7 @@ mod windows {
     fn a_volume_a_compaction_retires_under_the_read_counts_its_file_reads_not_its_rows() {
         use stoolap::test_failpoints::after_segment_row_hot_checked;
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(&dir);
         db.execute("UPDATE s SET g = 999 WHERE id = 207", ())

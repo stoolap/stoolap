@@ -81,6 +81,7 @@ fn projected_pk_lookup_with_unknown_column_is_an_error() {
 
 #[test]
 fn projected_pk_lookup_reads_a_sealed_row() {
+    let _serial = crate::serial();
     let dir = std::env::temp_dir().join(format!("pk_proj_cold_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let db = Database::open(&format!(

@@ -20,6 +20,7 @@ use stoolap::Database;
 /// The message of the error `insert` gets the second time it runs, with the
 /// first row still hot or sealed into a volume
 fn conflict_message(cold: bool, ddl: &str, insert: &str) -> String {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
         "file://{}?checkpoint_interval=3600&compact_threshold=1000",

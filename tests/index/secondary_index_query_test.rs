@@ -26,18 +26,11 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "test-failpoints")]
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use stoolap::api::Transaction;
 use stoolap::{Database, IsolationLevel};
 
-/// The budgets and counters are process-wide, so the tests run one at a
-/// time whatever the runner does.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
-}
+use crate::serial;
 
 const ROWS: i64 = 20_000;
 

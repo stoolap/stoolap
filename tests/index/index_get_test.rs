@@ -87,6 +87,7 @@ fn n(ids: &[i64]) -> Vec<(i64, String)> {
 #[test]
 fn an_indexed_equality_reads_its_rows_hot_and_answers_sealed() {
     for cold in [false, true] {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("index_get_rows", cold, &dir);
         // The first run plans the statement, the second runs the plan held
@@ -107,6 +108,7 @@ fn an_indexed_equality_reads_its_rows_hot_and_answers_sealed() {
 
 #[test]
 fn an_update_and_a_delete_move_rows_out_of_a_key() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = table("index_get_changes", false, &dir);
     rows(&db, BY_G, (3,));
@@ -120,6 +122,7 @@ fn an_update_and_a_delete_move_rows_out_of_a_key() {
 
 #[test]
 fn an_ordered_statement_reads_in_its_order() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = table("index_get_ordered", false, &dir);
     for _ in 0..2 {
@@ -152,6 +155,7 @@ fn an_ordered_statement_reads_in_its_order() {
 
 #[test]
 fn limit_and_offset_count_the_rows_the_where_keeps() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = table("index_get_limit", false, &dir);
     let sql = "SELECT id, name FROM o WHERE g = $1 AND v > 2 LIMIT 2 OFFSET 1";
@@ -162,6 +166,7 @@ fn limit_and_offset_count_the_rows_the_where_keeps() {
 #[test]
 fn a_value_of_another_type_answers_as_sql_equality_does() {
     for cold in [false, true] {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("index_get_types", cold, &dir);
         rows(&db, BY_G, (2,));
@@ -229,6 +234,7 @@ fn a_hash_index_reads_its_rows() {
 
 #[test]
 fn a_transaction_reads_its_own_writes() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = table("index_get_transaction", false, &dir);
     rows(&db, BY_G, (0,));
@@ -275,6 +281,7 @@ fn a_key_holding_more_rows_than_the_read_takes_reads_as_the_plan_does() {
 
 #[test]
 fn a_snapshot_isolation_handle_reads_as_the_plan_does() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = table("index_get_snapshot", false, &dir);
     db.set_default_isolation_level(stoolap::IsolationLevel::SnapshotIsolation)
@@ -289,6 +296,7 @@ fn a_snapshot_isolation_handle_reads_as_the_plan_does() {
 
 #[test]
 fn a_prepared_statement_follows_its_index_being_dropped_and_made_again() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = table("index_get_index_ddl", false, &dir);
     let stmt = db.prepare(BY_G).unwrap();
@@ -486,6 +494,7 @@ fn a_read_committed_snapshot_the_caller_gives_reads_its_own_writes() {
 
 #[test]
 fn explain_names_the_index_read() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = table("index_get_explain", false, &dir);
     assert_eq!(
@@ -516,6 +525,7 @@ mod windows {
     #[test]
     fn a_sealed_table_renamed_before_its_manager_is_taken_never_reads_as_empty() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = file_table(&dir, "checkpoint_interval=3600&compact_threshold=1000");
         db.execute("PRAGMA CHECKPOINT", ()).unwrap();
@@ -548,6 +558,7 @@ mod windows {
     #[test]
     fn a_table_renamed_and_sealed_between_the_ids_and_the_rows_keeps_its_old_name_free() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = file_table(&dir, "checkpoint_interval=3600&compact_threshold=1000");
         assert_eq!(ids(&db, 1), vec![1, 5, 9, 13, 17]);
@@ -655,6 +666,7 @@ mod windows {
     #[test]
     fn a_commit_failing_on_its_wal_marker_leaves_its_rows_readable() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = file_table(
             &dir,
@@ -736,6 +748,7 @@ mod windows {
     #[test]
     fn a_seal_between_the_ids_and_the_rows_leaves_the_read_to_the_plan() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = file_table(&dir, "checkpoint_interval=3600&compact_threshold=1000");
         assert_eq!(keyed_ids(&db, 1), (vec![1, 5, 9, 13, 17], true));
@@ -750,6 +763,7 @@ mod windows {
     #[test]
     fn a_truncate_between_the_ids_and_the_rows_reads_the_rows_or_none() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("index_get_truncate", false, &dir);
         assert_eq!(ids(&db, 1), vec![1, 5, 9, 13, 17]);
@@ -772,6 +786,7 @@ mod windows {
     #[test]
     fn a_table_dropped_between_the_ids_and_the_rows_reads_its_rows_or_refuses() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("index_get_dropped_table", false, &dir);
         assert_eq!(ids(&db, 1), vec![1, 5, 9, 13, 17]);
@@ -796,6 +811,7 @@ mod windows {
     #[test]
     fn a_table_renamed_after_the_plan_was_checked_gets_no_manager_under_its_old_name() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = file_table(&dir, "checkpoint_interval=3600&compact_threshold=1000");
         assert_eq!(ids(&db, 1), vec![1, 5, 9, 13, 17]);
@@ -825,6 +841,7 @@ mod windows {
     #[test]
     fn a_commit_between_the_ids_and_the_rows_is_not_read_half_done() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("index_get_ids_window", false, &dir);
         assert_eq!(ids(&db, 1), vec![1, 5, 9, 13, 17]);
@@ -844,6 +861,7 @@ mod windows {
     #[test]
     fn a_column_dropped_between_the_ids_and_the_rows_leaves_the_read_to_the_plan() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("index_get_dropped_column", false, &dir);
         assert_eq!(ids(&db, 1), vec![1, 5, 9, 13, 17]);
@@ -857,6 +875,7 @@ mod windows {
     #[test]
     fn a_commit_moving_a_value_between_rows_is_not_read_half_done() {
         let _guard = FailpointGuard::new();
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = table("index_get_moving_value", false, &dir);
         assert_eq!(ids(&db, 1), vec![1, 5, 9, 13, 17]);

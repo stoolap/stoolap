@@ -17,19 +17,11 @@
 //! a probe the table refuses reads one semi-join set, not the volumes again.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, MutexGuard};
 
 use stoolap::storage::volume::secondary::READS;
 use stoolap::Database;
 
-// The side file counters are process-wide
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+use crate::serial;
 
 /// `t` with an index on `k` and `u`, the same rows without one; key -1 holds
 /// a tenth of the rows, past what a side file answers

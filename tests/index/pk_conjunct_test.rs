@@ -143,6 +143,7 @@ fn a_hot_pk_conjunct_answers_as_its_conditions_say() {
 
 #[test]
 fn a_sealed_pk_conjunct_answers_as_its_conditions_say() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path());
     answers_alike(&db);
@@ -204,6 +205,7 @@ mod reads {
 
     #[test]
     fn a_sealed_pk_conjunct_update_walks_no_cold_row() {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let db = sealed(dir.path());
         let before = fp::cold_update_rows_walked();

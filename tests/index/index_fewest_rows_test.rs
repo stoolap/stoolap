@@ -203,6 +203,7 @@ fn a_read_starts_from_the_index_holding_the_fewest_rows() {
     let mut wrong = Vec::new();
     let db = open("memory://index_fewest_rows_hot", false);
     check(&db, false, &mut wrong);
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = open(
         &format!("file://{}?checkpoint_interval=3600", dir.path().display()),
@@ -216,6 +217,7 @@ fn a_read_starts_from_the_index_holding_the_fewest_rows() {
 fn local_writes_and_dml_read_the_fewest_rows_index_too() {
     let key = b(1001);
     for sealed in [false, true] {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let dsn = match sealed {
             true => format!("file://{}?checkpoint_interval=3600", dir.path().display()),

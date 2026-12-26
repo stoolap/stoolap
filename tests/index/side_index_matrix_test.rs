@@ -17,13 +17,8 @@
 //! without indexes, and a rare key is read through the side file exactly
 //! when the side file holds the index
 
-use std::sync::Mutex;
-
 use stoolap::core::{DataType, Value};
 use stoolap::Database;
-
-/// The read counters are process-wide
-static SERIAL: Mutex<()> = Mutex::new(());
 
 const ROWS: i64 = 2000;
 
@@ -298,7 +293,7 @@ fn form_name(form: Form) -> &'static str {
 }
 
 fn run(ty: Type) {
-    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     for form in FORMS {
         let dir = tempfile::tempdir().unwrap();
         let db = open(dir.path());

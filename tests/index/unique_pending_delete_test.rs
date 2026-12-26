@@ -172,6 +172,7 @@ fn a_key_a_sealed_row_gives_up_is_held_until_its_change_is_visible() {
     let mut wrong = Vec::new();
     for (stop, at) in [("marker", at_marker as Stop), ("visible", at_visible)] {
         for statement in GIVING_UP {
+            let _serial = crate::serial();
             let dir = tempfile::tempdir().unwrap();
             let db = table(&format!("file://{}", dir.path().display()));
             db.execute("PRAGMA CHECKPOINT", ()).unwrap();
@@ -249,6 +250,7 @@ fn a_commit_failing_on_its_marker_keeps_the_key_its_row_held() {
     let _guard = FailpointGuard::new();
     let mut wrong = Vec::new();
     for statement in GIVING_UP {
+        let _serial = crate::serial();
         let dir = tempfile::tempdir().unwrap();
         let dsn = format!(
             "file://{}?sync_mode=full&checkpoint_on_close=off&checkpoint_interval=0",

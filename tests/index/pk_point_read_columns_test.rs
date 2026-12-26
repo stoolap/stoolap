@@ -17,10 +17,6 @@
 
 use stoolap::{Database, Value};
 
-/// The decoded group cache is process-wide; its counters are read around
-/// one statement at a time
-static DECODES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 const ROWS_PER_VOLUME: i64 = 5_000;
 
 /// A file database with four sealed volumes of t (id, k, u UNIQUE, name,
@@ -84,7 +80,7 @@ fn read(db: &Database, sql: &str, params: Vec<Value>) -> (Vec<Vec<Value>>, i64) 
 
 #[test]
 fn a_point_read_decodes_only_the_columns_it_names() {
-    let _decodes = DECODES.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path());
     // Each read is of a row in another volume, so no group is cached yet;
@@ -126,7 +122,7 @@ fn a_point_read_decodes_only_the_columns_it_names() {
 
 #[test]
 fn a_point_read_of_every_column_answers_them_all() {
-    let _decodes = DECODES.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path());
     let (rows, _) = read(

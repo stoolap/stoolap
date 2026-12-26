@@ -136,6 +136,7 @@ fn order_by_an_indexed_column_with_nulls_matches_no_index() {
 #[test]
 fn order_by_an_indexed_column_with_nulls_matches_no_index_hot_and_sealed() {
     let mut wrong = Vec::new();
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
     create(&db, "INTEGER", 1000, true);

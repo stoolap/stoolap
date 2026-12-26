@@ -87,6 +87,7 @@ fn crossing_bounds_hold_nothing_in_memory() {
 
 #[test]
 fn crossing_bounds_hold_nothing_hot_and_sealed() {
+    let _serial = crate::serial();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
     create(&db);
