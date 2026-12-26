@@ -18,10 +18,13 @@ env:
   # Every test file links its own binary: debug info would multiply in each
   CARGO_PROFILE_DEV_DEBUG: 0
 
+# Each job's timeout-minutes is about twice its slowest recent run or more, so
+# only a job that hangs reaches it
 jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
 
@@ -42,6 +45,7 @@ jobs:
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
 
@@ -60,6 +64,7 @@ jobs:
   msrv-semantic:
     name: MSRV semantic (1.94)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
 
@@ -77,6 +82,7 @@ jobs:
   wasm:
     name: WASM builds (WASI C API, browser)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
 
@@ -116,6 +122,7 @@ jobs:
   test:
     name: Test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -163,6 +170,7 @@ jobs:
   feature-gated-tests:
     name: Feature-Gated Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
     - name: Free disk space
       run: |
@@ -209,6 +217,7 @@ jobs:
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
     - name: Free disk space
       run: |
@@ -249,6 +258,7 @@ jobs:
   license:
     name: License Check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
 
@@ -269,6 +279,7 @@ jobs:
   build-artifacts:
     name: Build Release Artifacts
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       matrix:
         include:
