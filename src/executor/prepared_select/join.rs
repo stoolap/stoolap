@@ -1160,7 +1160,7 @@ impl Executor {
         (name, ctx): (&str, &ExecutionContext),
         (limit, offset): (Option<usize>, usize),
     ) -> Result<Option<(Box<dyn crate::storage::traits::QueryResult>, bool)>> {
-        let read = self.join_side_source_rows(held, side, (name, ctx), (limit, offset))?;
+        let read = self.join_side_source_rows(held, side, (name, ctx), (limit, offset), None)?;
         let Some((rows, columns, bounded)) = read else {
             return Ok(None);
         };
@@ -1191,7 +1191,8 @@ impl Executor {
     /// Side `side` of the join `held` prepared, read from its source before
     /// any of its conditions, a table function's from the `offset`-th up to
     /// `limit` rows; with its columns and whether those were applied. Rows
-    /// read for this run move on as they are; a CTE's are shared
+    /// read for this run move on as they are; a CTE's are shared. A table
+    /// function reads no arguments or rows when `pruned` is a false predicate.
     #[allow(clippy::type_complexity)]
     pub(crate) fn join_side_source_rows(
         &self,
@@ -1199,6 +1200,7 @@ impl Executor {
         side: usize,
         (name, ctx): (&str, &ExecutionContext),
         (limit, offset): (Option<usize>, usize),
+        pruned: Option<&Expression>,
     ) -> Result<
         Option<(
             std::result::Result<Vec<(i64, Row)>, SourceRows>,
@@ -1212,8 +1214,8 @@ impl Executor {
         let rows = match (source, limit) {
             (BlockSource::Function(function, range), Some(limit)) => {
                 let first = Some(limit.saturating_add(offset));
-                let (mut rows, columns) =
-                    self.tvf_rows(function, None, range.as_deref(), first, ctx)?;
+                let filter = pruned.or(range.as_deref());
+                let (mut rows, columns) = self.tvf_rows(function, None, filter, first, ctx)?;
                 if !source_fits(&columns, schema) {
                     return Err(Error::SchemaChanged {
                         table: name.to_string(),
