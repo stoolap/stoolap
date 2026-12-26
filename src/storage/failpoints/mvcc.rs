@@ -16,8 +16,8 @@ use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 
 thread_local! {
-    pub(crate) static READ_ONLY_AT_OPEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    pub(crate) static READ_ONLY_AT_OPEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static READ_ONLY_AT_OPEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static READ_ONLY_AT_OPEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// The next database this thread opens leaves `tables` read-only
@@ -44,7 +44,7 @@ pub(crate) fn read_only_at_open() -> Vec<(String, String)> {
 }
 
 thread_local! {
-    pub(crate) static GC_ROWS_CHOSEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static GC_ROWS_CHOSEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next deleted-row cleanup has chosen
@@ -65,8 +65,8 @@ pub(crate) fn gc_rows_chosen() {
 pub static SNAPSHOT_VOLUME_COPY_FAIL: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    pub(crate) static PIN_WRITES_BEFORE_FAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static PIN_MANIFEST_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PIN_WRITES_BEFORE_FAIL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PIN_MANIFEST_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Makes the n-th volume this thread's pins of column names write fail to
@@ -96,7 +96,7 @@ pub(crate) fn pin_manifest_fails() -> bool {
 }
 
 thread_local! {
-    pub(crate) static VERSION_ROOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static VERSION_ROOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread immediately after its next version root is copied.
@@ -145,7 +145,7 @@ pub(crate) fn transaction_begun() {
 }
 
 thread_local! {
-    pub(crate) static STATEMENT_INDEXES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static STATEMENT_INDEXES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when a statement's end next has read a table's
@@ -162,7 +162,7 @@ pub(crate) fn statement_indexes_read() {
 }
 
 thread_local! {
-    pub(crate) static STATEMENT_VOLUMES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static STATEMENT_VOLUMES_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when a statement's end next reads a table's
@@ -198,21 +198,21 @@ pub(crate) fn commit_becoming_visible() {
 pub(super) type FlagHook = Box<dyn FnOnce(bool)>;
 
 thread_local! {
-    pub(crate) static KEY_DELETE_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static MISREAD_DELETE_WRITER: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
-    pub(crate) static GC_ROWS_REMOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static ARENA_META_CLEARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static SAME_ROWS_HOLDING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COLUMN_CHANGE_WAITING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static INDEX_GET_IDS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static INDEX_GET_MANAGER_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static INDEX_GET_NAME_CHECKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static INDEX_GET_MANAGER_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static PIN_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static PIN_MANIFEST_NEXT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static ROLLBACK_LEFT_REGISTRY_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static PIN_SOURCES_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COMMIT_COUNTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static KEY_DELETE_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static MISREAD_DELETE_WRITER: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    static GC_ROWS_REMOVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static ARENA_META_CLEARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SAME_ROWS_HOLDING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLUMN_CHANGE_WAITING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INDEX_GET_IDS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INDEX_GET_MANAGER_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INDEX_GET_NAME_CHECKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INDEX_GET_MANAGER_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static PIN_MANIFEST_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static PIN_MANIFEST_NEXT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static ROLLBACK_LEFT_REGISTRY_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static PIN_SOURCES_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COMMIT_COUNTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next delete by a primary key is about
@@ -247,7 +247,7 @@ pub(crate) fn delete_writer_read(row_id: i64, writer: i64) -> i64 {
 }
 
 thread_local! {
-    pub(crate) static DELETE_ROWS_PASSED_HOOK: HookSlot = RefCell::new(None);
+    static DELETE_ROWS_PASSED_HOOK: HookSlot = RefCell::new(None);
 }
 
 /// Run once on this thread when its next filtered delete by an index or a
@@ -300,7 +300,7 @@ pub(crate) fn same_rows_holding() {
 }
 
 thread_local! {
-    pub(crate) static CLOSE_BEGAN_HOOK: HookSlot = RefCell::new(None);
+    static CLOSE_BEGAN_HOOK: HookSlot = RefCell::new(None);
 }
 
 /// Run once on this thread when its next close has marked the engine
@@ -601,10 +601,10 @@ pub(crate) fn commit_index_capture_next() {
 }
 
 thread_local! {
-    pub(crate) static INDEX_VISITED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static SNAPSHOT_SCHEMA_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static SNAPSHOT_CUTOFF_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static SNAPSHOT_COUNTERS_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INDEX_VISITED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SNAPSHOT_SCHEMA_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SNAPSHOT_CUTOFF_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SNAPSHOT_COUNTERS_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static STATUS_RUN_CHECKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COMMIT_SEQ_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
@@ -966,7 +966,7 @@ pub(crate) fn table_unlisted() {
 }
 
 thread_local! {
-    pub(crate) static DROP_HOT_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static DROP_HOT_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next DROP COLUMN has published the hot
@@ -983,7 +983,7 @@ pub(crate) fn drop_hot_published() {
 }
 
 thread_local! {
-    pub(crate) static DROP_RECORDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static DROP_RECORDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next DROP COLUMN has recorded the drop
@@ -1000,7 +1000,7 @@ pub(crate) fn drop_column_recorded() {
 }
 
 thread_local! {
-    pub(crate) static INDEXES_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INDEXES_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next commit has updated the shared
@@ -1101,8 +1101,8 @@ thread_local! {
 }
 
 thread_local! {
-    pub(crate) static IN_MEMBER_PROBED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static HOT_TOP_K_VISIT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static IN_MEMBER_PROBED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static HOT_TOP_K_VISIT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when an index-walking hot top-k scan visits its
@@ -1125,7 +1125,7 @@ pub(crate) fn in_member_probed() {
 }
 
 thread_local! {
-    pub(crate) static COLD_RECHECK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLD_RECHECK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its commit's cold recheck has read the
@@ -1142,8 +1142,8 @@ pub(crate) fn cold_recheck_started() {
 }
 
 thread_local! {
-    pub(crate) static TABLE_WAL_RECORDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static TXN_GATE_WAIT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static TABLE_WAL_RECORDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static TXN_GATE_WAIT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its commit has recorded a table's versions
@@ -1157,7 +1157,7 @@ pub(crate) fn table_wal_recorded() {
 }
 
 thread_local! {
-    pub(crate) static UNIQUE_READ_COLD_SNAPSHOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static UNIQUE_READ_COLD_SNAPSHOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next unique key read took the cold
@@ -1176,12 +1176,12 @@ pub(crate) fn table_wal_record_written() {
 
 thread_local! {
     static TABLE_WAL_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static COMMIT_FENCE_HOOK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    static COMMIT_FENCE_HOOK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
     static PARKED_UNDO_HOOK: HookSlot = RefCell::new(None);
-    pub(crate) static INDEX_FILLED_HOOK: HookSlot = RefCell::new(None);
-    pub(crate) static INDEX_BUILD_WAITING_HOOK: HookSlot = RefCell::new(None);
-    pub(crate) static COMMIT_WAITING_FOR_INDEX_HOOK: HookSlot = RefCell::new(None);
-    pub(crate) static COMMIT_ROUND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static INDEX_FILLED_HOOK: HookSlot = RefCell::new(None);
+    static INDEX_BUILD_WAITING_HOOK: HookSlot = RefCell::new(None);
+    static COMMIT_WAITING_FOR_INDEX_HOOK: HookSlot = RefCell::new(None);
+    static COMMIT_ROUND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RECHECK_STORE_LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1353,7 +1353,7 @@ pub(crate) fn txn_gate_waiting() {
 }
 
 thread_local! {
-    pub(crate) static TXN_GATE_HELD_OFF_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static TXN_GATE_HELD_OFF_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when a statement it starts finds the
@@ -1367,8 +1367,8 @@ pub(crate) fn txn_gate_held_off() {
 }
 
 thread_local! {
-    pub(crate) static TXN_GATE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static TXN_GATE_ADMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TXN_GATE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TXN_GATE_ADMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The times this thread asked a transaction's gate to admit a statement
@@ -1391,7 +1391,7 @@ pub(crate) fn txn_gate_admitted() {
 }
 
 thread_local! {
-    pub(crate) static COLD_ONLY_CLAIMED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLD_ONLY_CLAIMED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next delete by id has claimed the
@@ -1408,7 +1408,7 @@ pub(crate) fn cold_only_rows_claimed() {
 }
 
 thread_local! {
-    pub(crate) static COLD_RECHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COLD_RECHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Commits on this thread that rechecked a table's keys against its volumes
@@ -1501,4 +1501,57 @@ pub fn hot_scan_step_rows() -> usize {
 
 pub(crate) fn hot_scan_stepped() {
     HOT_SCAN_STEP_ROWS.with(|n| n.set(n.get() + 1));
+}
+
+pub(super) fn reset() {
+    use std::sync::atomic::Ordering::Release;
+    SNAPSHOT_VOLUME_COPY_FAIL.store(false, Release);
+    PIN_WRITES_BEFORE_FAIL.with(|slot| slot.set(0));
+    PIN_MANIFEST_FAILS.with(|slot| slot.set(false));
+    VERSION_ROOT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEXES_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    STATEMENT_INDEXES_HOOK.with(|slot| *slot.borrow_mut() = None);
+    STATEMENT_VOLUMES_HOOK.with(|slot| *slot.borrow_mut() = None);
+    IN_MEMBER_PROBED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    HOT_TOP_K_VISIT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    KEY_DELETE_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+    GC_ROWS_REMOVED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    ARENA_META_CLEARED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SAME_ROWS_HOLDING_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLUMN_CHANGE_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
+    CLOSE_BEGAN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_GET_IDS_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_GET_MANAGER_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_GET_MANAGER_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_GET_NAME_CHECKED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    READ_ONLY_AT_OPEN.with(|slot| slot.borrow_mut().clear());
+    READ_ONLY_AT_OPEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    PIN_MANIFEST_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    PIN_MANIFEST_NEXT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    ROLLBACK_LEFT_REGISTRY_HOOK.with(|slot| *slot.borrow_mut() = None);
+    PIN_SOURCES_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMMIT_COUNTED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    GC_ROWS_CHOSEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLD_RECHECK_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TABLE_WAL_RECORDED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMMIT_FENCE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_FILLED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_BUILD_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMMIT_WAITING_FOR_INDEX_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMMIT_ROUND_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TXN_GATE_WAIT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TXN_GATE_HELD_OFF_HOOK.with(|slot| *slot.borrow_mut() = None);
+    UNIQUE_READ_COLD_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INDEX_VISITED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SNAPSHOT_SCHEMA_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SNAPSHOT_CUTOFF_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SNAPSHOT_COUNTERS_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+    DROP_RECORDED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    DROP_HOT_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLD_ONLY_CLAIMED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLD_RECHECKS.with(|n| n.set(0));
+    TXN_GATE_LOOKUPS.with(|n| n.set(0));
+    TXN_GATE_ADMISSIONS.with(|n| n.set(0));
+    MISREAD_DELETE_WRITER.with(|slot| slot.set(None));
+    DELETE_ROWS_PASSED_HOOK.with(|slot| *slot.borrow_mut() = None);
 }

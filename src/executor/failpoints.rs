@@ -18,7 +18,7 @@ use std::sync::atomic::AtomicBool;
 use crate::storage::failpoints::mvcc::{run_hook, HookSlot};
 
 thread_local! {
-    pub(crate) static AS_OF_RESOLVING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static AS_OF_RESOLVING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next AS OF value is about to resolve
@@ -54,8 +54,8 @@ pub(crate) fn cascade_targets_read() {
 }
 
 thread_local! {
-    pub(crate) static KEY_READS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    pub(crate) static ANALYZE_ROWS_COLLECTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static KEY_READS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ANALYZE_ROWS_COLLECTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Plan the statements this thread plans from now on without a key read,
@@ -354,12 +354,12 @@ pub fn take_scan_accesses() -> Vec<String> {
 }
 
 thread_local! {
-    pub(crate) static FK_CHILD_PROBE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static FK_PARENT_HOLD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static ADD_COLUMN_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static JOIN_INDEX_CHOSEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static JOIN_NEXT_CHUNK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static ALTER_DDL_GUARD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static FK_CHILD_PROBE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static FK_PARENT_HOLD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static ADD_COLUMN_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static JOIN_INDEX_CHOSEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static JOIN_NEXT_CHUNK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static ALTER_DDL_GUARD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static CACHE_STAMP_PUBLISH_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static PROGRAM_STATEMENT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static SEMANTIC_CACHE_CLEARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -1082,7 +1082,7 @@ pub fn join_view_key_scans() -> usize {
 }
 
 thread_local! {
-    pub(crate) static SELECT_TABLE_OPENED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SELECT_TABLE_OPENED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next table scan SELECT has opened its
@@ -1130,7 +1130,7 @@ pub(crate) fn compile_schema_read() {
 }
 
 thread_local! {
-    pub(crate) static JOIN_INNER_OPENED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static JOIN_INNER_OPENED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next index join has opened its inner
@@ -1164,7 +1164,7 @@ pub(crate) fn dml_table_opened() {
 }
 
 thread_local! {
-    pub(crate) static UPDATE_BY_ROW_IDS_HOOK: HookSlot = RefCell::new(None);
+    static UPDATE_BY_ROW_IDS_HOOK: HookSlot = RefCell::new(None);
 }
 
 /// Run once on this thread after the executor has chosen the row IDs to update.
@@ -1177,7 +1177,7 @@ pub(crate) fn updating_by_row_ids() {
 }
 
 thread_local! {
-    pub(crate) static INSERT_AUTOCOMMIT_HOOK: HookSlot = RefCell::new(None);
+    static INSERT_AUTOCOMMIT_HOOK: HookSlot = RefCell::new(None);
 }
 
 /// Run once on this thread when its next autocommit upsert (ON CONFLICT,
@@ -1420,4 +1420,20 @@ pub fn streaming_joins_streamed() -> usize {
 
 pub(crate) fn streaming_join_streamed() {
     STREAMING_JOINS_STREAMED.with(|n| n.set(n.get() + 1));
+}
+
+pub(crate) fn reset_executor() {
+    KEY_READS_OFF.with(|off| off.set(false));
+    ANALYZE_ROWS_COLLECTED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    AS_OF_RESOLVING_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SELECT_TABLE_OPENED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    FK_CHILD_PROBE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    FK_PARENT_HOLD_HOOK.with(|slot| *slot.borrow_mut() = None);
+    ADD_COLUMN_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    JOIN_INDEX_CHOSEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    JOIN_NEXT_CHUNK_HOOK.with(|slot| *slot.borrow_mut() = None);
+    ALTER_DDL_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);
+    JOIN_INNER_OPENED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    UPDATE_BY_ROW_IDS_HOOK.with(|slot| *slot.borrow_mut() = None);
+    INSERT_AUTOCOMMIT_HOOK.with(|slot| *slot.borrow_mut() = None);
 }

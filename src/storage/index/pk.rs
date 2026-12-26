@@ -1380,8 +1380,8 @@ mod tests {
     #[test]
     fn far_keys_left_in_a_kept_table_are_charged_by_its_slots() {
         use crate::common::deadline::DeadlineSite;
-        use crate::test_failpoints::{count_deadline_charges, deadline_charges, keep_deadlines};
-        let _guard = crate::test_failpoints::FailpointGuard::new();
+        use crate::common::failpoints::{count_deadline_charges, deadline_charges, keep_deadlines};
+        let _guard = crate::storage::failpoints::guard();
         let idx = make_idx();
         let far: Vec<i64> = (1..=200_000).map(|i| BITSET_MAX_BITS as i64 + i).collect();
         for &id in &far {

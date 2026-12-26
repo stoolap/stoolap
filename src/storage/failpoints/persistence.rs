@@ -42,7 +42,7 @@ pub(crate) fn commit_log_capacity() -> Option<usize> {
 }
 
 thread_local! {
-    pub(crate) static COMMIT_LOG_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COMMIT_LOG_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next search of the commit log has
@@ -99,7 +99,7 @@ pub static CHECKPOINT_WRITE_FAIL: AtomicBool = AtomicBool::new(false);
 pub static RETIRED_WAL_SYNC_FAIL: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    pub(crate) static WAL_SYNC_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static WAL_SYNC_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread right before its next WAL fsync takes the file lock.
@@ -115,7 +115,7 @@ pub(crate) fn wal_sync_starting() {
 }
 
 thread_local! {
-    pub(crate) static WAL_SWAP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static WAL_SWAP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next WAL file start has the new file
@@ -132,13 +132,13 @@ pub(crate) fn wal_swap_starting() {
 }
 
 thread_local! {
-    pub(crate) static MANIFESTS_PERSISTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static CHECKPOINT_CUT_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static CHECKPOINT_MANAGERS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static WAL_LISTING_FAILS_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
-    pub(crate) static CATALOG_COPIES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static CATALOG_COPIES_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static COLUMN_PINS_NEXT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static MANIFESTS_PERSISTED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static CHECKPOINT_CUT_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static CHECKPOINT_MANAGERS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static WAL_LISTING_FAILS_FOR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static CATALOG_COPIES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static CATALOG_COPIES_WRITTEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static COLUMN_PINS_NEXT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next checkpoint wrote the manifests,
@@ -222,11 +222,11 @@ pub(crate) fn column_pins_next() {
 }
 
 thread_local! {
-    pub(crate) static WAL_SWAPPED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static WAL_SWAPPED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 thread_local! {
-    pub(crate) static FAILURE_CLEANUP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static FAILURE_CLEANUP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next WAL failure cleanup has the file
@@ -243,7 +243,7 @@ pub(crate) fn wal_failure_cleanup_starting() {
 }
 
 thread_local! {
-    pub(crate) static RECORD_BUFFERED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static RECORD_BUFFERED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next WAL record that flushes is in the
@@ -273,8 +273,8 @@ pub(crate) fn wal_swapped() {
 }
 
 thread_local! {
-    pub(crate) static RETIRED_SETTLING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    pub(crate) static RETIRED_AWAITED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static RETIRED_SETTLING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static RETIRED_AWAITED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next settlement of a retired WAL file
@@ -304,7 +304,7 @@ pub(crate) fn retired_awaited() {
 }
 
 thread_local! {
-    pub(crate) static WAL_DIRECTORY_SYNC_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static WAL_DIRECTORY_SYNC_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when it next syncs the WAL directory.
@@ -317,4 +317,36 @@ pub(crate) fn wal_directory_syncing() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+pub(super) fn reset() {
+    use std::sync::atomic::Ordering::Release;
+    COMMIT_CLOCK_SHIFT.store(0, Release);
+    COMMIT_LOG_CAPACITY.store(0, Release);
+    WAL_WRITE_FAIL.store(false, Release);
+    WAL_WRITE_PARTIAL.store(false, Release);
+    WAL_CUT_FAIL.store(false, Release);
+    WAL_SYNC_FAIL.store(false, Release);
+    fail_wal_syncs_under(None);
+    WAL_SCAN_READ_FAIL.store(false, Release);
+    SNAPSHOT_WRITE_FAIL.store(false, Release);
+    SNAPSHOT_SYNC_FAIL.store(false, Release);
+    CHECKPOINT_WRITE_FAIL.store(false, Release);
+    RETIRED_WAL_SYNC_FAIL.store(false, Release);
+    WAL_SYNC_HOOK.with(|slot| *slot.borrow_mut() = None);
+    WAL_SWAP_HOOK.with(|slot| *slot.borrow_mut() = None);
+    WAL_SWAPPED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    RECORD_BUFFERED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    FAILURE_CLEANUP_HOOK.with(|slot| *slot.borrow_mut() = None);
+    RETIRED_SETTLING_HOOK.with(|slot| *slot.borrow_mut() = None);
+    RETIRED_AWAITED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    WAL_DIRECTORY_SYNC_HOOK.with(|slot| *slot.borrow_mut() = None);
+    MANIFESTS_PERSISTED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    CHECKPOINT_CUT_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    CHECKPOINT_MANAGERS_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    WAL_LISTING_FAILS_FOR.with(|slot| *slot.borrow_mut() = None);
+    CATALOG_COPIES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    CATALOG_COPIES_WRITTEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COLUMN_PINS_NEXT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    COMMIT_LOG_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
 }
