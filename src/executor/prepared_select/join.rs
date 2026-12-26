@@ -925,10 +925,10 @@ impl Executor {
     /// kept there when the cache misses and the join reads every row of it,
     /// `read_whole`
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn join_side_rows(
+    pub(crate) fn join_side_rows<'a>(
         &self,
         held: &JoinBlocks,
-        run: &PreparedRunner<'_>,
+        run: &'a PreparedRunner<'a>,
         (side, where_): (usize, &PreparedWhere),
         (name, alias): (&str, &str),
         (ctx, conditions, read_whole, first_rows): (
@@ -940,7 +940,7 @@ impl Executor {
         extra: Option<&Expression>,
         limit: Option<usize>,
         offset: usize,
-    ) -> Result<(Box<dyn crate::storage::traits::QueryResult>, LayoutToken)> {
+    ) -> Result<(SideRows<'a>, LayoutToken)> {
         let whole = extra.is_none() && limit.is_none() && offset == 0;
         let scan_ctx = (ctx, first_rows);
         let mut semantic = None;
@@ -995,7 +995,7 @@ impl Executor {
             deadline,
             shown,
         )? {
-            return Ok((result, table.layout_token()));
+            return Ok((SideRows::Plain(result), table.layout_token()));
         }
         let (result, token) = self.join_side_scan(
             held,
@@ -1014,14 +1014,20 @@ impl Executor {
         if !read_whole || (where_.needed.is_some() && table.narrows_scans()) {
             return Ok((result, token));
         }
+        let SideRows::Plain(result) = result else {
+            return Ok((result, token));
+        };
         let limit = self.semantic_cache.max_rows();
         match Self::semantic_read_ahead(result, limit, ctx.deadline_of_call())? {
             // A longer side is not kept, and comes as it is read
-            ReadAhead::Over(result) => Ok((result, token)),
+            ReadAhead::Over(result) => Ok((SideRows::Plain(result), token)),
             ReadAhead::Fits(rows) => {
                 self.semantic_write(name, &columns, rows.rows(), predicate, params, stamp);
                 let rows = ExecutorResult::with_arc_columns(columns, rows);
-                Ok((Box::new(rows.with_deadline(ctx.deadline_of_call())), token))
+                Ok((
+                    SideRows::Plain(Box::new(rows.with_deadline(ctx.deadline_of_call()))),
+                    token,
+                ))
             }
         }
     }
@@ -1050,17 +1056,17 @@ impl Executor {
     /// The rows of [`Self::join_side_rows`] read by the scan the side's
     /// conditions `where_` plan
     #[allow(clippy::too_many_arguments)]
-    fn join_side_scan(
+    fn join_side_scan<'a>(
         &self,
         held: &JoinBlocks,
-        run: &PreparedRunner<'_>,
+        run: &'a PreparedRunner<'a>,
         (side, where_): (usize, &PreparedWhere),
         (name, alias): (&str, &str),
         (ctx, first_rows): (&ExecutionContext, bool),
         extra: Option<&Expression>,
         limit: Option<usize>,
         offset: usize,
-    ) -> Result<(Box<dyn crate::storage::traits::QueryResult>, LayoutToken)> {
+    ) -> Result<(SideRows<'a>, LayoutToken)> {
         #[cfg(feature = "test-failpoints")]
         crate::executor::failpoints::join_side_opening();
         // A table the side was prepared for and is gone changed under it
@@ -1083,7 +1089,7 @@ impl Executor {
         if limit != Some(0) {
             let mut keep = |id: i64, _: u64, row: Row| kept.keep(id, row);
             let stream = match limit.is_none() && offset == 0 && run.failed_slots.is_none() {
-                true => Take::Ahead,
+                true => Take::Join,
                 false => Take::Kept,
             };
             // The scan's own answers stop at the rows wanted, which the extra
@@ -1117,19 +1123,16 @@ impl Executor {
             )? {
                 Passing::Pruned | Passing::Read => {}
                 Passing::Scan(scan) => {
-                    return Ok((Box::new(ScannerResult::new(scan, columns)), token));
+                    return Ok((
+                        SideRows::Plain(Box::new(ScannerResult::new(scan, columns))),
+                        token,
+                    ));
                 }
                 Passing::Filtered(scan, bound) => {
                     #[cfg(feature = "test-failpoints")]
                     crate::executor::failpoints::bound_side_read();
                     let rows = Box::new(ScannerResult::new(scan, columns));
-                    let mut filter = RowFilter::from_program(bound.program).with_context(ctx);
-                    // The values the run computed once sit past the statement's own
-                    if run.base.len() > ctx.params().len() {
-                        filter = filter.with_params(CompactArc::new(run.base.clone()));
-                    }
-                    let filtered = FilteredResult::from_filter(rows, filter);
-                    return Ok((Box::new(filtered), token));
+                    return Ok((SideRows::filtered(rows, run, bound, ctx), token));
                 }
                 Passing::Answers(answers) => {
                     kept.rows.extend(answers.into_iter().skip(offset));
@@ -1137,7 +1140,10 @@ impl Executor {
             }
         }
         Ok((
-            Box::new(ExecutorResult::with_arc_columns(columns, kept.rows()?)),
+            SideRows::Plain(Box::new(ExecutorResult::with_arc_columns(
+                columns,
+                kept.rows()?,
+            ))),
             token,
         ))
     }
@@ -1236,52 +1242,24 @@ impl Executor {
     /// without a block, side `side` of the join `held` prepared, cut to the
     /// rows its conditions with a block pass
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn join_source_side_rows(
+    pub(crate) fn join_source_side_rows<'a>(
         &self,
         held: &JoinBlocks,
-        run: &PreparedRunner<'_>,
+        run: &'a PreparedRunner<'a>,
         side: usize,
         (expr, result): (&Expression, Box<dyn crate::storage::traits::QueryResult>),
         ctx: &ExecutionContext,
-    ) -> Result<Box<dyn crate::storage::traits::QueryResult>> {
+    ) -> Result<SideRows<'a>> {
         #[cfg(feature = "test-failpoints")]
         crate::executor::failpoints::join_side_opening();
         let alias = get_table_alias_from_expr(expr).unwrap_or_default();
-        let columns = CompactArc::new(result.columns().to_vec());
-        held.rows_fit(side, &alias, &columns)?;
+        held.rows_fit(side, &alias, result.columns())?;
         // A side with no condition of its own passes on as the join reads it
         let Some(where_) = held.side_where(side) else {
-            return Ok(result);
+            return Ok(SideRows::Plain(result));
         };
-        // Its conditions bind before its first row, so they pass its rows
-        // as they come, as a table side's scan does
-        if let Some(bound) = run.bound_reading(&where_.whole.program) {
-            let mut own = RowFilter::from_program(bound).with_context(ctx);
-            // The values the run computed once sit past the statement's own
-            if run.base.len() > ctx.params().len() {
-                own = own.with_params(CompactArc::new(run.base.clone()));
-            }
-            return Ok(Box::new(FilteredResult::from_filter(result, own)));
-        }
-        // A set whose read failed leaves its error with the row that needs it
-        let mut result = result;
-        let mut id = 0i64;
-        let source = std::iter::from_fn(|| {
-            result.next().then(|| {
-                id += 1;
-                (id - 1, result.take_row())
-            })
-        });
-        let mut rows = RowVec::new();
-        let keep = |id: i64, _: u64, row: Row| {
-            rows.push((id, row));
-            true
-        };
-        run.rows_passing(where_, source.into_iter().map(Ok), ctx, None, keep)?;
-        if let Some(err) = result.last_error() {
-            return Err(err);
-        }
-        Ok(Box::new(ExecutorResult::with_arc_columns(columns, rows)))
+        let bound = run.bind(&where_.whole.program);
+        Ok(SideRows::filtered(result, run, bound, ctx))
     }
 }
 

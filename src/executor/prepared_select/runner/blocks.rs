@@ -828,15 +828,6 @@ impl PreparedRunner<'_> {
         (!bound.has_subqueries()).then_some(bound)
     }
 
-    /// `program` as [`Self::bound_program`] binds it, for a scan's caller
-    pub(super) fn bound_ahead(&self, program: &SharedProgram) -> Option<Bound> {
-        self.bound_program(program).map(|program| Bound {
-            source: CompactArc::clone(&program),
-            program,
-            pending: SmallVec::new(),
-        })
-    }
-
     /// `program` bound to what this run knows, for a caller that asks it of
     /// each row in order and binds it again once a row read a set it asks;
     /// None when it asks a block whose answer is no such set. A set a run
@@ -896,27 +887,6 @@ impl PreparedRunner<'_> {
             && program.ops().iter().any(|op| {
                 matches!(op, Op::ExecInSubquery(_) | Op::ExecQuantified(..)) && !self.knows(op)
             })
-    }
-
-    /// `program` bound as [`Self::bound_program`] binds it, once the values
-    /// of the uncorrelated blocks it asks are read: a side read once asks
-    /// them alike of each of its rows. None when a read or a run slot failed,
-    /// whose error stays with the row that needs it
-    pub(crate) fn bound_reading(&self, program: &SharedProgram) -> Option<SharedProgram> {
-        if self.failed_slots.is_some() {
-            return None;
-        }
-        let empty = Row::new();
-        let caller = self.exec_over(&empty, &self.base);
-        for op in program.ops().iter().filter(|op| self.asks_block(op)) {
-            let read = match *op {
-                Op::ExecScalarSubquery(index) => self.execute_scalar(index, &caller).map(drop),
-                Op::ExecExists(index) => self.execute_exists(index, &caller).map(drop),
-                _ => Ok(()),
-            };
-            read.ok()?;
-        }
-        self.bound_program(program)
     }
 
     /// `program` with the member tests of `slots` bound to the sets this run

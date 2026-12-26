@@ -25,7 +25,7 @@ use crate::executor::join_executor::{
     join_part_rows, JoinExecutor, JoinPath, JoinRows, JoinStream, LimitPlan, StatementRun,
     StreamingJoinRequest,
 };
-use crate::executor::operator::{Operator, QueryResultOperator};
+use crate::executor::operator::Operator;
 use crate::executor::operators::hash_join::JoinType as OperatorJoinType;
 use crate::executor::operators::index_nested_loop::{
     BatchIndexNestedLoopJoinOperator, IndexLookupStrategy, IndexNestedLoopJoinOperator,
@@ -36,6 +36,7 @@ use crate::executor::planned_join::{pick_index_join_side, JoinShape};
 use crate::executor::prepared_join::{
     BuiltPrograms, JoinProgramKey, JoinSide, PreparedJoin, WhereSite,
 };
+use crate::executor::prepared_select::SideRows;
 use crate::executor::prepared_select::{Bound, JoinBlocks};
 use crate::executor::query_cache::CompiledExecution;
 use crate::executor::result::OrderLimitPath;
@@ -736,7 +737,7 @@ impl Executor {
                 value: false,
             });
             // Each read as the blocks check it, without the side's own filter
-            let columns_of = |expr: &Expression, side: SideRead<'_>| {
+            let columns_of = |expr: &Expression, side: SideRead<'_, '_>| {
                 let side = SideRead {
                     filter: None,
                     zero_tvf_rows: false,
@@ -781,7 +782,7 @@ impl Executor {
                                         self.read_pruned_join_side(entry, ctx, side, &none)?;
                                     run.blocks.rows_fit(i, &name, rows.columns())?;
                                     if let Expression::SubquerySource(_) = &**entry {
-                                        Self::materialize_result(rows, ctx.deadline_of_call())?;
+                                        rows.into_arc(ctx.deadline_of_call(), None)?;
                                     }
                                 }
                             }
@@ -861,14 +862,14 @@ impl Executor {
                 return Ok((Box::new(none), CompactArc::new(Vec::new()), false, None));
             };
             // A read after its boundary row goes on from where it stands
-            let left_rows = match window.offset {
-                0 => Self::materialize_result_arc(left_result, ctx.deadline_of_call())?,
-                _ => CompactArc::new(
-                    Self::materialize_result(left_result, ctx.deadline_of_call())?
+            let left_rows = match (window.offset, left_result) {
+                (1.., SideRows::Plain(rows)) => CompactArc::new(
+                    Self::materialize_result(rows, ctx.deadline_of_call())?
                         .into_iter()
                         .map(|(_, row)| row)
                         .collect(),
                 ),
+                (_, rows) => rows.into_arc(ctx.deadline_of_call(), None)?,
             };
             let left_key_idx = find_sole_column(&left_key_col, &left_cols);
             let join_key_values: Vec<Value> = if let Some(idx) = left_key_idx {
@@ -898,7 +899,7 @@ impl Executor {
                 None,
                 0,
             )?;
-            let right_rows = Self::materialize_result_arc(right_result, ctx.deadline_of_call())?;
+            let right_rows = right_result.into_arc(ctx.deadline_of_call(), None)?;
             reduction.set(Some(ReductionPass {
                 cap: window.cap,
                 read: left_rows.len(),
@@ -953,7 +954,7 @@ impl Executor {
 
             // A join the inner table stops answering leaves through the label
             // to the hash join below, with the side it ran and its context
-            let mut prepared_side: Option<PreparedSide> = None;
+            let mut prepared_side: Option<PreparedSide<'_>> = None;
             let mut prepared_ctx: Option<ExecutionContext> = None;
             // The small outer's keys the inner side's read is narrowed by
             let mut inner_keys: Option<Expression> = None;
@@ -1478,8 +1479,7 @@ impl Executor {
                         let mut fetched = 0usize;
                         let mut consistent = false;
                         loop {
-                            let outer_op: Box<dyn Operator> =
-                                Box::new(QueryResultOperator::new(outer_result, outer_cols.len()));
+                            let outer_op = outer_result.operator(outer_cols.len());
                             let table = match inner_table.take() {
                                 Some(table) => table,
                                 None => match self.index_join_inner(
@@ -1615,10 +1615,13 @@ impl Executor {
                                 fetched - 1,
                             )?;
                             same_outer_source(outer_expr, outer_token, token, bounded)?;
-                            let unmoved = more.next()
-                                && boundary
-                                    .as_ref()
-                                    .is_some_and(|row| row.as_slice() == more.row().as_slice());
+                            let unmoved = more
+                                .next_row()?
+                                .as_ref()
+                                .zip(boundary.as_ref())
+                                .is_some_and(|(row, boundary)| {
+                                    row.as_slice() == boundary.as_slice()
+                                });
                             if unmoved {
                                 outer_result = more;
                                 continue;
@@ -1645,8 +1648,7 @@ impl Executor {
                         }
                     } else {
                         // Batch INL for NO LIMIT - single batch fetch, O(1) lock overhead
-                        let outer_op: Box<dyn Operator> =
-                            Box::new(QueryResultOperator::new(outer_result, outer_cols.len()));
+                        let outer_op = outer_result.operator(outer_cols.len());
                         JoinPath::BatchIndexNestedLoop.taken();
                         let mut op = BatchIndexNestedLoopJoinOperator::new(
                             outer_op,
@@ -2075,9 +2077,8 @@ impl Executor {
                 // Materialize the smaller side as build, stream the larger as
                 // probe; a build side whose read did not take the limit is cut
                 // as it is collected
-                let build = |result, bounded: bool| match build_limit {
-                    Some(cap) if !bounded => Self::first_rows(result, cap),
-                    _ => Self::materialize_result_arc(result, ctx.deadline_of_call()),
+                let build = |result: SideRows<'_>, bounded: bool| {
+                    result.into_arc(ctx.deadline_of_call(), build_limit.filter(|_| !bounded))
                 };
                 let (build_rows, build_cols, probe_result, probe_cols, build_is_left) =
                     if build_left {
@@ -2196,8 +2197,7 @@ impl Executor {
                     limit_plan = None;
                 }
                 if unverified {
-                    let probe_rows =
-                        Self::materialize_result_arc(probe_result, ctx.deadline_of_call())?;
+                    let probe_rows = probe_result.into_arc(ctx.deadline_of_call(), None)?;
                     break 'streaming Some(if build_is_left {
                         (build_rows, build_cols, probe_rows, probe_cols)
                     } else {
@@ -2206,8 +2206,7 @@ impl Executor {
                 }
 
                 // Convert probe side to streaming operator
-                let probe_source: Box<dyn Operator> =
-                    Box::new(QueryResultOperator::new(probe_result, probe_cols.len()));
+                let probe_source = probe_result.operator(probe_cols.len());
 
                 // Build hash table and bloom filter together in a single pass
                 // This avoids iterating build_rows twice (once for bloom, once for hash table)
@@ -2250,7 +2249,7 @@ impl Executor {
                     };
 
                 // Wrap probe with bloom filter if available
-                let probe_source: Box<dyn Operator> = match bloom_filter {
+                let probe_source: Box<dyn Operator + '_> = match bloom_filter {
                     Some(bf) if !probe_key_indices.is_empty() => Box::new(
                         BloomFilterOperator::new(probe_source, bf, probe_key_indices)
                             .with_deadline(ctx.deadline_of_call()),
@@ -2320,7 +2319,7 @@ impl Executor {
                 let side_ctx = prepared_ctx.as_ref().unwrap_or(ctx);
                 let deadline = ctx.deadline_of_call();
                 let run_side =
-                    |expr: &Expression, read: SideRead<'_>, keys: Option<&Expression>| {
+                    |expr: &Expression, read: SideRead<'_, '_>, keys: Option<&Expression>| {
                         #[cfg(any(test, feature = "test-failpoints"))]
                         crate::executor::failpoints::join_side_ran();
                         let read = SideRead {
@@ -2329,7 +2328,7 @@ impl Executor {
                         };
                         let (result, columns, _, _) =
                             self.read_join_side(expr, side_ctx, read, keys, None, 0)?;
-                        Ok::<_, Error>((Self::materialize_result_arc(result, deadline)?, columns))
+                        Ok::<_, Error>((result.into_arc(deadline, None)?, columns))
                     };
                 match prepared_side.take() {
                     Some(PreparedSide {

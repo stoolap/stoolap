@@ -299,7 +299,7 @@ pub(super) fn is_leaf(expr: &Expression) -> bool {
     )
 }
 
-pub(super) fn is_comparison(op: InfixOperator) -> bool {
+pub(crate) fn is_comparison(op: InfixOperator) -> bool {
     matches!(
         op,
         InfixOperator::Equal
