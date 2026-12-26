@@ -30,6 +30,7 @@ use crate::executor::utils::{
     bare_name, combine_predicates_with_and, find_sole_column, get_table_alias_from_expr,
 };
 use crate::executor::Executor;
+use crate::expr::compiler::{CompileContext, CompileError, ExprCompiler};
 use crate::expr::vm::ExprVM;
 use crate::functions::global_registry;
 use crate::parser::ast::*;
@@ -63,6 +64,7 @@ pub(super) struct SideRead<'a> {
     pub(super) bare: Option<&'a NestedPlan>,
     /// A side that is a join keeps both columns of a pair it merges
     pub(super) apart: bool,
+    pub(super) zero_tvf_rows: bool,
     pub(super) read_ahead: CacheReadAhead,
 }
 
@@ -341,6 +343,7 @@ impl Executor {
         limit: Option<usize>,
         offset: usize,
     ) -> Result<OuterFetch> {
+        let zero = side.zero_tvf_rows && matches!(expr, Expression::FunctionTableSource(_));
         // A side the blocks read as rows is read by the one read below, as the
         // general path reads it, with its conditions without a block; the
         // ones with a block that it keeps are asked of the rows as they come,
@@ -361,9 +364,10 @@ impl Executor {
         // before them
         if let Some((run, index)) = rows {
             let alias = get_table_alias_from_expr(expr);
-            let cut = match extra {
-                Some(_) => (None, 0),
-                None => (limit, offset),
+            let cut = match (zero, extra) {
+                (true, _) => (Some(0), 0),
+                (false, Some(_)) => (None, 0),
+                (false, None) => (limit, offset),
             };
             let read = self.join_sourced_side_rows(
                 run.blocks,
@@ -386,6 +390,45 @@ impl Executor {
                 let result = Box::new(FilteredResult::from_filter(result, filter));
                 return Ok((result, columns, false, None));
             }
+        }
+        if zero && let Expression::FunctionTableSource(function) = expr {
+            let alias = &function.alias.as_ref().unwrap_or(&function.function).value;
+            let (result, columns) = if Self::side_with_subquery(expr).is_some() {
+                let bare = NestedPlan::default();
+                let (result, columns, _) = self.statement_side_rows(
+                    (expr, Some(alias)),
+                    ctx,
+                    (None, None),
+                    (Some(0), 0),
+                    side.bare.unwrap_or(&bare),
+                )?;
+                (result, columns)
+            } else {
+                let (result, columns) = self.tvf_rows(function, None, None, Some(0), ctx)?;
+                let columns = columns.iter().map(|name| qualified(alias, name)).collect();
+                (result, columns)
+            };
+            if let Some(filter) = side.filter {
+                let scope = CompileContext::new(&columns, global_registry());
+                ExprCompiler::new(&scope)
+                    .compile(filter)
+                    .map_err(|err| match err {
+                        CompileError::ColumnNotFound(name) => Error::ColumnNotFound(name),
+                        CompileError::Ambiguous(name) => {
+                            super::prepared_select::ambiguous_column(&name)
+                        }
+                        err => Error::internal(format!("Compile error: {err}")),
+                    })?;
+            }
+            if let Some(filter) = extra {
+                Self::side_filter(filter, &columns, ctx)?;
+            }
+            let result = if let Some((run, index)) = rows {
+                self.join_source_side_rows(run.blocks, run.run, index, (expr, result), ctx)?
+            } else {
+                result
+            };
+            return Ok((result, columns, true, None));
         }
         // Any other side the blocks hold is a table they scan
         if let Some((run, index)) = side.run {
@@ -436,6 +479,7 @@ impl Executor {
                 let compiled = side.plan.map(NestedPlan::slot);
                 let mode = JoinReadMode {
                     apart,
+                    zero_tvf_rows: side.zero_tvf_rows,
                     ..JoinReadMode::default()
                 };
                 let (result, columns) =
@@ -492,6 +536,7 @@ impl Executor {
             let mode = JoinReadMode {
                 apart: side.apart,
                 no_rows: true,
+                zero_tvf_rows: false,
             };
             let plan = side.bare.map(NestedPlan::slot);
             return self

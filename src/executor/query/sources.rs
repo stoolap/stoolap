@@ -338,7 +338,10 @@ impl Executor {
     ) -> Result<(FunctionRows, Vec<String>)> {
         let made = tvf.generate(args, limit)?;
         let columns = Self::tvf_source_columns(tvf_source, tvf);
-        let rows = FunctionRows::new(columns.clone(), made, ctx.deadline_of_call());
+        let mut rows = FunctionRows::new(columns.clone(), made, ctx.deadline_of_call());
+        if limit == Some(0) {
+            rows.close()?;
+        }
         Ok((rows, columns))
     }
 

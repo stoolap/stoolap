@@ -677,3 +677,190 @@ fn a_table_function_side_the_join_cuts_generates_what_it_needs() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn a_zero_join_limit_generates_no_table_function_rows() {
+    use stoolap::test_failpoints::tvf_rows;
+    let db = Database::open("memory://join_source_zero_limit").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1), (2)", ()).unwrap();
+    let mut wrong = Vec::new();
+    for (shape, columns) in [
+        ("SELECT s.n FROM {s} CROSS JOIN t LIMIT 0", &["n"][..]),
+        ("SELECT s.n FROM t CROSS JOIN {s} LIMIT 0", &["n"][..]),
+        (
+            "SELECT s.n FROM {s} CROSS JOIN t CROSS JOIN t AS u LIMIT 0",
+            &["n"][..],
+        ),
+        (
+            "SELECT t.id, s.n FROM t LEFT JOIN {s} ON s.n = t.id LIMIT 0",
+            &["id", "n"][..],
+        ),
+        (
+            "SELECT t.id, s.n FROM {s} LEFT JOIN t ON s.n = t.id LIMIT 0",
+            &["id", "n"][..],
+        ),
+        (
+            "SELECT s.n FROM {s} CROSS JOIN t ORDER BY s.n DESC LIMIT 0",
+            &["n"][..],
+        ),
+        (
+            "SELECT s.n FROM {s} CROSS JOIN t WHERE s.n > 0 LIMIT 0",
+            &["n"][..],
+        ),
+        (
+            "SELECT s.n FROM {s} LEFT JOIN t ON s.n = t.id WHERE s.n > 0 LIMIT 0",
+            &["n"][..],
+        ),
+        (
+            "SELECT s.n FROM t RIGHT JOIN {s} ON s.n = t.id WHERE s.n > 0 LIMIT 0",
+            &["n"][..],
+        ),
+        (
+            "SELECT s.n FROM t FULL JOIN {s} ON s.n = t.id ORDER BY s.n LIMIT 0",
+            &["n"][..],
+        ),
+        (
+            "SELECT s.n FROM {s} FULL JOIN t ON s.n = t.id ORDER BY s.n LIMIT 0",
+            &["n"][..],
+        ),
+    ] {
+        for source in [
+            "generate_series(1, 3) AS s(n)",
+            "generate_series(1, 10000001) AS s(n)",
+            "generate_series(1, (SELECT 10000001)) AS s(n)",
+        ] {
+            let sql = shape.replace("{s}", source);
+            let before = tvf_rows();
+            let got = db.query(&sql, ()).and_then(|mut rows| {
+                let names = rows.columns().to_vec();
+                let count = rows.try_fold(0, |count, row| row.map(|_| count + 1))?;
+                Ok((names, count))
+            });
+            let generated = tvf_rows() - before;
+            if !matches!(&got, Ok((names, 0)) if names == columns) || generated != 0 {
+                wrong.push(format!("{sql}: {got:?}, {generated} rows generated"));
+            }
+        }
+    }
+    let sql = "SELECT j.value FROM JSON_EACH('[1,2]') AS j CROSS JOIN t LIMIT 0";
+    let before = tvf_rows();
+    assert_eq!(answer(&db, sql), Ok(vec![]));
+    assert_eq!(tvf_rows() - before, 0, "{sql}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_zero_join_limit_checks_names_and_keeps_the_existing_row_errors() {
+    let db = Database::open("memory://join_source_zero_limit_errors").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, bad TEXT)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'bad')", ()).unwrap();
+    let cast = "type error: cannot cast TEXT 'bad' to INTEGER";
+    for (sql, message) in [
+        ("SELECT s.missing FROM generate_series(1, 3) AS s CROSS JOIN t LIMIT 0", "column 's.missing' not found"),
+        ("SELECT s.value FROM generate_series(1, (SELECT 3)) AS s CROSS JOIN t WHERE s.missing > 0 LIMIT 0", "column 'missing' not found"),
+        ("SELECT s.value FROM generate_series(1, 3) AS s JOIN t ON s.missing = t.id LIMIT 0", "column 's.missing' not found"),
+        ("SELECT t.id FROM t LEFT JOIN generate_series(1, 3) AS s ON s.missing = t.id ORDER BY t.id LIMIT 0", "column 's.missing' not found"),
+        ("SELECT s.value FROM generate_series(1, 3) AS s CROSS JOIN t ORDER BY s.missing LIMIT 0", "column 's.missing' not found"),
+        ("SELECT t.id FROM t CROSS JOIN generate_series(1, 3) AS s WHERE CAST(t.bad AS INTEGER) > s.value LIMIT 0", cast),
+        ("SELECT t.id FROM t CROSS JOIN generate_series(1, 3) AS s CROSS JOIN t AS u WHERE CAST(t.bad AS INTEGER) > s.value LIMIT 0", cast),
+        ("SELECT t.id FROM t CROSS JOIN t AS u WHERE CAST(t.bad AS INTEGER) > 1 LIMIT 0", cast),
+        ("SELECT t.id FROM t CROSS JOIN generate_series(1, 3) AS s WHERE CAST(t.bad AS INTEGER) > 1 ORDER BY t.id LIMIT 0", cast),
+        ("SELECT s.value FROM t CROSS JOIN generate_series(CAST('bad' AS INTEGER), 3) AS s LIMIT 0", cast),
+        ("SELECT s.value FROM t CROSS JOIN generate_series(1, 3, 0) AS s LIMIT 0", "invalid argument: GENERATE_SERIES step must not be zero"),
+    ] {
+        assert_eq!(answer(&db, sql), Err(message.to_string()), "{sql}");
+    }
+}
+
+#[test]
+fn a_zero_join_limit_does_not_shorten_aggregate_or_distinct_input() {
+    let db = Database::open("memory://join_source_zero_limit_whole_input").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    let cap = "invalid argument: GENERATE_SERIES would generate more than 10000000 rows";
+    for projection in ["COUNT(*)", "DISTINCT s.value"] {
+        let sql = format!(
+            "SELECT {projection} FROM generate_series(1, 10000001) AS s CROSS JOIN t LIMIT 0"
+        );
+        assert_eq!(answer(&db, &sql), Err(cap.to_string()), "{sql}");
+    }
+}
+
+#[test]
+fn a_zero_join_limit_keeps_where_errors_on_a_null_padded_side() {
+    let db = Database::open("memory://join_source_zero_limit_padded_where").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    let cast = "type error: cannot cast TEXT 'bad' to INTEGER";
+    for from in [
+        "t LEFT JOIN generate_series(1, 3) s",
+        "generate_series(1, 3) s RIGHT JOIN t",
+        "t FULL JOIN generate_series(1, 3) s",
+        "generate_series(1, 3) s FULL JOIN t",
+    ] {
+        let sql = format!(
+            "SELECT t.id FROM {from} ON s.value = t.id \
+             WHERE CASE WHEN s.value IS NOT NULL THEN CAST('bad' AS INTEGER) ELSE 0 END > 1 LIMIT 0"
+        );
+        assert_eq!(answer(&db, &sql), Err(cast.to_string()), "{sql}");
+    }
+}
+
+#[test]
+fn a_zero_join_limit_does_not_turn_a_match_into_a_null_padded_row() {
+    let db = Database::open("memory://join_source_zero_limit_no_unmatched").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    let sql = "SELECT CAST(COALESCE(CAST(s.value AS TEXT), 'bad') AS INTEGER) AS v \
+               FROM t LEFT JOIN generate_series(1, 3) s ON s.value = t.id ORDER BY v LIMIT 0";
+    assert_eq!(answer(&db, sql), Ok(vec![]));
+}
+
+#[test]
+fn a_prepared_join_can_change_between_zero_and_positive_limits() {
+    use stoolap::test_failpoints::tvf_rows;
+    let db = Database::open("memory://join_source_prepared_zero_limit").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    let stmt = db
+        .prepare("SELECT s.value FROM generate_series(1, 3) AS s CROSS JOIN t LIMIT $1 OFFSET $2")
+        .unwrap();
+    for (limit, offset, want) in [(0i64, 0i64, &[][..]), (1, 1, &[2][..]), (0, 1, &[][..])] {
+        let before = tvf_rows();
+        let rows: Vec<i64> = stmt
+            .query((limit, offset))
+            .unwrap()
+            .map(|row| row.unwrap().get(0).unwrap())
+            .collect();
+        assert_eq!(rows, want, "LIMIT {limit} OFFSET {offset}");
+        if limit == 0 {
+            assert_eq!(tvf_rows() - before, 0);
+        }
+    }
+}
+
+#[test]
+fn a_zero_join_limit_inside_a_scalar_subquery_generates_no_table_function_rows() {
+    use stoolap::core::Value;
+    use stoolap::test_failpoints::tvf_rows;
+    let db = Database::open("memory://join_source_scalar_zero_limit").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    let sql = "SELECT (SELECT s.value FROM generate_series(1, 10000001) AS s CROSS JOIN t LIMIT 0)";
+    let before = tvf_rows();
+    let mut rows = db.query(sql, ()).unwrap();
+    assert!(matches!(
+        rows.next().unwrap().unwrap().get_value(0).unwrap(),
+        Value::Null(_)
+    ));
+    assert!(rows.next().is_none());
+    assert_eq!(tvf_rows() - before, 0);
+}

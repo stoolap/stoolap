@@ -369,6 +369,15 @@ pub(super) struct LeftWindow {
 pub(super) struct JoinReadMode {
     pub(super) apart: bool,
     pub(super) no_rows: bool,
+    pub(super) zero_tvf_rows: bool,
+}
+
+fn has_join_tvf(expr: &Expression) -> bool {
+    match expr {
+        Expression::FunctionTableSource(_) => true,
+        Expression::JoinSource(join) => has_join_tvf(&join.left) || has_join_tvf(&join.right),
+        _ => false,
+    }
 }
 
 impl Executor {
@@ -487,7 +496,7 @@ impl Executor {
         reduction: &std::cell::Cell<Option<ReductionPass>>,
     ) -> SelectResult {
         // classification is passed from caller to avoid redundant cache lookups
-        let JoinReadMode { apart, no_rows } = mode;
+        let JoinReadMode { apart, no_rows, .. } = mode;
 
         // Get table aliases for filter pushdown
         let left_alias = get_table_alias_from_expr(&join_source.left);
@@ -636,6 +645,17 @@ impl Executor {
             && !classification.has_window_functions
             && output_blocks.is_some();
         let side_merged = side_merged && !output_apart;
+        let zero_tvf_rows = cross_filter.is_none()
+            && filters.on.is_none()
+            && (mode.zero_tvf_rows
+                || (stmt.limit.is_some()
+                    && !classification.has_aggregation
+                    && !classification.has_group_by
+                    && !classification.has_window_functions
+                    && !classification.has_distinct
+                    && !classification.has_distinct_on
+                    && row_counts(stmt, ctx).is_ok_and(|counts| counts.limit == Some(0))))
+            && (has_join_tvf(&join_source.left) || has_join_tvf(&join_source.right));
         let left_read = SideRead {
             filter: match (sourced[0], reads_plain[0]) {
                 (true, _) => None,
@@ -646,6 +666,7 @@ impl Executor {
             plan: side_plan(0),
             bare: bare_plan(0),
             apart,
+            zero_tvf_rows,
             read_ahead: CacheReadAhead::Off,
         };
         let right_read = SideRead {
@@ -658,6 +679,7 @@ impl Executor {
             plan: side_plan(1),
             bare: bare_plan(1),
             apart,
+            zero_tvf_rows,
             read_ahead: CacheReadAhead::Off,
         };
         let where_blocks = statement_run.and_then(|run| run.site(false));
@@ -718,6 +740,7 @@ impl Executor {
             let columns_of = |expr: &Expression, side: SideRead<'_>| {
                 let side = SideRead {
                     filter: None,
+                    zero_tvf_rows: false,
                     ..side
                 };
                 self.read_join_side(expr, ctx, side, Some(&none), Some(0), 0)
@@ -752,6 +775,7 @@ impl Executor {
                                         filter: None,
                                         run: None,
                                         apart: side.apart || rows_sides[i],
+                                        zero_tvf_rows: false,
                                         ..side
                                     };
                                     let rows =
@@ -2521,6 +2545,12 @@ impl Executor {
         // Execute join using JoinExecutor (takes ownership of rows), each row
         // made with room for the merged columns it adds
         let join_executor = JoinExecutor::with_room(coalesced.len() + appended.len());
+        // An unread function must not make the other side look unmatched.
+        let (left_rows, right_rows) = if zero_tvf_rows {
+            (CompactArc::new(Vec::new()), CompactArc::new(Vec::new()))
+        } else {
+            (left_rows, right_rows)
+        };
         let join_request = super::join_executor::JoinRequest {
             left_rows,
             right_rows,
