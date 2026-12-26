@@ -48,7 +48,7 @@ use crate::executor::utils::{
 };
 use crate::executor::volatility::expression_volatility;
 use crate::executor::Executor;
-use crate::expr::compiler::{CompileContext, CompileError, ExprCompiler, Reference};
+use crate::expr::compiler::{CompileContext, CompileError, ExprCompiler, Reference, RowAliases};
 use crate::expr::program::SharedProgram;
 use crate::expr::subquery::has_subqueries;
 use crate::expr::vm::{ExprVM, SubqueryExecutor};
@@ -68,8 +68,7 @@ use crate::storage::traits::Engine;
 use super::aliases::select_alias;
 use super::grouped::FamilyParts;
 use super::join_columns::{
-    appended_merges, merged_columns, merged_side_rows, natural_join_condition, side_column,
-    side_pairs,
+    alias_merges, merged_columns, merged_side_rows, natural_join_condition, side_column, side_pairs,
 };
 use super::join_plan::{
     split_join_where, true_for_no_row, CteNames, ReductionPass, SemijoinReduction, SplitSide,
@@ -1539,7 +1538,7 @@ impl Executor {
                                     stmt,
                                     ctx,
                                     source,
-                                    &all_columns,
+                                    (&all_columns, RowAliases::default()),
                                     (classification, family),
                                 );
                             }
@@ -1679,7 +1678,7 @@ impl Executor {
                                 stmt,
                                 ctx,
                                 source,
-                                &all_columns,
+                                (&all_columns, RowAliases::default()),
                                 (classification, family),
                             );
                         }
@@ -1875,12 +1874,12 @@ impl Executor {
                             ctx,
                             classification,
                             (final_rows, all_columns),
-                            |columns, rows| merged_side_rows(stmt, merging, columns, rows),
+                            |columns, rows| merged_side_rows(stmt, merging, columns, rows, has_agg),
                             (left_cols.len(), laid_out),
                         );
                     }
-                    let (all_columns, final_rows) =
-                        merged_side_rows(stmt, merging, all_columns, final_rows);
+                    let (all_columns, final_rows, _) =
+                        merged_side_rows(stmt, merging, all_columns, final_rows, false);
                     let held = if projection_pushdown.is_some() {
                         None
                     } else {
@@ -2288,8 +2287,8 @@ impl Executor {
                 crate::executor::failpoints::streaming_join_streamed();
                 let join_result = join_executor.execute_streaming(streaming_request)?;
                 let merging = blocks.as_deref().filter(|_| side_merged && !apart);
-                let (all_cols, joined_rows) =
-                    merged_side_rows(stmt, merging, all_cols, join_result.rows);
+                let (all_cols, joined_rows, _) =
+                    merged_side_rows(stmt, merging, all_cols, join_result.rows, false);
                 let held =
                     self.held_join_output(prepared, stmt, &all_cols, false, output_blocks)?;
                 if let Some(output) = held.as_deref().and_then(Option::as_ref) {
@@ -2529,22 +2528,8 @@ impl Executor {
             false => FamilyParts::Gathered,
         };
         let in_parts = parts_shape && family.in_parts();
-        // The family over the blocks reads each pair apart, as gathered
-        let family_blocks = blocks
-            .as_deref()
-            .filter(|_| matches!(family, FamilyParts::Blocks(..)));
-        let apart_family = family_blocks.is_some();
-        let appended: smallvec::SmallVec<[usize; 1]> = match (in_parts, family_blocks) {
-            (true, Some(held)) => held.merged_copies(stmt, classification),
-            (true, None) => (appended_merges(&all_columns, &join_col_renames))
-                .map(|(_, read, _)| *read)
-                .collect(),
-            (false, _) => smallvec::SmallVec::new(),
-        };
-
-        // Execute join using JoinExecutor (takes ownership of rows), each row
-        // made with room for the merged columns it adds
-        let join_executor = JoinExecutor::with_room(coalesced.len() + appended.len());
+        let apart_family = blocks.is_some() && matches!(&family, FamilyParts::Blocks(..));
+        let join_executor = JoinExecutor::with_room(coalesced.len());
         // An unread function must not make the other side look unmatched.
         let (left_rows, right_rows) = if zero_tvf_rows {
             (CompactArc::new(Vec::new()), CompactArc::new(Vec::new()))
@@ -2600,25 +2585,24 @@ impl Executor {
             };
             let merged = MergedValues {
                 coalesced: &coalesced,
-                appended: &appended,
+                appended: &[],
             };
             let source = JoinedRows::new(stream, (where_, where_blocks), ctx)
                 .merging(merged)
                 .counting();
             let (family, named) = family.held();
             let mut columns = all_columns;
-            if !apart_family {
-                let bare: Vec<String> = appended_merges(&columns, &join_col_renames)
-                    .map(|(_, _, name)| name.clone())
-                    .collect();
-                columns.extend(bare);
+            let aliases = if apart_family {
+                (named.unwrap_or(&columns), RowAliases::default())
+            } else {
+                let aliases = alias_merges(&mut columns, &join_col_renames);
                 for (at, name) in side_names {
                     columns[at] = name;
                 }
-            }
-            let columns = named.unwrap_or(&columns);
+                (&columns[..], aliases)
+            };
             let run = (&**classification, family);
-            return self.aggregate_joined(plan.as_deref(), stmt, ctx, source, columns, run);
+            return self.aggregate_joined(plan.as_deref(), stmt, ctx, source, aliases, run);
         }
 
         // Apply WHERE clause if present
@@ -2649,11 +2633,17 @@ impl Executor {
 
         let merged = (&excluded_column_indices[..], &join_col_renames[..]);
         let merge = |all_columns: Vec<String>, rows| {
-            let (mut columns, rows) = merged_columns(stmt, &all_columns, rows, merged);
+            let (mut columns, rows, aliases) = merged_columns(
+                stmt,
+                &all_columns,
+                rows,
+                merged,
+                classification.has_aggregation,
+            );
             for (at, name) in side_names {
                 columns[at] = name;
             }
-            (columns, rows)
+            (columns, rows, aliases)
         };
         if classification.has_aggregation || classification.has_window_functions {
             return self.grouped_join_select(
@@ -2666,7 +2656,7 @@ impl Executor {
                 (left_columns.len(), blocks.as_deref()),
             );
         }
-        let (final_columns, final_rows) = merge(all_columns, filtered_rows);
+        let (final_columns, final_rows, _) = merge(all_columns, filtered_rows);
 
         let held = self.held_join_output(prepared, stmt, &final_columns, false, output_blocks)?;
         if let Some(output) = held.as_deref().and_then(Option::as_ref) {

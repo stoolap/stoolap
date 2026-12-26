@@ -245,10 +245,12 @@ impl Builder<'_> {
             Vec::new()
         } else {
             let registry = global_registry();
+            let aliases = &outer[0].row_aliases;
             let parent = match projected {
                 Some(from) => CompileContext::bound_pair(registry, from as u32),
                 None => CompileContext::bound(registry),
-            };
+            }
+            .with_row_aliases(Some(aliases));
             let mut holes = Vec::with_capacity(work.holes.len());
             for (slot, hole) in &work.holes {
                 if let Some(from) = projected {
@@ -262,7 +264,7 @@ impl Builder<'_> {
                     (Some(index), Some(from)) if index >= from => {
                         (*slot, Hole::Column2(index - from))
                     }
-                    (Some(index), _) => (*slot, Hole::Column(index)),
+                    (Some(index), _) => (*slot, Hole::Column(aliases.physical(index))),
                     (None, _) => (*slot, Hole::Program(compile_with(&parent, hole)?)),
                 });
             }

@@ -36,6 +36,7 @@ pub(super) struct ScopeTable {
     /// Each stored table's first column and the column its rowid reads,
     /// None for a table without a primary key whose rows carry no row id
     rowids: SmallVec<[(usize, Option<usize>); 2]>,
+    pub(super) row_aliases: RowAliases,
 }
 
 impl ScopeTable {
@@ -109,12 +110,14 @@ impl ScopeTable {
             bare: schema.columns.len(),
             merged: SmallVec::new(),
             rowids,
+            row_aliases: RowAliases::default(),
         }
     }
 
     /// The scope of a join of `left` and `right`: their tables side by side,
     /// the right's columns after the left's
     pub(super) fn beside(left: Self, right: Self) -> Self {
+        debug_assert!(left.row_aliases.is_empty() && right.row_aliases.is_empty());
         let offset = left.columns.len();
         let mut tables = left.tables;
         tables.extend(
@@ -148,6 +151,7 @@ impl ScopeTable {
             bare: offset + right.lower.len(),
             merged,
             rowids,
+            row_aliases: RowAliases::default(),
         }
     }
 
@@ -213,15 +217,15 @@ impl ScopeTable {
         self.bare = self.lower.len();
     }
 
-    /// This scope with each of its columns `copies` once more after its own,
-    /// under no table, where `merged` has the merged columns read them
-    pub(super) fn with_copies(
+    /// The merged names in `aliases` have identities after the row's columns
+    /// but read their source slots.
+    pub(super) fn with_aliases(
         &self,
-        copies: &[usize],
+        aliases: SmallVec<[usize; 1]>,
         merged: SmallVec<[(usize, usize, usize); 1]>,
     ) -> Self {
         let copied = |names: &[String]| {
-            let past = copies.iter().map(|&at| names[at].clone());
+            let past = aliases.iter().map(|&at| names[at].clone());
             CompactArc::new(names.iter().cloned().chain(past).collect::<Vec<_>>())
         };
         let mut tables = self.tables.clone();
@@ -231,11 +235,12 @@ impl ScopeTable {
             columns: copied(&self.columns),
             lower: copied(&self.lower),
             types: (self.types.iter().copied())
-                .chain(copies.iter().map(|&at| self.types[at]))
+                .chain(aliases.iter().map(|&at| self.types[at]))
                 .collect(),
-            bare: self.lower.len() + copies.len(),
+            bare: self.lower.len() + aliases.len(),
             merged,
             rowids: self.rowids.clone(),
+            row_aliases: RowAliases::new(self.lower.len(), aliases),
         }
     }
 
@@ -278,6 +283,7 @@ impl ScopeTable {
             bare: self.bare,
             merged: self.merged.clone(),
             rowids: self.rowids.clone(),
+            row_aliases: self.row_aliases.clone(),
         }
     }
 
@@ -307,6 +313,7 @@ impl ScopeTable {
             bare: self.lower.len() + items.len(),
             merged: self.merged.clone(),
             rowids: self.rowids.clone(),
+            row_aliases: self.row_aliases.clone(),
         }
     }
 
@@ -342,6 +349,7 @@ impl ScopeTable {
             bare: 0,
             merged: SmallVec::new(),
             rowids: SmallVec::new(),
+            row_aliases: RowAliases::default(),
         }
     }
 
@@ -434,6 +442,7 @@ impl ScopeTable {
             bare: columns.len(),
             merged: SmallVec::new(),
             rowids: SmallVec::new(),
+            row_aliases: RowAliases::default(),
         })
     }
 

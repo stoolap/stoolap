@@ -21,7 +21,7 @@ use crate::executor::prepared_select::PreparedCalls;
 use crate::executor::query::uncopied_sort_inputs;
 use crate::executor::utils::{build_column_index_map, item_name, qualified_index};
 use crate::expr::calls::grouping_flag_calls;
-use crate::expr::compiler::{CompileContext, CompileError, ExprCompiler};
+use crate::expr::compiler::{CompileContext, CompileError, ExprCompiler, RowAliases};
 use crate::expr::program::{Program, SharedProgram};
 use crate::expr::vm::{run_params, ExecuteContext, ExprVM, SubqueryExecutor};
 use crate::parser::ast::*;
@@ -89,7 +89,7 @@ pub(crate) fn compile_over_slots(
 ) -> Result<SharedProgram> {
     compile_over(
         expr,
-        (columns, &[]),
+        (columns, &[], None),
         registry,
         aliases,
         blocks,
@@ -111,7 +111,7 @@ pub(crate) fn compile_over_groups(
     let grouped = has_group_by(stmt);
     compile_over(
         expr,
-        (columns, &[]),
+        (columns, &[], None),
         registry,
         Some(slots),
         blocks,
@@ -129,32 +129,26 @@ pub(crate) fn has_group_by(stmt: &SelectStatement) -> bool {
 /// that resolves to one of the `repeated` columns refused as ambiguous
 pub(super) fn compile_over_source(
     expr: &Expression,
-    (columns, repeated): (&[String], &[usize]),
+    source: (&[String], &[usize], Option<&RowAliases>),
     registry: &crate::functions::FunctionRegistry,
     blocks: bool,
     params: Option<&[Value]>,
 ) -> Result<SharedProgram> {
-    compile_over(
-        expr,
-        (columns, repeated),
-        registry,
-        None,
-        blocks,
-        params,
-        false,
-    )
+    compile_over(expr, source, registry, None, blocks, params, false)
 }
 
 fn compile_over(
     expr: &Expression,
-    (columns, repeated): (&[String], &[usize]),
+    (columns, repeated, row_aliases): (&[String], &[usize], Option<&RowAliases>),
     registry: &crate::functions::FunctionRegistry,
     aliases: Option<&KeyMap<ExprKey, usize>>,
     blocks: bool,
     params: Option<&[Value]>,
     grouped: bool,
 ) -> Result<SharedProgram> {
-    let mut compile = CompileContext::new(columns, registry).refusing_repeated(repeated);
+    let mut compile = CompileContext::new(columns, registry)
+        .refusing_repeated(repeated)
+        .with_row_aliases(row_aliases);
     if blocks {
         compile = compile.with_prepared_subqueries();
     }

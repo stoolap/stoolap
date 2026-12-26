@@ -28,6 +28,7 @@ struct ThreadCounting;
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static WIDTH_ALLOCATIONS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 unsafe impl GlobalAlloc for ThreadCounting {
@@ -35,6 +36,12 @@ unsafe impl GlobalAlloc for ThreadCounting {
     // thread-local Cell, which never allocates
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.with(|a| a.set(a.get() + 1));
+        WIDTH_ALLOCATIONS.with(|watch| {
+            let (size, count) = watch.get();
+            if layout.size() == size {
+                watch.set((size, count + 1));
+            }
+        });
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -301,5 +308,34 @@ fn a_merged_grouped_join_read_in_parts_copies_no_column_name_for_each_run() {
     assert!(
         run <= MERGED_FAMILY_RUN,
         "{sql}: a held run allocated {run} times, at most {MERGED_FAMILY_RUN} before"
+    );
+}
+
+#[test]
+fn a_grouped_using_join_reserves_no_second_value_slot_for_the_same_column() {
+    let db = Database::open("memory://grouped_join_names_alloc_value_slots").unwrap();
+    for sql in [
+        "CREATE TABLE l (id INTEGER PRIMARY KEY, k INTEGER)",
+        "CREATE TABLE r (rid INTEGER PRIMARY KEY, k INTEGER)",
+        "INSERT INTO l SELECT value, 1 FROM generate_series(1, 512)",
+        "INSERT INTO r VALUES (1, 1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let mut allocations = Vec::new();
+    for (keys, scalar) in [("k", ""), ("k, l.k", ""), ("k, l.k", ", (SELECT 0)")] {
+        let sql = format!("SELECT k, COUNT(*){scalar} FROM l JOIN r USING (k) GROUP BY {keys}");
+        let query = db.prepare(&sql).unwrap();
+        assert_eq!(query.query(()).unwrap().count(), 1, "{sql}");
+        WIDTH_ALLOCATIONS.with(|watch| watch.set((5 * std::mem::size_of::<stoolap::Value>(), 0)));
+        let mut rows = query.query(()).unwrap();
+        assert_eq!(rows.next().unwrap().unwrap().get::<i64>(1).unwrap(), 512);
+        assert!(rows.next().is_none());
+        let (_, count) = WIDTH_ALLOCATIONS.with(|watch| watch.replace((0, 0)));
+        allocations.push((sql, count));
+    }
+    assert!(
+        allocations.iter().all(|(_, count)| *count < 64),
+        "{allocations:?}"
     );
 }

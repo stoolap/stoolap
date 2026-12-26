@@ -17,12 +17,15 @@ use crate::common::{KeyMap, KeySet};
 use crate::core::RowVec;
 use crate::executor::prepared_select::JoinBlocks;
 use crate::executor::utils::{bare_name, combine_predicates_with_and, extract_base_column_name};
+use crate::expr::compiler::RowAliases;
 use crate::parser::ast::*;
 use crate::parser::reads::visit_column_refs;
 use crate::parser::text::split_qualified;
 use crate::parser::token::{Position, Token, TokenType};
 
 use super::join::MergedValues;
+
+pub(super) type NamedJoinRows = (Vec<String>, RowVec, RowAliases);
 
 /// `column` of the join side `alias` names, the two kept apart: either may
 /// hold a dot
@@ -51,9 +54,10 @@ pub(super) fn merged_columns(
     all_columns: &[String],
     filtered_rows: RowVec,
     (excluded_column_indices, join_col_renames): (&[usize], &[(usize, usize, String)]),
-) -> (Vec<String>, RowVec) {
+    share_slots: bool,
+) -> NamedJoinRows {
     if excluded_column_indices.is_empty() && join_col_renames.is_empty() {
-        return (all_columns.to_vec(), filtered_rows);
+        return (all_columns.to_vec(), filtered_rows, RowAliases::default());
     }
     // Check if SELECT * is used (need to deduplicate columns)
     let has_star = stmt
@@ -100,7 +104,11 @@ pub(super) fn merged_columns(
             .map(|(row_id, row)| (row_id, row.clone_subset(&read_indices)))
             .collect();
 
-        (filtered_columns, filtered_rows)
+        (filtered_columns, filtered_rows, RowAliases::default())
+    } else if share_slots {
+        let mut columns = all_columns.to_vec();
+        let aliases = alias_merges(&mut columns, join_col_renames);
+        (columns, filtered_rows, aliases)
     } else {
         let mut columns = all_columns.to_vec();
         let mut rows = filtered_rows;
@@ -114,8 +122,24 @@ pub(super) fn merged_columns(
         for (_, row) in rows.iter_mut() {
             merged.push_onto(row);
         }
-        (columns, rows)
+        (columns, rows, RowAliases::default())
     }
+}
+
+/// Append the merged names without appending their values to the joined row.
+pub(super) fn alias_merges(
+    columns: &mut Vec<String>,
+    renames: &[(usize, usize, String)],
+) -> RowAliases {
+    let width = columns.len();
+    let (names, reads): (
+        smallvec::SmallVec<[String; 1]>,
+        smallvec::SmallVec<[usize; 1]>,
+    ) = appended_merges(columns, renames)
+        .map(|(_, read, name)| (name.clone(), *read))
+        .unzip();
+    columns.extend(names);
+    RowAliases::new(width, reads)
 }
 
 /// The merges of `join_col_renames` a select list without a star reads as
@@ -229,20 +253,21 @@ pub(super) fn merged_side_rows(
     held: Option<&JoinBlocks>,
     columns: Vec<String>,
     rows: RowVec,
-) -> (Vec<String>, RowVec) {
+    share_slots: bool,
+) -> NamedJoinRows {
     let Some(held) = held else {
-        return (columns, rows);
+        return (columns, rows, RowAliases::default());
     };
     let (mut excluded, mut renames) = (Vec::new(), Vec::new());
     let in_place = side_pairs(stmt, held, &columns, (&mut excluded, &mut renames));
-    let (mut columns, rows) = match excluded.is_empty() && renames.is_empty() {
-        true => (columns, rows),
-        false => merged_columns(stmt, &columns, rows, (&excluded, &renames)),
+    let (mut columns, rows, aliases) = match excluded.is_empty() && renames.is_empty() {
+        true => (columns, rows, RowAliases::default()),
+        false => merged_columns(stmt, &columns, rows, (&excluded, &renames), share_slots),
     };
     for (at, name) in in_place {
         columns[at] = name;
     }
-    (columns, rows)
+    (columns, rows, aliases)
 }
 
 /// Whether a clause of `stmt` the projection, grouping or sort reads by name

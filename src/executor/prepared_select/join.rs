@@ -233,13 +233,9 @@ impl JoinBlocks {
         &self.scope.merged
     }
 
-    /// The columns `stmt`, as `classification` says, reads once more after
-    /// the joined row when it aggregates: the table's column each of the
-    /// join's own merged columns reads, when `stmt` names both it and the
-    /// merged one. The two are apart to a GROUP BY, so each has a place of
-    /// its own; a statement naming one alone reads it from the one place both
-    /// have. None where a `*` shows each pair once
-    pub(crate) fn merged_copies(
+    /// Source slots whose merged and qualified names need separate identities
+    /// for grouping. A `*` shows the merged names instead.
+    pub(crate) fn merged_aliases(
         &self,
         stmt: &SelectStatement,
         classification: &QueryClassification,
@@ -257,7 +253,7 @@ impl JoinBlocks {
                 .chain(stmt.window_defs.iter().flat_map(|w| w.expressions()))
                 .any(|expr| expr_names(expr, &takes))
         };
-        self.copied_merges()
+        self.aliased_merges()
             .map(|at| self.scope.merged[at].2)
             .filter(|&read| {
                 let column = &*self.scope.lower[read];
@@ -277,7 +273,7 @@ impl JoinBlocks {
 
     /// Where in [`Self::merges`] the join's own pairs stand whose merged
     /// column reads a table's column
-    fn copied_merges(&self) -> impl Iterator<Item = usize> + '_ {
+    fn aliased_merges(&self) -> impl Iterator<Item = usize> + '_ {
         let left_width = self.left.len();
         (self.scope.merged.iter().enumerate())
             .filter(move |&(_, &(left, right, read))| {
@@ -286,26 +282,25 @@ impl JoinBlocks {
             .map(|(at, _)| at)
     }
 
-    /// [`Self::merges`] over joined rows that hold `copies` after their own
-    /// columns, each merged column with a copy read there
-    pub(crate) fn merges_with(&self, copies: &[usize]) -> SmallVec<[(usize, usize, usize); 1]> {
+    /// [`Self::merges`] with aliases numbered after the joined row's columns.
+    pub(crate) fn merges_with(&self, aliases: &[usize]) -> SmallVec<[(usize, usize, usize); 1]> {
         let mut merges = self.scope.merged.clone();
-        for at in self.copied_merges() {
-            if let Some(copy) = copies.iter().position(|&read| read == merges[at].2) {
-                merges[at].2 = self.scope.lower.len() + copy;
+        for at in self.aliased_merges() {
+            if let Some(alias) = aliases.iter().position(|&read| read == merges[at].2) {
+                merges[at].2 = self.scope.lower.len() + alias;
             }
         }
         merges
     }
 
-    /// The scope of the joined rows that hold `copies` after their own
-    /// columns, read by position
-    pub(super) fn scope_with(&self, copies: &[usize]) -> ScopeTable {
-        match copies.is_empty() {
+    /// The scope of the joined rows with separate merged names, by position.
+    pub(super) fn scope_with(&self, aliases: SmallVec<[usize; 1]>) -> ScopeTable {
+        match aliases.is_empty() {
             true => self.scope.by_position(),
-            false => (self.scope)
-                .with_copies(copies, self.merges_with(copies))
-                .by_position(),
+            false => {
+                let merges = self.merges_with(&aliases);
+                self.scope.with_aliases(aliases, merges).by_position()
+            }
         }
     }
 

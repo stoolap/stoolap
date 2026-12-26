@@ -33,6 +33,7 @@ use crate::executor::utils::{
 };
 use crate::executor::window::WindowOutput;
 use crate::executor::Executor;
+use crate::expr::compiler::RowAliases;
 use crate::expr::subquery::has_subqueries;
 use crate::expr::vm::{ExprVM, SubqueryExecutor};
 use crate::functions::global_registry;
@@ -42,10 +43,8 @@ use crate::planner::join::IndexProbe;
 use crate::planner::QueryClassification;
 use crate::storage::traits::result::ExecutorResult;
 
-use super::join::{
-    next_left_chunk, same_outer_source, JoinedRows, JoinedWhere, LeftWindow, MergedValues,
-};
-use super::join_columns::merged_names;
+use super::join::{next_left_chunk, same_outer_source, JoinedRows, JoinedWhere, LeftWindow};
+use super::join_columns::{merged_names, NamedJoinRows};
 use super::join_plan::{CteNames, SemijoinReduction};
 use super::join_read::SideRead;
 use super::layout::{OutputLayout, SelectShape};
@@ -154,7 +153,7 @@ impl Executor {
         stmt: &SelectStatement,
         ctx: &ExecutionContext,
         source: JoinedRows<'_, '_>,
-        columns: &[String],
+        (columns, aliases): (&[String], RowAliases),
         (classification, family): (
             &QueryClassification,
             Option<&super::prepared_select::PreparedGrouped>,
@@ -164,7 +163,7 @@ impl Executor {
             let input = FeedInput::Each(source, usize::MAX);
             return self.grouped_family_output(held, stmt, ctx, input, columns);
         }
-        let feed = plan.map(|plan| plan.feed(columns));
+        let feed = PreparedJoin::feed(plan, columns, aliases);
         if classification.has_window_functions {
             let input = FeedInput::Each(source, usize::MAX);
             let (result, layout) =
@@ -192,60 +191,50 @@ impl Executor {
         ctx: &ExecutionContext,
         classification: &QueryClassification,
         (rows, columns): (RowVec, Vec<String>),
-        merge: impl FnOnce(Vec<String>, RowVec) -> (Vec<String>, RowVec),
+        merge: impl FnOnce(Vec<String>, RowVec) -> NamedJoinRows,
         (left_width, blocks): (usize, Option<&JoinBlocks>),
     ) -> SelectResult {
         let in_family = self.in_grouped_family(plan, stmt, classification);
-        let apart = blocks.filter(|_| in_family);
-        let mut merge = Some(merge);
-        let (columns, rows) = match apart {
+        let (columns, rows, aliases) = match blocks.filter(|_| in_family) {
             Some(blocks) => {
-                let copies = blocks.merged_copies(stmt, classification);
-                let mut rows = rows;
-                if !copies.is_empty() {
-                    let merged = MergedValues {
-                        coalesced: &[],
-                        appended: &copies,
-                    };
-                    for (_, row) in rows.iter_mut() {
-                        merged.push_onto(row);
-                    }
-                }
-                (Self::apart_names(columns, blocks, &copies), rows)
+                let slots = blocks.merged_aliases(stmt, classification);
+                let width = columns.len();
+                let columns = Self::apart_names(columns, blocks, &slots);
+                (columns, rows, RowAliases::new(width, slots))
             }
-            None => match merge.take() {
-                Some(merge) => merge(columns, rows),
-                None => (columns, rows),
-            },
+            None => merge(columns, rows),
         };
         if in_family {
-            let held =
-                self.grouped_family_blocks(plan, stmt, ctx, &columns, (left_width, blocks))?;
+            let held = self.grouped_family_blocks(
+                plan,
+                stmt,
+                ctx,
+                (&columns, &aliases),
+                (left_width, blocks),
+            )?;
             if let Some(held) = held.as_ref() {
                 let input = FeedInput::<JoinedRows<'_, '_>>::Rows(&rows);
                 return self.grouped_family_output(held, stmt, ctx, input, &columns);
             }
         }
-        let (columns, rows) = match merge {
-            Some(merge) => merge(columns, rows),
-            None => (columns, rows),
-        };
-        let feed = plan.map(|plan| plan.feed(&columns));
+        let feed = PreparedJoin::feed(plan, &columns, aliases);
         let held = feed.as_deref();
         self.grouped_select(stmt, ctx, classification, rows, &columns, None, held)
     }
 
-    /// The names of joined rows of `columns`, each pair `blocks` merges
-    /// apart, that hold `copies` after them: a merged column's bare name is
-    /// its copy's, else the column's it reads, as the blocks bind it
-    fn apart_names(mut columns: Vec<String>, blocks: &JoinBlocks, copies: &[usize]) -> Vec<String> {
-        if copies.is_empty() {
+    /// The names of the joined rows, with a separate identity for each alias.
+    fn apart_names(
+        mut columns: Vec<String>,
+        blocks: &JoinBlocks,
+        aliases: &[usize],
+    ) -> Vec<String> {
+        if aliases.is_empty() {
             return merged_names(columns, blocks.merges());
         }
-        for &at in copies {
+        for &at in aliases {
             columns.push(columns[at].clone());
         }
-        merged_names(columns, &blocks.merges_with(copies))
+        merged_names(columns, &blocks.merges_with(aliases))
     }
 
     /// How a joined `stmt` of the grouped family reads the joined rows of
@@ -268,8 +257,8 @@ impl Executor {
         }
         let names = blocks.filter(|held| !held.merges().is_empty()).map(|held| {
             let name = || {
-                let copies = held.merged_copies(stmt, classification);
-                Self::apart_names(columns.to_vec(), held, &copies)
+                let aliases = held.merged_aliases(stmt, classification);
+                Self::apart_names(columns.to_vec(), held, &aliases)
             };
             match plan {
                 Some(plan) => plan.apart_names(columns, name),
@@ -277,7 +266,13 @@ impl Executor {
             }
         });
         let read = names.as_deref().map_or(columns, |names| &names[..]);
-        let held = self.grouped_family_blocks(plan, stmt, ctx, read, (left_width, blocks))?;
+        let held = self.grouped_family_blocks(
+            plan,
+            stmt,
+            ctx,
+            (read, &RowAliases::default()),
+            (left_width, blocks),
+        )?;
         Ok(FamilyParts::Blocks(held, names))
     }
 
@@ -303,7 +298,7 @@ impl Executor {
         plan: Option<&PreparedJoin>,
         stmt: &SelectStatement,
         ctx: &ExecutionContext,
-        columns: &[String],
+        (columns, aliases): (&[String], &RowAliases),
         (left_width, blocks): (usize, Option<&JoinBlocks>),
     ) -> Result<Arc<Option<super::prepared_select::PreparedGrouped>>> {
         let build = || {
@@ -315,10 +310,10 @@ impl Executor {
                 self.join_leaves(&join.right, ctx, &mut leaves);
             }
             let sides = (left_leaves, left_width);
-            self.prepare_grouped_join(stmt, columns, (&leaves, sides), blocks, ctx)
+            self.prepare_grouped_join(stmt, (columns, aliases), (&leaves, sides), blocks, ctx)
         };
         match plan {
-            Some(plan) => plan.grouped_blocks(columns, ctx.params().len(), build),
+            Some(plan) => plan.grouped_blocks(columns, aliases, ctx.params().len(), build),
             None => Ok(Arc::new(build()?)),
         }
     }

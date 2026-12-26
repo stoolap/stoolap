@@ -22,6 +22,7 @@ use crate::core::{Result, Row, RowVec, Value};
 use crate::executor::context::ExecutionContext;
 use crate::executor::prepared_select::PreparedCalls;
 use crate::executor::utils::{build_column_index_map, shown_name};
+use crate::expr::compiler::RowAliases;
 use crate::expr::once::held_or_compile;
 use crate::expr::program::{Program, SharedProgram};
 use crate::expr::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
@@ -192,8 +193,25 @@ pub(crate) struct CompiledFeed {
     programs: bool,
 }
 
-/// A plan's feed, compiled on its first run over the columns it reads
-pub(crate) type HeldFeed = std::sync::OnceLock<CompiledFeed>;
+/// The input's aliased slots and, for a held plan, its compiled feed.
+#[derive(Debug, Default)]
+pub(crate) struct HeldFeed {
+    compiled: Option<std::sync::OnceLock<CompiledFeed>>,
+    aliases: RowAliases,
+}
+
+impl HeldFeed {
+    pub(crate) fn new() -> Self {
+        Self::of(RowAliases::default(), true)
+    }
+
+    pub(crate) fn of(aliases: RowAliases, cache: bool) -> Self {
+        Self {
+            compiled: cache.then(std::sync::OnceLock::new),
+            aliases,
+        }
+    }
+}
 
 /// The feed of one execution's aggregation
 struct RowFeed<'a> {
@@ -226,13 +244,16 @@ impl<'a> RowFeed<'a> {
         (blocks, held): (Option<&dyn SubqueryExecutor>, Option<&'a HeldFeed>),
     ) -> Result<Self> {
         let registry = crate::functions::registry::global_registry();
-        let feed = match held {
+        let aliases = held
+            .map(|held| &held.aliases)
+            .filter(|aliases| !aliases.is_empty());
+        let feed = match held.and_then(|held| held.compiled.as_ref()) {
             Some(held) => {
                 let compiled = held_or_compile(held, || {
                     let repeated = repeated_columns(columns);
                     let at = (group_items, stmt, col_index_map, &repeated[..]);
-                    CompiledFeed::compile(aggregations, at, |expr| {
-                        let source = (columns, &repeated[..]);
+                    CompiledFeed::compile(aggregations, at, aliases, |expr| {
+                        let source = (columns, &repeated[..], aliases);
                         compile_over_source(expr, source, registry, blocks.is_some(), None)
                     })
                 })?;
@@ -241,10 +262,10 @@ impl<'a> RowFeed<'a> {
             None => {
                 let repeated = repeated_columns(columns);
                 let at = (group_items, stmt, col_index_map, &repeated[..]);
-                std::borrow::Cow::Owned(CompiledFeed::compile(aggregations, at, |expr| {
+                std::borrow::Cow::Owned(CompiledFeed::compile(aggregations, at, aliases, |expr| {
                     let program = compile_over_source(
                         expr,
-                        (columns, &repeated),
+                        (columns, &repeated, aliases),
                         registry,
                         blocks.is_some(),
                         Some(slot_params(ctx, blocks)),
@@ -271,12 +292,13 @@ impl CompiledFeed {
             &StringMap<usize>,
             &[usize],
         ),
+        aliases: Option<&RowAliases>,
         compile: impl Fn(&Expression) -> Result<SharedProgram>,
     ) -> Result<Self> {
         // A column a name reads by the map, refused when another carries its name
         let unique = |idx: usize, name: &str| match repeated.contains(&idx) {
             true => Err(super::prepared_select::ambiguous_column(&shown_name(name))),
-            false => Ok(idx),
+            false => Ok(aliases.map_or(idx, |aliases| aliases.physical(idx))),
         };
         let items = group_items
             .iter()
