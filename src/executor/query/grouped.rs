@@ -239,6 +239,9 @@ impl Executor {
     /// apart, that hold `copies` after them: a merged column's bare name is
     /// its copy's, else the column's it reads, as the blocks bind it
     fn apart_names(mut columns: Vec<String>, blocks: &JoinBlocks, copies: &[usize]) -> Vec<String> {
+        if copies.is_empty() {
+            return merged_names(columns, blocks.merges());
+        }
         for &at in copies {
             columns.push(columns[at].clone());
         }
