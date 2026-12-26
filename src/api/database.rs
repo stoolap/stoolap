@@ -44,7 +44,7 @@
 //! ```
 
 use crate::common::KeyMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::sync::{Arc, Weak};
 
 use crate::core::{DataType, Error, IsolationLevel, Result, Value};
@@ -67,6 +67,9 @@ pub const FILE_SCHEME: &str = "file";
 /// Global database registry to ensure single engine per DSN
 static DATABASE_REGISTRY: std::sync::LazyLock<RwLock<KeyMap<String, Weak<SharedEngine>>>> =
     std::sync::LazyLock::new(|| RwLock::new(KeyMap::default()));
+
+/// The open sessions of every database in the process
+static SESSIONS: Mutex<usize> = Mutex::new(0);
 
 /// An open engine and every handle's claim on it: the engine closes when the
 /// last handle on it drops, whichever handle opened it
@@ -109,6 +112,7 @@ impl DatabaseInner {
     fn session(shared: Arc<SharedEngine>) -> Arc<Self> {
         let executor = Executor::new(Arc::clone(&shared.engine));
         executor.set_query_timeout_ms(shared.query_timeout_ms);
+        *SESSIONS.lock() += 1;
         Arc::new(DatabaseInner { executor, shared })
     }
 }
@@ -117,7 +121,14 @@ impl Drop for DatabaseInner {
     fn drop(&mut self) {
         // Clear all thread-local caches to release references to engine internals
         // This prevents memory leaks from cached Arc<dyn Index> and closures
-        crate::executor::clear_all_thread_local_caches();
+        crate::executor::context::clear_thread_caches();
+        // The process's caches serve the sessions still open. A session that
+        // opens now waits for the lock, so it never loses what it cached
+        let mut sessions = SESSIONS.lock();
+        *sessions -= 1;
+        if *sessions == 0 {
+            crate::executor::context::clear_process_caches();
+        }
     }
 }
 

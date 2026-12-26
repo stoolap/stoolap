@@ -171,6 +171,53 @@ fn a_windowed_join_names_its_merged_columns_without_allocating_for_them() {
     assert!(over.is_empty(), "{}", over.join("\n"));
 }
 
+/// The process holds what it knows of a statement for every database, and a
+/// database that closes on another thread leaves it
+#[test]
+fn a_held_run_allocates_the_same_after_another_database_closes() {
+    let db = Database::open("memory://grouped_join_names_alloc_held").unwrap();
+    for table in ["l", "r"] {
+        db.execute(
+            &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, k INTEGER)"),
+            (),
+        )
+        .unwrap();
+        db.execute(&format!("INSERT INTO {table} VALUES (1, 1), (2, 2)"), ())
+            .unwrap();
+    }
+    let query = db
+        .prepare("SELECT k, (SELECT 1), ROW_NUMBER() OVER () FROM l JOIN r USING (k)")
+        .unwrap();
+    let run = || {
+        let before = ALLOCATIONS.with(Cell::get);
+        assert_eq!(query.query(()).unwrap().count(), 2);
+        ALLOCATIONS.with(Cell::get) - before
+    };
+    run();
+    // The fewest of three: a thread allocates twice the first time it waits
+    // for a lock that another test holds
+    let fewest = |close: &dyn Fn()| {
+        (0..3)
+            .map(|_| {
+                close();
+                run()
+            })
+            .min()
+    };
+    let held = fewest(&|| {});
+    let database = fewest(&|| {
+        std::thread::spawn(|| drop(Database::open_in_memory().unwrap()))
+            .join()
+            .unwrap();
+    });
+    assert_eq!(database, held, "after another database closed");
+    let session = fewest(&|| {
+        let session = db.clone();
+        std::thread::spawn(|| drop(session)).join().unwrap();
+    });
+    assert_eq!(session, held, "after another session closed");
+}
+
 /// The allocations of a held run of `sql`, the fewest of three, over l and
 /// r of 130 columns each, id and c0 to c128, three rows each
 fn wide_held_run(name: &str, sql: &str) -> usize {
