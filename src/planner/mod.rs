@@ -36,6 +36,8 @@ pub(crate) mod block;
 mod classification;
 pub(crate) mod comparison;
 pub mod estimates;
+#[cfg(any(test, feature = "test-failpoints"))]
+pub(crate) mod failpoints;
 pub(crate) mod join;
 
 pub(crate) use classification::QueryClassification;

@@ -64,6 +64,8 @@ mod ddl;
 mod derived_merge;
 mod dml;
 mod explain;
+#[cfg(any(test, feature = "test-failpoints"))]
+pub(crate) mod failpoints;
 mod foreign_key;
 pub(crate) mod grouped_aggregate;
 mod index_optimizer;

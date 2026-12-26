@@ -44,6 +44,8 @@ pub(crate) mod argument;
 pub(crate) mod calls;
 pub(crate) mod compiler;
 pub(crate) mod constant;
+#[cfg(any(test, feature = "test-failpoints"))]
+pub(crate) mod failpoints;
 pub(crate) mod members;
 pub(crate) mod once;
 pub(crate) mod ops;
