@@ -239,7 +239,7 @@ The transaction isolation in Stoolap is implemented in the following key compone
 - `src/storage/mvcc/engine/` - Contains the transaction creation and management logic
 - `src/storage/mvcc/transaction.rs` - Implements the transaction interface with isolation level management
 - `src/storage/mvcc/version_store/` - Manages versioned data
-- `src/executor/query.rs` - Handles SQL statement execution and isolation level parsing
+- `src/executor/query/` - Handles SQL statement execution and isolation level parsing
 
 ## Best Practices
 

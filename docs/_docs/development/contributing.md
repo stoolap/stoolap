@@ -164,14 +164,15 @@ src/
   api/           Public Database API
   core/          Core types (Value, Row, Schema, Error)
   executor/      Query execution engine
-    query.rs     Main query executor
-    planner.rs   Table statistics and row estimates
-    expression/  Expression VM and compiled evaluators
-    operators/   Volcano join operators (hash, merge, nested loop)
+    query/       Main query executor
+    expression/  Row and join filters over compiled expressions
+    operators/   Volcano join operators (hash, index nested loop, nested loop)
     subquery.rs  Subquery execution (EXISTS, IN, scalar)
+  expr/          Expression compiler and VM
   functions/     Built-in functions (scalar/, aggregate/, window/)
   optimizer/     Expression simplification, join bloom filters
   planner/       Statement plans (reads, joins, subquery blocks)
+    estimates.rs Table statistics and row estimates
   parser/        SQL parser (lexer, AST, parser)
   storage/       Storage engine (mvcc/, index/, statistics)
   ffi/           C FFI layer (--features ffi)

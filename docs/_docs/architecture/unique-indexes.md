@@ -191,7 +191,7 @@ Stoolap's unique index implementation is found in these key components:
 - **src/storage/index/btree.rs** - B-tree index implementation
 - **src/storage/index/hash.rs** - Hash index implementation
 - **src/storage/index/multi_column.rs** - Multi-column index implementation
-- **src/storage/mvcc/table.rs** - Table-level uniqueness enforcement
+- **src/storage/mvcc/table/** - Table-level uniqueness enforcement
 - **src/executor/ddl.rs** - SQL-level uniqueness handling
 
 The uniqueness check algorithm:

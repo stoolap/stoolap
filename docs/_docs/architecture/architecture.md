@@ -44,7 +44,7 @@ Stoolap's architecture consists of the following major components:
    - Joins in the written order (see [Query Planning]({% link _docs/performance/query-optimizer.md %}))
 
 3. **Executor** - Executes the plan and produces results
-   - Query executor (query.rs)
+   - Query executor (query/)
    - DDL executor (ddl.rs)
    - Semantic query cache (semantic_cache.rs)
 
@@ -162,8 +162,7 @@ src/
 ├── api/           # Public Database API
 ├── core/          # Core types (Value, Row, Schema, Error)
 ├── executor/      # Query execution engine
-│   ├── query.rs   # Main query executor
-│   ├── planner.rs # Query planner with cost estimation
+│   ├── query/     # Main query executor
 │   └── ...
 ├── functions/     # 129 built-in functions
 │   ├── scalar/    # String, math, date, JSON, vector functions
@@ -173,6 +172,7 @@ src/
 │   ├── simplify.rs
 │   └── bloom.rs
 ├── parser/        # SQL parser (lexer, AST, parser)
+├── planner/       # Query planner with cost estimation
 ├── storage/       # Storage engine
 │   ├── index/     # B-tree, Hash, Bitmap, HNSW indexes
 │   └── mvcc/      # MVCC implementation

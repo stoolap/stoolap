@@ -253,7 +253,7 @@ Stoolap's expression pushdown is implemented in several components:
 - **src/executor/query/join_plan.rs** - High-level pushdown decisions
 - **src/planner/** - Query planning with pushdown
 - **src/storage/expression/** - Specialized expression types
-- **src/storage/mvcc/table.rs** - Storage-level filtering
+- **src/storage/mvcc/table/** - Storage-level filtering
 
 ## Best Practices
 
