@@ -1033,6 +1033,51 @@ fn the_ordered_collectors_positions_are_admitted_against_the_budget() {
     );
 }
 
+/// A result still being read holds the reader of its side file walk, until
+/// it is read to its end or dropped. A second read the budget has no room
+/// for is refused at once and scans.
+#[test]
+fn an_open_walk_holds_its_reader_and_a_second_does_not_wait_for_it() {
+    use stoolap::storage::volume::secondary::{reader_bytes, INDEX_PAGES, SIDE_WINDOW};
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "");
+    create(&db);
+    db.execute("CREATE INDEX idx_t_k ON t(k)", ()).unwrap();
+    insert(&db, 1, ROWS);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    let want = expected_range(100, 110);
+    let held = || {
+        let stats = INDEX_PAGES.stats();
+        stats.charged_bytes - stats.cached_bytes
+    };
+    let open_walk = || {
+        let mut rows = db.query(RANGE, (100, 110)).unwrap();
+        let first: i64 = rows.next().unwrap().unwrap().get(0).unwrap();
+        assert_eq!(held(), reader_bytes(SIDE_WINDOW), "one reader, still open");
+        (first, rows)
+    };
+    INDEX_PAGES.clear();
+    assert_eq!(held(), 0);
+
+    let (first, rows) = open_walk();
+    let before = reads(&db);
+    INDEX_PAGES.set_budget_bytes(INDEX_PAGES.stats().charged_bytes as u64 + 1000);
+    let second = ids_db(&db, RANGE, &[100, 110]);
+    INDEX_PAGES.set_budget_bytes(16 * 1024 * 1024);
+    assert_eq!(second, want, "the refused read scans");
+    assert_eq!(delta(&reads(&db), &before, "refused"), 1);
+    assert_eq!(held(), reader_bytes(SIDE_WINDOW), "the first still holds");
+    let mut ids = vec![first];
+    ids.extend(rows.map(|row| row.unwrap().get::<i64>(0).unwrap()));
+    ids.sort_unstable();
+    assert_eq!(ids, want);
+    assert_eq!(held(), 0, "read to its end");
+
+    drop(open_walk());
+    assert_eq!(held(), 0, "dropped with rows still to come");
+}
+
 /// Small volumes are probed from the cache or not at all: under a budget
 /// that cannot hold their pages, they keep the scan's cost instead of a
 /// file read per volume; with room, every one is probed.
