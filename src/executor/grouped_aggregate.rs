@@ -22,7 +22,7 @@ use crate::core::{DataType, Error, Result, Row, RowVec, Schema, Value};
 use crate::expr::subquery::has_subqueries;
 use crate::functions::global_registry;
 use crate::parser::ast::{Expression, GroupByModifier, SelectStatement};
-pub(crate) use crate::planner::GroupedSource;
+use crate::planner::GroupedSource;
 use crate::storage::expression::Expression as StorageExpr;
 use crate::storage::index::id_list::GroupIds;
 use crate::storage::mvcc::version_store::GroupBy;
@@ -37,14 +37,17 @@ use super::aggregation::{
     AggregatePath, AggregateSlots, GroupName, KeyOf, Modifiers, SqlAggregateFunction,
 };
 use super::context::ExecutionContext;
-use super::expr_key::ExprKey;
-use super::expression::{ArgumentProgram, ExprVM, SubqueryExecutor};
 use super::planned_aggregate::{AggregatePlan, AggregateRead};
 use super::prepared_select::PreparedCalls;
-use super::query_classification::QueryClassification;
 use super::row_count::rows_needed;
 use super::volatility::statement_draws_per_call;
 use super::Executor;
+use crate::expr::argument::ArgumentProgram;
+use crate::expr::vm::{ExprVM, SubqueryExecutor};
+use crate::parser::expr_key::ExprKey;
+use crate::parser::reads::is_aggregate_function;
+use crate::parser::text::expression_to_string;
+use crate::planner::QueryClassification;
 
 /// The names `expr` reads outside aggregate calls and outside the bucket
 /// keys `bucket` knows, into `names`
@@ -55,7 +58,7 @@ fn names_outside<'e>(
 ) {
     match expr {
         expr if bucket(expr) => {}
-        Expression::FunctionCall(call) if super::utils::is_aggregate_function(&call.function) => {}
+        Expression::FunctionCall(call) if is_aggregate_function(&call.function) => {}
         Expression::Identifier(id) => names.push(&id.value),
         expr => {
             let _ = expr.try_for_each_child(&mut |child| {
@@ -71,7 +74,9 @@ fn names_outside<'e>(
 /// or TIMESTAMP column, an expression that answers the same for the same
 /// value, reading no parameter, subquery or transaction; None for any other
 fn key_program(expr: &Expression, at: usize, schema: &Schema) -> Option<Arc<ArgumentProgram>> {
-    use super::expression::{CompileContext, ExprCompiler, Op, Program};
+    use crate::expr::compiler::{CompileContext, ExprCompiler};
+    use crate::expr::ops::Op;
+    use crate::expr::program::Program;
     let registry = crate::functions::registry::global_registry();
     let column = &schema.columns[at];
     let typed = matches!(
@@ -99,7 +104,7 @@ fn key_program(expr: &Expression, at: usize, schema: &Schema) -> Option<Arc<Argu
             .iter()
             .any(|op| matches!(op, Op::LoadTransactionId));
     let program = Program::bound(CompactArc::new(program), &[]);
-    let call = (String::new(), super::utils::expression_to_string(expr));
+    let call = (String::new(), expression_to_string(expr));
     row_only.then(|| Arc::new(ArgumentProgram::new(program, vec![at], None, call)))
 }
 
@@ -311,9 +316,7 @@ impl Executor {
             match inner {
                 Expression::Identifier(id) => grouped(&id.value),
                 inner if bucket(inner) => true,
-                Expression::FunctionCall(call) => {
-                    super::utils::is_aggregate_function(&call.function)
-                }
+                Expression::FunctionCall(call) => is_aggregate_function(&call.function),
                 _ => false,
             }
         };
@@ -655,7 +658,7 @@ impl Executor {
                     false,
                     Some(ctx.params()),
                 )?;
-                use super::expression::Op;
+                use crate::expr::ops::Op;
                 if filter
                     .ops()
                     .iter()

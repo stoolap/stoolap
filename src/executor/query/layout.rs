@@ -15,29 +15,31 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use crate::common::names::{eq_folded, eq_names};
 use crate::common::{CompactArc, CompactVec, KeyMap, KeySet, StringMap};
 use crate::core::{Error, Result, Row, RowVec, Value, ROWID_SLOT};
 use crate::executor::context::ExecutionContext;
-use crate::executor::expr_key::ExprKey;
-use crate::executor::expression::{
-    CompileContext, ExecuteContext, ExprCompiler, ExprVM, SharedProgram,
-};
 use crate::executor::prepared_join::PreparedJoin;
-use crate::executor::prepared_select::{
-    ambiguous_column, set_operation_key_item, JoinBlocks, PreparedProjection,
-};
-use crate::executor::query_classification::QueryClassification;
-use crate::executor::result::{DistinctOnResult, ExecutorResult, ProjectedResult};
+use crate::executor::prepared_select::{ambiguous_column, JoinBlocks, PreparedProjection};
+use crate::executor::result::{DistinctOnResult, ProjectedResult};
 use crate::executor::utils::{
-    build_column_index_map, by_qualifier, dummy_token, eq_folded, eq_folded_qualified, eq_names,
-    for_each_qualified_star_column, item_name, qualified_index, split_qualified, visit_column_refs,
+    build_column_index_map, by_qualifier, eq_folded_qualified, for_each_qualified_star_column,
+    item_name, qualified_index,
 };
 use crate::executor::Executor;
+use crate::expr::compiler::{CompileContext, ExprCompiler, Reference};
+use crate::expr::program::SharedProgram;
 use crate::expr::subquery::has_subqueries;
+use crate::expr::vm::{ExecuteContext, ExprVM};
 use crate::functions::global_registry;
 use crate::parser::ast::*;
-use crate::parser::order_keys::{bind_order_key, reads_input, OrderKey};
+use crate::parser::expr_key::ExprKey;
+use crate::parser::order_keys::{bind_order_key, reads_input, set_operation_key_item, OrderKey};
+use crate::parser::reads::visit_column_refs;
+use crate::parser::text::{dummy_token, split_qualified};
 use crate::parser::token::TokenType;
+use crate::planner::QueryClassification;
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::QueryResult;
 
 use super::aliases::{is_star_item, unaliased_item};
@@ -305,11 +307,10 @@ pub(crate) fn refuse_ambiguous_inputs<'e>(
     if repeated.is_empty() {
         return Ok(());
     }
-    let names = super::expression::CompileContext::new(columns, global_registry())
-        .refusing_repeated(&repeated);
+    let names = CompileContext::new(columns, global_registry()).refusing_repeated(&repeated);
     let mut ambiguous = None;
     let mut check = |expr: &Expression| {
-        if let Some(super::expression::Reference::Ambiguous(name)) = names.reference(expr) {
+        if let Some(Reference::Ambiguous(name)) = names.reference(expr) {
             ambiguous.get_or_insert(name);
         }
     };
@@ -713,7 +714,7 @@ impl Executor {
             _ if slot(expr) => parts.push(expr),
             _ => {
                 let mut reads = false;
-                let _ = super::prepared_select::for_each_child(expr, &mut |child| {
+                let _ = crate::parser::reads::for_each_child(expr, &mut |child| {
                     reads |= Self::alias_key_parts(child, aliases, groups, parts);
                     Ok(())
                 });

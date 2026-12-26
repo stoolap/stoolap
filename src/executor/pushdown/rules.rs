@@ -31,9 +31,10 @@ use std::sync::Arc;
 
 use super::{registry, runs_ahead, PushdownContext, PushdownResult, PushdownRule};
 use crate::common::SmartString;
-use crate::executor::utils::{
-    column_name_of, extract_column_name, extract_literal_value, flip_operator, infix_to_operator,
-};
+use crate::executor::utils::{column_name_of, extract_column_name};
+use crate::expr::constant::{coerce_constant, extract_literal_value};
+use crate::expr::ops::{CompareOp, QuantifiedMembers};
+use crate::parser::comparison::{flip_operator, infix_to_operator};
 
 // =============================================================================
 // Helper Functions
@@ -210,7 +211,9 @@ pub struct ComputedComparisonRule;
 
 impl PushdownRule for ComputedComparisonRule {
     fn try_convert(&self, expr: &ast::Expression, ctx: &PushdownContext<'_>) -> PushdownResult {
-        use crate::executor::expression::{ArgumentProgram, CompileContext, ExprCompiler, Program};
+        use crate::expr::argument::ArgumentProgram;
+        use crate::expr::compiler::{CompileContext, ExprCompiler};
+        use crate::expr::program::Program;
         let ast::Expression::Infix(infix) = expr else {
             return PushdownResult::NotApplicable;
         };
@@ -304,7 +307,6 @@ pub struct QuantifiedSetRule;
 
 impl PushdownRule for QuantifiedSetRule {
     fn try_convert(&self, expr: &ast::Expression, ctx: &PushdownContext<'_>) -> PushdownResult {
-        use crate::executor::expression::QuantifiedMembers;
         let ast::Expression::QuantifiedSet(quantified) = expr else {
             return PushdownResult::NotApplicable;
         };
@@ -329,12 +331,11 @@ impl PushdownRule for QuantifiedSetRule {
 /// takes it: `column op bound` over a number column; None when it cannot
 pub(crate) fn quantified_filter(
     column: SmartString,
-    op: crate::executor::expression::CompareOp,
+    op: CompareOp,
     all: bool,
     members: &[Value],
     ctx: &PushdownContext<'_>,
 ) -> Option<Box<dyn StorageExpr>> {
-    use crate::executor::expression::{CompareOp, QuantifiedMembers};
     // Only a number column orders as the bound does; a NaN fails both here and in storage
     let column_type = ctx.column_type(&column);
     if !matches!(
@@ -344,7 +345,7 @@ pub(crate) fn quantified_filter(
         return None;
     }
     let bound = QuantifiedMembers::bound(op, all, members)?;
-    let bound = super::coerce_constant(column_type, bound)?;
+    let bound = coerce_constant(column_type, bound)?;
     let operator = match op {
         CompareOp::Lt => Operator::Lt,
         CompareOp::Le => Operator::Lte,

@@ -464,7 +464,7 @@ pub(super) fn unaliased(expr: &Expression) -> &Expression {
 
 fn null_literal() -> Expression {
     Expression::NullLiteral(NullLiteral {
-        token: super::utils::dummy_token("NULL", TokenType::Keyword),
+        token: crate::parser::text::dummy_token("NULL", TokenType::Keyword),
     })
 }
 
@@ -532,9 +532,9 @@ pub(super) fn read_whole(
         return Ok(item.clone());
     }
     Ok(Expression::Infix(InfixExpression {
-        token: super::utils::dummy_token("=", TokenType::Operator),
+        token: crate::parser::text::dummy_token("=", TokenType::Operator),
         left: Box::new(Expression::ExpressionList(Box::new(ExpressionList {
-            token: super::utils::dummy_token("(", TokenType::Punctuator),
+            token: crate::parser::text::dummy_token("(", TokenType::Punctuator),
             expressions: (0..values).map(|_| null_literal()).collect(),
         }))),
         operator: SmartString::from("="),

@@ -13,15 +13,13 @@
 // limitations under the License.
 
 use crate::common::deadline::DeadlineSite;
+use crate::common::names::eq_names;
 use crate::common::CompactArc;
 use crate::core::predicate::{kind, KeySide};
 use crate::core::{DataType, Error, Result, Row, RowVec, Value, ValueSet};
 use crate::executor::aggregation::{PartRun, RowSource};
 use crate::executor::context::ExecutionContext;
-use crate::executor::expression::{
-    CompileContext, CompileError, ExprCompiler, ExprVM, JoinFilter, RowFilter, SharedProgram,
-    SubqueryExecutor,
-};
+use crate::executor::expression::{JoinFilter, RowFilter};
 use crate::executor::hash_table::{computed_read, JoinHashTable};
 use crate::executor::join_executor::{
     join_part_rows, JoinExecutor, JoinPath, JoinRows, JoinStream, LimitPlan, StatementRun,
@@ -40,26 +38,31 @@ use crate::executor::prepared_join::{
 };
 use crate::executor::prepared_select::{Bound, JoinBlocks};
 use crate::executor::query_cache::CompiledExecution;
-use crate::executor::query_classification::QueryClassification;
-use crate::executor::result::{ExecutorResult, OrderLimitPath};
+use crate::executor::result::OrderLimitPath;
 use crate::executor::row_count::{row_counts, rows_needed};
 use crate::executor::utils::{
     add_table_qualifier, bare_name, column_kinds, combine_predicates_with_and,
-    compute_join_projection, dummy_token, eq_names, extract_base_column_name,
-    extract_join_keys_and_residual, find_sole_column, flatten_and_predicates,
-    get_table_alias_from_expr, index_join_residual, may_key_on_expressions, qualified,
-    split_qualified, substitute_filter_column, takes_join_key, visit_column_refs,
+    compute_join_projection, extract_base_column_name, extract_join_keys_and_residual,
+    find_sole_column, flatten_and_predicates, get_table_alias_from_expr, index_join_residual,
+    may_key_on_expressions, substitute_filter_column, takes_join_key,
 };
 use crate::executor::volatility::expression_volatility;
 use crate::executor::Executor;
+use crate::expr::compiler::{CompileContext, CompileError, ExprCompiler, Reference};
+use crate::expr::program::SharedProgram;
 use crate::expr::subquery::has_subqueries;
+use crate::expr::vm::{ExprVM, SubqueryExecutor};
 use crate::functions::{global_registry, Volatility};
 use crate::optimizer::bloom::BloomFilterBuilder;
 use crate::parser::ast::*;
 use crate::parser::order_keys::{bind_order_key, OrderKey};
+use crate::parser::reads::visit_column_refs;
+use crate::parser::text::{dummy_token, qualified, split_qualified};
 use crate::parser::token::{Position, Token, TokenType};
 use crate::planner::join::LimitHash;
+use crate::planner::QueryClassification;
 use crate::storage::mvcc::version_store::LayoutToken;
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::Engine;
 
 use super::aliases::select_alias;
@@ -150,7 +153,7 @@ fn cannot_fail_value(expr: &Expression) -> bool {
 /// reaches, reads a column of `names`
 fn names_bound(names: &CompileContext<'_>, expr: &Expression) -> bool {
     match names.reference(expr) {
-        Some(reference) => matches!(reference, super::expression::Reference::Column(_)),
+        Some(reference) => matches!(reference, Reference::Column(_)),
         None => expr
             .try_for_each_child(&mut |child| names_bound(names, child).then_some(()).ok_or(()))
             .is_ok(),

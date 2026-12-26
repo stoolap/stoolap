@@ -38,7 +38,9 @@ use smallvec::SmallVec;
 use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::{I64Map, I64Set};
 use crate::core::{Error, ForeignKeyAction, ForeignKeyConstraint, Result, Row, Schema, Value};
+use crate::expr::constant::coerce_constant;
 use crate::expr::stored_default::validate_coercion;
+use crate::expr::vm::ExprVM;
 use crate::storage::expression::{Expression as StorageExpression, InListExpr, OrExpr};
 use crate::storage::mvcc::engine::MVCCEngine;
 use crate::storage::mvcc::version_store::LayoutToken;
@@ -704,7 +706,7 @@ impl Reached {
             super::dml::checks_reading(super::dml::compile_check_programs(&schema)?, |c| {
                 columns.contains(&c)
             });
-        let mut vm = super::expression::ExprVM::new();
+        let mut vm = ExprVM::new();
         let mut setter = |id, mut row: Row| {
             deadline.charge(DeadlineSite::ForeignKey, 1)?;
             let from = rows.partition_point(|r| r.0 < id);
@@ -937,7 +939,7 @@ fn key_value(schema: &Schema, column: usize, value: &Value) -> Value {
     let numbers =
         column.data_type.is_numeric() && matches!(value, Value::Integer(_) | Value::Float(_));
     numbers
-        .then(|| super::pushdown::coerce_constant(Some(column.data_type), value.clone()))
+        .then(|| coerce_constant(Some(column.data_type), value.clone()))
         .flatten()
         .unwrap_or_else(|| value.clone())
 }
@@ -1564,7 +1566,7 @@ fn write_changed(
             of_table.iter().any(|column| column.shape.column == c)
         });
         let pk = schema.pk_column_index();
-        let mut vm = super::expression::ExprVM::new();
+        let mut vm = ExprVM::new();
         let mut moves = Vec::new();
         let mut apply: Vec<(usize, &Taken)> = Vec::new();
         let mut setter = |id, mut row: Row| {

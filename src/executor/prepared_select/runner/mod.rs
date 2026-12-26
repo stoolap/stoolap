@@ -653,7 +653,7 @@ impl<'a> PreparedRunner<'a> {
             if self.base.len() > self.ctx.params().len() {
                 filter = filter.with_params(CompactArc::new(self.base.clone()));
             }
-            ScanPath::ParallelFilter.taken();
+            crate::storage::scan_path::ScanPath::ParallelFilter.taken();
             if let Some(out) = onto {
                 return super::parallel::filter_onto(rows, &filter, out);
             }

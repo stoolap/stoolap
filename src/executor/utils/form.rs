@@ -15,7 +15,8 @@
 use crate::core::Error;
 use crate::parser::ast::{Expression, FunctionCall, GroupByModifier, SelectStatement};
 
-use super::{expression_contains_aggregate, modifier_outside_aggregate};
+use crate::expr::calls::modifier_outside_aggregate;
+use crate::parser::reads::expression_contains_aggregate;
 
 // ============================================================================
 // Aggregate Function Utilities
@@ -177,7 +178,7 @@ impl FormWalk<'_> {
             Expression::ExpressionList(list) => self.all(&list.expressions, at),
             Expression::Exists(exists) => self.select(&exists.subquery),
             Expression::AllAny(all_any) => {
-                if super::expression::QuantifiedMembers::operator(&all_any.operator).is_none() {
+                if crate::expr::ops::QuantifiedMembers::operator(&all_any.operator).is_none() {
                     return Err(format!(
                         "{} takes a comparison operator (=, <>, <, <=, >, >=), not {}",
                         all_any.all_any_type, all_any.operator

@@ -31,14 +31,14 @@ use crate::common::KeyHasher;
 use lru::LruCache;
 use parking_lot::Mutex;
 
-use crate::executor::utils::expression_contains_aggregate;
 use crate::executor::volatility::expression_volatility;
 use crate::expr::subquery::has_subqueries;
 use crate::functions::Volatility;
 use crate::parser::ast::{
     Expression, FunctionCall, GroupByModifier, SelectStatement, WindowDefinition,
 };
-pub(crate) use crate::planner::QueryClassification;
+use crate::parser::reads::expression_contains_aggregate;
+use crate::planner::QueryClassification;
 
 /// Maximum number of cached query classifications (LRU eviction)
 const CLASSIFICATION_CACHE_SIZE: usize = 512;

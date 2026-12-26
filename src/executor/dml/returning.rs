@@ -15,8 +15,9 @@
 use crate::common::CompactArc;
 use crate::core::{Result, Row, RowVec, ROWID_SLOT};
 use crate::executor::context::ExecutionContext;
-use crate::executor::result::ExecutorResult;
+use crate::expr::program::{Program, SharedProgram};
 use crate::parser::ast::Expression;
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::{QueryResult, Transaction};
 use smallvec::SmallVec;
 
@@ -28,7 +29,7 @@ pub(super) fn returning_programs(
     returning: &[Expression],
     columns: &[String],
     rowid: Option<(usize, &str)>,
-) -> Vec<Result<super::expression::SharedProgram>> {
+) -> Vec<Result<SharedProgram>> {
     use crate::parser::{Identifier, Position, Token, TokenType};
     let registry = crate::functions::global_registry();
     let compile = |expr: &Expression| {
@@ -67,7 +68,7 @@ impl Executor {
         ctx: &ExecutionContext,
         standalone_tx: Option<Box<dyn Transaction>>,
         prepared: Option<&super::prepared_select::DmlRunner<'_>>,
-        held: Option<&[Result<super::expression::SharedProgram>]>,
+        held: Option<&[Result<SharedProgram>]>,
     ) -> Result<Box<dyn QueryResult>> {
         let result =
             self.build_returning_result(returning, source_rows, column_names, ctx, prepared, held)?;
@@ -93,7 +94,7 @@ impl Executor {
         column_names: &[String],
         ctx: &ExecutionContext,
         prepared: Option<&super::prepared_select::DmlRunner<'_>>,
-        held: Option<&[Result<super::expression::SharedProgram>]>,
+        held: Option<&[Result<SharedProgram>]>,
     ) -> Result<Box<dyn QueryResult>> {
         let result_columns = match prepared.and_then(|run| run.returning_names()) {
             Some(names) => CompactArc::clone(names),
@@ -108,7 +109,7 @@ impl Executor {
             )));
         }
 
-        use super::expression::ExprVM;
+        use crate::expr::vm::ExprVM;
 
         if let Some((run, programs)) = prepared.and_then(|run| Some((run, run.returning()?))) {
             let mut vm = ExprVM::new();
@@ -148,9 +149,7 @@ impl Executor {
         let programs: SmallVec<[_; 8]> = programs
             .iter()
             .flatten()
-            .map(|program| {
-                super::expression::Program::bound(CompactArc::clone(program), ctx.params())
-            })
+            .map(|program| Program::bound(CompactArc::clone(program), ctx.params()))
             .collect();
 
         // Create VM for execution (reused for all rows)

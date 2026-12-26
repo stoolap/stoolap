@@ -46,9 +46,11 @@ impl Executor {
         // once, when the column was added, and a RANDOM() default must be
         // drawn again for every row
         match (&column.default_expr, &column.default_value) {
-            (None, Some(value)) => Ok(super::utils::value_to_expression(value)),
+            (None, Some(value)) => Ok(crate::expr::constant::value_to_expression(value)),
             (Some(text), _) => parse_stored_expression(text, "default", name),
-            (None, None) => Ok(super::utils::value_to_expression(&Value::null_unknown())),
+            (None, None) => Ok(crate::expr::constant::value_to_expression(
+                &Value::null_unknown(),
+            )),
         }
     }
 
@@ -354,8 +356,9 @@ impl Executor {
         let rows_affected = {
             // CRITICAL: Pre-compile update expressions ONCE before the loop
             // Compile directly from source expressions (no intermediate cloning!)
-            use super::expression::{ExecuteContext, ExprVM, SharedProgram};
             use super::prepared_select::Candidates;
+            use crate::expr::program::SharedProgram;
+            use crate::expr::vm::{ExecuteContext, ExprVM};
 
             // Each SET column's program: the prepared statement's, else
             // compiled from the statement's expressions for this run

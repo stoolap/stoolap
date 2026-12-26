@@ -21,6 +21,7 @@ use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::{CompactArc, SmartString};
 use crate::core::integer::integer_from_text;
 use crate::core::{DataType, Error, Result, Row, Schema, Value};
+use crate::expr::vm::{ExecuteContext, ExprVM};
 use crate::parser::ast::{CopyFormat, CopyStatement};
 use crate::storage::mvcc::engine::{MVCCEngine, VolumeLoad};
 use crate::storage::traits::transaction::StatementTable;
@@ -279,7 +280,7 @@ impl Executor {
             given[col_idx] = true;
         }
 
-        let mut check_vm = super::expression::ExprVM::new();
+        let mut check_vm = ExprVM::new();
         let mut check_row = None;
         for result in reader.records() {
             deadline.charge(DeadlineSite::Copy, 1)?;
@@ -395,7 +396,7 @@ impl Executor {
         let mut rows_affected = 0i64;
         let mut state = JsonRowState {
             given: vec![false; all_column_types.len()],
-            vm: super::expression::ExprVM::new(),
+            vm: ExprVM::new(),
             check_row: None,
         };
 
@@ -623,7 +624,7 @@ type ParentChecks<'a, 't> = (
 /// gives, and the VM and row its defaults and CHECKs run with
 struct JsonRowState {
     given: Vec<bool>,
-    vm: super::expression::ExprVM,
+    vm: ExprVM,
     check_row: Option<Row>,
 }
 
@@ -642,21 +643,16 @@ impl CopyDefaults {
     }
 
     /// A row holding the default of every column `given` leaves out
-    fn row(&self, vm: &mut super::expression::ExprVM, given: &[bool]) -> Result<Vec<Value>> {
+    fn row(&self, vm: &mut ExprVM, given: &[bool]) -> Result<Vec<Value>> {
         let mut row = self.template.clone();
         self.fill(vm, given, &mut row)?;
         Ok(row)
     }
 
     /// Runs the default of each column `given` leaves out of `row`
-    fn fill(
-        &self,
-        vm: &mut super::expression::ExprVM,
-        given: &[bool],
-        row: &mut [Value],
-    ) -> Result<()> {
+    fn fill(&self, vm: &mut ExprVM, given: &[bool], row: &mut [Value]) -> Result<()> {
         let empty = Row::new();
-        let exec = super::expression::ExecuteContext::new(&empty);
+        let exec = ExecuteContext::new(&empty);
         for (i, slot) in self.programs.iter().enumerate() {
             if slot.is_some() && !given[i] {
                 row[i] = super::dml::eval_default_slot(vm, &exec, slot, &self.template[i])?;

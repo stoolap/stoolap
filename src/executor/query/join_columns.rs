@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::common::names::eq_folded;
 use crate::common::{KeyMap, KeySet};
 use crate::core::RowVec;
 use crate::executor::prepared_select::JoinBlocks;
-use crate::executor::utils::{
-    bare_name, combine_predicates_with_and, eq_folded, extract_base_column_name, split_qualified,
-    visit_column_refs,
-};
+use crate::executor::utils::{bare_name, combine_predicates_with_and, extract_base_column_name};
 use crate::parser::ast::*;
+use crate::parser::reads::visit_column_refs;
+use crate::parser::text::split_qualified;
 use crate::parser::token::{Position, Token, TokenType};
 
 use super::join::MergedValues;

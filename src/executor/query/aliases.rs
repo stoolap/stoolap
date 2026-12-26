@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::common::names::eq_names;
 use crate::common::KeyMap;
 use crate::core::Result;
-use crate::executor::utils::{bare_name, eq_names};
+use crate::executor::utils::bare_name;
 use crate::executor::Executor;
 use crate::functions::global_registry;
 use crate::parser::ast::{Expression, FunctionCall, Identifier, InfixExpression, SelectStatement};

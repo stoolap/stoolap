@@ -48,10 +48,10 @@ use super::context::ExecutionContext;
 use super::query::CacheReadAhead;
 use super::query_cache::NestedPlan;
 use super::query_classification::get_classification;
-use super::result::ExecutorResult;
 use super::row_count::static_row_counts;
-use super::utils::order_by_names_an_alias;
 use super::Executor;
+use crate::parser::order_keys::order_by_names_an_alias;
+use crate::storage::traits::result::ExecutorResult;
 
 /// Type alias for CTE data: (columns, rows) with Arc for zero-copy sharing
 /// Uses Vec<(i64, Row)> for rows - same structure as RowVec but Arc-shareable

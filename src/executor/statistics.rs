@@ -33,8 +33,8 @@ use crate::storage::statistics::{
 use crate::storage::traits::{QueryResult, ScanAccess, Transaction};
 
 use super::context::ExecutionContext;
-use super::result::ExecutorResult;
 use super::Executor;
+use crate::storage::traits::result::ExecutorResult;
 
 impl Executor {
     /// Execute ANALYZE statement

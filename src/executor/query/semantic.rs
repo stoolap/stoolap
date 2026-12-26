@@ -18,12 +18,13 @@ use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::CompactArc;
 use crate::core::{Result, Row, RowVec, Schema, Value};
 use crate::executor::context::{ExecutionContext, SemanticMiss};
-use crate::executor::query_classification::QueryClassification;
-use crate::executor::result::{ExecutorResult, NarrowedResult, PrefixedResult};
-use crate::executor::utils::expression_contains_aggregate;
+use crate::executor::result::{NarrowedResult, PrefixedResult};
 use crate::executor::Executor;
 use crate::optimizer::ExpressionSimplifier;
 use crate::parser::ast::*;
+use crate::parser::reads::expression_contains_aggregate;
+use crate::planner::QueryClassification;
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::{Engine, QueryResult};
 
 use super::layout::SelectShape;

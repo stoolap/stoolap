@@ -1718,7 +1718,7 @@ pub fn programs_ran(run: impl FnOnce()) -> Vec<(String, usize)> {
     std::mem::take(&mut *PROGRAMS_RAN.lock())
 }
 
-pub(crate) fn program_ran(program: &crate::executor::expression::Program) {
+pub(crate) fn program_ran(program: &crate::expr::program::Program) {
     if !RECORDING_PROGRAMS.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -1894,7 +1894,7 @@ pub(crate) fn key_read_path_taken(index: usize) {
 
 /// The name of every read a statement's scan takes of its table
 pub fn scan_paths() -> Vec<&'static str> {
-    crate::executor::prepared_select::ScanPath::ALL
+    crate::storage::scan_path::ScanPath::ALL
         .iter()
         .map(|path| path.name())
         .collect()
@@ -1903,7 +1903,7 @@ pub fn scan_paths() -> Vec<&'static str> {
 /// The scan paths that read rows on this thread since the last reset
 pub fn scan_paths_taken() -> Vec<&'static str> {
     let taken = SCAN_PATHS_TAKEN.with(std::cell::Cell::get);
-    crate::executor::prepared_select::ScanPath::ALL
+    crate::storage::scan_path::ScanPath::ALL
         .iter()
         .filter(|path| taken & (1 << **path as u32) != 0)
         .map(|path| path.name())
@@ -5339,8 +5339,8 @@ const COUNTED_AT: usize = 128;
 #[derive(Clone, Copy)]
 enum DeadlineHere {
     Check,
-    At(crate::executor::DeadlineSite),
-    After(crate::executor::DeadlineSite, usize),
+    At(crate::common::deadline::DeadlineSite),
+    After(crate::common::deadline::DeadlineSite, usize),
 }
 
 thread_local! {
@@ -5360,24 +5360,24 @@ pub fn pass_deadline_checks_here() {
 }
 
 /// On this thread alone, fail deadline charges at `site` and nowhere else.
-pub fn pass_deadline_at_here(site: crate::executor::DeadlineSite) {
+pub fn pass_deadline_at_here(site: crate::common::deadline::DeadlineSite) {
     DEADLINE_HERE.with(|here| here.set(Some(DeadlineHere::At(site))));
 }
 
 /// On this thread alone, the first `charges` charges at `site` pass; after
 /// them the deadline is passed at `site` and at every check
-pub fn pass_deadline_after_here(site: crate::executor::DeadlineSite, charges: usize) {
+pub fn pass_deadline_after_here(site: crate::common::deadline::DeadlineSite, charges: usize) {
     DEADLINE_HERE.with(|here| here.set(Some(DeadlineHere::After(site, charges))));
 }
 
 /// A deadline an hour away, for a storage call a test passes it to
-pub fn an_hour_away() -> crate::executor::Deadline {
-    crate::executor::Deadline::after_ms(3_600_000)
+pub fn an_hour_away() -> crate::common::deadline::Deadline {
+    crate::common::deadline::Deadline::after_ms(3_600_000)
 }
 
 /// Every statement with a deadline finds it passed at its next charge at
 /// `site` alone, until [`keep_deadlines`]
-pub fn pass_deadline_at(site: crate::executor::DeadlineSite) {
+pub fn pass_deadline_at(site: crate::common::deadline::DeadlineSite) {
     DEADLINES_PASSED.store(
         PASSED_AT + site as usize,
         std::sync::atomic::Ordering::Release,
@@ -5386,7 +5386,7 @@ pub fn pass_deadline_at(site: crate::executor::DeadlineSite) {
 
 /// The first `charges` charges at `site` pass; after them the deadline is
 /// passed at `site` and at every check, until [`keep_deadlines`]
-pub fn pass_deadline_after(site: crate::executor::DeadlineSite, charges: usize) {
+pub fn pass_deadline_after(site: crate::common::deadline::DeadlineSite, charges: usize) {
     DEADLINE_CHARGES.store(charges, std::sync::atomic::Ordering::Release);
     DEADLINES_PASSED.store(
         PASSED_AFTER + site as usize,
@@ -5396,7 +5396,7 @@ pub fn pass_deadline_after(site: crate::executor::DeadlineSite, charges: usize) 
 
 /// Every charge at `site` is counted and passes, until [`keep_deadlines`];
 /// [`deadline_charges`] reads the count
-pub fn count_deadline_charges(site: crate::executor::DeadlineSite) {
+pub fn count_deadline_charges(site: crate::common::deadline::DeadlineSite) {
     DEADLINE_CHARGES.store(0, std::sync::atomic::Ordering::Release);
     DEADLINES_PASSED.store(
         COUNTED_AT + site as usize,
@@ -5426,7 +5426,7 @@ pub(crate) fn deadline_forced() -> bool {
 
 /// Whether a test has passed the deadline read at `site`, or at a
 /// statement's step for None
-pub(crate) fn deadline_passed_at(site: Option<crate::executor::DeadlineSite>) -> bool {
+pub(crate) fn deadline_passed_at(site: Option<crate::common::deadline::DeadlineSite>) -> bool {
     use std::sync::atomic::Ordering;
     if let Some(here) = DEADLINE_HERE.with(std::cell::Cell::get) {
         return match (here, site) {

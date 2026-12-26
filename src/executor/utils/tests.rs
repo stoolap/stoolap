@@ -16,10 +16,14 @@ use std::cmp::Ordering;
 
 use crate::core::{DataType, Row, Value};
 use crate::executor::operators::index_nested_loop::ColumnSource;
+use crate::expr::constant::{extract_literal_value, string_to_datatype, value_to_expression};
 use crate::parser::ast::{
     BooleanLiteral, Expression, FloatLiteral, FunctionCall, Identifier, InfixExpression,
     IntegerLiteral, NullLiteral, QualifiedIdentifier, StringLiteral,
 };
+use crate::parser::comparison::expressions_equivalent;
+use crate::parser::reads::expression_contains_aggregate;
+use crate::parser::text::{dummy_token, expression_to_string, qualified as qualified_name};
 use crate::parser::token::{Position, TokenType};
 
 use super::join::create_column_identifier;
@@ -49,8 +53,8 @@ fn qualified(qualifier: &str, name: &str) -> Expression {
 /// a name the later one wins, as the column index map always did.
 #[test]
 fn test_join_projection_folds_unicode_and_prefers_the_later_duplicate() {
-    let outer = vec![super::qualified("u", "ÄNAME"), super::qualified("u", "x")];
-    let inner = vec![super::qualified("o", "x"), "x".to_string()];
+    let outer = vec![qualified_name("u", "ÄNAME"), qualified_name("u", "x")];
+    let inner = vec![qualified_name("o", "x"), "x".to_string()];
 
     let proj = compute_join_projection(&[qualified("u", "äname")], &outer, &inner)
         .expect("Unicode-folded name must resolve");
@@ -64,7 +68,7 @@ fn test_join_projection_folds_unicode_and_prefers_the_later_duplicate() {
     let proj = compute_join_projection(&[qualified("s", "x")], &outer, &inner).unwrap();
     assert!(matches!(proj.columns[0], ColumnSource::Inner(1)));
     // without an exact `x`, two columns qualifying `x` are ambiguous
-    let two = vec![super::qualified("u", "x"), super::qualified("o", "x")];
+    let two = vec![qualified_name("u", "x"), qualified_name("o", "x")];
     assert!(compute_join_projection(&[ident("x")], &two, &[]).is_none());
 
     // duplicate full names: the later one wins
@@ -78,11 +82,11 @@ fn test_join_projection_folds_unicode_and_prefers_the_later_duplicate() {
 #[test]
 fn test_join_projection_keeps_dots_inside_a_qualifier() {
     let outer = vec!["x".to_string()];
-    let inner = vec![super::qualified("a.b", "id"), super::qualified("a.b", "x")];
+    let inner = vec![qualified_name("a.b", "id"), qualified_name("a.b", "x")];
     let proj = compute_join_projection(&[qualified("a.b", "x")], &outer, &inner).unwrap();
     assert!(matches!(proj.columns[0], ColumnSource::Inner(1)));
 
-    let unicode = vec![super::qualified("Ä.b", "x")];
+    let unicode = vec![qualified_name("Ä.b", "x")];
     let proj = compute_join_projection(&[qualified("ä.b", "x")], &unicode, &[]).unwrap();
     assert!(matches!(proj.columns[0], ColumnSource::Outer(0)));
 }
@@ -177,7 +181,7 @@ fn test_build_column_index_map() {
 
 #[test]
 fn test_build_column_index_map_base_names() {
-    let column = super::qualified;
+    let column = qualified_name;
     let columns = vec![
         column("T", "Val"),
         column("t", "ID"),
@@ -422,11 +426,11 @@ fn test_extract_base_column_name_simple() {
 #[test]
 fn test_extract_base_column_name_qualified() {
     assert_eq!(
-        extract_base_column_name(&super::qualified("table", "column")),
+        extract_base_column_name(&qualified_name("table", "column")),
         "column"
     );
     assert_eq!(
-        extract_base_column_name(&super::qualified("TABLE", "COLUMN")),
+        extract_base_column_name(&qualified_name("TABLE", "COLUMN")),
         "column"
     );
 }
@@ -435,7 +439,7 @@ fn test_extract_base_column_name_qualified() {
 fn test_extract_base_column_name_keeps_the_dots_of_a_name() {
     assert_eq!(extract_base_column_name("a.b.c"), "a.b.c");
     assert_eq!(
-        extract_base_column_name(&super::qualified("a.b", "c.d")),
+        extract_base_column_name(&qualified_name("a.b", "c.d")),
         "c.d"
     );
 }
@@ -459,7 +463,7 @@ fn test_find_column_index_exact_match() {
 
 #[test]
 fn test_find_column_index_qualified_match() {
-    let columns = vec![super::qualified("t", "id"), super::qualified("t", "name")];
+    let columns = vec![qualified_name("t", "id"), qualified_name("t", "name")];
     assert_eq!(
         find_column_index(&(Some("t".to_string()), "id".to_string()), &columns),
         Some(0)
@@ -468,7 +472,7 @@ fn test_find_column_index_qualified_match() {
 
 #[test]
 fn test_find_column_index_suffix_match() {
-    let columns = vec![super::qualified("t1", "id"), super::qualified("t1", "name")];
+    let columns = vec![qualified_name("t1", "id"), qualified_name("t1", "name")];
     // Without qualifier, can match suffix
     assert_eq!(
         find_column_index(&(None, "id".to_string()), &columns),
@@ -593,7 +597,7 @@ fn test_create_column_identifier_simple() {
 
 #[test]
 fn test_create_column_identifier_qualified() {
-    let expr = create_column_identifier(&super::qualified("t", "col"));
+    let expr = create_column_identifier(&qualified_name("t", "col"));
     match expr {
         Expression::QualifiedIdentifier(qid) => {
             assert_eq!(qid.qualifier.value, "t");

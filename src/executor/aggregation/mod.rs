@@ -20,7 +20,6 @@
 //! - Grouped aggregation: `SELECT category, SUM(amount) FROM sales GROUP BY category`
 //! - HAVING clause: `SELECT category, SUM(amount) FROM sales GROUP BY category HAVING SUM(amount) > 100`
 
-pub(crate) use crate::expr::calls::grouping_flag_calls;
 use crate::parser::ast::Expression;
 
 use super::Executor;
@@ -50,9 +49,6 @@ pub(crate) use projection::{
     item_slot, run_context, slot_context, slot_params, sort_key_call_slots, AggregateSlots,
     PostProjection,
 };
-
-// Re-export for backward compatibility
-pub use super::utils::{expression_contains_aggregate, is_aggregate_function};
 
 /// Every path that builds an aggregate result. Each ends in
 /// `finish_aggregation`, which records the path for the equivalence tests
@@ -85,7 +81,7 @@ impl AggregatePath {
     pub(crate) fn taken(self) {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::aggregate_path_taken(self as usize);
-        super::path_trace::note("aggregate", self.name());
+        crate::common::path_trace::note("aggregate", self.name());
     }
 
     pub(crate) const fn name(self) -> &'static str {
@@ -124,7 +120,7 @@ impl Executor {
     /// Convert an expression to a display string: the one stringifier, so
     /// two aggregates over different expressions never share a name
     fn expression_to_string(&self, expr: &Expression) -> String {
-        super::utils::expression_to_string(expr)
+        crate::parser::text::expression_to_string(expr)
     }
 }
 

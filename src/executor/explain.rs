@@ -40,9 +40,9 @@ use super::pushdown;
 use super::query::{split_join_where, CteNames, JoinIndexUse, SplitSide};
 use super::query_cache::NestedPlan;
 use super::query_classification::get_classification;
-use super::result::ExecutorResult;
 use super::utils::{get_table_alias_from_expr, join_keys};
 use super::Executor;
+use crate::storage::traits::result::ExecutorResult;
 
 impl Executor {
     /// Execute EXPLAIN statement - shows query plan; EXPLAIN ANALYZE runs
@@ -119,7 +119,7 @@ impl Executor {
             let holds = super::statement_holds_as_of(&stmt.statement);
             let ctx =
                 self.with_statement_cut(&stmt.statement, std::borrow::Cow::Borrowed(ctx), holds)?;
-            let trace = super::path_trace::Trace::open();
+            let trace = crate::common::path_trace::Trace::open();
             let mut result = self.execute_statement_inner(
                 &stmt.statement,
                 ctx,

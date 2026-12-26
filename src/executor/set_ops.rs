@@ -30,9 +30,9 @@ use smallvec::SmallVec;
 use super::context::ExecutionContext;
 use super::query::CacheReadAhead;
 use super::query_cache::NestedPlan;
-use super::result::ExecutorResult;
 use super::utils::{hash_row, rows_equal};
 use super::Executor;
+use crate::storage::traits::result::ExecutorResult;
 
 impl Executor {
     /// Execute set operations (UNION, INTERSECT, EXCEPT)

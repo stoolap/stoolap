@@ -20,18 +20,9 @@ mod join_filter;
 mod once;
 mod row_filter;
 
-pub use crate::expr::argument::{ArgumentProgram, ArgumentRun, ExpressionBatch};
-pub(crate) use crate::expr::compiler::literal_value;
-pub(crate) use crate::expr::compiler::parameter_slot;
-pub(crate) use crate::expr::compiler::Reference;
-pub use crate::expr::compiler::{CompileContext, CompileError, ExprCompiler};
-pub(crate) use crate::expr::once::{compile_once, held_once, held_or_compile, HeldOnce};
-pub(crate) use crate::expr::ops::more_than_one_row;
-pub use crate::expr::ops::{CompareOp, Op, QuantifiedMembers, RowComparison, RowMembers, RowTest};
-pub(crate) use crate::expr::program::known_params;
-pub use crate::expr::program::{Program, SharedProgram};
-pub(crate) use crate::expr::vm::run_params;
-pub use crate::expr::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
+pub use crate::expr::compiler::{CompileContext, ExprCompiler};
+pub use crate::expr::ops::Op;
+pub use crate::expr::vm::{ExecuteContext, ExprVM};
 pub(crate) use join_filter::pair_passes;
 pub use join_filter::JoinFilter;
 pub(crate) use once::{

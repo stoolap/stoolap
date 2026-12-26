@@ -34,8 +34,8 @@ use crate::storage::traits::transaction::{StatementTable, TableUse};
 use crate::storage::traits::{Engine, QueryResult};
 
 use super::context::ExecutionContext;
-use super::result::ExecutorResult;
 use super::Executor;
+use crate::storage::traits::result::ExecutorResult;
 
 impl Executor {
     /// Execute SHOW TABLES statement

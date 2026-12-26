@@ -147,7 +147,6 @@ impl PreparedWhere {
         alias: &str,
         literal_params: bool,
     ) -> Option<(&Expression, bool)> {
-        use super::query_classification::QueryClassification;
         let semantic = self.semantic.get_or_init(|| {
             let predicate = strip_table_qualifier(conditions, alias);
             SemanticWhere {

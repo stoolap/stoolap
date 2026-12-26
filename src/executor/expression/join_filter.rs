@@ -190,7 +190,7 @@ mod tests {
     use super::*;
     use crate::common::CompactArc;
     use crate::core::{ParamVec, Value};
-    use crate::executor::expression::{CompileContext, ExprCompiler};
+    use crate::expr::compiler::{CompileContext, ExprCompiler};
     use crate::functions::global_registry;
 
     #[test]

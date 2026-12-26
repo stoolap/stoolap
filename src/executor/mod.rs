@@ -51,7 +51,6 @@ pub mod join_executor;
 pub mod operator;
 pub mod operators;
 pub mod parallel;
-pub use crate::planner::estimates as planner;
 pub mod query_cache;
 pub mod result;
 pub mod semantic_cache;
@@ -69,7 +68,6 @@ mod foreign_key;
 pub(crate) mod grouped_aggregate;
 mod index_optimizer;
 mod join_order;
-pub(crate) use crate::common::path_trace;
 mod plan_reads;
 pub(crate) mod planned;
 pub(crate) mod planned_aggregate;
@@ -77,7 +75,6 @@ pub(crate) mod planned_dml;
 mod planned_join;
 mod prepared_join;
 pub(crate) mod prepared_select;
-pub(crate) use crate::expr::projection;
 pub mod pushdown;
 mod query;
 pub(crate) mod query_classification;
@@ -97,7 +94,6 @@ use crate::common::CompactArc;
 use crate::core::{Error, ParamVec, Result, Value};
 use crate::expr::subquery::has_subqueries;
 use crate::expr::volatility;
-pub(crate) use crate::parser::expr_key;
 use query_cache::CachedText;
 
 use crate::parser::ast::{ParamSlots, Program, Statement};
@@ -108,12 +104,14 @@ use crate::storage::traits::{Engine, QueryResult, Table, Transaction};
 use planned_dml::DmlStatement;
 
 pub use crate::common::deadline::{Deadline, DeadlineSite};
+pub use crate::expr::compiler::{CompileContext, CompileError, ExprCompiler};
+pub use crate::expr::program::Program as ExprProgram;
+pub use crate::expr::vm::{ExecuteContext, ExprVM};
+pub use crate::planner::estimates::{ColumnStatsCache, QueryPlanner, StatsHealth};
+pub use crate::storage::traits::result::ExecutorResult;
 #[cfg(any(test, feature = "test-failpoints"))]
 pub(crate) use aggregation::AggregatePath;
 pub use context::{clear_all_thread_local_caches, ExecutionContext};
-pub use expression::{
-    CompileContext, CompileError, ExecuteContext, ExprCompiler, ExprVM, Program as ExprProgram,
-};
 pub use parallel::{
     parallel_hash_build,
     parallel_hash_join,
@@ -127,13 +125,12 @@ pub use parallel::{
     DEFAULT_PARALLEL_FILTER_THRESHOLD,
     DEFAULT_PARALLEL_JOIN_THRESHOLD,
 };
-pub use planner::{ColumnStatsCache, QueryPlanner, StatsHealth};
 pub use query::MAX_VIEW_DEPTH;
 pub use query_cache::{
     CacheStats, CachedPlanRef, CachedQueryPlan, NestedPlan, QueryCache, DEFAULT_CACHE_SIZE,
 };
 pub use query_classification::clear_classification_cache;
-pub use result::{ColumnarResult, ExecResult, ExecutorResult};
+pub use result::{ColumnarResult, ExecResult};
 pub use semantic_cache::{
     CacheLookupResult, CachedResult, QueryFingerprint, SemanticCache, SemanticCacheStats,
     SemanticCacheStatsSnapshot, SubsumptionResult, DEFAULT_CACHE_TTL_SECS, DEFAULT_MAX_CACHED_ROWS,
@@ -810,7 +807,7 @@ impl Executor {
         statement: &Statement,
         ctx: &ExecutionContext,
         compiled: &RwLock<query_cache::CompiledExecution>,
-        classification: &std::sync::OnceLock<Arc<query_classification::QueryClassification>>,
+        classification: &std::sync::OnceLock<Arc<crate::planner::QueryClassification>>,
         in_txn: bool,
     ) -> Option<Result<Box<dyn QueryResult>>> {
         self.fast_path_until_held(statement, Some(ctx), || {
@@ -873,7 +870,7 @@ impl Executor {
         statement: &Statement,
         ctx: &ExecutionContext,
         compiled: &RwLock<query_cache::CompiledExecution>,
-        classification: &std::sync::OnceLock<Arc<query_classification::QueryClassification>>,
+        classification: &std::sync::OnceLock<Arc<crate::planner::QueryClassification>>,
         in_txn: bool,
     ) -> Option<Result<Box<dyn QueryResult>>> {
         match statement {
@@ -1091,9 +1088,7 @@ impl Executor {
         statement: &Statement,
         ctx: std::borrow::Cow<'_, ExecutionContext>,
         active_txn_id: Option<i64>,
-        plan_classification: Option<
-            &std::sync::OnceLock<Arc<query_classification::QueryClassification>>,
-        >,
+        plan_classification: Option<&std::sync::OnceLock<Arc<crate::planner::QueryClassification>>>,
         compiled: Option<&NestedPlan>,
     ) -> Result<Box<dyn QueryResult>> {
         // If there's an active transaction, inject the transaction ID into the context
@@ -1159,9 +1154,7 @@ impl Executor {
         statement: &Statement,
         mut ctx: std::borrow::Cow<'_, ExecutionContext>,
         took_view: bool,
-        plan_classification: Option<
-            &std::sync::OnceLock<Arc<query_classification::QueryClassification>>,
-        >,
+        plan_classification: Option<&std::sync::OnceLock<Arc<crate::planner::QueryClassification>>>,
         compiled: Option<&NestedPlan>,
     ) -> Result<Box<dyn QueryResult>> {
         for attempt in 1..=STATEMENT_RUNS {
@@ -1195,9 +1188,7 @@ impl Executor {
         &self,
         statement: &Statement,
         ctx: &ExecutionContext,
-        plan_classification: Option<
-            &std::sync::OnceLock<Arc<query_classification::QueryClassification>>,
-        >,
+        plan_classification: Option<&std::sync::OnceLock<Arc<crate::planner::QueryClassification>>>,
         compiled: Option<&NestedPlan>,
     ) -> Result<Box<dyn QueryResult>> {
         match statement {

@@ -15,26 +15,29 @@
 use std::sync::Arc;
 
 use crate::common::deadline::{Deadline, DeadlineSite};
+use crate::common::names::eq_names;
 use crate::common::CompactArc;
 use crate::core::{Error, Result, Row, RowVec, Value};
 use crate::executor::context::{ExecutionContext, StatementSnapshot};
-use crate::executor::expression::{ExprVM, RowFilter};
+use crate::executor::expression::RowFilter;
 use crate::executor::index_optimizer::IN_CANDIDATE_CAP;
 use crate::executor::join_executor::StatementRun;
 use crate::executor::operators::index_nested_loop::IndexLookupStrategy;
-use crate::executor::prepared_select::mentions_subquery;
 use crate::executor::query_cache::{CompiledExecution, NestedPlan};
 use crate::executor::query_classification::get_classification;
-use crate::executor::result::{ExecutorResult, FilteredResult};
+use crate::executor::result::FilteredResult;
 use crate::executor::utils::{
-    bare_name, combine_predicates_with_and, dummy_token, eq_names, find_sole_column,
-    get_table_alias_from_expr, qualified,
+    bare_name, combine_predicates_with_and, find_sole_column, get_table_alias_from_expr,
 };
 use crate::executor::Executor;
+use crate::expr::vm::ExprVM;
 use crate::functions::global_registry;
 use crate::parser::ast::*;
+use crate::parser::reads::mentions_subquery;
+use crate::parser::text::{dummy_token, qualified};
 use crate::parser::token::TokenType;
 use crate::storage::mvcc::version_store::LayoutToken;
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::transaction::{StatementTable, TableUse};
 use crate::storage::traits::QueryResult;
 
@@ -224,17 +227,11 @@ impl Executor {
                                 filtered_rows.push((*id, row.clone()));
                             }
                         }
-                        Box::new(super::result::ExecutorResult::new(
-                            columns.to_vec(),
-                            filtered_rows,
-                        ))
+                        Box::new(ExecutorResult::new(columns.to_vec(), filtered_rows))
                     } else {
                         // Convert CTE CompactArc<Vec<(i64, Row)>> to RowVec
                         let rows_vec = RowVec::from_vec((**rows).clone());
-                        Box::new(super::result::ExecutorResult::new(
-                            columns.to_vec(),
-                            rows_vec,
-                        ))
+                        Box::new(ExecutorResult::new(columns.to_vec(), rows_vec))
                     };
 
                     return Ok((result, qualified_columns));
@@ -585,7 +582,7 @@ impl Executor {
                     false,
                     None,
                 )?;
-                Some(super::expression::Program::bound(program, ctx.params()))
+                Some(crate::expr::program::Program::bound(program, ctx.params()))
             }
             None => None,
         };
@@ -660,7 +657,7 @@ impl Executor {
             let mut materialized = Self::materialize_result(result, ctx.deadline_of_call())?;
             row_filter.retain_checked(&mut materialized)?;
             let filtered_result: Box<dyn QueryResult> =
-                Box::new(super::result::ExecutorResult::new(columns, materialized));
+                Box::new(ExecutorResult::new(columns, materialized));
             return Ok((filtered_result, qualified_columns));
         }
 

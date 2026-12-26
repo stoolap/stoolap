@@ -28,7 +28,7 @@ pub(crate) struct CompiledCheck {
     pub(crate) reads: SmallVec<[usize; 4]>,
     /// Whether its answer may change with no column changing (NOW, RANDOM)
     pub(crate) volatile: bool,
-    pub(crate) program: super::expression::SharedProgram,
+    pub(crate) program: crate::expr::program::SharedProgram,
 }
 
 /// Compile every CHECK constraint of `schema`, the columns' and the table's.
@@ -72,8 +72,8 @@ pub(crate) fn compile_check(
 ) -> Result<CompiledCheck> {
     let owner = column.unwrap_or(&schema.table_name);
     let expr = parse_stored_expression(text, "CHECK", owner)?;
-    let binding = super::expression::CompileContext::with_global_registry(columns);
-    let program = super::expression::ExprCompiler::new(&binding)
+    let binding = crate::expr::compiler::CompileContext::with_global_registry(columns);
+    let program = crate::expr::compiler::ExprCompiler::new(&binding)
         .compile(&expr)
         .map(CompactArc::new)
         .map_err(|e| {
@@ -82,7 +82,7 @@ pub(crate) fn compile_check(
             ))
         })?;
     let mut reads = SmallVec::new();
-    super::utils::visit_column_refs(&expr, &mut |reference| {
+    crate::parser::reads::visit_column_refs(&expr, &mut |reference| {
         let read = binding.reference(reference).and_then(|r| r.row_column());
         if let Some(i) = read.map(usize::from)
             && !reads.contains(&i)
@@ -104,11 +104,11 @@ pub(crate) fn compile_check(
 
 /// Run `check` over the row it guards. A NULL result passes, per the standard
 pub(crate) fn run_check(
-    vm: &mut super::expression::ExprVM,
+    vm: &mut crate::expr::vm::ExprVM,
     check: &CompiledCheck,
     row: &Row,
 ) -> Result<()> {
-    let result = vm.execute(&check.program, &super::expression::ExecuteContext::new(row))?;
+    let result = vm.execute(&check.program, &crate::expr::vm::ExecuteContext::new(row))?;
     if crate::core::condition_truth(&result)? != Some(false) {
         return Ok(());
     }
@@ -128,7 +128,7 @@ pub(crate) fn run_check(
 /// check reads into `scratch`, a row of the table's width built on the
 /// statement's first CHECK and reused row to row
 pub(crate) fn run_check_on_values(
-    vm: &mut super::expression::ExprVM,
+    vm: &mut crate::expr::vm::ExprVM,
     scratch: &mut Option<Row>,
     check: &CompiledCheck,
     values: &[Value],

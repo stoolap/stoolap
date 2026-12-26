@@ -23,13 +23,16 @@
 //! - CREATE VIEW
 //! - DROP VIEW
 
-use super::utils::eq_names;
+use crate::common::names::eq_names;
 use crate::core::{
     is_condition_type, not_a_condition, DataType, Error, ForeignKeyAction, ForeignKeyConstraint,
     Result, SchemaBuilder,
 };
+use crate::expr::compiler::{CompileContext, ExprCompiler};
 use crate::expr::stored_default::evaluate_default_expr;
+use crate::expr::vm::ExprVM;
 use crate::parser::ast::*;
+use crate::parser::reads::{is_aggregate_function, visit_column_refs_outside};
 use crate::storage::mvcc::engine::ViewDefinition;
 use crate::storage::traits::transaction::StatementTable;
 use crate::storage::traits::{Engine, NewIndex, QueryResult};
@@ -262,10 +265,11 @@ fn constraint_expression(
     columns: Option<&[String]>,
 ) -> Result<()> {
     let aggregate = std::cell::Cell::new(false);
-    let one_row = super::utils::visit_column_refs_outside(
+    let one_row = visit_column_refs_outside(
         expr,
         &|e| {
-            let call = matches!(e, Expression::FunctionCall(f) if super::utils::is_aggregate_function(&f.function));
+            let call =
+                matches!(e, Expression::FunctionCall(f) if is_aggregate_function(&f.function));
             aggregate.set(aggregate.get() || call);
             call
         },
@@ -277,13 +281,11 @@ fn constraint_expression(
         )));
     }
     if let Some(columns) = columns {
-        super::expression::ExprCompiler::new(
-            &super::expression::CompileContext::with_global_registry(columns),
-        )
-        .compile(expr)
-        .map_err(|e| {
-            Error::invalid_argument(format!("the {kind} of {owner}: Compile error: {e}"))
-        })?;
+        ExprCompiler::new(&CompileContext::with_global_registry(columns))
+            .compile(expr)
+            .map_err(|e| {
+                Error::invalid_argument(format!("the {kind} of {owner}: Compile error: {e}"))
+            })?;
     }
     Ok(())
 }
@@ -1344,7 +1346,7 @@ impl Executor {
                     // holding what the row takes for it
                     if let Some(check) = &check {
                         let filler = crate::storage::mvcc::table::absent_cell(&column);
-                        let vm = std::cell::RefCell::new(super::expression::ExprVM::new());
+                        let vm = std::cell::RefCell::new(ExprVM::new());
                         let judge = |row: &crate::core::Row| {
                             if row.len() == names.len() {
                                 return super::dml::run_check(&mut vm.borrow_mut(), check, row);
@@ -1577,7 +1579,7 @@ impl Executor {
                             && judged.column.as_deref() == Some(column.name.as_str());
                         taken || (retyped && judged.reads.contains(&at))
                     });
-                    let vm = std::cell::RefCell::new(super::expression::ExprVM::new());
+                    let vm = std::cell::RefCell::new(ExprVM::new());
                     let judge = |row: &crate::core::Row| {
                         judges.iter().try_for_each(|judged| {
                             super::dml::run_check(&mut vm.borrow_mut(), judged, row)

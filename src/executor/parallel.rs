@@ -45,15 +45,16 @@ use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::{CompactArc, CompactVec};
 use crate::core::value::{compare_floats, NULL_VALUE};
 use crate::core::{Result, Row, RowVec, Value};
-pub use crate::planner::DistanceMetric;
+use crate::planner::DistanceMetric;
 
 #[cfg(feature = "parallel")]
 use super::expression::RowFilter;
-use super::expression::{pair_passes, JoinFilter, SubqueryExecutor};
+use super::expression::{pair_passes, JoinFilter};
 use super::hash_table::{
     computed_read, hash_keys_of, hash_row_keys, verify_keys_of, Columns, ComputedKeys, KeyRead,
     SideKeys,
 };
+use crate::expr::vm::SubqueryExecutor;
 
 /// Get number of parallel threads
 #[cfg(feature = "parallel")]

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-pub(super) use crate::planner::comparison::bound_column;
 
 /// Each column of the projected row `expr` reads past the statement's first
 /// `from` columns, by its position on that row

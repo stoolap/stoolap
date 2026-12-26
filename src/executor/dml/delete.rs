@@ -19,9 +19,9 @@ use crate::executor::context::ExecutionContext;
 use crate::executor::pushdown;
 use crate::executor::query_cache::NestedPlan;
 use crate::executor::result::ExecResult;
-use crate::executor::utils::qualified;
 use crate::expr::subquery::has_subqueries;
 use crate::parser::ast::{DeleteStatement, Expression, TruncateStatement};
+use crate::parser::text::qualified;
 use crate::storage::expression::Expression as StorageExpr;
 use crate::storage::traits::transaction::StatementTable;
 use crate::storage::traits::{Engine, QueryResult, ScanAccess, VersionMark};
@@ -218,7 +218,7 @@ impl Executor {
             // The WHERE the prepared family does not ask, compiled once over
             // the columns prefixed with the alias or table name, so it reads
             // alias.column; a failure to compile is the error of a row reaching it
-            use super::expression::{ExecuteContext, ExprVM};
+            use crate::expr::vm::{ExecuteContext, ExprVM};
             let mut delete_vm = ExprVM::new();
             let params = ctx.params();
             let memory_where_program = memory_where_clause.as_ref().map(|expr| {

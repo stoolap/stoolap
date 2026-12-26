@@ -22,7 +22,7 @@ use crate::common::names::eq_names;
 use crate::common::{CompactArc, CompactVec, SmartString};
 use crate::core::{IndexType, Result, Row, RowVec, Schema, SumAccumulator, Value};
 use crate::parser::ast::{Expression, GroupByModifier, SelectStatement};
-pub(crate) use crate::planner::GlobalSource;
+use crate::planner::GlobalSource;
 use crate::storage::expression::Expression as StorageExpr;
 use crate::storage::mvcc::version_store::{AggregateInput, GroupBy};
 use crate::storage::traits::transaction::{StatementTable, TableUse};
@@ -30,11 +30,12 @@ use crate::storage::traits::{Index, QueryResult, Table};
 
 use super::aggregation::{AggregatePath, AggregateSlots, Modifiers, SqlAggregateFunction};
 use super::context::ExecutionContext;
-use super::expression::SubqueryExecutor;
-use super::grouped_aggregate::GroupedSource;
 use super::prepared_select::PreparedCalls;
-use super::query_classification::{get_classification, QueryClassification};
+use super::query_classification::get_classification;
 use super::Executor;
+use crate::expr::vm::SubqueryExecutor;
+use crate::planner::GroupedSource;
+use crate::planner::QueryClassification;
 
 /// The column a call reads, without the table naming it
 fn bare_column(agg: &SqlAggregateFunction) -> &str {
@@ -80,7 +81,7 @@ pub(crate) type CallReads<'a> = (&'a [Option<usize>], Option<&'a [Option<Compile
 /// its parameters not yet bound, and the table columns it reads
 #[derive(Debug)]
 pub(crate) struct CompiledArgument {
-    program: super::expression::SharedProgram,
+    program: crate::expr::program::SharedProgram,
     columns: Vec<usize>,
 }
 
@@ -90,7 +91,8 @@ pub(crate) fn compiled_argument(
     agg: &SqlAggregateFunction,
     names: &[String],
 ) -> Option<CompiledArgument> {
-    use super::expression::{CompileContext, ExprCompiler, Op};
+    use crate::expr::compiler::{CompileContext, ExprCompiler};
+    use crate::expr::ops::Op;
     if !expression_call(agg) {
         return None;
     }
@@ -136,7 +138,8 @@ pub(crate) fn call_input(
     schema: &Schema,
     ctx: Option<&ExecutionContext>,
 ) -> Option<AggregateInput> {
-    use super::expression::{ArgumentProgram, Program};
+    use crate::expr::argument::ArgumentProgram;
+    use crate::expr::program::Program;
     if let Some(column) = column {
         return Some(AggregateInput::Column(column));
     }

@@ -19,12 +19,14 @@
 use crate::common::CompactArc;
 use crate::common::{HashedMap, KeyHasher, KeyMap};
 use crate::core::{Result, Row, RowVec, Value};
-pub use crate::storage::traits::result::ExecutorResult;
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::QueryResult;
 
-use super::expression::{ExecuteContext, ExprVM, Program, RowFilter};
-use super::projection::Projection;
+use super::expression::RowFilter;
 use crate::common::deadline::{Deadline, DeadlineSite};
+use crate::expr::program::Program;
+use crate::expr::projection::Projection;
+use crate::expr::vm::{ExecuteContext, ExprVM};
 
 pub(crate) fn discard_rows(result: &mut dyn QueryResult) -> Result<()> {
     while result.next() {}
@@ -454,7 +456,7 @@ impl QueryResult for FilteredResult {
 pub struct ProjectionResult {
     inner: Box<dyn QueryResult>,
     projection: Projection,
-    vm: super::expression::ExprVM,
+    vm: ExprVM,
     /// The output row, its storage kept across rows while no caller takes it
     current_row: Row,
     output_columns: Vec<String>,
@@ -476,7 +478,7 @@ impl ProjectionResult {
             current_row: Row::with_capacity(projection.width()),
             inner,
             projection,
-            vm: super::expression::ExprVM::new(),
+            vm: ExprVM::new(),
             output_columns,
             params: None,
             transaction_id: None,
@@ -499,8 +501,6 @@ impl QueryResult for ProjectionResult {
     }
 
     fn next(&mut self) -> bool {
-        use super::expression::ExecuteContext;
-
         if self.inner.next() {
             let source_row = self.inner.row();
             // Storage comes back only after a caller took the last row
@@ -960,7 +960,7 @@ impl OrderLimitPath {
     pub(crate) fn taken(self) {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::order_limit_path_taken(self as usize);
-        super::path_trace::note("order_limit", self.name());
+        crate::common::path_trace::note("order_limit", self.name());
     }
 
     pub(crate) const fn name(self) -> &'static str {
@@ -1199,7 +1199,7 @@ impl DistinctPath {
     pub(crate) fn taken(self) {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::distinct_path_taken(self as usize);
-        super::path_trace::note("distinct", self.name());
+        crate::common::path_trace::note("distinct", self.name());
     }
 
     pub(crate) const fn name(self) -> &'static str {
@@ -1976,10 +1976,10 @@ mod tests {
         let inner = Box::new(ExecutorResult::new(columns, rows));
 
         // Filter for value > 15 using Expression
-        use crate::executor::utils::dummy_token;
         use crate::parser::ast::{
             Expression, Identifier, InfixExpression, InfixOperator, IntegerLiteral,
         };
+        use crate::parser::text::dummy_token;
         use crate::parser::token::TokenType;
 
         let filter_expr = Expression::Infix(InfixExpression {

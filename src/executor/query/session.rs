@@ -15,9 +15,10 @@
 use crate::common::KeyMap;
 use crate::core::{DataType, Error, Result, Row, RowVec, Value};
 use crate::executor::context::ExecutionContext;
-use crate::executor::result::{ExecResult, ExecutorResult};
+use crate::executor::result::ExecResult;
 use crate::executor::Executor;
 use crate::parser::ast::*;
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::{Engine, QueryResult};
 
 impl Executor {

@@ -64,21 +64,25 @@ use crate::storage::traits::{QueryResult, Table};
 
 use super::aggregation::{aggregate_extra_args, compile_over_slots, run_context, slot_params};
 use super::context::ExecutionContext;
-use super::expr_key::ExprKey;
-use super::expression::{
-    evaluate_once, execute_once, held_once, held_or_compile, literal_value, ExprVM, HeldOnce,
-    Program, SharedProgram, SubqueryExecutor,
-};
+use super::expression::{evaluate_once, execute_once};
 use super::query::{
     bound_sort_inputs, order_by_inputs, refuse_ambiguous_inputs, ColumnSource, OutputLayout,
 };
-use super::result::{ColumnarResult, ExecutorResult};
+use super::result::ColumnarResult;
 use super::utils::{
-    build_column_index_map, derived_aggregate_column_name, for_each_qualified_star_column,
-    get_table_alias_from_expr, item_name, qualified, qualified_index,
+    build_column_index_map, for_each_qualified_star_column, get_table_alias_from_expr, item_name,
+    qualified_index,
 };
 use super::volatility::{expression_volatility, read_once, FRAME_OFFSET};
-use super::{aggregation, query, query_classification, row_count, utils, volatility, Executor};
+use super::{aggregation, query, row_count, volatility, Executor};
+use crate::expr::calls::derived_aggregate_column_name;
+use crate::expr::compiler::literal_value;
+use crate::expr::once::{held_once, held_or_compile, HeldOnce};
+use crate::expr::program::{Program, SharedProgram};
+use crate::expr::vm::{ExprVM, SubqueryExecutor};
+use crate::parser::expr_key::ExprKey;
+use crate::parser::text::qualified;
+use crate::storage::traits::result::ExecutorResult;
 use arguments::{count_argument, window_count, ArgPrograms, CallArgs, ConstArg, ValueInput};
 use frame::{Frame, PartitionFrames};
 use order::ColumnarOrderByValues;

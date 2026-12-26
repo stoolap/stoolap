@@ -16,12 +16,12 @@ use crate::common::deadline::DeadlineSite;
 use crate::common::{KeyMap, StringMap};
 use crate::core::{Result, RowVec, Value};
 use crate::executor::context::ExecutionContext;
-use crate::executor::expr_key::ExprKey;
-use crate::executor::expression::{ExprVM, SubqueryExecutor};
-use crate::executor::result::ExecutorResult;
 use crate::executor::utils::build_column_index_map;
 use crate::executor::window::{HeldWindow, WindowOutput};
+use crate::expr::vm::{ExprVM, SubqueryExecutor};
 use crate::parser::ast::*;
+use crate::parser::expr_key::ExprKey;
+use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::QueryResult;
 
 use super::calls::SqlAggregateFunction;
