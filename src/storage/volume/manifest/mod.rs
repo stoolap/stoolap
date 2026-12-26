@@ -675,7 +675,7 @@ impl Drop for SealRead<'_> {
     #[inline]
     fn drop(&mut self) {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::seal_fence_left();
+        crate::storage::failpoints::volume::seal_fence_left();
     }
 }
 
@@ -1168,7 +1168,7 @@ impl SegmentManager {
             let segments = self.segments.read();
             let segs = Arc::clone(&*segments);
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::cold_map_captured();
+            crate::storage::failpoints::volume::cold_map_captured();
             (
                 segs,
                 self.has_cold.load(std::sync::atomic::Ordering::Relaxed),
@@ -1177,7 +1177,7 @@ impl SegmentManager {
         let tombstones = Arc::clone(&*self.tombstones.read());
         drop(manifest);
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::statement_captured();
+        crate::storage::failpoints::volume::statement_captured();
         StatementSnapshot {
             seg_ids_newest_first,
             segs,
@@ -1420,7 +1420,7 @@ impl SegmentManager {
             return true;
         };
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::row_id_order_scanned();
+        crate::storage::failpoints::volume::row_id_order_scanned();
         let verdict = volume.meta.row_ids.ascends();
         self.key_order_verdicts
             .lock()
@@ -1525,7 +1525,7 @@ impl SegmentManager {
     pub fn acquire_seal_read(&self) -> SealRead<'_> {
         let guard = self.seal_fence.read();
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::seal_fence_entered();
+        crate::storage::failpoints::volume::seal_fence_entered();
         SealRead { _guard: guard }
     }
 
@@ -1623,10 +1623,10 @@ impl SegmentManager {
         // that takes their rows away is published
         let tombstones = Arc::clone(&*self.tombstones.read());
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::between_count_captures_reached();
+        crate::storage::failpoints::volume::between_count_captures_reached();
         let segments = Arc::clone(&*self.segments.read());
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::count_captured();
+        crate::storage::failpoints::volume::count_captured();
         if segments.is_empty() {
             return Ok(0);
         }

@@ -781,7 +781,7 @@ impl HotIds {
             let run = &self.ids[self.at..self.ids.len().min(self.at + wanted)];
             deadline.charge(DeadlineSite::StorageRead, run.len())?;
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::hot_index_rows_add(run.len());
+            crate::storage::failpoints::mvcc::hot_index_rows_add(run.len());
             let (least, most) = run.iter().fold((i64::MAX, i64::MIN), |(least, most), &id| {
                 (least.min(id), most.max(id))
             });
@@ -964,7 +964,9 @@ impl VersionStore {
                     }
                     let data = Row::from_arc(CompactArc::clone(&arena_guard.data()[probe_idx]));
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::note_read("vs.get_visible_version.arena_probe");
+                    crate::storage::failpoints::volume::note_read(
+                        "vs.get_visible_version.arena_probe",
+                    );
                     return Some(RowVersion {
                         txn_id: meta.txn_id,
                         deleted_at_txn_id: 0,
@@ -981,7 +983,7 @@ impl VersionStore {
 
         // Phase 2: CowBTree fallback (correct lock ordering: versions first, then arena)
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.get_visible_version.chain");
+        crate::storage::failpoints::volume::note_read("vs.get_visible_version.chain");
         let versions = self.versions.read();
         let chain = versions.get(row_id)?;
 
@@ -1119,7 +1121,7 @@ impl VersionStore {
     /// with visibility checking and version chain traversal as needed.
     pub fn get_visible_versions_batch(&self, row_ids: &[i64], reader: Reader<'_>) -> RowVec {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.get_visible_versions_batch");
+        crate::storage::failpoints::volume::note_read("vs.get_visible_versions_batch");
         if self.closed.load(Ordering::Acquire) || row_ids.is_empty() {
             return RowVec::new();
         }
@@ -1156,7 +1158,7 @@ impl VersionStore {
                             || !checker.is_visible(meta.deleted_at_txn_id, txn_id)
                         {
                             #[cfg(feature = "test-failpoints")]
-                            crate::test_failpoints::note_read(
+                            crate::storage::failpoints::volume::note_read(
                                 "vs.get_visible_versions_batch.arena_probe",
                             );
                             let row = Row::from_arc(CompactArc::clone(&arena_data[probe_idx]));
@@ -1250,7 +1252,7 @@ impl VersionStore {
         callback: impl FnMut(i64, Row) -> bool,
     ) -> crate::core::Result<()> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.for_each_visible");
+        crate::storage::failpoints::volume::note_read("vs.for_each_visible");
         let meter = (deadline, unpaid);
         match deadline.is_none() {
             true => self.each_visible::<false>(row_ids, reader, meter, callback),
@@ -1339,9 +1341,9 @@ impl VersionStore {
     ) -> crate::core::Result<()> {
         #[cfg(feature = "test-failpoints")]
         if TIMED {
-            crate::test_failpoints::note_read("vs.read_delete_batch.timed");
+            crate::storage::failpoints::volume::note_read("vs.read_delete_batch.timed");
         } else {
-            crate::test_failpoints::note_read("vs.read_delete_batch");
+            crate::storage::failpoints::volume::note_read("vs.read_delete_batch");
         }
         if self.closed.load(Ordering::Acquire) || candidates.is_empty() {
             candidates.clear();
@@ -1546,7 +1548,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.get_visible_versions_for_update");
+        crate::storage::failpoints::volume::note_read("vs.get_visible_versions_for_update");
         match deadline.is_none() {
             true => self.versions_for_update::<false>(row_ids, txn_id, deadline),
             false => self.versions_for_update_timed(row_ids, txn_id, deadline),
@@ -1927,7 +1929,7 @@ impl VersionStore {
         // Read before the checks: a commit that ends between the two moves it
         let epoch = self.publish_epoch_if_quiet()?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::arena_epoch_read();
+        crate::storage::failpoints::mvcc::arena_epoch_read();
         if !self.uncommitted_writes.read().is_empty()
             || checker.needs_snapshot_isolation(reader.txn_id)
             || reader
@@ -1937,7 +1939,7 @@ impl VersionStore {
             return None;
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::arena_window_opened();
+        crate::storage::failpoints::mvcc::arena_window_opened();
         Some(epoch)
     }
 
@@ -1958,7 +1960,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<RowVec> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.get_all_visible_rows_cached");
+        crate::storage::failpoints::volume::note_read("vs.get_all_visible_rows_cached");
         match deadline.is_none() {
             true => self.all_visible_rows::<false>(reader, deadline),
             false => self.all_visible_rows::<true>(reader, deadline),
@@ -2022,7 +2024,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.get_all_visible_rows_for_update");
+        crate::storage::failpoints::volume::note_read("vs.get_all_visible_rows_for_update");
         match deadline.is_none() {
             true => self.rows_for_update::<false>(txn_id, deadline),
             false => self.rows_for_update_timed(txn_id, deadline),
@@ -2123,7 +2125,9 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<Vec<(i64, Row, RowVersion)>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.get_all_visible_rows_for_update_filtered");
+        crate::storage::failpoints::volume::note_read(
+            "vs.get_all_visible_rows_for_update_filtered",
+        );
         let keep = (filter, hidden, forgives);
         match deadline.is_none() {
             true => self.filtered_for_update::<false>(txn_id, keep, deadline),
@@ -2268,7 +2272,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<RowVec> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.get_visible_rows_with_limit");
+        crate::storage::failpoints::volume::note_read("vs.get_visible_rows_with_limit");
         match deadline.is_none() {
             true => self.rows_with_limit::<false>(reader, (limit, offset), deadline),
             false => self.rows_with_limit_timed(reader, (limit, offset), deadline),
@@ -2466,7 +2470,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<Option<RowVec>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.collect_rows_pk_ordered");
+        crate::storage::failpoints::volume::note_read("vs.collect_rows_pk_ordered");
         if self.closed.load(Ordering::Acquire) || limit == 0 {
             return Ok(Some(RowVec::new()));
         }
@@ -2570,7 +2574,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<RowVec> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.collect_rows_keyset");
+        crate::storage::failpoints::volume::note_read("vs.collect_rows_keyset");
         if self.closed.load(Ordering::Acquire) || limit == 0 {
             return Ok(RowVec::new());
         }
@@ -2679,7 +2683,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<RowVec> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.get_all_visible_rows_filtered");
+        crate::storage::failpoints::volume::note_read("vs.get_all_visible_rows_filtered");
         if self.closed.load(Ordering::Acquire) {
             return Ok(RowVec::new());
         }
@@ -2766,7 +2770,7 @@ impl VersionStore {
         F: FnMut(i64, Row) -> bool,
     {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.for_each_visible_filtered");
+        crate::storage::failpoints::volume::note_read("vs.for_each_visible_filtered");
         match deadline.is_none() {
             true => self.filtered_each::<false>(reader, filter, hidden, deadline, callback),
             false => self.filtered_each_timed(reader, filter, hidden, deadline, callback),
@@ -2856,7 +2860,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<RowVec> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.get_visible_rows_filtered_with_limit");
+        crate::storage::failpoints::volume::note_read("vs.get_visible_rows_filtered_with_limit");
         let bounds = (limit, offset);
         match deadline.is_none() {
             true => self.filtered_with_limit::<false>(reader, filter, bounds, deadline),

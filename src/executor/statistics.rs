@@ -185,7 +185,7 @@ impl Executor {
         // Extract rows without IDs for statistics computation (these APIs expect Row, not (i64, Row))
         let rows_vec: Vec<Row> = all_rows.drain_rows().collect();
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::analyze_rows_collected();
+        crate::executor::failpoints::analyze_rows_collected();
 
         // Build zone maps from all rows; a commit published across the read
         // leaves them describing no one state

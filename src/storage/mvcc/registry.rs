@@ -263,7 +263,7 @@ impl TxnStatusTable {
             .filter(|segment| segment.run.load(Ordering::Acquire) == run)
             .is_some_and(|segment| {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::status_run_checked();
+                crate::storage::failpoints::mvcc::status_run_checked();
                 segment.slots[txn_id as usize & (STATUS_SEGMENT_LEN - 1)]
                     .compare_exchange(slot_open(txn_id), to, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
@@ -629,7 +629,7 @@ impl Drop for StatementView {
         }
         fence(Ordering::Acquire);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::last_view_lease_released();
+        crate::storage::failpoints::mvcc::last_view_lease_released();
         let registry = &self.state.registry;
         registry.remove_view(&mut registry.transactions.lock(), self.state.id);
     }
@@ -711,7 +711,7 @@ pub struct TransactionRegistry {
 /// The commit log's slots: a test may ask for fewer
 fn log_capacity() -> usize {
     #[cfg(feature = "test-failpoints")]
-    if let Some(slots) = crate::test_failpoints::commit_log_capacity() {
+    if let Some(slots) = crate::storage::failpoints::persistence::commit_log_capacity() {
         return slots;
     }
     COMMIT_LOG_CAPACITY
@@ -1079,7 +1079,7 @@ impl TransactionRegistry {
         self.commits_in_flight.fetch_add(1, Ordering::AcqRel);
         let commit_seq = self.next_sequence.fetch_add(1, Ordering::AcqRel) + 1;
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::commit_seq_taken();
+        crate::storage::failpoints::mvcc::commit_seq_taken();
 
         if let Some(entry) = txns.get_mut(txn_id) {
             entry.set_committing(commit_seq);
@@ -1233,7 +1233,7 @@ impl TransactionRegistry {
         list.places.push((store, None));
         list.open += 1;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::publication_place_taken();
+        crate::storage::failpoints::mvcc::publication_place_taken();
         Some(list.places.len() - 1)
     }
 
@@ -1244,7 +1244,7 @@ impl TransactionRegistry {
     fn settle_parked(&self, txn_id: i64, parked: ParkedList, rolled_back: bool) {
         #[cfg(feature = "test-failpoints")]
         if rolled_back {
-            crate::test_failpoints::parked_undo();
+            crate::storage::failpoints::mvcc::parked_undo();
         }
         for (_, publication) in parked.places.into_iter().rev() {
             let Some(publication) = publication else {
@@ -1277,7 +1277,7 @@ impl TransactionRegistry {
     pub fn forget_transaction(&self, txn_id: i64) {
         if !self.status.leave_open(txn_id, SLOT_ABORTED) {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::forgotten_transaction_kept();
+            crate::storage::failpoints::mvcc::forgotten_transaction_kept();
             self.abort_transaction(txn_id);
             return;
         }
@@ -1421,7 +1421,7 @@ impl TransactionRegistry {
             Some(slot) => return slot > 0,
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("registry.check_committed.locked");
+        crate::storage::failpoints::volume::note_read("registry.check_committed.locked");
 
         // If in map = Active, Committing, or Aborted = not committed
         if self.transactions.lock().contains_key(txn_id) {
@@ -3014,7 +3014,7 @@ mod tests {
         let (a, _) = registry.begin_transaction();
         let held = std::rc::Rc::new(std::cell::Cell::new(None));
         let (hook_registry, hook_held) = (Arc::clone(&registry), std::rc::Rc::clone(&held));
-        crate::test_failpoints::after_commit_seq_taken(move || {
+        crate::storage::failpoints::mvcc::after_commit_seq_taken(move || {
             hook_held.set(Some(hook_registry.transactions.try_lock().is_none()));
         });
         registry.start_commit(a);

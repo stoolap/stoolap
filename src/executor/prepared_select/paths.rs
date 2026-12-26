@@ -47,7 +47,7 @@ impl KeyReadPath {
     #[inline]
     pub(crate) fn taken(self) {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::key_read_path_taken(self as usize);
+        crate::executor::failpoints::key_read_path_taken(self as usize);
         super::path_trace::note("key_read", self.name());
     }
 

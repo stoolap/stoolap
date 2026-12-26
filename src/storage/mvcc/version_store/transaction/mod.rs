@@ -702,7 +702,7 @@ impl TransactionVersionStore {
             .and_then(|tracking| tracking.unique_indexes.as_ref())
             .map_or(ALL_KEYS, |(read, _)| *read);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::statement_indexes_read();
+        crate::storage::failpoints::mvcc::statement_indexes_read();
         let moved = is_closed(layout) || self.parent_store.layout() != layout;
         if moved || self.layout_bound().is_some_and(|bound| bound != layout) {
             return Err(Error::SchemaChanged {
@@ -873,7 +873,7 @@ impl TransactionVersionStore {
                 let ended = self.parent_store.removals_ended();
                 let entries = index.find(values)?;
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::unique_index_found();
+                crate::storage::failpoints::mvcc::unique_index_found();
                 for entry in entries {
                     if entry.row_id != except && holds(entry.row_id) {
                         return Ok(Some(entry.row_id));
@@ -1800,7 +1800,7 @@ impl TransactionVersionStore {
         // is judged before another can
         let published = self.parent_store.hold_key_publication(row_id);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::key_publication_held();
+        crate::storage::failpoints::mvcc::key_publication_held();
         let holds = |row: &Row| {
             key.is_none_or(|(index, values)| row_holds(row, index.column_ids(), values))
         };

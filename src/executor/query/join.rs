@@ -248,7 +248,7 @@ impl<'r, 'p> JoinedRows<'r, 'p> {
     fn fill_passed(&mut self, part: &mut RowVec) -> Result<bool> {
         let more = self.stream.fill(part, join_part_rows(), self.ctx)?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::join_part_held(part.len());
+        crate::executor::failpoints::join_part_held(part.len());
         if let Some(run) = self.counted.take() {
             run.ask_rows((!more).then_some(part.len()));
         }
@@ -465,7 +465,7 @@ impl Executor {
             window = Some((next, consistent_ctx.is_some()));
             groups = Some((head, std::mem::take(&mut rows), token));
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::join_next_chunk();
+            crate::executor::failpoints::join_next_chunk();
         }
     }
 
@@ -822,7 +822,7 @@ impl Executor {
                 false,
             ));
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::join_side_ran();
+            crate::executor::failpoints::join_side_ran();
             let Some((left_result, left_cols, left_bounded, left_token)) =
                 self.left_chunk(&join_source.left, ctx, left_read, &window, consistent)?
             else {
@@ -855,7 +855,7 @@ impl Executor {
                 false => self.build_in_filter_expression(&right_key_col, &join_key_values),
             };
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::join_side_ran();
+            crate::executor::failpoints::join_side_ran();
             let right_read = SideRead {
                 read_ahead: CacheReadAhead::Whole,
                 ..right_read
@@ -1036,7 +1036,7 @@ impl Executor {
                 let mut ctx_join = ctx.with_statement_snapshot(snapshot.clone());
                 if small_outer {
                     #[cfg(any(test, feature = "test-failpoints"))]
-                    crate::test_failpoints::join_side_ran();
+                    crate::executor::failpoints::join_side_ran();
                     let (result, columns, _, _) =
                         self.read_join_side(outer_expr, &ctx_join, outer_read, None, None, 0)?;
                     // A small outer's keys narrow the inner side to the rows
@@ -1107,7 +1107,7 @@ impl Executor {
                             if let Some(members) = combine_predicates_with_and(members) {
                                 inner_keys = Some(members);
                                 #[cfg(any(test, feature = "test-failpoints"))]
-                                crate::test_failpoints::small_outer_joined();
+                                crate::executor::failpoints::small_outer_joined();
                             }
                             PreparedRows::Shared(rows)
                         }
@@ -1126,7 +1126,7 @@ impl Executor {
                 // nothing read twice
                 #[cfg(feature = "test-failpoints")]
                 if statement_run.is_some() {
-                    crate::test_failpoints::join_side_opening();
+                    crate::executor::failpoints::join_side_opening();
                 }
                 let Some(inner_table) = self.index_join_inner(
                     &snapshot,
@@ -1164,7 +1164,7 @@ impl Executor {
                     ..outer_read
                 };
                 #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::join_side_ran();
+                crate::executor::failpoints::join_side_ran();
                 let (outer_result, outer_cols, outer_bounded, outer_token) = self.read_join_side(
                     outer_expr,
                     &ctx_join,
@@ -1203,7 +1203,7 @@ impl Executor {
                     let taken = inner_taken.is_some();
                     #[cfg(feature = "test-failpoints")]
                     if taken {
-                        crate::test_failpoints::inner_fetch_filtered();
+                        crate::executor::failpoints::inner_fetch_filtered();
                     }
 
                     // Build inner columns list (qualified)
@@ -1243,7 +1243,7 @@ impl Executor {
                         .iter()
                         .position(|c| eq_names(bare_name(c), &inner_col));
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::join_inner_opened();
+                    crate::executor::failpoints::join_inner_opened();
                     // The program is held with the plan, by the key equality
                     // it leaves out and the columns it reads
                     let compile_residual = || -> Result<BuiltPrograms> {
@@ -1557,7 +1557,7 @@ impl Executor {
                             let next = estimate.clamp(32, fetched.saturating_mul(3));
                             outer_limit = Some(next);
                             #[cfg(feature = "test-failpoints")]
-                            crate::test_failpoints::join_next_chunk();
+                            crate::executor::failpoints::join_next_chunk();
                             if consistent {
                                 let (more, _, bounded, token) = self.read_join_side(
                                     outer_expr,
@@ -1966,7 +1966,7 @@ impl Executor {
                         self.join_side_shares(plan.as_deref(), sides, filters, ctx.params());
                     let build_left = self.limit_hash_builds_left(sides, shares);
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::limit_hash_built(build_left);
+                    crate::executor::failpoints::limit_hash_built(build_left);
                     // The probe is read ahead only where it streams through
                     // a hash key: else the join may stop at its first row
                     let small_probe = limit > 0
@@ -2022,12 +2022,12 @@ impl Executor {
                 let limit = limit as u64;
                 // Execute both sides
                 #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::join_side_ran();
+                crate::executor::failpoints::join_side_ran();
                 let (left_result, left_cols, left_bounded, _) =
                     self.read_join_side(&join_source.left, ctx, left_read, None, left_limit, 0)?;
 
                 #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::join_side_ran();
+                crate::executor::failpoints::join_side_ran();
                 let (right_result, right_cols, right_bounded, _) =
                     self.read_join_side(&join_source.right, ctx, right_read, None, right_limit, 0)?;
 
@@ -2058,7 +2058,7 @@ impl Executor {
                         (build, right_cols, left_result, left_cols, false)
                     };
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::limit_hash_build_read(build_rows.len());
+                crate::executor::failpoints::limit_hash_build_read(build_rows.len());
 
                 // Map key indices based on which side is build
                 let (build_key_indices, probe_key_indices) = if build_is_left {
@@ -2229,7 +2229,7 @@ impl Executor {
                 };
 
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::limit_hash_keyed(match limit_plan.as_deref() {
+                crate::executor::failpoints::limit_hash_keyed(match limit_plan.as_deref() {
                     Some((analysis, Some(_))) => analysis.left_key_indices.len(),
                     _ => build_key_indices.len(),
                 });
@@ -2254,7 +2254,7 @@ impl Executor {
                 };
 
                 #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::streaming_join_streamed();
+                crate::executor::failpoints::streaming_join_streamed();
                 let join_result = join_executor.execute_streaming(streaming_request)?;
                 let merging = blocks.as_deref().filter(|_| side_merged && !apart);
                 let (all_cols, joined_rows) =
@@ -2292,7 +2292,7 @@ impl Executor {
                 let run_side =
                     |expr: &Expression, read: SideRead<'_>, keys: Option<&Expression>| {
                         #[cfg(any(test, feature = "test-failpoints"))]
-                        crate::test_failpoints::join_side_ran();
+                        crate::executor::failpoints::join_side_ran();
                         let read = SideRead {
                             read_ahead: CacheReadAhead::Whole,
                             ..read

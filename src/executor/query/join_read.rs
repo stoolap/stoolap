@@ -768,7 +768,7 @@ impl Executor {
             return Ok(None);
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::tuple_members_read(ids.len());
+        crate::executor::failpoints::tuple_members_read(ids.len());
         let ids: Vec<Value> = ids.into_iter().map(Value::Integer).collect();
         let column = side_column(inner_alias, &schema.columns[pk].name);
         Ok(Self::in_list_expression(column, &ids))

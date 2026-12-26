@@ -72,7 +72,7 @@ fn rename_snapshot(
     final_path: &std::path::Path,
 ) -> std::io::Result<()> {
     #[cfg(any(test, feature = "test-failpoints"))]
-    if crate::test_failpoints::snapshot_rename_fails() {
+    if crate::storage::failpoints::volume::snapshot_rename_fails() {
         return Err(std::io::Error::other("failpoint: snapshot rename"));
     }
     std::fs::rename(temp_path, final_path)
@@ -628,7 +628,8 @@ impl MVCCEngine {
         // Use fs::copy for streaming kernel-level copy (no userspace memory spike)
         let copied = std::fs::copy(vol_path, &tmp_path);
         #[cfg(feature = "test-failpoints")]
-        let copied = match crate::test_failpoints::SNAPSHOT_VOLUME_COPY_FAIL.load(Ordering::Acquire)
+        let copied = match crate::storage::failpoints::mvcc::SNAPSHOT_VOLUME_COPY_FAIL
+            .load(Ordering::Acquire)
         {
             true => Err(std::io::Error::other("injected copy failure")),
             false => copied,
@@ -771,7 +772,7 @@ impl MVCCEngine {
 
         let snapshot_commit_seq = self.registry.current_commit_sequence();
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::snapshot_cutoff_taken();
+        crate::storage::failpoints::mvcc::snapshot_cutoff_taken();
 
         let schemas = self.schemas.read();
         let stores = self.version_stores.read();
@@ -783,7 +784,7 @@ impl MVCCEngine {
             .map(|(name, store)| (name.clone(), store.get_auto_increment_counter()))
             .collect();
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::snapshot_counters_read();
+        crate::storage::failpoints::mvcc::snapshot_counters_read();
 
         // Generate consistent timestamp for all snapshots in this batch
         let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f").to_string();
@@ -838,7 +839,7 @@ impl MVCCEngine {
                 writer.set_auto_increment(counter);
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::snapshot_schema_written();
+            crate::storage::failpoints::mvcc::snapshot_schema_written();
 
             let mut write_error = false;
 
@@ -1684,7 +1685,7 @@ impl MVCCEngine {
                     None => Ok(()),
                 });
             #[cfg(feature = "test-failpoints")]
-            let load_result = match crate::test_failpoints::restore_load_fails() {
+            let load_result = match crate::storage::failpoints::volume::restore_load_fails() {
                 true => Err(Error::internal("injected restore load failure")),
                 false => load_result,
             };

@@ -118,8 +118,8 @@ impl Executor {
                 programs.iter().map(|program| run.bind(program)).collect();
             for (row_id, row) in source_rows.into_iter().enumerate() {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::prepared_dml_site_ran(
-                    crate::test_failpoints::PreparedDmlSite::Returning,
+                crate::executor::failpoints::prepared_dml_site_ran(
+                    crate::executor::failpoints::PreparedDmlSite::Returning,
                 );
                 let exec_ctx = run.context(&row);
                 let mut row_values = Vec::with_capacity(programs.len());

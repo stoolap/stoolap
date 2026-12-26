@@ -97,7 +97,7 @@ impl Executor {
         compiled: Option<&NestedPlan>,
     ) -> Result<ExecutionContext> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::row_counts_read();
+        crate::executor::failpoints::row_counts_read();
         let clauses = [
             (stmt.limit.as_deref(), "LIMIT"),
             (stmt.offset.as_deref(), "OFFSET"),
@@ -283,7 +283,7 @@ impl Executor {
         // A run of INNER joins runs in the order its plan decided
         if let Some(ordered) = self.ordered_plan(stmt, ctx, compiled) {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::join_order_ran();
+            crate::executor::failpoints::join_order_ran();
             return self.select_for_consumer(
                 &ordered.order.stmt,
                 ctx,
@@ -797,8 +797,8 @@ impl Executor {
 
                 // Create evaluator for ORDER BY expressions
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::general_path_reached(
-                    crate::test_failpoints::GeneralPath::OrderByEvaluator,
+                crate::executor::failpoints::general_path_reached(
+                    crate::executor::failpoints::GeneralPath::OrderByEvaluator,
                 );
                 // What a sort expression reads from the row: an aggregate the
                 // column computing it, a name the input column at the

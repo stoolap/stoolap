@@ -88,7 +88,7 @@ impl Executor {
         // The run releases the slot: what it calls may plan the statement again
         if let Some(p) = held {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::compiled_epoch_checked();
+            crate::executor::failpoints::compiled_epoch_checked();
             return Some(run(&p));
         }
         let planned = self
@@ -200,7 +200,7 @@ impl Executor {
         };
         let (schema, token) = store.schema_and_token();
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::compile_schema_read();
+        crate::executor::failpoints::compile_schema_read();
         let scope = ts.alias.as_ref().map_or(table, |alias| &alias.value_lower);
         let param_count = ctx.params().len();
         // A statement whose values are not all given, as EXPLAIN shows one,
@@ -409,7 +409,7 @@ impl Executor {
                 return Some(Err(e));
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::pk_lookup_resolved();
+            crate::executor::failpoints::pk_lookup_resolved();
             // A constant term that is false keeps every row out unread
             if planned.has_constant_where() {
                 let held;
@@ -520,7 +520,7 @@ impl Executor {
         )?;
         #[cfg(feature = "test-failpoints")]
         if rows.is_some() {
-            crate::test_failpoints::note_read("exec.unique_get");
+            crate::storage::failpoints::volume::note_read("exec.unique_get");
         }
         Ok(rows)
     }
@@ -569,7 +569,7 @@ impl Executor {
         };
         #[cfg(feature = "test-failpoints")]
         if rows.is_some() {
-            crate::test_failpoints::note_read("exec.index_get");
+            crate::storage::failpoints::volume::note_read("exec.index_get");
         }
         Ok(rows.map(KeyRows::Many))
     }
@@ -750,7 +750,7 @@ impl Executor {
         };
         check_compiled_token(&*table, token)?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("exec.pk_lookup_in_transaction");
+        crate::storage::failpoints::volume::note_read("exec.pk_lookup_in_transaction");
         let all = ConstBoolExpr::true_expr();
         let deadline = ctx.map_or(Deadline::NONE, ExecutionContext::deadline_of_call);
         let rows = table.fetch_rows_by_ids(&[pk_value], &all, deadline)?;

@@ -414,7 +414,7 @@ impl MVCCEngine {
         };
         #[cfg(feature = "test-failpoints")]
         if began {
-            crate::test_failpoints::close_began();
+            crate::storage::failpoints::mvcc::close_began();
         }
         let _held = hold();
         match began {

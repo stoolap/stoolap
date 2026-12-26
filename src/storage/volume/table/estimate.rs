@@ -35,7 +35,7 @@ pub(crate) fn sealed_view(volumes: Arc<SegmentManager>) -> Option<SealedView> {
     let generation = volumes.try_settled_seal_generation()?;
     let cold = volumes.cold_snapshot();
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::estimate_cold_view_taken();
+    crate::storage::failpoints::volume::estimate_cold_view_taken();
     // Tombstones and dead copies as the snapshot captured them with its volumes
     let mut hidden = cold.ts.len() as u64;
     for (_, cs) in cold.volumes() {

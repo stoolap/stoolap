@@ -83,7 +83,7 @@ impl HeldReads {
         HELD_READS.with(|held| held.set(Some([0; 10])));
         Self {
             #[cfg(feature = "test-failpoints")]
-            decisions: crate::test_failpoints::side_decisions(),
+            decisions: crate::storage::failpoints::volume::side_decisions(),
         }
     }
 
@@ -93,7 +93,7 @@ impl HeldReads {
         let mut counts = HELD_READS.with(|held| held.take()).unwrap_or_default();
         counts[ROWS_AT] = rows;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::index_reads_counted(counts);
+        crate::storage::failpoints::volume::index_reads_counted(counts);
         for (counter, by) in READS.counters().into_iter().zip(counts) {
             if by > 0 {
                 counter.fetch_add(by, Ordering::Relaxed);
@@ -107,7 +107,7 @@ impl Drop for HeldReads {
     fn drop(&mut self) {
         HELD_READS.with(|held| held.set(None));
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::set_side_decisions(self.decisions);
+        crate::storage::failpoints::volume::set_side_decisions(self.decisions);
     }
 }
 
@@ -141,7 +141,7 @@ impl ReadCounters {
             {
                 let mut counts = [0; 10];
                 counts[at] = by;
-                crate::test_failpoints::index_reads_counted(counts);
+                crate::storage::failpoints::volume::index_reads_counted(counts);
             }
         }
     }
@@ -228,7 +228,7 @@ impl SidePlan {
     /// (`is_refused`), the volume goes through the scan.
     pub fn walk(&self, window: usize) -> std::io::Result<SideWalk> {
         #[cfg(feature = "test-failpoints")]
-        if crate::test_failpoints::side_walk_refused() {
+        if crate::storage::failpoints::volume::side_walk_refused() {
             return Err(refused("a side walk's reader, by the test"));
         }
         let mut reader = self.file.reader(self.identity, window)?;

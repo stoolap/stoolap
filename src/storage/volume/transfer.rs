@@ -653,7 +653,7 @@ fn gather(
             Source::Column(physical) => *physical,
             Source::Default(value) => {
                 #[cfg(feature = "test-failpoints")]
-                let unstored = crate::test_failpoints::default_time_unstored(row_id);
+                let unstored = crate::storage::failpoints::volume::default_time_unstored(row_id);
                 #[cfg(not(feature = "test-failpoints"))]
                 let unstored = false;
                 // A default no volume stores is judged as a cast is, by the row

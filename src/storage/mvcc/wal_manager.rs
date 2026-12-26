@@ -1401,7 +1401,7 @@ impl WALManager {
             return Ok(lsns);
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::wal_sync_starting();
+        crate::storage::failpoints::persistence::wal_sync_starting();
         let mut wal_file = self.wal_file.lock();
         let name = self.current_wal_file.lock().clone();
         if self.poisoned.load(Ordering::Acquire) {
@@ -1510,7 +1510,7 @@ impl WALManager {
 
         if do_flush {
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::record_buffered();
+            crate::storage::failpoints::persistence::record_buffered();
             // A commit needs its marker synced in Full mode, written in
             // Normal mode
             let need = if durable
@@ -1536,7 +1536,7 @@ impl WALManager {
     fn flush_and_maybe_sync(&self, lsn: u64, need: Need, sync: bool) -> Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
         if sync {
-            crate::test_failpoints::wal_sync_starting();
+            crate::storage::failpoints::persistence::wal_sync_starting();
         }
         let mut wal_file = self.wal_file.lock();
         // Read only on a failure: a commit's flush allocates nothing for it
@@ -1565,11 +1565,11 @@ impl WALManager {
     /// Writes `buffer` to the current file
     fn write_buffer(wal_file: &mut Option<File>, buffer: &[u8]) -> Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
-        if crate::test_failpoints::WAL_WRITE_FAIL.load(Ordering::Acquire) {
+        if crate::storage::failpoints::persistence::WAL_WRITE_FAIL.load(Ordering::Acquire) {
             return Err(Error::internal("failpoint: WAL write"));
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        if crate::test_failpoints::WAL_WRITE_PARTIAL.load(Ordering::Acquire) {
+        if crate::storage::failpoints::persistence::WAL_WRITE_PARTIAL.load(Ordering::Acquire) {
             if let Some(file) = wal_file.as_mut() {
                 let _ = file.write_all(&buffer[..buffer.len().saturating_sub(5)]);
             }
@@ -1649,7 +1649,7 @@ impl WALManager {
             return;
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::wal_failure_cleanup_starting();
+        crate::storage::failpoints::persistence::wal_failure_cleanup_starting();
         let full = self.sync_mode == SyncMode::Full;
         let mut held = true;
         let owed = self.retired.lock().take();
@@ -1706,14 +1706,15 @@ impl WALManager {
         }
 
         #[cfg(any(test, feature = "test-failpoints"))]
-        if crate::test_failpoints::WAL_SYNC_FAIL.load(std::sync::atomic::Ordering::Acquire)
-            || crate::test_failpoints::wal_sync_fails_at(&self.path)
+        if crate::storage::failpoints::persistence::WAL_SYNC_FAIL
+            .load(std::sync::atomic::Ordering::Acquire)
+            || crate::storage::failpoints::persistence::wal_sync_fails_at(&self.path)
         {
             return Err(Error::internal("failpoint: WAL sync"));
         }
 
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::retired_awaited();
+        crate::storage::failpoints::persistence::retired_awaited();
         self.settle_retired()?;
         if let Some(file) = wal_file.as_ref() {
             file.sync_all()
@@ -1905,7 +1906,7 @@ impl WALManager {
                     };
                     let name = entry.file_name().to_string_lossy().to_string();
                     #[cfg(any(test, feature = "test-failpoints"))]
-                    if crate::test_failpoints::wal_listing_fails_for(&name) {
+                    if crate::storage::failpoints::persistence::wal_listing_fails_for(&name) {
                         unlisted += 1;
                         continue;
                     }
@@ -2262,7 +2263,8 @@ impl WALManager {
         let checkpoint_path = self.path.join("checkpoint.meta");
 
         #[cfg(any(test, feature = "test-failpoints"))]
-        if crate::test_failpoints::CHECKPOINT_WRITE_FAIL.load(std::sync::atomic::Ordering::Acquire)
+        if crate::storage::failpoints::persistence::CHECKPOINT_WRITE_FAIL
+            .load(std::sync::atomic::Ordering::Acquire)
         {
             return Err(Error::internal("failpoint: checkpoint write"));
         }
@@ -2458,7 +2460,7 @@ impl WALManager {
             .map_err(|e| Error::internal(format!("failed to create WAL file: {}", e)))?;
 
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::wal_swap_starting();
+        crate::storage::failpoints::persistence::wal_swap_starting();
 
         {
             let mut wal_file = self.wal_file.lock();
@@ -2527,7 +2529,7 @@ impl WALManager {
         }
 
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::wal_swapped();
+        crate::storage::failpoints::persistence::wal_swapped();
 
         if let Err(e) = self.settle_retired() {
             let wal_file = self.wal_file.lock();
@@ -2562,9 +2564,9 @@ impl WALManager {
             return Ok(());
         };
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::retired_settling();
+        crate::storage::failpoints::persistence::retired_settling();
         #[cfg(any(test, feature = "test-failpoints"))]
-        let synced = if crate::test_failpoints::RETIRED_WAL_SYNC_FAIL
+        let synced = if crate::storage::failpoints::persistence::RETIRED_WAL_SYNC_FAIL
             .load(std::sync::atomic::Ordering::Acquire)
         {
             Err(Error::internal("failpoint: retired WAL sync"))
@@ -2602,7 +2604,7 @@ impl WALManager {
     /// Make a directory's entries durable, ordered before later syncs.
     fn sync_directory(dir: &Path) -> Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::wal_directory_syncing();
+        crate::storage::failpoints::persistence::wal_directory_syncing();
         #[cfg(not(windows))]
         {
             let d = File::open(dir)
@@ -2653,7 +2655,7 @@ fn unknown_outcome(error: &Error) -> Error {
 #[cfg(not(windows))]
 fn shorten_wal_file(file: &File, _path: &Path, len: u64) -> io::Result<()> {
     #[cfg(any(test, feature = "test-failpoints"))]
-    if crate::test_failpoints::WAL_CUT_FAIL.load(Ordering::Acquire) {
+    if crate::storage::failpoints::persistence::WAL_CUT_FAIL.load(Ordering::Acquire) {
         return Err(io::Error::other("failpoint: WAL cut"));
     }
     file.set_len(len)?;
@@ -2665,7 +2667,7 @@ fn shorten_wal_file(file: &File, _path: &Path, len: u64) -> io::Result<()> {
 #[cfg(windows)]
 fn shorten_wal_file(_file: &File, path: &Path, len: u64) -> io::Result<()> {
     #[cfg(any(test, feature = "test-failpoints"))]
-    if crate::test_failpoints::WAL_CUT_FAIL.load(Ordering::Acquire) {
+    if crate::storage::failpoints::persistence::WAL_CUT_FAIL.load(Ordering::Acquire) {
         return Err(io::Error::other("failpoint: WAL cut"));
     }
     let file = OpenOptions::new().write(true).open(path)?;
@@ -2788,7 +2790,8 @@ impl<'a> WalRecords<'a> {
         let magic = WAL_ENTRY_MAGIC.to_le_bytes();
         loop {
             #[cfg(any(test, feature = "test-failpoints"))]
-            if crate::test_failpoints::WAL_SCAN_READ_FAIL.load(std::sync::atomic::Ordering::Acquire)
+            if crate::storage::failpoints::persistence::WAL_SCAN_READ_FAIL
+                .load(std::sync::atomic::Ordering::Acquire)
             {
                 return Err(io::Error::other("failpoint: WAL scan read"));
             }

@@ -577,7 +577,7 @@ impl SegmentManager {
         'ids: for row_id in row_ids {
             #[cfg(feature = "test-failpoints")]
             if std::mem::replace(&mut looked_up, true) {
-                crate::test_failpoints::cold_row_fetched();
+                crate::storage::failpoints::volume::cold_row_fetched();
             }
             // A tombstone of a commit `cut` does not count hides nothing yet
             if ts.get(&row_id).is_some_and(|&seq| cut.sees(seq as i64)) {

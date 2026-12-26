@@ -1560,8 +1560,8 @@ impl Executor {
             OrderedProjection::Items(sources) => {
                 // Slow path: Use Evaluator for complex expressions
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::general_path_reached(
-                    crate::test_failpoints::GeneralPath::ProjectionEvaluator,
+                crate::executor::failpoints::general_path_reached(
+                    crate::executor::failpoints::GeneralPath::ProjectionEvaluator,
                 );
                 let bound = bound_items(
                     sources,

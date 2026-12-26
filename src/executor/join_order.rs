@@ -145,7 +145,7 @@ impl Executor {
         let run = join_run(stmt)?;
         let decide = || {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::join_order_decided();
+            crate::executor::failpoints::join_order_decided();
             let order = self.reorder_joins(stmt, CteNames::Context(ctx))?;
             let plan = NestedPlan::default();
             *plan.join_order().write() = HeldOrder::Fixed;
@@ -192,7 +192,7 @@ impl Executor {
     /// The memo key of the order of the run of joins `run`
     fn join_order_key(&self, run: &JoinTableSource) -> Option<OrderKey> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::join_order_key_collected();
+        crate::executor::failpoints::join_order_key_collected();
         let buckets = run_tables(run)
             .map(|source| {
                 let rows = self.engine.row_count_hint(&source.name.value_lower)?;

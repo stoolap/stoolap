@@ -157,7 +157,7 @@ impl PublishHold {
                 guard.store.publishing.fetch_sub(1, Ordering::SeqCst);
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::commit_waiting_for_index();
+            crate::storage::failpoints::mvcc::commit_waiting_for_index();
             // Single-threaded: no build runs beside a commit
             #[cfg(not(target_arch = "wasm32"))]
             while self.building() {
@@ -369,7 +369,7 @@ impl VersionStore {
             .is_err()
         {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::index_build_waiting();
+            crate::storage::failpoints::mvcc::index_build_waiting();
             if cfg!(target_arch = "wasm32")
                 || crate::common::time_compat::Instant::now() >= deadline
             {

@@ -80,7 +80,7 @@ impl AggregatePath {
     #[inline]
     pub(crate) fn taken(self) {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::aggregate_path_taken(self as usize);
+        crate::executor::failpoints::aggregate_path_taken(self as usize);
         crate::common::path_trace::note("aggregate", self.name());
     }
 

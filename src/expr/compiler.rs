@@ -450,7 +450,7 @@ impl<'a> ExprCompiler<'a> {
     /// Compile an expression into a Program
     pub fn compile(&self, expr: &Expression) -> Result<Program, CompileError> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::program_compiled();
+        crate::expr::failpoints::program_compiled();
         let mut builder = ProgramBuilder::new();
         self.compile_expr(expr, &mut builder)?;
         // A subquery a folding step dropped is still one no plan runs

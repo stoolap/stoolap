@@ -111,7 +111,7 @@ impl QueryResult for FunctionRows {
         match next {
             Ok(made) => {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::tvf_rows_generated(usize::from(made));
+                crate::executor::failpoints::tvf_rows_generated(usize::from(made));
                 made
             }
             Err(error) => {
@@ -549,7 +549,7 @@ impl Executor {
     ) -> Result<crate::storage::mvcc::commit_log::ReadPoint> {
         let value = super::expression::evaluate_once(&as_of.value, Some(ctx))?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::as_of_resolving();
+        crate::executor::failpoints::as_of_resolving();
         let registry = self.engine.registry();
         // A statement entered without one, through a caller's own plan, takes its own
         let cut = ctx

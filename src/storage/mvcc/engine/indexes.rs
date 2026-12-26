@@ -432,7 +432,7 @@ impl MVCCEngine {
             };
             let path = file.path();
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::backfill_volume_loaded();
+            crate::storage::failpoints::mvcc::backfill_volume_loaded();
             let cap = (ledger.budget_bytes / 2) as usize;
             // The captured side file is held through the build: the entries
             // it already holds are copied from it
@@ -459,7 +459,7 @@ impl MVCCEngine {
                 };
             drop(volume);
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::side_backfilled();
+            crate::storage::failpoints::mvcc::side_backfilled();
             // Published under the DDL guard: the staged file followed to
             // where the volume's directory is now, a rename included; the
             // identities compared again through the segment's mapping as it
@@ -476,7 +476,7 @@ impl MVCCEngine {
             if mgr.definition_epoch() != *definition {
                 report.discarded += 1;
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::stale_publication_discarded();
+                crate::storage::failpoints::volume::stale_publication_discarded();
                 continue;
             }
             let now = mgr.cold_snapshot();

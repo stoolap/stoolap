@@ -101,9 +101,12 @@ fn tombstones_take_away_only_visible_copies() {
         "bits past a volume's last row count for nothing"
     );
     let walking = |tombstones: &KeyMap<i64, u64>| {
-        let before = crate::test_failpoints::count_ids_walked();
+        let before = crate::storage::failpoints::volume::count_ids_walked();
         let hits = tombstoned_visible(&segments, tombstones, &bounds);
-        (hits, crate::test_failpoints::count_ids_walked() - before)
+        (
+            hits,
+            crate::storage::failpoints::volume::count_ids_walked() - before,
+        )
     };
 
     let few: KeyMap<i64, u64> = [5, 7, 9_999, 4001, 5001, 50]
@@ -141,11 +144,11 @@ fn a_tombstone_map_mostly_emptied_is_walked_against_not_scanned_per_segment() {
     let mut tombstones: KeyMap<i64, u64> = (0..100_000).map(|id| (id, 1)).collect();
     tombstones.retain(|&id, _| id == 5);
     assert!(tombstones.capacity() >= 100_000);
-    let before = crate::test_failpoints::count_ids_walked();
+    let before = crate::storage::failpoints::volume::count_ids_walked();
     assert_eq!(tombstoned_visible(&segments, &tombstones, &bounds), 1);
     if cfg!(feature = "test-failpoints") {
         assert_eq!(
-            crate::test_failpoints::count_ids_walked() - before,
+            crate::storage::failpoints::volume::count_ids_walked() - before,
             2000,
             "two walks cost less than scanning the emptied map once per segment"
         );
@@ -164,11 +167,11 @@ fn a_tombstone_map_mostly_emptied_is_walked_against_not_scanned_per_segment() {
     .into_iter()
     .collect();
     let bounds = [(1, 0, 29_999), (2, 30_000, 30_999)];
-    let before = crate::test_failpoints::count_ids_walked();
+    let before = crate::storage::failpoints::volume::count_ids_walked();
     assert_eq!(tombstoned_visible(&segments, &sparse, &bounds), 1);
     if cfg!(feature = "test-failpoints") {
         assert_eq!(
-            crate::test_failpoints::count_ids_walked() - before,
+            crate::storage::failpoints::volume::count_ids_walked() - before,
             1000,
             "a second pass over the sparse map costs more than walking volume 2"
         );
@@ -190,10 +193,10 @@ fn many_small_segments_find_their_ranges_by_search() {
         .map(|s| (s, s as i64 * 100, s as i64 * 100 + 99))
         .collect();
     let tombstones: KeyMap<i64, u64> = [(5, 1)].into_iter().collect();
-    let before = crate::test_failpoints::count_bounds_probes();
+    let before = crate::storage::failpoints::volume::count_bounds_probes();
     assert_eq!(tombstoned_visible(&segments, &tombstones, &bounds), 1);
     if cfg!(feature = "test-failpoints") {
-        let probes = crate::test_failpoints::count_bounds_probes() - before;
+        let probes = crate::storage::failpoints::volume::count_bounds_probes() - before;
         assert!(
             probes <= 1024 * 12,
             "{probes} comparisons for 1024 segments"
@@ -323,7 +326,7 @@ fn test_persist_holds_its_mutex_from_capture_to_write() {
     mgr.add_tombstones(&[1], 1);
     let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (hook_mgr, hook_held) = (Arc::clone(&mgr), Arc::clone(&held));
-    crate::test_failpoints::after_manifest_captured(move || {
+    crate::storage::failpoints::volume::after_manifest_captured(move || {
         let locked = hook_mgr.persisting.try_lock().is_none();
         hook_held.store(locked, std::sync::atomic::Ordering::SeqCst);
     });
@@ -1722,7 +1725,7 @@ fn a_registration_keeps_its_file_when_a_rename_attempts_to_split_owner_acquisiti
             moved.store(true, Ordering::Relaxed);
         }
     };
-    crate::test_failpoints::after_volume_file_path({
+    crate::storage::failpoints::volume::after_volume_file_path({
         let mgr = Arc::clone(&mgr);
         let move_table = move_table.clone();
         move || {
@@ -1831,7 +1834,7 @@ fn a_statement_snapshot_reads_the_cold_flag_with_its_map() {
     let seen = Arc::clone(&blocked);
     // Between the map and the flag, a publication only attempts the
     // write lock: waiting for it under the read guard would deadlock
-    crate::test_failpoints::on_cold_map_captured(move || {
+    crate::storage::failpoints::volume::on_cold_map_captured(move || {
         let attempt = std::thread::spawn(move || writer.segments.try_write().is_none());
         seen.store(attempt.join().unwrap(), std::sync::atomic::Ordering::SeqCst);
     });

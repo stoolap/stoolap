@@ -412,7 +412,7 @@ pub(crate) fn get_cached_block_answer(
             Some((kept, kept_stamp, answer)) if origin.is(kept) => {
                 if kept_stamp == stamp {
                     #[cfg(any(test, feature = "test-failpoints"))]
-                    crate::test_failpoints::subquery_cache_hit();
+                    crate::executor::failpoints::subquery_cache_hit();
                     return Some(answer.clone());
                 }
                 c.pop(&key);

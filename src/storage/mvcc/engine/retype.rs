@@ -156,7 +156,7 @@ pub(super) fn change_column_type(shared: &Shared<'_>, change: &ColumnTypeChange<
     };
     #[cfg(feature = "test-failpoints")]
     if !cold.rewrites.is_empty() {
-        crate::test_failpoints::retype_outputs_written();
+        crate::storage::failpoints::volume::retype_outputs_written();
     }
     let checked = validate(
         &store,
@@ -343,7 +343,7 @@ pub(super) fn refuse_unstored_timestamps(
             return Ok(());
         }
         #[cfg(feature = "test-failpoints")]
-        if crate::test_failpoints::timestamp_check_read_fails() {
+        if crate::storage::failpoints::volume::timestamp_check_read_fails() {
             unread = Some(Error::internal("failpoint: volume read failed"));
             return Ok(());
         }
@@ -713,7 +713,7 @@ impl ColdCast {
         mgr.invalidate_mappings(schema)?;
         mgr.persist_manifest_only()?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::retype_manifest_written();
+        crate::storage::failpoints::volume::retype_manifest_written();
         for (source, volume, output) in retired {
             Rewrite::retire_source(source, &volume, &output);
         }
@@ -797,7 +797,7 @@ fn prepare_cold(
         };
         let rewritten = (|| -> Result<Option<(Vec<usize>, Rewrite)>> {
             #[cfg(feature = "test-failpoints")]
-            if crate::test_failpoints::retype_read_fails() {
+            if crate::storage::failpoints::volume::retype_read_fails() {
                 return Err(Error::internal("failpoint: volume read failed"));
             }
             let Some(source) = mgr.ensure_volume(seg_id)? else {

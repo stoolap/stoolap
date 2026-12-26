@@ -659,7 +659,7 @@ impl SemanticCache {
             self.global_row_count.store(0, Ordering::Relaxed);
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::semantic_cache_cleared();
+        crate::executor::failpoints::semantic_cache_cleared();
         // Reset all atomic stats counters
         self.stats.hits.store(0, Ordering::Relaxed);
         self.stats.exact_hits.store(0, Ordering::Relaxed);

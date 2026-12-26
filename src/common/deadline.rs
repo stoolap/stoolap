@@ -188,7 +188,7 @@ impl Deadline {
 fn charge_until(at: Instant, site: DeadlineSite, units: usize) -> Result<()> {
     let (left, owner) = BEAT.with(Cell::get);
     #[cfg(feature = "test-failpoints")]
-    let left = match crate::test_failpoints::deadline_forced() {
+    let left = match crate::common::failpoints::deadline_forced() {
         true => 0,
         false => left,
     };
@@ -205,7 +205,7 @@ fn charge_until(at: Instant, site: DeadlineSite, units: usize) -> Result<()> {
 /// QueryCancelled once `at` is past, read at `site` or at a statement's step
 fn passed(at: Instant, site: Option<DeadlineSite>) -> Result<()> {
     #[cfg(feature = "test-failpoints")]
-    if crate::test_failpoints::deadline_passed_at(site) {
+    if crate::common::failpoints::deadline_passed_at(site) {
         return Err(crate::core::Error::QueryCancelled);
     }
     #[cfg(not(feature = "test-failpoints"))]

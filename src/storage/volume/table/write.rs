@@ -193,7 +193,7 @@ impl SegmentedTable {
             let unkeyed = unique_at.is_some() && Self::no_unique_key(hot, row)?;
             #[cfg(feature = "test-failpoints")]
             if unkeyed {
-                crate::test_failpoints::insert_row_classified();
+                crate::storage::failpoints::volume::insert_row_classified();
             }
             // Still so under the fence when no volume and no unique index came since
             let unchanged =
@@ -274,13 +274,13 @@ impl SegmentedTable {
             let generation = Self::settled_generation(mgr);
             let snapshot = mgr.cold_snapshot();
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::insert_cold_snapshot_taken();
+            crate::storage::failpoints::volume::insert_cold_snapshot_taken();
             let loads = super::manifest::ColdLoads::default();
             let checked = check(&snapshot, &loads, generation);
             mgr.publish_loaded(loads.take());
             let guard = mgr.acquire_seal_read();
             #[cfg(feature = "test-failpoints")]
-            let section = crate::test_failpoints::RecheckFenceSection::enter();
+            let section = crate::storage::failpoints::volume::RecheckFenceSection::enter();
             if !mgr.schema_generation_is(schema_generation) {
                 #[cfg(feature = "test-failpoints")]
                 drop(section);
@@ -421,7 +421,7 @@ impl SegmentedTable {
         for number in 0..COLD_READ_RETRIES {
             let (generation, settled) = Self::settled_state(mgr);
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::cold_round_snapshot_starting();
+            crate::storage::failpoints::volume::cold_round_snapshot_starting();
             let mut snap = mgr.statement_snapshot();
             // Taken after the snapshot: every tombstone it holds is of a
             // commit the cut counts as complete or in flight
@@ -438,12 +438,12 @@ impl SegmentedTable {
             snap.adopt(std::mem::take(&mut carried));
             round(&snap, &cut, number, settled)?;
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::cold_round_prepared();
+            crate::storage::failpoints::volume::cold_round_prepared();
             // Under the fence only memory is read; a column change comes
             // first, so a seal landing with it is never taken for the cause
             let guard = mgr.acquire_seal_read();
             #[cfg(feature = "test-failpoints")]
-            let section = crate::test_failpoints::RecheckFenceSection::enter();
+            let section = crate::storage::failpoints::volume::RecheckFenceSection::enter();
             if !mgr.schema_generation_is(self.schema_generation) {
                 #[cfg(feature = "test-failpoints")]
                 drop(section);
@@ -454,7 +454,7 @@ impl SegmentedTable {
                 #[cfg(feature = "test-failpoints")]
                 drop(section);
                 #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::cold_round_settled();
+                crate::storage::failpoints::volume::cold_round_settled();
                 return Ok(HeldRound {
                     guard: Some(guard),
                     snap: Some(snap),
@@ -636,7 +636,7 @@ impl SegmentedTable {
                 }
                 let row = reader.row(i, &mapping)?;
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::cold_update_row_walked();
+                crate::storage::failpoints::volume::cold_update_row_walked();
                 if let Some(expr) = where_expr
                     && !passes(expr, fallible, &row)?
                 {
@@ -786,7 +786,7 @@ impl SegmentedTable {
             let id = row_id(row);
             claim(id)?;
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::cold_claim_taken();
+            crate::storage::failpoints::volume::cold_claim_taken();
             if quiet.is_none() && hot.has_row_id(id)? {
                 return Err(Self::write_conflict(mgr, id));
             }
@@ -890,7 +890,7 @@ impl SegmentedTable {
             }
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::hot_published();
+        crate::storage::failpoints::volume::hot_published();
         // The hot versions shadow the cold ones from here on
         for change in &plan.cold {
             segment_mgr.add_pending_tombstone(txn_id, change.row_id);
@@ -1264,7 +1264,7 @@ impl SegmentedTable {
                     return Ok(());
                 }
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::cold_delete_row_walked();
+                crate::storage::failpoints::volume::cold_delete_row_walked();
                 if let Some(expr) = where_expr {
                     reusable_row.clear();
                     match (&needed_cols, mapping.is_identity) {

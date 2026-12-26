@@ -90,15 +90,15 @@ pub(super) fn pin_column_names(
     mgr.invalidate_mappings(&schema)
         .map_err(PinFailure::Unsettled)?;
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::pin_manifest_next();
+    crate::storage::failpoints::mvcc::pin_manifest_next();
     #[cfg(feature = "test-failpoints")]
-    if crate::test_failpoints::pin_manifest_fails() {
+    if crate::storage::failpoints::mvcc::pin_manifest_fails() {
         let failed = Error::internal("failpoint: manifest write failed");
         return Err(PinFailure::Unsettled(failed));
     }
     mgr.persist_manifest_only().map_err(PinFailure::Unsettled)?;
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::pin_manifest_written();
+    crate::storage::failpoints::mvcc::pin_manifest_written();
     for (source, volume, output) in retired {
         Rewrite::retire_source(source, &volume, &output);
     }
@@ -169,7 +169,7 @@ fn prepare(
         .map_err(PinFailure::Unsettled)?;
 
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::pin_sources_read();
+    crate::storage::failpoints::mvcc::pin_sources_read();
     // Every source read whole: what fails from here on is an output's,
     // unless the source's file no longer checks on disk
     let mut outputs: Vec<Rewrite> = Vec::with_capacity(sources.len());
@@ -198,7 +198,7 @@ fn prepare(
                 .collect();
             let segment = snapshot.segs.get(&seg_id);
             #[cfg(feature = "test-failpoints")]
-            let write_fails = crate::test_failpoints::pin_write_fails();
+            let write_fails = crate::storage::failpoints::mvcc::pin_write_fails();
             #[cfg(not(feature = "test-failpoints"))]
             let write_fails = false;
             let written = match write_fails {

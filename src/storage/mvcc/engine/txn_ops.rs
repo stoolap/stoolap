@@ -63,7 +63,7 @@ impl RecheckKeys {
         self.values.reserve(rows * (1 + columns));
         let store = txn_store.read();
         #[cfg(feature = "test-failpoints")]
-        let _held = crate::test_failpoints::RecheckStoreLock::enter();
+        let _held = crate::storage::failpoints::mvcc::RecheckStoreLock::enter();
         for (row_id, versions) in store.local_lists() {
             let Some(version) = versions.last() else {
                 continue;
@@ -209,7 +209,7 @@ fn check_statement_keys(
     // volumes are read after it
     drop(store);
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::statement_volumes_reading();
+    crate::storage::failpoints::mvcc::statement_volumes_reading();
     let snapshot = mgr.statement_snapshot();
     let mut sealed: SmallVec<[(usize, i64); 1]> = SmallVec::new();
     let mut look_up = || -> Result<()> {
@@ -461,7 +461,7 @@ impl EngineOperations {
             neighbors
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::table_unlisted();
+        crate::storage::failpoints::mvcc::table_unlisted();
         // Close and remove version store
         let dropped = self.version_stores().write().remove(&table_name_lower);
         if let Some(store) = dropped {
@@ -647,10 +647,10 @@ impl EngineOperations {
         let recorded = mgr.txn_recorded_generation(txn_id);
         if recorded.is_none_or(|checked| checked == generation) {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::commit_fence_next();
+            crate::storage::failpoints::mvcc::commit_fence_next();
             let guard = mgr.acquire_seal_read();
             #[cfg(feature = "test-failpoints")]
-            let decided = crate::test_failpoints::RecheckFenceSection::enter();
+            let decided = crate::storage::failpoints::volume::RecheckFenceSection::enter();
             if !mgr.schema_generation_is(schema_generation) {
                 #[cfg(feature = "test-failpoints")]
                 drop(decided);
@@ -703,11 +703,11 @@ impl EngineOperations {
             mgr.publish_loaded(snapshot.take_loaded());
             let read = Box::new(snapshot);
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::commit_fence_next();
+            crate::storage::failpoints::mvcc::commit_fence_next();
             // Declared after the snapshot, so every return lets the fence go first
             let guard = mgr.acquire_seal_read();
             #[cfg(feature = "test-failpoints")]
-            let decided = crate::test_failpoints::RecheckFenceSection::enter();
+            let decided = crate::storage::failpoints::volume::RecheckFenceSection::enter();
             if !mgr.schema_generation_is(schema_generation) {
                 #[cfg(feature = "test-failpoints")]
                 drop(decided);
@@ -722,7 +722,7 @@ impl EngineOperations {
             drop(decided);
             drop(guard);
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::commit_round_moved();
+            crate::storage::failpoints::mvcc::commit_round_moved();
         }
         let table = mgr.table_name();
         Err(Error::write_conflict(
@@ -748,7 +748,7 @@ impl EngineOperations {
         keys: &mut RecheckKeys,
     ) -> Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::cold_rechecked();
+        crate::storage::failpoints::mvcc::cold_rechecked();
         let schema_arc = version_store.schema();
         let schema = &*schema_arc;
         let pk_idx = schema.pk_column_index();
@@ -767,7 +767,7 @@ impl EngineOperations {
             .collect();
 
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::cold_recheck_started();
+        crate::storage::failpoints::mvcc::cold_recheck_started();
         keys.collect(txn_id, txn_store, mgr, pk_idx, &unique_indexes)?;
 
         for check in &keys.checks {
@@ -850,7 +850,7 @@ impl EngineOperations {
     /// with, which a rename since does not change
     fn record_table_to_wal(&self, txn_id: i64, table_name: &str, table: &MVCCTable) -> Result<()> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::table_wal_record_written();
+        crate::storage::failpoints::mvcc::table_wal_record_written();
         if let Some(pm) = self.persistence() {
             let pending = table.get_pending_versions();
 
@@ -971,7 +971,7 @@ impl TransactionEngineOperations for EngineOperations {
         };
         #[cfg(feature = "test-failpoints")]
         if admitted.is_some() {
-            crate::test_failpoints::txn_store_published();
+            crate::storage::failpoints::mvcc::txn_store_published();
         }
         // A handle under the admitted layout needs no admission of its own
         let admit = |table: &MVCCTable| match admitted {
@@ -1243,7 +1243,7 @@ impl TransactionEngineOperations for EngineOperations {
                 }
             }
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::rename_directory_moved();
+            crate::storage::failpoints::volume::rename_directory_moved();
             self.renamed(&old_name_lower, &new_name_lower);
             return Ok(());
         }
@@ -1283,7 +1283,7 @@ impl TransactionEngineOperations for EngineOperations {
                     })
                 };
                 #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::rename_directory_moving();
+                crate::storage::failpoints::mvcc::rename_directory_moving();
                 let moved = match self.segment_managers.read().get(&new_name_lower) {
                     Some(mgr) => mgr.rename_with(new_name_lower.as_str(), move_dir),
                     None => move_dir(),
@@ -1538,7 +1538,7 @@ impl TransactionEngineOperations for EngineOperations {
                 break;
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::table_wal_recorded();
+            crate::storage::failpoints::mvcc::table_wal_recorded();
 
             // Commit-time seal coordination:
             // 1. Always take fence for tables with segments (prevents concurrent
@@ -1586,7 +1586,7 @@ impl TransactionEngineOperations for EngineOperations {
                 },
                 None => {
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::commit_fence_next();
+                    crate::storage::failpoints::mvcc::commit_fence_next();
                     (None, None)
                 }
             };

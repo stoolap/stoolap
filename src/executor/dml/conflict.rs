@@ -104,7 +104,7 @@ fn held_index(
 ) -> Result<Option<Arc<dyn crate::storage::traits::Index>>> {
     let found = table.get_index(index);
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::violated_index_taken();
+    crate::executor::failpoints::violated_index_taken();
     // Read after the index: the generation moves before the map shows a
     // change, so an index that took the name has moved it
     if !indexes_held(table) {
@@ -442,8 +442,8 @@ impl Executor {
             };
             if let Some(joined) = joined.as_mut() {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::prepared_dml_site_ran(
-                    crate::test_failpoints::PreparedDmlSite::ConflictUpdate,
+                crate::executor::failpoints::prepared_dml_site_ran(
+                    crate::executor::failpoints::PreparedDmlSite::ConflictUpdate,
                 );
                 joined.clear();
                 joined.extend_from_slice(row.as_slice());
@@ -557,7 +557,7 @@ impl Executor {
         // A row DO UPDATE ... WHERE left alone is not an updated row
         let updated = if row_id != i64::MIN {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::updating_by_row_ids();
+            crate::executor::failpoints::updating_by_row_ids();
             table.update_holding_by_row_ids(&[row_id], &mut setter, ctx.deadline_of_call())?
         } else {
             let plan = where_expr.as_deref().and_then(|e| table.index_plan(e));

@@ -357,7 +357,7 @@ impl DdlShared {
             if let Some(guard) = self.serial.try_lock() {
                 return guard;
             }
-            crate::test_failpoints::ddl_guard_waiting();
+            crate::storage::failpoints::mvcc::ddl_guard_waiting();
         }
         self.serial.lock()
     }
@@ -996,11 +996,11 @@ impl MVCCEngine {
             }
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::drop_column_recorded();
+        crate::storage::failpoints::mvcc::drop_column_recorded();
         store.rebind_indexes_for_drop();
         store.publish_drop(without);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::drop_hot_published();
+        crate::storage::failpoints::mvcc::drop_hot_published();
         // The cold mappings follow while the table is closed, outside the
         // row, arena and schema locks
         let refreshed = self.refresh_schema_cache(table_name);
@@ -1236,7 +1236,7 @@ impl MVCCEngine {
     /// The tables this open leaves read-only, each with its reason
     pub(super) fn read_only_at_open(&self) -> Vec<(String, String)> {
         #[cfg(feature = "test-failpoints")]
-        return crate::test_failpoints::read_only_at_open();
+        return crate::storage::failpoints::mvcc::read_only_at_open();
         #[cfg(not(feature = "test-failpoints"))]
         Vec::new()
     }
@@ -1456,14 +1456,14 @@ impl MVCCEngine {
         if store.get_auto_increment_counter() <= wanted {
             store.set_auto_increment_counter(wanted);
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::auto_increment_logging();
+            crate::storage::failpoints::mvcc::auto_increment_logging();
             return self.record_alter_table_auto_increment(table_name, next);
         }
         store
             .with_inserters_closed(|| {
                 let counter = wanted.max(self.largest_row_id(table_name, &store)?);
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::auto_increment_logging();
+                crate::storage::failpoints::mvcc::auto_increment_logging();
                 self.record_auto_increment_set(table_name, counter)?;
                 store.store_auto_increment_counter(counter);
                 Ok(())
@@ -1884,7 +1884,7 @@ pub(super) fn close_and_settle(
     }
     let closure = super::version_store::ColumnClosure::close(store);
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::column_change_waiting();
+    crate::storage::failpoints::mvcc::column_change_waiting();
     let deadline = Instant::now() + SETTLE_WAIT;
     let refused = || Error::TableHasOpenTransactionRows {
         table: name.to_string(),

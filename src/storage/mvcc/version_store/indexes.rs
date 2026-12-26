@@ -122,7 +122,7 @@ impl VersionStore {
         let indexes = self.indexes.read();
         for entry in indexes.values() {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::index_visited();
+            crate::storage::failpoints::mvcc::index_visited();
             f(&entry.index, entry.identity)?;
         }
         Ok(())

@@ -138,7 +138,7 @@ impl VolumeFile {
             return Ok(volume);
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::volume_file_read();
+        crate::storage::failpoints::volume::volume_file_read();
         let volume = Arc::new(super::io::read_volume_from_handle(self)?);
         // Counted where the file is read, so the reads sharing one load count it once
         super::secondary::READS.count_held_reload();
@@ -156,7 +156,7 @@ impl VolumeFile {
     /// the open so a rename cannot land between the two
     pub(in crate::storage::volume) fn open(&self) -> std::io::Result<std::fs::File> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::volume_file_opened();
+        crate::storage::failpoints::volume::volume_file_opened();
         std::fs::File::open(&*self.path.read())
     }
 
@@ -182,7 +182,7 @@ impl VolumeFile {
             // it, never meets a descriptor kept after it gave them up
             let path = self.path.read();
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::volume_file_opened();
+            crate::storage::failpoints::volume::volume_file_opened();
             let file = Arc::new(std::fs::File::open(&*path)?);
             let mut open = OPEN_READERS.lock();
             let mut slot = self.reader.lock();
@@ -297,12 +297,12 @@ impl VolumeFile {
 impl Drop for VolumeFile {
     fn drop(&mut self) {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::volume_file_dropped();
+        crate::storage::failpoints::volume::volume_file_dropped();
         // The kept descriptor closes before the wait on the registry: a
         // move holding it would otherwise meet an open file on Windows
         if self.reader.get_mut().take().is_some() {
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::volume_file_descriptor_closed(self.id);
+            crate::storage::failpoints::volume::volume_file_descriptor_closed(self.id);
         }
         // The file goes under the registry lock, which a move holds too
         let mut registry = VOLUME_FILES.lock();

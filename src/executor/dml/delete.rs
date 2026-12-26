@@ -112,7 +112,7 @@ impl Executor {
         // Drop the lock before doing work
         drop(active_tx);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::dml_table_opened();
+        crate::executor::failpoints::dml_table_opened();
 
         // Check for RETURNING clause
         let has_returning = !stmt.returning.is_empty();
@@ -285,8 +285,8 @@ impl Executor {
             if let Some(run) = dml_run.as_ref().filter(|_| where_prepared) {
                 run.passing_rows(&*table, ctx, &mut |row_id, row| {
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::prepared_dml_site_ran(
-                        crate::test_failpoints::PreparedDmlSite::DeleteWhere,
+                    crate::executor::failpoints::prepared_dml_site_ran(
+                        crate::executor::failpoints::PreparedDmlSite::DeleteWhere,
                     );
                     collect(row_id, &row);
                 })?;
@@ -430,7 +430,7 @@ impl Executor {
             if !row_ids.is_empty() {
                 // The rows go in one call, read once from the volumes they sit in
                 #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::delete_rows_scanned();
+                crate::executor::failpoints::delete_rows_scanned();
                 // A row changed since it was found holds the whole delete back,
                 // so the WHERE never reads a row this statement deleted: it is
                 // judged outside the storage call, its version marked, and
@@ -506,7 +506,7 @@ impl Executor {
                 }
             };
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::scan_access_taken(&access);
+            crate::executor::failpoints::scan_access_taken(&access);
             table.delete(access, where_expr.as_deref(), ctx.deadline_of_call())?
         };
 

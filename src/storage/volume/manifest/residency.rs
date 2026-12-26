@@ -175,7 +175,7 @@ impl SegmentManager {
             return;
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::segment_map_cloned();
+        crate::storage::failpoints::volume::segment_map_cloned();
         let mut new_map = (**segments).clone();
         for l in loaded {
             if !replaceable(&new_map, &l) {
@@ -404,7 +404,7 @@ impl SegmentManager {
         }
         let mut segments = self.segments.write();
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::segment_map_cloned();
+        crate::storage::failpoints::volume::segment_map_cloned();
         let mut new_map = (**segments).clone();
         for (id, volume) in reloaded {
             if let Some(cs) = new_map.get_mut(&id) {
@@ -479,7 +479,7 @@ impl SegmentManager {
     /// must fail closed rather than serve partial data.
     pub fn ensure_volume(&self, seg_id: u64) -> crate::core::Result<Option<Arc<FrozenVolume>>> {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::live_volume_load();
+        crate::storage::failpoints::volume::live_volume_load();
         self.ensure_volume_inner(seg_id, None)
     }
 
@@ -503,7 +503,7 @@ impl SegmentManager {
         pinned: Option<&Arc<super::writer::VolumeFile>>,
     ) -> crate::core::Result<Arc<FrozenVolume>> {
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::volume_load_requested();
+        crate::storage::failpoints::volume::volume_load_requested();
         match pinned {
             Some(handle) => handle.load(),
             None => {
@@ -606,7 +606,7 @@ impl SegmentManager {
         volume.mark_accessed();
         let mut segments = self.segments.write();
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::segment_map_cloned();
+        crate::storage::failpoints::volume::segment_map_cloned();
         let mut new_map = (**segments).clone();
         // A segment that left the manifest while the file was read: a pinned
         // reader keeps what it read, and without one the caller is told, since

@@ -797,7 +797,7 @@ impl<'a> PreparedRunner<'a> {
         };
         #[cfg(feature = "test-failpoints")]
         if prepared.is_none() && pushdown.is_some() {
-            crate::test_failpoints::where_pushdown_converted();
+            crate::executor::failpoints::where_pushdown_converted();
         }
         let (mut storage_expr, residual) = match (prepared, pushdown) {
             // A failed slot holds NULL, which no scan may compare with
@@ -870,8 +870,8 @@ impl<'a> PreparedRunner<'a> {
             let scan = self.set_scan(slot, table, ctx)?;
             #[cfg(feature = "test-failpoints")]
             if !matches!(scan, SetScan::Program) {
-                crate::test_failpoints::prepared_strategy_ran(
-                    crate::test_failpoints::PreparedStrategy::ScanTakesMembers,
+                crate::executor::failpoints::prepared_strategy_ran(
+                    crate::executor::failpoints::PreparedStrategy::ScanTakesMembers,
                 );
             }
             match scan {
@@ -1192,7 +1192,7 @@ impl<'a> PreparedRunner<'a> {
                     return Ok(None);
                 }
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::nearest_index_answered();
+                crate::executor::failpoints::nearest_index_answered();
                 nearest
             }
             false => {
@@ -1311,7 +1311,7 @@ impl<'a> PreparedRunner<'a> {
                         };
                         KeyReadPath::RowIds.taken();
                         #[cfg(feature = "test-failpoints")]
-                        crate::test_failpoints::scan_access_taken(&ScanAccess::Index(
+                        crate::executor::failpoints::scan_access_taken(&ScanAccess::Index(
                             &crate::storage::mvcc::index_plan::IndexPlan::Key,
                         ));
                         break 'read (Some(rows.into_iter()), None, true, false);
@@ -1344,7 +1344,7 @@ impl<'a> PreparedRunner<'a> {
                         }
                     };
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::scan_access_taken(&access);
+                    crate::executor::failpoints::scan_access_taken(&access);
                     match limited {
                         Some(target) => {
                             let answers = table.collect_access_rows_with_limit_unordered(
@@ -1552,7 +1552,7 @@ impl<'a> PreparedRunner<'a> {
             let rows = self.rows_by_members(table, index, column, whole, negated, target)?;
             #[cfg(feature = "test-failpoints")]
             if rows.is_some() {
-                crate::test_failpoints::prepared_rows_narrowed_by_keys(negated);
+                crate::executor::failpoints::prepared_rows_narrowed_by_keys(negated);
             }
             return Ok(rows);
         }
@@ -1610,7 +1610,7 @@ impl<'a> PreparedRunner<'a> {
         };
         #[cfg(feature = "test-failpoints")]
         if rows.is_some() {
-            crate::test_failpoints::prepared_rows_narrowed_by_keys(negated);
+            crate::executor::failpoints::prepared_rows_narrowed_by_keys(negated);
         }
         Ok(rows.map(|rows| (rows, !set.failed)))
     }
@@ -1743,7 +1743,7 @@ impl<'a> PreparedRunner<'a> {
     fn probe(&self, index: usize) -> Result<bool> {
         self.ctx.charge(DeadlineSite::Block, 1)?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_exists_probed();
+        crate::executor::failpoints::prepared_exists_probed();
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
             return Ok(!self
@@ -1811,7 +1811,7 @@ impl<'a> PreparedRunner<'a> {
             return keyed;
         }
         #[cfg(feature = "test-failpoints")]
-        let forced = crate::test_failpoints::forced_exists_strategy();
+        let forced = crate::executor::failpoints::forced_exists_strategy();
         #[cfg(not(feature = "test-failpoints"))]
         let forced: Option<bool> = None;
         let mut keyed = match forced {
@@ -1847,16 +1847,16 @@ impl<'a> PreparedRunner<'a> {
         match get_cached_block_answer(&origin, key, &stamp) {
             Some(BlockAnswer::Keyed(set)) => {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::prepared_strategy_ran(
-                    crate::test_failpoints::PreparedStrategy::KeyedSet,
+                crate::executor::failpoints::prepared_strategy_ran(
+                    crate::executor::failpoints::PreparedStrategy::KeyedSet,
                 );
                 *self.blocks[index].keyed_set.borrow_mut() = Some(set);
                 None
             }
             Some(members @ BlockAnswer::KeyedMembers(_)) => {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::prepared_strategy_ran(
-                    crate::test_failpoints::PreparedStrategy::KeyedMembers,
+                crate::executor::failpoints::prepared_strategy_ran(
+                    crate::executor::failpoints::PreparedStrategy::KeyedMembers,
                 );
                 let _ = self.blocks[index].members.set(members);
                 None
@@ -1964,13 +1964,13 @@ impl<'a> PreparedRunner<'a> {
     fn keyed_lookup(&self, index: usize, existence: &Kept, plan: &KeyedPlan) -> Result<bool> {
         if self.blocks[index].keyed_set.borrow().is_none() {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::prepared_strategy_ran(
-                crate::test_failpoints::PreparedStrategy::KeyedSet,
+            crate::executor::failpoints::prepared_strategy_ran(
+                crate::executor::failpoints::PreparedStrategy::KeyedSet,
             );
             self.keyed_set(index, existence, plan)?;
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_exists_looked_up();
+        crate::executor::failpoints::prepared_exists_looked_up();
         let sets = self.blocks[index].keyed_set.borrow();
         let set = sets
             .as_ref()
@@ -2032,8 +2032,8 @@ impl<'a> PreparedRunner<'a> {
     fn build_keyed_set(&self, index: usize, plan: &KeyedPlan) -> Result<ExistsKeys> {
         #[cfg(feature = "test-failpoints")]
         {
-            crate::test_failpoints::prepared_exists_set_built();
-            crate::test_failpoints::inner_table_read_whole();
+            crate::executor::failpoints::prepared_exists_set_built();
+            crate::executor::failpoints::inner_table_read_whole();
         }
         let sq = &self.prepared.subqueries[index];
         let mut vm = self.blocks[index].vm.borrow_mut();

@@ -211,7 +211,7 @@ fn a_file_whose_last_holder_lets_go_during_a_move_is_removed_at_its_new_place() 
         std::thread::yield_now();
     }
     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !crate::test_failpoints::descriptor_closed_at_drop(id) {
+    while !crate::storage::failpoints::volume::descriptor_closed_at_drop(id) {
         assert!(
             std::time::Instant::now() < until,
             "the letting-go file's drop did not close its descriptor before the move"

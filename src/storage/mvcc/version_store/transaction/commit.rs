@@ -261,7 +261,7 @@ impl TransactionVersionStore {
             false => self.publish(),
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::raw_publication_made();
+        crate::storage::failpoints::mvcc::raw_publication_made();
         if place.is_some()
             || !self.applied.get_mut().is_empty()
             || !self.index_undo.get_mut().is_empty()
@@ -289,12 +289,12 @@ impl TransactionVersionStore {
         // they were moved to cold segments, not modified by another transaction.
         let keys = self.check_and_hold_keys(&self.parent_store)?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::commit_index_capture_next();
+        crate::storage::failpoints::mvcc::commit_index_capture_next();
 
         // Update indexes BEFORE committing versions
         self.update_indexes_on_commit()?;
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::indexes_published();
+        crate::storage::failpoints::mvcc::indexes_published();
 
         // Commit local versions to parent store, each stamped with the
         // commit's sequence in place of its write time
@@ -921,7 +921,7 @@ impl TransactionVersionStore {
                 self.parent_store.note_index_change();
                 let _ = index.remove(&old_values, row_id, row_id);
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::commit_index_removed();
+                crate::storage::failpoints::mvcc::commit_index_removed();
                 completed_ops.push((idx, false, old_values));
 
                 if let Err(e) = index.add(&new_values, row_id, row_id) {
@@ -974,7 +974,7 @@ impl TransactionVersionStore {
                 completed_ops.push((idx, true, new_values));
                 #[cfg(feature = "test-failpoints")]
                 if index.index_type() != crate::core::IndexType::PrimaryKey {
-                    crate::test_failpoints::commit_index_added();
+                    crate::storage::failpoints::mvcc::commit_index_added();
                 }
                 let added = &completed_ops[completed_ops.len() - 1].2[..];
                 if let Err(e) = self.check_removed_keys(&**index, [added]) {

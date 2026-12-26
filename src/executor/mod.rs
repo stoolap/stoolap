@@ -495,7 +495,7 @@ impl Executor {
         }
         #[cfg(feature = "test-failpoints")]
         if self.statement_gate.try_write().is_none() {
-            crate::test_failpoints::statement_gate_blocked();
+            crate::executor::failpoints::statement_gate_blocked();
         }
         StatementGate::Exclusive {
             _write: self.statement_gate.write(),
@@ -506,7 +506,7 @@ impl Executor {
     fn enter_shared(&self) -> Option<RwLockReadGuard<'_, ()>> {
         #[cfg(feature = "test-failpoints")]
         if self.statement_gate.try_read().is_none() {
-            crate::test_failpoints::statement_gate_blocked();
+            crate::executor::failpoints::statement_gate_blocked();
         }
         let read = self.statement_gate.read();
         (!self.active_transaction.is_open()).then_some(read)
@@ -741,7 +741,7 @@ impl Executor {
     ) -> Result<Box<dyn QueryResult>> {
         check_param_count(&shared.plan.statement, &shared.user, ctx.params().len())?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::shared_plan_ran();
+        crate::executor::failpoints::shared_plan_ran();
         let user = shared.user.count;
         let own = ctx.to_mut();
         match user {
@@ -858,7 +858,7 @@ impl Executor {
             ctx.check_deadline()?;
             if !noted {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::destruction_waited();
+                crate::storage::failpoints::volume::destruction_waited();
                 noted = true;
             }
             std::thread::yield_now();
@@ -934,7 +934,7 @@ impl Executor {
         }
         let read = read(&store);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::cache_stamp_publish_read();
+        crate::executor::failpoints::cache_stamp_publish_read();
         // DDL bumps the schema epoch after swapping the store, so an unchanged
         // epoch means the publish epoch belongs to this table's store
         (self.engine.schema_epoch() == schema)
@@ -959,7 +959,7 @@ impl Executor {
             }
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::cache_stamp_publish_read();
+        crate::executor::failpoints::cache_stamp_publish_read();
         // An unchanged schema epoch means each publish epoch is its table's store's
         (self.engine.schema_epoch() == schema).then(|| context::SubqueryStamp {
             engine: self.engine.instance(),
@@ -1010,7 +1010,7 @@ impl Executor {
                 result::discard_rows(&mut *result)?;
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::program_statement_done();
+            crate::executor::failpoints::program_statement_done();
         }
         Ok(last_result)
     }
@@ -1300,7 +1300,7 @@ impl Executor {
             }
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::statement_view_taken();
+        crate::executor::failpoints::statement_view_taken();
         view
     }
 
@@ -1437,7 +1437,7 @@ impl Executor {
 #[inline]
 fn sharing_on() -> bool {
     #[cfg(feature = "test-failpoints")]
-    return !crate::test_failpoints::LITERAL_SHARING_OFF.load(Ordering::Relaxed);
+    return !crate::executor::failpoints::LITERAL_SHARING_OFF.load(Ordering::Relaxed);
     #[cfg(not(feature = "test-failpoints"))]
     true
 }
@@ -1592,7 +1592,7 @@ mod tests {
         let first_memory: Memory = Arc::as_ptr(&first.spare());
         let seen = std::rc::Rc::new(std::cell::Cell::new(None::<Memory>));
         let (inner, slot) = (std::rc::Rc::clone(&executor), std::rc::Rc::clone(&seen));
-        crate::test_failpoints::on_last_view_lease_released(move || {
+        crate::storage::failpoints::mvcc::on_last_view_lease_released(move || {
             let second = inner.capture_view();
             slot.set(Some(Arc::as_ptr(&second.spare())));
         });

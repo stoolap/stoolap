@@ -60,7 +60,7 @@ impl Table for SegmentedTable {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::statement_admitted();
+        crate::storage::failpoints::volume::statement_admitted();
         let mut stored = Row::new();
         let row_id = self.insert_in_order(row, &mut |row| stored = row.clone())?;
         Ok((row_id, stored))
@@ -80,7 +80,7 @@ impl Table for SegmentedTable {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::statement_admitted();
+        crate::storage::failpoints::volume::statement_admitted();
         self.check_insert_schema()?;
         // Row by row, as the hot store takes a batch
         #[cfg(feature = "test-failpoints")]
@@ -90,7 +90,7 @@ impl Table for SegmentedTable {
             #[cfg(feature = "test-failpoints")]
             {
                 written += 1;
-                crate::test_failpoints::batch_rows_written(written);
+                crate::storage::failpoints::volume::batch_rows_written(written);
             }
         }
         Ok(())
@@ -116,7 +116,7 @@ impl Table for SegmentedTable {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::statement_admitted();
+        crate::storage::failpoints::volume::statement_admitted();
         let keyed = matches!(access, ScanAccess::Index(IndexPlan::Key));
         // A bare `pk = k` names one row: resolve it by id instead of walking
         // every cold row and collecting every hot id
@@ -181,7 +181,7 @@ impl Table for SegmentedTable {
         self.segment_mgr.check_writable()?;
         let _admitted = TxnGate::admit_for(&self.gate)?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::statement_admitted();
+        crate::storage::failpoints::volume::statement_admitted();
         self.update_admitted_by_row_ids(row_ids, setter, deadline)
     }
 
@@ -341,7 +341,7 @@ impl Table for SegmentedTable {
         // that starts in between must not be answered: mark the whole interval
         let _destruction = self.segment_mgr.begin_destruction();
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::truncate_marked();
+        crate::storage::failpoints::volume::truncate_marked();
         let seg_rows = self.segment_mgr.total_row_count() as i32;
         let (segment_mgr, txn_id) = (&self.segment_mgr, self.txn_id());
         // The volumes go only once no other transaction's claim refuses the
@@ -350,7 +350,7 @@ impl Table for SegmentedTable {
             segment_mgr.rollback_pending_tombstones(txn_id);
             segment_mgr.clear();
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::truncate_cold_cleared();
+            crate::storage::failpoints::volume::truncate_cold_cleared();
         })?;
         Ok(hot_rows + seg_rows)
     }
@@ -444,7 +444,7 @@ impl Table for SegmentedTable {
 
     fn collect_rows_by_ids(&self, row_ids: &[i64]) -> Result<RowVec> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.collect_rows_by_ids");
+        crate::storage::failpoints::volume::note_read("seg.collect_rows_by_ids");
         if let Some(result) = self.unsealed(|hot| hot.collect_rows_by_ids(row_ids)) {
             return result;
         }
@@ -483,7 +483,7 @@ impl Table for SegmentedTable {
                 }
             }
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::row_ids_classified();
+            crate::storage::failpoints::volume::row_ids_classified();
 
             if !hot_ids.is_empty() {
                 let hot_result = self.hot.collect_rows_by_ids(&hot_ids)?;
@@ -539,7 +539,7 @@ impl Table for SegmentedTable {
         offset: usize,
     ) -> Result<RowVec> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.collect_rows_with_limit");
+        crate::storage::failpoints::volume::note_read("seg.collect_rows_with_limit");
         if let Some(result) = self
             .unsealed(|hot| hot.collect_access_rows_with_limit(access, where_expr, limit, offset))
         {
@@ -570,7 +570,7 @@ impl Table for SegmentedTable {
             self.segment_mgr
                 .check_schema_generation(self.schema_generation)?;
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::cold_volumes_taken();
+            crate::storage::failpoints::volume::cold_volumes_taken();
             if view.seg_ids.is_empty() {
                 return self
                     .hot
@@ -868,7 +868,7 @@ impl Table for SegmentedTable {
                 }
                 let seg = self.segment_mgr.deduped_row_count()?;
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::hot_and_cold_reads_split();
+                crate::storage::failpoints::volume::hot_and_cold_reads_split();
                 let pending = self.segment_mgr.pending_tombstone_count(self.pending());
                 let count = seg.saturating_sub(pending) + self.hot.row_count(deadline)?;
                 if self.seal_moved(generation) {
@@ -905,7 +905,7 @@ impl Table for SegmentedTable {
                 return Ok(Some(None));
             };
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::hot_and_cold_reads_split();
+            crate::storage::failpoints::volume::hot_and_cold_reads_split();
             let seg = self.segment_mgr.deduped_row_count()?;
             let pending = self.segment_mgr.pending_tombstone_count(self.pending());
             let count = seg.saturating_sub(pending) + hot_count;
@@ -919,7 +919,7 @@ impl Table for SegmentedTable {
 
     fn sum_column(&self, col_idx: usize, deadline: Deadline) -> Result<Option<SumAccumulator>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.sum_column");
+        crate::storage::failpoints::volume::note_read("seg.sum_column");
         // The volume stats count rows a snapshot or a view may not see
         self.newest_across_seals(|generation| {
             let cut = self.read_cut();
@@ -937,7 +937,7 @@ impl Table for SegmentedTable {
             }
             let hot_result = self.hot.sum_column(col_idx, deadline)?;
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::hot_and_cold_reads_split();
+            crate::storage::failpoints::volume::hot_and_cold_reads_split();
 
             if !self.segment_mgr.has_segments() {
                 return Ok((!self.seal_moved(generation)).then_some(hot_result));
@@ -1121,12 +1121,12 @@ impl Table for SegmentedTable {
 
     fn min_column(&self, col_idx: usize, deadline: Deadline) -> Result<Option<Option<Value>>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.min_column");
+        crate::storage::failpoints::volume::note_read("seg.min_column");
         self.newest_across_seals(|generation| {
             let cut = self.read_cut();
             let hot_result = self.hot.min_column(col_idx, deadline)?;
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::hot_and_cold_reads_split();
+            crate::storage::failpoints::volume::hot_and_cold_reads_split();
 
             if !self.segment_mgr.has_segments() {
                 return Ok((!self.seal_moved(generation)).then_some(hot_result));
@@ -1391,12 +1391,12 @@ impl Table for SegmentedTable {
 
     fn max_column(&self, col_idx: usize, deadline: Deadline) -> Result<Option<Option<Value>>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.max_column");
+        crate::storage::failpoints::volume::note_read("seg.max_column");
         self.newest_across_seals(|generation| {
             let cut = self.read_cut();
             let hot_result = self.hot.max_column(col_idx, deadline)?;
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::hot_and_cold_reads_split();
+            crate::storage::failpoints::volume::hot_and_cold_reads_split();
 
             if !self.segment_mgr.has_segments() {
                 return Ok((!self.seal_moved(generation)).then_some(hot_result));
@@ -1855,7 +1855,7 @@ impl Table for SegmentedTable {
 
         self.newest_across_seals(|generation| {
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::merged_read_began();
+            crate::storage::failpoints::volume::merged_read_began();
             let cut = self.read_cut();
             // 1. Collect hot rows in PK order. Only materialize `needed` rows
             //    (not all hot rows). The skip set uses row IDs only (no materialization).
@@ -1898,7 +1898,7 @@ impl Table for SegmentedTable {
             let volumes = self.newest_born(self.segment_mgr.get_volumes_newest_first()?);
             // volumes is oldest-first after the reverse inside get_volumes_newest_first.
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::merged_read_collected();
+            crate::storage::failpoints::volume::merged_read_collected();
             if self.seal_moved(generation) {
                 return Ok(None);
             }
@@ -2227,7 +2227,7 @@ impl Table for SegmentedTable {
         deadline: Deadline,
     ) -> Result<Option<RowVec>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.scan_top_k");
+        crate::storage::failpoints::volume::note_read("seg.scan_top_k");
         if self.snapshot.is_some() {
             return Ok(None);
         }
@@ -2279,7 +2279,7 @@ impl Table for SegmentedTable {
 
         self.newest_across_seals(|generation| {
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::merged_read_began();
+            crate::storage::failpoints::volume::merged_read_began();
             // The hot store answers from an index when it can; then only its
             // best rows are read, and a sealed copy of a hot row is recognised
             // per candidate instead of through a set of every matching hot row
@@ -2363,7 +2363,7 @@ impl Table for SegmentedTable {
                 let volumes =
                     self.born_volumes(self.segment_mgr.get_volumes_newest_first_lazy(), &cut);
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::top_k_volumes_taken();
+                crate::storage::failpoints::volume::top_k_volumes_taken();
                 volumes
             };
             // A NaN, which no zone map bounds, comes first descending
@@ -2394,7 +2394,7 @@ impl Table for SegmentedTable {
 
             let bloom_hashes = Self::precompute_bloom_hashes(&comparisons);
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::merged_read_collected();
+            crate::storage::failpoints::volume::merged_read_collected();
             if self.seal_moved(generation) {
                 return Ok(None);
             }
@@ -2485,7 +2485,7 @@ impl Table for SegmentedTable {
                 while scanner.next() {
                     found += 1;
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::top_k_cold_row_built();
+                    crate::storage::failpoints::volume::top_k_cold_row_built();
                     // Taken only when kept, so a passed row leaves its buffer
                     let row_id = scanner.current_row_id();
                     let Some(key) = scanner.row().get(col_idx) else {
@@ -2606,7 +2606,7 @@ impl Table for SegmentedTable {
                             &mut keep,
                             &mut |keep, walk| {
                                 #[cfg(feature = "test-failpoints")]
-                                crate::test_failpoints::top_k_side_round();
+                                crate::storage::failpoints::volume::top_k_side_round();
                                 let rows = (0, vol.meta.row_count);
                                 let mut scanner = open_scanner(
                                     vol,
@@ -2653,7 +2653,7 @@ impl Table for SegmentedTable {
                     // Otherwise unusable rows pass unbuilt; DESC walks newest first
                     let walk_order = (sorted || !ascending).then_some(sorted && ascending);
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::top_k_group_scanned();
+                    crate::storage::failpoints::volume::top_k_group_scanned();
                     let mut scanner =
                         open_scanner(vol, cs, &mapping, (start, end), (None, None), walk_order)?;
                     let mut cut = match (sorted, ascending) {
@@ -2718,7 +2718,7 @@ impl Table for SegmentedTable {
                         }
                         judged_at = walked.saturating_mul(2);
                         #[cfg(feature = "test-failpoints")]
-                        crate::test_failpoints::top_k_walk_judged();
+                        crate::storage::failpoints::volume::top_k_walk_judged();
                         let can_improve =
                             |bound: Option<&Value>| bound.is_none_or(|b| !keep.cannot_improve(b));
                         // The groups the walk would still open, by the
@@ -2832,7 +2832,7 @@ impl Table for SegmentedTable {
                             }
                             priced.push((cost, (range, reach)));
                             #[cfg(feature = "test-failpoints")]
-                            crate::test_failpoints::top_k_volume_priced();
+                            crate::storage::failpoints::volume::top_k_volume_priced();
                         }
                     }
                 }
@@ -2845,7 +2845,7 @@ impl Table for SegmentedTable {
                 // Before the rows held are gathered
                 deadline.check()?;
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::top_k_index_read();
+                crate::storage::failpoints::volume::top_k_index_read();
                 let mut held: Vec<i64> = keep.row_ids().collect();
                 held.sort_unstable();
                 for ((_, (range, reach)), &(at, vcol, bound)) in priced.into_iter().zip(&ordered) {
@@ -2884,7 +2884,7 @@ impl Table for SegmentedTable {
                         return Ok(Some(None));
                     };
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::top_k_index_volume_opened();
+                    crate::storage::failpoints::volume::top_k_index_volume_opened();
                     let slot = kept_from.len();
                     if needed.is_some() {
                         kept_from.push((Arc::clone(vol), cs.mapping.clone()));
@@ -2908,7 +2908,7 @@ impl Table for SegmentedTable {
                         &mut TieCut::Off,
                     )?;
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::top_k_volume_index_read();
+                    crate::storage::failpoints::volume::top_k_volume_index_read();
                 }
             }
             self.check_cold()?;
@@ -3109,7 +3109,7 @@ impl Table for SegmentedTable {
             None
         };
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::join_probe_admitted();
+        crate::storage::failpoints::volume::join_probe_admitted();
         if let [column] = columns {
             // A key the directories already refuse is found before any key's
             // pages are read
@@ -3141,7 +3141,7 @@ impl Table for SegmentedTable {
                     }
                 }
                 #[cfg(any(test, feature = "test-failpoints"))]
-                crate::test_failpoints::equality_key_probed();
+                crate::storage::failpoints::volume::equality_key_probed();
             }
         } else {
             if let Some(view) = &view {
@@ -3182,7 +3182,7 @@ impl Table for SegmentedTable {
         // its id can come from two places; the fetch reads the newest copy
         Self::dedup_from(out, start);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::equality_candidates_answered();
+        crate::storage::failpoints::volume::equality_candidates_answered();
         Ok(Some(CappedEqual::Copied))
     }
 
@@ -3342,8 +3342,8 @@ impl Table for SegmentedTable {
             let hot_min = self.hot.get_index_min_value(column_name);
             #[cfg(feature = "test-failpoints")]
             {
-                crate::test_failpoints::index_bound_hot_read();
-                crate::test_failpoints::hot_and_cold_reads_split();
+                crate::storage::failpoints::volume::index_bound_hot_read();
+                crate::storage::failpoints::volume::hot_and_cold_reads_split();
             }
             let segments = self.segment_mgr.segments_raw();
             let mut vol_min: Option<Value> = None;
@@ -3399,8 +3399,8 @@ impl Table for SegmentedTable {
             let hot_max = self.hot.get_index_max_value(column_name);
             #[cfg(feature = "test-failpoints")]
             {
-                crate::test_failpoints::index_bound_hot_read();
-                crate::test_failpoints::hot_and_cold_reads_split();
+                crate::storage::failpoints::volume::index_bound_hot_read();
+                crate::storage::failpoints::volume::hot_and_cold_reads_split();
             }
             let segments = self.segment_mgr.segments_raw();
             let mut vol_max: Option<Value> = None;
@@ -3480,7 +3480,7 @@ impl Table for SegmentedTable {
         deadline: Deadline,
     ) -> Result<RowVec> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.rows_at");
+        crate::storage::failpoints::volume::note_read("seg.rows_at");
         // A table without volumes answers from the hot store; a truncate
         // that refused this attempt is waited out, not taken for a volume
         let mut authority = authority;
@@ -3496,7 +3496,7 @@ impl Table for SegmentedTable {
         // hot rows decide every row they hold a version of at the point
         self.across_seals(|generation| {
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::merged_read_began();
+            crate::storage::failpoints::volume::merged_read_began();
             // A volume whose commit is in flight is part of no point; one
             // that completed raised the history mark over the points before it
             let cut = self.hot.commit_cut();
@@ -3506,7 +3506,7 @@ impl Table for SegmentedTable {
                 authority.extend(decided.iter().copied());
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::as_of_hot_read();
+            crate::storage::failpoints::volume::as_of_hot_read();
             let Some(cold_rows) =
                 self.collect_cold_rows(None, decided, generation, Some(point), &cut, deadline)?
             else {
@@ -3555,7 +3555,7 @@ impl Table for SegmentedTable {
         deadline: Deadline,
     ) -> Result<Option<GroupedAggregates>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("seg.compute_grouped_aggregates");
+        crate::storage::failpoints::volume::note_read("seg.compute_grouped_aggregates");
         // Only a conjunction of comparisons, with a value or of two columns,
         // and of computed conditions runs on the raw arrays
         let (comparisons, column_pairs, conditions) = match filter {
@@ -3732,7 +3732,7 @@ impl Table for SegmentedTable {
                 hot_rows => hot_rows?,
             };
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::hot_and_cold_reads_split();
+            crate::storage::failpoints::volume::hot_and_cold_reads_split();
             let mut hot_skip: KeySet<i64> =
                 KeySet::with_capacity_and_hasher(hot_rows.len().max(1024), Default::default());
             // Runs the hot rows into `groups`, up to the first whose

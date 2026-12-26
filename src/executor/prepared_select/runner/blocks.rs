@@ -39,7 +39,7 @@ impl PreparedRunner<'_> {
         }
         self.ctx.charge(DeadlineSite::Block, 1)?;
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_scalar_next();
+        crate::executor::failpoints::prepared_scalar_next();
         if let Answer::Statement(kept, block) = &sq.answer {
             let read = || {
                 let mut rows = self.block_statement(index, block, caller, site, false)?;
@@ -465,8 +465,8 @@ impl PreparedRunner<'_> {
             }
             (grouping, true) => {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::prepared_strategy_ran(
-                    crate::test_failpoints::PreparedStrategy::Once,
+                crate::executor::failpoints::prepared_strategy_ran(
+                    crate::executor::failpoints::PreparedStrategy::Once,
                 );
                 let once = || match grouping.as_deref() {
                     Some(Grouping {
@@ -650,7 +650,7 @@ impl PreparedRunner<'_> {
         };
         if sq.uncorrelated() {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::kept_member_called();
+            crate::executor::failpoints::kept_member_called();
             // Read on the first row; every row after takes the kept members
             if self.blocks[index].members.get().is_none() {
                 self.read_members(index, kept, members, caller, site)?;
@@ -791,8 +791,8 @@ impl PreparedRunner<'_> {
             return Ok(());
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_strategy_ran(
-            crate::test_failpoints::PreparedStrategy::MemberSet,
+        crate::executor::failpoints::prepared_strategy_ran(
+            crate::executor::failpoints::PreparedStrategy::MemberSet,
         );
         let answer = self.read_once(index, || {
             self.fill(index, &mut self.blocks[index].vm.borrow_mut(), caller, site)?;
@@ -870,8 +870,8 @@ impl PreparedRunner<'_> {
             }) && self.read_set(slot.id as usize).is_some()
             {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::prepared_strategy_ran(
-                    crate::test_failpoints::PreparedStrategy::RowsTakeMembers,
+                crate::executor::failpoints::prepared_strategy_ran(
+                    crate::executor::failpoints::PreparedStrategy::RowsTakeMembers,
                 );
             }
         }
@@ -1130,8 +1130,8 @@ impl PreparedRunner<'_> {
         self.ctx.charge(DeadlineSite::Block, 1)?;
         #[cfg(feature = "test-failpoints")]
         {
-            crate::test_failpoints::prepared_exists_probed();
-            crate::test_failpoints::in_subquery_ran();
+            crate::executor::failpoints::prepared_exists_probed();
+            crate::executor::failpoints::in_subquery_ran();
         }
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
@@ -1252,9 +1252,9 @@ impl PreparedRunner<'_> {
     ) -> Result<MemberKeys> {
         #[cfg(feature = "test-failpoints")]
         {
-            crate::test_failpoints::prepared_exists_set_built();
-            crate::test_failpoints::inner_table_read_whole();
-            crate::test_failpoints::in_subquery_ran();
+            crate::executor::failpoints::prepared_exists_set_built();
+            crate::executor::failpoints::inner_table_read_whole();
+            crate::executor::failpoints::in_subquery_ran();
         }
         let sq = &self.prepared.subqueries[index];
         if let Some(order) = &sq.order {
@@ -1418,8 +1418,8 @@ impl PreparedRunner<'_> {
     ) -> Result<Option<bool>> {
         if self.blocks[index].members.get().is_none() {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::prepared_strategy_ran(
-                crate::test_failpoints::PreparedStrategy::KeyedMembers,
+            crate::executor::failpoints::prepared_strategy_ran(
+                crate::executor::failpoints::PreparedStrategy::KeyedMembers,
             );
             let answer = self.kept(kept, || {
                 self.group_members(index, members, Some(plan))
@@ -1428,7 +1428,7 @@ impl PreparedRunner<'_> {
             let _ = self.blocks[index].members.set(answer);
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_exists_looked_up();
+        crate::executor::failpoints::prepared_exists_looked_up();
         let Some(BlockAnswer::KeyedMembers(groups)) = self.blocks[index].members.get() else {
             return Err(Error::internal("a keyed IN block's members not kept"));
         };
@@ -1616,8 +1616,8 @@ impl PreparedRunner<'_> {
             }
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_strategy_ran(
-            crate::test_failpoints::PreparedStrategy::BlockStatement,
+        crate::executor::failpoints::prepared_strategy_ran(
+            crate::executor::failpoints::PreparedStrategy::BlockStatement,
         );
         self.fill(index, &mut self.blocks[index].vm.borrow_mut(), caller, site)?;
         let ctx = self
@@ -1634,8 +1634,8 @@ impl PreparedRunner<'_> {
 
     fn statement_values(&self, run: &StatementRun, width: usize) -> Result<Vec<Value>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_strategy_ran(
-            crate::test_failpoints::PreparedStrategy::Statement,
+        crate::executor::failpoints::prepared_strategy_ran(
+            crate::executor::failpoints::PreparedStrategy::Statement,
         );
         // Read whole below
         let mut result = self.executor.execute_select_with_plan(
@@ -1782,8 +1782,8 @@ impl PreparedRunner<'_> {
         }
         AggregatePath::PreparedBlock.taken();
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::prepared_strategy_ran(
-            crate::test_failpoints::PreparedStrategy::Grouped,
+        crate::executor::failpoints::prepared_strategy_ran(
+            crate::executor::failpoints::PreparedStrategy::Grouped,
         );
         let sq = &self.prepared.subqueries[index];
         let mut vm = self.blocks[index].vm.borrow_mut();
@@ -1920,10 +1920,10 @@ impl PreparedRunner<'_> {
         AggregatePath::PreparedBlock.taken();
         #[cfg(feature = "test-failpoints")]
         {
-            crate::test_failpoints::prepared_strategy_ran(
-                crate::test_failpoints::PreparedStrategy::KeyedGroups,
+            crate::executor::failpoints::prepared_strategy_ran(
+                crate::executor::failpoints::PreparedStrategy::KeyedGroups,
             );
-            crate::test_failpoints::inner_table_read_whole();
+            crate::executor::failpoints::inner_table_read_whole();
         }
         let sq = &self.prepared.subqueries[index];
         let mut vm = self.blocks[index].vm.borrow_mut();

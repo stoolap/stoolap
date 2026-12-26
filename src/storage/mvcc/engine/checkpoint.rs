@@ -117,7 +117,7 @@ impl MVCCEngine {
             None
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::catalog_copies_written();
+        crate::storage::failpoints::persistence::catalog_copies_written();
 
         // Then a brief fence: block commits just long enough to check that
         // all hot buffers are still empty. NO disk I/O inside the fence.
@@ -141,7 +141,7 @@ impl MVCCEngine {
 
         #[cfg(feature = "test-failpoints")]
         if checkpoint_lsn > 0 {
-            crate::test_failpoints::checkpoint_cut_taken();
+            crate::storage::failpoints::persistence::checkpoint_cut_taken();
         }
 
         // Step 4: Persist manifests (includes tombstones + checkpoint_lsn).
@@ -156,7 +156,7 @@ impl MVCCEngine {
                 mgrs.values().cloned().collect()
             };
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::checkpoint_managers_taken();
+            crate::storage::failpoints::persistence::checkpoint_managers_taken();
             for mgr in mgr_arcs.iter() {
                 // Written out under the DDL guard, so the manifest never shows a
                 // statement halfway: its schema change, its log record and its
@@ -181,7 +181,7 @@ impl MVCCEngine {
             }
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::checkpoint_manifests_persisted();
+        crate::storage::failpoints::persistence::checkpoint_manifests_persisted();
 
         // The boundary is published once every manifest holds it: an open
         // that finds a manifest at 0 replays from the published boundary, so
@@ -296,7 +296,7 @@ impl MVCCEngine {
             .map(|(table, _)| table.clone())
             .collect();
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::column_pins_next();
+        crate::storage::failpoints::persistence::column_pins_next();
         let _ddl = self.ddl_guard();
         let shared = retype::Shared {
             version_stores: &self.version_stores,
@@ -600,7 +600,7 @@ impl MVCCEngine {
                 .collect()
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::catalog_copies_taken();
+        crate::storage::failpoints::persistence::catalog_copies_taken();
 
         if self.should_skip_wal() {
             return Ok(None);

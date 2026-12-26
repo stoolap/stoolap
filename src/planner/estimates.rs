@@ -586,7 +586,7 @@ impl QueryPlanner {
 
         // All comparisons indicate no segments match - can skip entire scan
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::zone_map_pruned();
+        crate::planner::failpoints::zone_map_pruned();
         true
     }
 
@@ -792,7 +792,7 @@ impl QueryPlanner {
         keys.clear();
         let read = (compared.values.iter()).try_for_each(|member| {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::estimate_in_key_read();
+            crate::planner::failpoints::estimate_in_key_read();
             keys.push(compared.read_value(member.bind(run.params)?)?.into_owned());
             Some(())
         });

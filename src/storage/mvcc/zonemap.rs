@@ -110,7 +110,7 @@ impl ZoneMapEntry {
     /// Returns true if the entire segment can be skipped (no rows will match)
     pub fn can_prune(&self, operator: Operator, value: &Value) -> bool {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::zone_map_entry_checked();
+        crate::storage::failpoints::mvcc::zone_map_entry_checked();
         // If predicate is NULL comparison, check null_count
         if value.is_null() {
             return match operator {

@@ -113,7 +113,7 @@ pub(crate) struct CommitLog {
 /// Nanoseconds since the epoch, as AS OF TIMESTAMP reads them
 pub(crate) fn wall_clock() -> i64 {
     #[cfg(feature = "test-failpoints")]
-    let shift = crate::test_failpoints::commit_clock_shift();
+    let shift = crate::storage::failpoints::persistence::commit_clock_shift();
     #[cfg(not(feature = "test-failpoints"))]
     let shift = 0;
     SystemTime::now()
@@ -331,7 +331,7 @@ impl CommitLog {
         }
         let tail = self.tail.load(Ordering::Acquire);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::commit_log_slots_read();
+        crate::storage::failpoints::persistence::commit_log_slots_read();
         let slot = self.kept(k)?;
         let completed_through = slot.completed_through.load(Ordering::Acquire);
         let mut later = Vec::new();

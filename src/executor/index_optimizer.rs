@@ -303,7 +303,7 @@ impl Executor {
         // A table `in_members_eligible` refuses is not asked, only scanned
         let found = if Self::in_members_eligible(table, column) {
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::in_members_probed();
+            crate::executor::failpoints::in_members_probed();
             table.equality_candidates_in(
                 &[column],
                 membership.values(),
@@ -316,7 +316,7 @@ impl Executor {
         };
         if found == Some(CappedEqual::Copied) {
             #[cfg(any(test, feature = "test-failpoints"))]
-            crate::test_failpoints::in_members_read(false);
+            crate::executor::failpoints::in_members_read(false);
             let remaining = remaining()?;
             let mut rows = table.fetch_rows_by_ids(&ids, &membership, deadline)?;
             if let Some(filter) = remaining {
@@ -335,7 +335,7 @@ impl Executor {
         };
         let columns: Vec<usize> = (0..table.schema().columns.len()).collect();
         #[cfg(any(test, feature = "test-failpoints"))]
-        crate::test_failpoints::in_members_read(true);
+        crate::executor::failpoints::in_members_read(true);
         let plan = table.index_plan(&membership);
         let access = plan.as_ref().map_or(ScanAccess::Seq, ScanAccess::Index);
         let mut scanner = table.scan_access(access, &columns, None, Some(&membership), deadline)?;
@@ -500,7 +500,7 @@ impl Executor {
         }
         let excluded = left_out.get_or_init(|| {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::left_out_ids_collected();
+            crate::executor::failpoints::left_out_ids_collected();
             Self::primary_key_members(members).collect()
         });
         let limit = target.unwrap_or(usize::MAX);

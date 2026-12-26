@@ -187,7 +187,7 @@ impl MVCCEngine {
             return Ok(());
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::compaction_candidates_chosen();
+        crate::storage::failpoints::volume::compaction_candidates_chosen();
 
         'tables: for (table_name, chosen) in &tables_to_compact {
             // The manager, schema and store of one table, under the DDL guard
@@ -230,7 +230,7 @@ impl MVCCEngine {
             };
 
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::maintenance_schema_taken();
+            crate::storage::failpoints::volume::maintenance_schema_taken();
 
             // Per-table snapshot and view gating: capture the current reader
             // bound for each table to close the TOCTOU window. A reader starting
@@ -450,7 +450,7 @@ impl MVCCEngine {
                     .map(|entry| (entry.0, entry.1))
                     .collect();
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::compaction_planned();
+                crate::storage::failpoints::volume::compaction_planned();
 
                 // Load only the merge-candidate volumes (not the entire table).
                 // Cold volumes are loaded on demand via ensure_volume.
@@ -504,7 +504,7 @@ impl MVCCEngine {
                     let _ddl = self.ddl_guard();
                     let ts = mgr.tombstone_set_arc();
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::compaction_tombstones_taken(
+                    crate::storage::failpoints::volume::compaction_tombstones_taken(
                         self.ddl.serial.is_locked(),
                     );
                     (ts, mgr.segments_raw())
@@ -621,7 +621,7 @@ impl MVCCEngine {
             // applied pairs are needed
             drop(tombstones);
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::compaction_deduped(applied_tombstones.len());
+            crate::storage::failpoints::volume::compaction_deduped(applied_tombstones.len());
 
             if live_refs.is_empty() {
                 // Under the DDL guard, so no seal's transfer is halfway
@@ -729,7 +729,7 @@ impl MVCCEngine {
             };
             if let Some(merged) = merged {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::key_order_merged();
+                crate::storage::failpoints::volume::key_order_merged();
                 key_held_peak = merged.peak_held_bytes;
                 live_refs = merged.refs;
             } else if schema.cluster_key.is_empty() {
@@ -995,9 +995,9 @@ impl MVCCEngine {
             let mut stale_sides: Vec<Arc<crate::storage::volume::secondary::IndexFile>> =
                 Vec::new();
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::side_files_built();
+            crate::storage::failpoints::volume::side_files_built();
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::compaction_outputs_built();
+            crate::storage::failpoints::volume::compaction_outputs_built();
             // A preparation the segments moved under (a seal registered
             // between the preparation and the guard) comes back from the
             // commit and is prepared again outside the guard, the
@@ -1020,7 +1020,7 @@ impl MVCCEngine {
                         crate::storage::volume::secondary::discard_side(side);
                     }
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::stale_publication_discarded();
+                    crate::storage::failpoints::volume::stale_publication_discarded();
                     continue 'tables;
                 }
                 let current =
@@ -1036,7 +1036,7 @@ impl MVCCEngine {
                     stale_sides.extend(prepared.uncover(id));
                 }
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::side_files_compared();
+                crate::storage::failpoints::volume::side_files_compared();
                 // The outputs' mappings are computed against the schema current
                 // now, under the schema cache's read lock held until they are
                 // visible, as a seal's registration does: a change completing
@@ -1062,7 +1062,7 @@ impl MVCCEngine {
                 crate::storage::volume::secondary::discard_side(side);
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::compaction_published();
+            crate::storage::failpoints::volume::compaction_published();
             // The volumes just written are in the key's order. They were
             // built in the rewrite schema's column order, so the key's
             // positions in that schema are their physical columns, whatever

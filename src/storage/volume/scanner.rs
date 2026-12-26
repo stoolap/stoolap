@@ -177,7 +177,7 @@ pub(crate) fn dictionary_asks<'c>(
             && let Some(col_idx) = column(col_name)
         {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::dictionary_searched();
+            crate::storage::failpoints::volume::dictionary_searched();
             let search = DictionaryId {
                 value,
                 deadline,
@@ -1465,7 +1465,7 @@ impl VolumeScanner {
         }
 
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::group_cache_loaded();
+        crate::storage::failpoints::volume::group_cache_loaded();
         self.group_cache = Some(GroupColumnCache {
             group_idx,
             columns,
@@ -1536,7 +1536,7 @@ impl VolumeScanner {
     #[inline(always)]
     fn materialize_row(&mut self, idx: usize) -> Result<bool> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::row_materialized();
+        crate::storage::failpoints::volume::row_materialized();
         // The needed columns of the volume's own layout are written into the
         // scanner's row, from the row group's cache or the volume, and the
         // filter judges the row there

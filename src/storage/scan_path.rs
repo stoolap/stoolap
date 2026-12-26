@@ -35,7 +35,7 @@ impl ScanPath {
     #[inline]
     pub(crate) fn taken(self) {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::scan_path_taken(self as usize);
+        crate::storage::failpoints::volume::scan_path_taken(self as usize);
         crate::common::path_trace::note("scan", self.name());
     }
 

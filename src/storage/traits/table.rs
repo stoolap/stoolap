@@ -235,7 +235,7 @@ pub(crate) fn active_ids_excluding<T: Table + ?Sized>(
     deadline: Deadline,
 ) -> Result<Vec<i64>> {
     #[cfg(feature = "test-failpoints")]
-    crate::test_failpoints::active_ids_gathered();
+    crate::storage::failpoints::mvcc::active_ids_gathered();
     let mut ids = table.get_active_row_ids(deadline)?;
     ids.sort_unstable();
     Ok(ids

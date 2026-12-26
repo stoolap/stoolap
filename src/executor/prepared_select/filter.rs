@@ -262,7 +262,7 @@ const SCAN_PART_ROWS: usize = 262_144;
 /// `SCAN_PART_ROWS`, or the size a test sets
 fn scan_part_rows() -> usize {
     #[cfg(feature = "test-failpoints")]
-    if let Some(rows) = crate::test_failpoints::scan_part_rows() {
+    if let Some(rows) = crate::executor::failpoints::scan_part_rows() {
         return rows;
     }
     SCAN_PART_ROWS
@@ -275,7 +275,7 @@ impl RowSource for PassedRows<'_, '_> {
         if let Some(bound) = self.bound {
             let rows = self.runner.drain(self.scan, Some(bound))?;
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::scan_part_held(rows.len());
+            crate::executor::failpoints::scan_part_held(rows.len());
             return Ok(rows);
         }
         let mut rows = RowVec::with_capacity(self.scan.estimated_count().unwrap_or(64));
@@ -284,7 +284,7 @@ impl RowSource for PassedRows<'_, '_> {
             rows.push((0, self.scan.take_row()));
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::scan_part_held(rows.len());
+        crate::executor::failpoints::scan_part_held(rows.len());
         match self.scan.err() {
             Some(err) => Err(err.clone()),
             None => Ok(rows),
@@ -338,13 +338,13 @@ impl RowSource for PassedRows<'_, '_> {
             }
             if passed.len() >= size || (!more && !passed.is_empty()) {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::scan_part_held(passed.len());
+                crate::executor::failpoints::scan_part_held(passed.len());
                 run(&passed)?;
                 passed.clear();
             }
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::scan_part_reserved(read.capacity() + passed.capacity());
+        crate::executor::failpoints::scan_part_reserved(read.capacity() + passed.capacity());
         Ok(())
     }
 }

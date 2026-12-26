@@ -847,7 +847,7 @@ impl MVCCTable {
         // The rows of a batch of ids, false once `limit` rows are read
         let mut read = |batch: &[i64], rows: &mut RowVec, skipped: &mut usize| -> Result<bool> {
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::hot_index_rows_add(batch.len());
+            crate::storage::failpoints::mvcc::hot_index_rows_add(batch.len());
             // Room for the batch's rows before the version locks are taken
             let wanted = batch.len().min(limit - rows.len());
             rows.reserve(wanted);
@@ -872,7 +872,7 @@ impl MVCCTable {
             )?;
             debug_assert_eq!(rows.capacity(), capacity);
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::hot_ids_stepped();
+            crate::storage::failpoints::mvcc::hot_ids_stepped();
             Ok(rows.len() < limit)
         };
         // A walk whose filter kept under half the rows it read gives up
@@ -1000,7 +1000,7 @@ impl MVCCTable {
         }
         let mut rows = RowVec::with_capacity(row_ids.len());
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::hot_index_rows_add(row_ids.len());
+        crate::storage::failpoints::mvcc::hot_index_rows_add(row_ids.len());
         self.fetch_rows_charged(&row_ids, filter, &mut rows, deadline)?;
         Ok(Some(rows))
     }
@@ -1208,7 +1208,7 @@ impl MVCCTable {
             };
             self.check_read()?;
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::hot_scan_checked();
+            crate::storage::failpoints::mvcc::hot_scan_checked();
             return Ok(Box::new(HotScanner::new(
                 rows,
                 self.reader(),

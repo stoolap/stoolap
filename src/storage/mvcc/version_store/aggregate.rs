@@ -549,7 +549,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<SumAccumulator> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.sum_column");
+        crate::storage::failpoints::volume::note_read("vs.sum_column");
         let checker = match self.visibility_checker.as_ref() {
             Some(c) => reader.over(&**c),
             None => return Ok(SumAccumulator::default()),
@@ -606,7 +606,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<Option<Value>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.min_column");
+        crate::storage::failpoints::volume::note_read("vs.min_column");
         self.column_extreme(reader, col_idx, CompiledAggregate::min(), deadline)
     }
 
@@ -620,7 +620,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<Option<Value>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.max_column");
+        crate::storage::failpoints::volume::note_read("vs.max_column");
         self.column_extreme(reader, col_idx, CompiledAggregate::max(), deadline)
     }
 
@@ -643,7 +643,7 @@ impl VersionStore {
         deadline: Deadline,
     ) -> crate::core::Result<Option<GroupedAggregates>> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::note_read("vs.compute_grouped_aggregates");
+        crate::storage::failpoints::volume::note_read("vs.compute_grouped_aggregates");
         let groups = grouped_aggregates(keys, aggregates);
         if self.closed.load(Ordering::Acquire) {
             return Ok(Some(groups));
@@ -768,7 +768,7 @@ impl VersionStore {
             for (offset, meta) in metas.iter().enumerate() {
                 let idx = stride * EPOCH_STRIDE + offset;
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::grouped_slot_reached(idx);
+                crate::storage::failpoints::mvcc::grouped_slot_reached(idx);
                 if meta.txn_id == 0 {
                     continue;
                 }

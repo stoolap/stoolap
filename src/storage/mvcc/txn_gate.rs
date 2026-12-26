@@ -170,7 +170,7 @@ impl GateRef {
     #[inline(never)]
     pub(crate) fn admit(&self) -> Result<Admission> {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::txn_gate_looked_up();
+        crate::storage::failpoints::mvcc::txn_gate_looked_up();
         let address = self.address();
         ADMITTED.with(|held| {
             if held.contains(address) {
@@ -190,11 +190,11 @@ impl GateRef {
                     return Err(Error::TransactionEnded);
                 }
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::txn_gate_held_off();
+                crate::storage::failpoints::mvcc::txn_gate_held_off();
                 backoff.snooze();
             }
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::txn_gate_admitted();
+            crate::storage::failpoints::mvcc::txn_gate_admitted();
             held.push(address);
             Ok(Admission {
                 gate: Some(self.clone()),
@@ -249,7 +249,7 @@ impl TxnGate {
             return;
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::txn_gate_waiting();
+        crate::storage::failpoints::mvcc::txn_gate_waiting();
         let mut backoff = Backoff::default();
         while self.state.load(Ordering::Acquire) & IN_FLIGHT != 0 {
             backoff.snooze();

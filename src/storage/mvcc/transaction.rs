@@ -648,7 +648,7 @@ impl Transaction for MvccTransaction {
                 .map(|ops| ops.begin_publish(self.id, commit_seq));
 
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::commit_counted();
+            crate::storage::failpoints::mvcc::commit_counted();
 
             // Phase 2: Commit all tables - apply local changes to global store
             // This now includes WAL recording internally (before each table commit)
@@ -683,7 +683,7 @@ impl Transaction for MvccTransaction {
             // before complete_commit(). WAL is only read during recovery, so writing
             // the marker before visibility doesn't affect normal operation.
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::commit_marker_next();
+            crate::storage::failpoints::mvcc::commit_marker_next();
             if let Some(ops) = &self.engine_operations {
                 if let Err(e) = ops.record_commit(self.id) {
                     // WAL commit marker failed. Phase 2 data is in the version store
@@ -718,7 +718,7 @@ impl Transaction for MvccTransaction {
 
             // Phase 4: Complete commit - make changes visible in registry
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::commit_becoming_visible();
+            crate::storage::failpoints::mvcc::commit_becoming_visible();
             self.registry.complete_commit(self.id);
             if let (Some(ops), Some(hold)) = (&self.engine_operations, &publish) {
                 // Nothing of the commit will be taken back now
@@ -760,7 +760,7 @@ impl Transaction for MvccTransaction {
             self.registry.abort_transaction(self.id);
         }
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::rollback_left_registry();
+        crate::storage::failpoints::mvcc::rollback_left_registry();
 
         // Every step of the rollback runs; a table change it could not undo is its error
         let undone = match &self.engine_operations {

@@ -1210,7 +1210,7 @@ impl Executor {
         // One ALTER at a time, from its schema change to its WAL record, so
         // the log replays the changes in the order they were made
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::alter_ddl_guard_next();
+        crate::executor::failpoints::alter_ddl_guard_next();
         let _ddl = self.engine.ddl_statement_guard()?;
 
         // Get the table for modifications
@@ -1317,7 +1317,7 @@ impl Executor {
                     // The table modified the version_store schema, but engine has a separate cache
                     self.engine.refresh_schema_cache(table_name)?;
                     #[cfg(feature = "test-failpoints")]
-                    crate::test_failpoints::add_column_published();
+                    crate::executor::failpoints::add_column_published();
                     // The checks below read the rows already there with the
                     // column begun here, not as a volume's column of the name
                     if let Err(error) = self.engine.note_column_added(table_name, &column.name) {

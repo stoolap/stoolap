@@ -54,7 +54,7 @@ impl<'a> HistoryProbe<'a> {
         found: &mut dyn FnMut(i64),
     ) {
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::removal_history_read_next();
+        crate::storage::failpoints::mvcc::removal_history_read_next();
         let mut removals = smallvec::SmallVec::new();
         if !self.store.removals_unseen(self.view, &mut removals) {
             self.declined.set(true);
@@ -314,7 +314,7 @@ impl MVCCTable {
                 .collect(),
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::local_rows_add(ids.len());
+        crate::storage::failpoints::mvcc::local_rows_add(ids.len());
         ids
     }
 
@@ -501,7 +501,7 @@ impl MVCCTable {
         }
         #[cfg(feature = "test-failpoints")]
         if history.is_some() {
-            crate::test_failpoints::view_index_lookup_answered();
+            crate::storage::failpoints::mvcc::view_index_lookup_answered();
         }
         Some(row_ids)
     }
@@ -547,7 +547,7 @@ impl MVCCTable {
             IndexPlan::Read { index, read } => {
                 let row_ids = self.read_column(&**index, *read, scope, history);
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::hot_index_ids_add(
+                crate::storage::failpoints::mvcc::hot_index_ids_add(
                     row_ids.as_ref().map_or(0, |ids| ids.len()),
                 );
                 row_ids
@@ -559,7 +559,7 @@ impl MVCCTable {
             } => {
                 let row_ids = self.read_prefix(&**index, *equal, *ranged, scope, history);
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::hot_index_ids_add(
+                crate::storage::failpoints::mvcc::hot_index_ids_add(
                     row_ids.as_ref().map_or(0, |ids| ids.len()),
                 );
                 row_ids
@@ -1174,7 +1174,7 @@ pub(crate) fn index_equality_candidates(
             let start = out.len();
             let found = index.get_row_ids_equal_capped_into(std::slice::from_ref(key), max, out);
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::equality_candidate_ids_copied(out.len() - start);
+            crate::storage::failpoints::mvcc::equality_candidate_ids_copied(out.len() - start);
             Ok(found)
         }
         IndexType::Hash | IndexType::Bitmap | IndexType::PrimaryKey => {
@@ -1189,12 +1189,12 @@ pub(crate) fn index_equality_candidates(
             let start = out.len();
             if let Some(found) = index.get_row_ids_equal_capped_into(stored, max, out) {
                 #[cfg(feature = "test-failpoints")]
-                crate::test_failpoints::equality_candidate_ids_copied(out.len() - start);
+                crate::storage::failpoints::mvcc::equality_candidate_ids_copied(out.len() - start);
                 return Ok(Some(found));
             }
             index.get_row_ids_equal_into(stored, out);
             #[cfg(feature = "test-failpoints")]
-            crate::test_failpoints::equality_candidate_ids_copied(out.len() - start);
+            crate::storage::failpoints::mvcc::equality_candidate_ids_copied(out.len() - start);
             if out.len() - start > max {
                 out.truncate(start);
                 return Ok(Some(crate::storage::traits::CappedEqual::OverCap));

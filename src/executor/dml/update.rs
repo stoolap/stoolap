@@ -136,7 +136,7 @@ impl Executor {
         // Drop the lock before doing work
         drop(active_tx);
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::dml_table_opened();
+        crate::executor::failpoints::dml_table_opened();
 
         // Check for RETURNING clause
         let has_returning = !stmt.returning.is_empty();
@@ -450,8 +450,8 @@ impl Executor {
                         RowWhere::Passed => {}
                         RowWhere::Runner(run) => {
                             #[cfg(feature = "test-failpoints")]
-                            crate::test_failpoints::prepared_dml_site_ran(
-                                crate::test_failpoints::PreparedDmlSite::UpdateWhere,
+                            crate::executor::failpoints::prepared_dml_site_ran(
+                                crate::executor::failpoints::PreparedDmlSite::UpdateWhere,
                             );
                             if !run.matches(&mut vm, &exec_ctx)? {
                                 return Ok((row, SetRow::Skipped));
@@ -474,8 +474,8 @@ impl Executor {
                         // (vector dims, no silent non-null-to-NULL).
                         #[cfg(feature = "test-failpoints")]
                         if dml_run.is_some() {
-                            crate::test_failpoints::prepared_dml_site_ran(
-                                crate::test_failpoints::PreparedDmlSite::UpdateSet,
+                            crate::executor::failpoints::prepared_dml_site_ran(
+                                crate::executor::failpoints::PreparedDmlSite::UpdateSet,
                             );
                         }
                         let v = vm.execute(program, &exec_ctx)?;
@@ -586,7 +586,7 @@ impl Executor {
                     Candidates::Keyed(mut row_ids) => {
                         row_ids.sort_unstable();
                         #[cfg(feature = "test-failpoints")]
-                        crate::test_failpoints::updating_by_row_ids();
+                        crate::executor::failpoints::updating_by_row_ids();
                         table.update_holding_by_row_ids(
                             &row_ids,
                             &mut setter,
@@ -604,7 +604,7 @@ impl Executor {
                             }
                         };
                         #[cfg(feature = "test-failpoints")]
-                        crate::test_failpoints::scan_access_taken(&access);
+                        crate::executor::failpoints::scan_access_taken(&access);
                         table.update_holding(
                             access,
                             expr.as_deref(),

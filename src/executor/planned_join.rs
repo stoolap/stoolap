@@ -386,7 +386,7 @@ impl Executor {
             }
         };
         #[cfg(feature = "test-failpoints")]
-        crate::test_failpoints::join_index_chosen();
+        crate::executor::failpoints::join_index_chosen();
         Some((
             probe.table.clone(),
             strategy,
