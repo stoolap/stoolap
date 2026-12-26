@@ -237,7 +237,9 @@ fn ratio(num: i128, den: u64) -> f64 {
     let scaled = magnitude << shift;
     let den = den as u128;
     let quotient = (scaled / den) | !scaled.is_multiple_of(den) as u128;
-    let value = quotient as f64 * 2f64.powi(-(shift as i32));
+    // 2^-shift from its exponent bits: `powi` does not promise an exact power
+    let scale = f64::from_bits((1023 - shift as u64) << 52);
+    let value = quotient as f64 * scale;
     if num < 0 {
         -value
     } else {
