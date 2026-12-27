@@ -82,6 +82,8 @@ mod unique_statement_end_schema_test;
 mod unique_statement_end_test;
 #[cfg(feature = "test-failpoints")]
 mod versioning_begin_test;
+#[cfg(feature = "test-failpoints")]
+mod versioning_commit_test;
 mod view_overtaken_test;
 mod view_removal_history_test;
 mod visible_row_race_test;

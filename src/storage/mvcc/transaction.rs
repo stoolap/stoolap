@@ -26,9 +26,11 @@ use crate::storage::mvcc::commit_log::ReadPoint;
 use crate::storage::mvcc::persistence::DDL_TXN_ID;
 use crate::storage::mvcc::registry::{ReaderAdmission, StatementView};
 use crate::storage::mvcc::txn_gate::{GateRef, TxnGate};
+use crate::storage::mvcc::version_store::{TxnTableStore, VersionStore};
 use crate::storage::mvcc::TransactionRegistry;
 use crate::storage::traits::transaction::{StatementAccess, TableUse};
 use crate::storage::traits::{NewIndex, Table, Transaction};
+use smallvec::SmallVec;
 
 /// A table change of the transaction; the changes are undone in reverse order
 #[derive(Debug, Clone)]
@@ -107,6 +109,14 @@ pub(crate) fn inside_own_statement() -> Error {
     )
 }
 
+/// A transaction's writes on a system-versioned table and its history target,
+/// bound once the transaction has the versioning turn.
+pub struct VersionedWrite {
+    pub(crate) source: Arc<TxnTableStore>,
+    pub(crate) column: usize,
+    pub(crate) history_name: String,
+}
+
 /// Operations that require engine access
 ///
 /// This trait allows the transaction to call back into the engine
@@ -174,6 +184,28 @@ pub trait TransactionEngineOperations: Send + Sync {
 
     /// Check if transaction has any pending DML changes (without allocating)
     fn has_pending_dml_changes(&self, txn_id: i64) -> bool;
+
+    fn versioned_writes(&self, _txn_id: i64) -> SmallVec<[VersionedWrite; 2]> {
+        SmallVec::new()
+    }
+
+    fn bind_versioned_writes(
+        &self,
+        _txn_id: i64,
+        _writes: &[VersionedWrite],
+    ) -> Result<SmallVec<[Arc<VersionStore>; 2]>> {
+        Ok(SmallVec::new())
+    }
+
+    fn stage_versioned_writes(
+        &self,
+        _txn_id: i64,
+        _writes: &[VersionedWrite],
+        _histories: &[Arc<VersionStore>],
+        _stamp: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Commit all tables for a transaction at once (includes WAL recording).
     ///
@@ -506,6 +538,19 @@ impl MvccTransaction {
         ops.end_table_creates(txn_id);
     }
 
+    /// Aborts a commit before any table began publishing.
+    fn abort_unpublished_commit(&mut self, fence: Option<SealFenceGuard>) {
+        let _undoing = self.hold_while_undoing();
+        self.registry.abort_transaction(self.id);
+        if let Some(ops) = &self.engine_operations {
+            ops.rollback_all_tables(self.id, self.handed_out());
+            drop(fence);
+            Self::undo_unreported(ops.as_ref(), self.id, &self.table_changes);
+        }
+        self.state = TransactionState::RolledBack;
+        self.cleanup();
+    }
+
     /// Check if this is a read-only transaction
     fn is_read_only(&self) -> bool {
         // Check for DDL changes
@@ -624,11 +669,40 @@ impl Transaction for MvccTransaction {
 
         // Two-phase commit protocol
         if !is_read_only {
+            let versioned = self
+                .engine_operations
+                .as_ref()
+                .map_or_else(SmallVec::new, |ops| ops.versioned_writes(self.id));
+            let writes_versioned = !versioned.is_empty();
+            if writes_versioned && self.registry.ddl_serial().is_owned_by_current_thread() {
+                self.abort_unpublished_commit(None);
+                return Err(Error::NotSupported(
+                    "COMMIT writing a system-versioned table inside a function another DDL statement calls"
+                        .to_string(),
+                ));
+            }
             // Before any fence or lock: the first commit allocates the log here
             self.registry.prepare_commit_log();
             if let Some(ops) = &self.engine_operations {
                 ops.wait_for_hot_admission(self.id);
             }
+            let versioned_registry = writes_versioned.then(|| Arc::clone(&self.registry));
+            let turn = versioned_registry.as_ref().map(|registry| {
+                #[cfg(feature = "test-failpoints")]
+                crate::storage::failpoints::mvcc::versioned_turn_next();
+                registry.versioned_turn()
+            });
+            let histories = if let (Some(ops), true) = (&self.engine_operations, writes_versioned) {
+                match ops.bind_versioned_writes(self.id, &versioned) {
+                    Ok(histories) => histories,
+                    Err(error) => {
+                        self.abort_unpublished_commit(None);
+                        return Err(error);
+                    }
+                }
+            } else {
+                SmallVec::new()
+            };
             // Acquire seal fence shared lock. This signals to the checkpoint
             // micro-seal that a commit is in-flight. The micro-seal waits for
             // all in-flight commits to finish before draining hot rows.
@@ -639,7 +713,23 @@ impl Transaction for MvccTransaction {
                 .and_then(|ops| ops.acquire_seal_fence());
 
             // Phase 1: Start commit - mark transaction as "committing"
-            let commit_seq = self.registry.start_commit(self.id);
+            let commit_seq = if let (Some(ops), true) = (&self.engine_operations, writes_versioned)
+            {
+                let (seq, stamp) = self.registry.start_versioned_commit(self.id);
+                #[cfg(feature = "test-failpoints")]
+                crate::storage::failpoints::mvcc::versioned_stamp_taken();
+                let staged = ops.stage_versioned_writes(self.id, &versioned, &histories, stamp);
+                #[cfg(feature = "test-failpoints")]
+                let staged =
+                    staged.and_then(|()| crate::storage::failpoints::mvcc::versioned_staged());
+                if let Err(error) = staged {
+                    self.abort_unpublished_commit(_seal_guard);
+                    return Err(error);
+                }
+                seq
+            } else {
+                self.registry.start_commit(self.id)
+            };
             // Held until the transaction is visible or undone: readers that
             // trust an index's order stand down while it publishes
             let publish = self
@@ -720,6 +810,7 @@ impl Transaction for MvccTransaction {
             #[cfg(feature = "test-failpoints")]
             crate::storage::failpoints::mvcc::commit_becoming_visible();
             self.registry.complete_commit(self.id);
+            drop(turn);
             if let (Some(ops), Some(hold)) = (&self.engine_operations, &publish) {
                 // Nothing of the commit will be taken back now
                 hold.release_publication();

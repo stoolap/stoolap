@@ -623,12 +623,9 @@ impl MVCCTable {
     /// Commits the local changes under a publication the caller counted, as
     /// a transaction's commit counts its tables in `begin_publish`
     ///
-    /// Index updates are handled by TransactionVersionStore::commit() using batch
-    /// operations to reduce lock acquisitions from O(rows × indexes) to O(indexes).
     pub(crate) fn commit_published(&mut self) -> Result<()> {
-        // Commit versions to the version store (this also updates indexes)
         match &self.txn_versions {
-            Some(store) => store.write_store().commit(),
+            Some(store) => store.write_store().commit_published(),
             None => Ok(()),
         }
     }

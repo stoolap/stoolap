@@ -267,7 +267,7 @@ fn a_failed_commit_takes_its_versions_back() {
     .unwrap();
     // A transaction's commit, which gives the store its sequence first
     txn.note_commit_seq(1);
-    txn.commit().unwrap();
+    txn.commit_published().unwrap();
     assert_eq!(store.committed_row_count(), 1, "one deleted");
     txn.undo_publication();
     assert_eq!(store.committed_row_count(), 2, "the count is what it was");
@@ -299,7 +299,7 @@ fn a_failed_commit_takes_its_versions_back() {
     )
     .unwrap();
     txn.note_commit_seq(2);
-    txn.commit().unwrap();
+    txn.commit_published().unwrap();
     assert_eq!(store.committed_row_count(), 3);
     txn.undo_publication();
     assert_eq!(
@@ -325,7 +325,7 @@ fn a_failed_commit_takes_its_versions_back() {
         let mut txn = TransactionVersionStore::new(Arc::clone(&store), txn_id);
         txn.put(2, Row::new(), true).unwrap();
         txn.note_commit_seq(txn_id);
-        txn.commit().unwrap();
+        txn.commit_published().unwrap();
         txn_id += 1;
         assert_eq!(store.committed_row_count(), 1);
         txn.undo_publication();

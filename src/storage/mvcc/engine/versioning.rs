@@ -308,6 +308,9 @@ impl MVCCEngine {
         };
         self.drop_column_logged(table_name, &column.name)?;
         let history = history_table_name(table_name);
+        if let Some(store) = self.version_stores.read().get(&history) {
+            store.set_managed_history(false);
+        }
         self.ddl.changed(&[history.as_str()]);
         Ok(())
     }
@@ -398,7 +401,9 @@ impl MVCCEngine {
             columns: vec![key.name.clone()],
             unique: false,
         };
-        self.new_table(schema, &[index])
+        let history = self.new_table(schema, &[index])?;
+        history.store.set_managed_history(true);
+        Ok(history)
     }
 
     fn new_table(&self, schema: Schema, indexes: &[NewIndex]) -> Result<NewTable> {
@@ -480,6 +485,12 @@ impl MVCCEngine {
     /// table holds: the clock may have been set back since it was taken.
     /// Called once the rows are loaded and the volumes mapped
     pub(super) fn resume_stamps(&self) {
+        {
+            let schemas = self.schemas.read();
+            for (name, store) in self.version_stores.read().iter() {
+                store.set_managed_history(history_base(&schemas, name).is_some());
+            }
+        }
         let versioned: Vec<CompactArc<Schema>> = (self.schemas.read().values())
             .filter(|schema| schema.is_versioned())
             .cloned()

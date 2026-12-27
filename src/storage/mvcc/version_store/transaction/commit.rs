@@ -213,18 +213,18 @@ impl TransactionVersionStore {
     /// RowVersion values, avoiding expensive clones. The transaction is
     /// consumed after commit anyway, so this is safe.
     pub fn commit(&mut self) -> Result<(), Error> {
-        // A transaction's commit gives each store it publishes its sequence
-        // in `begin_publish`, first; a store without one publishes outside
-        // that commit, and the transaction's end settles the publication.
-        // Its place among the transaction's publications is taken before
-        // its rows are visible, so a publication over them comes after it
-        if self.commit_seq.load(Ordering::Relaxed) == 0 && self.has_local_changes() {
+        if self.has_local_changes() {
             return self.publish_outside_commit();
         }
         self.publish()
     }
 
-    /// [`Self::commit`] of a store without a sequence: the records park in
+    /// The engine has counted this store in `begin_publish`.
+    pub(crate) fn commit_published(&mut self) -> Result<(), Error> {
+        self.publish()
+    }
+
+    /// A direct publication: the records park in
     /// the place taken before the rows became visible. The place is taken
     /// before an index build is looked for, and a build looks for places
     /// once it holds the table, so one of them sees the other: a build of
@@ -258,9 +258,24 @@ impl TransactionVersionStore {
         }
         let place = (store.visibility_checker.as_ref())
             .and_then(|checker| checker.reserve_publication_in(txn_id, &store));
-        let published = match building() {
-            true => Err(conflict()),
-            false => self.publish(),
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::mvcc::raw_publication_reserved();
+        self.note_commit_seq(0);
+        let schema = store.schema();
+        let published = if store.is_managed_history() {
+            Err(crate::storage::mvcc::engine::history_refused(
+                store.table_name(),
+                "a direct commit",
+            ))
+        } else if schema.is_versioned() {
+            Err(crate::storage::mvcc::engine::versioned_refused(
+                store.table_name(),
+                "a direct commit",
+            ))
+        } else if building() {
+            Err(conflict())
+        } else {
+            self.publish()
         };
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::mvcc::raw_publication_made();

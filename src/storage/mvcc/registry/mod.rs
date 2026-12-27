@@ -323,6 +323,31 @@ impl TransactionRegistry {
     #[inline]
     pub fn start_commit(&self, txn_id: i64) -> i64 {
         let mut txns = self.transactions.lock();
+        self.start_commit_in(&mut txns, txn_id)
+    }
+
+    /// Takes the data stamp in the same lock section as the commit sequence.
+    pub(crate) fn start_versioned_commit(
+        &self,
+        txn_id: i64,
+    ) -> (i64, chrono::DateTime<chrono::Utc>) {
+        let mut txns = self.transactions.lock();
+        let seq = self.start_commit_in(&mut txns, txn_id);
+        (seq, self.next_stamp())
+    }
+
+    /// The stamp of a DDL that starts a history, in the same clock as commits.
+    pub(crate) fn take_stamp(&self) -> chrono::DateTime<chrono::Utc> {
+        let _txns = self.transactions.lock();
+        self.next_stamp()
+    }
+
+    fn next_stamp(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp_nanos(self.commit_log.next_time(wall_clock()))
+    }
+
+    #[inline]
+    fn start_commit_in(&self, txns: &mut TxnTable, txn_id: i64) -> i64 {
         self.commits_in_flight.fetch_add(1, Ordering::AcqRel);
         let commit_seq = self.next_sequence.fetch_add(1, Ordering::AcqRel) + 1;
         #[cfg(any(test, feature = "test-failpoints"))]

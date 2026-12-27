@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use super::*;
-use crate::core::history_base_name;
+use crate::core::{history_base_name, history_table_name, VALID_FROM, VALID_TO};
+use crate::storage::mvcc::transaction::VersionedWrite;
 use crate::storage::volume::manifest::SegmentManager;
 
 /// Type alias for a single table entry in the transaction version store
@@ -979,6 +980,53 @@ impl EngineOperations {
         }
         Ok(())
     }
+
+    /// Gets a local store, admitting a new one before it can be shared.
+    fn txn_table_store(
+        &self,
+        txn_id: i64,
+        name: &str,
+        parent: &Arc<VersionStore>,
+        create: bool,
+        names_left: Option<u64>,
+    ) -> Result<(Option<Arc<TxnTableStore>>, Option<u64>)> {
+        let found = self
+            .txn_version_stores()
+            .read()
+            .get(txn_id)
+            .and_then(|tables| store_named(tables, name, parent));
+        if found.is_some() || !create {
+            return Ok((found, None));
+        }
+        #[cfg(feature = "test-failpoints")]
+        if names_left.is_some() {
+            crate::storage::failpoints::mvcc::txn_store_listing();
+        }
+        let mut cache = self.txn_version_stores().write();
+        // Rename holds this list while the name moves. A missing count always checks the name.
+        if names_left.is_none_or(|count| self.ddl.names_left() != count)
+            && !self
+                .version_stores()
+                .read()
+                .get(name)
+                .is_some_and(|s| Arc::ptr_eq(s, parent))
+        {
+            return Err(Error::SchemaChanged { table: name.into() });
+        }
+        let tables = cache.entry(txn_id).or_default();
+        if let Some(cached) = store_named(tables, name, parent) {
+            return Ok((Some(cached), None));
+        }
+        let layout = parent.layout();
+        let unique_at = parent.unique_generation();
+        let store = TransactionVersionStore::new(Arc::clone(parent), txn_id);
+        let local = Arc::new(TxnTableStore::admitted_with(store, layout, unique_at));
+        if self.tracks_keys(txn_id) {
+            local.write_store().track_keys();
+        }
+        tables.push((name.into(), Arc::clone(&local)));
+        Ok((Some(local), Some(layout)))
+    }
 }
 
 impl TransactionEngineOperations for EngineOperations {
@@ -1026,69 +1074,13 @@ impl TransactionEngineOperations for EngineOperations {
             self.ddl.check_reserved(&version_store)?;
         }
 
-        // Check if we have a cached transaction version store for this
-        // (txn_id, table_name); a new one comes admitted at the layout read
-        // before any other handle of the transaction can reach it
-        let (txn_versions, admitted) = {
-            let cache = self.txn_version_stores().read();
-            let found = if let Some(txn_tables) = cache.get(txn_id) {
-                store_named(txn_tables, &table_name_lower, &version_store)
-            } else {
-                None
-            };
-            drop(cache);
-
-            // A store published later would not reach a read handle, so one
-            // is taken only where the statement cannot write, or reads as
-            // found, before any write it makes
-            let reads_only = || match table_use {
-                TableUse::Write | TableUse::Ddl => false,
-                TableUse::Read
-                | TableUse::KeyCheck
-                | TableUse::Metadata
-                | TableUse::ReadAsFound(_) => true,
-            };
-            if let Some(cached) = found {
-                (Some(cached), None)
-            } else if reads_only() {
-                (None, None)
-            } else {
-                #[cfg(feature = "test-failpoints")]
-                crate::storage::failpoints::mvcc::txn_store_listing();
-                // Upgrade to write lock and re-check (another thread may have inserted)
-                let mut cache = self.txn_version_stores().write();
-                // The name may be another table's by now, and a rename moves
-                // only the stores listed here; it holds the lists throughout,
-                // so the count tells one that ran since the name was read
-                if self.ddl.names_left() != names_left
-                    && !(self.version_stores().read().get(&*table_name_lower))
-                        .is_some_and(|s| Arc::ptr_eq(s, &version_store))
-                {
-                    return Err(Error::SchemaChanged {
-                        table: table_name_lower.into_owned(),
-                    });
-                }
-                let txn_tables = cache.entry(txn_id).or_default();
-                if let Some(cached) = store_named(txn_tables, &table_name_lower, &version_store) {
-                    (Some(cached), None)
-                } else {
-                    let layout = version_store.layout();
-                    let unique_at = version_store.unique_generation();
-                    let store = TransactionVersionStore::new(Arc::clone(&version_store), txn_id);
-                    let new_store =
-                        Arc::new(TxnTableStore::admitted_with(store, layout, unique_at));
-                    // Built in place first: a store borrowed before it moves is copied
-                    if self.tracks_keys(txn_id) {
-                        new_store.write_store().track_keys();
-                    }
-                    txn_tables.push((
-                        table_name_lower.clone().into_owned().into(),
-                        Arc::clone(&new_store),
-                    ));
-                    (Some(new_store), Some(layout))
-                }
-            }
-        };
+        let (txn_versions, admitted) = self.txn_table_store(
+            txn_id,
+            &table_name_lower,
+            &version_store,
+            matches!(table_use, TableUse::Write | TableUse::Ddl),
+            Some(names_left),
+        )?;
         let cut = match table_use {
             TableUse::ReadAsFound(cut) => cut,
             _ => crate::storage::mvcc::version_store::EVERY_WRITE,
@@ -1510,6 +1502,128 @@ impl TransactionEngineOperations for EngineOperations {
             }
         }
         false
+    }
+
+    fn versioned_writes(&self, txn_id: i64) -> SmallVec<[VersionedWrite; 2]> {
+        if !self.ddl.versioned.load(Ordering::Acquire) {
+            return SmallVec::new();
+        }
+        let candidates: SmallVec<[_; 2]> = self
+            .txn_version_stores()
+            .read()
+            .get(txn_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, source)| {
+                let local = source.read();
+                if !local.has_local_changes() {
+                    return None;
+                }
+                let schema = local.parent_store().schema();
+                let column = schema.versioning_index()?;
+                Some((Arc::clone(source), schema, column))
+            })
+            .collect();
+        candidates
+            .into_iter()
+            .map(|(source, schema, column)| VersionedWrite {
+                source,
+                column,
+                history_name: history_table_name(&schema.table_name),
+            })
+            .collect()
+    }
+
+    fn bind_versioned_writes(
+        &self,
+        txn_id: i64,
+        writes: &[VersionedWrite],
+    ) -> Result<SmallVec<[Arc<VersionStore>; 2]>> {
+        let cache = self.txn_version_stores().read();
+        let stores = self.version_stores().read();
+        let managers = self.segment_managers.read();
+        writes
+            .iter()
+            .map(|write| {
+                let local = write.source.read();
+                let parent = local.parent_store();
+                let (schema, _) = parent.schema_and_layout();
+                parent.check_layout(local.layout_bound())?;
+                if let Some(manager) = managers.get(&write.history_name) {
+                    manager.check_writable()?;
+                }
+                let history = stores
+                    .get(&write.history_name)
+                    .filter(|history| {
+                        history.is_managed_history()
+                            && schema.versioning_index() == Some(write.column)
+                    })
+                    .ok_or_else(|| Error::SchemaChanged {
+                        table: schema.table_name.clone(),
+                    })?;
+                let cached = cache
+                    .get(txn_id)
+                    .and_then(|tables| store_named(tables, &write.history_name, history));
+                if cached.is_some_and(|cached| !cached.is_over(history)) && local.writes_history() {
+                    return Err(Error::SchemaChanged {
+                        table: write.history_name.clone(),
+                    });
+                }
+                Ok(Arc::clone(history))
+            })
+            .collect()
+    }
+
+    fn stage_versioned_writes(
+        &self,
+        txn_id: i64,
+        writes: &[VersionedWrite],
+        histories: &[Arc<VersionStore>],
+        stamp: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        debug_assert_eq!(writes.len(), histories.len());
+        for (write, history) in writes.iter().zip(histories) {
+            let mut source = write.source.write_store();
+            let base = source.parent_store().schema();
+            let target = history.schema();
+            if !matches!(base.columns.last(), Some(c)
+                if c.hidden && c.name_lower == VALID_FROM && c.data_type == DataType::Timestamp)
+                || write.column + 1 != base.columns.len()
+                || target.columns.len() != base.columns.len() + 1
+                || !matches!(target.columns.last(), Some(c)
+                    if !c.hidden && c.name_lower == VALID_TO && c.data_type == DataType::Timestamp)
+                || !base.columns.iter().zip(&target.columns).all(|(from, to)| {
+                    !to.hidden
+                        && from.name_lower == to.name_lower
+                        && from.data_type == to.data_type
+                        && from.vector_dimensions == to.vector_dimensions
+                })
+            {
+                return Err(Error::internal(format!(
+                    "history table '{}' does not match the layout of '{}'",
+                    target.table_name, base.table_name
+                )));
+            }
+            let archived = source.stage_history(write.column, stamp)?;
+            drop(source);
+            if archived.is_empty() {
+                continue;
+            }
+            let (Some(local), _) =
+                self.txn_table_store(txn_id, &write.history_name, history, true, None)?
+            else {
+                return Err(Error::internal("could not enlist a history table"));
+            };
+            let mut store = local.write_store();
+            store.note_inserting();
+            for row in archived {
+                let id = history.try_next_auto_increment_id().ok_or_else(|| {
+                    Error::invalid_argument("history table row id counter exhausted")
+                })?;
+                store.put_new(id, row)?;
+            }
+        }
+        Ok(())
     }
 
     fn commit_all_tables(
@@ -1969,6 +2083,7 @@ impl TransactionEngineOperations for EngineOperations {
         }
         // A table whose existing rows this transaction claimed is left out:
         // the seal skips claimed rows, so the wait could not end
+        let history_writes = self.versioned_writes(txn_id);
         let stores: Vec<Arc<VersionStore>> = {
             let cache = self.txn_version_stores().read();
             let Some(txn_tables) = cache.get(txn_id) else {
@@ -1979,6 +2094,14 @@ impl TransactionEngineOperations for EngineOperations {
                 .iter()
                 .filter(|(_, txn_store)| !txn_store.read().holds_hot_rows())
                 .filter_map(|(table_name, _)| stores.get(table_name.as_str()).cloned())
+                .chain(history_writes.iter().filter_map(|write| {
+                    write
+                        .source
+                        .read()
+                        .writes_history()
+                        .then(|| stores.get(&write.history_name).cloned())
+                        .flatten()
+                }))
                 .collect()
         };
         let over = || stores.iter().any(|store| store.hot_bytes() >= limit);

@@ -999,11 +999,16 @@ pub(crate) fn drop_column_recorded() {
     }
 }
 
+type VersionedStageHook = Box<dyn FnOnce() -> crate::core::Result<()>>;
+
 thread_local! {
     static VERSIONING_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static VERSIONING_SETTLED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static VERSIONING_RECORDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static VERSIONING_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static VERSIONED_TURN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static VERSIONED_STAMP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static VERSIONED_STAGED_HOOK: RefCell<Option<VersionedStageHook>> = RefCell::new(None);
 }
 
 /// This thread's next statement that begins a table's history fails with
@@ -1055,6 +1060,39 @@ pub(crate) fn versioning_published() {
     }
 }
 
+/// Runs before this thread's next versioned commit waits for its turn.
+pub fn before_versioned_turn(hook: impl FnOnce() + 'static) {
+    VERSIONED_TURN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn versioned_turn_next() {
+    if let Some(hook) = VERSIONED_TURN_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Runs after the stamp is taken, outside the registry lock and before staging history.
+pub fn after_versioned_stamp(hook: impl FnOnce() + 'static) {
+    VERSIONED_STAMP_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn versioned_stamp_taken() {
+    if let Some(hook) = VERSIONED_STAMP_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Runs after the next versioned commit stages its images, before publication.
+pub fn after_versioned_stage(hook: impl FnOnce() -> crate::core::Result<()> + 'static) {
+    VERSIONED_STAGED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn versioned_staged() -> crate::core::Result<()> {
+    VERSIONED_STAGED_HOOK
+        .with(|slot| slot.borrow_mut().take())
+        .map_or(Ok(()), |hook| hook())
+}
+
 thread_local! {
     static INDEXES_PUBLISHED_HOOK:RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
@@ -1073,7 +1111,19 @@ pub(crate) fn indexes_published() {
 }
 
 thread_local! {
+    static RAW_PUBLICATION_RESERVED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RAW_PUBLICATION_MADE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Runs once the next direct publication has reserved its place and released the registry lock.
+pub fn after_raw_publication_reserved(hook: impl FnOnce() + 'static) {
+    RAW_PUBLICATION_RESERVED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn raw_publication_reserved() {
+    if let Some(hook) = RAW_PUBLICATION_RESERVED_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
 }
 
 /// Run once on this thread when its next publication outside a
@@ -1588,6 +1638,10 @@ pub(super) fn reset() {
     PIN_MANIFEST_FAILS.with(|slot| slot.set(false));
     VERSION_ROOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEXES_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    RAW_PUBLICATION_RESERVED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    VERSIONED_TURN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    VERSIONED_STAMP_HOOK.with(|slot| *slot.borrow_mut() = None);
+    VERSIONED_STAGED_HOOK.with(|slot| *slot.borrow_mut() = None);
     STATEMENT_INDEXES_HOOK.with(|slot| *slot.borrow_mut() = None);
     STATEMENT_VOLUMES_HOOK.with(|slot| *slot.borrow_mut() = None);
     IN_MEMBER_PROBED_HOOK.with(|slot| *slot.borrow_mut() = None);

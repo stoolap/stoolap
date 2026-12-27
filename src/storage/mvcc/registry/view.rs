@@ -392,13 +392,6 @@ impl TransactionRegistry {
         self.commit_log.resume_at(stamp);
     }
 
-    /// A commit stamp of its own: above the time of every commit completed
-    /// and below that of every one still to complete
-    pub(crate) fn take_stamp(&self) -> chrono::DateTime<chrono::Utc> {
-        let _txns = self.transactions.lock();
-        chrono::DateTime::from_timestamp_nanos(self.commit_log.next_time(wall_clock()))
-    }
-
     /// Waits for the turn of versioned commits and of the statements that
     /// begin or end a history, first come first served
     pub(crate) fn versioned_turn(&self) -> parking_lot::FairMutexGuard<'_, ()> {

@@ -351,7 +351,7 @@ fn what_the_history_need_not_follow_is_taken_and_survives_a_reopen() {
         refused(db, "INSERT INTO t VALUES (4, 400, 'd')", &["CHECK"]);
         refused(db, "INSERT INTO t VALUES (4, NULL, 'd')", &["null"]);
         refused(db, "INSERT INTO c VALUES (1, 9)", &["foreign key"]);
-        assert_eq!(count(db, "SELECT COUNT(valid_from) FROM t"), 2, "{layout}");
+        assert_eq!(count(db, "SELECT COUNT(valid_from) FROM t"), 3, "{layout}");
         run(db, &["DROP INDEX by_n ON t"]);
     });
 }
