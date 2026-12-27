@@ -153,29 +153,43 @@ fn a_commit_that_does_not_end_leaves_the_table_as_it_was() {
 }
 
 /// Rows a transaction published before its commit, as a raw table handle
-/// does, would begin after the history they are in
+/// does, would begin after the history they are in: refused once they are
+/// there, and from the moment the publication begins
 #[test]
 fn rows_published_before_their_commit_refuse_the_history() {
     use stoolap::storage::mvcc::version_store::TransactionVersionStore;
     use stoolap::storage::{Engine, Table};
-    let db = Database::open("memory://versioning_published_early").unwrap();
-    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
-        .unwrap();
-    let mut txn = db.engine().begin_transaction().unwrap();
-    let store = db.engine().get_version_store("t").unwrap();
-    let local = TransactionVersionStore::new(std::sync::Arc::clone(&store), txn.id());
-    let mut raw = stoolap::storage::mvcc::MVCCTable::new(txn.id(), store, local);
-    let row = vec![Value::Integer(1), Value::Integer(10)];
-    raw.insert(stoolap::core::Row::from(row)).unwrap();
-    (raw.txn_versions().unwrap().write_store().commit()).unwrap();
-    drop(raw);
-    let error = db.execute(ADD, ()).unwrap_err();
-    assert!(
-        matches!(error, Error::TableHasOpenTransactionRows { .. }),
-        "{error}"
-    );
-    txn.commit().unwrap();
-    db.execute(ADD, ()).unwrap();
-    let begun = "SELECT id, v FROM t WHERE valid_from IS NOT NULL";
-    assert_eq!(rows(&db, begun), [(1, 10)]);
+    let _guard = FailpointGuard::new();
+    for published in [true, false] {
+        let db = Database::open(&format!("memory://versioning_early_{published}")).unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+            .unwrap();
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let store = db.engine().get_version_store("t").unwrap();
+        let local = TransactionVersionStore::new(std::sync::Arc::clone(&store), txn.id());
+        let mut raw = stoolap::storage::mvcc::MVCCTable::new(txn.id(), store, local);
+        let row = vec![Value::Integer(1), Value::Integer(10)];
+        raw.insert(stoolap::core::Row::from(row)).unwrap();
+        let other = db.clone();
+        let refused = move || {
+            let added = std::thread::spawn(move || other.execute(ADD, ()));
+            let added = added.join().unwrap();
+            assert!(
+                matches!(added, Err(Error::TableHasOpenTransactionRows { .. })),
+                "published: {published}: {added:?}"
+            );
+        };
+        if published {
+            (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+            refused();
+        } else {
+            fp::before_commit_index_capture(refused);
+            (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+        }
+        drop(raw);
+        txn.commit().unwrap();
+        db.execute(ADD, ()).unwrap();
+        let begun = "SELECT id, v FROM t WHERE valid_from IS NOT NULL";
+        assert_eq!(rows(&db, begun), [(1, 10)], "published: {published}");
+    }
 }
