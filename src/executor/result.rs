@@ -23,6 +23,7 @@ use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::QueryResult;
 
 use super::expression::RowFilter;
+use super::prepared_select::LateSets;
 use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::expr::program::Program;
 use crate::expr::projection::Projection;
@@ -374,12 +375,15 @@ pub struct FilteredResult {
         <RowVec as IntoIterator>::IntoIter,
         Option<crate::core::Error>,
     )>,
+    /// The sets the filter still asks, each read when a row first needs it
+    late: Option<Box<LateSets>>,
 }
 
 // SAFETY: FilteredResult is Send because all fields are Send:
 // - Box<dyn QueryResult> is Send (trait bound)
 // - RowFilter is Send+Sync (uses Arc internally)
 // - Option<Row>, Vec<String> and the rows given first are Send
+// - LateSets is Send, as asserted where it is defined
 unsafe impl Send for FilteredResult {}
 
 impl FilteredResult {
@@ -396,6 +400,7 @@ impl FilteredResult {
             columns,
             pending_error: None,
             front: None,
+            late: None,
         }
     }
 
@@ -404,6 +409,65 @@ impl FilteredResult {
     pub(crate) fn after(mut self, front: RowVec, error: Option<crate::core::Error>) -> Self {
         self.front = Some((front.into_iter(), error));
         self
+    }
+
+    /// The same rows, the filter asking `late` for the sets it tests
+    pub(crate) fn asking(mut self, late: LateSets) -> Self {
+        self.late = Some(Box::new(late));
+        self
+    }
+
+    /// [`QueryResult::next`] while the filter asks for sets
+    #[inline(never)]
+    fn next_late(&mut self) -> bool {
+        while let Some(late) = &self.late {
+            if !self.inner.next() {
+                self.late = None;
+                self.current_row = None;
+                return false;
+            }
+            let row = self.inner.row();
+            let passes = self.filter.matches_checked_with(row, Some(&**late));
+            match passes {
+                Ok(passes) if !late.has_news() => {
+                    if passes {
+                        self.current_row = Some(self.inner.take_row());
+                        return true;
+                    }
+                }
+                passes => match self.settle_late(passes) {
+                    Ok(None) => {}
+                    Ok(row) => {
+                        self.current_row = row;
+                        return true;
+                    }
+                    Err(error) => {
+                        self.late = None;
+                        self.current_row = None;
+                        self.inner = Box::new(ExecResult::empty());
+                        self.pending_error = Some(error);
+                        return false;
+                    }
+                },
+            }
+        }
+        self.next()
+    }
+
+    /// The row the filter answered `passes` for, if it passes, once a set
+    /// that row read is settled, or the error that ends the result. What
+    /// read the sets is let go here, which may close the database, so the
+    /// row is taken from the scan first. A lost view or a changed table
+    /// comes before the row's own error
+    #[cold]
+    fn settle_late(&mut self, passes: Result<bool>) -> Result<Option<Row>> {
+        let row = matches!(passes, Ok(true)).then(|| self.inner.take_row());
+        if let Some(late) = &mut self.late
+            && !late.settle(&mut self.filter)?
+        {
+            self.late = None;
+        }
+        passes.map(|_| row)
     }
 }
 
@@ -424,6 +488,9 @@ impl QueryResult for FilteredResult {
                 self.current_row = None;
                 return false;
             }
+        }
+        if self.late.is_some() {
+            return self.next_late();
         }
         // Keep advancing until we find a row that passes the filter
         while self.inner.next() {
@@ -460,6 +527,7 @@ impl QueryResult for FilteredResult {
 
     fn close(&mut self) -> Result<()> {
         self.front = None;
+        self.late = None;
         self.inner.close()
     }
 

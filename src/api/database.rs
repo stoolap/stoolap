@@ -110,7 +110,8 @@ pub(crate) type DatabaseInnerHandle = DatabaseInner;
 
 impl DatabaseInner {
     fn session(shared: Arc<SharedEngine>) -> Arc<Self> {
-        let executor = Executor::new(Arc::clone(&shared.engine));
+        let claim: crate::executor::EngineClaim = Arc::clone(&shared) as _;
+        let executor = Executor::new(Arc::clone(&shared.engine)).with_claim(claim);
         executor.set_query_timeout_ms(shared.query_timeout_ms);
         *SESSIONS.lock() += 1;
         Arc::new(DatabaseInner { executor, shared })

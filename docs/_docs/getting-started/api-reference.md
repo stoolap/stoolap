@@ -36,7 +36,7 @@ let db = Database::open("file:///path/to/database")?;
 let db = Database::open("file:///path/to/db?sync=full&checkpoint_interval=60")?;
 ```
 
-`open_in_memory()` creates a unique, isolated instance each time. `open("memory://")` returns the same shared engine for the same DSN. Each `open` returns a new session on that engine, with its own transaction state, like `clone()`. The engine closes when the last handle on it drops, or on `close()`. An open `Transaction` counts as a handle: it keeps the engine open until it commits, rolls back or drops.
+`open_in_memory()` creates a unique, isolated instance each time. `open("memory://")` returns the same shared engine for the same DSN. Each `open` returns a new session on that engine, with its own transaction state, like `clone()`. The engine closes when the last handle on it drops, or on `close()`. An open `Transaction` counts as a handle: it keeps the engine open until it commits, rolls back or drops. So does a query result that still has to read the set of an `IN`, `ANY` or `ALL` subquery, until it has read it, ends or drops: see [Sets Read by an Open Result]({% link _docs/sql-features/subqueries.md %}#sets-read-by-an-open-result).
 
 ### Connection String Options
 

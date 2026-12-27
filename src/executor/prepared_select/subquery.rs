@@ -247,6 +247,13 @@ impl PreparedSubquery {
         self.runs == BlockRuns::Once
     }
 
+    /// Whether a block that groups runs as a statement of its own, which
+    /// opens its table itself
+    pub(super) fn runs_alone(&self) -> bool {
+        let grouping = self.grouping.as_ref();
+        grouping.is_some_and(|grouping| grouping.statement.is_some())
+    }
+
     /// Whether the block answers what `form` asks
     pub(super) fn asked_as(&self, form: Form<'_>) -> bool {
         let asked = match &self.answer {

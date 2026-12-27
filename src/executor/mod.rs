@@ -399,7 +399,14 @@ pub struct Executor {
     view_spares: parking_lot::Mutex<
         smallvec::SmallVec<[Arc<crate::storage::mvcc::registry::ViewState>; VIEW_SPARES]>,
     >,
+    /// The session's claim on its open database, None for an executor over
+    /// an engine of its caller's
+    claim: Option<EngineClaim>,
 }
+
+/// A handle's claim on an open database: the engine closes once the last
+/// one drops
+pub(crate) type EngineClaim = Arc<dyn std::any::Any + Send + Sync>;
 
 /// The view memories an executor keeps for its next statements
 const VIEW_SPARES: usize = 4;
@@ -424,6 +431,34 @@ impl Executor {
             active_transaction: TransactionSlot::new(None),
             query_planner: std::sync::OnceLock::new(),
             view_spares: parking_lot::Mutex::new(smallvec::SmallVec::new()),
+            claim: None,
+        }
+    }
+
+    /// This executor holding its session's `claim` on the database
+    pub(crate) fn with_claim(mut self, claim: EngineClaim) -> Self {
+        self.claim = Some(claim);
+        self
+    }
+
+    /// An executor for the sets a result reads past its statement's call: it
+    /// shares this one's engine, plans and caches, has no transaction, and
+    /// holds the session's claim, as the result is one more handle until the
+    /// sets are read
+    pub(crate) fn for_late_sets(&self) -> Self {
+        Self {
+            engine: Arc::clone(&self.engine),
+            default_isolation_level: AtomicU8::new(
+                self.default_isolation_level.load(Ordering::Relaxed),
+            ),
+            query_timeout_ms: Arc::clone(&self.query_timeout_ms),
+            query_cache: Arc::clone(&self.query_cache),
+            semantic_cache: Arc::clone(&self.semantic_cache),
+            statement_gate: RwLock::new(()),
+            active_transaction: TransactionSlot::new(None),
+            query_planner: std::sync::OnceLock::new(),
+            view_spares: parking_lot::Mutex::new(smallvec::SmallVec::new()),
+            claim: self.claim.clone(),
         }
     }
 
@@ -445,6 +480,7 @@ impl Executor {
             })),
             query_planner: std::sync::OnceLock::new(),
             view_spares: parking_lot::Mutex::new(smallvec::SmallVec::new()),
+            claim: None,
         }
     }
 
@@ -1127,6 +1163,9 @@ impl Executor {
                 }
                 if let Some(view) = view {
                     owned = owned.into_statement_view(view);
+                    if select && txn_id.is_none() {
+                        owned = owned.into_late_sets();
+                    }
                     if let Some(miss) = semantic_miss {
                         owned = owned.into_semantic_miss(miss);
                     }

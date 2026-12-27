@@ -64,10 +64,25 @@ impl Executor {
         let mut reads = Reads {
             executor: self,
             names: Vec::new(),
+            binds_ctes: false,
         };
         walk(&mut reads);
         let unchanged = self.engine.schema_epoch() == epoch;
         PlanValidity::new(epoch, unchanged.then(|| reads.names.into()))
+    }
+
+    /// The names `stmt` reads its rows from, lower case: tables, views and
+    /// the CTEs around it; None when it has a WITH of its own, whose names
+    /// stand in for them
+    pub(crate) fn names_read(&self, stmt: &SelectStatement) -> Option<Vec<SmartString>> {
+        let mut reads = Reads {
+            executor: self,
+            names: Vec::new(),
+            binds_ctes: false,
+        };
+        reads.select(stmt);
+        let names = reads.names.into_iter().map(|(name, _)| name);
+        (!reads.binds_ctes).then(|| names.collect())
     }
 }
 
@@ -75,6 +90,8 @@ impl Executor {
 struct Reads<'a> {
     executor: &'a Executor,
     names: Vec<(SmartString, u64)>,
+    /// A statement of the walk has a WITH
+    binds_ctes: bool,
 }
 
 impl Reads<'_> {
@@ -114,6 +131,7 @@ impl Reads<'_> {
     }
 
     fn with(&mut self, with: Option<&WithClause>) {
+        self.binds_ctes |= with.is_some();
         for cte in with.iter().flat_map(|with| &with.ctes) {
             self.select(&cte.query);
         }

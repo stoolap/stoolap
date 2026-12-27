@@ -984,7 +984,8 @@ impl Executor {
     /// The `rows` of a flowing read that pass its WHERE `bound`: those
     /// [`Self::flowing_front`] judged in the call when it asks `runner` a
     /// set, then the rest as they are read; and how many come from the call,
-    /// which `distinct` has told apart
+    /// which `distinct` has told apart. The rows of a statement `late` names
+    /// are all judged as they are read, each set read when one needs it
     #[inline(never)]
     fn flowing_filter(
         mut rows: Box<dyn QueryResult>,
@@ -992,9 +993,12 @@ impl Executor {
         projection: &PreparedProjection,
         distinct: Option<&mut DistinctRows>,
         wanted: Option<usize>,
-        ctx: &ExecutionContext,
+        (ctx, late): (&ExecutionContext, Option<&Arc<PreparedSelect>>),
     ) -> Result<(Box<dyn QueryResult>, usize)> {
-        let front = match bound.asks_the_run() {
+        let late = late
+            .filter(|_| bound.asks_the_run())
+            .and_then(|prepared| LateSets::of(runner, prepared, &bound.program, ctx));
+        let front = match bound.asks_the_run() && late.is_none() {
             true => {
                 let run = (runner, &mut bound);
                 // The output of a statement that asks a set flows only as
@@ -1020,7 +1024,10 @@ impl Executor {
             shared.unwrap_or_else(|| CompactArc::new(rows.columns().to_vec()))
         };
         let rows: Box<dyn QueryResult> = match front {
-            None => Box::new(filtered(rows)),
+            None => match late {
+                Some(late) => Box::new(filtered(rows).asking(late)),
+                None => Box::new(filtered(rows)),
+            },
             Some((front, After::Rest)) => Box::new(filtered(rows).after(front, None)),
             Some((front, After::Nothing)) => {
                 Box::new(ExecutorResult::with_arc_columns(names(&*rows), front))
@@ -2064,6 +2071,15 @@ impl Executor {
                 if let Some(bound) = bound {
                     let (run, seen) = ((&runner, bound), seen.as_mut());
                     let wanted = seen.as_ref().and_then(|_| wanted());
+                    // Rows the call itself sorts, merges, skips or counts
+                    // need their sets before it returns
+                    let flows_past_the_call = read_whole
+                        && stmt.order_by.is_empty()
+                        && stmt.limit.is_none()
+                        && stmt.offset.is_none()
+                        && stmt.distinct_on.is_empty()
+                        && stmt.set_operations.is_empty();
+                    let ctx = (ctx, flows_past_the_call.then_some(&prepared));
                     (rows, known) = Self::flowing_filter(rows, run, projection, seen, wanted, ctx)?;
                 }
                 if offset > 0 {

@@ -42,6 +42,7 @@ mod index_build_commits_test;
 mod isolation_level_test;
 mod join_sees_own_updates_test;
 mod large_insert_transaction_test;
+mod late_set_test;
 mod local_key_reads_test;
 mod mvcc_isolation_sql_test;
 mod noview_commit_window_test;
