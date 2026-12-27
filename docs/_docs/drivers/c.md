@@ -89,7 +89,7 @@ The API uses four opaque handle types. Each handle is created by a specific func
 | `StoolapDB` | `stoolap_open`, `stoolap_open_in_memory`, `stoolap_clone` | `stoolap_close` | NULL-safe close (no-op) |
 | `StoolapStmt` | `stoolap_prepare` | `stoolap_stmt_finalize` | NULL-safe finalize (no-op). Keeps the database engine alive. |
 | `StoolapTx` | `stoolap_begin`, `stoolap_begin_with_isolation` | `stoolap_tx_commit` or `stoolap_tx_rollback` | Handle consumed on commit/rollback regardless of success or failure. Keeps the database engine alive. |
-| `StoolapRows` | `stoolap_query`, `stoolap_query_params`, `stoolap_query_named`, `stoolap_stmt_query`, `stoolap_stmt_query_named`, `stoolap_tx_query*`, `stoolap_tx_stmt_query*` | `stoolap_rows_close` | Must be closed even after `STOOLAP_DONE`. NULL-safe close (no-op). The `*_all` functions create no rows handle. |
+| `StoolapRows` | `stoolap_query`, `stoolap_query_params`, `stoolap_query_named`, `stoolap_stmt_query`, `stoolap_stmt_query_named`, `stoolap_tx_query*`, `stoolap_tx_stmt_query*` | `stoolap_rows_close` | Must be closed even after `STOOLAP_DONE`. NULL-safe close (no-op). Keeps the database engine alive while it still has the set of an `IN`, `ANY` or `ALL` subquery to read. The `*_all` functions create no rows handle. |
 
 **Important**: `stoolap_tx_commit()` and `stoolap_tx_rollback()` free the transaction handle whether they succeed or fail. After calling either function, the `StoolapTx` pointer is invalid.
 

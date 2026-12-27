@@ -15,6 +15,9 @@
 use super::*;
 
 mod blocks;
+mod late;
+
+pub(crate) use late::LateSets;
 
 /// One execution of a prepared statement. Each subquery has its own
 /// parameter buffer: the statement's parameters, then every slot, its
@@ -137,9 +140,25 @@ impl<'a> PreparedRunner<'a> {
         inner_ctx: &ExecutionContext,
         through: Option<&dyn Transaction>,
     ) -> Result<Option<BlockTables>> {
+        Self::open_tables_of(executor, prepared, inner_ctx, through, |_| true)
+    }
+
+    /// [`Self::open_tables`] for the subqueries `reads` names by their ids;
+    /// the run asks no other
+    fn open_tables_of(
+        executor: &Executor,
+        prepared: &PreparedBlocks,
+        inner_ctx: &ExecutionContext,
+        through: Option<&dyn Transaction>,
+        reads: impl Fn(usize) -> bool,
+    ) -> Result<Option<BlockTables>> {
         let schema_epoch = executor.engine.schema_epoch();
         let mut tables = BlockInputs::with_capacity(prepared.subqueries.len());
-        for sq in &prepared.subqueries {
+        for (index, sq) in prepared.subqueries.iter().enumerate() {
+            if !reads(index) {
+                tables.push(None);
+                continue;
+            }
             if let Some(source) = &sq.source {
                 if matches!(source, BlockSource::Function(..))
                     && sq.order.as_ref().is_some_and(|order| {
@@ -165,8 +184,7 @@ impl<'a> PreparedRunner<'a> {
                 continue;
             }
             // A block run as a statement of its own opens its table itself
-            let runs_alone = sq.grouping.as_ref().is_some_and(|g| g.statement.is_some());
-            let (Some(name), false) = (&sq.table, runs_alone) else {
+            let (Some(name), false) = (&sq.table, sq.runs_alone()) else {
                 tables.push(None);
                 continue;
             };

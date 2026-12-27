@@ -20,6 +20,7 @@ use std::cell::RefCell;
 use crate::common::CompactArc;
 use crate::core::{ParamVec, Result, Row};
 use crate::executor::context::ExecutionContext;
+use crate::expr::ops::Op;
 use crate::expr::program::SharedProgram;
 use crate::expr::vm::{ExecuteContext, ExprVM, SubqueryExecutor};
 
@@ -61,6 +62,18 @@ impl RowFilter {
         }
     }
 
+    /// Whether the program asks a block of the statement's run
+    pub(crate) fn asks_blocks(&self) -> bool {
+        self.bound.program.has_subqueries()
+    }
+
+    /// Takes each op `known` answers now as its answer
+    pub(crate) fn learn(&mut self, known: impl Fn(&Op) -> Option<Op>) {
+        if let Some(program) = self.bound.program.bind_with(known) {
+            self.bound.program = CompactArc::new(program);
+        }
+    }
+
     /// Whether every thread may run this filter as it is, without a
     /// [`Self::worker`] of its own
     #[cfg(feature = "parallel")]
@@ -94,15 +107,27 @@ impl RowFilter {
         row: &Row,
         blocks: Option<&dyn SubqueryExecutor>,
     ) -> Result<bool> {
-        VM.with(|vm| {
+        // Kept out of what the closure returns: a `Result` would be copied
+        // whole for each row, a load that waits for the narrower stores
+        // before it
+        let mut error = None;
+        let passes = VM.with(|vm| {
             let ctx = self.bound.context(ExecuteContext::new(row), blocks);
             // A filter calling a function that runs a filter again on this
             // thread gets a fresh VM
-            match vm.try_borrow_mut() {
+            let passes = match vm.try_borrow_mut() {
                 Ok(mut vm) => vm.execute_bool_checked(&self.bound.program, &ctx),
                 Err(_) => ExprVM::new().execute_bool_checked(&self.bound.program, &ctx),
-            }
-        })
+            };
+            passes.unwrap_or_else(|e| {
+                error = Some(e);
+                false
+            })
+        });
+        match error {
+            None => Ok(passes),
+            Some(e) => Err(e),
+        }
     }
 
     /// Filter a RowVec in-place, removing rows that don't match.

@@ -181,7 +181,7 @@ use rewrite::{
 };
 pub(crate) use rewrite::{bounds_first_branch, first_branch_of, prepared_branch, BranchBound};
 pub(super) use rewrite::{names_any, qualifies_outside_aggregates};
-pub(crate) use runner::{Bound, PreparedRunner, SiteRunner};
+pub(crate) use runner::{Bound, LateSets, PreparedRunner, SiteRunner};
 use select::{HeldCalls, RowsRead, SourcePrograms};
 pub(crate) use select::{PreparedCalls, PreparedSelect};
 pub(crate) use side_rows::SideRows;

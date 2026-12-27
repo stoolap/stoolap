@@ -924,9 +924,15 @@ impl PreparedRunner<'_> {
         if !self.prepared.subqueries.get(index)?.uncorrelated() {
             return None;
         }
-        let Some(BlockAnswer::Members(set)) = self.blocks[index].members.get() else {
-            return None;
-        };
+        match self.blocks[index].members.get() {
+            Some(BlockAnswer::Members(set)) => Self::set_op(set),
+            _ => None,
+        }
+    }
+
+    /// The test over the members `set` holds; None when one failed for a
+    /// candidate
+    pub(super) fn set_op(set: &KeptMembers) -> Option<Op> {
         if set.failed.is_some() {
             return None;
         }

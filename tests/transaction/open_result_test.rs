@@ -15,9 +15,11 @@
 //! A result still being read while something else happens: a statement whose
 //! WHERE tests the set of a subquery gives its first row, then another
 //! connection or its own writes, changes or drops a table, ends the
-//! transaction, or the deadline passes. The set of `u` is read before the
-//! first row, so what happens to `u` alone never shows in the rest. No
-//! statement waits for an open result.
+//! transaction, or the deadline passes. Once the set of `u` is read, what
+//! happens to `u` alone never shows in the rest. An autocommit statement
+//! reads it when a row first needs it, so until then a table taken away and
+//! a change of `u`'s columns end the result at that row. No statement waits
+//! for an open result.
 
 #![cfg(feature = "test-failpoints")]
 
@@ -30,24 +32,47 @@ use stoolap::executor::DeadlineSite;
 use stoolap::test_failpoints as fp;
 use stoolap::{Database, Error, IsolationLevel, Rows};
 
-/// Its rows are read from the scan as the caller asks for them
-const STREAMED: &str = "SELECT id FROM t WHERE v = 1 OR id IN (SELECT x FROM u)";
-/// Its rows are all read before the call returns
+/// How a statement's rows are read
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Path {
+    /// From the scan as the caller asks for them; the second needs the set
+    Unread,
+    /// From the scan as the caller asks for them; the first needs the set
+    Streamed,
+    /// All before the call returns
+    Called,
+}
+
+pub(super) const UNREAD: &str = "SELECT id FROM t WHERE v = 1 OR id IN (SELECT x FROM u)";
+pub(super) const STREAMED: &str = "SELECT id FROM t WHERE id IN (SELECT x FROM u) OR v = 1";
 const IN_THE_CALL: &str = "SELECT id FROM t WHERE v = 1 OR id IN (SELECT x FROM u) LIMIT 1000";
 
-const PATHS: [(&str, bool); 2] = [(STREAMED, true), (IN_THE_CALL, false)];
+const PATHS: [(&str, Path); 3] = [
+    (UNREAD, Path::Unread),
+    (STREAMED, Path::Streamed),
+    (IN_THE_CALL, Path::Called),
+];
 
 /// 3,000 rows of `t`, past a hot scan's first steps, of which the statements
 /// answer the first and the two `u` names, in memory or sealed in a file
-fn open(name: &str, sealed: bool, dir: &tempfile::TempDir) -> Database {
-    let db = Database::open(&match sealed {
-        true => format!(
-            "file://{}?checkpoint_interval=3600&sync_mode=none",
-            dir.path().display()
-        ),
+pub(super) fn open(name: &str, sealed: bool, dir: &tempfile::TempDir) -> Database {
+    let dsn = match sealed {
+        true => file_dsn(dir),
         false => format!("memory://open_result_{name}"),
-    })
-    .unwrap();
+    };
+    open_at(&dsn, sealed)
+}
+
+pub(super) fn file_dsn(dir: &tempfile::TempDir) -> String {
+    format!(
+        "file://{}?checkpoint_interval=3600&sync_mode=none",
+        dir.path().display()
+    )
+}
+
+/// [`open`] at `dsn`, which holds nothing yet
+pub(super) fn open_at(dsn: &str, sealed: bool) -> Database {
+    let db = Database::open(dsn).unwrap();
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER, one INTEGER DEFAULT 1)",
         "CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER)",
@@ -66,12 +91,12 @@ fn open(name: &str, sealed: bool, dir: &tempfile::TempDir) -> Database {
     db
 }
 
-fn next(rows: &mut Rows) -> Option<Result<i64, Error>> {
+pub(super) fn next(rows: &mut Rows) -> Option<Result<i64, Error>> {
     rows.next().map(|row| row.and_then(|row| row.get(0)))
 }
 
 /// The ids still to come and the error that ends them
-fn rest(mut rows: Rows) -> (Vec<i64>, Option<Error>) {
+pub(super) fn rest(mut rows: Rows) -> (Vec<i64>, Option<Error>) {
     let mut ids = Vec::new();
     while let Some(id) = next(&mut rows) {
         match id {
@@ -80,6 +105,26 @@ fn rest(mut rows: Rows) -> (Vec<i64>, Option<Error>) {
         }
     }
     (ids, None)
+}
+
+/// Notes in `missed` when what is left of `rows` is not `ids` and then `end`
+pub(super) fn note_rest(
+    missed: &mut Vec<String>,
+    rows: Rows,
+    (ids, end): (&[i64], Option<Error>),
+    case: &str,
+) {
+    let got = rest(rows);
+    if got != (ids.to_vec(), end.clone()) {
+        missed.push(format!("{case}: {got:?}, not {ids:?} and {end:?}"));
+    }
+}
+
+/// The error of a set not read before `table` changed
+pub(super) fn changed(table: &str) -> Error {
+    Error::SchemaChanged {
+        table: table.to_string(),
+    }
 }
 
 /// `rows`' first id, and whether a view is registered behind it
@@ -105,7 +150,10 @@ fn assert_rest(rows: Rows, want: &[i64], hot_stream: bool, lost: bool, case: &st
 
 /// Runs `work` on a thread of its own, which must end by itself and wait
 /// for no lock that has a hook
-fn without_waiting<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) fn without_waiting<T: Send + 'static>(
+    what: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || {
         let waits = Rc::new(RefCell::new(Vec::new()));
@@ -126,12 +174,22 @@ fn without_waiting<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Sen
     out
 }
 
-/// What another connection does, and whether it takes rows away from every
-/// view: a truncate or a drop does, whichever its table
-const EVENTS: &[(bool, &[&str])] = &[
-    (false, &[]),
+/// What an event is to a result still open
+#[derive(Clone, Copy, PartialEq)]
+enum Does {
+    Nothing,
+    /// Takes rows away from every view, as a truncate or a drop does
+    /// whichever its table
+    TakesRows,
+    /// Changes the columns of `u` or what its name stands for
+    ChangesU,
+}
+
+/// What another connection does
+const EVENTS: &[(Does, &[&str])] = &[
+    (Does::Nothing, &[]),
     (
-        false,
+        Does::Nothing,
         &[
             "DELETE FROM t WHERE id = 2800",
             "UPDATE t SET v = 1 WHERE id = 2700",
@@ -139,19 +197,28 @@ const EVENTS: &[(bool, &[&str])] = &[
         ],
     ),
     (
-        false,
+        Does::Nothing,
         &[
             "DELETE FROM u WHERE id = 1",
             "INSERT INTO u VALUES (3, 2700)",
         ],
     ),
-    (true, &["TRUNCATE TABLE t"]),
-    (true, &["TRUNCATE TABLE u"]),
-    (true, &["TRUNCATE TABLE other"]),
-    (true, &["DROP TABLE t"]),
-    (true, &["DROP TABLE u"]),
     (
-        true,
+        Does::Nothing,
+        &[
+            "DELETE FROM u WHERE id = 1",
+            "UPDATE u SET x = 2700 WHERE id = 2",
+            "PRAGMA CHECKPOINT",
+            "VACUUM",
+        ],
+    ),
+    (Does::TakesRows, &["TRUNCATE TABLE t"]),
+    (Does::TakesRows, &["TRUNCATE TABLE u"]),
+    (Does::TakesRows, &["TRUNCATE TABLE other"]),
+    (Does::TakesRows, &["DROP TABLE t"]),
+    (Does::TakesRows, &["DROP TABLE u"]),
+    (
+        Does::TakesRows,
         &[
             "DROP TABLE t",
             "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
@@ -159,34 +226,63 @@ const EVENTS: &[(bool, &[&str])] = &[
         ],
     ),
     (
-        true,
+        Does::TakesRows,
         &[
             "DROP TABLE u",
             "CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER)",
             "INSERT INTO u VALUES (1, 2700)",
         ],
     ),
-    (false, &["ALTER TABLE t ADD COLUMN w INTEGER DEFAULT 5"]),
-    (false, &["ALTER TABLE u ADD COLUMN w INTEGER DEFAULT 5"]),
-    (false, &["ALTER TABLE t DROP COLUMN v"]),
-    (false, &["ALTER TABLE u DROP COLUMN x"]),
-    (false, &["ALTER TABLE t RENAME TO t2"]),
-    (false, &["ALTER TABLE u RENAME TO u2"]),
-    (false, &["CREATE TABLE fresh (id INTEGER PRIMARY KEY)"]),
-    (false, &["CREATE INDEX t_v ON t (v)"]),
-    (false, &["PRAGMA CHECKPOINT"]),
-    (false, &["VACUUM"]),
+    (
+        Does::Nothing,
+        &["ALTER TABLE t ADD COLUMN w INTEGER DEFAULT 5"],
+    ),
+    (
+        Does::ChangesU,
+        &["ALTER TABLE u ADD COLUMN w INTEGER DEFAULT 5"],
+    ),
+    (Does::Nothing, &["ALTER TABLE t DROP COLUMN v"]),
+    (Does::ChangesU, &["ALTER TABLE u DROP COLUMN x"]),
+    // The column is back under its name and type, without its values
+    (
+        Does::ChangesU,
+        &[
+            "ALTER TABLE u DROP COLUMN x",
+            "ALTER TABLE u ADD COLUMN x INTEGER",
+        ],
+    ),
+    (Does::ChangesU, &["ALTER TABLE u RENAME COLUMN x TO y"]),
+    (Does::Nothing, &["ALTER TABLE t RENAME TO t2"]),
+    (Does::ChangesU, &["ALTER TABLE u RENAME TO u2"]),
+    (
+        Does::ChangesU,
+        &[
+            "ALTER TABLE u RENAME TO u2",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY, x INTEGER)",
+        ],
+    ),
+    (
+        Does::Nothing,
+        &["CREATE TABLE fresh (id INTEGER PRIMARY KEY)"],
+    ),
+    (Does::Nothing, &["CREATE INDEX t_v ON t (v)"]),
+    (Does::Nothing, &["CREATE INDEX u_x ON u (x)"]),
+    (Does::Nothing, &["PRAGMA CHECKPOINT"]),
+    (Does::Nothing, &["VACUUM"]),
 ];
 
 /// Only a scan of sealed rows notices that rows were taken away, and it does
-/// at its end: each row still comes, then the error
+/// at its end: each row still comes, then the error. A set not read yet
+/// notices at once, and also that `u` changed
 #[test]
-fn what_another_connection_does_shows_only_as_a_lost_view_of_sealed_rows() {
+fn what_another_connection_does_shows_as_a_lost_view_or_an_unread_set() {
+    let mut missed = Vec::new();
     let mut n = 0;
     for sealed in [false, true] {
-        for (sql, streamed) in PATHS {
+        for (sql, path) in PATHS {
+            let streamed = path != Path::Called;
             for begin in [false, true] {
-                for (takes_rows, others) in EVENTS {
+                for (does, others) in EVENTS {
                     n += 1;
                     let case = format!("sealed {sealed}, BEGIN {begin}: {sql}; others: {others:?}");
                     let dir = tempfile::tempdir().unwrap();
@@ -203,13 +299,27 @@ fn what_another_connection_does_shows_only_as_a_lost_view_of_sealed_rows() {
                             other.execute(sql, ()).unwrap();
                         }
                     });
-                    let lost = sealed && streamed && *takes_rows;
-                    assert_rest(rows, &[2800, 2900], streamed && !sealed, lost, &case);
+                    // A transaction's statement read the set in its call
+                    let unread = path == Path::Unread && !begin;
+                    match does {
+                        Does::TakesRows if unread => {
+                            let want = (&[][..], Some(Error::ViewOvertaken));
+                            note_rest(&mut missed, rows, want, &case);
+                        }
+                        Does::ChangesU if unread => {
+                            note_rest(&mut missed, rows, (&[], Some(changed("u"))), &case);
+                        }
+                        _ => {
+                            let lost = sealed && streamed && *does == Does::TakesRows;
+                            assert_rest(rows, &[2800, 2900], streamed && !sealed, lost, &case);
+                        }
+                    }
                     assert_eq!(db.engine().registry().min_reader_seq(), None, "{case}");
                 }
             }
         }
     }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
 }
 
 /// Where the reading session runs its statement
@@ -273,12 +383,13 @@ const LATER_ALONE: &[&[&str]] = &[
 /// One statement of `reader` on `db`, after `written` and before `later`
 fn own_session(
     db: &Database,
-    (sql, streamed, sealed): (&str, bool, bool),
+    (sql, path, sealed): (&str, Path, bool),
     (reader, level): (Reader, IsolationLevel),
     (writes, in_t, want): Written,
     later: &'static [&'static str],
-    case: &str,
+    (missed, case): (&mut Vec<String>, &str),
 ) {
+    let streamed = path != Path::Called;
     let snapshot = level == IsolationLevel::SnapshotIsolation;
     let session = db.clone();
     session
@@ -328,7 +439,12 @@ fn own_session(
         }
         (session, handle)
     });
-    let lost = sealed && own_view && later.contains(&TRUNCATE);
+    let truncated = later.contains(&TRUNCATE);
+    if truncated && path == Path::Unread && reader == Reader::Alone && !snapshot {
+        note_rest(missed, rows, (&[], Some(Error::ViewOvertaken)), case);
+        return;
+    }
+    let lost = sealed && own_view && truncated;
     // The error comes after the sealed rows and before the hot one
     let want = match lost && in_t {
         true => &want[..want.len() - 1],
@@ -338,13 +454,14 @@ fn own_session(
 }
 
 /// The result keeps what its transaction saw, its own rows included, also
-/// once that has ended: only a truncate after the end is met, as above, and
-/// not under a snapshot
+/// once that has ended, and one of no transaction what its statement saw:
+/// only a truncate is met, as above, and not under a snapshot
 #[test]
 fn what_its_own_session_does_leaves_an_open_result_as_it_was() {
+    let mut missed = Vec::new();
     let mut n = 0;
     for sealed in [false, true] {
-        for (sql, streamed) in PATHS {
+        for (sql, path) in PATHS {
             for level in [
                 IsolationLevel::ReadCommitted,
                 IsolationLevel::SnapshotIsolation,
@@ -363,26 +480,35 @@ fn what_its_own_session_does_leaves_an_open_result_as_it_was() {
                             );
                             let dir = tempfile::tempdir().unwrap();
                             let db = open(&format!("own_{n}"), sealed, &dir);
-                            let read = (sql, streamed, sealed);
-                            own_session(&db, read, (reader, level), *own, next, &case);
+                            let read = (sql, path, sealed);
+                            let note = (&mut missed, &*case);
+                            own_session(&db, read, (reader, level), *own, next, note);
                         }
                     }
                 }
             }
         }
     }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
 }
 
-/// What an open result can hold: `t` and `u`, by the owners of their stores,
-/// a transaction and a registered view
-fn held(db: &Database) -> (usize, usize, usize, bool) {
+/// What an open result can hold: the engine, by its owners, and `t` and `u`,
+/// by the owners of their stores, a transaction and a registered view
+pub(super) fn held(db: &Database) -> (usize, (usize, usize, usize, bool)) {
     let [t, u] = ["t", "u"].map(|name| {
         let store = db.engine().get_version_store(name).unwrap();
         Arc::strong_count(&store)
     });
     let registry = db.engine().registry();
     let view = registry.min_reader_seq().is_some();
-    (t, u, registry.active_count(), view)
+    let engine = Arc::strong_count(db.engine());
+    (engine, (t, u, registry.active_count(), view))
+}
+
+/// Drops the sets this thread kept from earlier runs, which a call takes in
+/// place of a read: a session that ends clears them
+pub(super) fn forget_kept_sets(db: &Database) {
+    drop(db.clone());
 }
 
 #[test]
@@ -390,21 +516,38 @@ fn an_open_result_moves_between_threads_and_ends_with_nothing_held() {
     // An hour: only the hook passes it
     const TIMEOUT: u64 = 3_600_000;
     for sealed in [false, true] {
-        for (sql, streamed) in PATHS {
+        for (sql, path) in PATHS {
+            let streamed = path != Path::Called;
             let case = format!("sealed {sealed}: {sql}");
             let dir = tempfile::tempdir().unwrap();
-            let db = open(&format!("held_{streamed}"), sealed, &dir);
+            let db = open(&format!("held_{path:?}"), sealed, &dir);
             let idle = held(&db);
-            assert_eq!((idle.2, idle.3), (0, false), "{case}");
+            let (engine, (t, u, active, view)) = idle;
+            assert_eq!((active, view), (0, false), "{case}");
             // A hot scan holds its store beside the view, and `u` is let go
             let hot = usize::from(streamed && !sealed);
-            let open = (idle.0 + hot, idle.1, 0, streamed);
+            let open = (t + hot, u, 0, streamed);
             let start = |sql: &str| {
+                forget_kept_sets(&db);
                 let mut rows = db.query_with_timeout(sql, (), TIMEOUT).unwrap();
                 assert_eq!(next(&mut rows).unwrap().unwrap(), 1, "{case}");
-                assert_eq!(held(&db), open, "{case}: open");
+                let (owners, now) = held(&db);
+                assert_eq!(now, open, "{case}: open");
+                // An unread set is read through the engine
+                assert_eq!(owners > engine, path == Path::Unread, "{case}: the engine");
                 rows
             };
+
+            // Once the set is read nothing holds the engine
+            let mut rows = start(sql);
+            assert_eq!(next(&mut rows).unwrap().unwrap(), 2800, "{case}");
+            assert_eq!(held(&db), (engine, open), "{case}: the set read");
+            drop(rows);
+            // Nor when the call takes the set an earlier run kept
+            let mut rows = db.query(sql, ()).unwrap();
+            assert_eq!(next(&mut rows).unwrap().unwrap(), 1, "{case}");
+            assert_eq!(held(&db), (engine, open), "{case}: a kept set");
+            drop(rows);
 
             // Read to its end on another thread
             let rows = start(sql);

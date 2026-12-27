@@ -673,6 +673,10 @@ pub struct ExecutionContext {
     /// The bounds every AS OF of the statement resolves against, taken at
     /// its start; behind an Arc, as few statements have one
     historical_cut: Option<Arc<HistoricalCut>>,
+    /// Whether the statement is an autocommit SELECT under a view it took
+    /// itself, whose result may read a set past the call; no statement
+    /// inside it is one
+    late_sets: bool,
 }
 
 /// The counts a statement at `depth` read before its rows
@@ -766,6 +770,7 @@ impl ExecutionContext {
             literal_params: false,
             read_counts: None,
             historical_cut: None,
+            late_sets: false,
         }
     }
 
@@ -889,6 +894,7 @@ impl ExecutionContext {
             literal_params: false,
             read_counts: None,
             historical_cut: None,
+            late_sets: false,
         }
     }
 
@@ -912,6 +918,7 @@ impl ExecutionContext {
             literal_params: false,
             read_counts: None,
             historical_cut: self.historical_cut.clone(),
+            late_sets: false,
         }
     }
 
@@ -979,6 +986,7 @@ impl ExecutionContext {
             literal_params: false,
             read_counts: self.read_counts.clone(),
             historical_cut: self.historical_cut.clone(),
+            late_sets: self.late_sets,
         }
     }
 
@@ -1028,6 +1036,27 @@ impl ExecutionContext {
     pub(crate) fn into_statement_view(mut self, view: StatementView) -> Self {
         self.statement_view = Some(view);
         self
+    }
+
+    /// This context, an autocommit SELECT's own copy under the view it took
+    /// itself, letting its result read a set past the call. One that reads
+    /// AS OF reads its sets in the call, as its view keeps no old version,
+    /// and so does one given a snapshot, which may hold writes of its own
+    pub(crate) fn into_late_sets(mut self) -> Self {
+        self.late_sets = self.historical_cut.is_none() && self.statement_snapshot.is_none();
+        self
+    }
+
+    /// What a result that reads its sets past the call reads them in, when
+    /// the statement may leave them to it: this context with its view and
+    /// without its snapshot, which would count the result as a reader
+    pub(crate) fn for_late_sets(&self) -> Option<Self> {
+        let view = self.statement_view().filter(|_| self.late_sets)?.clone();
+        let mut ctx = self.clone();
+        ctx.statement_snapshot = None;
+        ctx.statement_view = Some(view);
+        ctx.late_sets = false;
+        Some(ctx)
     }
 
     /// The bounds the statement's AS OF reads resolve against, if it took them
@@ -1144,6 +1173,7 @@ impl ExecutionContext {
             literal_params: self.literal_params,
             read_counts: self.read_counts.clone(),
             historical_cut: self.historical_cut.clone(),
+            late_sets: false,
         }
     }
 
@@ -1295,6 +1325,30 @@ mod tests {
                 .is_some_and(|kept| Arc::ptr_eq(&kept.spare(), &view.spare())));
         }
         assert!(ExecutionContext::new().statement_view().is_none());
+    }
+
+    /// Only the statement that took its view leaves sets to its result: none
+    /// inside it, and none whose caller gave the view
+    #[test]
+    fn a_statement_under_a_view_of_its_own_may_leave_its_sets_to_the_result() {
+        let db = table_of_one_row("ctx_late_sets");
+        let view = db.engine().registry().capture_view();
+        let given = ExecutionContext::new().with_statement_view(view.clone());
+        assert!(given.for_late_sets().is_none());
+        let own = given.into_late_sets();
+        let late = own.for_late_sets().unwrap();
+        let kept = late.statement_view().unwrap();
+        assert!(Arc::ptr_eq(&kept.spare(), &view.spare()));
+        assert!(late.for_late_sets().is_none(), "a set's own sets");
+        let bound = own.with_cte_data(Arc::new(CteDataMap::default()));
+        assert!(bound.for_late_sets().is_some(), "past its WITH");
+        for inside in [
+            own.with_incremented_view_depth(),
+            own.with_incremented_query_depth(),
+            own.with_transaction_id(1),
+        ] {
+            assert!(inside.for_late_sets().is_none());
+        }
     }
 
     #[test]

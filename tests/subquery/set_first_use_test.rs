@@ -131,8 +131,11 @@ fn run(db: &Database, mode: Mode, sql: &str, params: &[i64]) -> Got {
     (rows.map_err(|error| (error, asked)), set_calls)
 }
 
-/// The calls of `NEXT_COUNT()` and of `SET_COUNT()` since a statement began
-fn calls() -> (i64, i64) {
+/// The calls of `NEXT_COUNT()` and of `SET_COUNT()`
+type Asked = (i64, i64);
+
+/// The calls since a statement began
+fn calls() -> Asked {
     let set_calls = SET_CALLS.load(Ordering::Relaxed);
     (CALLS.load(Ordering::Relaxed) - set_calls, set_calls)
 }
@@ -432,25 +435,37 @@ const MORE: [&str; 4] = [
 ];
 
 /// What a statement whose caller drops it after its first row had asked by
-/// then: the rows its WHERE was asked of and the calls of `SET_COUNT()`. The
-/// call reads on until the sets the WHERE asks are read, so where no row
-/// needs one it reads every row
-const IN_THE_CALL: &[(&str, (i64, i64))] = &[
+/// then: the rows its WHERE was asked of and the calls of `SET_COUNT()`, in a
+/// transaction and in autocommit. In a transaction the call reads on until
+/// the sets the WHERE asks are read, so where no row needs one it reads every
+/// row. In autocommit the call reads nothing, and the reader pays for the
+/// rows it takes
+const IN_THE_CALL: &[(&str, Asked, Asked)] = &[
     (
         "NEXT_COUNT() <= 1000 OR t.id IN (SELECT SET_COUNT() FROM u)",
         (1000, 0),
+        (1, 0),
     ),
     // The row that reads the set is the last one the call reads
     (
         "NEXT_COUNT() <= 7 OR t.id IN (SELECT SET_COUNT() + 5000 FROM u)",
         (8, 1),
+        (1, 0),
     ),
-    (EACH_ROW, (1, 1)),
+    (EACH_ROW, (1, 1), (1, 1)),
     // Of two sets the later one ends it
     (
         "NEXT_COUNT() <= 3 OR t.id IN (SELECT SET_COUNT() + 5000 FROM u) \
          OR t.id > 9 AND t.id IN (SELECT SET_COUNT() + 5000 FROM u WHERE id = 1)",
         (10, 2),
+        (1, 0),
+    ),
+    // The last row alone passes, by the set it alone needs
+    (
+        "CASE WHEN NEXT_COUNT() = 1000 THEN t.id IN (SELECT SET_COUNT() - 1 FROM u) \
+         ELSE FALSE END",
+        (1000, 1),
+        (1000, 1),
     ),
 ];
 
@@ -458,7 +473,7 @@ const IN_THE_CALL: &[(&str, (i64, i64))] = &[
 const EACH_ROW: &str = "NEXT_COUNT() < ALL (SELECT SET_COUNT() + 5000 FROM u)";
 
 #[test]
-fn the_call_reads_on_to_the_row_that_reads_the_last_set() {
+fn a_reader_that_stops_has_paid_for_the_rows_its_transaction_reads_ahead() {
     let _guard = counter();
     let dir = tempfile::tempdir().unwrap();
     let dbs = databases_with("set_first_use_front", &MORE, &dir);
@@ -476,18 +491,23 @@ fn the_call_reads_on_to_the_row_that_reads_the_last_set() {
             });
             assert_eq!(asked, (20, 1), "{mode:?}: {sql}");
         }
-        for (clause, want) in IN_THE_CALL {
-            for item in ["t.id", "t.*"] {
+        for &(clause, ahead, alone) in IN_THE_CALL {
+            for item in ["t.id", "t.*", "DISTINCT t.id"] {
                 let sql = format!("SELECT {item} FROM {from} WHERE {clause}");
                 for mode in MODES {
                     let case = format!("{mode:?}: {sql}");
+                    let (in_the_call, want) = match mode {
+                        Mode::Autocommit => ((0, 0), alone),
+                        _ => (ahead, ahead),
+                    };
                     let first = run_with(db, mode, &sql, &[], |rows| {
                         let mut rows = rows.unwrap();
-                        assert_eq!(calls(), *want, "the call, {case}");
+                        assert_eq!(calls(), in_the_call, "the call, {case}");
                         rows.next().unwrap().unwrap().get::<i64>(0).unwrap()
                     });
-                    assert_eq!(first, 1, "{case}");
-                    assert_eq!(calls(), *want, "dropped, {case}");
+                    let last = clause.starts_with("CASE");
+                    assert_eq!(first, if last { 1000 } else { 1 }, "{case}");
+                    assert_eq!(calls(), want, "dropped, {case}");
                 }
             }
         }
@@ -495,14 +515,15 @@ fn the_call_reads_on_to_the_row_that_reads_the_last_set() {
 }
 
 /// A set an earlier run kept is taken before the first row, so the rest of
-/// the read is not made in the call; a run that may not keep one reads on
+/// the read is not made in the call; a run that may not keep one reads on.
+/// The call of a DISTINCT with a LIMIT reads its sets in autocommit too
 #[test]
 fn a_set_kept_by_an_earlier_run_ends_the_reading_ahead() {
     let _guard = counter();
     let dir = tempfile::tempdir().unwrap();
     let dbs = databases_with("set_first_use_kept", &MORE, &dir);
-    let sql = "SELECT t.id FROM many AS t \
-               WHERE NEXT_COUNT() <= $1 OR t.id IN (SELECT id + 5000 FROM u)";
+    let sql = "SELECT DISTINCT t.id FROM many AS t \
+               WHERE NEXT_COUNT() <= $1 OR t.id IN (SELECT id + 5000 FROM u) LIMIT 2000";
     for db in &dbs {
         let asked = |passing: i64| {
             MODES.map(|mode| {
@@ -659,8 +680,8 @@ fn a_join_side_reads_scalar_and_exists_blocks_only_when_a_row_needs_them() {
 }
 
 /// A set one of whose candidates failed never answers for the run, so each
-/// row is judged in the call, once, and the set is read once: a match
-/// decides, and the error is the first row's that has none
+/// row is judged by itself, once, and the set is read once: a match decides,
+/// and the error is the first row's that has none
 #[test]
 fn a_failed_candidate_is_the_error_of_a_row_no_match_decides() {
     let _guard = counter();
