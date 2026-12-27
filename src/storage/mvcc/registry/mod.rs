@@ -127,6 +127,9 @@ pub struct TransactionRegistry {
     /// Held by the one versioned commit in flight, or by a statement that
     /// begins or ends a history; taken before the DDL guard
     versioned_turn: parking_lot::FairMutex<()>,
+
+    /// The engine's DDL guard, kept here for the table handles to reach
+    ddl_serial: Arc<parking_lot::ReentrantMutex<()>>,
 }
 
 /// The commit log's slots: a test may ask for fewer
@@ -167,6 +170,7 @@ impl TransactionRegistry {
             destructions_active: AtomicU32::new(0),
             commit_log: CommitLog::new(log_capacity()),
             versioned_turn: parking_lot::FairMutex::new(()),
+            ddl_serial: Arc::new(parking_lot::ReentrantMutex::new(())),
         }
     }
 

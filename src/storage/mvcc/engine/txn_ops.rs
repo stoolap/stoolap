@@ -435,6 +435,7 @@ impl EngineOperations {
     /// over it goes with it; with `creation`, only the table made with it,
     /// false when the name holds another table now
     fn drop_table_of(&self, txn_id: i64, name: &str, creation: Option<u64>) -> Result<bool> {
+        let _ddl = self.ddl_guard();
         let table_name_lower = name.to_lowercase();
         check_name_changeable(
             &self.schemas().read(),
@@ -1046,6 +1047,7 @@ impl TransactionEngineOperations for EngineOperations {
         txn_id: i64,
         creation: u64,
     ) -> Result<Box<dyn Table>> {
+        let _ddl = self.ddl_guard();
         let table_name = name.to_lowercase();
 
         let version_store = new_table_store(&schema, &self.registry, indexes)?;

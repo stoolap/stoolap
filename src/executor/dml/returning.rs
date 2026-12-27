@@ -58,16 +58,21 @@ pub(super) fn returning_programs(
 }
 
 impl Executor {
-    /// `returning` of a write to `table` with each star written as the
-    /// columns it shows, when the table hides one; None when it hides none.
-    /// An error when it names the hidden column: the commit that gives its
-    /// value comes after the rows
-    pub(super) fn returning_shown(
+    /// A write to `table`, refused on a history table whatever rows it
+    /// finds: its `returning` with each star written as the columns it
+    /// shows, when the table hides one; None when it hides none. An error
+    /// when it names the hidden column: the commit that gives its value
+    /// comes after the rows
+    pub(super) fn write_admitted(
         &self,
         table: &str,
         returning: &[Expression],
     ) -> Result<Option<Vec<Expression>>> {
-        if returning.is_empty() || !self.engine.has_versioned_tables() {
+        if !self.engine.has_versioned_tables() {
+            return Ok(None);
+        }
+        self.engine.refuse_history_change(table, "a write")?;
+        if returning.is_empty() {
             return Ok(None);
         }
         let Ok(schema) = self.engine.get_table_schema(table) else {

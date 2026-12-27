@@ -158,6 +158,11 @@ pub trait VisibilityChecker: Send + Sync {
         false // Default: ReadCommitted (arena fast path is safe)
     }
 
+    /// The engine's DDL guard; None when no engine reads through this
+    fn ddl_guard(&self) -> Option<&parking_lot::ReentrantMutex<()>> {
+        None
+    }
+
     /// The sequence maintenance may act below: a commit with a lower
     /// sequence is complete and seen by every snapshot and live view
     fn maintenance_limit(&self) -> i64 {

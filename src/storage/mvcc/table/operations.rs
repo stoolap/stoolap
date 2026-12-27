@@ -75,8 +75,10 @@ impl Table for MVCCTable {
     }
 
     fn drop_column(&mut self, name: &str) -> Result<()> {
-        self.refuse_versioned("DROP COLUMN")?;
-        self.version_store.drop_column_at_once(name)?;
+        self.refuse_history("DROP COLUMN")?;
+        let store = Arc::clone(&self.version_store);
+        let _ddl = store.hold_unversioned("DROP COLUMN")?;
+        store.drop_column_at_once(name)?;
         self.take_schema();
         Ok(())
     }
@@ -678,13 +680,12 @@ impl Table for MVCCTable {
         // Fast path: drop all storage directly, bypassing per-row MVCC versioning.
         // This is O(1) instead of O(N) for delete-all.
         // Fails if other transactions have uncommitted writes on this table.
-        self.refuse_versioned("TRUNCATE")?;
-        let _admitted = self.admit_write()?;
-        self.version_store.truncate_all()
+        self.truncate_after_check(&mut || {})
     }
 
     fn truncate_after_check(&mut self, after_check: &mut dyn FnMut()) -> Result<i32> {
-        self.refuse_versioned("TRUNCATE")?;
+        self.refuse_history("TRUNCATE")?;
+        let _ddl = self.version_store.hold_unversioned("TRUNCATE")?;
         let _admitted = self.admit_write()?;
         self.version_store.truncate_all_then(after_check)
     }
@@ -2408,7 +2409,9 @@ impl Table for MVCCTable {
     }
 
     fn rename_column(&mut self, old_name: &str, new_name: &str) -> Result<()> {
-        self.refuse_versioned("RENAME COLUMN")?;
+        self.refuse_history("RENAME COLUMN")?;
+        let store = Arc::clone(&self.version_store);
+        let _ddl = store.hold_unversioned("RENAME COLUMN")?;
         crate::core::check_column_name(new_name)?;
         // The version store's schema is the truth; the cached copy follows
         // it whole, since another statement may have changed it meanwhile

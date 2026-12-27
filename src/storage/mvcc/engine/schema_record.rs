@@ -70,9 +70,13 @@ pub(crate) fn check_index_name(name: &str, index_type: crate::core::IndexType) -
 }
 
 /// A new table's `schema`, refused unless the files can hold its name and
-/// everything it keeps
+/// everything it keeps, and with a hidden column, which system versioning
+/// alone adds, after this
 pub(crate) fn check_new_table(schema: &Schema) -> Result<()> {
     check_path_name(&schema.table_name, 0, "a table name")?;
+    for column in &schema.columns {
+        column.refuse_hidden("CREATE TABLE")?;
+    }
     check_stored_schema(schema)
 }
 

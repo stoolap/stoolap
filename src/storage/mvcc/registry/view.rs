@@ -405,6 +405,11 @@ impl TransactionRegistry {
         self.versioned_turn.lock()
     }
 
+    /// The guard a DDL statement of the engine holds
+    pub(crate) fn ddl_serial(&self) -> &Arc<parking_lot::ReentrantMutex<()>> {
+        &self.ddl_serial
+    }
+
     /// Takes a sequence for a change that destroys history, in flight
     /// until the returned guard drops on any exit, which completes it. It
     /// never allocates the log: before the first commit its completion

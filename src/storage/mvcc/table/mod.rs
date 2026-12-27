@@ -300,18 +300,6 @@ impl MVCCTable {
         }
     }
 
-    /// An error of `what` on a history table or a table that keeps one
-    fn refuse_versioned(&self, what: &str) -> Result<()> {
-        self.refuse_history(what)?;
-        match self.cached_schema.is_versioned() {
-            true => Err(engine::versioned_refused(
-                &self.cached_schema.table_name,
-                what,
-            )),
-            false => Ok(()),
-        }
-    }
-
     /// Admits a statement that writes, through the transaction's gate
     fn admit_write(&self) -> Result<Option<Admission>> {
         self.refuse_history("a write")?;
@@ -431,7 +419,9 @@ impl MVCCTable {
         default_expr: Option<String>,
         mut default_value: Option<Value>,
     ) -> Result<()> {
-        self.refuse_versioned("ADD COLUMN")?;
+        self.refuse_history("ADD COLUMN")?;
+        let store = Arc::clone(&self.version_store);
+        let _ddl = store.hold_unversioned("ADD COLUMN")?;
         crate::core::check_column_name(name)?;
         // The rows take the default as a write of it would store it
         if let Some(Value::Timestamp(t)) = &mut default_value {

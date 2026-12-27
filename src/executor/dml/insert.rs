@@ -463,7 +463,7 @@ impl Executor {
         plan: Option<&NestedPlan>,
     ) -> Result<Box<dyn QueryResult>> {
         let shown;
-        let stmt = match self.returning_shown(&stmt.table_name.value_lower, &stmt.returning)? {
+        let stmt = match self.write_admitted(&stmt.table_name.value_lower, &stmt.returning)? {
             Some(returning) => {
                 shown = InsertStatement {
                     returning,
@@ -1476,7 +1476,7 @@ impl Executor {
             return self.execute_insert(stmt, ctx, Some(plan));
         }
         let shown;
-        let stmt = match self.returning_shown(&stmt.table_name.value_lower, &stmt.returning)? {
+        let stmt = match self.write_admitted(&stmt.table_name.value_lower, &stmt.returning)? {
             Some(returning) => {
                 shown = InsertStatement {
                     returning,

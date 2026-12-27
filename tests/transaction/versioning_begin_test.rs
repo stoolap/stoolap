@@ -152,6 +152,225 @@ fn a_commit_that_does_not_end_leaves_the_table_as_it_was() {
     }
 }
 
+/// A database of table `t` with two rows, in memory or in files
+fn each_database(name: &str, check: impl Fn(&Database, &str)) {
+    let dir = tempfile::tempdir().unwrap();
+    check(&open(dir.path()), "file");
+    let db = Database::open(&format!("memory://versioning_{name}")).unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+        "INSERT INTO t VALUES (1, 10), (2, 20)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    check(&db, "memory");
+}
+
+/// Table `t` keeps a history nothing has written to, and still can
+fn assert_history_whole(db: &Database, what: &str) {
+    let versioned = "SELECT id, v FROM t WHERE valid_from IS NOT NULL ORDER BY id";
+    assert_eq!(rows(db, versioned), [(1, 10), (2, 20)], "{what}");
+    let kept: i64 = db.query_one("SELECT COUNT(*) FROM t_history", ()).unwrap();
+    assert_eq!(kept, 0, "{what}");
+    for sql in [
+        "INSERT INTO t_history (id) VALUES (1)",
+        "DROP TABLE t_history",
+    ] {
+        let error = db.execute(sql, ()).expect_err(what).to_string();
+        assert!(error.contains("history of"), "{what}: {error}");
+    }
+}
+
+/// Another connection that writes to the history table, or takes a handle
+/// to write with, while the statement has published one table of the two
+#[test]
+fn the_history_table_is_never_in_reach_as_an_ordinary_one() {
+    use stoolap::storage::Engine;
+    let _guard = FailpointGuard::new();
+    each_database("reach", |db, layout| {
+        let other = db.clone();
+        let (send, taken) = mpsc::channel();
+        fp::between_versioning_publications(move || {
+            let found = std::thread::spawn(move || {
+                let written = other.execute("INSERT INTO t_history (id) VALUES (7)", ());
+                let txn = other.engine().begin_transaction().unwrap();
+                let handle = txn.get_table("t_history");
+                (written.map_err(|e| e.to_string()), txn, handle)
+            });
+            send.send(found.join().unwrap()).unwrap();
+        });
+        db.execute(ADD, ()).unwrap();
+        let (written, mut txn, handle) = taken.recv_timeout(WATCHDOG).unwrap();
+        assert!(written.is_err(), "{layout}: {written:?}");
+        if let Ok(mut handle) = handle {
+            let null = || Value::null(stoolap::core::DataType::Integer);
+            let row = vec![Value::Integer(8), null(), null(), null()];
+            assert!(handle.insert(row.into()).is_err(), "{layout}");
+        }
+        txn.rollback().unwrap();
+        assert_history_whole(db, layout);
+    });
+}
+
+/// A change to the catalog made past the SQL path
+type RawChange = fn(&Database) -> Result<(), Error>;
+
+fn schema(name: &str) -> stoolap::core::Schema {
+    use stoolap::core::{DataType, SchemaBuilder};
+    SchemaBuilder::new(name)
+        .column("id", DataType::Integer, false, true)
+        .build()
+}
+
+fn created_by_a_transaction(db: &Database, name: &str) -> Result<(), Error> {
+    use stoolap::storage::Engine;
+    let mut txn = db.engine().begin_transaction()?;
+    txn.create_table(name, schema(name))?;
+    txn.commit()
+}
+
+/// `change`, made in a thread of its own once the statement `sql` is in the
+/// log, and still waiting then for the statement to end
+fn change_during(db: &Database, sql: &str, change: RawChange) -> Result<(), Error> {
+    let other = db.clone();
+    let (send, changed) = mpsc::channel();
+    fp::after_versioning_recorded(move || {
+        let (reached, waits) = mpsc::channel();
+        let ended = reached.clone();
+        let change = std::thread::spawn(move || {
+            fp::on_ddl_guard_waiting(move || reached.send(()).unwrap());
+            let changed = change(&other);
+            let _ = ended.send(());
+            changed
+        });
+        waits.recv_timeout(WATCHDOG).unwrap();
+        send.send(change).unwrap();
+    });
+    db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    changed.recv_timeout(WATCHDOG).unwrap().join().unwrap()
+}
+
+/// The names a history takes are its own from the statement's first look at
+/// them on, against a change made past the SQL path too
+#[test]
+fn a_raw_change_of_the_catalog_waits_for_the_history_to_begin() {
+    use stoolap::storage::Engine;
+    let _guard = FailpointGuard::new();
+    let changes: [(&str, RawChange); 6] = [
+        ("engine create", |db| {
+            db.engine().create_table(schema("t_history")).map(|_| ())
+        }),
+        ("transaction create", |db| {
+            created_by_a_transaction(db, "t_history")
+        }),
+        ("view", |db| {
+            let query = "SELECT 1 AS one".to_string();
+            db.engine().create_view("t_history", query, None, false)
+        }),
+        ("rename", |db| db.engine().rename_table("u", "t_history")),
+        ("engine drop", |db| db.engine().drop_table_internal("t")),
+        ("transaction drop", |db| {
+            let mut txn = db.engine().begin_transaction()?;
+            txn.drop_table("t")
+        }),
+    ];
+    for (at, (what, change)) in changes.into_iter().enumerate() {
+        each_database(&format!("raw_{at}"), |db, layout| {
+            let what = format!("{what}, {layout}");
+            db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY)", ())
+                .unwrap();
+            let changed = change_during(db, ADD, change);
+            assert!(changed.is_err(), "{what}: {changed:?}");
+            assert_history_whole(db, &what);
+        });
+    }
+    for name in ["made", "made_history"] {
+        let db = Database::open(&format!("memory://versioning_raw_{name}")).unwrap();
+        let create = "CREATE TABLE made (id INTEGER PRIMARY KEY, v INTEGER) \
+                      WITH SYSTEM VERSIONING";
+        let changed = match name {
+            "made" => change_during(&db, create, |db| created_by_a_transaction(db, "made")),
+            _ => change_during(&db, create, |db| {
+                created_by_a_transaction(db, "made_history")
+            }),
+        };
+        assert!(
+            matches!(changed, Err(Error::TableAlreadyExists(_))),
+            "{name}: {changed:?}"
+        );
+        let shown = "SELECT COUNT(v), COUNT(valid_to) FROM made_history";
+        assert_eq!(rows(&db, shown), [(0, 0)], "{name}");
+    }
+}
+
+/// What a table handle changes at once, without a statement
+type HandleChange = fn(&mut dyn stoolap::storage::Table) -> Result<(), Error>;
+
+const HANDLE_CHANGES: [(&str, HandleChange); 4] = [
+    ("truncate", |t| t.truncate().map(|_| ())),
+    ("drop column", |t| t.drop_column("v")),
+    ("rename column", |t| t.rename_column("v", "w")),
+    ("add column", |t| {
+        t.create_column("w", stoolap::core::DataType::Integer, true)
+    }),
+];
+
+/// A handle opened before the history began knows of none
+#[test]
+fn a_handle_from_before_the_history_cannot_change_the_table() {
+    use stoolap::storage::Engine;
+    for (at, (what, change)) in HANDLE_CHANGES.into_iter().enumerate() {
+        each_database(&format!("handle_{at}"), |db, layout| {
+            let what = format!("{what}, {layout}");
+            let mut txn = db.engine().begin_transaction().unwrap();
+            let mut handle = txn.get_table("t").unwrap();
+            db.execute(ADD, ()).unwrap();
+            assert!(change(&mut *handle).is_err(), "{what}");
+            drop(handle);
+            txn.rollback().unwrap();
+            let described = db.query("DESCRIBE t", ()).unwrap();
+            let names = described.map(|row| row.unwrap().get::<String>(0).unwrap());
+            assert_eq!(names.collect::<Vec<_>>(), ["id", "v"], "{what}");
+            assert_history_whole(db, &what);
+        });
+    }
+}
+
+/// While the statement runs, such a handle waits, and gives up before it
+/// changes anything
+#[test]
+fn a_handle_cannot_change_the_table_while_its_history_begins() {
+    use stoolap::storage::Engine;
+    let _guard = FailpointGuard::new();
+    let db = Database::open("memory://versioning_handle_during").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10), (2, 20)", ())
+        .unwrap();
+    let other = db.clone();
+    let (send, changed) = mpsc::channel();
+    fp::before_versioning_stamp(move || {
+        let handles = HANDLE_CHANGES.map(|(what, change)| {
+            let db = other.clone();
+            std::thread::spawn(move || {
+                let txn = db.engine().begin_transaction().unwrap();
+                let mut handle = txn.get_table("t").unwrap();
+                (what, change(&mut *handle))
+            })
+        });
+        send.send(handles.map(|handle| handle.join().unwrap()))
+            .unwrap();
+    });
+    db.execute(ADD, ()).unwrap();
+    for (what, changed) in changed.recv_timeout(WATCHDOG).unwrap() {
+        assert!(
+            matches!(changed, Err(Error::WriteConflict { .. })),
+            "{what}: {changed:?}"
+        );
+    }
+    assert_history_whole(&db, "during");
+}
+
 /// Rows a transaction published before its commit, as a raw table handle
 /// does, would begin after the history they are in: refused once they are
 /// there, and from the moment the publication begins

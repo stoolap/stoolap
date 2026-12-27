@@ -258,8 +258,13 @@ impl MVCCEngine {
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::mvcc::versioning_recorded();
         change.mark_changed();
+        // The history table comes in reach last: whoever finds it finds its
+        // table versioned, and takes it for no ordinary one
+        let published = self.publish_versioning(name.as_ref(), &store, schema, lsn);
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::mvcc::versioning_published();
         self.publish_tables(vec![history]);
-        if let Err(error) = self.publish_versioning(name.as_ref(), &store, schema, lsn) {
+        if let Err(error) = published {
             closed.keep_closed();
             return Err(Error::internal(format!(
                 "SYSTEM VERSIONING of table '{table_name}' is durable but could not complete: \

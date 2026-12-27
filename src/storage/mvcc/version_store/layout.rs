@@ -21,7 +21,10 @@ use crate::core::{Error, Row, Schema, Value};
 use crate::storage::mvcc::arena::Relayout;
 use crate::storage::Index;
 
-use super::{relayout_history, unpack_arena_idx, IndexEntry, VersionChainEntry, VersionStore};
+use super::{
+    relayout_history, unpack_arena_idx, IndexEntry, VersionChainEntry, VersionStore,
+    VisibilityChecker,
+};
 
 /// The table instance and row layout a column position was resolved for:
 /// valid only while both are still what the rows are held in
@@ -165,6 +168,40 @@ impl VersionStore {
             });
         }
         Ok(())
+    }
+
+    /// The engine's DDL guard for `what` through a table handle, refused
+    /// while the table is system-versioned: the schema is asked under the
+    /// guard, as it stands now, whatever the handle was opened with. A
+    /// write conflict when another thread holds the guard for 2 s
+    pub(crate) fn hold_unversioned(
+        &self,
+        what: &str,
+    ) -> Result<Option<parking_lot::ReentrantMutexGuard<'_, ()>>, Error> {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+        let guard = (self.visibility_checker.as_ref()).and_then(|checker| checker.ddl_guard());
+        let held = match guard {
+            Some(guard) => Some(
+                crate::common::time_compat::lock_within(guard, WAIT).ok_or_else(|| {
+                    Error::write_conflict(
+                        self.table_name.as_str(),
+                        None,
+                        None,
+                        "another change held the database while a change to the table waited \
+                         for it",
+                    )
+                })?,
+            ),
+            None => None,
+        };
+        let schema = self.schema();
+        match schema.is_versioned() {
+            true => Err(crate::storage::mvcc::engine::versioned_refused(
+                &schema.table_name,
+                what,
+            )),
+            false => Ok(held),
+        }
     }
 
     /// Drops `name` with no record and no cold rows to follow, as a

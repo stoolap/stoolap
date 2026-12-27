@@ -105,6 +105,14 @@ impl Parser<'_> {
             });
         }
 
+        if versioned {
+            self.add_error(format!(
+                "WITH SYSTEM VERSIONING follows the column list, at {}",
+                self.cur_token.position
+            ));
+            return None;
+        }
+
         // Expect (
         if !self.expect_peek(TokenType::Punctuator) || self.cur_token.literal != "(" {
             self.add_error(format!("expected '(' at {}", self.cur_token.position));

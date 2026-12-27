@@ -989,14 +989,7 @@ impl SegmentManager {
         let Some(ddl) = self.ddl.get() else {
             return Ok(None);
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        let held = ddl.try_lock_for(wait);
-        // Single-threaded: a guard held now is held by this thread
-        #[cfg(target_arch = "wasm32")]
-        let held = {
-            let _ = wait;
-            ddl.try_lock()
-        };
+        let held = crate::common::time_compat::lock_within(ddl, wait);
         held.map(Some).ok_or(())
     }
 

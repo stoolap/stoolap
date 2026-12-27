@@ -636,6 +636,7 @@ impl MVCCEngine {
             return Err(Error::EngineNotOpen);
         }
 
+        let _ddl = self.ddl_guard();
         let table_name = schema.table_name_lower.clone();
 
         // Validate schema before acquiring locks
@@ -728,6 +729,7 @@ impl MVCCEngine {
         if !self.is_open() {
             return Err(Error::EngineNotOpen);
         }
+        let _ddl = self.ddl_guard();
         let dropped = to_lowercase_cow(name);
         check_name_changeable(
             &self.schemas.read(),
@@ -828,6 +830,7 @@ impl MVCCEngine {
             return Err(Error::EngineNotOpen);
         }
 
+        let _ddl = self.ddl_guard();
         let table_name_lower = table_name.to_lowercase();
         self.refuse_versioned_change(table_name, "ADD COLUMN")?;
         let mut change = self.begin_column_change(table_name)?;
@@ -931,6 +934,7 @@ impl MVCCEngine {
 
     /// Drops a column from a table
     pub fn drop_column(&self, table_name: &str, column_name: &str) -> Result<()> {
+        let _ddl = self.ddl_guard();
         self.refuse_versioned_change(table_name, "DROP COLUMN")?;
         self.drop_column_inner(table_name, column_name, None)
     }
@@ -1059,6 +1063,7 @@ impl MVCCEngine {
             return Err(Error::EngineNotOpen);
         }
 
+        let _ddl = self.ddl_guard();
         let table_name_lower = table_name.to_lowercase();
         self.refuse_versioned_change(table_name, "RENAME COLUMN")?;
         self.check_referrers_writable(&table_name_lower, old_name)?;
@@ -1144,7 +1149,9 @@ impl MVCCEngine {
 
     /// Serializes a DDL statement's schema change with its WAL record
     /// against other DDL and against a checkpoint's re-recording of the
-    /// catalog, so replay applies the changes in the order they were made
+    /// catalog, so replay applies the changes in the order they were made. A
+    /// change called past the SQL path, which holds it already, takes it
+    /// too: what it checked of the catalog holds until it is done
     pub fn ddl_guard(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
         self.ddl.guard()
     }
@@ -1532,6 +1539,7 @@ impl MVCCEngine {
         if !self.is_open() {
             return Err(Error::EngineNotOpen);
         }
+        let _ddl = self.ddl_guard();
         self.check_table_writable(table_name)?;
         self.refuse_history_change(table_name, "CLUSTER BY")?;
         let table_name_lower = table_name.to_lowercase();
@@ -1760,6 +1768,7 @@ impl MVCCEngine {
             return Err(Error::EngineNotOpen);
         }
         check_stored_name(name, "the view name")?;
+        let _ddl = self.ddl_guard();
 
         let name_lower = name.to_lowercase();
 

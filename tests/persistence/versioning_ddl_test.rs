@@ -221,6 +221,14 @@ fn the_history_table_refuses_every_write_and_change() {
             "UPDATE t_history SET n = 1 WHERE id = 1",
             "DELETE FROM t_history",
             "DELETE FROM t_history WHERE id = 1",
+            // No row to write is no reason to take the statement
+            "INSERT INTO t_history (id) SELECT id FROM t WHERE 1 = 2",
+            "INSERT INTO t_history (id) SELECT id FROM t WHERE 1 = 2 RETURNING id",
+            "INSERT INTO t_history (id) VALUES (1) ON CONFLICT DO NOTHING",
+            "UPDATE t_history SET n = 1 WHERE id = 1 AND 1 = 2",
+            "UPDATE t_history SET n = 1 WHERE id IN (SELECT id FROM t WHERE 1 = 2)",
+            "DELETE FROM t_history WHERE id = 1 AND 1 = 2",
+            "WITH c AS (SELECT 5 AS id) DELETE FROM t_history WHERE id IN (SELECT id FROM c)",
             "TRUNCATE TABLE t_history",
             "DROP TABLE t_history",
             "DROP TABLE IF EXISTS t_history",
@@ -514,6 +522,53 @@ fn a_transaction_creates_no_versioned_table() {
     );
     run(&db, &["ROLLBACK"]);
     assert!(tables(&db).is_empty());
+}
+
+#[test]
+fn the_versioning_of_a_new_table_follows_its_columns() {
+    let db = Database::open("memory://versioning_place").unwrap();
+    for sql in [
+        "CREATE TABLE t WITH SYSTEM VERSIONING (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS t WITH SYSTEM VERSIONING (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE t WITH SYSTEM VERSIONING (id INTEGER PRIMARY KEY) WITH SYSTEM VERSIONING",
+        "CREATE TABLE t WITH SYSTEM VERSIONING",
+    ] {
+        refused(&db, sql, &["follows the column list"]);
+        assert!(tables(&db).is_empty(), "{sql}: {:?}", tables(&db));
+    }
+}
+
+/// A hidden column in a schema handed to the engine, one copied from a
+/// versioned table too, would make a history without its table or its time
+#[test]
+fn a_schema_brings_no_hidden_column_of_its_own() {
+    use stoolap::core::{DataType, SchemaBuilder};
+    use stoolap::storage::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    run(&db, &VERSIONED);
+    let mut marked = SchemaBuilder::new("u")
+        .column("id", DataType::Integer, false, true)
+        .column("began", DataType::Timestamp, true, false)
+        .build();
+    marked.columns[1].hidden = true;
+    let mut copied = db.engine().get_table_schema("t").unwrap().as_ref().clone();
+    copied.table_name = "u".to_string();
+    copied.table_name_lower = "u".to_string();
+    for (what, schema) in [("marked", marked), ("copied", copied)] {
+        let error = db.engine().create_table(schema.clone()).expect_err(what);
+        assert!(error.to_string().contains("system versioning"), "{error}");
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let error = txn.create_table("u", schema).map(|_| ()).expect_err(what);
+        assert!(error.to_string().contains("system versioning"), "{error}");
+        txn.commit().unwrap();
+        assert_eq!(tables(&db), ["t", "t_history"], "{what}");
+    }
+    db.close().unwrap();
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(tables(&db), ["t", "t_history"]);
+    assert_eq!(rows(&db, "SELECT * FROM t"), ["1|10|a", "2|20|b"]);
 }
 
 /// A table another open transaction has created may still be undone, and the

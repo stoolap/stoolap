@@ -1003,6 +1003,7 @@ thread_local! {
     static VERSIONING_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static VERSIONING_SETTLED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static VERSIONING_RECORDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static VERSIONING_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// This thread's next statement that begins a table's history fails with
@@ -1036,6 +1037,19 @@ pub fn after_versioning_recorded(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn versioning_recorded() {
     let hook = VERSIONING_RECORDED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next ADD SYSTEM VERSIONING has
+/// published one of the two tables and not yet the other
+pub fn between_versioning_publications(hook: impl FnOnce() + 'static) {
+    VERSIONING_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn versioning_published() {
+    let hook = VERSIONING_PUBLISHED_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }

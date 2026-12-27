@@ -335,6 +335,9 @@ impl Table for SegmentedTable {
 
     fn truncate(&mut self) -> Result<i32> {
         self.segment_mgr.check_writable()?;
+        // Before the seal fence: a seal takes the guard first too
+        let volumes = Arc::clone(&self.segment_mgr);
+        let _volumes = self.hold_volumes_of(&volumes)?;
         let _admitted = self.admit_write()?;
         let _seal_guard = self.segment_mgr.acquire_seal_read();
         // The hot rows leave after the segment set is cleared, and a reader

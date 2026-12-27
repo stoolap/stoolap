@@ -43,6 +43,7 @@ impl MVCCEngine {
             None
         };
 
+        let registry = Arc::new(TransactionRegistry::new());
         Self {
             path: if path.is_empty() {
                 "memory://".to_string()
@@ -52,7 +53,6 @@ impl MVCCEngine {
             config: RwLock::new(config),
             schemas: Arc::new(RwLock::new(KeyMap::default())),
             version_stores: Arc::new(RwLock::new(KeyMap::default())),
-            registry: Arc::new(TransactionRegistry::new()),
             open: Arc::new(AtomicBool::new(false)),
             opened: AtomicBool::new(false),
             operations: OnceLock::new(),
@@ -65,13 +65,14 @@ impl MVCCEngine {
             replayed_leap_seconds: AtomicBool::new(false),
             file_lock: Mutex::new(None),
             ddl: Arc::new(DdlShared {
-                serial: Arc::new(parking_lot::ReentrantMutex::new(())),
+                serial: Arc::clone(registry.ddl_serial()),
                 schema_epoch: AtomicU64::new(0),
                 name_epochs: parking_lot::RwLock::new(KeyMap::default()),
                 name_floor: AtomicU64::new(0),
                 reserved_names: AtomicBool::new(false),
                 versioned: AtomicBool::new(false),
             }),
+            registry,
             instance: NEXT_ENGINE_INSTANCE.fetch_add(1, Ordering::Relaxed),
             stats_epoch: AtomicU64::new(0),
             cleanup_handle: Mutex::new(None),
