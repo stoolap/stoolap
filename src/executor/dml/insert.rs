@@ -362,6 +362,21 @@ fn returns_slot(returning: &[Expression], schema: &Schema) -> bool {
     schema.rowid_column().is_none() && returning.iter().any(super::utils::expr_names_rowid)
 }
 
+/// The positions of the columns an INSERT gives values for: those it names,
+/// or every visible one
+fn inserted_columns(schema: &Schema, stmt: &InsertStatement) -> Result<Vec<usize>> {
+    if stmt.columns.is_empty() {
+        let mut visible = Vec::with_capacity(schema.columns.len());
+        visible.extend(schema.visible_columns().map(|(at, _)| at));
+        return Ok(visible);
+    }
+    let written = stmt.columns.iter().map(|id| {
+        written_column(schema, id.value_lower.as_str())?
+            .ok_or_else(|| Error::ColumnNotFound(id.value.to_string()))
+    });
+    written.collect()
+}
+
 /// `row` inserted into `table` as a RETURNING reads it: with its row id
 /// past its columns when `widened`
 fn inserted(table: &mut dyn Table, row: Row, widened: bool) -> Result<Row> {
@@ -679,41 +694,12 @@ impl Executor {
             check_programs = Arc::clone(&insert_plan.checks);
             programs = Arc::clone(&insert_plan.programs);
 
-            // OPTIMIZATION: When no columns specified, insert into all visible columns in order
-            // Skip all column name lookups - just use sequential indices
-            if stmt.columns.is_empty() {
-                let visible = || schema.visible_columns();
-                column_indices = visible().map(|(at, _)| at).collect();
-                column_types = visible().map(|(_, c)| c.data_type).collect();
-                column_vector_dims = visible().map(|(_, c)| c.vector_dimensions).collect();
-                column_names = visible().map(|(_, c)| c.name.clone()).collect();
-            } else {
-                // Validate columns exist and pre-compute their indices
-                // OPTIMIZATION: Use cached column_index_map for O(1) lookups instead of O(n) linear scan
-                column_indices = stmt
-                    .columns
-                    .iter()
-                    .map(|id| {
-                        // Use pre-computed lowercase value from AST
-                        written_column(schema, id.value_lower.as_str())?
-                            .ok_or_else(|| Error::ColumnNotFound(id.value.to_string()))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                // Get column types for the specified columns
-                column_types = column_indices
-                    .iter()
-                    .map(|&idx| schema.columns[idx].data_type)
-                    .collect();
-                column_vector_dims = column_indices
-                    .iter()
-                    .map(|&idx| schema.columns[idx].vector_dimensions)
-                    .collect();
-                // Get column names for error messages
-                column_names = column_indices
-                    .iter()
-                    .map(|&idx| schema.columns[idx].name.clone())
-                    .collect();
-            }
+            column_indices = inserted_columns(schema, stmt)?;
+            let columns = || column_indices.iter().map(|&at| &schema.columns[at]);
+            column_types = columns().map(|c| c.data_type).collect();
+            column_vector_dims = columns().map(|c| c.vector_dimensions).collect();
+            // Get column names for error messages
+            column_names = columns().map(|c| c.name.clone()).collect();
         }
         let (default_values, default_programs) =
             (&programs.default_values, &programs.default_programs);
@@ -1631,40 +1617,12 @@ impl Executor {
                 // and VALUES expressions compile once and execute per row
                 let programs = Arc::new(InsertPrograms::of(schema, stmt));
 
-                let (column_indices, column_types, column_vector_dims, column_names) =
-                    if stmt.columns.is_empty() {
-                        // No columns specified - insert into all visible columns in order
-                        let visible = || schema.visible_columns();
-                        let indices: Vec<usize> = visible().map(|(at, _)| at).collect();
-                        let types: Vec<DataType> = visible().map(|(_, c)| c.data_type).collect();
-                        let dims: Vec<u16> = visible().map(|(_, c)| c.vector_dimensions).collect();
-                        let names: Vec<SmartString> =
-                            visible().map(|(_, c)| SmartString::new(&c.name)).collect();
-                        (indices, types, dims, names)
-                    } else {
-                        // Validate columns exist and pre-compute their indices
-                        let indices: Vec<usize> = stmt
-                            .columns
-                            .iter()
-                            .map(|id| {
-                                written_column(schema, id.value_lower.as_str())?
-                                    .ok_or_else(|| Error::ColumnNotFound(id.value.to_string()))
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        let types: Vec<DataType> = indices
-                            .iter()
-                            .map(|&idx| schema.columns[idx].data_type)
-                            .collect();
-                        let dims: Vec<u16> = indices
-                            .iter()
-                            .map(|&idx| schema.columns[idx].vector_dimensions)
-                            .collect();
-                        let names: Vec<SmartString> = indices
-                            .iter()
-                            .map(|&idx| SmartString::new(&schema.columns[idx].name))
-                            .collect();
-                        (indices, types, dims, names)
-                    };
+                let column_indices = inserted_columns(schema, stmt)?;
+                let columns = || column_indices.iter().map(|&at| &schema.columns[at]);
+                let column_types: Vec<DataType> = columns().map(|c| c.data_type).collect();
+                let column_vector_dims: Vec<u16> = columns().map(|c| c.vector_dimensions).collect();
+                let column_names: Vec<SmartString> =
+                    columns().map(|c| SmartString::new(&c.name)).collect();
 
                 // Store in cache for next execution
                 let compiled = CompiledInsert {

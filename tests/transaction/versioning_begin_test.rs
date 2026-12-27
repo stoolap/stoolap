@@ -179,17 +179,22 @@ fn rows_published_before_their_commit_refuse_the_history() {
                 "published: {published}: {added:?}"
             );
         };
-        if published {
-            (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+        let publish = || raw.txn_versions().unwrap().write_store().commit();
+        let expected: &[(i64, i64)] = if published {
+            publish().unwrap();
             refused();
+            &[(1, 10)]
         } else {
+            // The statement closed the table under it, refused or not
             fp::before_commit_index_capture(refused);
-            (raw.txn_versions().unwrap().write_store().commit()).unwrap();
-        }
+            let ended = publish();
+            assert!(matches!(ended, Err(Error::SchemaChanged { .. })));
+            &[]
+        };
         drop(raw);
         txn.commit().unwrap();
         db.execute(ADD, ()).unwrap();
         let begun = "SELECT id, v FROM t WHERE valid_from IS NOT NULL";
-        assert_eq!(rows(&db, begun), [(1, 10)], "published: {published}");
+        assert_eq!(rows(&db, begun), expected, "published: {published}");
     }
 }

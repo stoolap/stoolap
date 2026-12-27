@@ -1362,12 +1362,29 @@ fn natural_as_using(from: &mut Expression, own: &ScopeTable, next: &mut usize) -
 }
 
 impl Executor {
-    /// `stmt` as every path runs it when its FROM reads a system-versioned
-    /// table: each star written as the columns it shows, under the names its
-    /// run gives them, and each NATURAL join as the columns it merges. A star
-    /// of a `grouped` one stays: that is refused there. None when it reads
-    /// none, or has neither
-    pub(crate) fn hidden_columns_spelled(
+    /// `stmt` as every path runs it: without the stars and NATURAL joins a
+    /// hidden column would show in, and without rowids. None when it is that
+    #[inline(never)]
+    pub(crate) fn columns_spelled(
+        &self,
+        stmt: &SelectStatement,
+        classification: &QueryClassification,
+        ctx: &ExecutionContext,
+    ) -> Result<Option<SelectStatement>> {
+        let grouped = classification.has_aggregation || classification.has_group_by;
+        let shown = self.hidden_columns_spelled(stmt, grouped, ctx)?;
+        let rowids = match classification.names_rowid {
+            true => self.rowids_spelled(shown.as_ref().unwrap_or(stmt), ctx)?,
+            false => None,
+        };
+        Ok(rowids.or(shown))
+    }
+
+    /// `stmt` when its FROM reads a system-versioned table: each star written
+    /// as the columns it shows, under the names its run gives them, and each
+    /// NATURAL join as the columns it merges. A star of a `grouped` one
+    /// stays: that is refused there. None when it reads none, or has neither
+    fn hidden_columns_spelled(
         &self,
         stmt: &SelectStatement,
         grouped: bool,
