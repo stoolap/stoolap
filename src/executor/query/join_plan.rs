@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::common::{CompactArc, KeySet, SmartString};
-use crate::core::{Result, Row, Schema, Value};
+use crate::core::{Error, Result, Row, Schema, Value};
 use crate::executor::context::ExecutionContext;
 use crate::executor::planned_join::JoinShape;
 use crate::executor::prepared_join::{JoinFilters, JoinSide, JoinSides, PreparedJoin, WhereSite};
@@ -500,6 +500,28 @@ impl Executor {
             None => ExecutionContext::new(),
         };
         self.join_side_schemas(join, &ctx, false)
+    }
+
+    /// Reject a missing table before an unplanned join tries to read either side.
+    pub(super) fn check_join_side_tables(
+        &self,
+        side: &Expression,
+        ctx: &ExecutionContext,
+    ) -> Result<()> {
+        match side {
+            Expression::TableSource(ts) => {
+                if let Err(Error::TableOrViewNotFound(_)) = self.join_side_schema(side, ctx, false)
+                {
+                    return Err(Error::TableOrViewNotFound(ts.name.value_lower.to_string()));
+                }
+            }
+            Expression::JoinSource(join) => {
+                self.check_join_side_tables(&join.left, ctx)?;
+                self.check_join_side_tables(&join.right, ctx)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Each side's columns as the join's blocks read them, a base table's

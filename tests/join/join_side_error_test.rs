@@ -17,6 +17,97 @@
 
 use stoolap::Database;
 
+#[test]
+fn a_join_reports_a_missing_table_or_view_by_name() {
+    let db = Database::open("memory://join_missing_source").unwrap();
+    db.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    let mut wrong = Vec::new();
+    for from in [
+        "zz JOIN p ON zz.id = p.id",
+        "p JOIN zz ON p.id = zz.id",
+        "zz a JOIN zz b ON a.id = b.id",
+        "zz LEFT JOIN p ON zz.id = p.id",
+        "p LEFT JOIN zz ON p.id = zz.id",
+        "zz CROSS JOIN p",
+        "p CROSS JOIN zz",
+        "zz, p",
+        "p, zz",
+        "p JOIN zz ON p.id = zz.id JOIN p q ON q.id = p.id",
+        "p JOIN p q ON p.id = q.id JOIN zz z ON q.id = z.id",
+        "p JOIN \"ZZ\" z ON p.id = z.id",
+        "p CROSS JOIN zz WHERE FALSE",
+        "p CROSS JOIN zz LIMIT 0",
+    ] {
+        let sql = format!("SELECT * FROM {from}");
+        match db.query(&sql, ()) {
+            Err(err)
+                if err.kind() == "table_or_view_not_found"
+                    && err.to_string() == "table or view 'zz' not found" => {}
+            Err(err) => wrong.push(format!("{sql}: {}: {err}", err.kind())),
+            Ok(_) => wrong.push(format!("{sql}: did not report a missing source")),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_join_sees_a_table_created_and_dropped_in_its_transaction() {
+    let db = Database::open("memory://join_source_transaction_ddl").unwrap();
+    for sql in [
+        "CREATE TABLE p (id INTEGER PRIMARY KEY)",
+        "INSERT INTO p VALUES (1)",
+        "BEGIN",
+        "CREATE TABLE zz (id INTEGER PRIMARY KEY)",
+        "INSERT INTO zz VALUES (1)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let join = "SELECT p.id FROM p JOIN zz ON p.id = zz.id";
+    let ids = db
+        .query(join, ())
+        .unwrap()
+        .map(|row| row.unwrap().get::<i64>(0).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [1]);
+    db.execute("DROP TABLE zz", ()).unwrap();
+    for sql in ["SELECT * FROM zz", join] {
+        match db.query(sql, ()) {
+            Err(err) => {
+                assert_eq!(err.kind(), "table_or_view_not_found", "{sql}: {err}");
+                assert_eq!(err.to_string(), "table or view 'zz' not found", "{sql}");
+            }
+            Ok(_) => panic!("{sql}: did not report a missing source"),
+        }
+    }
+    db.execute("ROLLBACK", ()).unwrap();
+}
+
+#[test]
+fn a_join_reads_a_view_or_cte_without_a_table_of_that_name() {
+    let db = Database::open("memory://join_named_source_without_table").unwrap();
+    db.execute("CREATE TABLE p (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO p VALUES (1), (2), (3)", ())
+        .unwrap();
+    db.execute("CREATE VIEW v AS SELECT id FROM p WHERE id = 2", ())
+        .unwrap();
+    for (sql, expected) in [
+        ("SELECT v.id FROM p JOIN v ON p.id = v.id", 2),
+        (
+            "WITH c AS (SELECT id FROM p WHERE id = 3) SELECT c.id FROM c JOIN p ON c.id = p.id",
+            3,
+        ),
+    ] {
+        let rows = db
+            .query(sql, ())
+            .unwrap()
+            .map(|row| row.unwrap().get::<i64>(0).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [expected], "{sql}");
+    }
+}
+
 /// l: id 1..1000, k = id % 7 (unindexed), g = id but i64::MAX on row 500;
 /// r: id 1..80, k = id % 7 (indexed), w = id % 5, v = id but i64::MAX on
 /// row 40

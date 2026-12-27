@@ -515,6 +515,15 @@ impl Executor {
             plan.sides(|| self.join_side_schemas(join_source, ctx, true))
                 .cloned()
         });
+        // Planning may have dropped a missing name as an unplanned side.
+        if block_sides.is_none() {
+            if left_schema.is_none() {
+                self.check_join_side_tables(&join_source.left, ctx)?;
+            }
+            if right_schema.is_none() {
+                self.check_join_side_tables(&join_source.right, ctx)?;
+            }
+        }
         let blocks_where = plan.as_ref().is_some_and(|plan| {
             plan.blocks_where(|| {
                 self.join_blocks_family(
