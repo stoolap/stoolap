@@ -177,6 +177,12 @@ fn assert_history_whole(db: &Database, what: &str) {
     assert_eq!(rows(db, versioned), [(1, 10), (2, 20)], "{what}");
     let kept: i64 = db.query_one("SELECT COUNT(*) FROM t_history", ()).unwrap();
     assert_eq!(kept, 0, "{what}");
+    // The ids its rows will take are all still there
+    let history = db.engine().get_version_store("t_history").unwrap();
+    let raised = db.engine().set_auto_increment("t_history", i64::MAX);
+    let error = raised.expect_err(what).to_string();
+    assert!(error.contains("history of"), "{what}: {error}");
+    assert_eq!(history.get_auto_increment_counter(), 0, "{what}");
     for sql in [
         "INSERT INTO t_history (id) VALUES (1)",
         "DROP TABLE t_history",
@@ -261,7 +267,10 @@ fn change_during(db: &Database, sql: &str, change: RawChange) -> Result<(), Erro
 fn a_raw_change_of_the_catalog_waits_for_the_history_to_begin() {
     use stoolap::storage::Engine;
     let _guard = FailpointGuard::new();
-    let changes: [(&str, RawChange); 9] = [
+    let changes: [(&str, RawChange); 10] = [
+        ("id counter", |db| {
+            db.engine().set_auto_increment("t_history", i64::MAX)
+        }),
         ("add column", |db| {
             let integer = stoolap::core::DataType::Integer;
             let none = (None, None, None);
@@ -323,6 +332,86 @@ fn a_raw_change_of_the_catalog_waits_for_the_history_to_begin() {
         );
         let shown = "SELECT COUNT(v), COUNT(valid_to) FROM made_history";
         assert_eq!(rows(&db, shown), [(0, 0)], "{name}");
+    }
+}
+
+/// A transaction's drop that waits while the history ends drops the table
+/// it finds then: its rollback brings back that one, which keeps no history
+#[test]
+fn a_raw_drop_undone_brings_back_the_table_it_dropped() {
+    use stoolap::storage::Engine;
+    let _guard = FailpointGuard::new();
+    each_database("raw_drop_undone", |db, layout| {
+        db.execute(ADD, ()).unwrap();
+        let other = db.clone();
+        let (reached, waits) = mpsc::channel();
+        let (go, going) = mpsc::channel::<()>();
+        let held = db.engine().ddl_guard();
+        let dropped = std::thread::spawn(move || {
+            fp::on_ddl_guard_waiting(move || {
+                reached.send(()).unwrap();
+                going.recv_timeout(WATCHDOG).unwrap();
+            });
+            let mut txn = other.engine().begin_transaction().unwrap();
+            txn.drop_table("t").unwrap();
+            assert!(!other.table_exists("t").unwrap());
+            txn.rollback().unwrap();
+        });
+        waits.recv_timeout(WATCHDOG).unwrap();
+        drop(held);
+        for sql in [
+            "ALTER TABLE t DROP SYSTEM VERSIONING",
+            "DROP TABLE t_history",
+        ] {
+            db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        go.send(()).unwrap();
+        dropped.join().unwrap();
+        assert!(
+            db.query("SELECT valid_from FROM t", ()).is_err(),
+            "{layout}"
+        );
+        // A table of no history, which can begin one
+        for sql in ["INSERT INTO t VALUES (1, 10), (2, 20)", ADD] {
+            db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        assert_history_whole(db, layout);
+    });
+}
+
+/// A transaction may create a table under another name than its schema's:
+/// the history table would be named after a table that is not there
+#[test]
+fn a_table_its_schema_names_otherwise_begins_no_history() {
+    use stoolap::storage::Engine;
+    let db = Database::open("memory://versioning_two_names").unwrap();
+    for (name, named) in [("y", "x"), ("Mixed", "mIxed")] {
+        let mut txn = db.engine().begin_transaction().unwrap();
+        txn.create_table(name, schema(named)).unwrap();
+        txn.commit().unwrap();
+    }
+    let error = db
+        .execute("ALTER TABLE y ADD SYSTEM VERSIONING", ())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("its schema names it 'x'"), "{error}");
+    assert!(!db.table_exists("x_history").unwrap());
+    assert!(!db.table_exists("y_history").unwrap());
+    // Renamed, it has one name; one that differs in case is the same
+    for (sql, history) in [
+        ("ALTER TABLE y RENAME TO z", None),
+        ("ALTER TABLE z ADD SYSTEM VERSIONING", Some("z_history")),
+        (
+            "ALTER TABLE mixed ADD SYSTEM VERSIONING",
+            Some("mixed_history"),
+        ),
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        if let Some(history) = history {
+            let write = format!("INSERT INTO {history} (id) VALUES (1)");
+            let error = db.execute(&write, ()).unwrap_err().to_string();
+            assert!(error.contains("history of"), "{write}: {error}");
+        }
     }
 }
 

@@ -140,6 +140,10 @@ impl MVCCEngine {
     /// statement does to it
     pub(crate) fn refuse_history_change(&self, table_name: &str, what: &str) -> Result<()> {
         let name = to_lowercase_cow(table_name);
+        // Every write asks once a table was versioned: most names answer alone
+        if history_base_name(name.as_ref()).is_none() {
+            return Ok(());
+        }
         refuse_on_history(&self.schemas.read(), name.as_ref(), what)
     }
 
@@ -205,6 +209,15 @@ impl MVCCEngine {
         let name = to_lowercase_cow(table_name);
         let store = self.get_version_store(name.as_ref())?;
         let current = store.schema();
+        // A raw CREATE may give the two names apart; the history table is
+        // named after the one and found by the other
+        if current.table_name.to_lowercase() != *name || current.table_name_lower != *name {
+            return Err(Error::NotSupported(format!(
+                "SYSTEM VERSIONING on '{table_name}': its schema names it '{}'; rename the \
+                 table first",
+                current.table_name
+            )));
+        }
         self.check_versionable(&current)?;
         // A creation still to be undone would leave the history table alone
         if !self.creating_txns.lock().is_empty() {
@@ -497,5 +510,32 @@ impl MVCCEngine {
             }
         });
         hot.max(sealed.max())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A write to an ordinary table beside a system-versioned one asks for
+    /// nothing a DDL statement may hold
+    #[test]
+    fn a_name_no_history_table_has_is_answered_without_the_catalog() {
+        let engine = Arc::new(MVCCEngine::in_memory());
+        let held = engine.schemas.write();
+        let (send, answered) = std::sync::mpsc::channel();
+        let asking = Arc::clone(&engine);
+        let asked = std::thread::spawn(move || {
+            for name in ["t", "History", "_history", "t_history_of"] {
+                let answer = asking.refuse_history_change(name, "a write");
+                send.send(answer.is_ok()).unwrap();
+            }
+        });
+        for _ in 0..4 {
+            let answer = answered.recv_timeout(std::time::Duration::from_secs(30));
+            assert_eq!(answer, Ok(true));
+        }
+        drop(held);
+        asked.join().unwrap();
     }
 }

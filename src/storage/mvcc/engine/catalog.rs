@@ -1479,7 +1479,9 @@ impl MVCCEngine {
     /// has not committed. The change is logged before an insert can take an
     /// id under it
     pub fn set_auto_increment(&self, table_name: &str, next: i64) -> Result<()> {
+        let _ddl = self.ddl_guard();
         self.check_table_writable(table_name)?;
+        self.refuse_history_change(table_name, "AUTO_INCREMENT")?;
         let store = self.get_version_store(table_name)?;
         let wanted = next.saturating_sub(1);
         if store.get_auto_increment_counter() <= wanted {
