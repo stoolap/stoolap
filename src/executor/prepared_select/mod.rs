@@ -188,7 +188,7 @@ pub(crate) use side_rows::SideRows;
 pub(crate) use source::{read_names, widened, JoinLeaf, NO_COLUMNS};
 use source::{
     source_fits, source_programs, source_values, untyped_schema, widened_rows, BlockInput,
-    BlockTables, FunctionInput, MadeRows, MadeScanner, OneRow, PointRows, SourceRows,
+    BlockInputs, BlockTables, FunctionInput, MadeRows, MadeScanner, OneRow, PointRows, SourceRows,
     SourceScanner, Widened,
 };
 use statement::{

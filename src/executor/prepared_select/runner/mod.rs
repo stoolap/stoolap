@@ -44,7 +44,9 @@ pub(crate) struct PreparedRunner<'a> {
     /// without one lends its own
     pub(super) ctx: std::borrow::Cow<'a, ExecutionContext>,
     /// Each subquery's table, opened before the run reads a row
-    tables: BlockTables,
+    tables: BlockInputs,
+    /// [`BlockTables::schema_epoch`]
+    schema_epoch: u64,
     /// Each subquery's state for this run, by its id
     blocks: Vec<BlockState>,
     /// The WHERE's programs bound to the run, each once a row asks it, by
@@ -135,7 +137,8 @@ impl<'a> PreparedRunner<'a> {
         inner_ctx: &ExecutionContext,
         through: Option<&dyn Transaction>,
     ) -> Result<Option<BlockTables>> {
-        let mut tables = BlockTables::with_capacity(prepared.subqueries.len());
+        let schema_epoch = executor.engine.schema_epoch();
+        let mut tables = BlockInputs::with_capacity(prepared.subqueries.len());
         for sq in &prepared.subqueries {
             if let Some(source) = &sq.source {
                 if matches!(source, BlockSource::Function(..))
@@ -173,7 +176,10 @@ impl<'a> PreparedRunner<'a> {
             }
             tables.push(Some(BlockInput::Table(table)));
         }
-        Ok(Some(tables))
+        Ok(Some(BlockTables {
+            inputs: tables,
+            schema_epoch,
+        }))
     }
 
     /// Sets the rows a join's site asks its blocks for, before its first ask
@@ -512,7 +518,8 @@ impl<'a> PreparedRunner<'a> {
             window_failure: None,
             transaction_id: ctx.transaction_id(),
             ctx: inner_ctx,
-            tables,
+            tables: tables.inputs,
+            schema_epoch: tables.schema_epoch,
             where_bound: OnceCell::new(),
             first_rows: false,
         }
@@ -2190,7 +2197,8 @@ impl<'a> PreparedRunner<'a> {
     }
 
     /// What the block's answer is kept under across runs, with the stamp
-    /// taken now, None where the run keeps none
+    /// taken now, None where the run keeps none or a DDL came since it
+    /// opened its tables: it reads the columns they had then
     fn kept_origin<'k>(
         &'k self,
         existence: &'k Kept,
@@ -2202,6 +2210,7 @@ impl<'a> PreparedRunner<'a> {
         let stamp = if keeps {
             self.executor
                 .subquery_cache_stamp(&existence.tables, statement.statement_view())
+                .filter(|stamp| stamp.schema == self.schema_epoch)
         } else {
             None
         };
