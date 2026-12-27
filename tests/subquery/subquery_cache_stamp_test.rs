@@ -138,6 +138,46 @@ fn test_a_table_replaced_while_the_stamp_is_read_is_not_answered_from_the_cache(
     }
 }
 
+/// A block reads the columns its table had when it opened it: its answer is
+/// not kept for the names they have since, nor one kept for those taken
+#[test]
+fn test_columns_renamed_after_a_subquery_opened_its_table_share_no_answer() {
+    let mut missed = Vec::new();
+    for (i, sql) in QUERIES.iter().enumerate() {
+        for asked in [false, true] {
+            let reader = open(&format!("subquery_stamp_renamed_{i}_{asked}"));
+            // The row whose `bid` is 1 once the names are swapped
+            reader.execute("INSERT INTO b VALUES (20, 1)", ()).unwrap();
+            // Kept alive past the hook: dropping a handle clears this thread's caches
+            let writer = Rc::new(reader.clone());
+            let hook_writer = Rc::clone(&writer);
+            let fired = Rc::new(Cell::new(false));
+            let hook_fired = Rc::clone(&fired);
+            stoolap::test_failpoints::after_prepared_plan_taken(move || {
+                stoolap::test_failpoints::after_select_table_opened(move || {
+                    for rename in ["bid TO was", "bv TO bid", "was TO bv"] {
+                        let alter = format!("ALTER TABLE b RENAME COLUMN {rename}");
+                        hook_writer.execute(&alter, ()).unwrap();
+                    }
+                    if asked {
+                        one(&hook_writer, sql);
+                    }
+                    hook_fired.set(true);
+                });
+            });
+            let answers = [one(&reader, sql), one(&reader, sql)];
+            assert!(fired.get(), "{sql}: renamed after the table opened");
+            let expected = [["10", "20"], ["2", "3"], ["2", "3"]][i];
+            if answers != expected {
+                missed.push(format!(
+                    "{sql}, asked {asked}: {answers:?}, not {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
 #[test]
 fn test_a_subquery_holding_another_is_served_from_its_cache() {
     let db = open("subquery_stamp_nested_hits");

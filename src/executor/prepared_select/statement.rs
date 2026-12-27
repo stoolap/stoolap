@@ -749,7 +749,7 @@ impl Executor {
             // Without a block the statement reads no table beside its target
             if prepared.blocks.subqueries.is_empty() {
                 let tables = DmlTables {
-                    tables: BlockTables::new(),
+                    tables: BlockTables::default(),
                     inner_ctx: None,
                 };
                 return Ok((prepared, tables));

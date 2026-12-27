@@ -176,7 +176,16 @@ pub(crate) static NO_COLUMNS: std::sync::LazyLock<Schema> =
 
 /// Each subquery's table or source rows by its id; None for a block without
 /// FROM, or one run as a statement of its own
-pub(super) type BlockTables = SmallVec<[Option<BlockInput>; 2]>;
+pub(super) type BlockInputs = SmallVec<[Option<BlockInput>; 2]>;
+
+/// What a run's subqueries read, opened before the run reads a row
+#[derive(Default)]
+pub(super) struct BlockTables {
+    pub(super) inputs: BlockInputs,
+    /// The schema epoch before the first was opened: under a later one, a
+    /// table opened may not have the columns its name has
+    pub(super) schema_epoch: u64,
+}
 
 /// A block source's rows, shared by every outer row of a run
 pub(super) type SourceRows = CompactArc<Vec<(i64, Row)>>;
