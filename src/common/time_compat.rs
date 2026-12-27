@@ -35,3 +35,20 @@ pub use std::time::UNIX_EPOCH;
 
 #[cfg(target_arch = "wasm32")]
 pub use web_time::UNIX_EPOCH;
+
+/// `lock`, taken within `wait`; None when another thread holds it for that
+/// long
+pub(crate) fn lock_within(
+    lock: &parking_lot::ReentrantMutex<()>,
+    wait: std::time::Duration,
+) -> Option<parking_lot::ReentrantMutexGuard<'_, ()>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let held = lock.try_lock_for(wait);
+    // Single-threaded: a lock held now is held by this thread
+    #[cfg(target_arch = "wasm32")]
+    let held = {
+        let _ = wait;
+        lock.try_lock()
+    };
+    held
+}

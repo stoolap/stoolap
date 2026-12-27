@@ -73,9 +73,10 @@ use crate::functions::aggregate::{CompiledAggregate, GroupedAggregates};
 use crate::storage::expression::{passes, ComputedConditionExpr, Expression};
 use crate::storage::index::id_list::GroupIds;
 use crate::storage::mvcc::commit_log::ReadPoint;
+use crate::storage::mvcc::engine::history_refused;
 use crate::storage::mvcc::index_plan::{self, IndexPlan};
 use crate::storage::mvcc::registry::{CommitCut, StatementView};
-use crate::storage::mvcc::txn_gate::{GateRef, TxnGate};
+use crate::storage::mvcc::txn_gate::{Admission, GateRef, TxnGate};
 use crate::storage::mvcc::version_store::{
     aggregate_bucketed_row, aggregate_row, column_calls, grouped_aggregates, plain_columns,
     AggregateCall, AggregateInput, AggregateOp, ExpressionCalls, GroupBy, LayoutToken, PlainCalls,
@@ -129,6 +130,8 @@ pub struct SegmentedTable {
     /// The write order the transaction's pending tombstones are read at, the
     /// one its hot table reads the transaction's rows at
     cut: i64,
+    /// Whether the table holds another's history, which no statement writes
+    history: bool,
 }
 
 impl SegmentedTable {
@@ -162,6 +165,7 @@ impl SegmentedTable {
             schema_generation,
             gate: None,
             cut: EVERY_WRITE,
+            history: false,
         }
     }
 
@@ -169,6 +173,21 @@ impl SegmentedTable {
     pub(crate) fn with_txn_gate(mut self, gate: Option<GateRef>) -> Self {
         self.gate = gate;
         self
+    }
+
+    /// The table is a history table when `history`: every write is refused
+    pub(crate) fn with_history(mut self, history: bool) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// Admits a statement that writes, through the transaction's gate
+    fn admit_write(&self) -> Result<Option<Admission>> {
+        if self.history {
+            let name = &self.hot.schema().table_name_lower;
+            return Err(history_refused(name, "a write"));
+        }
+        TxnGate::admit_for(&self.gate)
     }
 
     /// The table's cold reads see `view`, which its hot table reads through
@@ -210,6 +229,7 @@ impl SegmentedTable {
             schema_generation: 0,
             gate: None,
             cut: EVERY_WRITE,
+            history: false,
         }
     }
 

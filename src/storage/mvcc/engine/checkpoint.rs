@@ -565,20 +565,8 @@ impl MVCCEngine {
                         if index.index_type() == crate::core::IndexType::PrimaryKey {
                             return Ok(());
                         }
-                        let index_meta = super::persistence::IndexMetadata {
-                            name: index.name().to_string(),
-                            table_name: table_name.clone(),
-                            column_names: index.column_names().to_vec(),
-                            column_ids: index.column_ids().to_vec(),
-                            data_types: index.data_types().to_vec(),
-                            is_unique: index.is_unique(),
-                            index_type: index.index_type(),
-                            hnsw_m: index.hnsw_m(),
-                            hnsw_ef_construction: index.hnsw_ef_construction(),
-                            hnsw_ef_search: index.default_ef_search().map(|v| v as u16),
-                            hnsw_distance_metric: index.hnsw_distance_metric(),
-                            identity,
-                        };
+                        let index_meta =
+                            super::indexes::index_metadata(&**index, table_name, identity);
                         entries.push((
                             table_name.clone(),
                             index.name().to_string(),

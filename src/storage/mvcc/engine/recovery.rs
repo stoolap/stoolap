@@ -386,6 +386,9 @@ impl MVCCEngine {
                     if let Some(counter) = auto_increment {
                         store.set_auto_increment_counter(counter);
                     }
+                    if schema.is_versioned() {
+                        return self.replay_versioning(schema, entry.lsn).map_err(fail);
+                    }
                     return Ok(());
                 }
 

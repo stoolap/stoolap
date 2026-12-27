@@ -1592,7 +1592,7 @@ impl Builder<'_> {
                     for item in &sq.columns {
                         width += match item {
                             Expression::QualifiedStar(star) => {
-                                qualified_star_in(star, &scopes)?.len()
+                                qualified_star_in(star, &scopes)?.count()
                             }
                             Expression::Star(_) => star_width(&scope, scope.columns.len()),
                             _ => {
@@ -1977,7 +1977,8 @@ impl Builder<'_> {
             draws: work.draws,
             table,
             source,
-            column_indices: scope.shown(0..scope.columns.len()).collect(),
+            // Every column its rows hold, a hidden one too: its names may read it
+            column_indices: (0..scope.columns.len() - usize::from(scope.widens())).collect(),
             widen: scope.widens(),
             schema: CompactArc::clone(&schema),
             point: schema.pk_column_index().and_then(|pk| {

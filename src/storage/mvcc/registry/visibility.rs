@@ -326,6 +326,10 @@ impl VisibilityChecker for TransactionRegistry {
         }
     }
 
+    fn ddl_guard(&self) -> Option<&parking_lot::ReentrantMutex<()>> {
+        Some(self.ddl_serial())
+    }
+
     fn maintenance_limit(&self) -> i64 {
         TransactionRegistry::maintenance_limit(self)
     }

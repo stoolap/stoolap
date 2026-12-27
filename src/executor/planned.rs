@@ -199,6 +199,12 @@ impl Executor {
             Err(_) => return Ok(None),
         };
         let (schema, token) = store.schema_and_token();
+        // So is a star over a hidden column
+        let star =
+            |item: &Expression| matches!(item, Expression::Star(_) | Expression::QualifiedStar(_));
+        if !spelled && schema.is_versioned() && stmt.columns.iter().any(star) {
+            return Ok(None);
+        }
         #[cfg(feature = "test-failpoints")]
         crate::executor::failpoints::compile_schema_read();
         let scope = ts.alias.as_ref().map_or(table, |alias| &alias.value_lower);

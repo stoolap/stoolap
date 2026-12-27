@@ -33,7 +33,7 @@ use crate::storage::mvcc::commit_log::ReadPoint;
 use crate::storage::mvcc::index_plan::{self, IndexPlan, Read};
 use crate::storage::mvcc::registry::{CommitCut, StatementView};
 use crate::storage::mvcc::scanner::{HotScanner, MVCCScanner};
-use crate::storage::mvcc::txn_gate::{GateRef, TxnGate};
+use crate::storage::mvcc::txn_gate::{Admission, GateRef, TxnGate};
 use crate::storage::mvcc::version_store::IndexBuildHold;
 use crate::storage::mvcc::version_store::LayoutToken;
 use crate::storage::mvcc::version_store::Reader;
@@ -93,6 +93,8 @@ pub struct MVCCTable {
     cut: i64,
     /// Whether this handle has had its store counted among the inserters
     inserting: bool,
+    /// Whether the table holds another's history, which no statement writes
+    history: bool,
     /// Scans that fell through to the full visible-row walk
     #[cfg(test)]
     full_scans: std::sync::atomic::AtomicU64,
@@ -231,6 +233,7 @@ impl MVCCTable {
             view: None,
             cut: EVERY_WRITE,
             inserting: false,
+            history: false,
         }
     }
 
@@ -255,6 +258,7 @@ impl MVCCTable {
             view: None,
             cut: EVERY_WRITE,
             inserting: false,
+            history: false,
         }
     }
 
@@ -274,7 +278,32 @@ impl MVCCTable {
             view: None,
             cut: EVERY_WRITE,
             inserting: false,
+            history: false,
         }
+    }
+
+    /// The handle's table is a history table when `history`: the handle
+    /// refuses every write and change of it
+    pub(crate) fn with_history(mut self, history: bool) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// An error of `what` on a history table
+    pub(crate) fn refuse_history(&self, what: &str) -> Result<()> {
+        match self.history {
+            true => Err(engine::history_refused(
+                &self.cached_schema.table_name_lower,
+                what,
+            )),
+            false => Ok(()),
+        }
+    }
+
+    /// Admits a statement that writes, through the transaction's gate
+    fn admit_write(&self) -> Result<Option<Admission>> {
+        self.refuse_history("a write")?;
+        TxnGate::admit_for(&self.gate)
     }
 
     /// The handle admits its statements through `gate`: it is handed to a
@@ -314,6 +343,7 @@ impl MVCCTable {
     /// would leave them out, and the index would miss them once it commits
     fn hold_commits_for_index(&self) -> Result<IndexBuildHold<'_>> {
         use crate::common::time_compat::Instant;
+        self.refuse_history("CREATE INDEX")?;
         let deadline = Instant::now() + std::time::Duration::from_secs(2);
         let hold = self
             .version_store
@@ -389,6 +419,9 @@ impl MVCCTable {
         default_expr: Option<String>,
         mut default_value: Option<Value>,
     ) -> Result<()> {
+        self.refuse_history("ADD COLUMN")?;
+        let store = Arc::clone(&self.version_store);
+        let _ddl = store.hold_unversioned("ADD COLUMN")?;
         crate::core::check_column_name(name)?;
         // The rows take the default as a write of it would store it
         if let Some(Value::Timestamp(t)) = &mut default_value {

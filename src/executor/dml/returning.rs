@@ -17,8 +17,9 @@ use crate::core::{Result, Row, RowVec, ROWID_SLOT};
 use crate::executor::context::ExecutionContext;
 use crate::expr::program::{Program, SharedProgram};
 use crate::parser::ast::Expression;
+use crate::parser::{Identifier, Position, Token, TokenType};
 use crate::storage::traits::result::ExecutorResult;
-use crate::storage::traits::{QueryResult, Transaction};
+use crate::storage::traits::{Engine, QueryResult, Transaction};
 use smallvec::SmallVec;
 
 use super::Executor;
@@ -30,7 +31,6 @@ pub(super) fn returning_programs(
     columns: &[String],
     rowid: Option<(usize, &str)>,
 ) -> Vec<Result<SharedProgram>> {
-    use crate::parser::{Identifier, Position, Token, TokenType};
     let registry = crate::functions::global_registry();
     let compile = |expr: &Expression| {
         let expr = super::utils::rowids_respelled(expr, &mut |_| {
@@ -58,6 +58,61 @@ pub(super) fn returning_programs(
 }
 
 impl Executor {
+    /// A write to `table`, refused on a history table whatever rows it
+    /// finds: its `returning` with each star written as the columns it
+    /// shows, when the table hides one; None when it hides none. An error
+    /// when it names the hidden column: the commit that gives its value
+    /// comes after the rows
+    pub(super) fn write_admitted(
+        &self,
+        table: &str,
+        returning: &[Expression],
+    ) -> Result<Option<Vec<Expression>>> {
+        if !self.engine.has_versioned_tables() {
+            return Ok(None);
+        }
+        self.engine.refuse_history_change(table, "a write")?;
+        if returning.is_empty() {
+            return Ok(None);
+        }
+        let Ok(schema) = self.engine.get_table_schema(table) else {
+            return Ok(None);
+        };
+        let Some((_, hidden)) = schema.versioning_column() else {
+            return Ok(None);
+        };
+        let mut named = false;
+        for expr in returning {
+            crate::parser::reads::visit_column_refs(expr, &mut |read| {
+                named |= match read {
+                    Expression::Identifier(id) => id.value_lower == hidden.name_lower,
+                    Expression::QualifiedIdentifier(q) => q.name.value_lower == hidden.name_lower,
+                    _ => false,
+                }
+            });
+        }
+        if named {
+            hidden.refuse_hidden("RETURNING")?;
+        }
+        let column = |name: &str| {
+            let token = Token::new(TokenType::Identifier, name, Position::default());
+            Expression::Identifier(Identifier {
+                quoted: true,
+                ..Identifier::new(token, name)
+            })
+        };
+        let mut shown = Vec::with_capacity(returning.len() + schema.columns.len());
+        for expr in returning {
+            match expr {
+                Expression::Star(_) => {
+                    shown.extend(schema.visible_columns().map(|(_, c)| column(&c.name)))
+                }
+                _ => shown.push(expr.clone()),
+            }
+        }
+        Ok(Some(shown))
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_returning(

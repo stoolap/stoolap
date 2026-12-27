@@ -178,6 +178,49 @@ fn a_table_the_engine_makes_has_its_default_text_computed() {
     reopened.close_engine().unwrap();
 }
 
+/// Its rows would read as of no time: the log's record refuses the open,
+/// the backup's the restore, which changes nothing
+#[test]
+fn a_versioned_table_whose_start_time_is_not_stored_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut config = Config::with_path(path.to_string_lossy().into_owned());
+    config.persistence.checkpoint_on_close = false;
+    let mut schema = SchemaBuilder::new("t")
+        .column("id", DataType::Integer, false, true)
+        .build();
+    let mut column = crate::core::SchemaColumn::versioning(1, chrono::Utc::now());
+    column.default_value = None;
+    schema.add_column(column).unwrap();
+    let refused = |outcome: Result<()>| {
+        let error = outcome.expect_err("a table without its start time");
+        assert!(error.to_string().contains("holds no start time"), "{error}");
+    };
+
+    let engine = MVCCEngine::new(config.clone());
+    engine.open_engine().unwrap();
+    let kept = SchemaBuilder::new("kept")
+        .column("id", DataType::Integer, false, true)
+        .build();
+    engine.create_table(kept).unwrap();
+    let backup = path.join("snapshots/t/snapshot-20240101-000000.000.bin");
+    let mut snapshot = crate::storage::mvcc::SnapshotWriter::versioned(&backup).unwrap();
+    snapshot.write_schema(&schema).unwrap();
+    snapshot.finalize().unwrap();
+    refused(engine.restore_from_snapshot(None).map(|_| ()));
+    assert!(engine.table_exists("kept").unwrap());
+    assert!(!engine.table_exists("t").unwrap());
+
+    let mut data = MVCCEngine::serialize_schema(&schema);
+    write_catalog_trailer(&mut data, None, None);
+    let record = ("t".to_string(), WALOperationType::CreateTable, data);
+    let pm = engine.persistence.as_ref().as_ref().unwrap();
+    pm.record_ddl_transaction(1, vec![record]).unwrap();
+    engine.close_engine().unwrap();
+    drop(engine);
+    refused(MVCCEngine::new(config).open_engine());
+}
+
 #[test]
 fn a_tombstone_held_by_a_volume_left_out_of_the_batch_is_not_applied() {
     // The batch is the selection alone; the older volume that holds a

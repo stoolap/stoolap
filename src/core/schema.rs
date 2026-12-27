@@ -61,9 +61,34 @@ pub struct SchemaColumn {
 
     /// Number of dimensions for VECTOR columns (0 = not a vector column)
     pub vector_dimensions: u16,
+
+    /// Whether only a statement that names the column reads it, and none
+    /// writes it: the `valid_from` of a system-versioned table
+    pub hidden: bool,
 }
 
 impl SchemaColumn {
+    /// The column a system-versioned table keeps its rows' start time in,
+    /// `since` for the rows the table already held
+    pub(crate) fn versioning(id: usize, since: DateTime<Utc>) -> Self {
+        let mut column = Self::new(id, VALID_FROM, DataType::Timestamp, true, false);
+        column.default_value = Some(super::Value::Timestamp(since));
+        column.hidden = true;
+        column
+    }
+
+    /// An error of `what` when the column is hidden: a commit alone writes
+    /// it, and nothing is declared over it
+    pub(crate) fn refuse_hidden(&self, what: &str) -> Result<()> {
+        match self.hidden {
+            true => Err(Error::invalid_argument(format!(
+                "{what} cannot name column '{}': the system versioning of its table keeps it",
+                self.name
+            ))),
+            false => Ok(()),
+        }
+    }
+
     /// Create a new column definition
     pub fn new(
         id: usize,
@@ -86,6 +111,7 @@ impl SchemaColumn {
             default_value: None,
             check_expr: None,
             vector_dimensions: 0,
+            hidden: false,
         }
     }
 
@@ -117,6 +143,7 @@ impl SchemaColumn {
             default_value: None,
             check_expr,
             vector_dimensions: 0,
+            hidden: false,
         }
     }
 
@@ -147,6 +174,7 @@ impl SchemaColumn {
             default_value,
             check_expr,
             vector_dimensions: 0,
+            hidden: false,
         }
     }
 }
@@ -230,6 +258,9 @@ pub struct Schema {
 
     /// Cached lowercase column names (computed lazily on first access)
     column_names_lower_cache: OnceLock<CompactArc<Vec<String>>>,
+
+    /// Cached position of the hidden column, Some(None) when none is
+    versioning_cache: OnceLock<Option<usize>>,
 }
 
 impl Clone for Schema {
@@ -275,6 +306,7 @@ impl Clone for Schema {
             column_index_map_cache,
             pk_indices_cache,
             column_names_lower_cache,
+            versioning_cache: self.versioning_cache.clone(),
         }
     }
 }
@@ -361,6 +393,7 @@ impl Schema {
             column_index_map_cache,
             pk_indices_cache,
             column_names_lower_cache,
+            versioning_cache: OnceLock::new(),
         }
     }
 
@@ -427,6 +460,7 @@ impl Schema {
             column_index_map_cache,
             pk_indices_cache,
             column_names_lower_cache,
+            versioning_cache: OnceLock::new(),
         }
     }
 
@@ -507,6 +541,55 @@ impl Schema {
         })
     }
 
+    /// The columns a statement that names none reads and writes, each with
+    /// its position
+    pub fn visible_columns(&self) -> impl Iterator<Item = (usize, &SchemaColumn)> {
+        self.columns.iter().enumerate().filter(|(_, c)| !c.hidden)
+    }
+
+    /// The column a system-versioned table keeps its rows' start time in;
+    /// None on every other table
+    pub fn versioning_column(&self) -> Option<(usize, &SchemaColumn)> {
+        let at = self.versioning_index()?;
+        self.columns.get(at).map(|column| (at, column))
+    }
+
+    /// The position of [`Self::versioning_column`]
+    #[inline]
+    pub(crate) fn versioning_index(&self) -> Option<usize> {
+        *self
+            .versioning_cache
+            .get_or_init(|| self.columns.iter().position(|c| c.hidden))
+    }
+
+    /// Whether the table keeps the history of its rows
+    #[inline]
+    pub fn is_versioned(&self) -> bool {
+        self.versioning_index().is_some()
+    }
+
+    /// The commit stamp the table's history begins at; None on a table that
+    /// keeps none
+    pub fn versioned_since(&self) -> Option<DateTime<Utc>> {
+        match self.versioning_column()?.1.default_value {
+            Some(super::Value::Timestamp(since)) => Some(since),
+            _ => None,
+        }
+    }
+
+    /// An error on a system-versioned table read back without the stamp its
+    /// history begins at: its rows would read as of no time
+    pub(crate) fn check_versioning(&self) -> Result<()> {
+        match self.is_versioned() && self.versioned_since().is_none() {
+            true => Err(Error::internal(format!(
+                "corrupted schema: table '{}' is system-versioned and its record holds no \
+                 start time",
+                self.table_name
+            ))),
+            false => Ok(()),
+        }
+    }
+
     /// Get the primary key columns
     pub fn primary_key_columns(&self) -> Vec<&SchemaColumn> {
         self.columns.iter().filter(|c| c.primary_key).collect()
@@ -574,6 +657,8 @@ impl Schema {
     /// Rebuild all caches after schema mutation
     /// This replaces the OnceLock fields with fresh ones containing updated values
     pub(crate) fn rebuild_caches(&mut self) {
+        self.versioning_cache = OnceLock::new();
+
         // Rebuild column names cache
         self.column_names_cache = OnceLock::new();
         let _ = self.column_names_cache.set(CompactArc::new(
@@ -651,6 +736,7 @@ impl Schema {
                 )));
             }
             seen.push(column);
+            col.refuse_hidden("CLUSTER BY")?;
             if matches!(col.data_type, DataType::Json | DataType::Vector) {
                 return Err(Error::Parse(format!(
                     "CLUSTER BY column '{}' has type {:?}, which has no order",
@@ -748,6 +834,27 @@ impl Default for Schema {
     fn default() -> Self {
         Self::new("", Vec::new())
     }
+}
+
+/// The column a row's version starts at: hidden in a system-versioned
+/// table, an ordinary column of its history table
+pub(crate) const VALID_FROM: &str = "valid_from";
+
+/// The history table's column a row's version ends at
+pub(crate) const VALID_TO: &str = "valid_to";
+
+/// The end of a history table's name, after its table's
+const HISTORY_SUFFIX: &str = "_history";
+
+/// The lowercase name of the history table of `table`
+pub(crate) fn history_table_name(table: &str) -> String {
+    format!("{}{HISTORY_SUFFIX}", table.to_lowercase())
+}
+
+/// The table whose history table `name_lower` is while that table exists and
+/// is system-versioned, which the caller asks; None for any other name
+pub(crate) fn history_base_name(name_lower: &str) -> Option<&str> {
+    (name_lower.strip_suffix(HISTORY_SUFFIX)).filter(|base| !base.is_empty())
 }
 
 /// The name a table without a primary key has its row id read under, a

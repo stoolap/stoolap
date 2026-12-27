@@ -391,10 +391,11 @@ impl Executor {
             Some(slot) => slot.get_or_init(|| get_classification(stmt)).clone(),
             None => get_classification(stmt),
         };
-        // Every path reads a rowid as the column it is, spelled once here
-        if classification.names_rowid
-            && !spelled
-            && let Some(spelled) = self.rowids_spelled(stmt, ctx)?
+        // Every path reads a rowid as the column it is, and a star over a
+        // hidden column as the columns it shows, spelled once here
+        if !spelled
+            && (classification.names_rowid || self.engine.has_versioned_tables())
+            && let Some(spelled) = self.columns_spelled(stmt, &classification, ctx)?
         {
             debug_assert!(
                 self.rowids_spelled(&spelled, ctx)

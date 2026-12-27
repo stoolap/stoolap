@@ -49,14 +49,16 @@ pub(super) fn fk_neighbors(
     names
 }
 
-/// An error when `table`, or a table whose foreign key names it, was left
-/// read-only: a drop or a rename of `table` rewrites that table's catalog
-/// entry too
+/// An error of `what` when `table` is system-versioned or a history table,
+/// or when it, or a table whose foreign key names it, was left read-only: a
+/// drop or a rename of `table` rewrites that table's catalog entry too
 pub(super) fn check_name_changeable(
     schemas: &KeyMap<String, CompactArc<Schema>>,
     managers: &KeyMap<String, Arc<crate::storage::volume::manifest::SegmentManager>>,
     table: &str,
+    what: &str,
 ) -> Result<()> {
+    refuse_on_versioned(schemas, table, what)?;
     let touched = schemas.iter().filter(|(name, schema)| {
         name.as_str() == table
             || (schema.foreign_keys.iter()).any(|fk| fk.referenced_table == table)
@@ -347,6 +349,9 @@ pub(super) struct DdlShared {
     /// Whether the open or a restore found a table whose column takes the
     /// row identity's name; a table's reads ask its schema only then
     pub(super) reserved_names: AtomicBool,
+    /// Whether a table was ever system-versioned since the open; a
+    /// statement's star asks its tables' schemas only then
+    pub(super) versioned: AtomicBool,
 }
 
 impl DdlShared {
@@ -631,6 +636,7 @@ impl MVCCEngine {
             return Err(Error::EngineNotOpen);
         }
 
+        let _ddl = self.ddl_guard();
         let table_name = schema.table_name_lower.clone();
 
         // Validate schema before acquiring locks
@@ -723,11 +729,13 @@ impl MVCCEngine {
         if !self.is_open() {
             return Err(Error::EngineNotOpen);
         }
+        let _ddl = self.ddl_guard();
         let dropped = to_lowercase_cow(name);
         check_name_changeable(
             &self.schemas.read(),
             &self.segment_managers.read(),
             dropped.as_ref(),
+            "DROP TABLE",
         )?;
         // A view taken before the rows go, or while they go, is overtaken
         let _destruction = self.registry.begin_destruction();
@@ -822,7 +830,9 @@ impl MVCCEngine {
             return Err(Error::EngineNotOpen);
         }
 
+        let _ddl = self.ddl_guard();
         let table_name_lower = table_name.to_lowercase();
+        self.refuse_versioned_change(table_name, "ADD COLUMN")?;
         let mut change = self.begin_column_change(table_name)?;
 
         // Validate under read lock first
@@ -924,7 +934,22 @@ impl MVCCEngine {
 
     /// Drops a column from a table
     pub fn drop_column(&self, table_name: &str, column_name: &str) -> Result<()> {
+        let _ddl = self.ddl_guard();
+        self.refuse_versioned_change(table_name, "DROP COLUMN")?;
         self.drop_column_inner(table_name, column_name, None)
+    }
+
+    /// Drops a column as a statement does: the change is in the log before
+    /// the manifest takes it with its log position
+    pub(crate) fn drop_column_logged(&self, table_name: &str, column_name: &str) -> Result<()> {
+        let mut change = self.begin_column_change(table_name)?;
+        change.mark_changed();
+        let dropped = self.drop_column_transition(table_name, column_name, |engine| {
+            engine.record_alter_table_drop_column(table_name, column_name)?;
+            Ok(engine.recorded_ddl_lsn())
+        });
+        change.finish();
+        dropped
     }
 
     /// A DROP COLUMN replayed from the log at `lsn`: the manifest records
@@ -1038,7 +1063,9 @@ impl MVCCEngine {
             return Err(Error::EngineNotOpen);
         }
 
+        let _ddl = self.ddl_guard();
         let table_name_lower = table_name.to_lowercase();
+        self.refuse_versioned_change(table_name, "RENAME COLUMN")?;
         self.check_referrers_writable(&table_name_lower, old_name)?;
         let mut change = self.begin_column_change(table_name)?;
 
@@ -1122,7 +1149,9 @@ impl MVCCEngine {
 
     /// Serializes a DDL statement's schema change with its WAL record
     /// against other DDL and against a checkpoint's re-recording of the
-    /// catalog, so replay applies the changes in the order they were made
+    /// catalog, so replay applies the changes in the order they were made. A
+    /// change called past the SQL path, which holds it already, takes it
+    /// too: what it checked of the catalog holds until it is done
     pub fn ddl_guard(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
         self.ddl.guard()
     }
@@ -1450,7 +1479,9 @@ impl MVCCEngine {
     /// has not committed. The change is logged before an insert can take an
     /// id under it
     pub fn set_auto_increment(&self, table_name: &str, next: i64) -> Result<()> {
+        let _ddl = self.ddl_guard();
         self.check_table_writable(table_name)?;
+        self.refuse_history_change(table_name, "AUTO_INCREMENT")?;
         let store = self.get_version_store(table_name)?;
         let wanted = next.saturating_sub(1);
         if store.get_auto_increment_counter() <= wanted {
@@ -1510,7 +1541,9 @@ impl MVCCEngine {
         if !self.is_open() {
             return Err(Error::EngineNotOpen);
         }
+        let _ddl = self.ddl_guard();
         self.check_table_writable(table_name)?;
+        self.refuse_history_change(table_name, "CLUSTER BY")?;
         let table_name_lower = table_name.to_lowercase();
 
         // The version store schema is the source of truth; it validates the key
@@ -1692,7 +1725,7 @@ impl MVCCEngine {
     }
 
     /// Validates a schema
-    fn validate_schema(&self, schema: &Schema) -> Result<()> {
+    pub(super) fn validate_schema(&self, schema: &Schema) -> Result<()> {
         if schema.table_name.is_empty() {
             return Err(Error::internal("schema missing table name"));
         }
@@ -1737,6 +1770,7 @@ impl MVCCEngine {
             return Err(Error::EngineNotOpen);
         }
         check_stored_name(name, "the view name")?;
+        let _ddl = self.ddl_guard();
 
         let name_lower = name.to_lowercase();
 

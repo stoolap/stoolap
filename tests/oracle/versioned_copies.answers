@@ -1,0 +1,5 @@
+1	0802fe07b4c314ad	COPY p FROM '/bare.csv' WITH (FORMAT CSV, HEADER false)
+1	07f8bc07b4ba5002	COPY p FROM '/headed.csv' WITH (FORMAT CSV, HEADER true)
+1	07f8bc07b4ba5002	COPY p FROM '/rows.json' WITH (FORMAT JSON)
+1	30c69952bd944ea9	COPY p FROM '/wide.csv' WITH (FORMAT CSV, HEADER false)
+8	47d139b08cf7d8bb	SELECT * FROM p

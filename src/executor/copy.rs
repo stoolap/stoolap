@@ -115,13 +115,14 @@ impl Executor {
             }
         }
 
+        self.engine.refuse_history_change(table_name, "COPY")?;
+
         // Create a standalone auto-commit transaction
         let mut tx = self.begin_transaction()?;
         let mut table = tx.get_statement_table(table_name)?;
 
         // Pre-compute schema information
         let schema = table.schema();
-        let schema_column_count = schema.columns.len();
 
         let column_indices: Vec<usize>;
         let column_types: Vec<DataType>;
@@ -133,9 +134,10 @@ impl Executor {
         let check_programs = super::dml::compile_check_programs(schema)?;
 
         if stmt.columns.is_empty() {
-            column_indices = (0..schema_column_count).collect();
-            column_types = all_column_types.clone();
-            column_names = schema.column_names_owned().to_vec();
+            let visible = || schema.visible_columns();
+            column_indices = visible().map(|(at, _)| at).collect();
+            column_types = visible().map(|(_, c)| c.data_type).collect();
+            column_names = visible().map(|(_, c)| c.name.clone()).collect();
         } else {
             let col_map = schema.column_index_map();
             column_indices = stmt
@@ -148,6 +150,9 @@ impl Executor {
                         .ok_or_else(|| Error::ColumnNotFound(id.value.to_string()))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            for &at in &column_indices {
+                schema.columns[at].refuse_hidden("COPY")?;
+            }
             column_types = column_indices
                 .iter()
                 .map(|&idx| schema.columns[idx].data_type)
@@ -261,6 +266,7 @@ impl Executor {
             for h in headers.iter() {
                 let lower = h.to_lowercase();
                 if let Some(&idx) = col_map.get(lower.as_str()) {
+                    table.schema().columns[idx].refuse_hidden("COPY")?;
                     mapping.push(idx);
                 } else {
                     return Err(Error::ColumnNotFound(h.to_string()));
@@ -486,6 +492,7 @@ impl Executor {
                     .iter()
                     .find(|(name, _)| *name == lower_key)
                 {
+                    table.schema().columns[col_idx].refuse_hidden("COPY")?;
                     let target_type = all_column_types[col_idx];
                     let value = json_value_to_stoolap(json_val, target_type, &lower_key, null_str)?;
                     validate_vector_dims(&value, target_type, all_vector_dims[col_idx], key)?;

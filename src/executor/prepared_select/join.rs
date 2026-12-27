@@ -1407,11 +1407,8 @@ fn sides_read_within(
             Ok(Some(expr.clone()))
         }
         Reach::OuterStar(1, columns) => {
-            if columns.start < left_width {
-                read |= 1;
-            }
-            if columns.end > left_width {
-                read |= 2;
+            for at in columns {
+                read |= if at < left_width { 1 } else { 2 };
             }
             Ok(None)
         }

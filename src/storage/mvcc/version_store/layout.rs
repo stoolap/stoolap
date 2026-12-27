@@ -21,7 +21,10 @@ use crate::core::{Error, Row, Schema, Value};
 use crate::storage::mvcc::arena::Relayout;
 use crate::storage::Index;
 
-use super::{relayout_history, unpack_arena_idx, IndexEntry, VersionChainEntry, VersionStore};
+use super::{
+    relayout_history, unpack_arena_idx, IndexEntry, VersionChainEntry, VersionStore,
+    VisibilityChecker,
+};
 
 /// The table instance and row layout a column position was resolved for:
 /// valid only while both are still what the rows are held in
@@ -167,6 +170,41 @@ impl VersionStore {
         Ok(())
     }
 
+    /// The engine's DDL guard for `what` through a table handle, refused
+    /// while the table is system-versioned: the schema is asked under the
+    /// guard, as it stands now, whatever the handle was opened with. A
+    /// write conflict when another thread holds the guard for 2 s
+    pub(crate) fn hold_unversioned(
+        &self,
+        what: &str,
+    ) -> Result<Option<parking_lot::ReentrantMutexGuard<'_, ()>>, Error> {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+        let checker = self.visibility_checker.as_deref();
+        let guard = checker.and_then(VisibilityChecker::ddl_guard);
+        let held = match guard {
+            Some(guard) => Some(
+                crate::common::time_compat::lock_within(guard, WAIT).ok_or_else(|| {
+                    Error::write_conflict(
+                        self.table_name.as_str(),
+                        None,
+                        None,
+                        "another change held the database while a change to the table waited \
+                         for it",
+                    )
+                })?,
+            ),
+            None => None,
+        };
+        let schema = self.schema();
+        match schema.is_versioned() {
+            true => Err(crate::storage::mvcc::engine::versioned_refused(
+                &schema.table_name,
+                what,
+            )),
+            false => Ok(held),
+        }
+    }
+
     /// Drops `name` with no record and no cold rows to follow, as a
     /// table handle does: close, rebind, publish and open back to back
     pub fn drop_column_at_once(&self, name: &str) -> Result<(), Error> {
@@ -278,19 +316,29 @@ impl VersionStore {
         drop(taken);
     }
 
-    /// Publishes a drop `close_for_drop` prepared to the hot rows: the rows
-    /// lose the column's cells and the schema the column under the one
-    /// versions lock, and the table stays closed for the cold mappings to
-    /// follow. The layout moves on, so no layout stands for two schemas
+    /// Publishes a drop `close_for_drop` prepared to the hot rows
     pub fn publish_drop(&self, without: CompactArc<Schema>) {
-        let _history = self.begin_history_event();
-        let width = without.columns.len();
         let cut = self.pending_cut.lock().take();
-        let padded = CompactArc::clone(&without);
+        self.publish_columns(without, cut);
+    }
+
+    /// Publishes `schema` to the hot rows of the closed table: the rows lose
+    /// the cells of the column at `cut`, or take the defaults of the columns
+    /// at its end they lack, and the schema changes under the one versions
+    /// lock. The table stays closed for the cold mappings to follow. The
+    /// layout moves on, so no layout stands for two schemas
+    pub fn publish_columns(&self, schema: CompactArc<Schema>, cut: Option<usize>) {
+        debug_assert!(
+            is_closed(self.layout()),
+            "columns published on an open table"
+        );
+        let _history = self.begin_history_event();
+        let width = schema.columns.len();
+        let padded = CompactArc::clone(&schema);
         self.relayout_rows(
             &|values| lay_out_values(values, width, cut, &padded),
             || {
-                *self.schema.write() = without;
+                *self.schema.write() = schema;
                 self.layout.fetch_add(2, Ordering::AcqRel);
             },
         );
@@ -369,6 +417,18 @@ impl VersionStore {
             arena: Vec::new(),
             indexes: Vec::new(),
         }
+    }
+
+    /// The largest time a row's newest version holds in column `at`
+    pub fn largest_timestamp(&self, at: usize) -> Option<chrono::DateTime<chrono::Utc>> {
+        let versions = self.versions.read();
+        let times = versions
+            .iter()
+            .filter_map(|(_, e)| match e.version.data.get(at) {
+                Some(Value::Timestamp(time)) => Some(*time),
+                _ => None,
+            });
+        times.max()
     }
 
     /// The first live row that gives a TIMESTAMP column a time no table

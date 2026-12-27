@@ -857,16 +857,13 @@ impl Transaction for MvccTransaction {
     fn drop_table(&mut self, name: &str) -> Result<()> {
         self.check_active()?;
 
-        // Before dropping, get the schema so we can recreate on rollback
-        // We need to get the table to access its schema
-        // Scope the borrow to allow later mutable operations
-        let schema = {
-            let ops = self.get_engine_ops()?;
-            let table = ops.get_table_for_transaction(self.id, name, None, None, TableUse::Ddl)?;
-            table.schema().clone()
-        };
-
-        let ops = self.get_engine_ops()?;
+        // Held from the first look at the table until its drop is noted: what
+        // a rollback restores is the very table that went
+        let ops = Arc::clone(self.get_engine_ops()?);
+        let _ddl = ops.ddl_guard();
+        let table = ops.get_table_for_transaction(self.id, name, None, None, TableUse::Ddl)?;
+        let schema = table.schema().clone();
+        drop(table);
         let creation = ops.table_creation(name);
         let dropped = ops.drop_table(self.id, name);
         let name_lower = name.to_lowercase();

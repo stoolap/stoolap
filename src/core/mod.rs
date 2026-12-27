@@ -48,6 +48,7 @@ pub use schema::{
     check_column_name, is_rowid_name, ForeignKeyConstraint, Schema, SchemaBuilder, SchemaColumn,
     ROWID_NAME, ROWID_SLOT,
 };
+pub(crate) use schema::{history_base_name, history_table_name, VALID_FROM, VALID_TO};
 pub use sum::SumAccumulator;
 pub use types::{DataType, ForeignKeyAction, IndexEntry, IndexType, IsolationLevel, Operator};
 pub use value::{parse_timestamp, Value, NULL_VALUE};

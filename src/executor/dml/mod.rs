@@ -107,10 +107,13 @@ pub(crate) fn answer_parameter(slot: usize) -> Expression {
 }
 
 /// The column a statement writes under the lowercase `name`, None for no
-/// column; an error for rowid, the row's identity, which nothing writes
+/// column; an error for rowid, the row's identity, and for a hidden column,
+/// which no statement writes
 pub(crate) fn written_column(schema: &Schema, name: &str) -> Result<Option<usize>> {
     match schema.column_index_map().get(name) {
-        Some(&at) => Ok(Some(at)),
+        Some(&at) => schema.columns[at]
+            .refuse_hidden("a write")
+            .map(|()| Some(at)),
         None if crate::core::is_rowid_name(name) => Err(Error::invalid_argument(format!(
             "cannot write {name}: it is the row's identity"
         ))),

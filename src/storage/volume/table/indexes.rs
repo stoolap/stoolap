@@ -171,23 +171,31 @@ impl SegmentedTable {
         Ok(())
     }
 
-    /// The engine's DDL guard for an index build, so the volumes stay as
-    /// the build reads them: a write conflict when it is held elsewhere for
-    /// 2 s, and the schema error when a column changed since this handle
-    /// read its schema
+    /// The engine's DDL guard for an index build or a truncate, so the
+    /// volumes stay as it reads them: a write conflict when it is held
+    /// elsewhere for 2 s, and the schema error when a column changed since
+    /// this handle read its schema
     pub(super) fn hold_volumes(&self) -> Result<Option<parking_lot::ReentrantMutexGuard<'_, ()>>> {
-        let held = (self.segment_mgr)
+        self.hold_volumes_of(&self.segment_mgr)
+    }
+
+    /// [`Self::hold_volumes`] through `segment_mgr`, this table's, for a
+    /// caller that changes the handle while it holds them
+    pub(super) fn hold_volumes_of<'m>(
+        &self,
+        segment_mgr: &'m SegmentManager,
+    ) -> Result<Option<parking_lot::ReentrantMutexGuard<'m, ()>>> {
+        let held = segment_mgr
             .hold_volumes(std::time::Duration::from_secs(2))
             .map_err(|()| {
                 crate::core::Error::write_conflict(
                     self.name(),
                     None,
                     None,
-                    "another change held the database while an index waited for it",
+                    "another change held the database while a change to the table waited for it",
                 )
             })?;
-        self.segment_mgr
-            .check_schema_generation(self.schema_generation)?;
+        segment_mgr.check_schema_generation(self.schema_generation)?;
         Ok(held)
     }
 

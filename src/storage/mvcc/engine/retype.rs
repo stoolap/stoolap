@@ -18,8 +18,8 @@
 
 use super::{
     begin_column_change, close_and_settle, populate_hnsw_from_volumes, refresh_schema,
-    to_lowercase_cow, DdlShared, PersistenceManager, TransactionRegistry, VersionStore,
-    WALOperationType, ALTER_MODIFY_COLUMN,
+    refuse_on_history, refuse_on_versioned, to_lowercase_cow, DdlShared, PersistenceManager,
+    TransactionRegistry, VersionStore, WALOperationType, ALTER_MODIFY_COLUMN,
 };
 use crate::common::{CompactArc, SmartString};
 use crate::common::{KeyMap, KeySet};
@@ -112,6 +112,14 @@ pub(super) fn change_column_type(shared: &Shared<'_>, change: &ColumnTypeChange<
     let next = CompactArc::new(next);
     let retyped = current.columns[column].data_type != change.data_type
         || current.columns[column].vector_dimensions != change.vector_dimensions;
+    if !shared.replaying {
+        let schemas = shared.schemas.read();
+        refuse_on_history(&schemas, name.as_ref(), "MODIFY COLUMN")?;
+        current.columns[column].refuse_hidden("MODIFY COLUMN")?;
+        if retyped {
+            refuse_on_versioned(&schemas, name.as_ref(), "A change of a column's type")?;
+        }
+    }
     if retyped {
         if !shared.replaying
             && segment_manager(shared, name.as_ref())?

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::core::history_base_name;
 
 /// Type alias for a single table entry in the transaction version store
 type TxnTableEntry = (SmartString, Arc<TxnTableStore>);
@@ -434,11 +435,13 @@ impl EngineOperations {
     /// over it goes with it; with `creation`, only the table made with it,
     /// false when the name holds another table now
     fn drop_table_of(&self, txn_id: i64, name: &str, creation: Option<u64>) -> Result<bool> {
+        let _ddl = self.ddl_guard();
         let table_name_lower = name.to_lowercase();
         check_name_changeable(
             &self.schemas().read(),
             &self.segment_managers.read(),
             &table_name_lower,
+            "DROP TABLE",
         )?;
         // A view taken before the rows go, or while they go, is overtaken
         let _destruction = self.registry.begin_destruction();
@@ -963,11 +966,17 @@ impl TransactionEngineOperations for EngineOperations {
             TableUse::ReadAsFound(cut) => cut,
             _ => crate::storage::mvcc::version_store::EVERY_WRITE,
         };
-        let open = |version_store| match txn_versions {
-            Some(txn_versions) => {
-                MVCCTable::new_with_shared_store(txn_id, version_store, txn_versions).with_cut(cut)
-            }
-            None => MVCCTable::new_for_read(txn_id, version_store).with_cut(cut),
+        let history = self.ddl.versioned.load(Ordering::Acquire)
+            && history_base_name(&table_name_lower).is_some()
+            && history_base(&self.schemas().read(), &table_name_lower).is_some();
+        let open = |version_store| {
+            let table = match txn_versions {
+                Some(txn_versions) => {
+                    MVCCTable::new_with_shared_store(txn_id, version_store, txn_versions)
+                }
+                None => MVCCTable::new_for_read(txn_id, version_store),
+            };
+            table.with_cut(cut).with_history(history)
         };
         #[cfg(feature = "test-failpoints")]
         if admitted.is_some() {
@@ -1025,7 +1034,8 @@ impl TransactionEngineOperations for EngineOperations {
             )
             .with_txn_gate(gate.cloned())
             .with_view(view)
-            .with_cut(cut),
+            .with_cut(cut)
+            .with_history(history),
         ))
     }
 
@@ -1037,6 +1047,7 @@ impl TransactionEngineOperations for EngineOperations {
         txn_id: i64,
         creation: u64,
     ) -> Result<Box<dyn Table>> {
+        let _ddl = self.ddl_guard();
         let table_name = name.to_lowercase();
 
         let version_store = new_table_store(&schema, &self.registry, indexes)?;
@@ -1143,6 +1154,7 @@ impl TransactionEngineOperations for EngineOperations {
             &self.schemas().read(),
             &self.segment_managers.read(),
             &old_name_lower,
+            "RENAME TABLE",
         )?;
 
         // A table with an id keeps its files where they are

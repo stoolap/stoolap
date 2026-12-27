@@ -67,6 +67,10 @@ mod timestamp_nanos_fixture_test;
 mod transaction_table_replay_test;
 mod v037_reading_test;
 mod vacuum_test;
+#[cfg(feature = "test-failpoints")]
+mod versioning_ddl_test;
+#[cfg(feature = "test-failpoints")]
+mod versioning_replay_test;
 mod volume_checkpoint_test;
 mod volume_format_test;
 mod volume_id_restart_test;

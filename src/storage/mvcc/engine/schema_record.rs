@@ -70,10 +70,29 @@ pub(crate) fn check_index_name(name: &str, index_type: crate::core::IndexType) -
 }
 
 /// A new table's `schema`, refused unless the files can hold its name and
-/// everything it keeps
+/// everything it keeps, and with a hidden column, which system versioning
+/// alone adds, after this
 pub(crate) fn check_new_table(schema: &Schema) -> Result<()> {
     check_path_name(&schema.table_name, 0, "a table name")?;
+    for column in &schema.columns {
+        column.refuse_hidden("CREATE TABLE")?;
+    }
     check_stored_schema(schema)
+}
+
+/// The bit of a column's type byte that marks it hidden: a build that
+/// keeps no history knows no such type, and refuses the record
+const HIDDEN_TYPE: u8 = 0x80;
+
+/// The byte `column`'s type is stored as
+pub(crate) fn type_tag(column: &crate::core::SchemaColumn) -> u8 {
+    column.data_type.as_u8() | if column.hidden { HIDDEN_TYPE } else { 0 }
+}
+
+/// The type byte of a stored column without its mark, and whether the
+/// column is hidden
+pub(crate) fn read_type_tag(tag: u8) -> (u8, bool) {
+    (tag & !HIDDEN_TYPE, tag & HIDDEN_TYPE != 0)
 }
 
 /// Every name and text `schema` keeps, refused as [`check_stored`] refuses
@@ -313,7 +332,7 @@ impl MVCCEngine {
             if pos >= data.len() {
                 return Err(Error::internal("invalid schema: missing data type"));
             }
-            let dt_tag = data[pos];
+            let (dt_tag, hidden) = read_type_tag(data[pos]);
             pos += 1;
             let data_type = DataType::from_u8(dt_tag)
                 .ok_or_else(|| Error::internal("invalid schema: unknown data type"))?;
@@ -392,6 +411,7 @@ impl MVCCEngine {
                 check_expr,
             );
             col.vector_dimensions = vector_dimensions;
+            col.hidden = hidden;
             columns.push(col);
         }
 
@@ -534,6 +554,7 @@ impl MVCCEngine {
         let mut schema = Schema::with_foreign_keys(&table_name, columns, foreign_keys);
         schema.cluster_key = cluster_key;
         schema.table_checks = table_checks;
+        schema.check_versioning()?;
         Ok((schema, table_id, auto_increment, older))
     }
 
@@ -555,7 +576,7 @@ impl MVCCEngine {
             buf.extend_from_slice(col.name.as_bytes());
 
             // Data type (1 byte, + 2 bytes dimension for Vector)
-            buf.push(col.data_type.as_u8());
+            buf.push(type_tag(col));
             if col.data_type == DataType::Vector {
                 buf.extend_from_slice(&col.vector_dimensions.to_le_bytes());
             }
