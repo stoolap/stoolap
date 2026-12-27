@@ -303,6 +303,8 @@ fn a_raw_change_of_the_catalog_waits_for_the_history_to_begin() {
     // schema that begins the history and not the one before it
     each_database("raw_cluster", |db, layout| {
         change_during(db, ADD, |db| db.engine().set_cluster_key("t", vec![1])).unwrap();
+        let kept = db.engine().get_table_schema("t").unwrap();
+        assert_eq!(kept.cluster_key, [1], "{layout}");
         assert_history_whole(db, layout);
     });
     for name in ["made", "made_history"] {
