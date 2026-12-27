@@ -415,6 +415,32 @@ fn a_table_its_schema_names_otherwise_begins_no_history() {
     }
 }
 
+/// A RENAME takes an empty name, which CREATE does not: its history table
+/// would have nothing before the suffix to be known by
+#[test]
+fn a_table_renamed_to_no_name_begins_no_history() {
+    use stoolap::storage::Engine;
+    let db = Database::open("memory://versioning_empty_name").unwrap();
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+        "ALTER TABLE t RENAME TO \"\"",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let added = db.execute("ALTER TABLE \"\" ADD SYSTEM VERSIONING", ());
+    let error = added.unwrap_err().to_string();
+    assert!(error.contains("an empty name"), "{error}");
+    assert!(!db.table_exists("_history").unwrap());
+    assert!(!db.engine().get_table_schema("").unwrap().is_versioned());
+    // Named again, it can
+    for sql in [
+        "ALTER TABLE \"\" RENAME TO t",
+        "ALTER TABLE t ADD SYSTEM VERSIONING",
+    ] {
+        db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
 /// What a table handle changes at once, without a statement
 type HandleChange = fn(&mut dyn stoolap::storage::Table) -> Result<(), Error>;
 

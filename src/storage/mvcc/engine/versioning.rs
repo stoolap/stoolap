@@ -209,6 +209,13 @@ impl MVCCEngine {
         let name = to_lowercase_cow(table_name);
         let store = self.get_version_store(name.as_ref())?;
         let current = store.schema();
+        // As a RENAME may leave it; no history table is one of no name
+        if name.is_empty() {
+            return Err(Error::NotSupported(
+                "SYSTEM VERSIONING on a table with an empty name; rename the table first"
+                    .to_string(),
+            ));
+        }
         // A raw CREATE may give the two names apart; the history table is
         // named after the one and found by the other
         if current.table_name.to_lowercase() != *name || current.table_name_lower != *name {
