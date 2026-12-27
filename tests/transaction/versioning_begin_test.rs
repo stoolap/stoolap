@@ -365,33 +365,33 @@ fn a_handle_from_before_the_history_cannot_change_the_table() {
 fn a_handle_cannot_change_the_table_while_its_history_begins() {
     use stoolap::storage::Engine;
     let _guard = FailpointGuard::new();
-    let db = Database::open("memory://versioning_handle_during").unwrap();
-    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)", ())
-        .unwrap();
-    db.execute("INSERT INTO t VALUES (1, 10), (2, 20)", ())
-        .unwrap();
-    let other = db.clone();
-    let (send, changed) = mpsc::channel();
-    fp::before_versioning_stamp(move || {
+    each_database("handle_during", |db, layout| {
         let handles = HANDLE_CHANGES.map(|(what, change)| {
-            let db = other.clone();
-            std::thread::spawn(move || {
-                let txn = db.engine().begin_transaction().unwrap();
-                let mut handle = txn.get_table("t").unwrap();
-                (what, change(&mut *handle))
-            })
+            let txn = db.engine().begin_transaction().unwrap();
+            let handle = txn.get_table("t").unwrap();
+            (what, change, txn, handle)
         });
-        send.send(handles.map(|handle| handle.join().unwrap()))
-            .unwrap();
+        let (send, changed) = mpsc::channel();
+        fp::before_versioning_stamp(move || {
+            let changes = handles.map(|(what, change, txn, mut handle)| {
+                std::thread::spawn(move || {
+                    let changed = change(&mut *handle);
+                    drop((handle, txn));
+                    (what, changed)
+                })
+            });
+            send.send(changes.map(|change| change.join().unwrap()))
+                .unwrap();
+        });
+        db.execute(ADD, ()).unwrap();
+        for (what, changed) in changed.recv_timeout(WATCHDOG).unwrap() {
+            assert!(
+                matches!(changed, Err(Error::WriteConflict { .. })),
+                "{what}, {layout}: {changed:?}"
+            );
+        }
+        assert_history_whole(db, layout);
     });
-    db.execute(ADD, ()).unwrap();
-    for (what, changed) in changed.recv_timeout(WATCHDOG).unwrap() {
-        assert!(
-            matches!(changed, Err(Error::WriteConflict { .. })),
-            "{what}: {changed:?}"
-        );
-    }
-    assert_history_whole(&db, "during");
 }
 
 /// Rows a transaction published before its commit, as a raw table handle
