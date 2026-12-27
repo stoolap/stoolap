@@ -179,7 +179,8 @@ impl VersionStore {
         what: &str,
     ) -> Result<Option<parking_lot::ReentrantMutexGuard<'_, ()>>, Error> {
         const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-        let guard = (self.visibility_checker.as_ref()).and_then(|checker| checker.ddl_guard());
+        let checker = self.visibility_checker.as_deref();
+        let guard = checker.and_then(VisibilityChecker::ddl_guard);
         let held = match guard {
             Some(guard) => Some(
                 crate::common::time_compat::lock_within(guard, WAIT).ok_or_else(|| {
