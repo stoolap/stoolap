@@ -291,18 +291,32 @@ fn the_versioned_table_refuses_what_its_history_cannot_follow() {
         ] {
             refused(db, sql, &["valid_from"]);
         }
-        // A DEFAULT reads no column, whichever it names
-        run(
-            db,
-            &["ALTER TABLE t MODIFY COLUMN name TEXT DEFAULT valid_from"],
-        );
-        refused(
-            db,
-            "INSERT INTO t (id) VALUES (9)",
-            &["'valid_from' not found"],
-        );
         assert_eq!(rows(db, "SELECT * FROM t"), ["1|10|a", "2|20|b"]);
         assert_eq!(tables(db), ["t", "t_history"], "{layout}");
+    });
+}
+
+/// A DEFAULT reads no column, whichever it names: the hidden one is taken
+/// in a definition as any other name is, and fails the INSERT that uses it
+#[test]
+fn a_default_that_names_the_column_reads_none() {
+    let setup = [
+        "CREATE TABLE made (id INTEGER PRIMARY KEY, w TIMESTAMP DEFAULT valid_from) \
+         WITH SYSTEM VERSIONING",
+        "CREATE TABLE added (id INTEGER PRIMARY KEY, w TIMESTAMP DEFAULT valid_from)",
+        "ALTER TABLE added ADD SYSTEM VERSIONING",
+        "CREATE TABLE changed (id INTEGER PRIMARY KEY, w TIMESTAMP) WITH SYSTEM VERSIONING",
+        "ALTER TABLE changed MODIFY COLUMN w TIMESTAMP DEFAULT valid_from",
+    ];
+    each_database("default", &setup, |db, layout| {
+        for table in ["made", "added", "changed"] {
+            let insert = format!("INSERT INTO {table} (id) VALUES (1)");
+            refused(db, &insert, &["'valid_from' not found"]);
+            let all = format!("SELECT * FROM {table}");
+            assert!(rows(db, &all).is_empty(), "{layout}: {table}");
+            run(db, &[&format!("INSERT INTO {table} VALUES (1, NULL)")]);
+            assert_eq!(rows(db, &all), ["1|NULL"], "{layout}: {table}");
+        }
     });
 }
 
