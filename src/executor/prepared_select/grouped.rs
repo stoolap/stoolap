@@ -289,7 +289,7 @@ impl PreparedGrouped {
                     (name.as_ref())
                         .is_some_and(|n| crate::common::names::eq_folded(&q.qualifier, n))
                 })
-                .map_or(0, |(_, start)| scope.shown(scope.table(*start).1).len()),
+                .map_or(0, |(_, start)| scope.shown(scope.table(*start).1).count()),
             Expression::Star(_) => star_width(&scope, width),
             _ => 1,
         };

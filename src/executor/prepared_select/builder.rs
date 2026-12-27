@@ -1592,7 +1592,7 @@ impl Builder<'_> {
                     for item in &sq.columns {
                         width += match item {
                             Expression::QualifiedStar(star) => {
-                                qualified_star_in(star, &scopes)?.len()
+                                qualified_star_in(star, &scopes)?.count()
                             }
                             Expression::Star(_) => star_width(&scope, scope.columns.len()),
                             _ => {

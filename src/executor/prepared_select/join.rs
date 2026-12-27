@@ -340,12 +340,10 @@ impl JoinBlocks {
                 })),
                 Expression::QualifiedStar(star) => {
                     let [left, right] = &self.side_columns;
-                    columns.extend(qualified_star_columns(star, &self.scope)?.into_iter().map(
-                        |i| {
-                            let side = left.get(i).unwrap_or_else(|| &right[i - left.len()]);
-                            column(i, &side.name, &self.scope.lower[i])
-                        },
-                    ))
+                    columns.extend(qualified_star_columns(star, &self.scope)?.map(|i| {
+                        let side = left.get(i).unwrap_or_else(|| &right[i - left.len()]);
+                        column(i, &side.name, &self.scope.lower[i])
+                    }))
                 }
                 item => columns.push(item.clone()),
             }

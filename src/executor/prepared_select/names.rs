@@ -14,6 +14,10 @@
 
 use super::*;
 
+/// The positions of one table's columns that a `*` shows, those before its
+/// hidden column and those after it
+pub(super) type Shown = std::iter::Chain<std::ops::Range<usize>, std::ops::Range<usize>>;
+
 /// One scope of a chain: the tables it reads, each by the name that
 /// qualifies it and the position of its first column, and their columns
 /// in that order; a join's statement scope holds its two sides
@@ -80,10 +84,17 @@ impl ScopeTable {
 
     /// The columns of `range`, one table's, that a `*` shows: all but its
     /// row id slot and its hidden column
-    pub(super) fn shown(&self, range: std::ops::Range<usize>) -> Vec<usize> {
-        range
-            .filter(|at| !self.is_slot(*at) && !self.hidden.contains(at))
-            .collect()
+    pub(super) fn shown(&self, range: std::ops::Range<usize>) -> Shown {
+        let std::ops::Range { start, mut end } = range;
+        if end > start && self.is_slot(end - 1) {
+            end -= 1;
+        }
+        // A table hides one column at most
+        let hidden = (self.hidden.iter().copied()).find(|at| (start..end).contains(at));
+        match hidden {
+            Some(at) => (start..at).chain(at + 1..end),
+            None => (start..end).chain(end..end),
+        }
     }
 
     /// Whether the scope's first table is read with its row id slot
@@ -637,7 +648,7 @@ pub(super) enum Reach<'x> {
     /// An EXISTS's star of a table beyond its statement, which stands as
     /// NULLs: the depth of the star's scope in the block's chain, 0 for one
     /// inside the block, and its columns there
-    OuterStar(usize, Vec<usize>),
+    OuterStar(usize, Shown),
 }
 
 /// One statement level of a [`StatementWalk`]: its scope, then those it
@@ -1335,7 +1346,7 @@ fn sources_spelled(
         if keyed.iter().any(|at| columns.contains(at)) {
             *from = keyed_source(from.clone(), own, columns.clone(), keyed);
         }
-        return (own.shown(columns).into_iter())
+        return (own.shown(columns))
             .map(|at| own.lower[at].clone())
             .collect();
     };
@@ -1424,7 +1435,7 @@ impl Executor {
         for item in stmt.columns.iter().filter(|_| !grouped) {
             let shown = match item {
                 Expression::Star(_) => star_columns(&own, own.columns.len()),
-                Expression::QualifiedStar(star) => qualified_star_columns(star, &own)?,
+                Expression::QualifiedStar(star) => qualified_star_columns(star, &own)?.collect(),
                 item => {
                     spelled.columns.push(item.clone());
                     continue;
@@ -1491,7 +1502,7 @@ impl Executor {
             match item {
                 Expression::Star(_) => Some(star_width(own, own.columns.len())),
                 Expression::QualifiedStar(star) => {
-                    qualified_star_columns(star, own).ok().map(|at| at.len())
+                    qualified_star_columns(star, own).ok().map(Iterator::count)
                 }
                 _ => None,
             }
@@ -1778,7 +1789,7 @@ fn output_names(stmt: &SelectStatement, own: &ScopeTable, shown: bool) -> Result
                 names.extend(star_columns(own, own.columns.len()).into_iter().map(column))
             }
             Expression::QualifiedStar(star) => {
-                names.extend(qualified_star_columns(star, own)?.into_iter().map(column))
+                names.extend(qualified_star_columns(star, own)?.map(column))
             }
             _ => names.push(item_name(item)),
         }
@@ -1938,7 +1949,7 @@ pub(super) fn output_width(stmt: &SelectStatement, own: &ScopeTable) -> Result<u
         width += match item {
             // A merged pair shows once
             Expression::Star(_) => star_width(own, own.columns.len()),
-            Expression::QualifiedStar(star) => qualified_star_columns(star, own)?.len(),
+            Expression::QualifiedStar(star) => qualified_star_columns(star, own)?.count(),
             _ => 1,
         };
     }
@@ -1949,14 +1960,14 @@ pub(super) fn output_width(stmt: &SelectStatement, own: &ScopeTable) -> Result<u
 pub(super) fn qualified_star_columns(
     star: &QualifiedStarExpression,
     own: &ScopeTable,
-) -> Result<Vec<usize>> {
+) -> Result<Shown> {
     qualified_star_in(star, &[own])
 }
 
 pub(super) fn qualified_star_in(
     star: &QualifiedStarExpression,
     scopes: &[&ScopeTable],
-) -> Result<Vec<usize>> {
+) -> Result<Shown> {
     qualified_star_at(star, scopes).map(|(_, columns)| columns)
 }
 
@@ -1965,7 +1976,7 @@ pub(super) fn qualified_star_in(
 fn qualified_star_at(
     star: &QualifiedStarExpression,
     scopes: &[&ScopeTable],
-) -> Result<(usize, Vec<usize>)> {
+) -> Result<(usize, Shown)> {
     let qualifier = star.qualifier.to_lowercase();
     scopes
         .iter()
@@ -2005,7 +2016,7 @@ fn outer_stars_as_nulls(
     for item in &stmt.columns {
         match outer(item) {
             Some(star) => {
-                let width = qualified_star_in(star, enclosing)?.len();
+                let width = qualified_star_in(star, enclosing)?.count();
                 columns.extend((0..width).map(|_| {
                     Expression::NullLiteral(NullLiteral {
                         token: star.token.clone(),
