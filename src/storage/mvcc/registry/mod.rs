@@ -123,6 +123,10 @@ pub struct TransactionRegistry {
 
     /// The order commits complete in: the points AS OF reads at
     commit_log: CommitLog,
+
+    /// Held by the one versioned commit in flight, or by a statement that
+    /// begins or ends a history; taken before the DDL guard
+    versioned_turn: parking_lot::FairMutex<()>,
 }
 
 /// The commit log's slots: a test may ask for fewer
@@ -162,6 +166,7 @@ impl TransactionRegistry {
             destruction_epoch: AtomicU64::new(0),
             destructions_active: AtomicU32::new(0),
             commit_log: CommitLog::new(log_capacity()),
+            versioned_turn: parking_lot::FairMutex::new(()),
         }
     }
 

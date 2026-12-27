@@ -175,6 +175,7 @@ fn test_create_table_display() {
         table_constraints: vec![],
         as_select: None,
         cluster_by: vec![],
+        system_versioning: false,
     };
     assert_eq!(
         stmt.to_string(),

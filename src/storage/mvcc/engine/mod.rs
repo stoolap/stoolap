@@ -67,6 +67,7 @@ mod seal;
 #[cfg(test)]
 mod tests;
 mod txn_ops;
+mod versioning;
 mod volume_load;
 
 use backups::{fill_schema_defaults, remove_migration_volumes};
@@ -90,12 +91,15 @@ pub use retype::{ColumnTypeChange, RowJudge};
 use schema_record::default_of_text;
 pub(crate) use schema_record::{
     check_index_name, check_new_table, check_path_name, check_stored, check_stored_name,
-    check_stored_schema, read_table_checks, stored_default, write_table_checks,
+    check_stored_schema, read_table_checks, read_type_tag, stored_default, type_tag,
+    write_table_checks,
 };
 #[cfg(feature = "test-failpoints")]
 pub use seal::BornStageForTest;
 pub(crate) use seal::SEAL_FENCE_WAIT;
 use txn_ops::{max_volume_row_id, EngineOperations, TxnVersionStoreMap};
+use versioning::{history_base, refuse_on_history, refuse_on_versioned};
+pub(crate) use versioning::{history_refused, versioned_refused};
 pub(crate) use volume_load::VolumeLoad;
 
 /// The most bytes a name or a text the schema keeps may take: the file

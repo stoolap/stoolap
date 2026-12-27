@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::core::{history_base_name, history_table_name};
 
 // ============================================================================
 // Binary Snapshot Metadata Functions
@@ -156,6 +157,40 @@ struct BackupTable {
     scratch: Option<RestoreScratch>,
     /// The auto-increment counter the snapshot carries, if any
     auto_increment: Option<i64>,
+}
+
+/// An error unless each system-versioned table of a restore comes with its
+/// history table and each history table with the table it is of, both from
+/// one backup: alone, a history table would open as an ordinary one. `files`
+/// names the snapshot each of `tables` was read from
+fn check_history_pairs(
+    files: &[(String, std::path::PathBuf)],
+    tables: &[BackupTable],
+) -> Result<()> {
+    let snapshots: Vec<_> = files.iter().map(|(_, path)| path).zip(tables).collect();
+    for (path, table) in &snapshots {
+        let name = table.schema.table_name_lower.as_str();
+        let versioned = table.schema.is_versioned();
+        if !versioned && !super::snapshot::is_of_versioned(path)? {
+            continue;
+        }
+        let other = match versioned {
+            true => history_table_name(name),
+            false => history_base_name(name).unwrap_or_default().to_string(),
+        };
+        let paired = snapshots.iter().any(|(beside, table)| {
+            table.schema.table_name_lower == other
+                && (versioned || table.schema.is_versioned())
+                && beside.file_name() == path.file_name()
+        });
+        if !paired {
+            return Err(Error::internal(format!(
+                "Cannot restore: the backup of table '{name}' needs the one of '{other}' taken \
+                 with it, the two being a system-versioned table and its history"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A volume a restore converted beside a backup, removed with the mark its
@@ -808,7 +843,15 @@ impl MVCCEngine {
             let final_path = table_snapshot_dir.join(format!("snapshot-{}.bin", timestamp));
             let temp_path = table_snapshot_dir.join(format!("snapshot-{}.bin.tmp", timestamp));
 
-            let mut writer = match super::snapshot::SnapshotWriter::new(&temp_path) {
+            // A build that knows no history refuses the pair: it would take
+            // either for an ordinary table
+            let versioned =
+                schema.is_versioned() || history_base(&schemas, table_name.as_str()).is_some();
+            let writer = match versioned {
+                true => super::snapshot::SnapshotWriter::versioned(&temp_path),
+                false => super::snapshot::SnapshotWriter::new(&temp_path),
+            };
+            let mut writer = match writer {
                 Ok(w) => w,
                 Err(e) => {
                     eprintln!(
@@ -1091,20 +1134,7 @@ impl MVCCEngine {
                     if index.index_type() == crate::core::IndexType::PrimaryKey {
                         return Ok(());
                     }
-                    let meta = super::persistence::IndexMetadata {
-                        name: index.name().to_string(),
-                        table_name: table_name.clone(),
-                        column_names: index.column_names().to_vec(),
-                        column_ids: index.column_ids().to_vec(),
-                        data_types: index.data_types().to_vec(),
-                        is_unique: index.is_unique(),
-                        index_type: index.index_type(),
-                        hnsw_m: index.hnsw_m(),
-                        hnsw_ef_construction: index.hnsw_ef_construction(),
-                        hnsw_ef_search: index.default_ef_search().map(|v| v as u16),
-                        hnsw_distance_metric: index.hnsw_distance_metric(),
-                        identity,
-                    };
+                    let meta = super::indexes::index_metadata(&**index, table_name, identity);
                     index_entries.push(meta.serialize());
                     Ok(())
                 });
@@ -1527,6 +1557,11 @@ impl MVCCEngine {
             }
         }
 
+        if let Err(e) = check_history_pairs(&snapshot_files, &restored) {
+            self.registry.start_accepting_transactions();
+            return Err(e);
+        }
+
         // === Load DDL metadata (indexes + views) ===
         // Use per-timestamp DDL file (ddl-{ts}.bin) matching the snapshot data.
         // For timestamped restore: use exact match. For latest restore: extract the
@@ -1582,20 +1617,7 @@ impl MVCCEngine {
                     }
                     indexes.push((
                         table_name.clone(),
-                        super::persistence::IndexMetadata {
-                            name: index.name().to_string(),
-                            table_name: table_name.clone(),
-                            column_names: index.column_names().to_vec(),
-                            column_ids: index.column_ids().to_vec(),
-                            data_types: index.data_types().to_vec(),
-                            is_unique: index.is_unique(),
-                            index_type: index.index_type(),
-                            hnsw_m: index.hnsw_m(),
-                            hnsw_ef_construction: index.hnsw_ef_construction(),
-                            hnsw_ef_search: index.default_ef_search().map(|v| v as u16),
-                            hnsw_distance_metric: index.hnsw_distance_metric(),
-                            identity,
-                        },
+                        super::indexes::index_metadata(&**index, table_name, identity),
                     ));
                     Ok(())
                 });
@@ -1767,6 +1789,7 @@ impl MVCCEngine {
             self.registry.start_accepting_transactions();
             return Err(error);
         }
+        self.resume_stamps();
 
         // Increment schema epoch to invalidate all caches
         self.ddl

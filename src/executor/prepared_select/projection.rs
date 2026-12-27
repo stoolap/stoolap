@@ -109,18 +109,18 @@ impl PreparedProjection {
         for (column, rewritten) in stmt.columns.iter().zip(select) {
             match column {
                 Expression::Star(_) => {
-                    select_exprs.extend(shown.clone().map(star_item));
-                    star_columns.extend(shown.clone().map(Some));
-                    item_rewritten.extend(shown.clone().map(|_| None));
+                    select_exprs.extend(shown.iter().copied().map(star_item));
+                    star_columns.extend(shown.iter().copied().map(Some));
+                    item_rewritten.extend(shown.iter().map(|_| None));
                 }
                 Expression::QualifiedStar(star) => {
                     if scope.tables[0].0.as_deref() != Some(star.qualifier.to_lowercase().as_str())
                     {
                         return Err(Error::invalid_argument(unknown_qualifier(&star.qualifier)));
                     }
-                    select_exprs.extend(shown.clone().map(star_item));
-                    star_columns.extend(shown.clone().map(Some));
-                    item_rewritten.extend(shown.clone().map(|_| None));
+                    select_exprs.extend(shown.iter().copied().map(star_item));
+                    star_columns.extend(shown.iter().copied().map(Some));
+                    item_rewritten.extend(shown.iter().map(|_| None));
                 }
                 other => {
                     check_names(chain, unaliased(other), &[])?;

@@ -70,6 +70,7 @@ impl MVCCEngine {
                 name_epochs: parking_lot::RwLock::new(KeyMap::default()),
                 name_floor: AtomicU64::new(0),
                 reserved_names: AtomicBool::new(false),
+                versioned: AtomicBool::new(false),
             }),
             instance: NEXT_ENGINE_INSTANCE.fetch_add(1, Ordering::Relaxed),
             stats_epoch: AtomicU64::new(0),
@@ -311,6 +312,9 @@ impl MVCCEngine {
             // Sync auto-increment counters from segment data so the next
             // generated row_id doesn't collide with cold rows.
             self.sync_auto_increment_from_segments()?;
+
+            // Before anything takes a time: the seal below completes one
+            self.resume_stamps();
 
             // Migration: if we loaded from legacy snapshots, seal all data
             // into volumes and remove the old snapshots/ directory.

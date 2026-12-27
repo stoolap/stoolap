@@ -33,6 +33,8 @@ pub struct CreateTableStatement {
     pub as_select: Option<Box<SelectStatement>>,
     /// Columns the sealed rows are ordered by (CLUSTER BY); empty when none
     pub cluster_by: Vec<Identifier>,
+    /// WITH SYSTEM VERSIONING: the table keeps its rows' history
+    pub system_versioning: bool,
 }
 
 impl fmt::Display for CreateTableStatement {
@@ -61,6 +63,9 @@ impl fmt::Display for CreateTableStatement {
         if !self.cluster_by.is_empty() {
             let columns: Vec<String> = self.cluster_by.iter().map(|c| c.to_string()).collect();
             result.push_str(&format!(" CLUSTER BY ({})", columns.join(", ")));
+        }
+        if self.system_versioning {
+            result.push_str(" WITH SYSTEM VERSIONING");
         }
         write!(f, "{}", result)
     }
@@ -234,6 +239,10 @@ pub enum AlterTableOperation {
     DropColumnDefault,
     /// ALTER COLUMN name DROP CHECK: the column has no CHECK of its own
     DropColumnCheck,
+    /// ADD SYSTEM VERSIONING: the table keeps its rows' history from now on
+    AddSystemVersioning,
+    /// DROP SYSTEM VERSIONING: the history ends, its table stays
+    DropSystemVersioning,
 }
 
 /// ALTER TABLE statement
@@ -294,6 +303,8 @@ impl fmt::Display for AlterTableStatement {
                 result.push_str(&format!("CLUSTER BY ({})", columns.join(", ")));
             }
             AlterTableOperation::DropClusterBy => result.push_str("DROP CLUSTER BY"),
+            AlterTableOperation::AddSystemVersioning => result.push_str("ADD SYSTEM VERSIONING"),
+            AlterTableOperation::DropSystemVersioning => result.push_str("DROP SYSTEM VERSIONING"),
             AlterTableOperation::AutoIncrement(next) => {
                 result.push_str(&format!("AUTO_INCREMENT = {}", next))
             }

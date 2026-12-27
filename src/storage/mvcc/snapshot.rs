@@ -52,6 +52,11 @@ pub fn holds_backups(snapshot_dir: &Path) -> bool {
 /// Magic bytes for snapshot file validation ("STSVSHD" - SToolaP VerSion Store HarD disk)
 const MAGIC_BYTES: u64 = 0x5354534456534844;
 
+/// The same of a system-versioned table and of its history table: a build
+/// that keeps no history reads a type it does not know as NULL, so the
+/// file must not open there
+const VERSIONED_MAGIC_BYTES: u64 = 0x5354534456534856;
+
 /// Footer magic bytes ("STEND" - SToolaP END)
 const FOOTER_MAGIC: u64 = 0x53544E445354454E;
 
@@ -163,7 +168,7 @@ impl FileHeader {
         }
 
         let magic = u64::from_le_bytes(data[0..8].try_into().unwrap());
-        if magic != MAGIC_BYTES {
+        if magic != MAGIC_BYTES && magic != VERSIONED_MAGIC_BYTES {
             return Err(Error::internal(format!(
                 "invalid snapshot file: magic mismatch (expected {:#x}, got {:#x})",
                 MAGIC_BYTES, magic
@@ -363,7 +368,7 @@ fn serialize_snapshot_schema(schema: &Schema) -> Vec<u8> {
         buf.extend_from_slice(col.name.as_bytes());
 
         // Data type (1 byte, + 2 bytes dimension for Vector)
-        buf.push(col.data_type.as_u8());
+        buf.push(super::engine::type_tag(col));
         if col.data_type == DataType::Vector {
             buf.extend_from_slice(&col.vector_dimensions.to_le_bytes());
         }
@@ -511,7 +516,8 @@ fn deserialize_snapshot_schema(data: &[u8]) -> Result<Schema> {
                 i
             )));
         }
-        let data_type = DataType::from_u8(data[pos]).unwrap_or(DataType::Null);
+        let (type_byte, hidden) = super::engine::read_type_tag(data[pos]);
+        let data_type = DataType::from_u8(type_byte).unwrap_or(DataType::Null);
         pos += 1;
         // For Vector type, read 2-byte dimension
         let mut vector_dimensions: u16 = 0;
@@ -611,6 +617,7 @@ fn deserialize_snapshot_schema(data: &[u8]) -> Result<Schema> {
             check_expr,
         );
         column.vector_dimensions = vector_dimensions;
+        column.hidden = hidden;
         columns.push(column);
     }
 
@@ -780,6 +787,7 @@ fn deserialize_snapshot_schema(data: &[u8]) -> Result<Schema> {
     );
     schema.cluster_key = cluster_key;
     schema.table_checks = table_checks;
+    schema.check_versioning()?;
     Ok(schema)
 }
 
@@ -823,7 +831,22 @@ impl SnapshotWriter {
 
     /// Create a new snapshot writer with source LSN
     pub fn with_source_lsn(file_path: impl AsRef<Path>, source_lsn: u64) -> Result<Self> {
-        let file_path = file_path.as_ref().to_path_buf();
+        Self::create(
+            file_path.as_ref(),
+            FileHeader::new().with_source_lsn(source_lsn),
+        )
+    }
+
+    /// Create a new snapshot writer for a system-versioned table or its
+    /// history table, whose file no build that keeps no history opens
+    pub(crate) fn versioned(file_path: impl AsRef<Path>) -> Result<Self> {
+        let mut header = FileHeader::new();
+        header.magic = VERSIONED_MAGIC_BYTES;
+        Self::create(file_path.as_ref(), header)
+    }
+
+    fn create(file_path: &Path, header: FileHeader) -> Result<Self> {
+        let file_path = file_path.to_path_buf();
 
         // Create parent directory if needed
         if let Some(parent) = file_path.parent() {
@@ -843,8 +866,7 @@ impl SnapshotWriter {
 
         let mut writer = BufWriter::with_capacity(DEFAULT_BLOCK_SIZE, file);
 
-        // Write header with source_lsn
-        let header = FileHeader::new().with_source_lsn(source_lsn);
+        // Write header
         let header_bytes = header.to_bytes();
         writer
             .write_all(&header_bytes)
@@ -1093,6 +1115,16 @@ impl Drop for SnapshotWriter {
 // ============================================================================
 // SnapshotReader - Reads table data from snapshot files
 // ============================================================================
+
+/// Whether the snapshot at `path` is of a system-versioned table or of the
+/// table that holds one's history
+pub(crate) fn is_of_versioned(path: &Path) -> Result<bool> {
+    let mut magic = [0u8; 8];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .map_err(|e| Error::internal(format!("failed to read snapshot: {e}")))?;
+    Ok(u64::from_le_bytes(magic) == VERSIONED_MAGIC_BYTES)
+}
 
 /// Reads row versions from a snapshot file
 pub struct SnapshotReader {

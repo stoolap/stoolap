@@ -391,11 +391,18 @@ impl Executor {
             Some(slot) => slot.get_or_init(|| get_classification(stmt)).clone(),
             None => get_classification(stmt),
         };
-        // Every path reads a rowid as the column it is, spelled once here
-        if classification.names_rowid
-            && !spelled
-            && let Some(spelled) = self.rowids_spelled(stmt, ctx)?
-        {
+        // Every path reads a rowid as the column it is, and a star over a
+        // hidden column as the columns it shows, spelled once here
+        let grouped = classification.has_aggregation || classification.has_group_by;
+        let shown = match spelled {
+            true => None,
+            false => self.hidden_columns_spelled(stmt, grouped, ctx)?,
+        };
+        let respelled = match classification.names_rowid && !spelled {
+            true => self.rowids_spelled(shown.as_ref().unwrap_or(stmt), ctx)?,
+            false => None,
+        };
+        if let Some(spelled) = respelled.or(shown) {
             debug_assert!(
                 self.rowids_spelled(&spelled, ctx)
                     .is_ok_and(|again| again.is_none()),

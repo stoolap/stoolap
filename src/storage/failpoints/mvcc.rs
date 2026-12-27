@@ -1000,7 +1000,49 @@ pub(crate) fn drop_column_recorded() {
 }
 
 thread_local! {
-    static INDEXES_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static VERSIONING_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VERSIONING_SETTLED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static VERSIONING_RECORDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// This thread's next statement that begins a table's history fails with
+/// its records in the log and their marker not
+pub fn cut_next_versioning_before_marker() {
+    VERSIONING_CUT.with(|cut| cut.set(true));
+}
+
+pub(crate) fn versioning_cut_before_marker() -> bool {
+    VERSIONING_CUT.with(|cut| cut.replace(false))
+}
+
+/// Run once on this thread when its next ADD SYSTEM VERSIONING has waited
+/// for the commits begun on the table and has not yet taken its stamp
+pub fn before_versioning_stamp(hook: impl FnOnce() + 'static) {
+    VERSIONING_SETTLED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn versioning_settled() {
+    let hook = VERSIONING_SETTLED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next statement that begins a table's
+/// history has logged it and has not yet published the tables
+pub fn after_versioning_recorded(hook: impl FnOnce() + 'static) {
+    VERSIONING_RECORDED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn versioning_recorded() {
+    let hook = VERSIONING_RECORDED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
+    static INDEXES_PUBLISHED_HOOK:RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 /// Run once on this thread when its next commit has updated the shared

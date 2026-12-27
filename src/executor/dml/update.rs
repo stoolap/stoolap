@@ -60,6 +60,17 @@ impl Executor {
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
     ) -> Result<Box<dyn QueryResult>> {
+        let shown;
+        let stmt = match self.returning_shown(&stmt.table_name.value_lower, &stmt.returning)? {
+            Some(returning) => {
+                shown = UpdateStatement {
+                    returning,
+                    ..stmt.clone()
+                };
+                &shown
+            }
+            None => stmt,
+        };
         let compiled = plan.map(NestedPlan::slot);
         // A WITH clause is run first, so the subqueries can read it
         let ctx_with_ctes;

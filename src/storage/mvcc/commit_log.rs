@@ -179,10 +179,25 @@ impl CommitLog {
         self.bound.fetch_max(seq, Ordering::Release);
     }
 
-    /// Appends a completion. Called under the transactions lock
-    pub fn append(&self, completion: Completion, clock: i64) {
+    /// Moves the open point's time, and the time every later one is above,
+    /// up to `time`: the recovered rows hold it. Called under the
+    /// transactions lock, no commit in flight
+    pub fn resume_at(&self, time: i64) {
+        self.open_time.fetch_max(time, Ordering::AcqRel);
+        self.time_floor.fetch_max(time, Ordering::AcqRel);
+    }
+
+    /// A time above every one handed out or promised, `clock` when that is
+    /// one. Called under the transactions lock
+    pub fn next_time(&self, clock: i64) -> i64 {
         let time = clock.max(self.time_floor.load(Ordering::Relaxed) + 1);
         self.time_floor.store(time, Ordering::Release);
+        time
+    }
+
+    /// Appends a completion. Called under the transactions lock
+    pub fn append(&self, completion: Completion, clock: i64) {
+        let time = self.next_time(clock);
         if !self.prepared.load(Ordering::Acquire) {
             // Before the first commit only history events complete: the open
             // point moves past them

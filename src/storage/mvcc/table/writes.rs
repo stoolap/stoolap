@@ -185,6 +185,10 @@ impl MVCCTable {
     #[inline(always)]
     pub(super) fn validate_and_coerce_row(&self, row: &mut Row) -> Result<()> {
         let columns = &self.cached_schema.columns;
+        // A row begins at its commit: none it is written from passes its own on
+        if let Some(at) = self.cached_schema.versioning_index() {
+            let _ = row.set(at, Value::null(DataType::Timestamp));
+        }
         if row.len() == columns.len()
             && columns
                 .iter()

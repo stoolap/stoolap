@@ -115,9 +115,8 @@ impl Executor {
         // Build CREATE TABLE statement
         let mut create_sql = format!("CREATE TABLE {} (", SqlName(table_name));
         let col_defs: Vec<String> = schema
-            .columns
-            .iter()
-            .map(|col| {
+            .visible_columns()
+            .map(|(_, col)| {
                 let mut def = format!("{} {}", ColumnDefinitionName(&col.name), column_type(col));
                 if col.primary_key {
                     def.push_str(" PRIMARY KEY");
@@ -171,6 +170,9 @@ impl Executor {
                 .iter()
                 .map(|&c| schema.columns[c].name.as_str());
             create_sql.push_str(&format!(" CLUSTER BY ({})", names(key).join(", ")));
+        }
+        if schema.is_versioned() {
+            create_sql.push_str(" WITH SYSTEM VERSIONING");
         }
 
         let columns = vec!["Table".to_string(), "Create Table".to_string()];
@@ -345,7 +347,7 @@ impl Executor {
         }
 
         let mut rows = RowVec::with_capacity(schema.columns.len());
-        for (i, col) in schema.columns.iter().enumerate() {
+        for (i, col) in schema.visible_columns() {
             let type_str = column_type(col);
 
             // Determine nullability

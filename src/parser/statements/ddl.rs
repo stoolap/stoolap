@@ -77,12 +77,22 @@ impl Parser<'_> {
         let table_name = Identifier::new(self.cur_token.clone(), self.cur_token.literal.clone());
 
         // Check for AS SELECT (CREATE TABLE ... AS SELECT ...)
+        let versioned = self.parse_with_system_versioning()?;
         if self.peek_token_is_keyword(Keyword::As) {
             self.next_token(); // consume AS
             if !self.expect_keyword(Keyword::Select) {
                 return None;
             }
             let select_stmt = self.parse_select_statement()?;
+            // The table a SELECT makes has no key a history is kept by
+            if versioned || self.parse_with_system_versioning()? {
+                self.add_error(format!(
+                    "CREATE TABLE ... AS SELECT takes no WITH SYSTEM VERSIONING at {}; create \
+                     the table WITH SYSTEM VERSIONING first, then INSERT INTO it the SELECT",
+                    self.cur_token.position
+                ));
+                return None;
+            }
             return Some(CreateTableStatement {
                 token,
                 table_name,
@@ -91,6 +101,7 @@ impl Parser<'_> {
                 table_constraints: Vec::new(),
                 as_select: Some(Box::new(select_stmt)),
                 cluster_by: Vec::new(),
+                system_versioning: false,
             });
         }
 
@@ -137,6 +148,7 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
+        let system_versioning = self.parse_with_system_versioning()?;
 
         Some(CreateTableStatement {
             token,
@@ -146,7 +158,25 @@ impl Parser<'_> {
             table_constraints,
             as_select: None,
             cluster_by,
+            system_versioning,
         })
+    }
+
+    /// Parses an optional WITH SYSTEM VERSIONING, whether it is there; None
+    /// is an error. SYSTEM and VERSIONING are not reserved words
+    fn parse_with_system_versioning(&mut self) -> Option<bool> {
+        if !self.peek_token_is_keyword(Keyword::With) {
+            return Some(false);
+        }
+        self.next_token();
+        for word in ["SYSTEM", "VERSIONING"] {
+            if !self.peek_token.literal.eq_ignore_ascii_case(word) {
+                self.add_error(format!("expected {word} at {}", self.peek_token.position));
+                return None;
+            }
+            self.next_token();
+        }
+        Some(true)
     }
 
     /// Parse column definitions and table-level constraints
@@ -928,6 +958,13 @@ impl Parser<'_> {
         })
     }
 
+    /// Whether the current word is SYSTEM and VERSIONING follows it; alone,
+    /// SYSTEM names a column
+    fn at_system_versioning(&self) -> bool {
+        self.cur_token.literal.eq_ignore_ascii_case("SYSTEM")
+            && self.peek_token.literal.eq_ignore_ascii_case("VERSIONING")
+    }
+
     /// Parse an ALTER statement
     pub(super) fn parse_alter_statement(&mut self) -> Option<AlterTableStatement> {
         let token = self.cur_token.clone();
@@ -987,18 +1024,30 @@ impl Parser<'_> {
                 }
                 "ADD" => {
                     // Check for optional COLUMN keyword
-                    if self.peek_token_is_keyword(Keyword::Column) {
+                    let column_keyword = self.peek_token_is_keyword(Keyword::Column);
+                    if column_keyword {
                         self.next_token();
                     }
                     self.next_token();
-                    let col_def = self.parse_column_definition()?;
-                    (
-                        AlterTableOperation::AddColumn,
-                        Some(col_def),
-                        None,
-                        None,
-                        None,
-                    )
+                    if !column_keyword && self.at_system_versioning() {
+                        self.next_token();
+                        (
+                            AlterTableOperation::AddSystemVersioning,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    } else {
+                        let col_def = self.parse_column_definition()?;
+                        (
+                            AlterTableOperation::AddColumn,
+                            Some(col_def),
+                            None,
+                            None,
+                            None,
+                        )
+                    }
                 }
                 "DROP" => {
                     // Check for optional COLUMN keyword
@@ -1016,6 +1065,15 @@ impl Parser<'_> {
                     {
                         self.next_token();
                         (AlterTableOperation::DropClusterBy, None, None, None, None)
+                    } else if !column_keyword && self.at_system_versioning() {
+                        self.next_token();
+                        (
+                            AlterTableOperation::DropSystemVersioning,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
                     } else {
                         let col_name =
                             Identifier::new(self.cur_token.clone(), self.cur_token.literal.clone());

@@ -338,6 +338,10 @@ impl Executor {
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
     ) -> Result<Box<dyn QueryResult>> {
+        let _turn = match stmt.system_versioning {
+            true => Some(self.engine.versioning_turn()?),
+            false => None,
+        };
         let _ddl = self.engine.ddl_statement_guard()?;
         let table_name = &stmt.table_name.value;
 
@@ -670,6 +674,16 @@ impl Executor {
         }));
         let mut active_tx = self.active_transaction.lock();
         match active_tx.as_mut() {
+            // Its rollback would have to take back the table and its history
+            Some(_) if stmt.system_versioning => {
+                return Err(Error::NotSupported(
+                    "CREATE TABLE ... WITH SYSTEM VERSIONING in an open transaction".to_string(),
+                ));
+            }
+            None if stmt.system_versioning => {
+                drop(active_tx);
+                self.engine.create_versioned_table(schema, &indexes)?;
+            }
             // The active transaction's rollback drops the table
             Some(tx_state) => {
                 tx_state
@@ -886,12 +900,10 @@ impl Executor {
         // Validate columns
         for col_id in &stmt.columns {
             let col_name = &col_id.value;
-            if !schema
-                .column_index_map()
-                .contains_key(col_id.value_lower.as_str())
-            {
+            let Some(&at) = schema.column_index_map().get(col_id.value_lower.as_str()) else {
                 return Err(Error::ColumnNotFound(col_name.to_string()));
-            }
+            };
+            schema.columns[at].refuse_hidden("CREATE INDEX")?;
         }
 
         // Collect column names
@@ -1136,6 +1148,8 @@ impl Executor {
             return Err(Error::IndexNotFound(index_name.to_string()));
         };
         self.engine.check_table_writable(&table_name)?;
+        self.engine
+            .refuse_history_change(&table_name, "DROP INDEX")?;
 
         // The table is opened before the drop is recorded: a refusal records nothing
         let tx = self.begin_transaction()?;
@@ -1194,6 +1208,21 @@ impl Executor {
         Ok(())
     }
 
+    /// An error when `stmt` changes a history table, or takes from a
+    /// system-versioned one a name or a column its history goes by; the
+    /// engine refuses the change of a column's type itself
+    fn refuse_versioned_alter(&self, stmt: &AlterTableStatement) -> Result<()> {
+        let table = &stmt.table_name.value;
+        let what = match stmt.operation {
+            AlterTableOperation::AddColumn => "ADD COLUMN",
+            AlterTableOperation::DropColumn => "DROP COLUMN",
+            AlterTableOperation::RenameColumn => "RENAME COLUMN",
+            AlterTableOperation::RenameTable => "RENAME TABLE",
+            _ => return self.engine.refuse_history_change(table, "ALTER TABLE"),
+        };
+        self.engine.refuse_versioned_change(table, what)
+    }
+
     /// Execute an ALTER TABLE statement
     pub(crate) fn execute_alter_table(
         &self,
@@ -1211,7 +1240,13 @@ impl Executor {
         // the log replays the changes in the order they were made
         #[cfg(feature = "test-failpoints")]
         crate::executor::failpoints::alter_ddl_guard_next();
+        let _turn = match stmt.operation {
+            AlterTableOperation::AddSystemVersioning
+            | AlterTableOperation::DropSystemVersioning => Some(self.engine.versioning_turn()?),
+            _ => None,
+        };
         let _ddl = self.engine.ddl_statement_guard()?;
+        self.refuse_versioned_alter(stmt)?;
 
         // Get the table for modifications
         let mut tx = self.begin_transaction()?;
@@ -1418,19 +1453,8 @@ impl Executor {
                             )));
                         }
                     }
-                    let mut change = self.engine.begin_column_change(table_name)?;
-                    change.mark_changed();
-                    let dropped =
-                        self.engine
-                            .drop_column_transition(table_name, &col_name.value, |engine| {
-                                // Recorded before the manifest takes the drop
-                                // with its log position
-                                engine
-                                    .record_alter_table_drop_column(table_name, &col_name.value)?;
-                                Ok(engine.recorded_ddl_lsn())
-                            });
-                    change.finish();
-                    dropped?;
+                    self.engine
+                        .drop_column_logged(table_name, &col_name.value)?;
                 } else {
                     return Err(Error::InvalidArgument(
                         "DROP COLUMN requires column name".to_string(),
@@ -1508,8 +1532,8 @@ impl Executor {
                     let (at, column) = schema
                         .find_column(&col_def.name.value)
                         .ok_or_else(|| Error::ColumnNotFound(col_def.name.value.to_string()))?;
-                    let names: Vec<String> =
-                        schema.columns.iter().map(|c| c.name.clone()).collect();
+                    let visible = schema.visible_columns();
+                    let names: Vec<String> = visible.map(|(_, c)| c.name.clone()).collect();
                     let mut default = None;
                     let mut check = None;
                     for constraint in &col_def.constraints {
@@ -1671,6 +1695,12 @@ impl Executor {
                 }
                 self.engine.set_auto_increment(table_name, next)?;
             }
+            AlterTableOperation::AddSystemVersioning => {
+                self.engine.add_system_versioning(table_name, tx.id())?;
+            }
+            AlterTableOperation::DropSystemVersioning => {
+                self.engine.drop_system_versioning(table_name)?;
+            }
             AlterTableOperation::RenameTable => {
                 if let Some(ref new_name) = stmt.new_table_name {
                     if self.engine.view_exists(&new_name.value)? {
@@ -1784,6 +1814,68 @@ mod tests {
         let engine = MVCCEngine::in_memory();
         engine.open_engine().unwrap();
         Executor::new(Arc::new(engine))
+    }
+
+    /// The build that writes no history yet parses the statements and
+    /// refuses the two that begin one
+    #[cfg(not(feature = "test-failpoints"))]
+    #[test]
+    fn a_history_does_not_begin_before_it_is_written() {
+        let executor = create_test_executor();
+        executor
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        for sql in [
+            "ALTER TABLE t ADD SYSTEM VERSIONING",
+            "CREATE TABLE u (id INTEGER PRIMARY KEY) WITH SYSTEM VERSIONING",
+        ] {
+            match executor.execute(sql).map(|_| ()) {
+                Err(Error::NotSupported(why)) => assert!(why.contains("not supported yet")),
+                other => panic!("{sql}: {other:?}"),
+            }
+        }
+        assert!(!executor.engine().table_exists("u").unwrap());
+        assert!(!executor.engine().table_exists("t_history").unwrap());
+    }
+
+    /// A versioned commit holds the turn and may wait for the DDL guard, so
+    /// a statement that waits for the turn holds no guard
+    #[cfg(feature = "test-failpoints")]
+    #[test]
+    fn a_statement_that_waits_for_the_turn_holds_no_ddl_guard() {
+        for (setup, sql) in [
+            (
+                "CREATE TABLE t (id INTEGER PRIMARY KEY)",
+                "ALTER TABLE t ADD SYSTEM VERSIONING",
+            ),
+            (
+                "CREATE TABLE t (id INTEGER PRIMARY KEY) WITH SYSTEM VERSIONING",
+                "ALTER TABLE t DROP SYSTEM VERSIONING",
+            ),
+            (
+                "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+                "CREATE TABLE t (id INTEGER PRIMARY KEY) WITH SYSTEM VERSIONING",
+            ),
+        ] {
+            let executor = Arc::new(create_test_executor());
+            executor.execute(setup).unwrap();
+            let turn = executor.engine().versioning_turn().unwrap();
+            let waiting = Arc::clone(&executor);
+            let statement = std::thread::spawn(move || waiting.execute(sql).map(|_| ()));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let (done, other) = std::sync::mpsc::channel();
+            let beside = Arc::clone(&executor);
+            let guard = std::thread::spawn(move || {
+                let taken = beside.engine().ddl_statement_guard().map(|_| ());
+                let _ = done.send(taken.is_ok());
+            });
+            let taken = other.recv_timeout(std::time::Duration::from_secs(5));
+            assert!(!statement.is_finished(), "{sql} did not wait for the turn");
+            drop(turn);
+            statement.join().unwrap().unwrap();
+            guard.join().unwrap();
+            assert_eq!(taken, Ok(true), "{sql} held the guard");
+        }
     }
 
     #[test]

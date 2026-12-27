@@ -75,13 +75,14 @@ impl Table for MVCCTable {
     }
 
     fn drop_column(&mut self, name: &str) -> Result<()> {
+        self.refuse_versioned("DROP COLUMN")?;
         self.version_store.drop_column_at_once(name)?;
         self.take_schema();
         Ok(())
     }
 
     fn insert_with_id(&mut self, mut row: Row) -> Result<(i64, Row)> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         let row_id = self.prepare_insert(&mut row)?;
         let inserted_row = row.clone();
         self.put_inserted(row_id, row)?;
@@ -89,12 +90,12 @@ impl Table for MVCCTable {
     }
 
     fn insert_discard(&mut self, row: Row) -> Result<i64> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         self.insert_admitted(row)
     }
 
     fn insert_batch(&mut self, rows: Vec<Row>) -> Result<()> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         // Each row goes in as insert_discard puts it, under the one admission
         #[cfg(feature = "test-failpoints")]
         let mut written = 0;
@@ -126,7 +127,7 @@ impl Table for MVCCTable {
         setter: &mut RowSetter<'_>,
         deadline: Deadline,
     ) -> Result<i32> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         let mut plan = PlannedUpdate::default();
         self.plan_rows(access, where_expr, setter, None, &mut plan, deadline)?;
         self.publish(&mut plan)
@@ -155,7 +156,7 @@ impl Table for MVCCTable {
         setter: &mut RowSetter<'_>,
         deadline: Deadline,
     ) -> Result<i32> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         let mut plan = PlannedUpdate::default();
         self.plan_rows_by_id(row_ids, setter, &mut plan, deadline)?;
         self.publish(&mut plan)
@@ -170,7 +171,7 @@ impl Table for MVCCTable {
         plan: &mut PlannedUpdate,
         deadline: Deadline,
     ) -> Result<()> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         self.plan_rows(access, where_expr, setter, skip, plan, deadline)
     }
 
@@ -190,7 +191,7 @@ impl Table for MVCCTable {
         plan: &mut PlannedUpdate,
         deadline: Deadline,
     ) -> Result<()> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         self.plan_rows_by_id(row_ids, setter, plan, deadline)
     }
 
@@ -199,12 +200,12 @@ impl Table for MVCCTable {
     }
 
     fn admit_loaded_row(&mut self, row: &mut Row) -> Result<i64> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         self.admit_row(row)
     }
 
     fn insert_checked(&mut self, mut row: Row, checked: &mut InsertCheck<'_>) -> Result<i64> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         let row_id = self.admit_row(&mut row)?;
         let new_key = |id: i64| self.version_store.check_new_keys(&[id], self.txn_id);
         checked.check_keys(&*self, &row, &new_key)?;
@@ -215,12 +216,12 @@ impl Table for MVCCTable {
     }
 
     fn publish_update(&mut self, plan: &mut PlannedUpdate) -> Result<i32> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         self.publish(plan)
     }
 
     fn delete_by_row_ids(&mut self, row_ids: &[i64]) -> Result<i32> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         self.delete_rows_by_id(row_ids, None)
     }
 
@@ -231,7 +232,7 @@ impl Table for MVCCTable {
         changed: &mut Vec<(i64, Row, VersionMark)>,
         _deadline: Deadline,
     ) -> Result<i32> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         let mut deleted = None;
         let count = self.delete_rows_by_id(row_ids, Some((&mut deleted, found, changed)))?;
         if let Some(deleted) = deleted {
@@ -330,7 +331,7 @@ impl Table for MVCCTable {
     }
 
     fn try_claim_row(&self, row_id: i64) -> Result<()> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         // The claim and its write set entry change together, so a failed
         // statement's release cannot fall between them
         let mut writes = self.writes()?;
@@ -355,7 +356,7 @@ impl Table for MVCCTable {
     }
 
     fn hold_claim_row(&self, row_id: i64) -> Result<bool> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         self.writes()?.hold_claim(row_id, true)
     }
 
@@ -374,7 +375,7 @@ impl Table for MVCCTable {
         where_expr: Option<&dyn Expression>,
         deadline: Deadline,
     ) -> Result<i32> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         // OPTIMIZATION: Borrow schema instead of cloning - saves allocation per delete
         let schema = &self.cached_schema;
         let fallible = where_expr.is_some_and(|expr| expr.can_fail());
@@ -677,12 +678,14 @@ impl Table for MVCCTable {
         // Fast path: drop all storage directly, bypassing per-row MVCC versioning.
         // This is O(1) instead of O(N) for delete-all.
         // Fails if other transactions have uncommitted writes on this table.
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        self.refuse_versioned("TRUNCATE")?;
+        let _admitted = self.admit_write()?;
         self.version_store.truncate_all()
     }
 
     fn truncate_after_check(&mut self, after_check: &mut dyn FnMut()) -> Result<i32> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        self.refuse_versioned("TRUNCATE")?;
+        let _admitted = self.admit_write()?;
         self.version_store.truncate_all_then(after_check)
     }
 
@@ -1233,6 +1236,7 @@ impl Table for MVCCTable {
             let (col_idx, col) = schema
                 .find_column(col_name)
                 .ok_or(Error::ColumnNotFound(col_name.to_string()))?;
+            col.refuse_hidden("CREATE INDEX")?;
             column_names.push(col.name.clone());
             column_ids.push(col.id as i32);
             data_types.push(col.data_type);
@@ -1585,6 +1589,7 @@ impl Table for MVCCTable {
     }
 
     fn drop_index(&self, name: &str) -> Result<()> {
+        self.refuse_history("DROP INDEX")?;
         // Check if index exists
         if !self.version_store.index_exists(name) {
             return Err(Error::IndexNotFound(name.to_string()));
@@ -1757,7 +1762,7 @@ impl Table for MVCCTable {
     }
 
     fn mark_sealed_original(&mut self, row_id: i64, old_row: Row) -> Result<()> {
-        let _admitted = TxnGate::admit_for(&self.gate)?;
+        let _admitted = self.admit_write()?;
         self.writes()?.mark_sealed_original(row_id, old_row)
     }
 
@@ -1831,6 +1836,7 @@ impl Table for MVCCTable {
         let (col_idx, col) = schema
             .find_column(column_name)
             .ok_or_else(|| Error::ColumnNotFound(column_name.to_string()))?;
+        col.refuse_hidden("CREATE INDEX")?;
 
         // Generate index name
         let index_name = custom_name
@@ -2402,6 +2408,7 @@ impl Table for MVCCTable {
     }
 
     fn rename_column(&mut self, old_name: &str, new_name: &str) -> Result<()> {
+        self.refuse_versioned("RENAME COLUMN")?;
         crate::core::check_column_name(new_name)?;
         // The version store's schema is the truth; the cached copy follows
         // it whole, since another statement may have changed it meanwhile

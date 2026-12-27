@@ -340,10 +340,12 @@ impl JoinBlocks {
                 })),
                 Expression::QualifiedStar(star) => {
                     let [left, right] = &self.side_columns;
-                    columns.extend(qualified_star_columns(star, &self.scope)?.map(|i| {
-                        let side = left.get(i).unwrap_or_else(|| &right[i - left.len()]);
-                        column(i, &side.name, &self.scope.lower[i])
-                    }))
+                    columns.extend(qualified_star_columns(star, &self.scope)?.into_iter().map(
+                        |i| {
+                            let side = left.get(i).unwrap_or_else(|| &right[i - left.len()]);
+                            column(i, &side.name, &self.scope.lower[i])
+                        },
+                    ))
                 }
                 item => columns.push(item.clone()),
             }
@@ -1407,11 +1409,8 @@ fn sides_read_within(
             Ok(Some(expr.clone()))
         }
         Reach::OuterStar(1, columns) => {
-            if columns.start < left_width {
-                read |= 1;
-            }
-            if columns.end > left_width {
-                read |= 2;
+            for at in columns {
+                read |= if at < left_width { 1 } else { 2 };
             }
             Ok(None)
         }

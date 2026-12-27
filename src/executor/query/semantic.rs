@@ -139,6 +139,10 @@ impl Executor {
         else {
             return Ok(EarlySemantic::Miss(miss));
         };
+        // Its entries hold whole rows, a hidden column no star shows with them
+        if schema.is_versioned() {
+            return Ok(EarlySemantic::NotTried);
+        }
         let alias = source
             .alias
             .as_ref()

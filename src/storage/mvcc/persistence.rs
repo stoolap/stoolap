@@ -483,6 +483,32 @@ impl PersistenceManager {
         Ok(lsns.first().copied())
     }
 
+    /// Records one schema change of several tables: `records` and the marker
+    /// of transaction `txn_id`, which alone commits them, as one unit synced
+    /// in every mode. The records' LSNs in order
+    pub(crate) fn record_ddl_transaction(
+        &self,
+        txn_id: i64,
+        records: Vec<(String, WALOperationType, Vec<u8>)>,
+    ) -> Result<Vec<u64>> {
+        let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
+        let count = records.len();
+        let mut entries: Vec<WALEntry> = records
+            .into_iter()
+            .map(|(name, op, data)| WALEntry::new(txn_id, name, 0, op, data))
+            .collect();
+        #[cfg(feature = "test-failpoints")]
+        if crate::storage::failpoints::mvcc::versioning_cut_before_marker() {
+            wal.append_unit(entries, true)?;
+            return Err(Error::internal("failpoint: cut before the marker"));
+        }
+        entries.push(WALEntry::commit_marker(txn_id));
+        let mut lsns = wal.append_unit(entries, true)?;
+        let _ = wal.maybe_rotate();
+        lsns.truncate(count);
+        Ok(lsns)
+    }
+
     /// Writes a checkpoint's copies of the catalog, each record with its
     /// marker, as one unit whose one sync also covers every record up to
     /// the cut; then the rotation check. Returns the records' LSNs in order

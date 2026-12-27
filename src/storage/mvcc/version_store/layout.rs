@@ -278,19 +278,29 @@ impl VersionStore {
         drop(taken);
     }
 
-    /// Publishes a drop `close_for_drop` prepared to the hot rows: the rows
-    /// lose the column's cells and the schema the column under the one
-    /// versions lock, and the table stays closed for the cold mappings to
-    /// follow. The layout moves on, so no layout stands for two schemas
+    /// Publishes a drop `close_for_drop` prepared to the hot rows
     pub fn publish_drop(&self, without: CompactArc<Schema>) {
-        let _history = self.begin_history_event();
-        let width = without.columns.len();
         let cut = self.pending_cut.lock().take();
-        let padded = CompactArc::clone(&without);
+        self.publish_columns(without, cut);
+    }
+
+    /// Publishes `schema` to the hot rows of the closed table: the rows lose
+    /// the cells of the column at `cut`, or take the defaults of the columns
+    /// at its end they lack, and the schema changes under the one versions
+    /// lock. The table stays closed for the cold mappings to follow. The
+    /// layout moves on, so no layout stands for two schemas
+    pub fn publish_columns(&self, schema: CompactArc<Schema>, cut: Option<usize>) {
+        debug_assert!(
+            is_closed(self.layout()),
+            "columns published on an open table"
+        );
+        let _history = self.begin_history_event();
+        let width = schema.columns.len();
+        let padded = CompactArc::clone(&schema);
         self.relayout_rows(
             &|values| lay_out_values(values, width, cut, &padded),
             || {
-                *self.schema.write() = without;
+                *self.schema.write() = schema;
                 self.layout.fetch_add(2, Ordering::AcqRel);
             },
         );
@@ -369,6 +379,18 @@ impl VersionStore {
             arena: Vec::new(),
             indexes: Vec::new(),
         }
+    }
+
+    /// The largest time a row's newest version holds in column `at`
+    pub fn largest_timestamp(&self, at: usize) -> Option<chrono::DateTime<chrono::Utc>> {
+        let versions = self.versions.read();
+        let times = versions
+            .iter()
+            .filter_map(|(_, e)| match e.version.data.get(at) {
+                Some(Value::Timestamp(time)) => Some(*time),
+                _ => None,
+            });
+        times.max()
     }
 
     /// The first live row that gives a TIMESTAMP column a time no table

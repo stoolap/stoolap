@@ -384,6 +384,27 @@ impl TransactionRegistry {
         self.commit_log.open_at(open, wall_clock());
     }
 
+    /// Moves the opened history up to `stamp`, the largest commit stamp the
+    /// recovered rows hold: a clock set back since then gives no later
+    /// commit a time at or below it, and AS OF reads no time before it
+    pub(crate) fn resume_history_at(&self, stamp: i64) {
+        let _txns = self.transactions.lock();
+        self.commit_log.resume_at(stamp);
+    }
+
+    /// A commit stamp of its own: above the time of every commit completed
+    /// and below that of every one still to complete
+    pub(crate) fn take_stamp(&self) -> chrono::DateTime<chrono::Utc> {
+        let _txns = self.transactions.lock();
+        chrono::DateTime::from_timestamp_nanos(self.commit_log.next_time(wall_clock()))
+    }
+
+    /// Waits for the turn of versioned commits and of the statements that
+    /// begin or end a history, first come first served
+    pub(crate) fn versioned_turn(&self) -> parking_lot::FairMutexGuard<'_, ()> {
+        self.versioned_turn.lock()
+    }
+
     /// Takes a sequence for a change that destroys history, in flight
     /// until the returned guard drops on any exit, which completes it. It
     /// never allocates the log: before the first commit its completion

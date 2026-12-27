@@ -447,6 +447,17 @@ impl Executor {
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
     ) -> Result<Box<dyn QueryResult>> {
+        let shown;
+        let stmt = match self.returning_shown(&stmt.table_name.value_lower, &stmt.returning)? {
+            Some(returning) => {
+                shown = InsertStatement {
+                    returning,
+                    ..stmt.clone()
+                };
+                &shown
+            }
+            None => stmt,
+        };
         // A commit-time rerun starts from the context the statement was given
         let retry_of = (stmt, ctx, plan);
         let plan_cache = plan.map(NestedPlan::slot);
@@ -647,8 +658,6 @@ impl Executor {
         let column_vector_dims: Vec<u16>;
         // Pre-compute column names for error messages
         let column_names: Vec<String>;
-        // Pre-compute ALL column types for default values and check constraints
-        let all_column_types: Vec<crate::core::DataType>;
         let programs: Arc<InsertPrograms>;
         let mut insert_plan: InsertPlan<'_>;
         let check_programs: Arc<Vec<CompiledCheck>>;
@@ -669,16 +678,15 @@ impl Executor {
             )?;
             check_programs = Arc::clone(&insert_plan.checks);
             programs = Arc::clone(&insert_plan.programs);
-            all_column_types = schema.columns.iter().map(|c| c.data_type).collect();
 
-            // OPTIMIZATION: When no columns specified, insert into all columns in order
+            // OPTIMIZATION: When no columns specified, insert into all visible columns in order
             // Skip all column name lookups - just use sequential indices
             if stmt.columns.is_empty() {
-                column_indices = (0..schema_column_count).collect();
-                column_types = all_column_types.clone();
-                column_vector_dims = schema.columns.iter().map(|c| c.vector_dimensions).collect();
-                // Use schema's cached column names - avoids re-collecting on every INSERT
-                column_names = schema.column_names_owned().to_vec();
+                let visible = || schema.visible_columns();
+                column_indices = visible().map(|(at, _)| at).collect();
+                column_types = visible().map(|(_, c)| c.data_type).collect();
+                column_vector_dims = visible().map(|(_, c)| c.vector_dimensions).collect();
+                column_names = visible().map(|(_, c)| c.name.clone()).collect();
             } else {
                 // Validate columns exist and pre-compute their indices
                 // OPTIMIZATION: Use cached column_index_map for O(1) lookups instead of O(n) linear scan
@@ -1481,6 +1489,17 @@ impl Executor {
         if stmt.on_duplicate || stmt.do_nothing {
             return self.execute_insert(stmt, ctx, Some(plan));
         }
+        let shown;
+        let stmt = match self.returning_shown(&stmt.table_name.value_lower, &stmt.returning)? {
+            Some(returning) => {
+                shown = InsertStatement {
+                    returning,
+                    ..stmt.clone()
+                };
+                &shown
+            }
+            None => stmt,
+        };
         let compiled_cache = plan.slot();
 
         // OPTIMIZATION: Use pre-computed lowercase name to avoid allocation per query
@@ -1601,7 +1620,6 @@ impl Executor {
             _ => {
                 // Compile and cache
                 let schema = table.schema();
-                let schema_column_count = schema.columns.len();
 
                 // Pre-compile CHECK constraints once per plan. A constraint that
                 // does not parse is skipped; one that fails to compile fails the
@@ -1609,25 +1627,19 @@ impl Executor {
                 // stale check_expr after RENAME COLUMN).
                 let compiled_checks = compile_check_programs(schema)?;
 
-                let all_column_types: Vec<DataType> =
-                    schema.columns.iter().map(|c| c.data_type).collect();
-
                 // Constant defaults land in the template; non-literal defaults
                 // and VALUES expressions compile once and execute per row
                 let programs = Arc::new(InsertPrograms::of(schema, stmt));
 
                 let (column_indices, column_types, column_vector_dims, column_names) =
                     if stmt.columns.is_empty() {
-                        // No columns specified - insert into all columns in order
-                        let indices: Vec<usize> = (0..schema_column_count).collect();
-                        let types = all_column_types.clone();
-                        let dims: Vec<u16> =
-                            schema.columns.iter().map(|c| c.vector_dimensions).collect();
-                        let names: Vec<SmartString> = schema
-                            .columns
-                            .iter()
-                            .map(|c| SmartString::new(&c.name))
-                            .collect();
+                        // No columns specified - insert into all visible columns in order
+                        let visible = || schema.visible_columns();
+                        let indices: Vec<usize> = visible().map(|(at, _)| at).collect();
+                        let types: Vec<DataType> = visible().map(|(_, c)| c.data_type).collect();
+                        let dims: Vec<u16> = visible().map(|(_, c)| c.vector_dimensions).collect();
+                        let names: Vec<SmartString> =
+                            visible().map(|(_, c)| SmartString::new(&c.name)).collect();
                         (indices, types, dims, names)
                     } else {
                         // Validate columns exist and pre-compute their indices
