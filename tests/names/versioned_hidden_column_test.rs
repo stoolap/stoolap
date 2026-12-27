@@ -14,9 +14,19 @@
 
 //! A system-versioned table answers every statement that does not name its
 //! hidden `valid_from` column as the same table without it does: the same
-//! column names, the same rows and the same errors
+//! column names, the same rows and the same errors, as recorded
 
+use crate::oracle;
 use stoolap::Database;
+
+/// What the queries of [`STARS`] and [`REPEATED_NAMES`] answer
+const RECORDED_STARS: oracle::Answers = answers!("versioned_stars");
+
+/// What each write without a column list does, and what is read after it
+const RECORDED_WRITES: oracle::Answers = answers!("versioned_writes");
+
+/// What each COPY of the shown columns does, and what is read after them
+const RECORDED_COPIES: oracle::Answers = answers!("versioned_copies");
 
 const ROWS: [&str; 3] = [
     "INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, NULL, 30)",
@@ -79,6 +89,23 @@ fn answer(db: &Database, sql: &str) -> Result<(Vec<String>, Vec<String>), String
         answered.sort();
     }
     Ok((names, answered))
+}
+
+/// What is wrong with the names, types and rows `db` gives `sql`, or its
+/// error, against those `answers` records under `key`
+fn wrong_answer(answers: &oracle::Answers, db: &Database, key: &str, sql: &str) -> Option<String> {
+    let answered = answer(db, sql).map(|(names, mut rows)| {
+        rows.insert(0, names.join(" | "));
+        rows
+    });
+    oracle::check_answer(answers, key, &answered)
+}
+
+/// What is wrong with the count of rows `sql` writes to `db`, or its error,
+/// against what `answers` records under `key`
+fn wrong_write(answers: &oracle::Answers, db: &Database, key: &str, sql: &str) -> Option<String> {
+    let written = db.execute(sql, ()).map_err(|e| e.to_string());
+    oracle::check_answer(answers, key, &written.map(|count| vec![count.to_string()]))
 }
 
 /// `check` over the versioned and the plain tables: in memory, in files and
@@ -204,22 +231,80 @@ const STARS: &[&str] = &[
     "DESCRIBE q",
 ];
 
+/// Stars over two columns that one name reads: a source's own two, two
+/// sources', a merged column and another table's, a source's without a name;
+/// and keys that name such a column, which no star makes an alias of
+const REPEATED_NAMES: &[&str] = &[
+    "SELECT b.* FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b",
+    "SELECT * FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b",
+    "SELECT p.* FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b",
+    "SELECT *, b.*, p.n + 1 AS m FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b",
+    "SELECT * FROM p CROSS JOIN (SELECT 1 AS \"X\", 2 AS x) b",
+    "SELECT * FROM p CROSS JOIN (SELECT id, id FROM q ORDER BY id DESC LIMIT 1) b",
+    "SELECT * FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x UNION ALL SELECT 3, 4) b",
+    "SELECT * FROM p CROSS JOIN (VALUES (1, 2)) AS b(x, x)",
+    "SELECT * FROM p JOIN (SELECT 1 AS id, 5 AS x, 6 AS x) b USING (id)",
+    "SELECT b.* FROM p JOIN (SELECT 1 AS id, 5 AS x, 6 AS x) b USING (id)",
+    "SELECT * FROM p NATURAL JOIN (SELECT 1 AS id, 5 AS x, 6 AS x) b",
+    "SELECT * FROM p NATURAL FULL JOIN (SELECT 1 AS id, 5 AS x, 6 AS x) b",
+    "SELECT * FROM p LEFT JOIN (SELECT 1 AS id, 5 AS x, 6 AS x) b ON p.id = b.id ORDER BY p.id",
+    "SELECT * FROM p x JOIN p y ON x.id = y.id CROSS JOIN (SELECT 1 AS x, 2 AS x) c",
+    "WITH c AS (SELECT 1 AS x, 2 AS x) SELECT * FROM p CROSS JOIN c",
+    "WITH c AS (SELECT 1 AS x, 2 AS x) SELECT c.* FROM p CROSS JOIN c",
+    "WITH c AS (SELECT id AS x, n AS x FROM p) SELECT * FROM p CROSS JOIN c CROSS JOIN c e",
+    "SELECT * FROM (SELECT * FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b) s",
+    "SELECT DISTINCT * FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b",
+    "SELECT DISTINCT ON (p.id) * FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b ORDER BY p.id",
+    "SELECT *, COUNT(*) OVER () AS c FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b",
+    "SELECT b.* FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b UNION ALL SELECT 7, 8",
+    "SELECT id FROM q WHERE EXISTS (SELECT * FROM p CROSS JOIN (SELECT q.id AS x, 2 AS x) b \
+     WHERE p.id = q.id)",
+    "SELECT * FROM p CROSS JOIN (SELECT 5 AS n)",
+    "SELECT * FROM p CROSS JOIN (SELECT 1 AS x) CROSS JOIN (SELECT 2 AS x)",
+    "SELECT * FROM (SELECT 1 AS x, 2 AS x) CROSS JOIN p",
+    "SELECT * FROM p FULL JOIN (SELECT 2 AS id, 9 AS n) USING (id)",
+    "SELECT * FROM p JOIN q USING (id) JOIN t ON t.id = p.id",
+    "SELECT * FROM p LEFT JOIN q USING (id) JOIN t ON t.id < 2",
+    "SELECT * FROM p RIGHT JOIN q USING (id) JOIN t ON t.id = q.id",
+    "SELECT * FROM p FULL JOIN q USING (id) JOIN t ON t.id = 1",
+    "SELECT * FROM p FULL JOIN (SELECT 1.5 AS id) f USING (id) JOIN t ON t.id = 1",
+    "SELECT * FROM (SELECT 1 AS id) a FULL JOIN p USING (id) FULL JOIN q USING (id) \
+     JOIN t ON t.id = 1",
+    "SELECT * FROM p JOIN q USING (id) JOIN t ON t.id = p.id ORDER BY id",
+    "SELECT * FROM p FULL JOIN q USING (id) JOIN t ON t.id = 1 ORDER BY id",
+    "SELECT * FROM p FULL JOIN q USING (id) JOIN t ON t.id = 1 ORDER BY 1 DESC",
+    "SELECT b.x FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b",
+    "SELECT * FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b WHERE b.x = 1",
+    "SELECT * FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) WHERE x = 1",
+    "SELECT * FROM p JOIN (SELECT 1 AS x, 2 AS x) ON x = 1",
+    "SELECT * FROM p CROSS JOIN (SELECT 5 AS n) WHERE n = 5",
+    "SELECT * FROM p CROSS JOIN (SELECT 5 AS n) ORDER BY n",
+    "SELECT b.* FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b ORDER BY x",
+    "SELECT b.* FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b ORDER BY b.x",
+    "SELECT b.* FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b ORDER BY x + 1",
+    "SELECT b.*, p.n AS x FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b ORDER BY x DESC",
+    "SELECT DISTINCT ON (x) b.* FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b",
+    "SELECT * FROM p JOIN t ON t.id = p.id ORDER BY \"p.id\"",
+    "SELECT x FROM (SELECT * FROM p CROSS JOIN (SELECT 1 AS x, 2 AS x) b) s",
+];
+
 #[test]
 fn a_star_and_a_natural_join_answer_as_over_the_table_without_the_column() {
     let wrong = std::cell::RefCell::new(Vec::new());
     each_layout("stars", |versioned, plain, layout| {
         let mut wrong = wrong.borrow_mut();
-        for sql in STARS {
-            let expected = answer(plain, sql);
-            for turn in ["first", "second", "third"] {
-                let answered = answer(versioned, sql);
-                if answered != expected {
-                    wrong.push(format!(
-                        "{layout}, {turn} {sql}\n  {answered:?}\n  instead of\n  {expected:?}"
-                    ));
-                    break;
-                }
-            }
+        for sql in STARS.iter().chain(REPEATED_NAMES) {
+            let turns = [
+                ("plain", plain),
+                ("first", versioned),
+                ("second", versioned),
+                ("third", versioned),
+            ];
+            let failed = turns.iter().find_map(|(turn, db)| {
+                let failure = wrong_answer(&RECORDED_STARS, db, sql, sql)?;
+                Some(format!("{layout}, {turn}: {failure}"))
+            });
+            wrong.extend(failed);
         }
     });
     let wrong = wrong.into_inner();
@@ -336,10 +421,12 @@ fn a_write_without_a_column_list_takes_the_shown_columns() {
             "INSERT INTO made SELECT * FROM p",
         ];
         for sql in steps {
-            let outcome = |db: &Database| db.execute(sql, ()).map_err(|e| e.to_string());
-            assert_eq!(outcome(versioned), outcome(plain), "{layout}: {sql}");
+            for (kind, db) in [("plain", plain), ("versioned", versioned)] {
+                let wrong = wrong_write(&RECORDED_WRITES, db, sql, sql);
+                assert_eq!(wrong, None, "{layout}, {kind}");
+            }
         }
-        for sql in [
+        for (at, sql) in [
             "SELECT * FROM p",
             "SELECT * FROM made",
             "DESCRIBE made",
@@ -349,12 +436,14 @@ fn a_write_without_a_column_list_takes_the_shown_columns() {
             "UPDATE p SET id = 9 WHERE id = 8 RETURNING *",
             "DELETE FROM p WHERE id > 8 RETURNING *",
             "SELECT * FROM p",
-        ] {
-            assert_eq!(
-                answer(versioned, sql),
-                answer(plain, sql),
-                "{layout}: {sql}"
-            );
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (kind, db) in [("plain", plain), ("versioned", versioned)] {
+                let wrong = wrong_answer(&RECORDED_WRITES, db, &format!("{at}: {sql}"), sql);
+                assert_eq!(wrong, None, "{layout}, {kind}");
+            }
         }
     });
 }
@@ -505,8 +594,12 @@ fn copy_reads_and_describes_the_shown_columns() {
             format!("COPY p FROM '{json}' WITH (FORMAT JSON)"),
             format!("COPY p FROM '{wide}' WITH (FORMAT CSV, HEADER false)"),
         ] {
-            let outcome = |db: &Database| db.execute(&sql, ()).map_err(|e| e.to_string());
-            assert_eq!(outcome(versioned), outcome(plain), "{layout}: {sql}");
+            // The files' directory is another one in every run
+            let key = sql.replace(&dir.path().display().to_string(), "");
+            for (kind, db) in [("plain", plain), ("versioned", versioned)] {
+                let wrong = wrong_write(&RECORDED_COPIES, db, &key, &sql);
+                assert_eq!(wrong, None, "{layout}, {kind}");
+            }
         }
         for sql in [
             format!("COPY p FROM '{naming}' WITH (FORMAT CSV, HEADER true)"),
@@ -520,33 +613,37 @@ fn copy_reads_and_describes_the_shown_columns() {
             );
         }
         let sql = "SELECT * FROM p";
-        assert_eq!(answer(versioned, sql), answer(plain, sql), "{layout}");
+        for (kind, db) in [("plain", plain), ("versioned", versioned)] {
+            let wrong = wrong_answer(&RECORDED_COPIES, db, sql, sql);
+            assert_eq!(wrong, None, "{layout}, {kind}");
+        }
     });
 }
 
 #[test]
 fn show_create_table_shows_the_versioning_and_not_the_column() {
-    each_layout("show", |versioned, plain, layout| {
-        for table in ["t", "p"] {
-            let sql = format!("SHOW CREATE TABLE {table}");
+    each_layout("show", |versioned, _, layout| {
+        for (table, expected) in [
+            (
+                "t",
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, n INTEGER) \
+                 WITH SYSTEM VERSIONING",
+            ),
+            (
+                "p",
+                "CREATE TABLE p (id INTEGER PRIMARY KEY, n INTEGER, kind TEXT) \
+                 WITH SYSTEM VERSIONING",
+            ),
+        ] {
             let text = |db: &Database| -> String {
+                let sql = format!("SHOW CREATE TABLE {table}");
                 let row = db.query(&sql, ()).unwrap().next().unwrap().unwrap();
                 row.get(1).unwrap()
             };
-            let expected = format!("{} WITH SYSTEM VERSIONING", text(plain));
             assert_eq!(text(versioned), expected, "{layout}: {table}");
-
             let again = Database::open_in_memory().unwrap();
-            again.execute(&expected, ()).unwrap();
-            let shown: String = again
-                .query(&sql, ())
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .get(1)
-                .unwrap();
-            assert_eq!(shown, expected, "{layout}: {table}");
+            again.execute(expected, ()).unwrap();
+            assert_eq!(text(&again), expected, "{layout}: {table}");
         }
     });
 }

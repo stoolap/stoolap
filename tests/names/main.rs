@@ -14,6 +14,11 @@
 
 //! Name resolution: aliases, column names, scopes and views
 
+#[cfg(feature = "test-failpoints")]
+#[macro_use]
+#[path = "../oracle/mod.rs"]
+mod oracle;
+
 mod ambiguous_column_test;
 mod bug_view_column_alias_test;
 mod column_alias_select_test;

@@ -1319,19 +1319,28 @@ impl StatementWalk<'_> {
 
 /// Writes each NATURAL join of `from`, whose tables `own` holds from its
 /// table `next` on, as a USING list of the columns it merges, or as ON TRUE
-/// when it merges none; the lower-case names of the columns `from` shows
-fn natural_as_using(from: &mut Expression, own: &ScopeTable, next: &mut usize) -> Vec<String> {
+/// when it merges none, and each source of a column in `keyed` as
+/// [`keyed_source`]; the lower-case names of the columns `from` shows
+fn sources_spelled(
+    from: &mut Expression,
+    own: &ScopeTable,
+    keyed: &[usize],
+    next: &mut usize,
+) -> Vec<String> {
     let Expression::JoinSource(join) = from else {
         let at = *next;
         *next += 1;
         let end = own.tables.get(at + 1).map_or(own.lower.len(), |t| t.1);
         let columns = own.tables.get(at).map_or(end..end, |t| t.1..end);
+        if keyed.iter().any(|at| columns.contains(at)) {
+            *from = keyed_source(from.clone(), own, columns.clone(), keyed);
+        }
         return (own.shown(columns).into_iter())
             .map(|at| own.lower[at].clone())
             .collect();
     };
-    let mut names = natural_as_using(&mut join.left, own, next);
-    let right = natural_as_using(&mut join.right, own, next);
+    let mut names = sources_spelled(&mut join.left, own, keyed, next);
+    let right = sources_spelled(&mut join.right, own, keyed, next);
     let join_type = join.join_type.to_uppercase();
     if join_type.contains("NATURAL") {
         let mut merged: Vec<&String> = Vec::new();
@@ -1408,14 +1417,11 @@ impl Executor {
             return Ok(None);
         }
         let mut spelled = stmt.clone();
-        if let Some(from) = spelled.table_expr.as_deref_mut() {
-            natural_as_using(from, &own, &mut 0);
+        let mut keyed = Vec::new();
+        if !grouped {
+            spelled.columns.clear();
         }
-        if grouped {
-            return Ok(Some(spelled));
-        }
-        spelled.columns.clear();
-        for item in &stmt.columns {
+        for item in stmt.columns.iter().filter(|_| !grouped) {
             let shown = match item {
                 Expression::Star(_) => star_columns(&own, own.columns.len()),
                 Expression::QualifiedStar(star) => qualified_star_columns(star, &own)?,
@@ -1425,7 +1431,12 @@ impl Executor {
                 }
             };
             let bare = matches!(item, Expression::QualifiedStar(_));
-            (spelled.columns).extend(shown.into_iter().map(|at| star_column(&own, at, bare)));
+            for at in shown {
+                (spelled.columns).push(star_column(&own, at, bare, &mut keyed));
+            }
+        }
+        if let Some(from) = spelled.table_expr.as_deref_mut() {
+            sources_spelled(from, &own, &keyed, &mut 0);
         }
         Ok(Some(spelled))
     }
@@ -1786,22 +1797,121 @@ fn run_name(own: &ScopeTable, at: usize) -> String {
     }
 }
 
-/// Column `at` of a FROM's scope `own` as the SELECT item a star stands for:
-/// read by its quoted name, under the name the star's run gives it, its own
-/// when `bare`
-fn star_column(own: &ScopeTable, at: usize, bare: bool) -> Expression {
-    let name = Identifier {
+/// A name no statement can spell, for the column or the source that starts at
+/// column `at` of a FROM's scope
+fn star_key(at: usize) -> String {
+    format!("star{RESOLVED}{at}")
+}
+
+/// Column `at` of a FROM's scope `own` as an expression only it answers to:
+/// its quoted name where that is one column's, a full join's merged column
+/// as the first value of its pair, else its [`star_key`], noted in `keyed`
+/// for [`keyed_source`] to give
+fn star_read(own: &ScopeTable, at: usize, keyed: &mut Vec<usize>) -> Expression {
+    let quoted = |value: &str, lower: &str| Identifier {
         quoted: true,
-        ..ident(&own.columns[at], &own.lower[at])
+        ..ident(value, lower)
     };
-    let merged = own.merged.iter().any(|m| m.2 == at);
-    let read = match own.table(at).0.filter(|_| !merged) {
-        Some(table) => Expression::QualifiedIdentifier(QualifiedIdentifier {
+    let (table, _) = own.table(at);
+    let name = quoted(&own.columns[at], &own.lower[at]);
+    let qualified = table.map(|table| {
+        Expression::QualifiedIdentifier(QualifiedIdentifier {
             qualifier: ident(table, table),
-            name,
-        }),
-        None => Expression::Identifier(name),
+            name: name.clone(),
+        })
+    });
+    let scopes = [own];
+    let chain = Chain { scopes: &scopes };
+    let read = (qualified.into_iter().chain([Expression::Identifier(name)]))
+        .find(|read| matches!(chain.resolve(read), Ok(Some((_, found))) if found == at));
+    if let Some(read) = read {
+        return read;
+    }
+    let pair = own.merged.iter().find(|m| m.2 == at);
+    if let Some(&(left, right, _)) = pair.filter(|m| m.0 != at && m.1 != at) {
+        return Expression::FunctionCall(Box::new(FunctionCall {
+            token: Token::new(TokenType::Identifier, "COALESCE", Position::default()),
+            function: SmartString::from("COALESCE"),
+            arguments: [left, right].map(|at| star_read(own, at, keyed)).into(),
+            is_distinct: false,
+            order_by: Vec::new(),
+            filter: None,
+        }));
+    }
+    keyed.push(at);
+    let key = star_key(at);
+    Expression::Identifier(quoted(&key, &key))
+}
+
+/// `source`, whose columns are `range` of its FROM's scope `own`, as a source
+/// of the same columns that also shows those in `keyed` by their
+/// [`star_key`]s: a name two of its columns have stays ambiguous
+fn keyed_source(
+    source: Expression,
+    own: &ScopeTable,
+    range: std::ops::Range<usize>,
+    keyed: &[usize],
+) -> Expression {
+    let select = |columns, from, with| SelectStatement {
+        columns,
+        table_expr: Some(Box::new(from)),
+        with,
+        ..null_block(
+            &Token::new(TokenType::Keyword, "SELECT", Position::default()),
+            0,
+        )
     };
+    let star = Expression::Star(StarExpression {
+        token: Token::new(TokenType::Operator, "*", Position::default()),
+    });
+    let named = |name: &str| ident(name, &name.to_lowercase());
+    let rows = named(&star_key(range.start));
+    let key = |at: usize| {
+        Expression::Identifier(Identifier {
+            quoted: true,
+            ..named(&star_key(at))
+        })
+    };
+    let own_name = |at: usize| {
+        Expression::Aliased(AliasedExpression {
+            token: Token::new(TokenType::Keyword, "AS", Position::default()),
+            expression: Box::new(key(at)),
+            alias: named(bare_name(&own.columns[at])),
+        })
+    };
+    let columns = (range.clone().map(own_name))
+        .chain(range.clone().filter(|at| keyed.contains(at)).map(key))
+        .collect();
+    let with = WithClause {
+        token: Token::new(TokenType::Keyword, "WITH", Position::default()),
+        ctes: vec![CommonTableExpression {
+            token: Token::new(TokenType::Identifier, &*rows.value, Position::default()),
+            name: rows.clone(),
+            column_names: range.clone().map(|at| named(&star_key(at))).collect(),
+            query: Box::new(select(vec![star], source, None)),
+            is_recursive: false,
+        }],
+        is_recursive: false,
+    };
+    let from = Expression::TableSource(Box::new(SimpleTableSource {
+        token: Token::new(TokenType::Identifier, &*rows.value, Position::default()),
+        name: rows.clone(),
+        alias: None,
+        as_of: None,
+    }));
+    Expression::SubquerySource(Box::new(SubqueryTableSource {
+        token: Token::new(TokenType::Punctuator, "(", Position::default()),
+        subquery: Box::new(select(columns, from, Some(with))),
+        alias: own.table(range.start).0.map(|table| ident(table, table)),
+        keeps_names: false,
+    }))
+}
+
+/// Column `at` of a FROM's scope `own` as the SELECT item a star stands for:
+/// as [`star_read`] reads it, under the name the star's run gives it, its own
+/// when `bare`
+fn star_column(own: &ScopeTable, at: usize, bare: bool, keyed: &mut Vec<usize>) -> Expression {
+    let read = star_read(own, at, keyed);
     let shown = match bare {
         true => own.columns[at].clone(),
         false => run_name(own, at),
@@ -1809,11 +1919,12 @@ fn star_column(own: &ScopeTable, at: usize, bare: bool) -> Expression {
     match item_name(&read) == shown {
         true => read,
         false => {
-            let token = Token::new(TokenType::Identifier, shown.as_str(), Position::default());
+            // Matched by a name no key can spell: a star gives ORDER BY and
+            // DISTINCT ON no alias to read
             Expression::Aliased(AliasedExpression {
-                token: token.clone(),
+                token: Token::new(TokenType::Identifier, shown.as_str(), Position::default()),
                 expression: Box::new(read),
-                alias: Identifier::new(token, shown),
+                alias: ident(&shown, &star_key(at)),
             })
         }
     }
