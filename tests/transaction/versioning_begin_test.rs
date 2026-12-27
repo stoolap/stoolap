@@ -152,10 +152,15 @@ fn a_commit_that_does_not_end_leaves_the_table_as_it_was() {
     }
 }
 
-/// A database of table `t` with two rows, in memory or in files
+/// `check`, which begins the history of a table `t` with two rows, in memory
+/// and in files, where a reopen finds that history too
 fn each_database(name: &str, check: impl Fn(&Database, &str)) {
     let dir = tempfile::tempdir().unwrap();
-    check(&open(dir.path()), "file");
+    let db = open(dir.path());
+    check(&db, "file");
+    db.close().unwrap();
+    let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
+    assert_history_whole(&db, &format!("{name}, reopened"));
     let db = Database::open(&format!("memory://versioning_{name}")).unwrap();
     for sql in [
         "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
@@ -256,7 +261,17 @@ fn change_during(db: &Database, sql: &str, change: RawChange) -> Result<(), Erro
 fn a_raw_change_of_the_catalog_waits_for_the_history_to_begin() {
     use stoolap::storage::Engine;
     let _guard = FailpointGuard::new();
-    let changes: [(&str, RawChange); 6] = [
+    let changes: [(&str, RawChange); 9] = [
+        ("add column", |db| {
+            let integer = stoolap::core::DataType::Integer;
+            let none = (None, None, None);
+            (db.engine()).create_column_with_default("t", "w", integer, true, none, 0)
+        }),
+        ("drop column", |db| db.engine().drop_column("t", "v")),
+        ("modify column", |db| {
+            let text = stoolap::core::DataType::Text;
+            db.engine().modify_column("t", "v", text, true)
+        }),
         ("engine create", |db| {
             db.engine().create_table(schema("t_history")).map(|_| ())
         }),
@@ -284,6 +299,12 @@ fn a_raw_change_of_the_catalog_waits_for_the_history_to_begin() {
             assert_history_whole(db, &what);
         });
     }
+    // An order of the volumes, which a versioned table may have, takes the
+    // schema that begins the history and not the one before it
+    each_database("raw_cluster", |db, layout| {
+        change_during(db, ADD, |db| db.engine().set_cluster_key("t", vec![1])).unwrap();
+        assert_history_whole(db, layout);
+    });
     for name in ["made", "made_history"] {
         let db = Database::open(&format!("memory://versioning_raw_{name}")).unwrap();
         let create = "CREATE TABLE made (id INTEGER PRIMARY KEY, v INTEGER) \
