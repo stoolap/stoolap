@@ -71,12 +71,13 @@ pub(super) fn check_name_changeable(
     Ok(())
 }
 
-/// Holds commits off `store`, the table a drop or a rename takes the name
-/// `table` from, until the hold goes: the change and its record land between
-/// two commits, so the log names the table in each commit's records as it is
-/// named there. A write conflict naming `statement` when one is still
-/// publishing, or an index build holds the table, after 2 s
-pub(super) fn hold_commits_for_name<'a>(
+/// Holds commits off `store`, the table named `table` that a drop, a rename
+/// or a truncate changes, until the hold goes: the change and its record
+/// land between two commits, so the log names the table in each commit's
+/// records as it is named there and holds them on the side of a truncate
+/// they were published on. A write conflict naming `statement` when a commit
+/// is still publishing, or an index build holds the table, after 2 s
+pub(crate) fn hold_commits_for_statement<'a>(
     store: &'a VersionStore,
     table: &str,
     statement: &str,
@@ -812,7 +813,7 @@ impl MVCCEngine {
         let going = self.version_stores.read().get(dropped.as_ref()).cloned();
         let _hold = (going
             .as_deref()
-            .map(|store| hold_commits_for_name(store, name, "DROP TABLE")))
+            .map(|store| hold_commits_for_statement(store, name, "DROP TABLE")))
         .transpose()?;
         // A view taken before the rows go, or while they go, is overtaken
         let _destruction = self.registry.begin_destruction();

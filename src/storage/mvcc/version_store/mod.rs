@@ -443,9 +443,9 @@ pub struct VersionStore {
     upsert_mutex: Arc<parking_lot::Mutex<()>>,
     /// Commits between their index updates and their versions being visible
     publishing: AtomicUsize,
-    /// Raised while an index is filled and added, or the table's name goes: a
-    /// commit that would begin publishing waits for it to fall; see
-    /// `hold_commits`
+    /// Raised while an index is filled and added, the table's name goes or
+    /// its rows are truncated: a commit that would begin publishing waits for
+    /// it to fall; see `hold_commits`
     index_build: AtomicBool,
     /// Publishes completed
     publish_epoch: AtomicU64,

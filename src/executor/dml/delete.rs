@@ -23,6 +23,7 @@ use crate::expr::subquery::has_subqueries;
 use crate::parser::ast::{DeleteStatement, Expression, TruncateStatement};
 use crate::parser::text::qualified;
 use crate::storage::expression::Expression as StorageExpr;
+use crate::storage::mvcc::engine::hold_commits_for_statement;
 use crate::storage::traits::transaction::StatementTable;
 use crate::storage::traits::{Engine, QueryResult, ScanAccess, VersionMark};
 
@@ -587,8 +588,13 @@ impl Executor {
         let mut tx = self.begin_transaction()?;
         let mut table = tx.get_statement_table(table_name)?;
 
-        // FK enforcement: block truncate if child tables reference this table
-        // Uses the table's transaction for visibility (sees uncommitted child deletes)
+        // A commit lands before the rows go or after the record, never
+        // between them, where its rows would live on and the log lose them
+        let store = self.engine.get_version_store(table_name)?;
+        let commits = hold_commits_for_statement(&store, table_name, "TRUNCATE TABLE")?;
+
+        // FK enforcement: block truncate if child tables reference this table,
+        // by the newest commits: the one waited for may have written the rows
         super::foreign_key::check_no_referencing_rows(
             &self.engine,
             table_name,
@@ -605,6 +611,7 @@ impl Executor {
 
         // Record TRUNCATE to WAL for persistence (only after successful truncate)
         self.engine.record_truncate_table(table_name)?;
+        drop(commits);
 
         // Invalidate semantic cache for this table BEFORE commit
         // CRITICAL: Must invalidate before commit to prevent stale data window

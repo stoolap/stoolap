@@ -71,14 +71,14 @@ mod versioning;
 mod volume_load;
 
 use backups::{fill_schema_defaults, remove_migration_volumes};
-pub(crate) use catalog::ColumnEvent;
 pub use catalog::ViewDefinition;
 use catalog::{
     begin_column_change, check_name_changeable, close_and_settle, create_table_files, fk_neighbors,
-    get_or_create_segment_manager, hold_commits_for_name, holds_volume_file, new_table_store,
-    refresh_schema, register_pk_index, remove_dropped_table_files, retarget_fk_references,
-    strip_fk_references, unlist_table, DdlShared, FkReverseCache,
+    get_or_create_segment_manager, holds_volume_file, new_table_store, refresh_schema,
+    register_pk_index, remove_dropped_table_files, retarget_fk_references, strip_fk_references,
+    unlist_table, DdlShared, FkReverseCache,
 };
+pub(crate) use catalog::{hold_commits_for_statement, ColumnEvent};
 use compaction::{mark_dead_copies, AtomicBoolGuard};
 use indexes::populate_hnsw_from_volumes;
 pub use indexes::BackfillReport;
@@ -662,6 +662,8 @@ impl Engine for MVCCEngine {
         }
         self.check_table_writable(table_name)?;
         let table_lower = table_name.to_lowercase();
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::volume::truncate_record_next();
 
         // WAL FIRST: record the truncate before deleting segment files.
         // If crash happens after WAL but before file deletion, WAL replay

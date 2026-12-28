@@ -39,8 +39,8 @@ impl Drop for PublishGuard {
     }
 }
 
-/// New commits held off a table while an index is built on it or its name
-/// goes; see VersionStore::hold_commits
+/// New commits held off a table while an index is built on it, its name
+/// goes or it is truncated; see VersionStore::hold_commits
 pub struct CommitsHold<'a>(&'a VersionStore);
 
 impl Drop for CommitsHold<'_> {
@@ -109,8 +109,8 @@ impl Drop for GcAdmission<'_> {
 pub struct PublishHold {
     guards: SmallVec<[PublishGuard; 4]>,
     stores: SmallVec<[Arc<TxnTableStore>; 4]>,
-    /// A table was held, for an index build or its name's change, as the
-    /// commit was counted on it
+    /// A table was held, for an index build, its name's change or a
+    /// truncate, as the commit was counted on it
     building: bool,
 }
 
@@ -138,8 +138,8 @@ impl PublishHold {
     /// Waits, counted on none of its tables, while an index is built on
     /// any of them: the build waits for its table's count to reach zero,
     /// and the commit, counted again once none is built, reads the indexes
-    /// with the new ones among them. A rename or a drop is waited for as a
-    /// build is. Called with no lock held
+    /// with the new ones among them. A rename, a drop or a truncate is
+    /// waited for as a build is. Called with no lock held
     pub fn wait_for_index_builds(&self) {
         if self.building {
             self.step_out_for_index_builds();
