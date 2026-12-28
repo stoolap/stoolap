@@ -90,6 +90,81 @@ fn a_record_is_compressed_and_reads_back_whatever_came_before() {
     }
 }
 
+/// A transaction kept in a thread-local writes its marker while the thread
+/// ends, after the thread's encoding buffers are gone
+#[test]
+fn a_record_is_encoded_while_its_thread_ends() {
+    struct Last(std::sync::mpsc::Sender<Vec<u8>>);
+    impl Drop for Last {
+        fn drop(&mut self) {
+            let _ = self.0.send(WALEntry::abort_marker(10).encode());
+        }
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) };
+    }
+    let (send, encoded) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        // Made before the buffers, so dropped after them
+        LAST.with(|last| *last.borrow_mut() = Some(Last(send)));
+        WALEntry::commit_marker(9).encode();
+    });
+    assert!(thread.join().is_ok());
+    let encoded = encoded.recv().unwrap();
+    let flags = WalFlags::from_byte(encoded[5]);
+    let read = WALEntry::decode(0, 0, flags, &encoded[32..]).unwrap();
+    assert!(read.is_abort_marker() && read.txn_id == 10);
+}
+
+/// Recorded from the encoder that made a buffer for each record. Encoded
+/// one after another on one thread: the compressor's table carries over
+#[test]
+fn a_record_keeps_the_bytes_it_was_written_with() {
+    let periodic = |len: usize| (0..len).map(|i| (i % 7) as u8).collect::<Vec<u8>>();
+    let noise = |len: usize| {
+        let mut x = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        };
+        (0..len).map(|_| next()).collect::<Vec<u8>>()
+    };
+    let row =
+        |data: Vec<u8>| WALEntry::new(9, "orders".to_string(), -4, WALOperationType::Update, data);
+    // The record, its flags, its length and the CRC of its data portion
+    let records = [
+        (row(Vec::new()), 16, 73, 0x48b9_a357),
+        (row(periodic(10)), 16, 83, 0xecb8_ac13),
+        (row(periodic(63)), 16, 136, 0x5c89_438d),
+        (row(periodic(64)), 17, 95, 0xb280_20fe),
+        (row(noise(64)), 16, 137, 0x3233_830e),
+        (row(periodic(300)), 17, 96, 0xabcc_6863),
+        (row(noise(300)), 16, 373, 0xc262_051c),
+        (WALEntry::commit_marker(9), 18, 67, 0xe196_017d),
+        (WALEntry::abort_marker(10), 20, 67, 0x2f28_e18b),
+        (row(periodic(70_000)), 17, 369, 0xb05a_a1c3),
+        (row(noise(70_000)), 16, 70_073, 0xf877_3ef5),
+        (row(periodic(300)), 17, 96, 0xabcc_6863),
+        (row(noise(10)), 16, 83, 0x1f8a_9cc4),
+    ];
+    for (n, (mut entry, flags, len, crc)) in records.into_iter().enumerate() {
+        entry.timestamp = 1_700_000_000_123_456_789;
+        let encoded = entry.encode();
+        let mut header = [0; 32];
+        header[..8].copy_from_slice(&[0x57, 0x41, 0x4C, 0x45, 2, flags, 32, 0]);
+        header[24..28].copy_from_slice(&(len as u32 - 36).to_le_bytes());
+        let (data, stored) = encoded[32..].split_at(encoded.len() - 36);
+        assert_eq!(
+            (encoded.len(), crc32fast::hash(data), &encoded[..32]),
+            (len, crc, &header[..]),
+            "record {n}"
+        );
+        assert_eq!(stored, u32::to_le_bytes(crc), "record {n}");
+    }
+}
+
 #[test]
 fn a_record_compressed_by_lz4_flex_reads_back() {
     // 300 bytes of `i % 7` as lz4_flex 0.13 `compress_prepend_size` wrote them

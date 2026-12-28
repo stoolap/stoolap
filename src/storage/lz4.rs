@@ -16,10 +16,37 @@
 //! rows and V4 volume metadata store them: the length as a little-endian
 //! u32, then the block
 
-use lz4rip::block::{Compressor, DecompressError};
+pub(crate) use lz4rip::block::Compressor;
+use lz4rip::block::DecompressError;
 
 /// A payload above this size gives the scratch buffer back once encoded
 const KEPT_SCRATCH_BYTES: usize = 64 * 1024;
+
+/// Lets a scratch buffer go after an outsized payload
+pub(crate) fn trim_scratch(buffer: &mut Vec<u8>) {
+    if buffer.capacity() > KEPT_SCRATCH_BYTES {
+        *buffer = Vec::new();
+    }
+}
+
+/// Appends `data` compressed to `out`, its length first; false if LZ4
+/// refuses it, with nothing of use appended
+pub(crate) fn append_compressed(
+    compressor: &mut Compressor,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    let block = out.len();
+    out.resize(block + lz4rip::get_maximum_output_size(data.len()), 0);
+    match compressor.compress_into(data, &mut out[block..]) {
+        Ok(len) => {
+            out.truncate(block + len);
+            true
+        }
+        Err(_) => false,
+    }
+}
 
 /// What a writer of many small payloads keeps: the LZ4 compressor, whose
 /// table is not cleared between payloads of up to 1 KiB, and the output
@@ -39,22 +66,13 @@ impl PrefixedCompressor {
 
     /// `data` compressed, its length first; None if LZ4 refuses it
     pub(crate) fn compress(&mut self, data: &[u8]) -> Option<&[u8]> {
-        let bound = lz4rip::get_maximum_output_size(data.len());
         self.packed.clear();
-        self.packed.resize(4 + bound, 0);
-        self.packed[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        let len = self
-            .compressor
-            .compress_into(data, &mut self.packed[4..])
-            .ok()?;
-        Some(&self.packed[..4 + len])
+        append_compressed(&mut self.compressor, data, &mut self.packed).then_some(&self.packed)
     }
 
     /// Lets the buffer go after an outsized payload
     pub(crate) fn trim(&mut self) {
-        if self.packed.capacity() > KEPT_SCRATCH_BYTES {
-            self.packed = Vec::new();
-        }
+        trim_scratch(&mut self.packed);
     }
 }
 

@@ -20,15 +20,17 @@ use std::io::Write;
 use std::sync::atomic::Ordering;
 
 use super::files::shorten_wal_file;
+use super::record::{RecordData, RecordHead};
 use super::{Cut, Need, Retired, WALEntry, WALManager, WALOperationType};
 use crate::common::time_compat::{SystemTime, UNIX_EPOCH};
 use crate::core::{Error, Result};
+use crate::storage::mvcc::version_store::RowVersion;
 use crate::storage::SyncMode;
 
 impl WALManager {
     /// Append a WAL entry
     pub fn append_entry(&self, entry: WALEntry) -> Result<u64> {
-        self.append(entry, true)
+        self.append(&entry.head(), RecordData::Bytes(&entry.data), true)
     }
 
     /// Writes `entries` as one unit with one sync: a schema change's record
@@ -122,7 +124,21 @@ impl WALManager {
         Ok(lsns)
     }
 
-    fn append(&self, mut entry: WALEntry, durable: bool) -> Result<u64> {
+    /// Appends the record of a row that transaction `txn_id` wrote,
+    /// serialized from `version` in the thread's buffers
+    pub(crate) fn append_row(
+        &self,
+        txn_id: i64,
+        table_name: &str,
+        row_id: i64,
+        operation: WALOperationType,
+        version: &RowVersion,
+    ) -> Result<u64> {
+        let head = RecordHead::row(txn_id, table_name, row_id, operation);
+        self.append(&head, RecordData::Row(version), true)
+    }
+
+    fn append(&self, record: &RecordHead<'_>, data: RecordData<'_>, durable: bool) -> Result<u64> {
         if !self.running.load(Ordering::Acquire) {
             return Err(Error::WalNotRunning);
         }
@@ -134,8 +150,9 @@ impl WALManager {
         // A schema change commits under the one DDL id, whose record or marker
         // written alone could commit a change that failed, or under its own
         // transaction's id, which only that transaction's marker commits
-        if entry.txn_id == crate::storage::mvcc::persistence::DDL_TXN_ID
-            || (entry.operation.is_ddl() && entry.txn_id <= 0)
+        let operation = record.operation;
+        if record.txn_id == crate::storage::mvcc::persistence::DDL_TXN_ID
+            || (operation.is_ddl() && record.txn_id <= 0)
         {
             return Err(Error::internal(
                 "a schema change is written with its marker as one unit",
@@ -149,47 +166,47 @@ impl WALManager {
         // durable modes: mid-txn DML needs no independent flush or fsync,
         // the commit-marker flush carries all buffered entries, and
         // recovery discards uncommitted transactions either way.
-        let mut encoded = entry.encode();
-        let do_flush = {
-            let mut buffer = self.buffer.lock();
-            entry.previous_lsn = self.previous_lsn.load(Ordering::Acquire);
-            let current = self.current_lsn.load(Ordering::Acquire);
-            if current == u64::MAX {
-                return Err(Error::internal(
-                    "WAL LSN overflow: maximum sequence number reached. Database requires maintenance.",
-                ));
-            }
-            entry.lsn = self.current_lsn.fetch_add(1, Ordering::SeqCst) + 1;
-            self.previous_lsn.store(entry.lsn, Ordering::Release);
-            WALEntry::stamp_lsns(&mut encoded, entry.lsn, entry.previous_lsn);
-            buffer.extend_from_slice(&encoded);
-            self.buffered_lsn.store(entry.lsn, Ordering::Release);
+        // The thread's encoding buffers are free again before any flush.
+        let (lsn, needs_flush) = record.encode(data, |encoded| self.buffer_record(encoded))?;
+        let force_flush = durable
+            && self.sync_mode != SyncMode::None
+            && (operation.is_transaction_end() || operation.is_ddl());
 
-            let needs_flush = buffer.len() >= self.flush_trigger as usize;
-            let force_flush = durable
-                && self.sync_mode != SyncMode::None
-                && (entry.operation.is_transaction_end() || entry.operation.is_ddl());
-            needs_flush || force_flush
-        };
-
-        if do_flush {
+        if needs_flush || force_flush {
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::storage::failpoints::persistence::record_buffered();
             // A commit needs its marker synced in Full mode, written in
             // Normal mode
-            let need = if durable
-                && self.sync_mode == SyncMode::Full
-                && entry.operation.is_transaction_end()
-            {
-                Need::Synced
-            } else {
-                Need::Written
-            };
-            let sync = durable && self.should_sync(entry.operation);
-            self.flush_and_maybe_sync(entry.lsn, need, sync)?;
+            let need =
+                if durable && self.sync_mode == SyncMode::Full && operation.is_transaction_end() {
+                    Need::Synced
+                } else {
+                    Need::Written
+                };
+            let sync = durable && self.should_sync(operation);
+            self.flush_and_maybe_sync(lsn, need, sync)?;
         }
 
-        Ok(entry.lsn)
+        Ok(lsn)
+    }
+
+    /// Takes an encoded record's LSNs, stamps them into its header and
+    /// copies it into the buffer, all under the buffer lock. Returns its LSN
+    /// and whether the buffer is due to be written
+    fn buffer_record(&self, encoded: &mut [u8]) -> Result<(u64, bool)> {
+        let mut buffer = self.buffer.lock();
+        let previous_lsn = self.previous_lsn.load(Ordering::Acquire);
+        if self.current_lsn.load(Ordering::Acquire) == u64::MAX {
+            return Err(Error::internal(
+                "WAL LSN overflow: maximum sequence number reached. Database requires maintenance.",
+            ));
+        }
+        let lsn = self.current_lsn.fetch_add(1, Ordering::SeqCst) + 1;
+        self.previous_lsn.store(lsn, Ordering::Release);
+        WALEntry::stamp_lsns(encoded, lsn, previous_lsn);
+        buffer.extend_from_slice(encoded);
+        self.buffered_lsn.store(lsn, Ordering::Release);
+        Ok((lsn, buffer.len() >= self.flush_trigger as usize))
     }
 
     /// Drains the buffer and, when `sync`, fsyncs, all under the `wal_file`
