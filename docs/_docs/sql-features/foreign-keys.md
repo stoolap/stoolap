@@ -284,6 +284,8 @@ TRUNCATE TABLE parents;
 TRUNCATE TABLE children;
 ```
 
+It is refused as a delete of every parent row would be while another transaction is open that inserted or updated a child row, or deleted a parent or changed its key, whichever parent it names. It fails with a write conflict, removes nothing, and can be retried once that transaction has ended. A child inserted while the TRUNCATE runs fails with a write conflict too, and one inserted after it fails because its parent is gone, also in a transaction that began before the TRUNCATE. A table no foreign key references is truncated without these checks.
+
 ### RENAME TO
 
 Renaming a parent table renames it in every foreign key that references it, so the children keep their checks and actions under the new name, also after the database is opened again:

@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 
 use crate::common::{new_i64_map, I64Map};
-use crate::core::{Error, Result, Value};
+use crate::core::{Error, Result, Schema, Value};
 
 /// The transactions holding one key
 #[derive(Default)]
@@ -32,6 +32,10 @@ struct Hold {
 }
 
 struct Holds {
+    /// The transaction that takes every row away and so holds every key
+    /// alone while it is open, 0 for none. Its end leaves its id here: the
+    /// next hold finds it ended
+    every: i64,
     /// Each referenced column, by its position in the table, which a rename
     /// keeps, with the holds on its keys; a dropped column's is `usize::MAX`
     columns: SmallVec<[(usize, KeyMap<Value, Hold>); 1]>,
@@ -45,6 +49,7 @@ pub struct KeyHolds(Mutex<Holds>);
 impl Default for KeyHolds {
     fn default() -> Self {
         Self(Mutex::new(Holds {
+            every: 0,
             columns: SmallVec::new(),
             by_txn: new_i64_map(),
         }))
@@ -67,6 +72,12 @@ impl KeyHolds {
     ) -> Result<bool> {
         let mut holds = self.0.lock();
         let holds = &mut *holds;
+        if holds.every != 0 && holds.every != txn_id {
+            if open(holds.every) {
+                return Err(Self::conflict(table, column, value, holds.every));
+            }
+            holds.every = 0;
+        }
         let slot = match holds.columns.iter().position(|(p, _)| *p == at) {
             Some(slot) => slot,
             None => {
@@ -99,6 +110,35 @@ impl KeyHolds {
         let keys = holds.by_txn.entry(txn_id).or_default();
         keys.push((slot, value.clone()));
         Ok(keys.len() == 1)
+    }
+
+    /// Holds every key of the table alone for `txn_id`, those no row has yet
+    /// among them, until it ends. A key another transaction holds refuses it
+    /// while `open` says that transaction has not ended. The caller holds the
+    /// DDL guard, so no two transactions ask at once
+    pub fn hold_every(
+        &self,
+        table: &str,
+        schema: &Schema,
+        txn_id: i64,
+        open: impl Fn(i64) -> bool,
+    ) -> Result<()> {
+        let mut holds = self.0.lock();
+        for (holder, keys) in holds.by_txn.iter() {
+            if holder == txn_id || !open(holder) {
+                continue;
+            }
+            // A dropped column's keys reference nothing any more
+            let held = keys.iter().find_map(|(slot, value)| {
+                let column = schema.columns.get(holds.columns[*slot].0)?;
+                Some((column, value))
+            });
+            if let Some((column, value)) = held {
+                return Err(Self::conflict(table, &column.name, value, holder));
+            }
+        }
+        holds.every = txn_id;
+        Ok(())
     }
 
     /// The column at position `at` is dropped: its holds name no column, and

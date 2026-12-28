@@ -356,6 +356,7 @@ pub fn take_scan_accesses() -> Vec<String> {
 thread_local! {
     static FK_CHILD_PROBE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static FK_PARENT_HOLD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static TRUNCATE_CHECKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static ADD_COLUMN_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static JOIN_INDEX_CHOSEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static JOIN_NEXT_CHUNK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -1023,6 +1024,16 @@ pub(crate) fn fk_parent_hold_next() {
     run_hook(&FK_PARENT_HOLD_HOOK);
 }
 
+/// Run once on this thread when its next TRUNCATE found no row that
+/// references the table and has not begun to take the rows away
+pub fn after_truncate_checked(hook: impl FnOnce() + 'static) {
+    TRUNCATE_CHECKED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn truncate_checked() {
+    run_hook(&TRUNCATE_CHECKED_HOOK);
+}
+
 /// Run once on this thread when its next ADD COLUMN has published the
 /// schema and has not yet recorded the change or laid out the rows
 pub fn after_add_column_published(hook: impl FnOnce() + 'static) {
@@ -1428,6 +1439,7 @@ pub(crate) fn reset_executor() {
     SELECT_TABLE_OPENED_HOOK.with(|slot| *slot.borrow_mut() = None);
     FK_CHILD_PROBE_HOOK.with(|slot| *slot.borrow_mut() = None);
     FK_PARENT_HOLD_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TRUNCATE_CHECKED_HOOK.with(|slot| *slot.borrow_mut() = None);
     ADD_COLUMN_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     JOIN_INDEX_CHOSEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     JOIN_NEXT_CHUNK_HOOK.with(|slot| *slot.borrow_mut() = None);

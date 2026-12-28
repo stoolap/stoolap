@@ -594,12 +594,22 @@ impl Executor {
         let commits = hold_commits_for_statement(&store, table_name, "TRUNCATE TABLE")?;
 
         // FK enforcement: block truncate if child tables reference this table,
-        // by the newest commits: the one waited for may have written the rows
+        // by the newest commits: the one waited for may have written the rows.
+        // Every key is held before the read, as a DELETE holds its rows' keys:
+        // a child check then fails, or its transaction refuses the truncate,
+        // or has committed and the read finds its row. Held after the wait,
+        // since the commit waited for may hold keys too
+        if !super::foreign_key::find_referencing_fks(&self.engine, table_name).is_empty() {
+            self.engine
+                .hold_every_key(table.txn_id(), table_name, &store)?;
+        }
         super::foreign_key::check_no_referencing_rows(
             &self.engine,
             table_name,
             Some(table.txn_id()),
         )?;
+        #[cfg(feature = "test-failpoints")]
+        crate::executor::failpoints::truncate_checked();
 
         // Truncate all rows (fast path: drops storage directly)
         // WAL is recorded AFTER success to prevent phantom records on failure.
