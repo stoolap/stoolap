@@ -489,6 +489,7 @@ impl EngineOperations {
         crate::storage::failpoints::mvcc::table_unlisted();
         // Close and remove version store
         let (dropped, mgr) = unlist_table(
+            &self.ddl,
             self.version_stores(),
             &self.segment_managers,
             &table_name_lower,
@@ -884,6 +885,7 @@ impl EngineOperations {
         let (old_lower, new_lower) = (old.to_lowercase(), new.to_lowercase());
         let mut lists = self.txn_version_stores().write();
         let mut stores = self.version_stores().write();
+        self.ddl.name_leaves();
         {
             let mut mgrs = self.segment_managers.write();
             if let Some(mgr) = mgrs.remove(&old_lower) {
@@ -995,6 +997,9 @@ impl TransactionEngineOperations for EngineOperations {
         // Use Cow to avoid allocation when table_name is already lowercase (common case)
         let table_name_lower = to_lowercase_cow(table_name);
 
+        // Read before the name is looked up, asked again once the store is
+        // to be listed
+        let names_left = self.ddl.names_left();
         // The store and the manager of one table: a rename moves both as one
         // step, so they are read with the stores held
         let (version_store, mgr) = {
@@ -1048,18 +1053,21 @@ impl TransactionEngineOperations for EngineOperations {
             } else if reads_only() {
                 (None, None)
             } else {
+                #[cfg(feature = "test-failpoints")]
+                crate::storage::failpoints::mvcc::txn_store_listing();
                 // Upgrade to write lock and re-check (another thread may have inserted)
                 let mut cache = self.txn_version_stores().write();
                 // The name may be another table's by now, and a rename moves
-                // only the stores listed here
-                let named = self.version_stores().read();
-                if !(named.get(&*table_name_lower)).is_some_and(|s| Arc::ptr_eq(s, &version_store))
+                // only the stores listed here; it holds the lists throughout,
+                // so the count tells one that ran since the name was read
+                if self.ddl.names_left() != names_left
+                    && !(self.version_stores().read().get(&*table_name_lower))
+                        .is_some_and(|s| Arc::ptr_eq(s, &version_store))
                 {
                     return Err(Error::SchemaChanged {
                         table: table_name_lower.into_owned(),
                     });
                 }
-                drop(named);
                 let txn_tables = cache.entry(txn_id).or_default();
                 if let Some(cached) = store_named(txn_tables, &table_name_lower, &version_store) {
                     (Some(cached), None)

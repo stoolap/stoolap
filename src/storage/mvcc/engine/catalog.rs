@@ -100,6 +100,7 @@ pub(super) fn hold_commits_for_name<'a>(
 /// gone finds no sealed rows whose deletes it would log after the drop
 #[allow(clippy::type_complexity)]
 pub(super) fn unlist_table(
+    ddl: &DdlShared,
     stores: &RwLock<KeyMap<String, Arc<VersionStore>>>,
     managers: &RwLock<KeyMap<String, Arc<crate::storage::volume::manifest::SegmentManager>>>,
     name: &str,
@@ -108,6 +109,7 @@ pub(super) fn unlist_table(
     Option<Arc<crate::storage::volume::manifest::SegmentManager>>,
 ) {
     let mut stores = stores.write();
+    ddl.name_leaves();
     let mgr = managers.write().remove(name);
     (stores.remove(name), mgr)
 }
@@ -393,9 +395,38 @@ pub(super) struct DdlShared {
     /// Whether a table was ever system-versioned since the open; a
     /// statement's star asks its tables' schemas only then
     pub(super) versioned: AtomicBool,
+    /// How many times a table left its name, by a rename, a drop or a
+    /// restore: a name found before and after an unchanged count names one
+    /// table
+    names_left: AtomicU64,
 }
 
 impl DdlShared {
+    pub(super) fn new(serial: Arc<parking_lot::ReentrantMutex<()>>) -> Self {
+        Self {
+            serial,
+            schema_epoch: AtomicU64::new(0),
+            name_epochs: parking_lot::RwLock::new(KeyMap::default()),
+            name_floor: AtomicU64::new(0),
+            reserved_names: AtomicBool::new(false),
+            versioned: AtomicBool::new(false),
+            names_left: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts a table that leaves its name; called with the version stores
+    /// locked to write, before the table leaves them, so whoever finds it
+    /// gone reads the new count
+    pub(super) fn name_leaves(&self) {
+        self.names_left.fetch_add(1, Ordering::Release);
+    }
+
+    /// The count of tables that left their names
+    #[inline]
+    pub(super) fn names_left(&self) -> u64 {
+        self.names_left.load(Ordering::Acquire)
+    }
+
     /// The DDL guard, waited for while another thread holds it
     pub(super) fn guard(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
         #[cfg(feature = "test-failpoints")]
@@ -807,7 +838,12 @@ impl MVCCEngine {
         };
 
         // Close and remove version store
-        let (store, mgr) = unlist_table(&self.version_stores, &self.segment_managers, &table_name);
+        let (store, mgr) = unlist_table(
+            &self.ddl,
+            &self.version_stores,
+            &self.segment_managers,
+            &table_name,
+        );
         if let Some(store) = store {
             store.close();
         }

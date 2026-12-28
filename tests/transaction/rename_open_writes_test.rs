@@ -402,6 +402,59 @@ mod while_a_commit_runs {
         }
     }
 
+    /// The name goes once the open found the table by it and before the
+    /// transaction lists its store: the open is refused and lists nothing,
+    /// so the next one writes to the table that has the name then. Another
+    /// table's name going refuses nothing
+    #[test]
+    fn an_open_whose_name_goes_before_its_store_is_listed_is_refused() {
+        const OTHERS: &[Elsewhere] = &[
+            (&["ALTER TABLE b RENAME TO c"], Some(&[(10, 99)]), None),
+            (&["DROP TABLE b"], Some(&[(10, 99)]), None),
+        ];
+        for (statements, a, old) in ELSEWHERE.iter().chain(OTHERS) {
+            let what = format!("{statements:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(&dsn(&dir)).unwrap();
+            run(
+                &db,
+                &[
+                    "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+                    "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+                    "INSERT INTO b VALUES (5, 5)",
+                ],
+            );
+            let mut txn = db.engine().begin_transaction().unwrap();
+            let other = db.clone();
+            stoolap::test_failpoints::before_txn_store_listed(move || run(&other, statements));
+            let opened = txn.get_table("a");
+            let stays = statements.iter().all(|sql| !sql.contains("TABLE a"));
+            if stays {
+                let mut table = opened.unwrap_or_else(|e| panic!("{what}: {e}"));
+                table.insert(row(10, 99)).unwrap();
+            } else {
+                let refused = opened.err().unwrap_or_else(|| panic!("{what}: opened"));
+                assert!(
+                    matches!(refused, stoolap::Error::SchemaChanged { .. }),
+                    "{what}: {refused}"
+                );
+                if a.is_some() {
+                    txn.get_table("a").unwrap().insert(row(11, 11)).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+            drop(txn);
+            // The rows `a` had by its new table, and the one written to it
+            let with_new = a.map(|rows| [rows, if stays { &[] } else { &[(11, 11)] }].concat());
+            let old: Holds = old.map(|_| &[] as &[_]);
+            check_both(&db, with_new.as_deref(), old, &format!("{what}, live"));
+            db.close().unwrap();
+            drop(db);
+            let db = Database::open(&dsn(&dir)).unwrap();
+            check_both(&db, with_new.as_deref(), old, &format!("{what}, reopened"));
+        }
+    }
+
     /// A write to the sealed row (3,3) of `a`, and the rows it leaves
     const SEALED_WRITES: &[(&str, &[(i64, i64)])] = &[
         ("INSERT INTO a VALUES (10, 99)", &[(3, 3), (10, 99)]),

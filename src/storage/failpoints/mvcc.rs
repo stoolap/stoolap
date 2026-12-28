@@ -1115,7 +1115,18 @@ pub(crate) fn raw_publication_made() {
 }
 
 thread_local! {
+    static TXN_STORE_LISTING_HOOK: HookSlot = RefCell::new(None);
     static TXN_STORE_PUBLISHED_HOOK:RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next table open has found the table by
+/// its name and is about to list a new transaction-local store over it
+pub fn before_txn_store_listed(hook: impl FnOnce() + 'static) {
+    TXN_STORE_LISTING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn txn_store_listing() {
+    run_hook(&TXN_STORE_LISTING_HOOK);
 }
 
 /// Run once on this thread when its next table open has published a new
@@ -1606,6 +1617,7 @@ pub(super) fn reset() {
     INDEX_BUILD_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_WAITING_FOR_INDEX_HOOK.with(|slot| *slot.borrow_mut() = None);
     WAITING_FOR_COMMITS_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TXN_STORE_LISTING_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_ROUND_HOOK.with(|slot| *slot.borrow_mut() = None);
     TXN_GATE_WAIT_HOOK.with(|slot| *slot.borrow_mut() = None);
     TXN_GATE_HELD_OFF_HOOK.with(|slot| *slot.borrow_mut() = None);
