@@ -273,8 +273,6 @@ fn the_versioned_table_refuses_what_its_history_cannot_follow() {
             "ALTER TABLE t RENAME TO u",
             "ALTER TABLE t RENAME COLUMN n TO m",
             "ALTER TABLE t RENAME COLUMN valid_from TO m",
-            "ALTER TABLE t ADD COLUMN m INTEGER",
-            "ALTER TABLE t ADD COLUMN valid_to TIMESTAMP",
         ] {
             refused(
                 db,

@@ -1214,7 +1214,13 @@ impl Executor {
     fn refuse_versioned_alter(&self, stmt: &AlterTableStatement) -> Result<()> {
         let table = &stmt.table_name.value;
         let what = match stmt.operation {
-            AlterTableOperation::AddColumn => "ADD COLUMN",
+            AlterTableOperation::AddColumn => {
+                self.engine.refuse_history_change(table, "ADD COLUMN")?;
+                return match &stmt.column_def {
+                    Some(column) => self.engine.check_history_takes(table, &column.name.value),
+                    None => Ok(()),
+                };
+            }
             AlterTableOperation::DropColumn => "DROP COLUMN",
             AlterTableOperation::RenameColumn => "RENAME COLUMN",
             AlterTableOperation::RenameTable => "RENAME TABLE",
@@ -1238,14 +1244,26 @@ impl Executor {
 
         // One ALTER at a time, from its schema change to its WAL record, so
         // the log replays the changes in the order they were made
-        #[cfg(feature = "test-failpoints")]
-        crate::executor::failpoints::alter_ddl_guard_next();
-        let _turn = match stmt.operation {
+        // No versioned commit writes to a history this changes: the turn, taken
+        // before the guard, and again when the table took a history in between
+        let takes_turn = || match stmt.operation {
             AlterTableOperation::AddSystemVersioning
-            | AlterTableOperation::DropSystemVersioning => Some(self.engine.versioning_turn()?),
-            _ => None,
+            | AlterTableOperation::DropSystemVersioning => true,
+            AlterTableOperation::AddColumn => self.engine.is_versioned_table(table_name),
+            _ => false,
         };
-        let _ddl = self.engine.ddl_statement_guard()?;
+        let (_turn, _ddl) = loop {
+            let turn = match takes_turn() {
+                true => Some(self.engine.versioning_turn()?),
+                false => None,
+            };
+            #[cfg(feature = "test-failpoints")]
+            crate::executor::failpoints::alter_ddl_guard_next();
+            let ddl = self.engine.ddl_statement_guard()?;
+            if turn.is_some() || !takes_turn() {
+                break (turn, ddl);
+            }
+        };
         self.refuse_versioned_alter(stmt)?;
 
         // Get the table for modifications
@@ -1297,17 +1315,15 @@ impl Executor {
                         _ => None,
                     });
 
-                    let mut change = self.engine.begin_column_change(table_name)?;
-                    let previous_schema = self.engine.get_table_schema(table_name)?;
-                    // The schema takes the column now; the rows follow once
-                    // the change is recorded
+                    let mut added =
+                        crate::core::Schema::clone(&*self.engine.get_table_schema(table_name)?);
                     let vector_dimensions = if data_type == DataType::Vector {
                         crate::executor::utils::parse_vector_dimension(&col_def.data_type)
                     } else {
                         0
                     };
                     let mut column = crate::core::SchemaColumn::with_default_value(
-                        previous_schema.columns.len(),
+                        added.columns.len(),
                         col_def.name.value.as_str(),
                         data_type,
                         nullable,
@@ -1318,14 +1334,14 @@ impl Executor {
                         check_expr.map(|expr| expr.to_string()),
                     );
                     column.vector_dimensions = vector_dimensions;
-                    // Refused before anything changes when a volume would not map
-                    let mut added = crate::core::Schema::clone(&previous_schema);
                     added.add_column(column.clone())?;
                     // The CHECK reads the row with the column in it
                     let names: Vec<String> = added.columns.iter().map(|c| c.name.clone()).collect();
                     let check = match (check_expr, &column.check_expr) {
                         (Some(expr), Some(text)) => {
-                            constraint_expression("CHECK", &column.name, expr, Some(&names))?;
+                            let visible = added.visible_columns();
+                            let named: Vec<_> = visible.map(|(_, c)| c.name.clone()).collect();
+                            constraint_expression("CHECK", &column.name, expr, Some(&named))?;
                             let declared_type = |name: &str| {
                                 let column = added.columns.iter().find(|c| eq_names(&c.name, name));
                                 column.map(|c| c.data_type)
@@ -1340,46 +1356,24 @@ impl Executor {
                         }
                         _ => None,
                     };
-                    self.engine.check_column_change(
-                        table_name,
-                        &added,
-                        crate::storage::mvcc::engine::ColumnEvent::Added(&column.name),
-                    )?;
-                    self.engine.add_column_schema(table_name, column.clone())?;
-                    change.mark_changed();
-
-                    // Refresh engine's schema cache from version store
-                    // The table modified the version_store schema, but engine has a separate cache
-                    self.engine.refresh_schema_cache(table_name)?;
-                    #[cfg(feature = "test-failpoints")]
-                    crate::executor::failpoints::add_column_published();
-                    // The checks below read the rows already there with the
-                    // column begun here, not as a volume's column of the name
-                    if let Err(error) = self.engine.note_column_added(table_name, &column.name) {
-                        self.engine
-                            .reopen_after_refused_add(table_name, previous_schema)?;
-                        change.finish();
-                        return Err(error);
-                    }
-
-                    // A NOT NULL column with no default has no value for a row already there
-                    if !nullable && column.default_value.is_none() {
-                        let refused = match self.engine.added_column_finds_rows(table_name) {
-                            Ok(true) => Err(Error::not_null_constraint(&column.name)),
-                            Ok(false) => Ok(()),
-                            Err(error) => Err(error),
-                        };
-                        if let Err(error) = refused {
-                            self.engine
-                                .reopen_after_refused_add(table_name, previous_schema)?;
-                            change.finish();
-                            return Err(error);
+                    // The schema takes the column now, and the history table's
+                    // with it; the rows follow once the change is recorded
+                    let addition = self
+                        .engine
+                        .begin_column_addition(table_name, column.clone())?;
+                    let judge_rows = || {
+                        // A NOT NULL column with no default has no value for a row already there
+                        if !nullable
+                            && column.default_value.is_none()
+                            && self.engine.added_column_finds_rows(table_name)?
+                        {
+                            return Err(Error::not_null_constraint(&column.name));
                         }
-                    }
-
-                    // Each row already there passes the CHECK, the column
-                    // holding what the row takes for it
-                    if let Some(check) = &check {
+                        // Each row already there passes the CHECK, the column
+                        // holding what the row takes for it
+                        let Some(check) = &check else {
+                            return Ok(());
+                        };
                         let filler = crate::storage::mvcc::table::absent_cell(&column);
                         let vm = std::cell::RefCell::new(ExprVM::new());
                         let judge = |row: &crate::core::Row| {
@@ -1391,29 +1385,13 @@ impl Executor {
                             let row = crate::core::Row::from_values(values);
                             super::dml::run_check(&mut vm.borrow_mut(), check, &row)
                         };
-                        if let Err(error) = self.engine.judge_added_column_rows(table_name, &judge)
-                        {
-                            self.engine
-                                .reopen_after_refused_add(table_name, previous_schema)?;
-                            change.finish();
-                            return Err(error);
-                        }
-                    }
-
-                    // Record ALTER TABLE ADD COLUMN to WAL for persistence
-                    if let Err(error) = self.engine.record_alter_table_add_column(
-                        table_name,
-                        &column,
-                        vector_dimensions,
-                    ) {
-                        self.engine
-                            .reopen_after_refused_add(table_name, previous_schema)?;
-                        change.finish();
+                        self.engine.judge_added_column_rows(table_name, &judge)
+                    };
+                    if let Err(error) = judge_rows().and_then(|()| addition.record(tx.id())) {
+                        addition.refuse(&error)?;
                         return Err(error);
                     }
-                    // The rows follow the recorded change
-                    self.engine.lay_out_rows(table_name)?;
-                    change.finish();
+                    addition.publish()?;
                 } else {
                     return Err(Error::InvalidArgument(
                         "ADD COLUMN requires column definition".to_string(),

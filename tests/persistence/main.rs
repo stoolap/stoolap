@@ -68,6 +68,8 @@ mod transaction_table_replay_test;
 mod v037_reading_test;
 mod vacuum_test;
 #[cfg(feature = "test-failpoints")]
+mod versioning_add_column_test;
+#[cfg(feature = "test-failpoints")]
 mod versioning_ddl_test;
 #[cfg(feature = "test-failpoints")]
 mod versioning_replay_test;

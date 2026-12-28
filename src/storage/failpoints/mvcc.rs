@@ -1011,8 +1011,8 @@ thread_local! {
     static VERSIONED_STAGED_HOOK: RefCell<Option<VersionedStageHook>> = RefCell::new(None);
 }
 
-/// This thread's next statement that begins a table's history fails with
-/// its records in the log and their marker not
+/// This thread's next statement that begins a table's history or adds a
+/// column to it fails with its records in the log and their marker not
 pub fn cut_next_versioning_before_marker() {
     VERSIONING_CUT.with(|cut| cut.set(true));
 }
@@ -1035,7 +1035,8 @@ pub(crate) fn versioning_settled() {
 }
 
 /// Run once on this thread when its next statement that begins a table's
-/// history has logged it and has not yet published the tables
+/// history or adds a column to it has logged that and has not yet published
+/// the tables
 pub fn after_versioning_recorded(hook: impl FnOnce() + 'static) {
     VERSIONING_RECORDED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -1060,7 +1061,8 @@ pub(crate) fn versioning_published() {
     }
 }
 
-/// Runs before this thread's next versioned commit waits for its turn.
+/// Runs before this thread next waits for the versioned turn, for a commit
+/// or for a statement that changes a history.
 pub fn before_versioned_turn(hook: impl FnOnce() + 'static) {
     VERSIONED_TURN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }

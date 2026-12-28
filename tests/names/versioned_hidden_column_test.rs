@@ -35,8 +35,11 @@ const ROWS: [&str; 3] = [
 ];
 
 /// Tables `t`, `p` and `q` and the views over them; `versioned` keeps the
-/// history of `t` from its creation on and of `p` once it holds its rows
-fn tables(db: &Database, versioned: bool, sealed: bool) {
+/// history of `t` from its creation on and of `p` once it holds its rows.
+/// An `added` layout gives `p` its last column after that, so the hidden
+/// one is in the middle; a view made before it would ask to be made again
+fn tables(db: &Database, versioned: bool, layout: &str) {
+    let (added, sealed) = (layout.starts_with("added"), layout.ends_with("sealed"));
     let mut setup = vec![format!(
         "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT, n INTEGER){}",
         if versioned {
@@ -52,20 +55,48 @@ fn tables(db: &Database, versioned: bool, sealed: bool) {
                 .to_string(),
         );
     }
+    let (p, p_rows) = match added {
+        true => (
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO p VALUES (1, 10), (2, 21), (4, 40)",
+        ),
+        false => (
+            "CREATE TABLE p (id INTEGER PRIMARY KEY, n INTEGER, kind TEXT)",
+            ROWS[1],
+        ),
+    };
     setup.extend(
         [
-            "CREATE TABLE p (id INTEGER PRIMARY KEY, n INTEGER, kind TEXT)",
+            p,
             "CREATE TABLE q (id INTEGER PRIMARY KEY, name TEXT, ok BOOLEAN)",
-            "CREATE VIEW before_add AS SELECT * FROM p",
+            ROWS[0],
+            p_rows,
+            ROWS[2],
         ]
         .map(String::from),
     );
-    setup.extend(ROWS.map(String::from));
+    let before_add = "CREATE VIEW before_add AS SELECT * FROM p".to_string();
+    if !added {
+        setup.push(before_add.clone());
+    }
     if sealed {
         setup.push("PRAGMA CHECKPOINT".to_string());
     }
     if versioned {
         setup.push("ALTER TABLE p ADD SYSTEM VERSIONING".to_string());
+    }
+    if added {
+        setup.extend(
+            [
+                "ALTER TABLE p ADD COLUMN kind TEXT",
+                "UPDATE p SET kind = CASE id WHEN 1 THEN 'x' WHEN 2 THEN 'y' ELSE 'z' END",
+            ]
+            .map(String::from),
+        );
+        setup.push(before_add);
+    }
+    if added && sealed {
+        setup.push("PRAGMA CHECKPOINT".to_string());
     }
     setup.push("CREATE VIEW after_add AS SELECT * FROM p JOIN q USING (id)".to_string());
     for sql in setup {
@@ -109,9 +140,9 @@ fn wrong_write(answers: &oracle::Answers, db: &Database, key: &str, sql: &str) -
 }
 
 /// `check` over the versioned and the plain tables: in memory, in files and
-/// with the rows sealed
+/// with the rows sealed, with the hidden column last and in the middle
 fn each_layout(name: &str, check: impl Fn(&Database, &Database, &str)) {
-    for layout in ["memory", "file", "sealed"] {
+    for layout in ["memory", "file", "sealed", "added", "added sealed"] {
         let dirs = [(); 2].map(|_| tempfile::tempdir().unwrap());
         let [versioned, plain] =
             [(true, "versioned"), (false, "plain")].map(|(versioned, kind)| {
@@ -120,7 +151,7 @@ fn each_layout(name: &str, check: impl Fn(&Database, &Database, &str)) {
                     _ => format!("file://{}", dirs[usize::from(versioned)].path().display()),
                 };
                 let db = Database::open(&dsn).unwrap();
-                tables(&db, versioned, layout == "sealed");
+                tables(&db, versioned, layout);
                 db
             });
         check(&versioned, &plain, layout);
@@ -354,6 +385,48 @@ fn a_prepared_star_shows_the_column_neither_before_nor_after_the_table_takes_it(
     db.execute("ALTER TABLE t DROP SYSTEM VERSIONING", ())
         .unwrap();
     shown("after", false);
+}
+
+/// The columns a view was made with are its own, whichever the table takes
+/// later: a star that now gives one more asks for the view again, with a
+/// history as without one
+#[test]
+fn a_view_made_before_a_column_was_added_answers_as_over_a_plain_table() {
+    for (kind, history) in [("plain", ""), ("versioned", " WITH SYSTEM VERSIONING")] {
+        let db = Database::open(&format!("memory://hidden_older_view_{kind}")).unwrap();
+        for sql in [
+            &format!("CREATE TABLE v (id INTEGER PRIMARY KEY, n INTEGER){history}"),
+            "INSERT INTO v VALUES (1, 10), (2, 20)",
+            "CREATE VIEW starred AS SELECT * FROM v",
+            "CREATE VIEW named AS SELECT n, id FROM v",
+            "ALTER TABLE v ADD COLUMN c INTEGER DEFAULT 5",
+        ] {
+            db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let named = answer(&db, "SELECT * FROM named NATURAL JOIN v ORDER BY id").unwrap();
+        assert_eq!(named.0, ["n", "id", "v.c"], "{kind}");
+        assert_eq!(
+            named.1,
+            [
+                "Some(Integer(10)) | Some(Integer(1)) | Some(Integer(5))",
+                "Some(Integer(20)) | Some(Integer(2)) | Some(Integer(5))",
+            ],
+            "{kind}"
+        );
+        let error = answer(&db, "SELECT * FROM starred").unwrap_err();
+        assert!(
+            error.contains("'starred' has 2 columns but its query now gives 3"),
+            "{kind}: {error}"
+        );
+        for sql in [
+            "DROP VIEW starred",
+            "CREATE VIEW starred AS SELECT * FROM v",
+        ] {
+            db.execute(sql, ()).unwrap();
+        }
+        let (names, rows) = answer(&db, "SELECT * FROM starred").unwrap();
+        assert_eq!((names.join(" ").as_str(), rows.len()), ("id n c", 2));
+    }
 }
 
 #[test]

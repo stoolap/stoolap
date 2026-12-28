@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::*;
-use crate::core::{history_base_name, history_table_name, VALID_FROM, VALID_TO};
+use crate::core::{history_base_name, history_table_name, SchemaColumn, VALID_FROM, VALID_TO};
 use crate::storage::mvcc::transaction::VersionedWrite;
 use crate::storage::volume::manifest::SegmentManager;
 
@@ -1613,25 +1613,31 @@ impl TransactionEngineOperations for EngineOperations {
             let mut source = write.source.write_store();
             let base = source.parent_store().schema();
             let target = history.schema();
-            if !matches!(base.columns.last(), Some(c)
-                if c.hidden && c.name_lower == VALID_FROM && c.data_type == DataType::Timestamp)
-                || write.column + 1 != base.columns.len()
-                || target.columns.len() != base.columns.len() + 1
-                || !matches!(target.columns.last(), Some(c)
-                    if !c.hidden && c.name_lower == VALID_TO && c.data_type == DataType::Timestamp)
-                || !base.columns.iter().zip(&target.columns).all(|(from, to)| {
+            // The history table is the table with `valid_to` right after
+            // `valid_from`; a column added since is at the end of both
+            let end = write.column + 1;
+            let matches = |from: &[SchemaColumn], to: &[SchemaColumn]| {
+                from.iter().zip(to).all(|(from, to)| {
                     !to.hidden
                         && from.name_lower == to.name_lower
                         && from.data_type == to.data_type
                         && from.vector_dimensions == to.vector_dimensions
                 })
+            };
+            if !matches!(base.columns.get(write.column), Some(c)
+                if c.hidden && c.name_lower == VALID_FROM && c.data_type == DataType::Timestamp)
+                || target.columns.len() != base.columns.len() + 1
+                || !matches!(target.columns.get(end), Some(c)
+                    if !c.hidden && c.name_lower == VALID_TO && c.data_type == DataType::Timestamp)
+                || !matches(&base.columns[..end], &target.columns)
+                || !matches(&base.columns[end..], &target.columns[end + 1..])
             {
                 return Err(Error::internal(format!(
                     "history table '{}' does not match the layout of '{}'",
                     target.table_name, base.table_name
                 )));
             }
-            let archived = source.stage_history(write.column, stamp)?;
+            let archived = source.stage_history(write.column, base.columns.len(), stamp)?;
             drop(source);
             if archived.is_empty() {
                 continue;
