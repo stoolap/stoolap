@@ -338,7 +338,7 @@ impl MVCCTable {
 
     /// Holds new commits off the table while an index is filled and added,
     /// once the commits publishing now are done; a write conflict when they
-    /// are not, or another build holds the table, within 2 s. Refused when
+    /// are not, or another hold has the table, within 2 s. Refused when
     /// this transaction published rows here before its commit: the fill
     /// would leave them out, and the index would miss them once it commits
     fn hold_commits_for_index(&self) -> Result<CommitsHold<'_>> {
@@ -350,7 +350,7 @@ impl MVCCTable {
                 self.name(),
                 None,
                 None,
-                "the table kept committing while an index waited for it",
+                "an index waited 2 s for a commit on the table or another change of it",
             )
         })?;
         if self.version_store.published_early_by(self.txn_id) {

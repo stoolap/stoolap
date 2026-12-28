@@ -14,9 +14,13 @@
 
 use super::*;
 use crate::core::history_base_name;
+use crate::storage::volume::manifest::SegmentManager;
 
 /// Type alias for a single table entry in the transaction version store
 type TxnTableEntry = (SmartString, Arc<TxnTableStore>);
+
+/// A transaction's store over a table and the table's segment manager
+type TouchedTable = (Arc<TxnTableStore>, Option<Arc<SegmentManager>>);
 
 /// Type alias for the transaction version store map
 /// Structured as txn_id -> [(table_name, store)] for efficient lookup per transaction
@@ -459,7 +463,7 @@ impl EngineOperations {
         let going = self.version_stores().read().get(&table_name_lower).cloned();
         let _hold = (going
             .as_deref()
-            .map(|store| hold_commits_for_name(store, name)))
+            .map(|store| hold_commits_for_name(store, name, "DROP TABLE")))
         .transpose()?;
         // A view taken before the rows go, or while they go, is overtaken
         let _destruction = self.registry.begin_destruction();
@@ -866,16 +870,29 @@ impl EngineOperations {
         Ok(())
     }
 
-    /// Gives the store named `old` the name `new`, in the engine and in every
-    /// open transaction's list as one step: what a transaction wrote before
-    /// the rename commits to the table under the name it has then
-    fn move_store(&self, old: &str, new: &str) {
+    /// Gives the table named `old` the name `new`: its store, its segment
+    /// manager and its name in every open transaction's list as one step, so
+    /// a name never finds the hot rows of one table and the sealed rows of
+    /// another, and what a transaction wrote before the rename commits to
+    /// the table under the name it has then. Without `by_id`, a manager the
+    /// open already loaded under `new` stays
+    fn move_table(&self, old: &str, new: &str, by_id: bool) {
+        let (old_lower, new_lower) = (old.to_lowercase(), new.to_lowercase());
         let mut lists = self.txn_version_stores().write();
         let mut stores = self.version_stores().write();
-        let Some(store) = stores.remove(&old.to_lowercase()) else {
+        {
+            let mut mgrs = self.segment_managers.write();
+            if let Some(mgr) = mgrs.remove(&old_lower) {
+                if by_id {
+                    mgrs.insert(new_lower.clone(), mgr);
+                } else {
+                    mgrs.entry(new_lower.clone()).or_insert(mgr);
+                }
+            }
+        }
+        let Some(store) = stores.remove(&old_lower) else {
             return;
         };
-        let new_lower = new.to_lowercase();
         {
             let mut schema = store.schema_mut();
             let schema = CompactArc::make_mut(&mut *schema);
@@ -891,6 +908,23 @@ impl EngineOperations {
             }
         }
         stores.insert(new_lower, store);
+    }
+
+    /// Each of a transaction's listed stores with its table's segment
+    /// manager; called with the list held, so no rename moves the manager
+    /// from the name the list gives
+    fn managers_of<'a>(
+        &self,
+        listed: impl IntoIterator<Item = &'a TxnTableEntry>,
+    ) -> SmallVec<[TouchedTable; 4]> {
+        let mut listed = listed.into_iter().peekable();
+        if listed.peek().is_none() {
+            return SmallVec::new();
+        }
+        let mgrs = self.segment_managers.read();
+        listed
+            .map(|(name, store)| (Arc::clone(store), mgrs.get(name.as_str()).cloned()))
+            .collect()
     }
 
     /// Logs the rename of `old` to `new`, commits still held off the table
@@ -957,13 +991,28 @@ impl TransactionEngineOperations for EngineOperations {
         // Use Cow to avoid allocation when table_name is already lowercase (common case)
         let table_name_lower = to_lowercase_cow(table_name);
 
-        // Get version store
-        let stores = self.version_stores().read();
-        let version_store = stores
-            .get(&*table_name_lower)
-            .cloned()
-            .ok_or_else(|| Error::TableNotFound(table_name_lower.to_string()))?;
-        drop(stores);
+        // The store and the manager of one table: a rename moves both as one
+        // step, so they are read with the stores held
+        let (version_store, mgr) = {
+            let stores = self.version_stores().read();
+            let version_store = stores
+                .get(&*table_name_lower)
+                .cloned()
+                .ok_or_else(|| Error::TableNotFound(table_name_lower.to_string()))?;
+            let mgr = if self.persistence.is_some() {
+                Some(get_or_create_segment_manager(
+                    &self.segment_managers,
+                    &self.persistence,
+                    &table_name_lower,
+                ))
+            } else {
+                self.segment_managers
+                    .read()
+                    .get(&*table_name_lower)
+                    .cloned()
+            };
+            (version_store, mgr)
+        };
         if !matches!(table_use, TableUse::Ddl | TableUse::Metadata) {
             self.ddl.check_reserved(&version_store)?;
         }
@@ -1059,25 +1108,12 @@ impl TransactionEngineOperations for EngineOperations {
         // seal. Elsewhere the wrapper is only needed once segments exist.
         // A snapshot transaction's handle counts tombstones and born volumes
         // by the cut it took as it began, the one its hot versions are read by.
-        let mgr = if self.persistence.is_some() {
-            get_or_create_segment_manager(
-                &self.segment_managers,
-                &self.persistence,
-                &table_name_lower,
-            )
-        } else {
-            let mgrs = self.segment_managers.read();
-            match mgrs.get(&*table_name_lower) {
-                Some(mgr) if mgr.has_segments() => Arc::clone(mgr),
-                _ => {
-                    drop(mgrs);
-                    let table = open(version_store)
-                        .with_txn_gate(gate.cloned())
-                        .with_view(view);
-                    admit(&table)?;
-                    return Ok(Box::new(table));
-                }
-            }
+        let Some(mgr) = mgr.filter(|mgr| self.persistence.is_some() || mgr.has_segments()) else {
+            let table = open(version_store)
+                .with_txn_gate(gate.cloned())
+                .with_view(view);
+            admit(&table)?;
+            return Ok(Box::new(table));
         };
         mgr.check_available()?;
         mgr.note_ddl_guard(&self.ddl.serial);
@@ -1224,7 +1260,7 @@ impl TransactionEngineOperations for EngineOperations {
         )?;
         let moving = self.version_stores().read().get(&old_name_lower).cloned();
         let _hold = (moving.as_deref())
-            .map(|store| hold_commits_for_name(store, old_name))
+            .map(|store| hold_commits_for_name(store, old_name, "RENAME TABLE"))
             .transpose()?;
 
         // A table with an id keeps its files where they are
@@ -1297,8 +1333,7 @@ impl TransactionEngineOperations for EngineOperations {
             }
         }
 
-        // Rename in version stores
-        self.move_store(old_name, new_name);
+        self.move_table(old_name, new_name, by_id);
         {
             let mut schemas = self.schemas().write();
             let stores = self.version_stores().read();
@@ -1306,12 +1341,9 @@ impl TransactionEngineOperations for EngineOperations {
         }
 
         if by_id {
-            {
-                let mut mgrs = self.segment_managers.write();
-                if let Some(mgr) = mgrs.remove(&old_name_lower) {
-                    mgr.rename(new_name_lower.as_str());
-                    mgrs.insert(new_name_lower.clone(), mgr);
-                }
+            let mgr = self.segment_managers.read().get(&new_name_lower).cloned();
+            if let Some(mgr) = mgr {
+                mgr.rename(new_name_lower.as_str());
             }
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::storage::failpoints::volume::rename_directory_moved();
@@ -1319,14 +1351,6 @@ impl TransactionEngineOperations for EngineOperations {
             return self.record_rename(old_name, new_name);
         }
 
-        // Move segment manager to new name and update its manifest table_name
-        // (persist() uses manifest.table_name for the on-disk directory)
-        {
-            let mut mgrs = self.segment_managers.write();
-            if let Some(mgr) = mgrs.remove(&old_name_lower) {
-                mgrs.entry(new_name_lower.clone()).or_insert(mgr);
-            }
-        }
         // The manager takes the new name with the files: a table whose
         // files are not moved takes it here
         let files_to_move = (*self.persistence)
@@ -1370,7 +1394,7 @@ impl TransactionEngineOperations for EngineOperations {
                             schemas.insert(old_name_lower.clone(), schema_arc);
                         }
                     }
-                    self.move_store(new_name, old_name);
+                    self.move_table(new_name, old_name, by_id);
                     {
                         let mut schemas = self.schemas().write();
                         let stores = self.version_stores().read();
@@ -1380,12 +1404,6 @@ impl TransactionEngineOperations for EngineOperations {
                             &new_name_lower,
                             &old_name_lower,
                         );
-                    }
-                    {
-                        let mut mgrs = self.segment_managers.write();
-                        if let Some(mgr) = mgrs.remove(&new_name_lower) {
-                            mgrs.insert(old_name_lower.clone(), mgr);
-                        }
                     }
                     self.renamed(&old_name_lower, &new_name_lower);
                     return Err(Error::Internal {
@@ -1466,16 +1484,13 @@ impl TransactionEngineOperations for EngineOperations {
             }
         }
 
-        // Phase 2: No hot changes found. Now collect table names for cold check.
-        let touched_tables: smallvec::SmallVec<[crate::common::SmartString; 4]> =
-            txn_tables.iter().map(|(name, _)| name.clone()).collect();
-        drop(cache);
-
+        // Phase 2: No hot changes found.
         // Check cold-side pending tombstones only for tables this txn touched.
         // Cold DELETE/UPDATE on non-int-pk tables may create tombstones without
         // hot mutations, but they always go through get_table_for_transaction first.
+        // The list is held, so no rename moves a manager from the name it gives.
         let mgrs = self.segment_managers.read();
-        for table_name in &touched_tables {
+        for (table_name, _) in txn_tables {
             if let Some(mgr) = mgrs.get(table_name.as_str())
                 && mgr.has_pending_tombstones(txn_id)
             {
@@ -1830,14 +1845,16 @@ impl TransactionEngineOperations for EngineOperations {
                 return;
             }
         }
-        // Collect touched table names BEFORE removing the cache entry,
+        // Collect the touched tables' managers BEFORE removing the cache entry,
         // so we only rollback tombstones on tables this txn actually used
-        // instead of iterating every segment manager (O(tables) → O(touched)).
+        // instead of iterating every segment manager (O(tables) → O(touched)),
+        // and with the list held, so a rename moves none from its name.
         let mut cache = self.txn_version_stores().write();
-        let touched: smallvec::SmallVec<[crate::common::SmartString; 4]> = cache
-            .get(txn_id)
-            .map(|tables| tables.iter().map(|(name, _)| name.clone()).collect())
-            .unwrap_or_default();
+        let touched: SmallVec<[Arc<SegmentManager>; 4]> = self
+            .managers_of(cache.get(txn_id).into_iter().flatten())
+            .into_iter()
+            .filter_map(|(_, mgr)| mgr)
+            .collect();
         let removed = cache.remove(txn_id);
         drop(cache);
         if let (true, Some(tables)) = (handed_out, removed) {
@@ -1846,33 +1863,18 @@ impl TransactionEngineOperations for EngineOperations {
 
         // Rollback pending tombstones and clean up seal generation records
         // only on tables this transaction touched.
-        if !touched.is_empty() {
-            let mgrs = self.segment_managers.read();
-            for name in &touched {
-                if let Some(mgr) = mgrs.get(name.as_str()) {
-                    mgr.rollback_pending_tombstones(txn_id);
-                    mgr.clear_txn_seal_generation(txn_id);
-                }
-            }
+        for mgr in &touched {
+            mgr.rollback_pending_tombstones(txn_id);
+            mgr.clear_txn_seal_generation(txn_id);
         }
     }
 
     fn rollback_dml_after(&self, txn_id: i64, timestamp: i64) {
         let cache = self.txn_version_stores().read();
-        let touched: smallvec::SmallVec<[(crate::common::SmartString, Arc<TxnTableStore>); 4]> =
-            cache
-                .get(txn_id)
-                .map(|tables| {
-                    tables
-                        .iter()
-                        .map(|(name, store)| (name.clone(), Arc::clone(store)))
-                        .collect()
-                })
-                .unwrap_or_default();
+        let touched = self.managers_of(cache.get(txn_id).into_iter().flatten());
         drop(cache);
 
-        for (name, txn_store) in &touched {
-            let mgr = self.segment_managers.read().get(name.as_str()).cloned();
+        for (txn_store, mgr) in &touched {
             let mut pending = if let Some(mgr) = mgr {
                 mgr.rollback_pending_tombstones_after(txn_id, timestamp);
                 mgr.get_pending_tombstones(txn_id)
@@ -1917,14 +1919,11 @@ impl TransactionEngineOperations for EngineOperations {
         // Only the stores a write changed a key of; the cache, then a store,
         // the order track_keys takes them in
         let changed = |store: &Arc<TxnTableStore>| store.read().has_key_changes();
-        let touched: smallvec::SmallVec<[(crate::common::SmartString, Arc<TxnTableStore>); 4]> =
-            (cache.get(txn_id).into_iter().flatten())
-                .filter(|(_, store)| changed(store))
-                .map(|(name, store)| (name.clone(), Arc::clone(store)))
-                .collect();
+        let touched = self.managers_of(
+            (cache.get(txn_id).into_iter().flatten()).filter(|(_, store)| changed(store)),
+        );
         drop(cache);
-        for (name, txn_store) in &touched {
-            let mgr = self.segment_managers.read().get(name.as_str()).cloned();
+        for (txn_store, mgr) in &touched {
             check_statement_keys(txn_id, txn_store, mgr.as_deref(), &self.registry)?;
         }
         Ok(())

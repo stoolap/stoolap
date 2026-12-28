@@ -15,7 +15,11 @@
 //! A transaction's open writes stay with the table they were made to when it
 //! is renamed or its name goes to another table, in memory and in the log
 
-use stoolap::Database;
+use std::sync::Arc;
+use stoolap::core::{Row, Value};
+use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+use stoolap::storage::mvcc::MVCCTable;
+use stoolap::{Database, Engine, Table};
 
 type Rows = Vec<(i64, i64)>;
 
@@ -229,24 +233,173 @@ fn a_write_goes_with_its_table_whatever_another_session_makes_of_the_name() {
     }
 }
 
+/// Later statements of a transaction, and the rows `old` holds with them
+type Then = (&'static [&'static str], &'static [(i64, i64)]);
+
+/// Another session drops `old` and gives its name to `a`, both written by
+/// the open transaction, which then lists two tables of the name `old`
+#[test]
+fn a_write_to_a_dropped_table_stays_out_of_the_one_renamed_to_its_name() {
+    let (to_a, to_old) = (
+        "INSERT INTO a VALUES (10, 99)",
+        "INSERT INTO old VALUES (20, 77)",
+    );
+    let more: &[Then] = &[
+        (&[], &[(10, 99)]),
+        (&["INSERT INTO old VALUES (11, 11)"], &[(10, 99), (11, 11)]),
+        (&["UPDATE old SET n = 98 WHERE id = 10"], &[(10, 98)]),
+        (&["DELETE FROM old"], &[]),
+    ];
+    for writes in [[to_a, to_old], [to_old, to_a]] {
+        for (then, left) in more {
+            let what = format!("{writes:?}, {then:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(&dsn(&dir)).unwrap();
+            run(
+                &db,
+                &[
+                    "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+                    "CREATE TABLE old (id INTEGER PRIMARY KEY, n INTEGER)",
+                    "BEGIN",
+                ],
+            );
+            run(&db, &writes);
+            let other = db.clone();
+            run(&other, &["DROP TABLE old", "ALTER TABLE a RENAME TO old"]);
+            check_both(&db, None, Some(&[(10, 99)]), &format!("{what}, open"));
+            run(&db, then);
+            run(&db, &["COMMIT"]);
+            check_both(&other, None, Some(left), &format!("{what}, live"));
+            drop(other);
+            db.close().unwrap();
+            drop(db);
+            let db = Database::open(&dsn(&dir)).unwrap();
+            check_both(&db, None, Some(left), &format!("{what}, reopened"));
+        }
+    }
+}
+
+/// A table handle of transaction `txn_id` on `a` over a store of its own,
+/// whose commit publishes its rows before the transaction's commit does
+fn raw_handle(db: &Database, txn_id: i64) -> MVCCTable {
+    let store = db.engine().get_version_store("a").unwrap();
+    let local = TransactionVersionStore::new(Arc::clone(&store), txn_id);
+    MVCCTable::new(txn_id, store, local)
+}
+
+fn row(id: i64, n: i64) -> Row {
+    Row::from(vec![Value::Integer(id), Value::Integer(n)])
+}
+
+/// Rows published before their commit hold off neither a rename nor a
+/// drop, the transaction's own or another session's. The log takes the
+/// transaction's other rows under the table's name at its commit, and
+/// never those, renamed or not
+#[test]
+fn a_table_with_rows_published_early_is_renamed_and_dropped_at_once() {
+    for own in [true, false] {
+        for rename in [true, false] {
+            let what = format!("own {own}, rename {rename}");
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(&dsn(&dir)).unwrap();
+            run(&db, &["CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)"]);
+            let mut txn = db.engine().begin_transaction().unwrap();
+            let mut listed = txn.get_table("a").unwrap();
+            listed.insert(row(11, 11)).unwrap();
+            drop(listed);
+            let mut raw = raw_handle(&db, txn.id());
+            raw.insert(row(10, 99)).unwrap();
+            (raw.txn_versions().unwrap().write_store().commit()).unwrap();
+            drop(raw);
+            match (own, rename) {
+                (true, true) => txn.rename_table("a", "old").unwrap(),
+                (true, false) => txn.drop_table("a").unwrap(),
+                (false, true) => run(&db, &["ALTER TABLE a RENAME TO old"]),
+                (false, false) => run(&db, &["DROP TABLE a"]),
+            }
+            txn.commit().unwrap();
+            drop(txn);
+            let live: Holds = rename.then_some(&[(10, 99), (11, 11)]);
+            check_both(&db, None, live, &format!("{what}, live"));
+            db.close().unwrap();
+            drop(db);
+            let logged: Holds = rename.then_some(&[(11, 11)]);
+            let db = Database::open(&dsn(&dir)).unwrap();
+            check_both(&db, None, logged, &format!("{what}, reopened"));
+        }
+    }
+}
+
 #[cfg(feature = "test-failpoints")]
 mod while_a_commit_runs {
     use super::*;
-    use std::sync::mpsc::{channel, Receiver};
-    use std::sync::{Arc, Mutex};
+    use std::sync::mpsc::channel;
+    use std::sync::Mutex;
     use std::thread::{spawn, JoinHandle};
     use std::time::Duration;
+    use stoolap::test_failpoints::{on_commit_waiting_for_index, on_waiting_for_commits};
 
-    /// Runs `statements` on another thread and gives it `wait` to finish:
-    /// one that waits for the caller's own step is let go on after it
-    fn beside(db: Database, statements: &'static [&'static str], wait: Duration) -> JoinHandle<()> {
-        let (done, finished): (_, Receiver<()>) = channel();
+    /// Runs `statements` on another thread and returns once the first of
+    /// them waits for the caller's own step, as `waits` reports it
+    fn beside(
+        db: Database,
+        statements: &'static [&'static str],
+        waits: fn(Box<dyn FnOnce()>),
+    ) -> JoinHandle<()> {
+        let (sent, waiting) = channel();
         let thread = spawn(move || {
+            waits(Box::new(move || sent.send(()).unwrap()));
             run(&db, statements);
-            let _ = done.send(());
         });
-        let _ = finished.recv_timeout(wait);
+        (waiting.recv_timeout(Duration::from_secs(10)))
+            .unwrap_or_else(|e| panic!("{statements:?} did not wait: {e}"));
         thread
+    }
+
+    /// The name goes to another table between the parts of a table's open:
+    /// the handle holds the hot and the sealed rows of one table
+    #[test]
+    fn a_handle_opened_while_its_name_moves_holds_one_table() {
+        for (statements, a, old) in ELSEWHERE {
+            let what = format!("{statements:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(&dsn(&dir)).unwrap();
+            run(
+                &db,
+                &[
+                    "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+                    "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+                    "INSERT INTO a VALUES (1, 1)",
+                    "INSERT INTO b VALUES (5, 5)",
+                    "PRAGMA CHECKPOINT",
+                ],
+            );
+            let mut txn = db.engine().begin_transaction().unwrap();
+            let other = db.clone();
+            stoolap::test_failpoints::after_txn_store_published(move || run(&other, statements));
+            let mut table = txn.get_table("a").unwrap();
+            let gone = old.is_none();
+            if !gone {
+                let read = table.collect_all_rows(None).unwrap();
+                let ids: Vec<i64> = read.iter().map(|(id, _)| *id).collect();
+                assert_eq!(ids, [1], "{what}: rows of the handle");
+            }
+            // No row of this table: the one of `b` must stay
+            let deleted = table.delete_by_row_ids(&[5]);
+            if !gone {
+                deleted.unwrap();
+                table.insert(row(10, 99)).unwrap();
+            }
+            drop(table);
+            txn.commit().unwrap();
+            drop(txn);
+            let old: Holds = (!gone).then_some(&[(1, 1), (10, 99)]);
+            check_both(&db, *a, old, &format!("{what}, live"));
+            db.close().unwrap();
+            drop(db);
+            let db = Database::open(&dsn(&dir)).unwrap();
+            check_both(&db, *a, old, &format!("{what}, reopened"));
+        }
     }
 
     /// A write to the sealed row (3,3) of `a`, and the rows it leaves
@@ -281,7 +434,7 @@ mod while_a_commit_runs {
                     let changer = Arc::new(Mutex::new(None));
                     let (other, started) = (db.clone(), Arc::clone(&changer));
                     stoolap::test_failpoints::after_table_wal_recorded(move || {
-                        let thread = beside(other, statements, Duration::from_millis(50));
+                        let thread = beside(other, statements, on_waiting_for_commits);
                         *started.lock().unwrap() = Some(thread);
                     });
                     run(&db, &["COMMIT"]);
@@ -298,34 +451,70 @@ mod while_a_commit_runs {
         }
     }
 
-    /// The commit cannot end while it runs the DROP itself
+    /// The commit cannot end while it runs the change itself
     #[test]
-    fn a_drop_that_cannot_wait_for_a_commit_changes_nothing() {
-        let db = Database::open("memory://rename_open_writes_drop_refused").unwrap();
-        run(
-            &db,
-            &[
-                "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
-                "BEGIN",
-                "INSERT INTO a VALUES (10, 99)",
-            ],
-        );
+    fn a_change_of_name_that_cannot_wait_for_a_commit_changes_nothing() {
+        for (statement, named) in [
+            ("DROP TABLE a", "DROP TABLE 'a'"),
+            ("ALTER TABLE a RENAME TO old", "RENAME TABLE 'a'"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(&dsn(&dir)).unwrap();
+            run(
+                &db,
+                &[
+                    "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+                    "INSERT INTO a VALUES (3, 3)",
+                    "PRAGMA CHECKPOINT",
+                    "BEGIN",
+                    "INSERT INTO a VALUES (10, 99)",
+                ],
+            );
+            let refused = Arc::new(Mutex::new(None));
+            let (other, seen) = (db.clone(), Arc::clone(&refused));
+            stoolap::test_failpoints::after_commit_counted(move || {
+                *seen.lock().unwrap() = Some(other.execute(statement, ()));
+            });
+            run(&db, &["COMMIT"]);
+            let refused = refused.lock().unwrap().take().expect("the hook ran");
+            let error = refused.expect_err(statement);
+            assert!(error.is_retryable(), "{statement}: {error}");
+            assert!(error.to_string().contains(named), "{statement}: {error}");
+            let kept: Holds = Some(&[(3, 3), (10, 99)]);
+            check_both(&db, kept, None, &format!("{statement}, live"));
+            db.close().unwrap();
+            drop(db);
+            let db = Database::open(&dsn(&dir)).unwrap();
+            check_both(&db, kept, None, &format!("{statement}, reopened"));
+            run(&db, &[statement]);
+        }
+    }
+
+    /// Refused at once, as it would be during an index build, and told of
+    /// the rename; made again after it, the rows are the renamed table's
+    #[test]
+    fn rows_published_early_into_a_rename_are_refused_until_it_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dsn(&dir)).unwrap();
+        run(&db, &["CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)"]);
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let mut raw = raw_handle(&db, txn.id());
+        raw.insert(row(10, 99)).unwrap();
+        let store = Arc::clone(raw.txn_versions().unwrap());
         let refused = Arc::new(Mutex::new(None));
-        let (other, seen) = (db.clone(), Arc::clone(&refused));
-        stoolap::test_failpoints::after_commit_counted(move || {
-            let dropped = other
-                .execute("DROP TABLE a", ())
-                .map_err(|e| e.is_retryable());
-            *seen.lock().unwrap() = Some(dropped);
+        let (seen, during) = (Arc::clone(&refused), Arc::clone(&store));
+        stoolap::test_failpoints::in_rename_after_the_move(move || {
+            *seen.lock().unwrap() = Some(during.write_store().commit());
         });
-        run(&db, &["COMMIT"]);
-        assert_eq!(
-            *refused.lock().unwrap(),
-            Some(Err(true)),
-            "the DROP's error"
-        );
-        check_both(&db, Some(&[(10, 99)]), None, "after the COMMIT");
-        run(&db, &["DROP TABLE a"]);
+        run(&db, &["ALTER TABLE a RENAME TO old"]);
+        let refused = refused.lock().unwrap().take().expect("the hook ran");
+        let error = refused.expect_err("published during the rename");
+        assert!(error.is_retryable(), "{error}");
+        assert!(error.to_string().contains("a rename"), "{error}");
+        store.write_store().commit().unwrap();
+        drop((store, raw));
+        txn.commit().unwrap();
+        check_both(&db, None, Some(&[(10, 99)]), "after the COMMIT");
     }
 
     /// A commit to the table under its new name, before the log has it
@@ -338,7 +527,7 @@ mod while_a_commit_runs {
         let (other, started) = (db.clone(), Arc::clone(&writer));
         stoolap::test_failpoints::in_rename_after_the_move(move || {
             let write = &["INSERT INTO old VALUES (10, 99)"];
-            let thread = beside(other, write, Duration::from_millis(50));
+            let thread = beside(other, write, on_commit_waiting_for_index);
             *started.lock().unwrap() = Some(thread);
         });
         run(&db, &["ALTER TABLE a RENAME TO old"]);

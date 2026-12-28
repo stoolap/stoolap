@@ -109,7 +109,8 @@ impl Drop for GcAdmission<'_> {
 pub struct PublishHold {
     guards: SmallVec<[PublishGuard; 4]>,
     stores: SmallVec<[Arc<TxnTableStore>; 4]>,
-    /// An index was being built on a table as the commit was counted on it
+    /// A table was held, for an index build or its name's change, as the
+    /// commit was counted on it
     building: bool,
 }
 
@@ -137,7 +138,8 @@ impl PublishHold {
     /// Waits, counted on none of its tables, while an index is built on
     /// any of them: the build waits for its table's count to reach zero,
     /// and the commit, counted again once none is built, reads the indexes
-    /// with the new ones among them. Called with no lock held
+    /// with the new ones among them. A rename or a drop is waited for as a
+    /// build is. Called with no lock held
     pub fn wait_for_index_builds(&self) {
         if self.building {
             self.step_out_for_index_builds();
@@ -439,6 +441,8 @@ impl VersionStore {
     /// false when one still is at `deadline`
     pub fn wait_until_quiet(&self, deadline: crate::common::time_compat::Instant) -> bool {
         while self.publishing.load(Ordering::SeqCst) != 0 {
+            #[cfg(feature = "test-failpoints")]
+            crate::storage::failpoints::mvcc::waiting_for_commits();
             // Single-threaded: a publication still running never finishes
             if cfg!(target_arch = "wasm32")
                 || crate::common::time_compat::Instant::now() >= deadline
