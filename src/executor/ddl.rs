@@ -1710,10 +1710,6 @@ impl Executor {
                         )));
                     }
                     tx.rename_table(table_name, &new_name.value)?;
-
-                    // Record ALTER TABLE RENAME TO WAL for persistence
-                    self.engine
-                        .record_alter_table_rename(table_name, &new_name.value)?;
                 } else {
                     return Err(Error::InvalidArgument(
                         "RENAME TABLE requires new table name".to_string(),

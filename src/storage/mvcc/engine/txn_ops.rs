@@ -23,6 +23,19 @@ type TxnTableEntry = (SmartString, Arc<TxnTableStore>);
 /// Uses SmallVec<[T; 2]> since most transactions access 1-2 tables, avoiding heap allocation
 pub(super) type TxnVersionStoreMap = I64Map<SmallVec<[TxnTableEntry; 2]>>;
 
+/// The transaction's store over `store`, or else the one listed under
+/// `name`, whose table went and left the name to `store`: admitting a
+/// handle to that one refuses it
+fn store_named(
+    tables: &[TxnTableEntry],
+    name: &str,
+    store: &VersionStore,
+) -> Option<Arc<TxnTableStore>> {
+    (tables.iter().find(|(_, local)| local.is_over(store)))
+        .or_else(|| tables.iter().find(|(listed, _)| listed == name))
+        .map(|(_, local)| Arc::clone(local))
+}
+
 /// A commit's unique indexes for its cold recheck: columns, names, defaults
 type RecheckIndex = (Vec<usize>, Vec<String>, Vec<crate::core::Value>);
 
@@ -443,6 +456,11 @@ impl EngineOperations {
             &table_name_lower,
             "DROP TABLE",
         )?;
+        let going = self.version_stores().read().get(&table_name_lower).cloned();
+        let _hold = (going
+            .as_deref()
+            .map(|store| hold_commits_for_name(store, name)))
+        .transpose()?;
         // A view taken before the rows go, or while they go, is overtaken
         let _destruction = self.registry.begin_destruction();
 
@@ -848,9 +866,54 @@ impl EngineOperations {
         Ok(())
     }
 
-    /// Logs `table`'s pending versions under `table_name`, the name the
-    /// transaction found it by: its store keeps the name it was created
-    /// with, which a rename since does not change
+    /// Gives the store named `old` the name `new`, in the engine and in every
+    /// open transaction's list as one step: what a transaction wrote before
+    /// the rename commits to the table under the name it has then
+    fn move_store(&self, old: &str, new: &str) {
+        let mut lists = self.txn_version_stores().write();
+        let mut stores = self.version_stores().write();
+        let Some(store) = stores.remove(&old.to_lowercase()) else {
+            return;
+        };
+        let new_lower = new.to_lowercase();
+        {
+            let mut schema = store.schema_mut();
+            let schema = CompactArc::make_mut(&mut *schema);
+            schema.table_name = new.to_string();
+            schema.table_name_lower = new_lower.clone();
+        }
+        let txns: Vec<i64> = lists.keys().collect();
+        for txn_id in txns {
+            for (name, local) in lists.get_mut(txn_id).into_iter().flatten() {
+                if local.is_over(&store) {
+                    *name = new_lower.as_str().into();
+                }
+            }
+        }
+        stores.insert(new_lower, store);
+    }
+
+    /// Logs the rename of `old` to `new`, commits still held off the table
+    fn record_rename(&self, old: &str, new: &str) -> Result<()> {
+        let Some(pm) = self.persistence().as_ref() else {
+            return Ok(());
+        };
+        if self.should_skip_wal() || !pm.is_enabled() {
+            return Ok(());
+        }
+        // operation_type(1), then each name as its length(2) and its bytes
+        let mut data = vec![ALTER_RENAME_TABLE];
+        for name in [old, new] {
+            data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            data.extend_from_slice(name.as_bytes());
+        }
+        pm.record_ddl_operation(old, WALOperationType::AlterTable, &data)?;
+        Ok(())
+    }
+
+    /// Logs `table`'s pending versions under `table_name`, its name now: the
+    /// store keeps the name it was created with, which a rename does not
+    /// change
     fn record_table_to_wal(&self, txn_id: i64, table_name: &str, table: &MVCCTable) -> Result<()> {
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::mvcc::table_wal_record_written();
@@ -911,11 +974,7 @@ impl TransactionEngineOperations for EngineOperations {
         let (txn_versions, admitted) = {
             let cache = self.txn_version_stores().read();
             let found = if let Some(txn_tables) = cache.get(txn_id) {
-                // Linear search on SmallVec (fast for 1-2 tables)
-                txn_tables
-                    .iter()
-                    .find(|(name, _)| name == &*table_name_lower)
-                    .map(|(_, cached)| Arc::clone(cached))
+                store_named(txn_tables, &table_name_lower, &version_store)
             } else {
                 None
             };
@@ -938,12 +997,19 @@ impl TransactionEngineOperations for EngineOperations {
             } else {
                 // Upgrade to write lock and re-check (another thread may have inserted)
                 let mut cache = self.txn_version_stores().write();
-                let txn_tables = cache.entry(txn_id).or_default();
-                if let Some((_, cached)) = txn_tables
-                    .iter()
-                    .find(|(name, _)| name == &*table_name_lower)
+                // The name may be another table's by now, and a rename moves
+                // only the stores listed here
+                let named = self.version_stores().read();
+                if !(named.get(&*table_name_lower)).is_some_and(|s| Arc::ptr_eq(s, &version_store))
                 {
-                    (Some(Arc::clone(cached)), None)
+                    return Err(Error::SchemaChanged {
+                        table: table_name_lower.into_owned(),
+                    });
+                }
+                drop(named);
+                let txn_tables = cache.entry(txn_id).or_default();
+                if let Some(cached) = store_named(txn_tables, &table_name_lower, &version_store) {
+                    (Some(cached), None)
                 } else {
                     let layout = version_store.layout();
                     let unique_at = version_store.unique_generation();
@@ -1156,6 +1222,10 @@ impl TransactionEngineOperations for EngineOperations {
             &old_name_lower,
             "RENAME TABLE",
         )?;
+        let moving = self.version_stores().read().get(&old_name_lower).cloned();
+        let _hold = (moving.as_deref())
+            .map(|store| hold_commits_for_name(store, old_name))
+            .transpose()?;
 
         // A table with an id keeps its files where they are
         let by_id = (self.segment_managers.read().get(&old_name_lower))
@@ -1228,18 +1298,7 @@ impl TransactionEngineOperations for EngineOperations {
         }
 
         // Rename in version stores
-        {
-            let mut stores = self.version_stores().write();
-            if let Some(store) = stores.remove(&old_name_lower) {
-                {
-                    let mut vs_schema_guard = store.schema_mut();
-                    let schema = CompactArc::make_mut(&mut *vs_schema_guard);
-                    schema.table_name = new_name.to_string();
-                    schema.table_name_lower = new_name_lower.clone();
-                }
-                stores.insert(new_name_lower.clone(), store);
-            }
-        }
+        self.move_store(old_name, new_name);
         {
             let mut schemas = self.schemas().write();
             let stores = self.version_stores().read();
@@ -1257,7 +1316,7 @@ impl TransactionEngineOperations for EngineOperations {
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::storage::failpoints::volume::rename_directory_moved();
             self.renamed(&old_name_lower, &new_name_lower);
-            return Ok(());
+            return self.record_rename(old_name, new_name);
         }
 
         // Move segment manager to new name and update its manifest table_name
@@ -1311,18 +1370,7 @@ impl TransactionEngineOperations for EngineOperations {
                             schemas.insert(old_name_lower.clone(), schema_arc);
                         }
                     }
-                    {
-                        let mut stores = self.version_stores().write();
-                        if let Some(store) = stores.remove(&new_name_lower) {
-                            {
-                                let mut vs_schema_guard = store.schema_mut();
-                                let schema = CompactArc::make_mut(&mut *vs_schema_guard);
-                                schema.table_name = old_name.to_string();
-                                schema.table_name_lower = old_name_lower.clone();
-                            }
-                            stores.insert(old_name_lower.clone(), store);
-                        }
-                    }
+                    self.move_store(new_name, old_name);
                     {
                         let mut schemas = self.schemas().write();
                         let stores = self.version_stores().read();
@@ -1461,8 +1509,11 @@ impl TransactionEngineOperations for EngineOperations {
                         store.has_local_changes()
                     })
                     .filter_map(|(table_name, txn_store)| {
+                        // Rows of a dropped table go with it, whatever table
+                        // has the name now
                         stores
                             .get(table_name.as_str())
+                            .filter(|store| txn_store.is_over(store))
                             .cloned()
                             .map(|vs| (table_name.clone(), Arc::clone(txn_store), vs))
                     })
@@ -1700,7 +1751,9 @@ impl TransactionEngineOperations for EngineOperations {
         if let Some(txn_tables) = cache.get(txn_id) {
             let stores = self.version_stores().read();
             for (table_name, txn_store) in txn_tables.iter() {
-                let Some(version_store) = stores.get(table_name.as_str()) else {
+                let Some(version_store) =
+                    (stores.get(table_name.as_str())).filter(|store| txn_store.is_over(store))
+                else {
                     continue;
                 };
                 {

@@ -75,9 +75,9 @@ pub(crate) use catalog::ColumnEvent;
 pub use catalog::ViewDefinition;
 use catalog::{
     begin_column_change, check_name_changeable, close_and_settle, create_table_files, fk_neighbors,
-    get_or_create_segment_manager, holds_volume_file, new_table_store, refresh_schema,
-    register_pk_index, remove_dropped_table_files, retarget_fk_references, strip_fk_references,
-    DdlShared, FkReverseCache,
+    get_or_create_segment_manager, hold_commits_for_name, holds_volume_file, new_table_store,
+    refresh_schema, register_pk_index, remove_dropped_table_files, retarget_fk_references,
+    strip_fk_references, DdlShared, FkReverseCache,
 };
 use compaction::{mark_dead_copies, AtomicBoolGuard};
 use indexes::populate_hnsw_from_volumes;
@@ -654,26 +654,6 @@ impl Engine for MVCCEngine {
         data.extend_from_slice(table_name.as_bytes());
         data.extend_from_slice(&next.to_le_bytes());
         self.record_ddl(table_name, WALOperationType::AlterTable, &data)
-    }
-
-    fn record_alter_table_rename(&self, old_table_name: &str, new_table_name: &str) -> Result<()> {
-        if self.should_skip_wal() {
-            return Ok(());
-        }
-
-        // Serialize: operation_type(1) + old_name_len(2) + old_name + new_name_len(2) + new_name
-        let mut data = Vec::new();
-        data.push(ALTER_RENAME_TABLE);
-
-        // Old table name
-        data.extend_from_slice(&(old_table_name.len() as u16).to_le_bytes());
-        data.extend_from_slice(old_table_name.as_bytes());
-
-        // New table name
-        data.extend_from_slice(&(new_table_name.len() as u16).to_le_bytes());
-        data.extend_from_slice(new_table_name.as_bytes());
-
-        self.record_ddl(old_table_name, WALOperationType::AlterTable, &data)
     }
 
     fn record_truncate_table(&self, table_name: &str) -> Result<()> {

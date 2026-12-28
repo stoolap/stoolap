@@ -71,6 +71,25 @@ pub(super) fn check_name_changeable(
     Ok(())
 }
 
+/// Holds commits off `store`, the table a drop or a rename takes the name
+/// `table` from, until the hold goes: the change and its record land between
+/// two commits, so the log names the table in each commit's records as it is
+/// named there. A write conflict when one is still publishing after 2 s
+pub(super) fn hold_commits_for_name<'a>(
+    store: &'a VersionStore,
+    table: &str,
+) -> Result<super::version_store::CommitsHold<'a>> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    store.hold_commits(deadline).ok_or_else(|| {
+        Error::write_conflict(
+            table,
+            None,
+            None,
+            "the table kept committing while a drop or a rename waited for it",
+        )
+    })
+}
+
 /// Remove FK constraints referencing `parent_table_lower` from all child schemas.
 /// Updates both the schemas map and each affected VersionStore's schema.
 /// Caller must hold schemas as write-locked and version_stores as read-locked.
@@ -737,6 +756,11 @@ impl MVCCEngine {
             dropped.as_ref(),
             "DROP TABLE",
         )?;
+        let going = self.version_stores.read().get(dropped.as_ref()).cloned();
+        let _hold = (going
+            .as_deref()
+            .map(|store| hold_commits_for_name(store, name)))
+        .transpose()?;
         // A view taken before the rows go, or while they go, is overtaken
         let _destruction = self.registry.begin_destruction();
 

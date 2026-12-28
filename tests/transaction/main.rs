@@ -49,6 +49,7 @@ mod noview_commit_window_test;
 mod open_result_test;
 mod refused_claim_again_test;
 mod reinsert_deleted_key_in_transaction_test;
+mod rename_open_writes_test;
 mod returning_atomicity_test;
 mod savepoint_semantics_test;
 mod semi_join_as_of_test;
