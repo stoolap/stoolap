@@ -95,6 +95,23 @@ pub(super) fn hold_commits_for_name<'a>(
     })
 }
 
+/// Takes the store and the segment manager of the dropped table `name`,
+/// lower case, out of reach as one step: a commit that finds the hot rows
+/// gone finds no sealed rows whose deletes it would log after the drop
+#[allow(clippy::type_complexity)]
+pub(super) fn unlist_table(
+    stores: &RwLock<KeyMap<String, Arc<VersionStore>>>,
+    managers: &RwLock<KeyMap<String, Arc<crate::storage::volume::manifest::SegmentManager>>>,
+    name: &str,
+) -> (
+    Option<Arc<VersionStore>>,
+    Option<Arc<crate::storage::volume::manifest::SegmentManager>>,
+) {
+    let mut stores = stores.write();
+    let mgr = managers.write().remove(name);
+    (stores.remove(name), mgr)
+}
+
 /// Remove FK constraints referencing `parent_table_lower` from all child schemas.
 /// Updates both the schemas map and each affected VersionStore's schema.
 /// Caller must hold schemas as write-locked and version_stores as read-locked.
@@ -790,11 +807,9 @@ impl MVCCEngine {
         };
 
         // Close and remove version store
-        {
-            let mut stores = self.version_stores.write();
-            if let Some(store) = stores.remove(&table_name) {
-                store.close();
-            }
+        let (store, mgr) = unlist_table(&self.version_stores, &self.segment_managers, &table_name);
+        if let Some(store) = store {
+            store.close();
         }
 
         // WAL FIRST: record the drop before deleting segment files.
@@ -803,11 +818,11 @@ impl MVCCEngine {
         self.record_ddl(name, WALOperationType::DropTable, &[])?;
 
         // Clear in-memory segment state
-        let mgr = self.segment_managers.read().get(&table_name).cloned();
         if let Some(mgr) = &mgr {
             mgr.clear();
             mgr.persist()?;
         }
+        // A read still running may have made an empty one under the name
         self.segment_managers.write().remove(&table_name);
         remove_dropped_table_files(&self.persistence, &table_name, mgr.as_deref())?;
 

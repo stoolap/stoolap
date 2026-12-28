@@ -451,6 +451,79 @@ mod while_a_commit_runs {
         }
     }
 
+    /// A write to `a`, one to `b`, and the rows `b` holds with it
+    type WriteBoth = (&'static str, &'static str, &'static [(i64, i64)]);
+
+    /// A COMMIT that begins during a drop logs none of the table's rows: it
+    /// waits for a drop that has yet to take the table's rows away, and goes
+    /// on beside one that has logged itself and still holds the volumes
+    #[test]
+    fn a_commit_that_begins_during_a_drop_logs_nothing_of_the_table() {
+        const IN_TRANSACTION: &[&str] = &["BEGIN", "DROP TABLE a", "COMMIT"];
+        const DROPS: &[(&[&str], bool)] = &[
+            (&["DROP TABLE a"], false),
+            (IN_TRANSACTION, false),
+            (IN_TRANSACTION, true),
+        ];
+        const WRITES: &[WriteBoth] = &[
+            (
+                "UPDATE a SET n = 2 WHERE id = 1",
+                "UPDATE b SET n = 50 WHERE id = 5",
+                &[(5, 50), (6, 6)],
+            ),
+            (
+                "DELETE FROM a WHERE id = 1",
+                "DELETE FROM b WHERE id = 5",
+                &[(6, 6)],
+            ),
+        ];
+        for (drop_a, waits) in DROPS {
+            for (to_a, to_b, b) in WRITES {
+                let what = format!("{drop_a:?}, waits {waits}, {to_a}");
+                let dir = tempfile::tempdir().unwrap();
+                let db = Database::open(&dsn(&dir)).unwrap();
+                run(
+                    &db,
+                    &[
+                        "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER)",
+                        "CREATE TABLE b (id INTEGER PRIMARY KEY, n INTEGER)",
+                        "INSERT INTO a VALUES (1, 1)",
+                        "INSERT INTO b VALUES (5, 5), (6, 6)",
+                        "PRAGMA CHECKPOINT",
+                    ],
+                );
+                let writer = db.clone();
+                run(&writer, &["BEGIN", to_a, to_b]);
+                let commit = Arc::new(Mutex::new(None));
+                let started = Arc::clone(&commit);
+                if *waits {
+                    stoolap::test_failpoints::after_table_unlisted(move || {
+                        let thread = beside(writer, &["COMMIT"], on_commit_waiting_for_index);
+                        *started.lock().unwrap() = Some(thread);
+                    });
+                } else {
+                    stoolap::test_failpoints::before_clear_generation_moves(move || {
+                        // Ends here, so the drop goes on after it
+                        run(&writer, &["COMMIT"]);
+                        *started.lock().unwrap() = Some(spawn(|| ()));
+                    });
+                }
+                run(&db, drop_a);
+                let commit = commit.lock().unwrap().take();
+                commit.expect("the hook ran").join().unwrap();
+                let check = |db: &Database, when: &str| {
+                    check_both(db, None, None, &format!("{what}, {when}"));
+                    assert_eq!(rows(db, "b").unwrap(), *b, "{what}, {when}: b");
+                };
+                check(&db, "live");
+                db.close().unwrap();
+                drop(db);
+                let db = Database::open(&dsn(&dir)).unwrap_or_else(|e| panic!("{what}: {e}"));
+                check(&db, "reopened");
+            }
+        }
+    }
+
     /// The commit cannot end while it runs the change itself
     #[test]
     fn a_change_of_name_that_cannot_wait_for_a_commit_changes_nothing() {

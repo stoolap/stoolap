@@ -77,7 +77,7 @@ use catalog::{
     begin_column_change, check_name_changeable, close_and_settle, create_table_files, fk_neighbors,
     get_or_create_segment_manager, hold_commits_for_name, holds_volume_file, new_table_store,
     refresh_schema, register_pk_index, remove_dropped_table_files, retarget_fk_references,
-    strip_fk_references, DdlShared, FkReverseCache,
+    strip_fk_references, unlist_table, DdlShared, FkReverseCache,
 };
 use compaction::{mark_dead_copies, AtomicBoolGuard};
 use indexes::populate_hnsw_from_volumes;

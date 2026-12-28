@@ -488,7 +488,11 @@ impl EngineOperations {
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::mvcc::table_unlisted();
         // Close and remove version store
-        let dropped = self.version_stores().write().remove(&table_name_lower);
+        let (dropped, mgr) = unlist_table(
+            self.version_stores(),
+            &self.segment_managers,
+            &table_name_lower,
+        );
         if let Some(store) = dropped {
             store.close();
             self.let_go_of_store_over(txn_id, &store);
@@ -503,11 +507,11 @@ impl EngineOperations {
         }
 
         // Clear in-memory segment state (prevents phantom rows on re-create)
-        let mgr = self.segment_managers.read().get(&table_name_lower).cloned();
         if let Some(mgr) = &mgr {
             mgr.clear();
             mgr.persist()?;
         }
+        // A read still running may have made an empty one under the name
         self.segment_managers.write().remove(&table_name_lower);
         remove_dropped_table_files(self.persistence(), &table_name_lower, mgr.as_deref())?;
 
