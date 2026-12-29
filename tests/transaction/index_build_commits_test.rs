@@ -1036,6 +1036,8 @@ mod windows {
             let sealed = sealing.take().unwrap().join().unwrap();
             let changed = created.take().expect("the setter ran");
             let rows = db.query_one("SELECT COUNT(*) FROM q", ()).unwrap();
+            drop(db);
+            drop(dir);
             let _ = done.send((updated.ok(), changed, sealed.is_ok(), rows));
         });
         finished.recv_timeout(Duration::from_secs(20))
@@ -1070,6 +1072,9 @@ mod windows {
                     db.execute("UPDATE q SET u = INDEX_BUILD_IN_SETTER(u) WHERE id = 4", ());
                 let after = db.execute("PRAGMA CHECKPOINT", ()).is_ok();
                 let rows: i64 = db.query_one("SELECT COUNT(*) FROM q", ()).unwrap();
+                IN_SETTER.with(|slot| drop(slot.borrow_mut().take()));
+                drop(db);
+                drop(dir);
                 let _ = done.send((updated.ok(), checkpoint.take(), after, rows));
             });
             let finished = finished.recv_timeout(Duration::from_secs(20));
@@ -1121,6 +1126,9 @@ mod windows {
                 "UPDATE q SET u = INDEX_BUILD_IN_SETTER(u) WHERE id = 10",
                 (),
             );
+            IN_SETTER.with(|slot| drop(slot.borrow_mut().take()));
+            drop(db);
+            drop(dir);
             let _ = done.send((updated.ok(), outcome.take()));
         });
         let finished = finished.recv_timeout(Duration::from_secs(30));
