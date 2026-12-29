@@ -76,6 +76,8 @@ mod vacuum_test;
 #[cfg(feature = "test-failpoints")]
 mod versioning_add_column_test;
 #[cfg(feature = "test-failpoints")]
+mod versioning_as_of_recovery_test;
+#[cfg(feature = "test-failpoints")]
 mod versioning_as_of_rows_test;
 #[cfg(feature = "test-failpoints")]
 mod versioning_as_of_test;
