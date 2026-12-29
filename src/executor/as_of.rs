@@ -677,30 +677,38 @@ impl Executor {
 
 #[cfg(all(test, feature = "test-failpoints"))]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::storage::config::Config;
+    use crate::storage::mvcc::MVCCEngine;
 
     /// The table and its history leave NULL what no one asked for, and give
     /// the rest in the table's column order
     #[test]
     fn a_read_takes_only_the_columns_it_is_asked_for() {
         let dir = tempfile::tempdir().unwrap();
-        let dsn = format!("file://{}?checkpoint_interval=0", dir.path().display());
-        let db = crate::Database::open(&dsn).unwrap();
+        let mut config = Config::with_path(dir.path().to_str().unwrap());
+        config.persistence.checkpoint_interval = 0;
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        let executor = Executor::new(Arc::new(engine));
         for sql in [
             "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b INTEGER) WITH SYSTEM VERSIONING",
             "INSERT INTO t VALUES (1, 'x', 10), (2, 'y', 20)",
             "UPDATE t SET b = 21 WHERE id = 2",
             "PRAGMA CHECKPOINT",
         ] {
-            db.execute(sql, ()).unwrap();
+            executor.execute(sql).unwrap();
         }
-        let since = db.query("SELECT valid_from FROM t WHERE id = 1", ());
-        let since = since.unwrap().next().unwrap().unwrap();
-        let since = since.get_value(0).unwrap().clone();
-        let Value::Timestamp(at) = &since else {
+        let mut result = executor
+            .execute("SELECT valid_from FROM t WHERE id = 1")
+            .unwrap();
+        assert!(result.next());
+        let since = result.row().get(0).unwrap();
+        let Value::Timestamp(at) = since else {
             panic!("{since:?}");
         };
-        let executor = Executor::new(std::sync::Arc::clone(db.engine()));
         let read = |reads: ColumnsRead<'_>| {
             let asks = SourceAsks {
                 scope: "t",
