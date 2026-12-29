@@ -1541,7 +1541,10 @@ impl VolumeScanner {
         let left = self.next_group_boundary - from;
         if self.asks_left < left.min(64) {
             let marks = hidden.marks(sees, self.deadline)?;
-            self.shown.read(marks, ids, from..from + left.min(64));
+            let positions = from..from + left.min(64);
+            // Most windows look no id up, so the cut is read only by one that does
+            let sees = |seq| self.cut.shows(seq as i64, self.view.as_ref());
+            self.shown.read((hidden, marks, sees), ids, positions);
             self.asks_row_ids = false;
         } else {
             let rows = left.min(self.shown.ahead());

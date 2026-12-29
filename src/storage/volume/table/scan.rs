@@ -730,7 +730,8 @@ impl SegmentedTable {
         }
 
         // Shared by the scanners of all volumes, no copy for each
-        let hidden = Arc::new(HiddenRows::new(view.ts.clone(), hot_skip));
+        let hidden = HiddenRows::new(view.ts.clone(), hot_skip);
+        let hidden = (!hidden.is_empty()).then(|| Arc::new(hidden));
 
         let asks = self.reach_asks(&comparisons)?;
         let mut scanners_reverse: Vec<Box<dyn Scanner>> = Vec::with_capacity(view.seg_ids.len());
@@ -784,8 +785,10 @@ impl SegmentedTable {
             // Inter-volume dedup is handled by the per-volume visibility bitmap.
             // A volume read by position takes no part in what marks save
             let scanned = if positioned { 0 } else { end - start };
-            hidden.will_read(&vol.meta.row_ids, scanned);
-            scanner.set_hidden_rows(&hidden);
+            if let Some(hidden) = &hidden {
+                hidden.will_read(&vol.meta.row_ids, scanned);
+                scanner.set_hidden_rows(hidden);
+            }
             scanner.set_visibility_bitmap(cs.visible.clone());
             scanner.view = self.view.clone();
             scanner.cut = cut.clone();

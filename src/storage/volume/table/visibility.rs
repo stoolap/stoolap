@@ -409,12 +409,16 @@ impl SegmentedTable {
             }
             Way::Marks => {
                 let marks = hidden.marks(sees, deadline)?;
-                deadline.charge(DeadlineSite::StorageRead, rows)?;
-                for (at, word) in bits.iter_mut().enumerate() {
-                    let from = at * 64;
-                    let gone = marks.hidden(row_ids, from..rows.min(from + 64));
-                    *word &= !gone;
-                    cleared |= gone != 0;
+                for (beat, words) in bits.chunks_mut(CHARGE_BEAT / 64).enumerate() {
+                    let start = beat * CHARGE_BEAT;
+                    let charged = CHARGE_BEAT.min(rows - start);
+                    deadline.charge(DeadlineSite::StorageRead, charged)?;
+                    for (at, word) in words.iter_mut().enumerate() {
+                        let from = start + at * 64;
+                        let gone = hidden.marked(marks, row_ids, from..rows.min(from + 64), sees);
+                        *word &= !gone;
+                        cleared |= gone != 0;
+                    }
                 }
             }
             Way::Ask => {

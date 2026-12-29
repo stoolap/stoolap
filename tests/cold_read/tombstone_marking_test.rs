@@ -20,10 +20,12 @@
 
 use stoolap::api::Transaction;
 use stoolap::core::{IsolationLevel, Value};
-use stoolap::executor::Deadline;
+use stoolap::executor::{Deadline, DeadlineSite};
 use stoolap::storage::traits::Engine;
-use stoolap::test_failpoints::hidden_row_markings;
-use stoolap::Database;
+use stoolap::test_failpoints::{
+    an_hour_away, hidden_row_markings, keep_deadlines, pass_deadline_after_here,
+};
+use stoolap::{Database, Error};
 
 const ROWS: i64 = 10_000;
 
@@ -56,6 +58,20 @@ fn fill(db: &Database, step: i64, from: i64, to: i64, w: &str) {
     )
     .unwrap();
     db.engine().seal_for_test().unwrap();
+}
+
+/// Pairs of ids next to each other, 128 apart, with v and w as in `sealed`:
+/// more ids than the marks have bits for, so the two of a pair share one
+fn sealed_pairs(dir: &std::path::Path) -> Database {
+    let db = sealed(dir, 1, 0);
+    db.execute(
+        "INSERT INTO t SELECT value / 2 * 128 + value % 2, value, value % 10
+         FROM generate_series(0, 131999)",
+        (),
+    )
+    .unwrap();
+    db.engine().seal_for_test().unwrap();
+    db
 }
 
 /// (rows, sum of v, sum of ids) of a statement that gives id and v, and how
@@ -204,6 +220,92 @@ fn a_snapshot_keeps_the_rows_deleted_after_it() {
     db.execute("DELETE FROM t WHERE w = 1", ()).unwrap();
     assert_eq!(read_in(&mut old, ALL), (before, 1));
     assert_eq!(read(&db, ALL), ((8_000, 40_004_000, 40_004_000), 1));
+}
+
+#[test]
+fn ids_too_far_apart_for_a_bit_each_are_shown_and_passed_over_one_by_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed_pairs(dir.path());
+    // The first passes over the deletes by their hot versions as well
+    let sums = [
+        "SELECT COUNT(*), SUM(v) FROM t",
+        "SELECT COUNT(*), SUM(v) FROM t WHERE v >= 0",
+    ];
+    let one = "SELECT id, v FROM t WHERE w + 0 = 1";
+    let ones = (13_200, 871_147_200, 55_752_589_200);
+
+    // The first of every fifth pair goes, the second stays
+    db.execute("DELETE FROM t WHERE w = 0", ()).unwrap();
+    let left = (118_800, 7_840_800_000, 501_807_042_000);
+    assert_eq!(read(&db, ALL), (left, 1));
+    for sum in sums {
+        assert_eq!(read(&db, sum), ((1, 7_840_800_000, 118_800), 1), "{sum}");
+    }
+    assert_eq!(read(&db, one), (ones, 1));
+    let none = read(&db, "SELECT id, v FROM t WHERE w + 0 = 0").0;
+    assert_eq!(none, (0, 0, 0));
+
+    // The second goes too, after a snapshot that keeps it
+    let mut old = db
+        .begin_with_isolation(IsolationLevel::SnapshotIsolation)
+        .unwrap();
+    db.execute("DELETE FROM t WHERE w = 1", ()).unwrap();
+    assert_eq!(read_in(&mut old, ALL), (left, 1));
+    for sum in sums {
+        let summed = read_in(&mut old, sum).0;
+        assert_eq!(summed, (1, 7_840_800_000, 118_800), "{sum}");
+    }
+    let counts = "SELECT COUNT(*), COUNT(*) FROM t";
+    assert_eq!(read_in(&mut old, counts), ((1, 118_800, 118_800), 1));
+    assert_eq!(read_in(&mut old, one), (ones, 1));
+    let left = (105_600, 6_969_652_800, 446_054_452_800);
+    assert_eq!(read(&db, ALL), (left, 1));
+    for sum in sums {
+        assert_eq!(read(&db, sum).0, (1, 6_969_652_800, 105_600), "{sum}");
+    }
+    assert_eq!(read(&db, one).0, (0, 0, 0));
+}
+
+#[test]
+fn a_scan_keeps_a_row_deleted_while_it_reads_beside_one_deleted_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed_pairs(dir.path());
+    db.execute("DELETE FROM t WHERE w = 0", ()).unwrap();
+    let before = hidden_row_markings();
+    let mut rows = db.query(ALL, ()).unwrap();
+    let first = rows.next().unwrap().unwrap().get::<i64>(1).unwrap();
+    assert_eq!(hidden_row_markings(), before, "marks only further on");
+    db.execute("DELETE FROM t WHERE w = 1", ()).unwrap();
+    let before = hidden_row_markings();
+    let (n, v, _) = totals(rows);
+    assert_eq!((n + 1, v + first), (118_800, 7_840_800_000));
+    assert_eq!(hidden_row_markings() - before, 1);
+}
+
+#[test]
+fn an_aggregate_stops_between_the_rows_it_looks_up_past_the_marking() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed_pairs(dir.path());
+    db.execute("DELETE FROM t WHERE w = 0", ()).unwrap();
+    let tx = db.engine().begin_transaction().unwrap();
+    let table = tx.get_table("t").unwrap();
+    let mut stops = 0;
+    loop {
+        pass_deadline_after_here(DeadlineSite::StorageRead, stops);
+        let marked = hidden_row_markings();
+        let sum = table.sum_column(1, an_hour_away());
+        keep_deadlines();
+        match sum {
+            Err(Error::QueryCancelled) => stops += 1,
+            sum => {
+                assert_eq!(hidden_row_markings() - marked, 1);
+                assert!(sum.unwrap().is_some());
+                break;
+            }
+        }
+    }
+    // Once for every 4096 of the 132000 rows
+    assert!(stops >= 33, "{stops} stops");
 }
 
 #[test]

@@ -34,6 +34,11 @@ const SHORT_READ: usize = 1024;
 const THEN_ASKED: usize = 8;
 /// Bits the marks may take for each row the read may ask for
 const BITS_PER_ROW: u64 = 64;
+/// Bits the marks may take however far the ids lie apart, 1 MiB, or these for
+/// each tombstone when that is more. Ids that need more share a bit with the
+/// ones next to them, and a row whose bit is set is looked up
+const MOST_BITS: u64 = 1 << 23;
+const BITS_PER_TOMBSTONE: u64 = 8;
 
 /// The ids one read of a table passes over in its volumes, shared by all of
 /// them: one view's, so a statement that reads the table twice has two
@@ -107,13 +112,31 @@ impl HiddenRows {
         (self.rows.load(Relaxed)).saturating_sub(begun.saturating_add(rows))
     }
 
-    /// Bits from the smallest to the largest id, None when the rows are too
-    /// few for them
-    fn span(&self) -> Option<usize> {
+    /// How many bits the smallest to the largest id take, and the shift that
+    /// turns an id's distance from the smallest into its bit; None when the
+    /// rows are too few for them
+    fn extent(&self) -> Option<(usize, u32)> {
         let (low, high) = (self.low.load(Relaxed), self.high.load(Relaxed));
-        let span = u64::try_from(high.checked_sub(low)?).ok()?.checked_add(1)?;
-        let most = (self.rows.load(Relaxed) as u64).saturating_mul(BITS_PER_ROW);
-        usize::try_from(span).ok().filter(|_| span <= most)
+        let last = u64::try_from(high.checked_sub(low)?).ok()?;
+        let for_rows = (self.rows.load(Relaxed) as u64).saturating_mul(BITS_PER_ROW);
+        let most = MOST_BITS.max(self.tombstones.len() as u64 * BITS_PER_TOMBSTONE);
+        // Whole words, so the last one stays within the bytes too
+        let most = most & !63;
+        let shift = u64::BITS - (last / most).leading_zeros();
+        (last < for_rows).then_some(((last >> shift) as usize + 1, shift))
+    }
+
+    /// How many of the rows are looked up although the marks are read, when
+    /// the hidden ids lie evenly: those hidden, and those whose bit another
+    /// id set. None when that is most of the rows
+    fn asked_again(&self) -> Option<u64> {
+        let (bits, shift) = self.extent()?;
+        if shift == 0 {
+            return Some(0);
+        }
+        let (rows, hidden) = (self.rows.load(Relaxed) as u64, self.len() as u64);
+        let again = hidden.saturating_add(rows.saturating_mul(hidden) / bits as u64);
+        (again <= rows / 2).then_some(again)
     }
 
     /// What marking still costs a volume with these ids; None when it reads
@@ -123,7 +146,7 @@ impl HiddenRows {
         if self.low.load(Relaxed) > low || self.high.load(Relaxed) < high {
             return None;
         }
-        self.span()?;
+        self.asked_again()?;
         Some(match self.marks.get() {
             Some(_) => 0,
             None => self.len().saturating_mul(MARK_COST),
@@ -139,7 +162,13 @@ impl HiddenRows {
             let unpaid = cost.saturating_sub(self.asked.load(Relaxed) * LOOKUP_COST);
             // The volumes to come share the marks
             let share = (unpaid as u64).saturating_mul(rows as u64) / left as u64;
-            share as usize + rows * ids.marks_cost() + rows / 128
+            let all = self.rows.load(Relaxed).max(1) as u64;
+            let again = self
+                .asked_again()
+                .unwrap_or(all)
+                .saturating_mul(rows as u64)
+                / all;
+            share as usize + rows * ids.marks_cost() + rows / 128 + again as usize * LOOKUP_COST
         });
         if locate <= marks.min(ask) {
             Way::Locate
@@ -155,6 +184,8 @@ impl HiddenRows {
     /// reads the marks, `usize::MAX` for all of them. A scan may stop at any
     /// row, so it marks only once it has asked for what that costs, and only
     /// for as many rows more
+    // Asked once for a row group: inlined, it costs the scan's loop registers
+    #[inline(never)]
     pub(super) fn asks_before_marks(&self, ids: &RowIds, rows: usize) -> usize {
         let later = self.begin(rows);
         let asked = self.asked.fetch_add(rows, Relaxed);
@@ -214,13 +245,31 @@ impl HiddenRows {
     fn mark(&self, sees: impl Fn(u64) -> bool, deadline: Deadline) -> Result<Marks> {
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::volume::hidden_rows_marked();
+        let (bits, shift) = self.extent().unwrap_or((0, 0));
+        let words = match shift {
+            0 => self.words(bits, |far| far, sees, deadline)?,
+            _ => self.words(bits, |far| far >> shift, sees, deadline)?,
+        };
         let low = self.low.load(Relaxed);
-        let span = self.span().unwrap_or(0);
-        let mut words = vec![0u64; span.div_ceil(64)].into_boxed_slice();
+        Ok(Marks { low, shift, words })
+    }
+
+    /// `bits` bits, set where `place` puts a hidden id by its distance from
+    /// the smallest
+    #[inline(always)]
+    fn words(
+        &self,
+        bits: usize,
+        place: impl Fn(u64) -> u64,
+        sees: impl Fn(u64) -> bool,
+        deadline: Deadline,
+    ) -> Result<Box<[u64]>> {
+        let low = self.low.load(Relaxed);
+        let mut words = vec![0u64; bits.div_ceil(64)].into_boxed_slice();
         let mut mark = |id: i64| {
             // Compared at 64 bits: a 32-bit `usize` would fold a far id onto a near one
-            let at = id.wrapping_sub(low) as u64;
-            if at < span as u64 {
+            let at = place(id.wrapping_sub(low) as u64);
+            if at < bits as u64 {
                 words[(at >> 6) as usize] |= 1 << (at & 63);
             }
         };
@@ -237,7 +286,44 @@ impl HiddenRows {
             deadline.charge_one(DeadlineSite::StorageRead, &mut unpaid)?;
             mark(id);
         }
-        Ok(Marks { low, words })
+        Ok(words)
+    }
+
+    /// Which of the ids at `positions`, 64 of them at most, are hidden from a
+    /// read that sees the commits `sees` does: bit 0 for the first. `marks`
+    /// are the read's own; where ids share a bit, those set are looked up
+    #[inline(always)]
+    pub(super) fn marked(
+        &self,
+        marks: &Marks,
+        ids: &RowIds,
+        positions: std::ops::Range<usize>,
+        sees: impl Fn(u64) -> bool,
+    ) -> u64 {
+        match marks.shift {
+            0 => marks.hidden(ids, positions),
+            _ => self.marked_or_asked(marks, ids, positions, sees),
+        }
+    }
+
+    #[inline(never)]
+    fn marked_or_asked(
+        &self,
+        marks: &Marks,
+        ids: &RowIds,
+        positions: std::ops::Range<usize>,
+        sees: impl Fn(u64) -> bool,
+    ) -> u64 {
+        let mut room = [0; 64];
+        let ids = ids_at(ids, positions, &mut room);
+        let mut maybe = marks.near(ids);
+        let mut gone = 0;
+        while maybe != 0 {
+            let at = maybe.trailing_zeros();
+            maybe &= maybe - 1;
+            gone |= u64::from(self.hides(ids[at as usize], &sees)) << at;
+        }
+        gone
     }
 }
 
@@ -269,10 +355,15 @@ pub(super) struct ShownWindow {
 
 impl ShownWindow {
     /// The rows at `positions` as the marks tell
-    pub(super) fn read(&mut self, marks: &Marks, ids: &RowIds, positions: std::ops::Range<usize>) {
+    pub(super) fn read(
+        &mut self,
+        (hidden, marks, sees): (&HiddenRows, &Marks, impl Fn(u64) -> bool),
+        ids: &RowIds,
+        positions: std::ops::Range<usize>,
+    ) {
         (self.start, self.end) = (positions.start, positions.end);
         let shown = first_bits(positions.len());
-        self.bits = shown & !marks.hidden(ids, positions);
+        self.bits = shown & !hidden.marked(marks, ids, positions, sees);
     }
 
     /// The rows at `positions`, the id of each looked up
@@ -337,13 +428,23 @@ impl ShownWindow {
     }
 }
 
-/// A bit for each id from `low` on, set for a hidden one
+/// A bit for each `1 << shift` ids from `low` on, set when one is hidden
 pub(super) struct Marks {
     low: i64,
+    shift: u32,
     words: Box<[u64]>,
 }
 
 impl Marks {
+    /// Which of `ids`, 64 at most, have their bit set: bit 0 for the first
+    #[inline(always)]
+    fn near(&self, ids: &[i64]) -> u64 {
+        ids.iter().rfold(0, |bits, id| {
+            let at = id.wrapping_sub(self.low) as u64 >> self.shift;
+            bits << 1 | self.word((at >> 6) as usize) >> (at & 63) & 1
+        })
+    }
+
     #[inline(always)]
     fn word(&self, at: usize) -> u64 {
         self.words.get(at).copied().unwrap_or(0)
@@ -415,6 +516,43 @@ mod tests {
         assert_eq!(hidden_positions(marks, &range), [0, 63, 64, 100, 129]);
         assert_eq!(hidden_positions(marks, &packed), [0, 64, 199]);
         assert_eq!(hidden_positions(marks, &unordered), [2]);
+    }
+
+    #[test]
+    fn ids_that_share_a_bit_are_told_apart_by_a_lookup() {
+        let near: Vec<i64> = (0..64).collect();
+        let ids = RowIds::from([near.as_slice(), &[1 << 26]].concat());
+        let hidden = HiddenRows::new(tombstones(&[1, 3, 40]), [5].into_iter().collect());
+        hidden.will_read(&ids, 1 << 21);
+        let marks = hidden.marks(|_| true, Deadline::NONE).unwrap();
+        // 16 ids for a bit: 0..16 and 32..48 have theirs set
+        assert_eq!(marks.near(&near), 0xffff_0000_ffff);
+        let gone = |sees| hidden.marked(marks, &ids, 0..64, |_| sees);
+        assert_eq!(gone(true), 1 << 1 | 1 << 3 | 1 << 5 | 1 << 40);
+        assert_eq!(gone(false), 1 << 5);
+        assert_eq!(hidden.marked(marks, &ids, 64..65, |_| true), 0);
+    }
+
+    #[test]
+    fn marks_take_a_mebibyte_or_a_byte_for_each_tombstone_at_most() {
+        let words = |tombstones: &TombstoneSet, last: i64| {
+            let hidden = HiddenRows::new(tombstones.clone(), KeySet::default());
+            hidden.will_read(&RowIds::range(0, 1), 1 << 30);
+            hidden.will_read(&RowIds::range(last, 1), 1);
+            let marks = hidden.marks(|_| true, Deadline::NONE).unwrap();
+            (marks.words.len(), marks.shift)
+        };
+        let few = tombstones(&[7]);
+        assert_eq!(words(&few, (1 << 23) - 1), (1 << 17, 0));
+        assert_eq!(words(&few, 1 << 23), ((1 << 16) + 1, 1));
+        assert_eq!(words(&few, (1 << 36) - 1), (1 << 17, 13));
+        let many = tombstones(&(0..1_100_000).collect::<Vec<_>>());
+        assert_eq!(words(&many, 8_799_999), (137_500, 0));
+        assert_eq!(words(&many, 8_800_000), (68_751, 1));
+        // 1_100_001 bytes hold no word more
+        let one_more = tombstones(&(0..1_100_001).collect::<Vec<_>>());
+        assert_eq!(words(&one_more, 8_799_999), (137_500, 0));
+        assert_eq!(words(&one_more, 8_800_007), (68_751, 1));
     }
 
     #[test]
