@@ -231,6 +231,53 @@ fn a_mixed_read_below_the_reopen_is_refused_with_the_clock_set_back() {
     fp::COMMIT_CLOCK_SHIFT.store(0, Ordering::Release);
 }
 
+/// A RESTORE brings the history back, and of a table without system
+/// versioning the rows alone: a time before it that both are read at has no
+/// answer
+#[test]
+fn a_mixed_read_below_a_restore_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "CREATE TABLE d (id INTEGER PRIMARY KEY, n INTEGER)");
+    run(&db, "INSERT INTO t VALUES (1, 0, 'a')");
+    run(&db, "INSERT INTO d VALUES (1, 0)");
+    let commit = |n: i64| {
+        run(&db, "BEGIN");
+        run(&db, &format!("UPDATE t SET n = {n}"));
+        run(&db, &format!("UPDATE d SET n = {n}"));
+        run(&db, "COMMIT");
+        last_commit(&db)
+    };
+    let mixed = "SELECT t.n, d.n FROM t AS OF TIMESTAMP $1 \
+                 JOIN d AS OF TIMESTAMP $1 ON t.id = d.id";
+    let stamp = commit(1);
+    let between = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    run(&db, "UPDATE d SET n = 5");
+    assert_eq!(rows(&db, mixed, between), ["1|1"]);
+    run(&db, "PRAGMA SNAPSHOT");
+    let lost = commit(2);
+    run(&db, "PRAGMA RESTORE");
+
+    // Refused as out of reach, never by the bounds of a commit before it
+    for time in [between, stamp - 1, stamp, lost] {
+        let read = answer(&db, mixed, time);
+        let refused = (read.as_ref()).is_err_and(|error| error.contains("commit log reaches"));
+        assert!(refused, "{time}: {read:?}");
+    }
+    let alone = "SELECT n FROM t AS OF TIMESTAMP $1";
+    assert_eq!(rows(&db, alone, stamp - 1), ["0"]);
+    assert_eq!(rows(&db, alone, stamp), ["1"]);
+    assert_eq!(rows(&db, alone, lost), ["1"], "the restore undid it");
+    assert_eq!(rows(&db, mixed, i64::MAX), ["1|5"]);
+    let next = commit(3);
+    assert_eq!(rows(&db, alone, next - 1), ["1"]);
+    assert_eq!(rows(&db, mixed, i64::MAX), ["3|3"]);
+}
+
 /// A column added later is in the history after the two times, and the rows
 /// written before it show its default: every way the table is read gives its
 /// own column order
