@@ -26,6 +26,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use stoolap::core::{Operator, Result as CoreResult, Value};
+use stoolap::executor::DeadlineSite;
 use stoolap::functions::{
     global_registry, FunctionDataType, FunctionInfo, FunctionSignature, FunctionType,
     ScalarFunction,
@@ -281,6 +282,38 @@ fn a_waiting_read_ends_at_its_deadline() {
         assert!(matches!(error, Error::QueryCancelled), "{error:?}");
     });
     assert_eq!(at(&db, VERSIONED, NOW).unwrap(), ["1"]);
+}
+
+/// The history rows are added to the table's within the deadline: time used
+/// up as they were read stops the read, and so does time used up among them
+#[test]
+fn a_read_adding_its_history_ends_at_its_deadline() {
+    let _guard = FailpointGuard::new();
+    let db = Database::open("memory://versioning_as_of_merge_deadline").unwrap();
+    tables(&db);
+    run(
+        &db,
+        "INSERT INTO v SELECT value, 0 FROM generate_series(2, 5000)",
+    );
+    let time = nanos(&db, "SELECT valid_from FROM v WHERE id = 2");
+    run(&db, "UPDATE v SET n = 1");
+    let read = |stop: Option<fn()>| {
+        if let Some(stop) = stop {
+            fp::before_history_merge(stop);
+        }
+        let read = db.query_with_timeout(VERSIONED, (time,), 3_600_000);
+        let count = read.and_then(|rows| rows.collect::<Result<Vec<_>, _>>().map(|r| r.len()));
+        fp::keep_deadlines();
+        count
+    };
+    assert_eq!(
+        read(Some(fp::pass_deadline_checks_here)),
+        Err(Error::QueryCancelled)
+    );
+    // Every check passes: only a charge between two rows stops this one
+    let among = || fp::pass_deadline_at_here(DeadlineSite::StorageRead);
+    assert_eq!(read(Some(among)), Err(Error::QueryCancelled));
+    assert_eq!(read(None), Ok(5000));
 }
 
 /// The commits a statement's own time falls among may be let go while its

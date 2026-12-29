@@ -638,24 +638,11 @@ impl Executor {
             mask
         });
         let images = rows_asked(&*history, &past, needed.as_deref(), deadline)?;
-        let leading = (places.iter().enumerate()).all(|(at, &place)| at == place);
-        rows.reserve(images.len());
-        for (_, mut image) in images {
-            let row = match leading && !image.is_shared() {
-                true => {
-                    image.truncate(places.len());
-                    image
-                }
-                false => {
-                    let values = places.iter().map(|&place| image.take_or_clone(place));
-                    Row::from_values(values.collect())
-                }
-            };
-            // The key is the row's id in the table
-            let Some(&Value::Integer(id)) = row.get(key_at) else {
-                return Err(Error::internal("a history row without its table's key"));
-            };
-            rows.push((id, row));
+        #[cfg(feature = "test-failpoints")]
+        super::failpoints::history_read();
+        match deadline.is_none() {
+            true => merge_images::<false>(&mut rows, images, &places, key_at, deadline)?,
+            false => merge_images::<true>(&mut rows, images, &places, key_at, deadline)?,
         }
         holds(&*table, name)?;
         holds(&*history, &history_name)?;
@@ -664,7 +651,9 @@ impl Executor {
             if asks.reads.needs_key_order(ctx) {
                 AsOfPath::KeyOrder.taken();
                 if !rows.is_sorted_by_key(|(id, _)| *id) {
+                    deadline.check()?;
                     rows.sort_by_key(|(id, _)| *id);
+                    deadline.check()?;
                 }
             } else {
                 AsOfPath::Unordered.taken();
@@ -675,6 +664,45 @@ impl Executor {
     }
 }
 
+/// Adds the history rows `images` to `rows`, each as a row of the table,
+/// whose columns stand at `places` and whose key is column `key_at`;
+/// `deadline` is charged when `TIMED`
+fn merge_images<const TIMED: bool>(
+    rows: &mut RowVec,
+    images: RowVec,
+    places: &[usize],
+    key_at: usize,
+    deadline: Deadline,
+) -> Result<()> {
+    if TIMED {
+        deadline.check()?;
+    }
+    let leading = (places.iter().enumerate()).all(|(at, &place)| at == place);
+    let mut unpaid = 0;
+    rows.reserve(images.len());
+    for (_, mut image) in images {
+        if TIMED {
+            deadline.charge_one(DeadlineSite::StorageRead, &mut unpaid)?;
+        }
+        let row = match leading && !image.is_shared() {
+            true => {
+                image.truncate(places.len());
+                image
+            }
+            false => {
+                let values = places.iter().map(|&place| image.take_or_clone(place));
+                Row::from_values(values.collect())
+            }
+        };
+        // The key is the row's id in the table
+        let Some(&Value::Integer(id)) = row.get(key_at) else {
+            return Err(Error::internal("a history row without its table's key"));
+        };
+        rows.push((id, row));
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "test-failpoints"))]
 mod tests {
     use std::sync::Arc;
@@ -682,6 +710,32 @@ mod tests {
     use super::*;
     use crate::storage::config::Config;
     use crate::storage::mvcc::MVCCEngine;
+
+    /// A deadline passed as the history was read stops the merge before it
+    /// takes room for a row
+    #[test]
+    fn a_passed_deadline_stops_the_merge_before_it_starts() {
+        use crate::common::failpoints::{an_hour_away, keep_deadlines, pass_deadline_checks_here};
+        let _guard = crate::storage::failpoints::guard();
+        let images = || -> RowVec {
+            let row = |id| (id, Row::from_values(vec![Value::Integer(id)]));
+            let mut images = RowVec::new();
+            images.extend((0..3).map(row));
+            images
+        };
+        let merge = |rows: &mut RowVec| {
+            let places = [0];
+            merge_images::<true>(rows, images(), &places, 0, an_hour_away())
+        };
+        let mut rows = RowVec::from_vec(Vec::new());
+        pass_deadline_checks_here();
+        let stopped = merge(&mut rows);
+        keep_deadlines();
+        assert_eq!(stopped, Err(Error::QueryCancelled));
+        assert_eq!(rows.capacity(), 0);
+        merge(&mut rows).unwrap();
+        assert_eq!(rows.len(), 3);
+    }
 
     /// The table and its history leave NULL what no one asked for, and give
     /// the rest in the table's column order
