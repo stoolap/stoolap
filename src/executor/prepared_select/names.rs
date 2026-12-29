@@ -42,6 +42,8 @@ pub(super) struct ScopeTable {
     rowids: SmallVec<[(usize, Option<usize>); 2]>,
     /// The hidden columns of its stored tables, read by name alone
     hidden: SmallVec<[usize; 1]>,
+    /// The hidden slot that RETURNING cannot read from the row it writes
+    returning_hidden: Option<usize>,
     pub(super) row_aliases: RowAliases,
 }
 
@@ -75,6 +77,11 @@ impl ScopeTable {
             None => scope.rowids.push((0, None)),
         }
         Ok(scope)
+    }
+
+    pub(super) fn for_returning(mut self) -> Self {
+        self.returning_hidden = self.hidden.first().copied();
+        self
     }
 
     /// Whether column `at` is a row id slot, which no `*` shows
@@ -126,6 +133,7 @@ impl ScopeTable {
                 .filter(|(_, c)| c.hidden)
                 .map(|(at, _)| at)
                 .collect(),
+            returning_hidden: None,
             row_aliases: RowAliases::default(),
         }
     }
@@ -170,6 +178,7 @@ impl ScopeTable {
             merged,
             rowids,
             hidden,
+            returning_hidden: None,
             row_aliases: RowAliases::default(),
         }
     }
@@ -264,6 +273,7 @@ impl ScopeTable {
             merged,
             rowids: self.rowids.clone(),
             hidden: self.hidden.clone(),
+            returning_hidden: self.returning_hidden,
             row_aliases: RowAliases::new(self.lower.len(), aliases),
         }
     }
@@ -308,6 +318,7 @@ impl ScopeTable {
             merged: self.merged.clone(),
             rowids: self.rowids.clone(),
             hidden: self.hidden.clone(),
+            returning_hidden: self.returning_hidden,
             row_aliases: self.row_aliases.clone(),
         }
     }
@@ -339,6 +350,7 @@ impl ScopeTable {
             merged: self.merged.clone(),
             rowids: self.rowids.clone(),
             hidden: self.hidden.clone(),
+            returning_hidden: self.returning_hidden,
             row_aliases: self.row_aliases.clone(),
         }
     }
@@ -376,6 +388,7 @@ impl ScopeTable {
             merged: SmallVec::new(),
             rowids: SmallVec::new(),
             hidden: SmallVec::new(),
+            returning_hidden: None,
             row_aliases: RowAliases::default(),
         }
     }
@@ -470,6 +483,7 @@ impl ScopeTable {
             merged: SmallVec::new(),
             rowids: SmallVec::new(),
             hidden: SmallVec::new(),
+            returning_hidden: None,
             row_aliases: RowAliases::default(),
         })
     }
@@ -1220,10 +1234,13 @@ impl StatementWalk<'_> {
                     scopes: alias.map_or(&level.scopes[..], |(at, _)| &level.scopes[..=at]),
                 };
                 match near.bare(id) {
-                    Ok(Some((depth, index))) => match beyond(depth) {
-                        Some(depth) => self.outer(expr, depth, index),
-                        None => Ok(expr.clone()),
-                    },
+                    Ok(Some((depth, index))) => {
+                        near.check_read(depth, index)?;
+                        match beyond(depth) {
+                            Some(depth) => self.outer(expr, depth, index),
+                            None => Ok(expr.clone()),
+                        }
+                    }
                     // An alias of a statement around it is read at its run
                     Err(Error::ColumnNotFound(_)) if alias.is_some() => {
                         if matches!(alias, Some((_, true))) {
@@ -1241,22 +1258,15 @@ impl StatementWalk<'_> {
                 let named = level.scopes.iter().position(|scope| {
                     (scope.tables.iter()).any(|(name, _)| name.as_ref() == Some(qualifier))
                 });
-                match named.and_then(beyond) {
-                    Some(_) => {
-                        let (depth, index) =
-                            chain.qualified(qualifier, &q.name.value_lower, q.name.quoted, q)?;
-                        match beyond(depth) {
-                            Some(depth) => self.outer(expr, depth, index),
-                            None => Ok(expr.clone()),
-                        }
-                    }
-                    None => {
-                        if level.check != Check::Off {
-                            chain.qualified(qualifier, &q.name.value_lower, q.name.quoted, q)?;
-                        }
-                        Ok(expr.clone())
+                if named.and_then(beyond).is_some() || level.check != Check::Off {
+                    let (depth, index) =
+                        chain.qualified(qualifier, &q.name.value_lower, q.name.quoted, q)?;
+                    chain.check_read(depth, index)?;
+                    if let Some(depth) = beyond(depth) {
+                        return self.outer(expr, depth, index);
                     }
                 }
+                Ok(expr.clone())
             }
             Expression::Parameter(_) => {
                 (self.on)(Reach::Param(expr))?;
@@ -2170,6 +2180,14 @@ impl Chain<'_> {
     }
 
     pub(super) fn resolve(&self, expr: &Expression) -> Result<Resolved> {
+        let read = self.bind_name(expr)?;
+        if let Some((depth, index)) = read {
+            self.check_read(depth, index)?;
+        }
+        Ok(read)
+    }
+
+    pub(super) fn bind_name(&self, expr: &Expression) -> Result<Resolved> {
         match expr {
             Expression::Identifier(id) => self.bare(id),
             Expression::QualifiedIdentifier(q) => self
@@ -2182,6 +2200,17 @@ impl Chain<'_> {
                 .map(Some),
             _ => Ok(None),
         }
+    }
+
+    pub(super) fn check_read(&self, depth: usize, index: usize) -> Result<()> {
+        let scope = self.scopes[depth];
+        if scope.returning_hidden == Some(index) {
+            return Err(Error::invalid_argument(format!(
+                "RETURNING cannot name column '{}': the system versioning of its table keeps it",
+                scope.columns[index]
+            )));
+        }
+        Ok(())
     }
 
     /// The column `index` of the scope at `depth`, bound for the programs

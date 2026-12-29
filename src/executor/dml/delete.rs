@@ -37,8 +37,13 @@ impl Executor {
         ctx: &ExecutionContext,
         plan: Option<&NestedPlan>,
     ) -> Result<Box<dyn QueryResult>> {
+        let table_name = &stmt.table_name.value_lower;
+        let effective_name = stmt
+            .alias
+            .as_ref()
+            .map_or(table_name.as_str(), |a| a.value_lower.as_str());
         let shown;
-        let stmt = match self.write_admitted(&stmt.table_name.value_lower, &stmt.returning)? {
+        let stmt = match self.write_admitted_as(table_name, effective_name, &stmt.returning)? {
             Some(returning) => {
                 shown = DeleteStatement {
                     returning,
@@ -60,14 +65,6 @@ impl Executor {
             }
             None => ctx,
         };
-        // OPTIMIZATION: Use pre-computed lowercase name to avoid allocation per query
-        let table_name = &stmt.table_name.value_lower;
-        // Use alias if provided, otherwise use table name
-        let effective_name = stmt
-            .alias
-            .as_ref()
-            .map(|a| a.value_lower.as_str())
-            .unwrap_or(table_name.as_str());
 
         // Check if there's an active explicit transaction
         let mut active_tx = self.active_transaction.lock();
