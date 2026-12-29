@@ -14,6 +14,9 @@
 
 use parking_lot::Mutex;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64};
 
 use super::mvcc::run_hook;
@@ -81,6 +84,38 @@ pub(crate) fn wal_sync_fails_at(wal: &std::path::Path) -> bool {
         .lock()
         .as_deref()
         .is_some_and(|dir| wal.starts_with(dir))
+}
+
+/// The directory whose synced files are noted, and the length of each its
+/// last successful sync covered
+static SYNCED_FILES: Mutex<Option<(PathBuf, BTreeMap<PathBuf, u64>)>> = Mutex::new(None);
+
+/// Note each successful sync of a WAL file under `dir` from now on; None
+/// stops it. Called before the database opens, it misses no sync
+pub fn note_synced_files_under(dir: Option<&Path>) {
+    *SYNCED_FILES.lock() = dir.map(|dir| (dir.to_path_buf(), BTreeMap::new()));
+}
+
+/// Each noted file with the length its last successful sync covered
+pub fn synced_files() -> BTreeMap<PathBuf, u64> {
+    let noted = SYNCED_FILES.lock();
+    noted
+        .as_ref()
+        .map_or_else(BTreeMap::new, |(_, files)| files.clone())
+}
+
+/// The length a sync of `file` starting now covers
+pub(crate) fn length_to_sync(file: Option<&File>) -> Option<u64> {
+    Some(file?.metadata().ok()?.len())
+}
+
+/// The file at `path` is durable up to `length`
+pub(crate) fn file_synced(path: PathBuf, length: Option<u64>) {
+    if let (Some(length), Some((dir, files))) = (length, SYNCED_FILES.lock().as_mut())
+        && path.starts_with(dir)
+    {
+        files.insert(path, length);
+    }
 }
 
 /// Fail the search for the next WAL record past a damaged one with an I/O error
@@ -328,6 +363,7 @@ pub(super) fn reset() {
     WAL_CUT_FAIL.store(false, Release);
     WAL_SYNC_FAIL.store(false, Release);
     fail_wal_syncs_under(None);
+    note_synced_files_under(None);
     WAL_SCAN_READ_FAIL.store(false, Release);
     SNAPSHOT_WRITE_FAIL.store(false, Release);
     SNAPSHOT_SYNC_FAIL.store(false, Release);

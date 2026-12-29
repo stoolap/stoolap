@@ -61,6 +61,8 @@ mod rowid_fixture_test;
 mod snapshot_recovery_test;
 mod snapshot_system_test;
 mod stored_length_test;
+#[cfg(feature = "test-failpoints")]
+mod synced_copy;
 mod table_id_move_test;
 mod table_identity_test;
 mod timestamp_nanos_fixture_test;

@@ -17,15 +17,21 @@
 //! memory and in files, whatever cuts the statement and however the
 //! database opens again
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use stoolap::test_failpoints::{self as fp, FailpointGuard};
 use stoolap::{Database, Error};
 
+use crate::synced_copy::synced_copy;
+
 fn open(dir: &Path) -> Database {
+    open_in_mode(dir, "normal")
+}
+
+fn open_in_mode(dir: &Path, mode: &str) -> Database {
     let dsn = format!(
-        "file://{}?checkpoint_interval=0&checkpoint_on_close=off",
+        "file://{}?sync_mode={mode}&checkpoint_interval=0&checkpoint_on_close=off",
         dir.display()
     );
     Database::open(&dsn).unwrap_or_else(|e| panic!("the open failed: {e}"))
@@ -518,34 +524,43 @@ fn crash_image(from: &Path, to: &Path) {
     }
 }
 
+/// The log file of the database in `dir` that takes the next record
+fn last_log(dir: &Path) -> PathBuf {
+    let files = std::fs::read_dir(dir.join("wal")).unwrap();
+    let logs = files.map(|entry| entry.unwrap().path());
+    logs.filter(|path| path.extension().is_some_and(|kind| kind == "log"))
+        .max()
+        .unwrap()
+}
+
+fn log_length(dir: &Path) -> u64 {
+    std::fs::metadata(last_log(dir)).unwrap().len()
+}
+
+fn cut_log(dir: &Path, length: u64) {
+    let log = std::fs::OpenOptions::new().write(true).open(last_log(dir));
+    log.unwrap().set_len(length).unwrap();
+}
+
 /// The log of a crash inside the statement ends anywhere in what it wrote
 #[test]
 fn a_log_that_ends_inside_the_statement_opens_with_both_columns_or_neither() {
     let _guard = FailpointGuard::new();
-    let log = |dir: &Path| {
-        let files = std::fs::read_dir(dir.join("wal")).unwrap();
-        let logs = files.map(|entry| entry.unwrap().path());
-        logs.filter(|path| path.extension().is_some_and(|kind| kind == "log"))
-            .max()
-            .unwrap()
-    };
-    let length = |dir: &Path| std::fs::metadata(log(dir)).unwrap().len();
     let dir = tempfile::tempdir().unwrap();
     let (live, image) = (dir.path().join("live"), dir.path().join("image"));
     let db = open(&live);
     versioned_table(&db, false);
-    let start = length(&live);
+    let start = log_length(&live);
     let (from, to) = (live.clone(), image.clone());
     fp::after_versioning_recorded(move || crash_image(&from, &to));
     run(&db, &[ADD_BOTH[0]]);
     db.close().unwrap();
-    let end = length(&image);
+    let end = log_length(&image);
     assert!(start < end, "{start}, {end}");
     for length in (start..end).step_by(5).chain([end]) {
         let cut = dir.path().join(format!("cut_{length}"));
         crash_image(&image, &cut);
-        let file = std::fs::OpenOptions::new().write(true).open(log(&cut));
-        file.unwrap().set_len(length).unwrap();
+        cut_log(&cut, length);
         let db = open(&cut);
         let held = (columns(&db, "t"), columns(&db, "t_history"));
         let whole = match length == end {
@@ -580,6 +595,112 @@ fn a_crash_after_the_marker_opens_with_the_column_in_both_tables() {
         each_open(&image, |db, turn| {
             check_written(db, &format!("sealed: {sealed}, {turn}"));
         });
+    }
+}
+
+/// The database in `dir` holds column `c` in both tables, with its default
+/// in every row from before it, and takes what is written next, over every
+/// open
+fn check_both(dir: &Path, case: &str) {
+    let db = open(dir);
+    assert_eq!(columns(&db, "t"), "id n c", "{case}");
+    assert_eq!(
+        columns(&db, "t_history"),
+        "id n valid_from valid_to c",
+        "{case}"
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM t ORDER BY id"),
+        ["1|11|5", "2|20|5"],
+        "{case}"
+    );
+    assert_eq!(
+        rows(&db, "SELECT id, n, c FROM t_history ORDER BY id, valid_to"),
+        ["1|10|5", "3|30|5"],
+        "{case}"
+    );
+    run(&db, &[ADD_BOTH[1]]);
+    run(&db, &WRITES);
+    check_written(&db, case);
+    db.close().unwrap();
+    each_open(dir, |db, turn| {
+        check_written(db, &format!("{case}, {turn}"));
+    });
+}
+
+/// Each sync mode, with the rows of both tables hot and sealed
+const RETURNS: [(&str, bool); 4] = [
+    ("full", false),
+    ("full", true),
+    ("normal", false),
+    ("normal", true),
+];
+
+/// The statement syncs its records and their marker before it returns, in
+/// Normal mode as in Full: the synced part of the log ends with that marker
+#[test]
+fn the_log_synced_when_the_statement_returns_holds_the_column_of_both_tables() {
+    let _guard = FailpointGuard::new();
+    for (mode, sealed) in RETURNS {
+        let case = format!("{mode}, sealed: {sealed}");
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let (whole, short) = (dir.path().join("whole"), dir.path().join("short"));
+        fp::note_synced_files_under(Some(&live));
+        let db = open_in_mode(&live, mode);
+        versioned_table(&db, sealed);
+        run(&db, &[ADD_BOTH[0]]);
+        synced_copy(&live, &whole);
+        fp::note_synced_files_under(None);
+        db.close().unwrap();
+
+        crash_image(&whole, &short);
+        cut_log(&short, log_length(&whole) - 1);
+        check_both(&whole, &case);
+        let case = format!("{case}, a byte short");
+        check_neither(open(&short), &short, true, &case);
+    }
+}
+
+/// No close and no drop follows the statement, and nothing is written after
+/// it. The system keeps what an ended process wrote, synced or not: this
+/// says nothing about a loss of power
+#[test]
+fn a_process_that_ends_when_the_statement_returns_leaves_the_column_in_both_tables() {
+    const NAME: &str = "versioning_add_column_test::\
+        a_process_that_ends_when_the_statement_returns_leaves_the_column_in_both_tables";
+    const CHILD_DIR: &str = "STOOLAP_ADD_COLUMN_EXIT_DIR";
+    const CHILD_MODE: &str = "STOOLAP_ADD_COLUMN_EXIT_MODE";
+    const CHILD_SEALED: &str = "STOOLAP_ADD_COLUMN_EXIT_SEALED";
+    const RETURNED: i32 = 42;
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let dir = PathBuf::from(dir);
+        let db = open_in_mode(&dir, &std::env::var(CHILD_MODE).unwrap());
+        versioned_table(&db, std::env::var_os(CHILD_SEALED).is_some());
+        run(&db, &[ADD_BOTH[0]]);
+        let length = log_length(&dir).to_string();
+        std::fs::write(dir.with_extension("returned"), length).unwrap();
+        std::process::exit(RETURNED);
+    }
+
+    let _guard = FailpointGuard::new();
+    for (mode, sealed) in RETURNS {
+        let case = format!("{mode}, sealed: {sealed}");
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().join("files");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", NAME])
+            .env(CHILD_DIR, &files)
+            .env(CHILD_MODE, mode)
+            .env_remove(CHILD_SEALED);
+        if sealed {
+            child.env(CHILD_SEALED, "yes");
+        }
+        assert_eq!(child.status().unwrap().code(), Some(RETURNED), "{case}");
+        let returned = std::fs::read_to_string(files.with_extension("returned")).unwrap();
+        assert_eq!(log_length(&files).to_string(), returned, "{case}");
+        check_both(&files, &case);
     }
 }
 
