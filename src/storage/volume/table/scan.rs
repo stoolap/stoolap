@@ -105,9 +105,10 @@ impl SegmentedTable {
                 .check_schema_generation(self.schema_generation)?;
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::storage::failpoints::volume::cold_volumes_taken();
-            let tombstones_arc = &view.ts;
             self.segment_mgr
                 .insert_pending_tombstones_into(self.pending(), &mut hot_skip);
+            let hidden = HiddenRows::new(view.ts.clone(), hot_skip);
+            let sees = cut.shows_each(self.view.as_ref());
 
             let mut collected = 0usize;
             let mut cold_skipped = 0usize;
@@ -152,62 +153,68 @@ impl SegmentedTable {
                 let mut reader = super::writer::RowReader::new(Arc::clone(vol));
                 let row_ids = vol.row_ids()?;
                 let indexed = walk.is_some();
+                let named = indexed || positions.is_some();
                 let mut served = 0u64;
                 let (mut listed, mut plain) = (0usize, start);
-                // The walk or the positions name the rows; else every position
-                // of the range in turn
-                let mut next_position = move || -> Result<Option<usize>> {
-                    if let Some(walk) = walk.as_mut() {
-                        walk.next_position().map_err(side_read_failed)
+                let mut window = ShownWindow::default();
+                // The walk or the positions name the rows one by one; else the
+                // runs of the range not hidden, asked for some at a time
+                let mut next_run = |wanted: usize| -> Result<Option<std::ops::Range<usize>>> {
+                    let next = if let Some(walk) = walk.as_mut() {
+                        walk.next_position().map_err(side_read_failed)?
                     } else if let Some(positions) = positions.as_ref() {
-                        let next = positions.get(listed).copied();
                         listed += 1;
-                        Ok(next)
-                    } else if plain < end {
-                        plain += 1;
-                        Ok(Some(plain - 1))
+                        positions.get(listed - 1).copied()
                     } else {
-                        Ok(None)
+                        return window.next_run(&mut plain, end, wanted, |window, rows| {
+                            deadline.charge(DeadlineSite::StorageRead, rows.len())?;
+                            window.ask((&hidden, sees), row_ids, rows);
+                            Ok(())
+                        });
+                    };
+                    if next.is_some() {
+                        deadline.charge(DeadlineSite::StorageRead, 1)?;
                     }
+                    Ok(next.map(|i| i..i + 1))
                 };
-
-                while let Some(i) = next_position()? {
-                    deadline.charge(DeadlineSite::StorageRead, 1)?;
-                    let row_id = row_ids.at(i);
-                    if !self.shows_cold_row(cs, i, row_id, tombstones_arc, &hot_skip, &cut) {
-                        continue;
-                    }
-                    // For rows with a WHERE clause, we must evaluate the filter
-                    // even during the skip phase to get correct offset counting.
-                    if where_expr.is_some() {
-                        let row = reader.row(i, &cs.mapping)?;
-                        if let Some(expr) = where_expr
-                            && !passes(expr, fallible, &row)?
-                        {
+                while let Some(run) = next_run(remaining - collected)? {
+                    for i in run {
+                        let row_id = row_ids.at(i);
+                        if !cs.is_visible(i) || named && hidden.hides(row_id, sees) {
                             continue;
                         }
-                        // Skip without storing if still in offset range
-                        if cold_skipped < cold_skip {
-                            cold_skipped += 1;
-                        } else {
-                            result.push((row_id, row));
-                        }
-                    } else {
-                        // No WHERE: skip without materializing the row
-                        if cold_skipped < cold_skip {
-                            cold_skipped += 1;
-                        } else {
+                        // For rows with a WHERE clause, we must evaluate the filter
+                        // even during the skip phase to get correct offset counting.
+                        if where_expr.is_some() {
                             let row = reader.row(i, &cs.mapping)?;
-                            result.push((row_id, row));
+                            if let Some(expr) = where_expr
+                                && !passes(expr, fallible, &row)?
+                            {
+                                continue;
+                            }
+                            // Skip without storing if still in offset range
+                            if cold_skipped < cold_skip {
+                                cold_skipped += 1;
+                            } else {
+                                result.push((row_id, row));
+                            }
+                        } else {
+                            // No WHERE: skip without materializing the row
+                            if cold_skipped < cold_skip {
+                                cold_skipped += 1;
+                            } else {
+                                let row = reader.row(i, &cs.mapping)?;
+                                result.push((row_id, row));
+                            }
                         }
-                    }
-                    if indexed {
-                        served += 1;
-                    }
-                    collected += 1;
-                    if collected >= remaining {
-                        super::secondary::READS.count(&super::secondary::READS.rows, served);
-                        break 'outer;
+                        if indexed {
+                            served += 1;
+                        }
+                        collected += 1;
+                        if collected >= remaining {
+                            super::secondary::READS.count(&super::secondary::READS.rows, served);
+                            break 'outer;
+                        }
                     }
                 }
                 super::secondary::READS.count(&super::secondary::READS.rows, served);

@@ -140,6 +140,43 @@ fn a_short_or_selective_or_backward_read_marks_nothing() {
 }
 
 #[test]
+fn a_limit_passes_over_deleted_rows_and_stops_at_the_rows_it_wants() {
+    let dir = tempfile::tempdir().unwrap();
+    for step in [1, 3] {
+        let db = sealed(&dir.path().join(step.to_string()), step, 2);
+        // The newest volume is read first: 10,005, 10,015, .. 10,995 are left
+        // of its first 1,000 rows
+        db.execute(
+            "DELETE FROM t WHERE v BETWEEN 10000 AND 10999 AND w <> 5",
+            (),
+        )
+        .unwrap();
+        let mut tx = db.begin().unwrap();
+        tx.execute("DELETE FROM t WHERE v = 10995", ()).unwrap();
+        let mut names = |sql: &str| -> Vec<i64> {
+            let rows = tx.query(sql, ()).unwrap();
+            rows.map(|row| row.unwrap().get::<i64>(0).unwrap() / step)
+                .collect()
+        };
+        assert_eq!(names("SELECT id FROM t LIMIT 3"), [10_005, 10_015, 10_025]);
+        assert_eq!(
+            names("SELECT id FROM t LIMIT 4 OFFSET 97"),
+            [10_975, 10_985, 11_000, 11_001]
+        );
+        assert_eq!(
+            names("SELECT id FROM t WHERE w = 5 AND v >= 0 LIMIT 2 OFFSET 98"),
+            [10_985, 11_005]
+        );
+        // The last rows of the first volume read and the first of the next
+        assert_eq!(
+            names("SELECT id FROM t LIMIT 3 OFFSET 9097"),
+            [19_998, 19_999, 0]
+        );
+        assert_eq!(names("SELECT id FROM t LIMIT 100000").len(), 19_099);
+    }
+}
+
+#[test]
 fn a_scan_cut_to_one_volume_does_not_pay_for_the_others() {
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path(), 1, 1);

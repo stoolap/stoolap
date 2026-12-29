@@ -293,6 +293,12 @@ pub(crate) fn dictionary_group_candidates<'a>(
     Ok((decided, blocks))
 }
 
+/// The row a scanner stands on, never across two cache lines: it is taken by
+/// one load right after its two words are stored, and a load of two lines
+/// waits until those stores reach the cache
+#[repr(align(16))]
+struct CurrentRow(Row);
+
 pub struct VolumeScanner {
     /// Shared reference to the frozen volume
     volume: Arc<FrozenVolume>,
@@ -310,7 +316,7 @@ pub struct VolumeScanner {
     /// End position (exclusive) — may be less than row_count for filtered scans
     end_idx: usize,
     /// Current reconstructed row
-    current_row: Row,
+    current_row: CurrentRow,
     /// Where the current row lies in the volume
     current_pos: usize,
     /// Whether we have a valid current row
@@ -355,11 +361,9 @@ pub struct VolumeScanner {
     /// How many more rows a linear scan asks for before it reads the marks
     /// of all hidden rows
     asks_left: usize,
-    /// The rows a linear scan shows among the next 64, once it reads the marks
-    shown: Option<ShownWindow>,
-    /// The next 64 ids of a linear scan, loaded as it reaches them when
-    /// tombstones or pending deletes make it read every row's id
-    group_ids: super::row_ids::GroupRowIds,
+    /// The rows a linear scan shows among the next 64 at most, loaded as it
+    /// reaches them when some may be hidden
+    shown: ShownWindow,
     /// The statement view of the read: a tombstone counts only when it sees
     /// the commit
     pub view: Option<StatementView>,
@@ -686,7 +690,7 @@ impl VolumeScanner {
             project_cols: project,
             is_full_projection,
             current_idx: 0,
-            current_row: Row::new(),
+            current_row: CurrentRow(Row::new()),
             current_pos: 0,
             has_current: false,
             error: None,
@@ -703,8 +707,7 @@ impl VolumeScanner {
             asks_row_ids: false,
             asks_others: false,
             asks_left: usize::MAX,
-            shown: None,
-            group_ids: Default::default(),
+            shown: Default::default(),
             view: None,
             cut: CommitCut::every(),
             deadline: Deadline::NONE,
@@ -760,7 +763,7 @@ impl VolumeScanner {
             is_full_projection,
             current_idx: start_idx,
             end_idx,
-            current_row: Row::new(),
+            current_row: CurrentRow(Row::new()),
             current_pos: 0,
             has_current: false,
             error: None,
@@ -777,8 +780,7 @@ impl VolumeScanner {
             asks_row_ids: false,
             asks_others: false,
             asks_left: usize::MAX,
-            shown: None,
-            group_ids: Default::default(),
+            shown: Default::default(),
             view: None,
             cut: CommitCut::every(),
             deadline: Deadline::NONE,
@@ -862,7 +864,7 @@ impl VolumeScanner {
             is_full_projection: true,
             current_idx: 0,
             end_idx: 0,
-            current_row: Row::new(),
+            current_row: CurrentRow(Row::new()),
             current_pos: 0,
             has_current: false,
             error: None,
@@ -879,8 +881,7 @@ impl VolumeScanner {
             asks_row_ids: false,
             asks_others: false,
             asks_left: usize::MAX,
-            shown: None,
-            group_ids: Default::default(),
+            shown: Default::default(),
             view: None,
             cut: CommitCut::every(),
             deadline: Deadline::NONE,
@@ -1501,19 +1502,13 @@ impl VolumeScanner {
     fn should_skip_row(&self, idx: usize) -> bool {
         // Check pre-computed inter-volume visibility bitmap first (O(1) bit check).
         // A clear bit means a newer volume owns this row_id — skip without materialization.
-        if let Some(ref bm) = self.visibility_bitmap {
-            let word_idx = idx >> 6;
-            if word_idx < bm.len() && (bm[word_idx] >> (idx & 63)) & 1 == 0 {
-                return true;
-            }
+        if self.overridden(idx) {
+            return true;
         }
         if !self.asks_row_ids {
             return false;
         }
-        let rid = match self.group_ids.holds(idx) {
-            true => self.group_ids.at(idx),
-            false => self.volume.meta.row_ids.at(idx),
-        };
+        let rid = self.volume.meta.row_ids.at(idx);
         if let Some(commit_seq) = self.committed_tombstones.get(&rid)
             && self.cut.shows(commit_seq as i64, self.view.as_ref())
         {
@@ -1523,21 +1518,36 @@ impl VolumeScanner {
             && (self.hidden.as_ref()).is_some_and(|hidden| hidden.others.contains(&rid))
     }
 
-    /// Loads the 64 rows from the scan's position on, or those left in their
-    /// row group, as the marks of all hidden rows show them
+    /// Whether a newer volume has the row at `idx`: its bit in the
+    /// inter-volume visibility bitmap is clear
+    #[inline(always)]
+    fn overridden(&self, idx: usize) -> bool {
+        self.visibility_bitmap.as_ref().is_some_and(|bits| {
+            let word = bits.get(idx >> 6);
+            word.is_some_and(|word| word >> (idx & 63) & 1 == 0)
+        })
+    }
+
+    /// Loads which rows the scan shows from its position on, 64 at most and
+    /// none past their row group: their ids looked up, or read from the marks
+    /// once it has asked for as many rows as those cost
     #[inline(never)]
     fn load_shown(&mut self) -> Result<()> {
         let Some(hidden) = &self.hidden else {
             return Ok(());
         };
-        let (cut, view) = (&self.cut, self.view.as_ref());
-        let marks = hidden.marks(|seq| cut.shows(seq as i64, view), self.deadline)?;
-        let end = (self.current_idx + 64).min(self.next_group_boundary);
-        let group_ids = &mut self.group_ids;
-        let shown = (self.shown)
-            .get_or_insert_with(|| ShownWindow::reusing(std::mem::take(group_ids).into_ids()));
-        shown.load(marks, &self.volume.meta.row_ids, self.current_idx..end);
-        self.asks_row_ids = false;
+        let (from, ids) = (self.current_idx, &self.volume.meta.row_ids);
+        let sees = self.cut.shows_each(self.view.as_ref());
+        let left = self.next_group_boundary - from;
+        if self.asks_left < left.min(64) {
+            let marks = hidden.marks(sees, self.deadline)?;
+            self.shown.read(marks, ids, from..from + left.min(64));
+            self.asks_row_ids = false;
+        } else {
+            let rows = left.min(self.shown.ahead());
+            self.asks_left -= rows;
+            self.shown.ask((hidden, sees), ids, from..from + rows);
+        }
         Ok(())
     }
 
@@ -1570,9 +1580,9 @@ impl VolumeScanner {
             && let Some(needed) = self.needed_cols.as_deref()
         {
             let cache = self.group_cache.as_ref();
-            Self::write_needed(cache, &self.volume, needed, idx, &mut self.current_row)?;
+            Self::write_needed(cache, &self.volume, needed, idx, &mut self.current_row.0)?;
             return match &self.filter {
-                Some(filter) => passes(filter.as_ref(), self.filter_fallible, &self.current_row),
+                Some(filter) => passes(filter.as_ref(), self.filter_fallible, &self.current_row.0),
                 None => Ok(true),
             };
         }
@@ -1593,9 +1603,9 @@ impl VolumeScanner {
                 return Ok(false);
             }
             if self.is_full_projection {
-                self.current_row = full_row;
+                self.current_row.0 = full_row;
             } else {
-                self.current_row = Row::from_values(
+                self.current_row.0 = Row::from_values(
                     self.project_cols
                         .iter()
                         .map(|&col| {
@@ -1608,7 +1618,7 @@ impl VolumeScanner {
                 );
             }
         } else if let Some(mapping) = self.row_mapping() {
-            self.current_row = if !self.is_full_projection {
+            self.current_row.0 = if !self.is_full_projection {
                 self.volume
                     .get_row_mapped_projected(idx, mapping, &self.project_cols)?
             } else if let Some(mask) = &self.needed_cols {
@@ -1617,9 +1627,9 @@ impl VolumeScanner {
                 self.volume.get_row_mapped(idx, mapping)?
             };
         } else if !self.is_full_projection {
-            self.current_row = self.volume.get_row_projected(idx, &self.project_cols)?;
+            self.current_row.0 = self.volume.get_row_projected(idx, &self.project_cols)?;
         } else {
-            self.current_row = self.volume.get_row(idx)?;
+            self.current_row.0 = self.volume.get_row(idx)?;
         }
         Ok(true)
     }
@@ -1720,9 +1730,9 @@ impl VolumeScanner {
 
         // Project
         if self.is_full_projection {
-            self.current_row = full_row;
+            self.current_row.0 = full_row;
         } else {
-            self.current_row = Row::from_values(
+            self.current_row.0 = Row::from_values(
                 self.project_cols
                     .iter()
                     .map(|&col| {
@@ -1891,28 +1901,16 @@ impl VolumeScanner {
             }
 
             if self.hidden.is_some() {
-                if let Some(shown) = &self.shown {
-                    match shown.next_from(self.current_idx) {
-                        Some(at) => self.current_idx = at,
-                        None if self.current_idx < shown.end() => {
-                            self.current_idx = shown.end();
-                            continue;
-                        }
-                        None => {
-                            self.load_shown()?;
-                            continue;
-                        }
+                match self.shown.next_from(self.current_idx) {
+                    Some(at) => self.current_idx = at,
+                    None if self.current_idx < self.shown.end() => {
+                        self.current_idx = self.shown.end();
+                        continue;
                     }
-                } else if !self.group_ids.holds(self.current_idx) {
-                    let end = (self.current_idx + 64).min(self.next_group_boundary);
-                    let rows = end - self.current_idx;
-                    if self.asks_left < rows {
+                    None => {
                         self.load_shown()?;
                         continue;
                     }
-                    self.asks_left -= rows;
-                    self.group_ids
-                        .load(&self.volume.meta.row_ids, self.current_idx..end);
                 }
             }
 
@@ -1923,7 +1921,7 @@ impl VolumeScanner {
                 return Ok(false);
             }
 
-            if self.should_skip_row(self.current_idx) || self.past_skip_key(self.current_idx)? {
+            if self.overridden(self.current_idx) || self.past_skip_key(self.current_idx)? {
                 self.current_idx += 1;
                 continue;
             }
@@ -1974,7 +1972,7 @@ impl Scanner for VolumeScanner {
     }
 
     fn row(&self) -> &Row {
-        &self.current_row
+        &self.current_row.0
     }
 
     fn err(&self) -> Option<&Error> {
@@ -1995,13 +1993,13 @@ impl Scanner for VolumeScanner {
 
     fn take_row(&mut self) -> Row {
         self.has_current = false;
-        std::mem::take(&mut self.current_row)
+        std::mem::take(&mut self.current_row.0)
     }
 
     fn take_row_with_id(&mut self) -> (i64, Row) {
         let rid = self.current_row_id();
         self.has_current = false;
-        (rid, std::mem::take(&mut self.current_row))
+        (rid, std::mem::take(&mut self.current_row.0))
     }
 
     fn current_row_id(&self) -> i64 {

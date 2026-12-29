@@ -561,16 +561,26 @@ impl SegmentManager {
         out: &mut crate::core::RowVec,
     ) -> crate::core::Result<()> {
         let ts = self.tombstones.read().snapshot();
-        let (seg_ids, segments) = {
+        // Few volumes are listed in place
+        let (mut few, many);
+        let (seg_ids, segments): (&[(u64, i64, i64)], _) = {
             let manifest = self.manifest.read();
-            let seg_ids: Vec<(u64, i64, i64)> = manifest
-                .segments
-                .iter()
-                .rev()
-                .map(|m| (m.segment_id, m.min_row_id, m.max_row_id))
-                .collect();
+            let oldest_first = manifest.segments.iter();
+            let listed = oldest_first.map(|m| (m.segment_id, m.min_row_id, m.max_row_id));
             let segments = Arc::clone(&*self.segments.read());
-            (seg_ids, segments)
+            few = [(0, 0, 0); 16];
+            match few.get_mut(..listed.len()) {
+                Some(few) => {
+                    for (slot, volume) in few.iter_mut().zip(listed) {
+                        *slot = volume;
+                    }
+                    (few, segments)
+                }
+                None => {
+                    many = listed.collect::<Vec<_>>();
+                    (&many, segments)
+                }
+            }
         };
         #[cfg(feature = "test-failpoints")]
         let mut looked_up = false;
@@ -583,7 +593,7 @@ impl SegmentManager {
             if ts.get(&row_id).is_some_and(|seq| cut.sees(seq as i64)) {
                 continue;
             }
-            for (seg_id, min_id, max_id) in &seg_ids {
+            for (seg_id, min_id, max_id) in seg_ids.iter().rev() {
                 if row_id < *min_id || row_id > *max_id {
                     continue;
                 }

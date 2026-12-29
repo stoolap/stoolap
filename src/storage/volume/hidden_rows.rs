@@ -30,6 +30,8 @@ const MARK_COST: usize = 1;
 /// Rows a scan asks for one by one before it may mark, over the marks' own
 /// cost: a short read then never allocates the bits
 const SHORT_READ: usize = 1024;
+/// Rows a scan asks for at once when the first it asked for did not end it
+const THEN_ASKED: usize = 8;
 /// Bits the marks may take for each row the read may ask for
 const BITS_PER_ROW: u64 = 64;
 
@@ -168,6 +170,38 @@ impl HiddenRows {
         }
     }
 
+    /// Whether the row id is hidden from a read that sees the commits `sees`
+    /// does
+    #[inline]
+    pub(super) fn hides(&self, id: i64, sees: impl Fn(u64) -> bool) -> bool {
+        self.tombstones.get(&id).is_some_and(sees) || self.others.contains(&id)
+    }
+
+    /// [`Self::hides`] of the ids at `positions`, 64 of them at most: bit 0
+    /// for the first
+    pub(super) fn ask(
+        &self,
+        ids: &RowIds,
+        positions: std::ops::Range<usize>,
+        sees: impl Fn(u64) -> bool,
+    ) -> u64 {
+        if self.is_empty() {
+            return 0;
+        }
+        if positions.len() == 1 {
+            return u64::from(self.hides(ids.at(positions.start), sees));
+        }
+        let mut room = [0; 64];
+        let ids = ids_at(ids, positions, &mut room);
+        let mut gone = self.tombstones.among(ids, sees);
+        if !self.others.is_empty() {
+            for (at, id) in ids.iter().enumerate() {
+                gone |= u64::from(self.others.contains(id)) << at;
+            }
+        }
+        gone
+    }
+
     /// The marks of every id hidden from a read that sees the commits `sees`
     /// does, made by the first to ask
     pub(super) fn marks(&self, sees: impl Fn(u64) -> bool, deadline: Deadline) -> Result<&Marks> {
@@ -213,29 +247,81 @@ fn first_bits(count: usize) -> u64 {
     u64::MAX.checked_shr(64 - count as u32).unwrap_or(0)
 }
 
-/// The rows a scan shows among 64 of them at most, as the marks tell
+/// The ids at `positions`, 64 of them at most, unpacked into `room`
+#[inline(always)]
+fn ids_at<'a>(
+    ids: &RowIds,
+    positions: std::ops::Range<usize>,
+    room: &'a mut [i64; 64],
+) -> &'a [i64] {
+    let out = &mut room[..positions.len()];
+    ids.copy_to(positions, out);
+    out
+}
+
+/// The rows a scan shows among 64 of them at most
+#[derive(Default)]
 pub(super) struct ShownWindow {
     start: usize,
     end: usize,
     bits: u64,
-    ids: Vec<i64>,
 }
 
 impl ShownWindow {
-    /// A window of no rows yet, which unpacks ids into `ids`
-    pub(super) fn reusing(ids: Vec<i64>) -> Self {
-        Self {
-            start: 0,
-            end: 0,
-            bits: 0,
-            ids,
+    /// The rows at `positions` as the marks tell
+    pub(super) fn read(&mut self, marks: &Marks, ids: &RowIds, positions: std::ops::Range<usize>) {
+        (self.start, self.end) = (positions.start, positions.end);
+        let shown = first_bits(positions.len());
+        self.bits = shown & !marks.hidden(ids, positions);
+    }
+
+    /// The rows at `positions`, the id of each looked up
+    pub(super) fn ask(
+        &mut self,
+        (hidden, sees): (&HiddenRows, impl Fn(u64) -> bool),
+        ids: &RowIds,
+        positions: std::ops::Range<usize>,
+    ) {
+        (self.start, self.end) = (positions.start, positions.end);
+        let shown = first_bits(positions.len());
+        self.bits = shown & !hidden.ask(ids, positions, sees);
+    }
+
+    /// How many rows to ask for next: one at first, for a scan may stop at
+    /// it, then more each time
+    pub(super) fn ahead(&self) -> usize {
+        match self.end - self.start {
+            0 => 1,
+            asked => (asked * 2).clamp(THEN_ASKED, 64),
         }
     }
 
-    pub(super) fn load(&mut self, marks: &Marks, ids: &RowIds, positions: std::ops::Range<usize>) {
-        (self.start, self.end) = (positions.start, positions.end);
-        let shown = first_bits(positions.len());
-        self.bits = shown & !marks.hidden(ids, positions, &mut self.ids);
+    /// The first run of rows shown from `at` on and below `end`, past which
+    /// `at` then stands; `load` loads the rows it is given into the window:
+    /// the `wanted` the read has yet to take, and few past them
+    pub(super) fn next_run(
+        &mut self,
+        at: &mut usize,
+        end: usize,
+        wanted: usize,
+        mut load: impl FnMut(&mut Self, std::ops::Range<usize>) -> Result<()>,
+    ) -> Result<Option<std::ops::Range<usize>>> {
+        while *at < end {
+            match self.next_from(*at) {
+                Some(shown) => {
+                    let ahead = self.bits >> (shown - self.start);
+                    *at = shown + ahead.trailing_ones() as usize;
+                    return Ok(Some(shown..*at));
+                }
+                None if *at < self.end => *at = self.end,
+                None => {
+                    let most = wanted.clamp(2 * THEN_ASKED, 64);
+                    let rows = self.ahead().clamp(wanted.min(64), most);
+                    load(self, *at..end.min(*at + rows))?;
+                }
+            }
+        }
+        Ok(None)
     }
 
     #[inline(always)]
@@ -264,26 +350,22 @@ impl Marks {
     }
 
     /// Which of the ids at `positions`, 64 of them at most, are hidden: bit
-    /// 0 for the first. `scratch` takes the ids that must be unpacked
+    /// 0 for the first
     #[inline]
-    pub(super) fn hidden(
-        &self,
-        ids: &RowIds,
-        positions: std::ops::Range<usize>,
-        scratch: &mut Vec<i64>,
-    ) -> u64 {
+    pub(super) fn hidden(&self, ids: &RowIds, positions: std::ops::Range<usize>) -> u64 {
         if let Some((start, _)) = ids.as_range() {
             let first = (start + positions.start as i64).wrapping_sub(self.low) as usize;
             let (at, shift) = (first >> 6, first & 63);
             let bits = self.word(at) >> shift | self.word(at + 1) << 1 << (63 - shift);
             return bits & first_bits(positions.len());
         }
-        ids.copy_into(positions, scratch);
         let hidden = |id: &i64| {
             let at = id.wrapping_sub(self.low) as usize;
             self.word(at >> 6) >> (at & 63) & 1
         };
-        scratch.iter().rfold(0, |bits, id| bits << 1 | hidden(id))
+        let mut room = [0; 64];
+        let ids = ids_at(ids, positions, &mut room);
+        ids.iter().rfold(0, |bits, id| bits << 1 | hidden(id))
     }
 }
 
@@ -312,7 +394,7 @@ mod tests {
         let mut found = Vec::new();
         for from in (0..ids.len()).step_by(64) {
             let positions = from..(from + 64).min(ids.len());
-            let bits = marks.hidden(ids, positions, &mut Vec::new());
+            let bits = marks.hidden(ids, positions);
             found.extend((0..64).filter(|k| bits >> k & 1 == 1).map(|k| from + k));
         }
         found

@@ -42,6 +42,21 @@ pub(super) struct ShownPositions<'a> {
     pub(super) word: u64,
 }
 
+impl<'a> ShownPositions<'a> {
+    /// Those of `positions` whose bit is set
+    pub(super) fn within(bits: &'a [u64], positions: std::ops::Range<usize>) -> Self {
+        let first = positions.start / 64;
+        let word = bits.get(first).unwrap_or(&0);
+        Self {
+            bits: Some(bits),
+            rows: positions.end,
+            at: first + 1,
+            base: first * 64,
+            word: word & u64::MAX << (positions.start % 64),
+        }
+    }
+}
+
 impl Iterator for ShownPositions<'_> {
     type Item = usize;
 
@@ -371,20 +386,17 @@ impl SegmentedTable {
             None => vec![u64::MAX; rows.div_ceil(64)],
         };
         let mut cleared = false;
-        let mut hide = |i: usize| {
-            bits[i >> 6] &= !(1u64 << (i & 63));
-            cleared = true;
-        };
-        let mut ids = Vec::new();
+        let sees = cut.shows_each(self.view.as_ref());
         match hidden.way_for(row_ids, rows) {
             Way::Locate => {
+                let mut hide = |i: usize| {
+                    bits[i >> 6] &= !(1u64 << (i & 63));
+                    cleared = true;
+                };
                 let mut unpaid = 0;
                 for (id, seq) in tombstones.iter() {
                     deadline.charge_one(DeadlineSite::StorageRead, &mut unpaid)?;
-                    if let Some(i) = vol
-                        .locate(id)
-                        .filter(|_| self.is_tombstone_visible(seq, cut))
-                    {
+                    if let Some(i) = vol.locate(id).filter(|_| sees(seq)) {
                         hide(i);
                     }
                 }
@@ -396,25 +408,25 @@ impl SegmentedTable {
                 }
             }
             Way::Marks => {
-                let marks = hidden.marks(|seq| self.is_tombstone_visible(seq, cut), deadline)?;
+                let marks = hidden.marks(sees, deadline)?;
                 deadline.charge(DeadlineSite::StorageRead, rows)?;
                 for (at, word) in bits.iter_mut().enumerate() {
                     let from = at * 64;
-                    let gone = marks.hidden(row_ids, from..rows.min(from + 64), &mut ids);
+                    let gone = marks.hidden(row_ids, from..rows.min(from + 64));
                     *word &= !gone;
                     cleared |= gone != 0;
                 }
             }
             Way::Ask => {
-                for start in (0..row_ids.len()).step_by(CHARGE_BEAT) {
-                    let end = (start + CHARGE_BEAT).min(row_ids.len());
-                    deadline.charge(DeadlineSite::StorageRead, end - start)?;
-                    row_ids.copy_into(start..end, &mut ids);
-                    for (at, &id) in (start..).zip(&ids) {
-                        if hot_skip.contains(&id) || self.is_row_tombstoned(tombstones, id, cut) {
-                            hide(at);
-                        }
+                for (at, word) in bits.iter_mut().enumerate() {
+                    let from = at * 64;
+                    if from % CHARGE_BEAT == 0 {
+                        let beat = CHARGE_BEAT.min(rows - from);
+                        deadline.charge(DeadlineSite::StorageRead, beat)?;
                     }
+                    let gone = hidden.ask(row_ids, from..rows.min(from + 64), sees);
+                    *word &= !gone;
+                    cleared |= gone != 0;
                 }
             }
         }

@@ -74,6 +74,9 @@ pub(crate) const LOOKUP_COST: usize = 4;
 
 /// Positions per block of `Blocks`
 const BLOCK: usize = 64;
+/// Bits a read of `data` has from the one it names on, whatever its place in
+/// its byte
+const READ_BITS: u64 = 57;
 /// Bits of a block header that hold where its offsets start in `data`
 const START_BITS: u32 = 26;
 
@@ -134,8 +137,8 @@ impl Blocks {
         (lo, start, (head >> (32 + START_BITS)) as u32)
     }
 
-    /// The bits from bit `at` of `data` on, at least 57 of them, to be masked
-    /// to a width of at most 32
+    /// The bits from bit `at` of `data` on, at least `READ_BITS` of them, to be
+    /// masked to a width of at most 32
     #[inline(always)]
     fn read(&self, at: u64) -> u64 {
         let mut word = [0u8; 8];
@@ -162,19 +165,26 @@ impl Blocks {
     }
 
     /// Unpacks `positions` a block at a time, the block's parts read once
-    fn copy_into(&self, positions: std::ops::Range<usize>, out: &mut Vec<i64>) {
+    fn copy_to(&self, positions: std::ops::Range<usize>, mut out: &mut [i64]) {
         assert!(positions.start <= positions.end && positions.end <= self.len);
-        out.reserve(positions.len());
         let mut pos = positions.start;
         while pos < positions.end {
             let (lo, start, width) = Self::parts(self.heads[pos / BLOCK], self.min);
             let end = (pos / BLOCK * BLOCK + BLOCK).min(positions.end);
             let (mask, step) = (!(u64::MAX << width), u64::from(width));
-            let first = start + (pos % BLOCK) as u64 * step;
-            out.extend(
-                (0..(end - pos) as u64).map(|k| lo + (self.read(first + k * step) & mask) as i64),
-            );
-            pos = end;
+            let mut first = start + (pos % BLOCK) as u64 * step;
+            let (ids, rest) = std::mem::take(&mut out).split_at_mut(end - pos);
+            // Each read has the bits of this many ids whole
+            let whole = READ_BITS / step.max(1);
+            for ids in ids.chunks_mut(whole as usize) {
+                let mut offsets = self.read(first);
+                for id in ids {
+                    *id = lo + (offsets & mask) as i64;
+                    offsets >>= step;
+                }
+                first += whole * step;
+            }
+            (pos, out) = (end, rest);
         }
     }
 
@@ -404,16 +414,27 @@ impl RowIds {
     /// Replaces `out` with the ids of `positions`, for a loop over a row
     /// group to index a plain array; panics past the end, as a slice does
     pub fn copy_into(&self, positions: std::ops::Range<usize>, out: &mut Vec<i64>) {
-        out.clear();
+        out.resize(positions.len(), 0);
+        self.copy_to(positions, out);
+    }
+
+    /// Fills `out` with the ids of `positions`, as many as it is long
+    pub(crate) fn copy_to(&self, positions: std::ops::Range<usize>, out: &mut [i64]) {
+        assert_eq!(positions.len(), out.len());
         match &self.0 {
-            Repr::Range { .. } => out.extend(self.iter_range(positions)),
-            Repr::Offsets { base, offsets, .. } => out.extend(
-                offsets[positions]
-                    .iter()
-                    .map(|&offset| base + i64::from(offset)),
-            ),
-            Repr::Blocks(blocks) => blocks.copy_into(positions, out),
-            Repr::Full(ids) => out.extend_from_slice(&ids[positions]),
+            Repr::Range { start, len } => {
+                assert!(positions.end <= *len);
+                for (id, at) in out.iter_mut().zip(positions) {
+                    *id = start.wrapping_add(at as i64);
+                }
+            }
+            Repr::Offsets { base, offsets, .. } => {
+                for (id, &offset) in out.iter_mut().zip(&offsets[positions]) {
+                    *id = base + i64::from(offset);
+                }
+            }
+            Repr::Blocks(blocks) => blocks.copy_to(positions, out),
+            Repr::Full(ids) => out.copy_from_slice(&ids[positions]),
         }
     }
 
@@ -562,11 +583,6 @@ impl GroupRowIds {
     pub fn load(&mut self, ids: &RowIds, positions: std::ops::Range<usize>) {
         self.start = positions.start;
         ids.copy_into(positions, &mut self.ids);
-    }
-
-    /// The array, for another use of its memory
-    pub(crate) fn into_ids(self) -> Vec<i64> {
-        self.ids
     }
 
     /// The id at volume position `pos`, one of the loaded positions
@@ -792,6 +808,20 @@ mod tests {
         let mut group = GroupRowIds::default();
         group.load(&ids, 65..4_000);
         assert_eq!(group.at(3_999), expected[3_999]);
+    }
+
+    #[test]
+    fn packed_ids_of_every_width_are_copied_from_any_position() {
+        // A block of 64 ids 2^gap apart takes gap + 6 bits an id
+        for gap in 1..23 {
+            let expected: Vec<i64> = (0..200).map(|k| -7 + (k << gap)).collect();
+            let ids = RowIds::from(expected.clone());
+            assert!(ids.memory_size() < expected.len() * 4, "gap {gap}");
+            for positions in [0..200, 63..130, 64..128, 70..75, 191..200, 9..9] {
+                let copied = ids.to_vec(positions.clone());
+                assert_eq!(copied, expected[positions], "gap {gap}");
+            }
+        }
     }
 
     #[test]

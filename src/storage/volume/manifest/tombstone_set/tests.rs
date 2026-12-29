@@ -137,6 +137,30 @@ fn ids_of_one_group_stay_apart_and_out_of_an_older_snapshot() {
 }
 
 #[test]
+fn ids_asked_for_together_are_those_under_the_bound_that_the_read_sees() {
+    // All of one group, so most stand in the groups past it
+    let ids = colliding(64);
+    for table in [Table::new(200), Table::narrow_up_to(0, 200)] {
+        let mut now = over(table);
+        for (seq, &id) in ids[..30].iter().enumerate() {
+            now.insert(id, seq as u64);
+        }
+        let old = now.snapshot();
+        for (seq, &id) in ids[..50].iter().enumerate().skip(30) {
+            now.insert(id, seq as u64);
+        }
+        assert_eq!(old.among(&ids, |_| true), (1 << 30) - 1);
+        assert_eq!(now.among(&ids, |_| true), (1 << 50) - 1);
+        assert_eq!(now.among(&ids, |seq| seq >= 47), 0b111 << 47);
+        assert_eq!(now.among(&ids[48..53], |_| true), 0b11);
+        assert_eq!(now.among(&[], |_| true), 0);
+    }
+    assert_eq!(TombstoneSet::default().among(&ids, |_| true), 0);
+    let every: TombstoneSet = ids.iter().map(|&id| (id, 1)).collect();
+    assert_eq!(every.among(&ids, |_| true), u64::MAX);
+}
+
+#[test]
 fn a_removal_in_place_leaves_every_other_id_found() {
     // One group's overflow and spread ids together, removed one at a time
     let mut left: Vec<i64> = colliding(60);

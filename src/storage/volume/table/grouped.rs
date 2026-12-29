@@ -746,15 +746,22 @@ impl SegmentedTable {
                                 .is_some();
                             let calls = (vol, mapping, aggregates);
                             let rows = (preds, pairs, prefiltered, shown);
-                            let fed = match prefiltered {
-                                true => feed(
+                            let fed = match shown.0.as_deref() {
+                                _ if prefiltered => feed(
                                     candidates.iter().map(|&at| g_start + at),
                                     calls,
                                     (rows, computed),
                                     state,
                                     part,
                                 )?,
-                                false => feed(g_start..g_end, calls, (rows, computed), state, part)?,
+                                None => feed(g_start..g_end, calls, (rows, computed), state, part)?,
+                                Some(bits) => feed(
+                                    ShownPositions::within(bits, g_start..g_end),
+                                    calls,
+                                    (rows, computed),
+                                    state,
+                                    part,
+                                )?,
                             };
                             let Some(mut fed) = fed else {
                                 return Ok(false);

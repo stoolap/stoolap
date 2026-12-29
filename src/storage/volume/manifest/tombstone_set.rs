@@ -198,6 +198,56 @@ impl Table {
         }
     }
 
+    /// Which of `ids`, 64 at most, stand among the first `len` entries with a
+    /// sequence that `sees` accepts: bit 0 for the first
+    #[inline(always)]
+    fn among(&self, ids: &[i64], len: usize, sees: impl Fn(u64) -> bool) -> u64 {
+        let search = |id| {
+            let found = self.find_out_of_line(id, len);
+            found.is_some_and(|entry| sees(entry.seq.load(Relaxed)))
+        };
+        // From the last on, so each shifts those after it up
+        let ids = ids.iter().rev();
+        let Positions::Narrow(positions) = &self.positions else {
+            return ids.fold(0, |found, &id| found << 1 | u64::from(search(id)));
+        };
+        // What every search reads of the table, taken once
+        let (control, chunks) = (&self.control[..], &self.chunks[..]);
+        let (positions, mask) = (&positions[..control.len()], control.len() - 1);
+        let mut found = 0;
+        'ids: for &id in ids {
+            found <<= 1;
+            let hash = slot_hash(id);
+            let group = hash as usize & mask;
+            let word = control[group].load(Relaxed);
+            let mut hits = tagged(word, tag_of(hash));
+            while hits != 0 {
+                let position = positions[group][first_byte(hits)].load(Relaxed) as usize;
+                if position < len
+                    && let Some(chunk) = chunks.get(position / CHUNK)
+                    && let Some(chunk) = chunk.get()
+                    && let Some(entry) = chunk.get(position % CHUNK)
+                    && entry.id.load(Relaxed) == id
+                {
+                    found |= u64::from(sees(entry.seq.load(Relaxed)));
+                    continue 'ids;
+                }
+                hits &= hits - 1;
+            }
+            // Few ids went past the group their hash names
+            if word & HIGHS == 0 {
+                found |= u64::from(search(id));
+            }
+        }
+        found
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_out_of_line(&self, id: i64, len: usize) -> Option<&Entry> {
+        self.find(id, len).ok().map(|(_, entry)| entry)
+    }
+
     /// Writes an entry at a position no bound covers, then its bucket. Only
     /// the one writer of the table calls it, with room for the entry
     #[inline(always)]
@@ -370,6 +420,14 @@ impl TombstoneSet {
     #[inline(always)]
     pub fn contains_key(&self, id: &i64) -> bool {
         self.find(*id).is_some()
+    }
+
+    /// Which of `ids`, 64 at most, have a tombstone whose commit sequence
+    /// `sees` accepts: bit 0 for the first
+    #[inline]
+    pub(crate) fn among(&self, ids: &[i64], sees: impl Fn(u64) -> bool) -> u64 {
+        debug_assert!(ids.len() <= 64);
+        (self.table.as_ref()).map_or(0, |table| table.among(ids, self.len, sees))
     }
 
     /// Where the row id stands, and its entry

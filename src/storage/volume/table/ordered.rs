@@ -193,6 +193,7 @@ impl SegmentedTable {
             let mut skipped = 0usize;
             let mut hot_cursor: usize = 0;
 
+            let sees = cut.shows_each(self.view.as_ref());
             loop {
                 if result.len() >= limit {
                     break;
@@ -277,7 +278,7 @@ impl SegmentedTable {
                     if skip.contains(&rid) {
                         continue;
                     }
-                    if self.is_row_tombstoned(&tombstones_arc, rid, &cut) {
+                    if tombstones_arc.get(&rid).is_some_and(sees) {
                         continue;
                     }
 
