@@ -1688,6 +1688,7 @@ impl VersionStore {
         let Some(checker) = self.visibility_checker.as_ref() else {
             return false;
         };
+        let _held = crate::storage::held::HeldLock::enter();
         let reader = reader();
         let meter = (Deadline::NONE, &mut 0);
         let seen = chain_seen::<_, false>(&reader.over(&**checker), reader.txn_id, chain, meter);

@@ -18,10 +18,12 @@
 //! two have no single answer
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Once};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Once};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use stoolap::core::{Operator, Result as CoreResult, Value};
 use stoolap::functions::{
@@ -584,6 +586,50 @@ fn a_value_reads_the_open_transactions_number() {
     run(&db, "COMMIT");
 }
 
+/// Beside a read of the system-versioned table at a time, AS OF TRANSACTION
+/// reads by its number as it does alone, though both are given one value
+#[test]
+fn a_transactions_number_beside_a_time_is_read_as_it_is_alone() {
+    let _guard = FailpointGuard::new();
+    let db = Database::open("memory://versioning_as_of_number_beside").unwrap();
+    tables(&db);
+    let first = stamp(&db);
+    run(&db, "BEGIN");
+    let number = rows(&db, "SELECT CURRENT_TRANSACTION_ID()")[0]
+        .parse::<i64>()
+        .unwrap();
+    run(&db, "UPDATE v SET n = 1");
+    run(&db, "UPDATE d SET n = 1");
+    run(&db, "COMMIT");
+    run(&db, "UPDATE v SET n = 2");
+    run(&db, "UPDATE d SET n = 2");
+    for table in ["v", "d"] {
+        let alone = format!("SELECT n FROM {table} AS OF TRANSACTION $1");
+        assert_eq!(at(&db, &alone, number).unwrap(), ["1"]);
+        let refused = at(&db, &alone, NOW).unwrap_err();
+        let numbered = format!("{table} AS OF TRANSACTION $2 y");
+        for sql in [
+            format!("SELECT x.n, y.n FROM v AS OF TIMESTAMP $1 x JOIN {numbered} ON x.id = y.id"),
+            format!("SELECT x.n, y.n FROM {numbered} JOIN v AS OF TIMESTAMP $1 x ON x.id = y.id"),
+            format!(
+                "SELECT x.n, (SELECT y.n FROM {numbered} WHERE y.id = x.id) \
+                 FROM v AS OF TIMESTAMP $1 x"
+            ),
+        ] {
+            let prepared = db.prepare(&sql).unwrap();
+            for (time, expected) in [(first, "0|1"), (NOW, "2|1")] {
+                let values = vec![Value::Integer(time), Value::Integer(number)];
+                assert_eq!(read(&db, &sql, values).unwrap(), [expected], "{sql}");
+                let row = (prepared.query((time, number)).unwrap().next().unwrap()).unwrap();
+                let cells = [0, 1].map(|at| row.get::<i64>(at).unwrap().to_string());
+                assert_eq!(cells.join("|"), expected, "{sql}");
+            }
+            let one_value = sql.replace("$2", "$1");
+            assert_eq!(at(&db, &one_value, NOW).unwrap_err(), refused, "{sql}");
+        }
+    }
+}
+
 /// Two texts that differ in their time alone share one plan, each with the
 /// answer of its own
 #[test]
@@ -634,31 +680,101 @@ fn nested_read(db: &Database) -> Option<Error> {
     db.query_with_timeout(VERSIONED, (NOW,), 2_000).err()
 }
 
-fn assert_retryable(error: Option<Error>) {
+/// What a read refused under a lock of storage's ran inside
+const STATEMENT: &str = "another statement";
+
+/// What the nested read that was refused with `error` ran inside
+fn refused_inside(error: Option<Error>) -> &'static str {
     let error = error.expect("the nested read answered");
-    assert!(
-        matches!(error, Error::CommitInFlight { .. }) && error.is_retryable(),
-        "{error:?}"
-    );
+    match error {
+        Error::CommitInFlight { inside } if error.is_retryable() => inside,
+        error => panic!("{error:?}"),
+    }
 }
 
+/// Every call of storage that runs its caller's closure with a lock held,
+/// and a write through a handle
 #[test]
 fn a_read_from_a_storage_callback_does_not_wait_under_its_locks() {
     let _guard = FailpointGuard::new();
     let db = Database::open("memory://versioning_as_of_raw_callback").unwrap();
     tables(&db);
+    run(&db, "CREATE UNIQUE INDEX by_n ON v (n)");
+    run(&db, "CREATE INDEX by_both ON v (n, id)");
     held_commit(&db, &["UPDATE v SET n = 1 WHERE id = 1"], false, || {
-        let store = db.engine().get_version_store("v").unwrap();
+        let store = |table| db.engine().get_version_store(table).unwrap();
+        let v = store("v");
         let txn = db.engine().begin_transaction().unwrap();
-        let mut seen = 0;
-        store
-            .for_each_visible(&[1], txn.id().into(), Default::default(), |_, _| {
-                seen += 1;
-                assert_retryable(nested_read(&db));
-                true
-            })
+        // The calls whose closure's read was refused and what it ran inside;
+        // one that was not refused waited until its deadline
+        let refused = RefCell::new(BTreeMap::new());
+        let reads_in = |call: &str| {
+            if let Some(Error::CommitInFlight { inside }) = nested_read(&db) {
+                refused.borrow_mut().insert(call.to_string(), inside);
+            }
+        };
+        v.for_each_visible(&[1], txn.id().into(), Default::default(), |_, _| {
+            reads_in("each visible row");
+            true
+        })
+        .unwrap();
+        let reader = || {
+            reads_in("a row's reader");
+            txn.id().into()
+        };
+        assert!(v.has_decided_row(reader, 1, true));
+        v.for_each_unique_index(|_, _| {
+            reads_in("each unique index");
+            Ok(())
+        })
+        .unwrap();
+        let mut indexes = Vec::new();
+        v.for_each_index(|index, _| {
+            reads_in("each index");
+            indexes.push(Arc::clone(index));
+            Ok(())
+        })
+        .unwrap();
+        for index in indexes {
+            let kind = index.index_type();
+            let groups = index.for_each_group(&mut |_, _| {
+                reads_in(&format!("{kind:?} groups"));
+                Ok(false)
+            });
+            assert!(groups.is_none_or(|walked| walked.is_ok()));
+            let n = [Value::Integer(0)];
+            index.walk_prefix_ordered(&n, None, None, true, &mut |_, _| {
+                reads_in(&format!("{kind:?} prefix"));
+                false
+            });
+            index.walk_keys_ordered(true, &[true], usize::MAX, &mut |_, _| {
+                reads_in(&format!("{kind:?} keys"));
+                false
+            });
+        }
+        let mut set = |_, row| {
+            reads_in("an update's setter");
+            Ok((row, false))
+        };
+        let mut d = txn.get_table("d").unwrap();
+        d.update(ScanAccess::Seq, None, &mut set, Default::default())
             .unwrap();
-        assert_eq!(seen, 1);
+        let truncated = store("d").truncate_all_then(|| reads_in("a truncate's check"));
+        assert_eq!(truncated, Ok(1));
+        let under_locks = [
+            "BTree groups",
+            "MultiColumn keys",
+            "MultiColumn prefix",
+            "PrimaryKey groups",
+            "a row's reader",
+            "a truncate's check",
+            "each index",
+            "each unique index",
+            "each visible row",
+        ];
+        let mut expected = BTreeMap::from(under_locks.map(|call| (call.into(), STATEMENT)));
+        expected.insert("an update's setter".into(), "a write");
+        assert_eq!(refused.into_inner(), expected);
     });
     assert_eq!(at(&db, VERSIONED, NOW).unwrap(), ["1"]);
 }
@@ -668,6 +784,32 @@ fn indexed_tables(db: &Database) {
     tables(db);
     run(db, "INSERT INTO v VALUES (2, 7), (3, 7), (4, 7)");
     run(db, "CREATE INDEX by_n ON v (n)");
+}
+
+/// The first row of `v` that storage finds, by an index when `by_index`,
+/// with `n` 7 and AS_OF_PURE of its id `id`
+fn asked_by_storage(db: &Database, id: i64, by_index: bool) -> Vec<i64> {
+    let function = global_registry().get_scalar("AS_OF_PURE").unwrap();
+    let mut filter = AndExpr::new(vec![
+        Box::new(ComparisonExpr::eq("n", Value::Integer(7))),
+        Box::new(FunctionExpr::new(
+            function.into(),
+            vec![FunctionArg::Column("id".into())],
+            Operator::Eq,
+            Value::Integer(id),
+        )),
+    ]);
+    let txn = db.engine().begin_transaction().unwrap();
+    let table = txn.get_table("v").unwrap();
+    filter.prepare_for_schema(table.schema());
+    let plan = table.index_plan(&filter);
+    assert_eq!(plan.is_some(), by_index);
+    let access = plan.as_ref().map_or(ScanAccess::Seq, ScanAccess::Index);
+    let deadline = Default::default();
+    let rows = table
+        .collect_access_rows_with_limit_unordered(access, Some(&filter), 1, 0, deadline)
+        .unwrap();
+    rows.iter().map(|(id, _)| *id).collect()
 }
 
 /// An index read under a LIMIT asks its filter, a registered function's
@@ -681,36 +823,9 @@ fn a_read_from_a_filter_storage_asks_does_not_wait_under_its_locks() {
         let error = Rc::new(RefCell::new(None));
         let (noted, reader) = (Rc::clone(&error), db.clone());
         let nested = Box::new(move || *noted.borrow_mut() = nested_read(&reader));
-        let (ids, _) = asked(Some(nested), || {
-            let function = global_registry().get_scalar("AS_OF_PURE").unwrap();
-            let id = vec![FunctionArg::Column("id".into())];
-            let mut filter = AndExpr::new(vec![
-                Box::new(ComparisonExpr::eq("n", Value::Integer(7))),
-                Box::new(FunctionExpr::new(
-                    function.into(),
-                    id,
-                    Operator::Eq,
-                    Value::Integer(3),
-                )),
-            ]);
-            let txn = db.engine().begin_transaction().unwrap();
-            let table = txn.get_table("v").unwrap();
-            filter.prepare_for_schema(table.schema());
-            let plan = table.index_plan(&filter).unwrap();
-            let access = ScanAccess::Index(&plan);
-            let rows = table
-                .collect_access_rows_with_limit_unordered(
-                    access,
-                    Some(&filter),
-                    1,
-                    0,
-                    Default::default(),
-                )
-                .unwrap();
-            rows.iter().map(|(id, _)| *id).collect::<Vec<_>>()
-        });
+        let (ids, _) = asked(Some(nested), || asked_by_storage(&db, 3, true));
         assert_eq!(ids, [3]);
-        assert_retryable(error.take());
+        assert_eq!(refused_inside(error.take()), STATEMENT);
     });
 }
 
@@ -766,7 +881,7 @@ fn a_read_from_a_function_a_statement_calls_never_holds_the_commit_up() {
         let (answer, error) = outer.unwrap().join().unwrap();
         assert_eq!(answer, expected, "{sql}");
         if error.is_some() {
-            assert_retryable(error);
+            refused_inside(error);
         }
     }
 }
@@ -783,45 +898,80 @@ fn file_tables(dir: &tempfile::TempDir) -> Database {
     db
 }
 
-/// The update's function reads under the seal fence, a seal waits for the
+/// The error a read of `v` gives on this thread, inside a call that holds
+/// the seal fence of `v`, once a seal waits for that fence; and that seal
+fn nested_read_beside_a_seal(db: &Database) -> (Option<Error>, JoinHandle<Result<i64, Error>>) {
+    assert!(fp::under_seal_fence());
+    let sealer = db.clone();
+    let seal = std::thread::spawn(move || sealer.execute("PRAGMA CHECKPOINT", ()));
+    let begun = Instant::now();
+    while !db.engine().seal_at_fence_for_test("v") {
+        assert!(!seal.is_finished() && begun.elapsed() < WATCHDOG);
+        std::thread::yield_now();
+    }
+    (nested_read(db), seal)
+}
+
+/// The update's subquery reads under the seal fence, a seal waits for the
 /// fence and the commit for the seal: the read cannot wait for the commit
 #[test]
 fn a_read_from_a_function_an_update_calls_does_not_wait_beside_a_seal() {
     let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = file_tables(&dir);
-    let (answered, answer) = mpsc::channel();
-    let mut update = None;
+    let (mut update, mut seal) = (None, None);
     held_commit(&db, &["UPDATE v SET n = 1 WHERE id = 1"], false, || {
-        let (writer, reader, sealer) = (db.clone(), db.clone(), db.clone());
+        let (answered, answer) = mpsc::channel();
+        let (writer, reader) = (db.clone(), db.clone());
         update = Some(std::thread::spawn(move || {
             let nested = Box::new(move || {
-                let (begun, begins) = mpsc::channel();
-                let seal = std::thread::spawn(move || {
-                    begun.send(()).unwrap();
-                    let _ = sealer.execute("PRAGMA CHECKPOINT", ());
-                });
-                begins.recv_timeout(WATCHDOG).unwrap();
-                std::thread::sleep(Duration::from_millis(50));
-                answered.send(nested_read(&reader)).unwrap();
-                drop(seal);
+                answered.send(nested_read_beside_a_seal(&reader)).unwrap();
             });
-            let sql = "UPDATE v SET n = AS_OF_ASKED(n) + 1 WHERE id = 2";
+            let sql = "UPDATE v SET n = (SELECT AS_OF_ASKED(v.n) + 1) WHERE id = 2";
             asked(Some(nested), || writer.execute(sql, ())).0
         }));
-        assert_retryable(answer.recv_timeout(WATCHDOG / 4).unwrap());
+        let (error, waiting) = answer.recv_timeout(WATCHDOG).unwrap();
+        assert_eq!(refused_inside(error), STATEMENT);
+        seal = Some(waiting);
     });
     assert_eq!(update.unwrap().join().unwrap(), Ok(1));
+    assert!(seal.unwrap().join().unwrap().is_ok());
     assert_eq!(rows(&db, "SELECT n FROM v ORDER BY id"), ["1", "8"]);
 }
 
-/// An update's own AS OF waits before the update takes a lock
+/// So for a read whose filter storage asks with that fence alone held
+#[test]
+fn a_read_from_a_filter_asked_under_the_fence_does_not_wait_beside_a_seal() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = file_tables(&dir);
+    let mut seal = None;
+    held_commit(&db, &["UPDATE v SET n = 1 WHERE id = 1"], false, || {
+        let answer = Rc::new(RefCell::new(None));
+        let (noted, reader) = (Rc::clone(&answer), db.clone());
+        let nested = Box::new(move || {
+            *noted.borrow_mut() = Some(nested_read_beside_a_seal(&reader));
+        });
+        let (ids, _) = asked(Some(nested), || asked_by_storage(&db, 2, false));
+        assert_eq!(ids, [2]);
+        let (error, waiting) = answer.take().unwrap();
+        assert_eq!(refused_inside(error), STATEMENT);
+        seal = Some(waiting);
+    });
+    assert!(seal.unwrap().join().unwrap().is_ok());
+    assert_eq!(at(&db, VERSIONED, NOW).unwrap(), ["1", "7"]);
+}
+
+/// An update's own AS OF waits before the update takes a lock: a seal moves
+/// the rows of its table meanwhile
 #[test]
 fn an_update_waits_for_the_commit_before_it_takes_a_lock() {
     let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = file_tables(&dir);
-    let mut update = None;
+    // Leaves `v` alone with rows to seal
+    run(&db, "DROP TABLE d");
+    let (mut update, mut seal) = (None, None);
     held_commit(&db, &["UPDATE v SET n = 1 WHERE id = 1"], false, || {
         let (writer, sealer) = (db.clone(), db.clone());
         let (waits, waiting) = mpsc::channel();
@@ -835,11 +985,14 @@ fn an_update_waits_for_the_commit_before_it_takes_a_lock() {
             writer.execute(sql, (NOW,))
         }));
         waiting.recv_timeout(WATCHDOG).unwrap();
-        drop(std::thread::spawn(move || {
+        let (moved, moves) = mpsc::channel();
+        seal = Some(std::thread::spawn(move || {
+            fp::in_seal_after_rows_removed(move || moved.send(()).unwrap());
             sealer.execute("PRAGMA CHECKPOINT", ())
         }));
-        std::thread::sleep(Duration::from_millis(50));
+        moves.recv_timeout(WATCHDOG).unwrap();
     });
     assert_eq!(update.unwrap().join().unwrap(), Ok(1));
+    assert!(seal.unwrap().join().unwrap().is_ok());
     assert_eq!(rows(&db, "SELECT n FROM v ORDER BY id"), ["1", "9"]);
 }

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use crate::common::names::eq_names;
 use crate::common::{KeyMap, KeySet};
 use crate::core::{Error, Schema, Value};
+use crate::storage::held::HeldLock;
 use crate::storage::volume::side_index::SideIndexDef;
 use crate::storage::Index;
 use smallvec::SmallVec;
@@ -120,6 +121,7 @@ impl VersionStore {
         F: FnMut(&Arc<dyn Index>, Option<u64>) -> crate::core::Result<()>,
     {
         let indexes = self.indexes.read();
+        let _held = HeldLock::enter();
         for entry in indexes.values() {
             #[cfg(feature = "test-failpoints")]
             crate::storage::failpoints::mvcc::index_visited();
@@ -142,6 +144,7 @@ impl VersionStore {
         F: FnMut(&str, &Arc<dyn Index>) -> crate::core::Result<()>,
     {
         let indexes = self.indexes.read();
+        let _held = HeldLock::enter();
         for (name, entry) in indexes.iter() {
             if entry.index.is_unique() {
                 f(name, &entry.index)?;

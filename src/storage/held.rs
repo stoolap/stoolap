@@ -23,8 +23,8 @@ thread_local! {
     static HELD: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Counted for as long as it lives: a store's or an index's read lock held
-/// across a callback, or the read side of a table's seal fence
+/// Counted for as long as it lives: a store's or an index's lock held across
+/// a callback, or the read side of a table's seal fence
 pub(crate) struct HeldLock {
     /// Let go on the thread that took it
     on_this_thread: PhantomData<*const ()>,

@@ -1552,6 +1552,12 @@ impl SegmentManager {
         held
     }
 
+    /// Whether the seal fence is held for a seal, or one waits for it
+    #[cfg(feature = "test-failpoints")]
+    pub(crate) fn seal_at_fence(&self) -> bool {
+        self.seal_fence.try_read().is_none()
+    }
+
     /// Current generation of the segment set. Incremented when a segment is
     /// registered and when the set is cleared, so a reader that took it before
     /// sees every change that can take a row away.

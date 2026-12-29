@@ -374,9 +374,9 @@ impl TransactionRegistry {
     }
 
     /// What this thread runs inside that a commit past its stamp may wait
-    /// for: the DDL guard an index build holds, a write's or a read's locks
-    /// that a function or a closure it calls runs under, or the thread pool.
-    /// None for a statement run on its own
+    /// for: the DDL guard an index build holds, a write through a handle, a
+    /// statement's locks that a function or a closure it calls runs under,
+    /// or the thread pool. None for a statement run on its own
     fn may_hold_a_commit_up(&self) -> Option<&'static str> {
         if self.ddl_serial.is_owned_by_current_thread() {
             return Some("a DDL statement");
@@ -385,7 +385,7 @@ impl TransactionRegistry {
             return Some("a write");
         }
         if crate::storage::held::holds_lock() {
-            return Some("another read");
+            return Some("another statement");
         }
         // A worker sees no lock of the thread that waits for it, and a
         // commit may want the pool that waiting workers would fill

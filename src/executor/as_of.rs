@@ -72,10 +72,10 @@ impl StatementCut {
         self.bounds
     }
 
-    /// The time `table` is read at by `as_of`, an AS OF TIMESTAMP; None when
-    /// the read resolves it itself
+    /// The time `table` is read at by `as_of`; None when the read resolves
+    /// its point itself, as one AS OF TRANSACTION does
     pub(super) fn time_of(&self, table: &str, as_of: &AsOfClause) -> Result<Option<&ReadTime>> {
-        let Some(times) = &self.times else {
+        let Some(times) = self.times.as_ref().filter(|_| names_a_time(as_of)) else {
             return Ok(None);
         };
         let value = ExprKey::exact(&as_of.value);

@@ -113,6 +113,15 @@ impl MVCCEngine {
             .is_some_and(|mgr| mgr.has_unborn())
     }
 
+    /// Whether a seal of the table holds its fence or waits for it
+    #[cfg(feature = "test-failpoints")]
+    pub fn seal_at_fence_for_test(&self, table: &str) -> bool {
+        self.segment_managers
+            .read()
+            .get(&table.to_lowercase())
+            .is_some_and(|mgr| mgr.seal_at_fence())
+    }
+
     /// Marks one table's volumes idle and evicts them to metadata-only, so a
     /// test can read through the reload path. The epochs are local: the
     /// global eviction epoch does not move, and nothing else in the process
