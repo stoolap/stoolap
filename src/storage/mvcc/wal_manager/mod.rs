@@ -383,6 +383,7 @@ impl WALManager {
                 self.current_lsn.load(Ordering::Acquire),
                 Need::OwnSync,
                 true,
+                None,
             )
             .and_then(|()| {
                 if self.poisoned.load(Ordering::Acquire) {

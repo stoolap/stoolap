@@ -170,6 +170,62 @@ fn a_normal_commit_acknowledged_before_a_failed_rotation_survives() {
     assert_eq!(replayed(dir.path()), [1, 2]);
 }
 
+#[test]
+fn two_full_commits_wait_for_the_same_sync() {
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wal = wal(dir.path(), SyncMode::Full);
+    assert!(commit(&wal, 1));
+    insert(&wal, 10);
+    insert(&wal, 20);
+
+    std::thread::scope(|scope| {
+        let (a_buffered, marker_buffered) = mpsc::channel();
+        let (flush_a, a_can_flush) = mpsc::channel();
+        let (a_flushing, a_at_lock) = mpsc::channel();
+        let (a_done, a_outcome) = mpsc::channel();
+        let (b_syncing, b_drained) = mpsc::channel();
+        let (sync_b, b_can_sync) = mpsc::channel();
+        let (b_done, b_outcome) = mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        let wal = &wal;
+        scope.spawn(move || {
+            fp::after_record_buffered(move || {
+                a_buffered.send(()).unwrap();
+                a_can_flush.recv_timeout(timeout).unwrap();
+            });
+            fp::before_wal_sync(move || a_flushing.send(()).unwrap());
+            fp::before_retired_wait(|| panic!("A must not sync its already durable marker"));
+            a_done.send(wal.write_commit_marker(10)).unwrap();
+        });
+        marker_buffered.recv_timeout(timeout).unwrap();
+        scope.spawn(move || {
+            fp::before_retired_wait(move || {
+                b_syncing.send(()).unwrap();
+                b_can_sync.recv_timeout(timeout).unwrap();
+            });
+            b_done.send(wal.write_commit_marker(20)).unwrap();
+        });
+        b_drained.recv_timeout(timeout).unwrap();
+        flush_a.send(()).unwrap();
+        a_at_lock.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            a_outcome.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(matches!(
+            b_outcome.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        sync_b.send(()).unwrap();
+        assert!(b_outcome.recv_timeout(timeout).unwrap().is_ok());
+        assert!(a_outcome.recv_timeout(timeout).unwrap().is_ok());
+    });
+
+    drop(wal);
+    assert_eq!(replayed(dir.path()), [1, 10, 20]);
+}
+
 /// Full mode keeps its cut at the synced floor: the synced commit stays,
 /// the one only written fails and does not replay
 #[test]
@@ -347,6 +403,33 @@ fn rotating_full_wal(dir: &std::path::Path) -> Arc<WALManager> {
         ..PersistenceConfig::default()
     };
     Arc::new(WALManager::with_config(dir, SyncMode::Full, Some(&config)).unwrap())
+}
+
+#[test]
+fn a_full_commit_whose_marker_the_retired_sync_covers_does_not_sync_again() {
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wal = rotating_full_wal(dir.path());
+    assert!(commit(&wal, 1));
+    insert(&wal, 10);
+    let rotating = Arc::clone(&wal);
+    fp::after_record_buffered(move || {
+        std::thread::spawn(move || {
+            let (settling, took_retired) = mpsc::channel();
+            fp::before_retired_settle(move || settling.send(()).unwrap());
+            rotating.maybe_rotate().unwrap();
+            took_retired.recv_timeout(Duration::from_secs(10)).unwrap();
+        })
+        .join()
+        .unwrap();
+    });
+    fp::WAL_SYNC_FAIL.store(true, Ordering::SeqCst);
+    let marker = wal.write_commit_marker(10);
+    fp::WAL_SYNC_FAIL.store(false, Ordering::SeqCst);
+    assert!(marker.is_ok(), "the retired sync made the marker durable");
+    assert!(commit(&wal, 20), "the new file still accepts commits");
+    drop(wal);
+    assert_eq!(replayed(dir.path()), [1, 10, 20]);
 }
 
 /// A's Full marker is drained into the old file by a rotation; a write
