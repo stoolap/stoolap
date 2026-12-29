@@ -469,6 +469,11 @@ mod written_by_the_filter {
                 &mut |_, row| Ok((row, true)),
                 stoolap::executor::Deadline::NONE,
             );
+            OTHER.with(|slot| drop(slot.borrow_mut().take()));
+            WRITE.with(|slot| drop(slot.borrow_mut().take()));
+            drop(first);
+            drop(tx);
+            drop(db);
             let _ = done.send(updated.map_err(|e| e.to_string()));
         });
         finished
@@ -653,6 +658,11 @@ mod written_by_the_filter {
             };
             filter.prepare_for_schema(first.schema());
             let read = read(first.as_mut(), filter.as_ref());
+            OTHER.with(|slot| drop(slot.borrow_mut().take()));
+            WRITE.with(|slot| drop(slot.borrow_mut().take()));
+            drop(first);
+            drop(tx);
+            drop(db);
             let _ = done.send(read.map_err(|e| e.to_string()));
         });
         finished

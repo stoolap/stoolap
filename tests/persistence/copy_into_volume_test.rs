@@ -1162,6 +1162,9 @@ mod in_setter {
             });
             let updated = db.execute("UPDATE t SET n = COPY_IN_SETTER(n) WHERE id = -1", ());
             let rows = scalar(&db, "SELECT COUNT(*) FROM t");
+            IN_SETTER.with(|slot| drop(slot.borrow_mut().take()));
+            drop(db);
+            drop(dir);
             let _ = done.send((updated.ok(), results.take(), rows));
         });
         finished.recv_timeout(Duration::from_secs(60))
@@ -1208,6 +1211,10 @@ mod in_setter {
             ))
             .unwrap();
             let kept = scalar(&reopened, "SELECT COUNT(*) FROM t WHERE id = 7");
+            IN_SETTER.with(|slot| drop(slot.borrow_mut().take()));
+            drop(reopened);
+            drop(db);
+            drop(dir);
             let _ = done.send((updated.ok(), checkpoint.take(), kept));
         });
         let finished = finished.recv_timeout(Duration::from_secs(60));

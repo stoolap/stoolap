@@ -50,12 +50,13 @@ const SAME: &str = "UPDATE t SET v = 10 WHERE k = 1";
 const KEY_SAME: &str = "UPDATE t SET v = 10 WHERE id = 1";
 
 /// t holds (1, 10, 1), (2, 20, 2), (3, 30, 3) with `k` unique, u holds (1, 0)
-fn open(place: Place) -> (Database, Option<tempfile::TempDir>) {
+/// Bind the directory first so the database closes before it is removed.
+fn open(place: Place) -> (Option<tempfile::TempDir>, Database) {
     open_with(place, "")
 }
 
 /// `open` with `options` added to a file database's DSN
-fn open_with(place: Place, options: &str) -> (Database, Option<tempfile::TempDir>) {
+fn open_with(place: Place, options: &str) -> (Option<tempfile::TempDir>, Database) {
     let dir = match place {
         Place::Memory => None,
         Place::Hot | Place::Sealed => Some(tempfile::tempdir().unwrap()),
@@ -76,7 +77,7 @@ fn open_with(place: Place, options: &str) -> (Database, Option<tempfile::TempDir
     if matches!(place, Place::Sealed) {
         db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     }
-    (db, dir)
+    (dir, db)
 }
 
 fn dsn(dir: &Path) -> String {
@@ -142,7 +143,7 @@ fn values(db: &Database) -> Vec<(i64, i64)> {
 fn a_row_left_as_it_is_is_held_while_its_transaction_is_open() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let mut a = db.begin().unwrap();
         let counts = a.execute_counts(SAME, ()).unwrap();
         assert_eq!((counts.matched, counts.changed), (1, 0), "{place:?}");
@@ -170,7 +171,7 @@ fn a_row_left_as_it_is_is_held_while_its_transaction_is_open() {
 fn an_older_snapshot_writes_a_row_a_commit_left_as_it_was() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let same = |txn: &mut Transaction| {
             txn.execute(SAME, ()).unwrap();
         };
@@ -192,7 +193,7 @@ fn an_older_snapshot_writes_a_row_a_commit_left_as_it_was() {
 fn a_value_changed_back_since_a_snapshot_still_conflicts() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let mut old = db
             .begin_with_isolation(IsolationLevel::SnapshotIsolation)
             .unwrap();
@@ -208,7 +209,7 @@ fn a_value_changed_back_since_a_snapshot_still_conflicts() {
 fn a_held_row_is_free_once_rollback_statement_error_or_savepoint_undo_it() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let free = |db: &Database| !refused(db, "UPDATE t SET v = 11 WHERE id = 1");
 
         let mut a = db.begin().unwrap();
@@ -241,7 +242,7 @@ fn a_held_row_is_free_once_rollback_statement_error_or_savepoint_undo_it() {
 fn a_savepoint_undo_keeps_a_row_held_before_it() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         // A write of the held row after the savepoint, undone
         let mut a = db.begin().unwrap();
         a.execute(SAME, ()).unwrap();
@@ -296,7 +297,7 @@ fn held_until_visible(db: &Database, others: &[&str]) -> bool {
 fn a_commit_that_writes_elsewhere_keeps_a_held_row_until_it_is_visible() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         assert!(
             held_until_visible(&db, &["UPDATE u SET w = 1 WHERE id = 1"]),
             "{place:?}: another table"
@@ -337,7 +338,7 @@ fn a_commit_that_writes_elsewhere_keeps_a_held_row_until_it_is_visible() {
 fn a_commit_whose_marker_fails_lets_a_held_row_go() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in [Place::Hot, Place::Sealed] {
-        let (db, dir) = open(place);
+        let (dir, db) = open(place);
         let own = dir.as_ref().unwrap().path().to_path_buf();
         let refused_then = Rc::new(RefCell::new(None));
         let slot = Rc::clone(&refused_then);
@@ -364,7 +365,7 @@ fn a_commit_whose_marker_fails_lets_a_held_row_go() {
 fn a_write_committed_between_the_read_and_the_hold_conflicts() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let writer = db.clone();
         let write = move || {
             writer
@@ -393,7 +394,7 @@ fn a_write_committed_between_the_read_and_the_hold_conflicts() {
 fn a_held_row_the_transaction_then_changes_or_deletes_is_written() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let mut a = db.begin().unwrap();
         a.execute(SAME, ()).unwrap();
         a.execute("UPDATE t SET v = 12 WHERE id = 1", ()).unwrap();
@@ -412,7 +413,7 @@ fn a_held_row_the_transaction_then_changes_or_deletes_is_written() {
 fn a_value_stored_otherwise_is_written() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, x FLOAT)", ())
             .unwrap();
         db.execute("INSERT INTO f VALUES (1, 0.0)", ()).unwrap();
@@ -434,7 +435,7 @@ fn a_value_stored_otherwise_is_written() {
 #[test]
 fn a_sealed_row_stored_otherwise_in_a_new_volume_since_the_read_conflicts() {
     let _guard = test_failpoints::FailpointGuard::new();
-    let (db, _dir) = open(Place::Sealed);
+    let (_dir, db) = open(Place::Sealed);
     db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, x FLOAT)", ())
         .unwrap();
     db.execute("INSERT INTO f VALUES (1, 0.0)", ()).unwrap();
@@ -462,7 +463,7 @@ fn a_sealed_row_stored_otherwise_in_a_new_volume_since_the_read_conflicts() {
 fn an_assignment_is_compared_after_it_takes_the_column_type() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, x FLOAT)", ())
             .unwrap();
         db.execute("INSERT INTO f VALUES (1, 1.0)", ()).unwrap();
@@ -499,7 +500,7 @@ fn an_assignment_is_compared_after_it_takes_the_column_type() {
 fn checks_and_key_actions_see_a_row_left_as_it_is_as_before() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         for sql in [
             "CREATE TABLE p (id INTEGER PRIMARY KEY, code INTEGER UNIQUE, n INTEGER CHECK (n > 0))",
             "CREATE TABLE cc (id INTEGER PRIMARY KEY, pc INTEGER REFERENCES p(code) ON UPDATE CASCADE ON DELETE CASCADE)",
@@ -543,7 +544,7 @@ fn checks_and_key_actions_see_a_row_left_as_it_is_as_before() {
 fn a_checkpoint_and_a_compaction_while_a_row_is_held_keep_the_hold_and_the_rows() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in [Place::Hot, Place::Sealed] {
-        let (db, dir) = open_with(place, "&compact_threshold=2");
+        let (dir, db) = open_with(place, "&compact_threshold=2");
         let mut a = db.begin().unwrap();
         a.execute(SAME, ()).unwrap();
         let before = volumes_of_t(&db);
@@ -586,7 +587,7 @@ fn a_checkpoint_and_a_compaction_while_a_row_is_held_keep_the_hold_and_the_rows(
 fn a_commit_of_rows_left_as_they_are_adds_nothing_to_the_log() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in [Place::Hot, Place::Sealed] {
-        let (db, dir) = open(place);
+        let (dir, db) = open(place);
         let size = || dir_size(dir.as_ref().unwrap().path());
         let before = size();
         let mut a = db.begin().unwrap();
@@ -625,7 +626,7 @@ fn dir_size(dir: &Path) -> u64 {
 fn a_key_move_writes_as_before() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         // A key that moves to its own value leaves the row as it is
         let mut a = db.begin().unwrap();
         a.execute("UPDATE t SET id = 3 WHERE k = 3", ()).unwrap();
@@ -643,7 +644,7 @@ fn a_key_move_writes_as_before() {
 fn a_key_moved_to_its_own_value_holds_the_row() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let kept = |txn: &mut Transaction| {
             txn.execute("UPDATE t SET id = 1 WHERE k = 1", ()).unwrap();
         };
@@ -656,7 +657,7 @@ fn a_failed_delete_keeps_the_claim_of_a_row_held_before_it() {
     let _guard = test_failpoints::FailpointGuard::new();
     // The delete's misread writer names a hot row
     for place in [Place::Memory, Place::Hot] {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let mut a = db.begin().unwrap();
         a.execute(SAME, ()).unwrap();
         test_failpoints::misread_delete_writer(1);
@@ -693,7 +694,7 @@ fn wait(signal: &mpsc::Receiver<()>) {
 #[test]
 fn a_hold_another_handle_relies_on_survives_a_refused_update() {
     let _guard = test_failpoints::FailpointGuard::new();
-    let (db, _dir) = open(Place::Sealed);
+    let (_dir, db) = open(Place::Sealed);
     // Another transaction holds row 2, uncommitted
     let mut holder = db.begin().unwrap();
     holder
@@ -735,7 +736,7 @@ fn a_hold_another_handle_relies_on_survives_a_refused_update() {
 fn a_hold_refused_beside_a_claim_for_a_change_leaves_nothing_once_both_fail() {
     let _guard = test_failpoints::FailpointGuard::new();
     for change_first in [true, false] {
-        let (db, _dir) = open(Place::Sealed);
+        let (_dir, db) = open(Place::Sealed);
         // Another transaction holds row 2, uncommitted
         let mut holder = db.begin().unwrap();
         holder
@@ -787,7 +788,7 @@ fn take_rows_one_and_two(table: &mut dyn Table, change: bool) -> stoolap::Result
 fn holds_of_two_handles_that_both_fail_leave_nothing() {
     let _guard = test_failpoints::FailpointGuard::new();
     for second_fails_first in [true, false] {
-        let (db, _dir) = open(Place::Sealed);
+        let (_dir, db) = open(Place::Sealed);
         // Another transaction holds row 2, uncommitted
         let mut holder = db.begin().unwrap();
         holder
@@ -841,7 +842,7 @@ fn a_row_left_as_it_is_written_since_by_the_transaction_fails_the_statement() {
     for place in PLACES {
         // Row 1 read committed, then read from the transaction's own write
         for written_before in [false, true] {
-            let (db, _dir) = open(place);
+            let (_dir, db) = open(place);
             // A hot row in every place, set after row 1
             db.execute("INSERT INTO t VALUES (4, 40, 4)", ()).unwrap();
             let mut txn = db.engine().begin_transaction().unwrap();
@@ -889,7 +890,7 @@ fn a_row_left_as_it_is_written_since_by_the_transaction_fails_the_statement() {
 fn a_storage_update_refused_after_its_holds_lets_them_go() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         // Row 4 is hot in every place, held by another transaction
         db.execute("INSERT INTO t VALUES (4, 40, 4)", ()).unwrap();
         let mut holder = db.begin().unwrap();
@@ -938,7 +939,7 @@ fn a_storage_update_refused_after_its_holds_lets_them_go() {
 fn a_hold_stopped_at_its_deadline_lets_its_rows_go() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         // The deadline passes at the second row's hold, once the first
         // row's claim is taken; a hot row is checked, charged once per
         // row, before its hold
@@ -971,7 +972,7 @@ fn a_commit_lets_its_held_rows_go_once() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
         for (written, undone) in [(false, false), (true, true), (true, false)] {
-            let (db, _dir) = open(place);
+            let (_dir, db) = open(place);
             let mut a = db.begin().unwrap();
             a.execute("UPDATE t SET v = v WHERE id > 0", ()).unwrap();
             if written {
@@ -1011,7 +1012,7 @@ fn a_rollback_lets_its_held_and_written_rows_go_once() {
         // Held and written rows: all of them, or rows 1 and 2 held and rows
         // 2 and 3 written
         for (held, written) in [("id > 0", "id > 0"), ("id < 3", "id > 1")] {
-            let (db, _dir) = open(place);
+            let (_dir, db) = open(place);
             let mut a = db.begin().unwrap();
             a.execute(&format!("UPDATE t SET v = v WHERE {held}"), ())
                 .unwrap();
@@ -1047,7 +1048,7 @@ fn a_commit_refused_at_its_check_lets_its_rows_go_once() {
     let _guard = test_failpoints::FailpointGuard::new();
     // A memory database seals no row for the check to meet
     for place in [Place::Hot, Place::Sealed] {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let mut a = db.begin().unwrap();
         // Row 1 held, row 3 given the key 9
         a.execute("UPDATE t SET v = v WHERE id = 1", ()).unwrap();
@@ -1094,7 +1095,7 @@ fn a_table_rolled_back_in_an_open_transaction_keeps_its_conflicts() {
                 // nothing, leave it as it is, change it, delete it
                 for then in ["none", "same", "changed", "deleted"] {
                     let case = format!("{place:?} {at} closed {closed} then {then}");
-                    let (db, _dir) = open(place);
+                    let (_dir, db) = open(place);
                     let mut txn = db.engine().begin_transaction().unwrap();
                     let mut table = txn.get_table("t").unwrap();
                     let mut set = |row_id: i64, mut row: Row| {
@@ -1191,7 +1192,7 @@ fn every_end_of_a_transaction_whose_table_was_rolled_back_lets_its_rows_go() {
                     continue;
                 }
                 let case = format!("{place:?} closed {closed} {end}");
-                let (db, dir) = open(place);
+                let (dir, db) = open(place);
                 let mut txn = db.engine().begin_transaction().unwrap();
                 let mut table = txn.get_table("t").unwrap();
                 if !end.starts_with("held only") {
@@ -1290,7 +1291,7 @@ fn open_table_again(db: &Database) {
 fn rows_left_as_they_are_bind_the_transaction_to_no_layout() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let mut txn = db.engine().begin_transaction().unwrap();
         let mut table = txn.get_table("t").unwrap();
         let held = table.update_holding_by_row_ids(&[1], &mut same, Deadline::NONE);
@@ -1311,7 +1312,7 @@ fn a_check_of_rows_left_as_they_are_stops_at_its_deadline() {
     for place in PLACES {
         // Rows of the transaction's own, or committed ones
         for own in [false, true] {
-            let (db, _dir) = open(place);
+            let (_dir, db) = open(place);
             let mut txn = db.engine().begin_transaction().unwrap();
             let mut table = txn.get_table("t").unwrap();
             if own {
@@ -1352,7 +1353,7 @@ fn a_check_of_rows_left_as_they_are_stops_at_its_deadline() {
 fn an_older_snapshot_leaving_a_changed_row_as_it_is_fails_at_the_statement() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let mut old = db
             .begin_with_isolation(IsolationLevel::SnapshotIsolation)
             .unwrap();
@@ -1412,7 +1413,7 @@ fn a_key_update_leaving_its_row_as_it_is_holds_it_and_writes_nothing() {
         for (sql, given) in KEY_SAMES {
             for in_txn in [false, true] {
                 let at = format!("{place:?} {sql} (in a transaction: {in_txn})");
-                let (db, dir) = open(place);
+                let (dir, db) = open(place);
                 let mut old = db
                     .begin_with_isolation(IsolationLevel::SnapshotIsolation)
                     .unwrap();
@@ -1445,7 +1446,7 @@ fn a_key_update_leaving_its_row_as_it_is_holds_it_and_writes_nothing() {
 fn a_key_update_whose_where_fails_holds_nothing() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let mut a = db.begin().unwrap();
         let counts =
             by_key(|| a.execute_counts("UPDATE t SET v = 10 WHERE id = 1 AND k = 2", ())).unwrap();
@@ -1462,7 +1463,7 @@ fn a_key_update_whose_where_fails_holds_nothing() {
 fn a_key_update_fails_on_a_row_it_would_leave_as_it_is() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         db.execute(
             "CREATE TABLE e (id INTEGER PRIMARY KEY, v INTEGER NOT NULL, w INTEGER, \
              c INTEGER CHECK (c > 0))",
@@ -1525,7 +1526,7 @@ fn a_key_update_stopped_at_its_deadline_lets_its_row_go() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
         for in_txn in [false, true] {
-            let (db, _dir) = open(place);
+            let (_dir, db) = open(place);
             // Caches the plan
             db.execute_with_timeout(KEY_SAME, (), 3_600_000).unwrap();
             if in_txn {
@@ -1561,7 +1562,7 @@ fn an_older_snapshot_leaving_a_row_deleted_since_as_it_is_conflicts() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
         for id in [1i64, 42] {
-            let (db, _dir) = open(place);
+            let (_dir, db) = open(place);
             db.execute("INSERT INTO t VALUES (42, 420, 42)", ())
                 .unwrap();
             if matches!(place, Place::Sealed) {
@@ -1586,7 +1587,7 @@ fn an_older_snapshot_leaving_a_row_deleted_since_as_it_is_conflicts() {
 fn a_key_update_hold_ends_as_the_general_one_does() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let other = "UPDATE t SET v = 11 WHERE id = 1";
 
         // Held, then changed: written
@@ -1707,7 +1708,7 @@ fn an_upsert_leaving_its_rows_as_they_are_holds_them_and_writes_nothing() {
         for (sql, given, rows) in UPSERT_SAMES {
             for in_txn in [false, true] {
                 let at = format!("{place:?} {sql} (in a transaction: {in_txn})");
-                let (db, dir) = open(place);
+                let (dir, db) = open(place);
                 let mut old = db
                     .begin_with_isolation(IsolationLevel::SnapshotIsolation)
                     .unwrap();
@@ -1761,7 +1762,7 @@ fn changes_index(place: Place, db: &Database, sql: &str) -> bool {
 fn an_upsert_leaving_its_row_as_it_is_changes_no_index() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let same =
             "INSERT INTO t VALUES (1, 10, 1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v, \
                     k = EXCLUDED.k";
@@ -1794,7 +1795,7 @@ fn returned(txn: &mut Transaction, sql: &str, given: &[i64]) -> Vec<(i64, i64)> 
 fn an_upsert_returns_a_row_it_leaves_as_it_is_and_skips_one_its_where_refuses() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, dir) = open(place);
+        let (dir, db) = open(place);
         let before = footprint(&db, &dir);
         let mut a = db.begin().unwrap();
         let rows = returned(&mut a, &format!("{UPSERT_SAME} RETURNING id, v"), &[]);
@@ -1824,7 +1825,7 @@ fn an_upsert_meeting_a_row_twice_keeps_its_rule() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
         // A conflict target refuses the second, leaving nothing held
-        let (db, dir) = open(place);
+        let (dir, db) = open(place);
         let before = footprint(&db, &dir);
         let mut a = db.begin().unwrap();
         let twice = a.execute(
@@ -1853,7 +1854,7 @@ fn an_upsert_meeting_a_row_twice_keeps_its_rule() {
                 ("(1, 10, 1), (1, 10, 1)", 10, false),
             ] {
                 let at = format!("{place:?} {rows} {upsert}");
-                let (db, _dir) = open(place);
+                let (_dir, db) = open(place);
                 let sql = format!("INSERT INTO t VALUES {rows} {upsert}");
                 let mut count = 0;
                 let run = |txn: &mut Transaction| count = txn.execute(&sql, ()).unwrap();
@@ -1871,7 +1872,7 @@ fn an_upsert_meeting_a_row_twice_keeps_its_rule() {
 fn an_older_snapshot_upsert_leaving_a_changed_row_as_it_is_fails_at_the_statement() {
     let _guard = test_failpoints::FailpointGuard::new();
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let mut old = db
             .begin_with_isolation(IsolationLevel::SnapshotIsolation)
             .unwrap();
@@ -1892,7 +1893,7 @@ fn an_upsert_hold_ends_as_an_update_hold_does() {
     let _guard = test_failpoints::FailpointGuard::new();
     let other = "UPDATE t SET v = 11 WHERE id = 1";
     for place in PLACES {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         // A rollback lets it go
         let mut a = db.begin().unwrap();
         a.execute(UPSERT_SAME, ()).unwrap();
@@ -1921,7 +1922,7 @@ fn an_upsert_whose_row_gave_up_its_key_holds_nothing() {
     let _guard = test_failpoints::FailpointGuard::new();
     // The unique index read the hook follows is a hot row's
     for place in [Place::Memory, Place::Hot] {
-        let (db, _dir) = open(place);
+        let (_dir, db) = open(place);
         let mut a = db.begin().unwrap();
         let mover = db.clone();
         test_failpoints::after_unique_index_found(move || {
@@ -1957,7 +1958,7 @@ fn an_upsert_writing_a_value_stored_otherwise_writes_it() {
     ];
     for place in PLACES {
         for sql in upserts {
-            let (db, _dir) = open(place);
+            let (_dir, db) = open(place);
             db.execute(
                 "CREATE TABLE f (id INTEGER PRIMARY KEY, y INTEGER, x FLOAT)",
                 (),

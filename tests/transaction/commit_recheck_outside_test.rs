@@ -193,8 +193,8 @@ fn a_conflict_found_by_the_recheck_reads_no_volume_under_the_fence() {
 
 #[test]
 fn a_seal_between_the_recheck_and_the_fence_brings_its_conflict() {
-    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
+    let _guard = FailpointGuard::new();
     let (db, mut txn) = pending(dir.path(), 30);
     let other = db.clone();
     let mut sealed = false;
@@ -219,8 +219,8 @@ fn a_seal_between_the_recheck_and_the_fence_brings_its_conflict() {
 
 #[test]
 fn a_seal_after_a_skipped_recheck_brings_its_conflict() {
-    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
+    let _guard = FailpointGuard::new();
     let db = Database::open(&dsn(dir.path())).unwrap();
     create(&db);
     seal_row(&db, 1, 10);
@@ -475,8 +475,8 @@ fn a_volume_retired_during_the_recheck_is_let_go_outside_the_fence() {
 
 #[test]
 fn a_recheck_whose_volumes_keep_changing_fails_the_commit_and_undoes_it() {
-    let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
+    let _guard = FailpointGuard::new();
     let db = Database::open(&dsn(dir.path())).unwrap();
     create(&db);
     db.execute("CREATE TABLE u (id INTEGER PRIMARY KEY, w INTEGER)", ())
