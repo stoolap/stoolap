@@ -36,7 +36,7 @@ pub(super) struct RoundSeen {
     /// The hot store's publish epoch before the round's hot checks
     quiet: Option<u64>,
     /// The committed tombstones the round read with no snapshot filter
-    tombstones: Option<Arc<KeyMap<i64, u64>>>,
+    tombstones: Option<TombstoneSet>,
 }
 
 /// What the cold half of an UPDATE prepared, held with the seal fence
@@ -472,11 +472,11 @@ impl SegmentedTable {
 
     /// The committed tombstones a round that stood read, when this handle
     /// reads them with no snapshot filter and its cut counted every one
-    fn unfiltered_tombstones(&self, held: &HeldRound<'_>) -> Option<Arc<KeyMap<i64, u64>>> {
+    fn unfiltered_tombstones(&self, held: &HeldRound<'_>) -> Option<TombstoneSet> {
         if self.snapshot.is_some() || !held.whole {
             return None;
         }
-        held.snap.as_ref().map(|snap| Arc::clone(&snap.tombstones))
+        held.snap.as_ref().map(|snap| snap.tombstones.clone())
     }
 
     /// The rows prepared in earlier rounds are still the rows they were
@@ -602,7 +602,7 @@ impl SegmentedTable {
         prep: &mut ColdPrepare,
         deadline: Deadline,
     ) -> Result<()> {
-        let tombstones_arc = Arc::clone(&snap.tombstones);
+        let tombstones = &snap.tombstones;
         let volumes = snap.volumes_newest_first();
         let reaches = self.walk_reaches(snap, &volumes, &prep.seen_segments, asks, deadline)?;
         // Only the volumes ask it: without one, the hot store is not asked
@@ -622,14 +622,13 @@ impl SegmentedTable {
             let mapping = cs.mapping.clone();
             let row_ids = vol.row_ids()?;
             let site = (deadline, DeadlineSite::StorageUpdate);
-            let shows = &mut |i| {
-                self.shows_cold_row_by(cs, (i, row_ids.at(i)), &tombstones_arc, &decides, cut)
-            };
+            let shows =
+                &mut |i| self.shows_cold_row_by(cs, (i, row_ids.at(i)), tombstones, &decides, cut);
             // Asked row by row, a hot version may leave while the walk runs
             let settled = matches!(decides, HotDecides::Gathered(_));
             reached.each_candidate(walk, texts, site, (shows, settled), &mut |i, reader| {
                 let row_id = row_ids.at(i);
-                if !self.shows_cold_row_by(cs, (i, row_id), &tombstones_arc, &decides, cut)?
+                if !self.shows_cold_row_by(cs, (i, row_id), tombstones, &decides, cut)?
                     || prep.visited.contains_key(&row_id)
                 {
                     return Ok(());
@@ -722,11 +721,12 @@ impl SegmentedTable {
         held: &HeldRound<'_>,
         deadline: Deadline,
     ) -> Result<Vec<i64>> {
+        if plan.cold.is_empty() && plan.cold_same.is_empty() {
+            return Ok(Vec::new());
+        }
         let seen = RoundSeen {
             quiet: None,
-            tombstones: (!plan.cold.is_empty() || !plan.cold_same.is_empty())
-                .then(|| self.unfiltered_tombstones(held))
-                .flatten(),
+            tombstones: self.unfiltered_tombstones(held),
         };
         let hot = self.hot.as_ref();
         Self::claim_prepared(hot, &self.segment_mgr, &plan.cold, |c| c.row_id, &seen)?;
@@ -803,12 +803,12 @@ impl SegmentedTable {
         }
         // A delete committed since the round leaves a tombstone even once
         // its hot version is collected; no snapshot filter applies here
-        let committed = mgr.tombstone_set_arc();
+        let committed = mgr.tombstone_set();
         // The same set a round read unfiltered skipped every row it holds
         if seen
             .tombstones
             .as_ref()
-            .is_some_and(|read| Arc::ptr_eq(read, &committed))
+            .is_some_and(|read| read.is_same(&committed))
         {
             return Ok(());
         }

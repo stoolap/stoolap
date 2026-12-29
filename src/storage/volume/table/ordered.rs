@@ -102,7 +102,7 @@ impl SegmentedTable {
             self.hot.collect_hot_row_ids_into(&mut skip);
             self.segment_mgr
                 .insert_pending_tombstones_into(self.pending(), &mut skip);
-            let tombstones_arc = self.segment_mgr.tombstone_set_arc();
+            let tombstones_arc = self.segment_mgr.tombstone_set();
 
             // 3. Get volumes (oldest first — segment_id ascending order).
             //    We need column data for materialization, so use ensure_columns path.

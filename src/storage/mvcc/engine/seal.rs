@@ -651,10 +651,10 @@ impl MVCCEngine {
                         .chain(&outcome.deferred)
                         .copied()
                         .collect();
-                    // The map is let go before the removal, so this reference
-                    // alone never makes it copy the map
+                    // The set is let go before the removal, so this reference
+                    // alone never makes it build a new table
                     let sealed_ids = {
-                        let ts = mgr.tombstone_set_arc();
+                        let ts = mgr.tombstone_set();
                         let mut sealed_ids: KeySet<i64> = KeySet::default();
                         if !ts.is_empty() {
                             for (vol, _, _) in &sealed_volumes {

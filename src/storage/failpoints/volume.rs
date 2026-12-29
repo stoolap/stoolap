@@ -213,6 +213,7 @@ thread_local! {
     static TRUNCATE_COLD_CLEARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static DESTRUCTION_WAIT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static HOT_COLD_READS_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static BEFORE_COLD_VIEW_HOOK: HookSlot = RefCell::new(None);
     static COLD_VIEW_BEGUN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COLD_VIEW_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static UNSEALED_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -400,6 +401,16 @@ pub(crate) fn hot_and_cold_reads_split() {
     }
 }
 
+/// Run once on this thread when its next aggregate over the volumes is about
+/// to ask for the lock on their tombstones
+pub fn before_cold_view(hook: impl FnOnce() + 'static) {
+    BEFORE_COLD_VIEW_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn cold_view_asked() {
+    run_hook(&BEFORE_COLD_VIEW_HOOK);
+}
+
 /// Run once on this thread when its next aggregate over the volumes has
 /// taken their tombstones, before their list
 pub fn after_cold_view_begun(hook: impl FnOnce() + 'static) {
@@ -479,6 +490,29 @@ pub fn during_segments_clearing(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn segments_clearing() {
     let hook = SEGMENTS_CLEARING_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Tables of tombstones built anew since the process began: as one grew, as
+/// entries left one a reader held, as one entry in such a table took a new
+/// sequence
+pub static TOMBSTONE_REBUILDS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+thread_local! {
+    static TOMBSTONES_GROWN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next commit put a larger table of
+/// tombstones in place and not yet added its own, the lock on them held
+pub fn after_tombstones_grown(hook: impl FnOnce() + 'static) {
+    TOMBSTONES_GROWN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn tombstones_grown() {
+    let hook = TOMBSTONES_GROWN_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -1958,6 +1992,7 @@ pub(super) fn reset() {
     hold_volume_clock(None);
     DESTRUCTION_WAIT_HOOK.with(|slot| *slot.borrow_mut() = None);
     HOT_COLD_READS_HOOK.with(|slot| *slot.borrow_mut() = None);
+    BEFORE_COLD_VIEW_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_VIEW_BEGUN_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_VIEW_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     UNSEALED_READ_HOOK.with(|slot| *slot.borrow_mut() = None);

@@ -94,7 +94,7 @@ impl SegmentedTable {
         cs: &super::manifest::ColdSegment,
         side: Option<&SideIndexDef>,
         (col_idx, data_type, default, with_null): (usize, DataType, &Value, bool),
-        (tombstones, hot_skip, cut): (&KeyMap<i64, u64>, &KeySet<i64>, &CommitCut),
+        (tombstones, hot_skip, cut): (&TombstoneSet, &KeySet<i64>, &CommitCut),
         distinct: &mut ValueSet,
         deadline: Deadline,
     ) -> Result<()> {

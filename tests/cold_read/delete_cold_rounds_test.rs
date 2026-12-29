@@ -331,6 +331,31 @@ fn a_row_another_transaction_deleted_and_collected_while_prepared_is_a_write_con
     assert_eq!(count(&db, "SELECT COUNT(*) FROM t WHERE id = 2"), 1);
 }
 
+#[test]
+fn a_tombstone_added_beside_those_the_round_read_is_a_write_conflict() {
+    for sql in [
+        "DELETE FROM t WHERE v <= 20",
+        "UPDATE t SET x = 7 WHERE v <= 20",
+        "UPDATE t SET x = 0 WHERE v <= 20",
+    ] {
+        let _guard = FailpointGuard::new();
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        seal_rows(&db, &[(1, 10), (2, 20), (3, 30)]);
+        db.execute("DELETE FROM t WHERE id = 3", ()).unwrap();
+        db.execute("VACUUM", ()).unwrap();
+        let other = db.clone();
+        let done = Rc::new(Cell::new(false));
+        let slot = Rc::clone(&done);
+        after_cold_round_prepared(move || slot.set(delete_and_collect_apart(&other)));
+        let written = db.execute(sql, ());
+        assert!(done.get(), "{sql}: the delete was not collected in time");
+        assert!(is_write_conflict(&written), "{sql}: {written:?}");
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM t"), 1, "{sql}");
+        assert_eq!(count(&db, "SELECT x FROM t WHERE id = 2"), 0, "{sql}");
+    }
+}
+
 /// Seals a row in each of the next two DELETE rounds, then drops column
 /// `x` and seals another in the third
 fn seal_then_change_a_column(db: Database, rounds: Rc<Cell<usize>>, done: Rc<Cell<Option<bool>>>) {

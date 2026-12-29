@@ -91,7 +91,7 @@ pub fn table_dir_named(volume_dir: &Path, table_name: &str) -> Option<PathBuf> {
 impl TableManifest {
     /// Serialize the manifest with the table's committed tombstones, as
     /// (row_id, commit_seq), to bytes (V6 format).
-    pub fn serialize(&self, tombstones: &KeyMap<i64, u64>) -> io::Result<Vec<u8>> {
+    pub fn serialize(&self, tombstones: &TombstoneSet) -> io::Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(256);
 
         // Header
@@ -142,7 +142,7 @@ impl TableManifest {
 
         // Tombstones: (row_id, commit_seq) pairs, in no set order
         buf.write_all(&(tombstones.len() as u64).to_le_bytes())?;
-        for (&row_id, &commit_seq) in tombstones {
+        for (row_id, commit_seq) in tombstones.iter() {
             buf.write_all(&row_id.to_le_bytes())?;
             buf.write_all(&commit_seq.to_le_bytes())?;
         }
@@ -460,7 +460,7 @@ impl TableManifest {
 
     /// Write the manifest with the table's committed tombstones to disk
     /// atomically.
-    pub fn write_to_disk(&self, path: &Path, tombstones: &KeyMap<i64, u64>) -> Result<()> {
+    pub fn write_to_disk(&self, path: &Path, tombstones: &TombstoneSet) -> Result<()> {
         let data = self.serialize(tombstones).map_err(|e| {
             crate::core::Error::internal(format!("failed to serialize manifest: {}", e))
         })?;
@@ -723,7 +723,7 @@ impl SegmentManager {
                 }
             }
             *identities = recorded;
-            let tombstones = Arc::clone(&*self.tombstones.read());
+            let tombstones = self.tombstones.read().snapshot();
             (manifest.clone(), tombstones)
         };
         drop(loaded);

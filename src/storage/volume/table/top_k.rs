@@ -664,7 +664,7 @@ impl SegmentedTable {
 
             // The tombstones before the volumes, since a compaction removes
             // those it applied only after it published
-            let tombstones_arc = self.segment_mgr.tombstone_set_arc();
+            let tombstones_arc = self.segment_mgr.tombstone_set();
             let volumes = {
                 let volumes =
                     self.born_volumes(self.segment_mgr.get_volumes_newest_first_lazy(), &cut);
@@ -750,7 +750,7 @@ impl SegmentedTable {
                 let mut scanner =
                     VolumeScanner::with_range(Arc::clone(vol), all_cols.clone(), start, end, None)?;
                 scanner.deadline = deadline;
-                scanner.set_skip_sets(Arc::clone(&tombstones_arc), Arc::clone(&hot_skip_arc));
+                scanner.set_skip_sets(tombstones_arc.clone(), Arc::clone(&hot_skip_arc));
                 scanner.set_visibility_bitmap(cs.visible.clone());
                 scanner.view = self.view.clone();
                 scanner.cut = cut.clone();

@@ -118,11 +118,7 @@ fn tombstones_read_back_at_open_are_held_once() {
 
 fn reopened(dir: &std::path::Path) -> Vec<(i64, u64)> {
     let mgr = SegmentManager::load_from_disk("t", dir).unwrap().unwrap();
-    let mut read: Vec<(i64, u64)> = mgr
-        .tombstone_set_arc()
-        .iter()
-        .map(|(&id, &seq)| (id, seq))
-        .collect();
+    let mut read: Vec<(i64, u64)> = mgr.tombstone_set().iter().collect();
     read.sort_unstable();
     read
 }
@@ -144,7 +140,7 @@ fn cleanup_by_an_old_snapshot_keeps_a_newer_stamp_on_disk() {
     mgr.add_tombstones(&[1, 2, 3], 1);
     let applied: Vec<(i64, u64)> = [1, 2, 3]
         .iter()
-        .map(|rid| (*rid, mgr.tombstone_set_arc()[rid]))
+        .map(|rid| (*rid, mgr.tombstone_set().get(rid).unwrap()))
         .collect();
     mgr.add_tombstones(&[2], 7);
     mgr.remove_applied_tombstones(&applied);

@@ -163,14 +163,14 @@ impl SegmentManager {
         &self,
         seg_ids: &[u64],
         segs: &KeyMap<u64, ColdSegment>,
-        (ts, sees): (&KeyMap<i64, u64>, Option<SeesCommit<'_>>),
+        (ts, sees): (&TombstoneSet, Option<SeesCommit<'_>>),
         col_idx: usize,
         value: &crate::core::Value,
         stmt: Option<&dyn CapturedVolumes>,
     ) -> crate::core::Result<Option<i64>> {
         let mut seen = KeySet::default();
         let live = |rid: &i64, cold: &ColdSegment| {
-            ts.get(rid).is_none_or(|&seq| {
+            ts.get(rid).is_none_or(|seq| {
                 sees.is_some_and(|sees| {
                     !sees(seq) && cold.born.is_none_or(|born| sees(born as u64))
                 })
@@ -329,7 +329,7 @@ impl SegmentManager {
         &self,
         seg_ids: &[u64],
         segs: &KeyMap<u64, ColdSegment>,
-        ts: &KeyMap<i64, u64>,
+        ts: &TombstoneSet,
         col_indices: &[usize],
         values: &[&Value],
         column_defaults: &[Value],
@@ -337,7 +337,7 @@ impl SegmentManager {
         held: &dyn Fn(u64) -> bool,
     ) -> crate::core::Result<Option<i64>> {
         // A tombstone frees its row's key once its commit is visible
-        let deleted = |rid: i64| ts.get(&rid).is_some_and(|&seq| !held(seq));
+        let deleted = |rid: i64| ts.get(&rid).is_some_and(|seq| !held(seq));
         if col_indices.is_empty() || col_indices.len() != values.len() {
             return Ok(None);
         }
@@ -518,7 +518,7 @@ impl SegmentManager {
     ///
     /// Used for constraint checking (PK/UNIQUE).
     pub fn row_exists(&self, row_id: i64) -> Result<bool> {
-        let ts = Arc::clone(&*self.tombstones.read());
+        let ts = self.tombstones.read().snapshot();
         if ts.contains_key(&row_id) {
             return Ok(false);
         }
@@ -560,7 +560,7 @@ impl SegmentManager {
         cut: &crate::storage::mvcc::registry::CommitCut,
         out: &mut crate::core::RowVec,
     ) -> crate::core::Result<()> {
-        let ts = Arc::clone(&*self.tombstones.read());
+        let ts = self.tombstones.read().snapshot();
         let (seg_ids, segments) = {
             let manifest = self.manifest.read();
             let seg_ids: Vec<(u64, i64, i64)> = manifest
@@ -580,7 +580,7 @@ impl SegmentManager {
                 crate::storage::failpoints::volume::cold_row_fetched();
             }
             // A tombstone of a commit `cut` does not count hides nothing yet
-            if ts.get(&row_id).is_some_and(|&seq| cut.sees(seq as i64)) {
+            if ts.get(&row_id).is_some_and(|seq| cut.sees(seq as i64)) {
                 continue;
             }
             for (seg_id, min_id, max_id) in &seg_ids {

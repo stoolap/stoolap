@@ -226,7 +226,7 @@ impl MVCCEngine {
         for segment in &mgr.manifest().segments {
             floor = floor.max(segment.max_row_id);
         }
-        if let Some(&id) = mgr.tombstone_set_arc().keys().max() {
+        if let Some(id) = mgr.tombstone_set().iter().map(|(id, _)| id).max() {
             floor = floor.max(id);
         }
         let (target, compress) = {

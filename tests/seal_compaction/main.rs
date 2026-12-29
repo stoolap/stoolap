@@ -42,6 +42,7 @@ mod segment_correctness_test;
 mod segmented_count_equal_test;
 mod streaming_compaction_test;
 mod streaming_seal_test;
+mod tombstone_growth_test;
 mod truncate_reader_window_test;
 mod truncate_refusal_test;
 mod truncate_safety_test;

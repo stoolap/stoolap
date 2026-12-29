@@ -14,10 +14,7 @@
 
 use super::*;
 /// The tombstones and the volumes an aggregate reads, taken together
-pub(super) type ColdView = (
-    Arc<crate::common::KeyMap<i64, u64>>,
-    Arc<Vec<(u64, super::manifest::ColdSegment)>>,
-);
+pub(super) type ColdView = (TombstoneSet, Arc<Vec<(u64, super::manifest::ColdSegment)>>);
 
 /// How many positions below `rows` have their bit set
 pub(super) fn shown_count(bits: &[u64], rows: usize) -> u64 {
@@ -305,7 +302,9 @@ impl SegmentedTable {
 
     /// The tombstones, then the volumes, of `cold_view`, with no hot ids
     pub(super) fn cold_volumes(&self, lazy: bool) -> Result<ColdView> {
-        let tombstones = self.segment_mgr.tombstone_set_arc();
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::volume::cold_view_asked();
+        let tombstones = self.segment_mgr.tombstone_set();
         #[cfg(feature = "test-failpoints")]
         crate::storage::failpoints::volume::cold_view_begun();
         let volumes = if lazy {
@@ -342,7 +341,7 @@ impl SegmentedTable {
     pub(super) fn shown_rows(
         &self,
         cs: &super::manifest::ColdSegment,
-        tombstones: &KeyMap<i64, u64>,
+        tombstones: &TombstoneSet,
         hot_skip: &KeySet<i64>,
         cut: &CommitCut,
         deadline: Deadline,
@@ -365,7 +364,7 @@ impl SegmentedTable {
         let search_reads = (usize::BITS - rows.leading_zeros()) as usize;
         if hidden.saturating_mul(search_reads) <= rows {
             let mut unpaid = 0;
-            for (&id, &seq) in tombstones.iter() {
+            for (id, seq) in tombstones.iter() {
                 unpaid += 1;
                 if unpaid == CHARGE_BEAT {
                     unpaid = 0;
@@ -504,13 +503,13 @@ impl SegmentedTable {
     #[inline]
     pub(super) fn is_row_tombstoned(
         &self,
-        tombstones: &KeyMap<i64, u64>,
+        tombstones: &TombstoneSet,
         row_id: i64,
         cut: &CommitCut,
     ) -> bool {
         tombstones
             .get(&row_id)
-            .is_some_and(|&seq| self.is_tombstone_visible(seq, cut))
+            .is_some_and(|seq| self.is_tombstone_visible(seq, cut))
     }
 
     /// Whether this handle shows the sealed row at position `i` of `cs`,
@@ -522,7 +521,7 @@ impl SegmentedTable {
         cs: &super::manifest::ColdSegment,
         i: usize,
         row_id: i64,
-        tombstones: &KeyMap<i64, u64>,
+        tombstones: &TombstoneSet,
         hot_skip: &KeySet<i64>,
         cut: &CommitCut,
     ) -> bool {
@@ -537,7 +536,7 @@ impl SegmentedTable {
         cs: &super::manifest::ColdSegment,
         i: usize,
         row_id: i64,
-        tombstones: &KeyMap<i64, u64>,
+        tombstones: &TombstoneSet,
         cut: &CommitCut,
     ) -> bool {
         cs.is_visible(i) && !self.is_row_tombstoned(tombstones, row_id, cut)
@@ -549,7 +548,7 @@ impl SegmentedTable {
         &self,
         cs: &super::manifest::ColdSegment,
         (i, row_id): (usize, i64),
-        tombstones: &KeyMap<i64, u64>,
+        tombstones: &TombstoneSet,
         decides: &HotDecides,
         cut: &CommitCut,
     ) -> Result<bool> {
@@ -584,7 +583,7 @@ impl SegmentedTable {
         &self,
         cs: &super::manifest::ColdSegment,
         row_ids: &RowIds,
-        tombstones: &KeyMap<i64, u64>,
+        tombstones: &TombstoneSet,
         hot_skip: &KeySet<i64>,
         cut: &CommitCut,
         deadline: Deadline,

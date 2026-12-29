@@ -494,7 +494,7 @@ impl SegmentManager {
             }
             #[cfg(feature = "test-failpoints")]
             crate::storage::failpoints::volume::segments_clearing();
-            *self.tombstones.write() = Arc::new(KeyMap::default());
+            *self.tombstones.write() = Tombstones::default();
         }
         self.key_order_verdicts.lock().clear();
         self.invalidate_count();

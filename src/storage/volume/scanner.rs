@@ -345,10 +345,12 @@ pub struct VolumeScanner {
     /// Per-transaction pending cold deletes (deferred, not yet in shared DV).
     /// The owning transaction sees these as deleted; other transactions don't.
     pending_cold_deletes: Option<Arc<crate::common::KeySet<i64>>>,
-    /// Committed tombstones (shared, immutable Arc reference — no clone).
+    /// Committed tombstones (a shared set, no clone).
     /// Kept separate from pending_cold_deletes to avoid cloning the tombstone set.
-    /// Map: row_id → commit_seq (for snapshot isolation filtering).
-    committed_tombstones: Option<Arc<crate::common::KeyMap<i64, u64>>>,
+    /// row_id → commit_seq (for snapshot isolation filtering).
+    committed_tombstones: super::manifest::TombstoneSet,
+    /// Whether one of the two holds a row id, so every row's is asked for
+    asks_row_ids: bool,
     /// The next 64 ids of a linear scan, loaded as it reaches them when
     /// tombstones or pending deletes make it read every row's id
     group_ids: super::row_ids::GroupRowIds,
@@ -691,7 +693,8 @@ impl VolumeScanner {
             match_idx: 0,
             visibility_bitmap: None,
             pending_cold_deletes: None,
-            committed_tombstones: None,
+            committed_tombstones: Default::default(),
+            asks_row_ids: false,
             group_ids: Default::default(),
             view: None,
             cut: CommitCut::every(),
@@ -761,7 +764,8 @@ impl VolumeScanner {
             match_idx: 0,
             visibility_bitmap: None,
             pending_cold_deletes: None,
-            committed_tombstones: None,
+            committed_tombstones: Default::default(),
+            asks_row_ids: false,
             group_ids: Default::default(),
             view: None,
             cut: CommitCut::every(),
@@ -794,16 +798,17 @@ impl VolumeScanner {
         Ok(s)
     }
 
-    /// Set both committed tombstones (shared Arc, no clone) and dynamic
+    /// Set both committed tombstones (a shared set, no clone) and dynamic
     /// skip set (hot row_ids + pending tombstones + per-volume dedup IDs).
     /// This avoids cloning the potentially large committed tombstone set.
     pub fn set_skip_sets(
         &mut self,
-        committed: Arc<crate::common::KeyMap<i64, u64>>,
+        committed: super::manifest::TombstoneSet,
         dynamic: Arc<crate::common::KeySet<i64>>,
     ) {
         // An empty set skips nothing, so a row's id is read only when one is not
-        self.committed_tombstones = (!committed.is_empty()).then_some(committed);
+        self.asks_row_ids = !committed.is_empty() || !dynamic.is_empty();
+        self.committed_tombstones = committed;
         self.pending_cold_deletes = (!dynamic.is_empty()).then_some(dynamic);
     }
 
@@ -863,7 +868,8 @@ impl VolumeScanner {
             match_idx: 0,
             visibility_bitmap: None,
             pending_cold_deletes: None,
-            committed_tombstones: None,
+            committed_tombstones: Default::default(),
+            asks_row_ids: false,
             group_ids: Default::default(),
             view: None,
             cut: CommitCut::every(),
@@ -1491,15 +1497,14 @@ impl VolumeScanner {
                 return true;
             }
         }
-        if self.committed_tombstones.is_none() && self.pending_cold_deletes.is_none() {
+        if !self.asks_row_ids {
             return false;
         }
         let rid = match self.group_ids.holds(idx) {
             true => self.group_ids.at(idx),
             false => self.volume.meta.row_ids.at(idx),
         };
-        if let Some(ref ts) = self.committed_tombstones
-            && let Some(&commit_seq) = ts.get(&rid)
+        if let Some(commit_seq) = self.committed_tombstones.get(&rid)
             && self.cut.sees(commit_seq as i64)
             && self
                 .view
@@ -1864,9 +1869,7 @@ impl VolumeScanner {
                 return Ok(false);
             }
 
-            if (self.committed_tombstones.is_some() || self.pending_cold_deletes.is_some())
-                && !self.group_ids.holds(self.current_idx)
-            {
+            if self.asks_row_ids && !self.group_ids.holds(self.current_idx) {
                 let end = (self.current_idx + 64).min(self.next_group_boundary);
                 self.group_ids
                     .load(&self.volume.meta.row_ids, self.current_idx..end);

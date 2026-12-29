@@ -905,7 +905,7 @@ impl SegmentedTable {
                         (preds, pairs, computed): (&[PhysPred], &[PhysPair], &[PhysComputed<'_>]),
                         walk: &mut super::secondary::SideWalk,
                         (tombstones, hot_skip, cut, deadline): (
-                            &KeyMap<i64, u64>,
+                            &TombstoneSet,
                             &KeySet<i64>,
                             &CommitCut,
                             Deadline,
@@ -1066,7 +1066,7 @@ impl SegmentedTable {
                     }
                     let mut part = empty.empty_like();
                     if let Some(mut walk) = walk {
-                        let view = (&**tombstones_ref, hot_skip_ref, &cut, deadline);
+                        let view = (tombstones_ref, hot_skip_ref, &cut, deadline);
                         let calls = (mapping, aggregates, &bail);
                         let walked = walk_candidates(
                             self,

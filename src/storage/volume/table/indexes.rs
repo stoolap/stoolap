@@ -60,7 +60,7 @@ impl SegmentedTable {
         // An index build leaves out every row a published tombstone names,
         // whatever this handle's snapshot: the index holds the newest rows
         let volumes = self.segment_mgr.get_volumes_newest_first()?;
-        let ts = self.segment_mgr.tombstone_set_arc();
+        let ts = self.segment_mgr.tombstone_set();
         let mut seen_values: ahash::AHashMap<Vec<Value>, i64> = ahash::AHashMap::new();
 
         // Rows a committed hot version shadows. Pending versions do not
@@ -144,7 +144,7 @@ impl SegmentedTable {
         if hot.is_empty() || sealed.is_empty() {
             return Ok(());
         }
-        let ts = self.segment_mgr.tombstone_set_arc();
+        let ts = self.segment_mgr.tombstone_set();
         // Gathered at the first hot key a sealed row holds
         let mut shadowed: Option<KeySet<i64>> = None;
         for (_, key) in hot {
@@ -257,7 +257,7 @@ impl SegmentedTable {
             return Ok(());
         }
         let volumes = self.segment_mgr.get_volumes_newest_first()?;
-        let ts = self.segment_mgr.tombstone_set_arc();
+        let ts = self.segment_mgr.tombstone_set();
         let mut hot_ids: KeySet<i64> = KeySet::with_capacity_and_hasher(10_000, Default::default());
         self.hot.collect_hot_row_ids_into(&mut hot_ids);
         let replaced = |rid: i64| ts.contains_key(&rid) || hot_ids.contains(&rid);

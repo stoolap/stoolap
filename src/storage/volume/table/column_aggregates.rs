@@ -327,7 +327,7 @@ impl SegmentedTable {
             if self.seal_moved(generation) {
                 return Ok(None);
             }
-            let tombstones_ref = &*tombstones_arc;
+            let tombstones_ref = &tombstones_arc;
 
             for (_, cs) in volumes.iter() {
                 let vol = &cs.volume;
@@ -600,7 +600,7 @@ impl SegmentedTable {
             if self.seal_moved(generation) {
                 return Ok(None);
             }
-            let tombstones_ref = &*tombstones_arc;
+            let tombstones_ref = &tombstones_arc;
 
             for (_, cs) in volumes.iter() {
                 let vol = &cs.volume;

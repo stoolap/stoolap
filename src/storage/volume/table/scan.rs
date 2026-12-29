@@ -371,9 +371,9 @@ impl SegmentedTable {
         }
 
         // Build hot_skip from hot row_ids + pending tombstones.
-        // Committed tombstones are kept as a shared Arc (no clone).
+        // Committed tombstones are kept as a shared set (no clone).
         let volumes = self.born_volumes(self.segment_mgr.get_volumes_newest_first()?, &cut);
-        let tombstones_arc = self.segment_mgr.tombstone_set_arc();
+        let tombstones = self.segment_mgr.tombstone_set();
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::volume::merged_read_collected();
         if self.seal_moved(generation) {
@@ -396,14 +396,14 @@ impl SegmentedTable {
                     let end = (start + CHARGE_BEAT).min(row_ids.len());
                     deadline.charge(DeadlineSite::StorageRead, end - start)?;
                     for (i, id) in (start..).zip(row_ids.iter_range(start..end)) {
-                        if self.shows_cold_row(cs, i, id, &tombstones_arc, &hot_skip, &cut) {
+                        if self.shows_cold_row(cs, i, id, &tombstones, &hot_skip, &cut) {
                             ids.push(id);
                         }
                     }
                 }
             } else {
                 for (i, id) in vol.row_ids()?.iter().enumerate() {
-                    if self.shows_cold_row(cs, i, id, &tombstones_arc, &hot_skip, &cut) {
+                    if self.shows_cold_row(cs, i, id, &tombstones, &hot_skip, &cut) {
                         ids.push(id);
                     }
                 }
@@ -433,7 +433,7 @@ impl SegmentedTable {
         &self,
         (seg_id, cs): &(u64, super::manifest::ColdSegment),
         (col_idx, partition_value, default_val): (usize, &Value, &Value),
-        (tombstones, hot_skip, cut): (&KeyMap<i64, u64>, &KeySet<i64>, &CommitCut),
+        (tombstones, hot_skip, cut): (&TombstoneSet, &KeySet<i64>, &CommitCut),
         result: &mut RowVec,
         deadline: Deadline,
     ) -> Result<()> {
@@ -591,7 +591,7 @@ impl SegmentedTable {
 
         let default_val = self.column_default(col_idx);
         let key = (col_idx, partition_value, &default_val);
-        let skip = (&*tombstones_arc, &hot_skip, &cut);
+        let skip = (&tombstones_arc, &hot_skip, &cut);
         for volume in volumes.iter() {
             self.partition_rows_of::<TIMED>(volume, key, skip, &mut result, deadline)?;
         }
@@ -780,7 +780,7 @@ impl SegmentedTable {
             }?;
             // Each scanner gets the same small hot_skip Arc (no clone of hot IDs).
             // Inter-volume dedup is handled by the per-volume visibility bitmap.
-            scanner.set_skip_sets(Arc::clone(tombstones_arc), Arc::clone(&hot_skip_arc));
+            scanner.set_skip_sets(tombstones_arc.clone(), Arc::clone(&hot_skip_arc));
             scanner.set_visibility_bitmap(cs.visible.clone());
             scanner.view = self.view.clone();
             scanner.cut = cut.clone();
@@ -1026,7 +1026,7 @@ impl SegmentedTable {
                             cs.is_visible(i)
                                 && !tombstones_ref
                                     .get(&row_id)
-                                    .is_some_and(|&seq| point.sees(seq as i64))
+                                    .is_some_and(|seq| point.sees(seq as i64))
                                 && !hot_skip_ref.contains(&row_id)
                         }
                         None => {
