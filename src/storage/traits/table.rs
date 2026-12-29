@@ -22,7 +22,7 @@ use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::CompactArc;
 use crate::core::{DataType, Error, IndexType, Result, Row, RowVec, Schema, Value};
 use crate::functions::aggregate::GroupedAggregates;
-use crate::storage::expression::Expression;
+use crate::storage::expression::{ComparisonExpr, Expression};
 use crate::storage::index::id_list::GroupIds;
 use crate::storage::mvcc::commit_log::ReadPoint;
 use crate::storage::mvcc::index_plan::IndexPlan;
@@ -39,6 +39,50 @@ pub trait AsTable {
 impl<T: Table> AsTable for T {
     fn as_table(&self) -> &dyn Table {
         self
+    }
+}
+
+/// The rows of one key past a time: INTEGER column `key.0` is `key.1`, and
+/// TIMESTAMP column `past.0`, which rises with the row id among the rows of
+/// one key, is after `past.1`. Rows whose TIMESTAMP column `began` is after
+/// `past.1` too are of no use to the reader, and may be left out. Only the
+/// crate builds one
+#[derive(Clone, Copy)]
+pub struct KeyPast {
+    pub(crate) key: (usize, i64),
+    pub(crate) past: (usize, chrono::DateTime<chrono::Utc>),
+    pub(crate) began: usize,
+}
+
+impl KeyPast {
+    pub(crate) fn has_key(&self, row: &Row) -> bool {
+        matches!(row.get(self.key.0), Some(Value::Integer(key)) if *key == self.key.1)
+    }
+
+    pub(crate) fn is_past(&self, row: &Row) -> bool {
+        matches!(row.get(self.past.0), Some(Value::Timestamp(at)) if *at > self.past.1)
+    }
+
+    /// The row asked for, of `rows` that hold every row of the key
+    pub(crate) fn first_of(&self, rows: RowVec, deadline: Deadline) -> Result<Option<(i64, Row)>> {
+        let mut first: Option<(i64, Row)> = None;
+        let mut unpaid = 0;
+        for (id, row) in rows {
+            deadline.charge_one(DeadlineSite::StorageRead, &mut unpaid)?;
+            let below = first.as_ref().is_none_or(|(first, _)| id < *first);
+            if below && self.has_key(&row) && self.is_past(&row) {
+                first = Some((id, row));
+            }
+        }
+        Ok(first)
+    }
+
+    /// The key's rows alone, whatever their time
+    pub(crate) fn key_filter(&self, schema: &Schema) -> ComparisonExpr {
+        let name = schema.columns[self.key.0].name.as_str();
+        let mut filter = ComparisonExpr::eq(name, Value::Integer(self.key.1));
+        filter.prepare_for_schema(schema);
+        filter
     }
 }
 
@@ -1878,6 +1922,22 @@ pub trait Table: Send + Sync + AsTable {
         Ok(())
     }
 
+    /// The row of smallest id among those `asks` names, whole but for the
+    /// columns `needed` does not mark, which may be a NULL
+    fn first_row_past(
+        &self,
+        asks: &KeyPast,
+        needed: Option<&[bool]>,
+        deadline: Deadline,
+    ) -> Result<Option<(i64, Row)>> {
+        let _ = needed;
+        let filter = asks.key_filter(self.schema());
+        let plan = self.index_plan(&filter);
+        let access = plan.as_ref().map_or(ScanAccess::Seq, ScanAccess::Index);
+        let rows = self.collect_access_rows(access, Some(&filter), deadline)?;
+        asks.first_of(rows, deadline)
+    }
+
     // ---- Additional Column Operations ----
 
     /// Renames a column in the table
@@ -2023,6 +2083,35 @@ mod tests {
 
     // Verify trait is object-safe
     fn _assert_object_safe(_: &dyn Table) {}
+
+    /// The rows of a key are gone through within the deadline, and the one
+    /// of smallest id is the answer in whatever order they come
+    #[test]
+    #[cfg(feature = "test-failpoints")]
+    fn the_first_of_a_keys_rows_is_looked_for_within_the_deadline() {
+        use crate::common::deadline::CHARGE_BEAT;
+        use crate::common::failpoints::{an_hour_away, keep_deadlines, pass_deadline_at_here};
+        let _guard = crate::storage::failpoints::guard();
+        let time = chrono::DateTime::from_timestamp_nanos;
+        let asks = KeyPast {
+            key: (0, 1),
+            past: (1, time(100)),
+            began: 1,
+        };
+        let first = || {
+            let mut rows = RowVec::new();
+            rows.extend((1..=CHARGE_BEAT as i64).rev().map(|id| {
+                let values = vec![Value::Integer(1), Value::Timestamp(time(id))];
+                (id, Row::from_values(values))
+            }));
+            asks.first_of(rows, an_hour_away())
+        };
+        pass_deadline_at_here(DeadlineSite::StorageRead);
+        let stopped = first();
+        keep_deadlines();
+        assert_eq!(stopped, Err(Error::QueryCancelled));
+        assert_eq!(first().unwrap().map(|(id, _)| id), Some(101));
+    }
 
     // ScanPlan Display tests
 

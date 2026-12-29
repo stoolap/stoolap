@@ -851,6 +851,153 @@ fn cold_rows_added_in_any_order_are_found_by_id() {
     assert!(mgr.row_exists(3).unwrap());
 }
 
+/// The first row of a key past a time is the one of smallest id wherever
+/// the rows stand: volumes whose ids overlap or are in no order, rows
+/// tombstoned, and rows still hot
+#[test]
+fn the_first_row_past_a_time_is_found_in_volumes_of_any_layout() {
+    let schema = SchemaBuilder::new("h")
+        .column("id", DataType::Integer, false, false)
+        .column("ended", DataType::Timestamp, false, false)
+        .column("began", DataType::Timestamp, false, false)
+        .build();
+    let time = chrono::DateTime::from_timestamp_nanos;
+    let mut seed = 7u64;
+    let mut next = |below: u64| {
+        seed = (seed.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        (seed >> 33) % below
+    };
+    for case in 0..60 {
+        // Each id in one of three volumes or hot, four keys among them
+        let rows: Vec<(i64, i64, u64)> = (1..=40).map(|id| (id, next(4) as i64, next(4))).collect();
+        let row = |id: i64, key: i64| {
+            let (ended, began) = (time(id * 10), time(id * 10 - 45));
+            Row::from_values(vec![
+                Value::Integer(key),
+                Value::Timestamp(ended),
+                Value::Timestamp(began),
+            ])
+        };
+        let mgr = Arc::new(SegmentManager::new("h", None));
+        for place in 0..3 {
+            let mut held: Vec<_> = rows.iter().filter(|(.., at)| *at == place).collect();
+            if held.is_empty() {
+                continue;
+            }
+            let bounds = (held[0].0, held[held.len() - 1].0);
+            let mut builder = VolumeBuilder::with_capacity(&schema, held.len());
+            if next(2) == 0 {
+                builder.allow_any_row_order();
+                held.sort_by_key(|(id, ..)| (id * 7) % 41);
+            }
+            for (id, key, _) in &held {
+                builder.add_row(*id, &row(*id, *key));
+            }
+            let meta = SegmentMeta {
+                segment_id: place + 1,
+                file_path: PathBuf::from("h.vol"),
+                row_count: held.len(),
+                min_row_id: bounds.0,
+                max_row_id: bounds.1,
+                schema_version: 0,
+                creation_lsn: 0,
+                seal_seq: 0,
+            };
+            let volume = Arc::new(builder.finish().unwrap());
+            mgr.register_segment(place + 1, volume, meta, None).unwrap();
+        }
+        let hot = (rows.iter().filter(|(.., at)| *at == 3))
+            .map(|(id, key, _)| (*id, row(*id, *key)))
+            .collect();
+        let hot = MockHotTable::new(schema.clone(), hot);
+        let mut table = SegmentedTable::new(Box::new(hot), Arc::clone(&mgr));
+        let gone: Vec<i64> = (rows.iter())
+            .filter(|(id, _, at)| *at < 3 && id % 5 == 0)
+            .map(|(id, ..)| *id)
+            .collect();
+        table.delete_by_row_ids(&gone).unwrap();
+        mgr.commit_pending_tombstones(table.txn_id(), 0);
+        for key in 0..5 {
+            for at in (0..=410).step_by(5) {
+                let asks = KeyPast {
+                    key: (0, key),
+                    past: (1, time(at)),
+                    began: 2,
+                };
+                let found = table.first_row_past(&asks, None, Deadline::NONE).unwrap();
+                let want = (rows.iter())
+                    .find(|(id, held, _)| *held == key && id * 10 > at && !gone.contains(id))
+                    .map(|(id, held, _)| (*id, row(*id, *held)));
+                let begun = |(id, _): &(i64, Row)| id * 10 - 45 <= at;
+                let (found, want) = (found.filter(begun), want.filter(begun));
+                assert_eq!(found, want, "case {case}: key {key} past {at}");
+            }
+        }
+    }
+}
+
+/// Of volumes one after another, only the one with the first row past the
+/// time is asked for it, and none before every row began
+#[test]
+fn the_first_row_past_a_time_is_asked_of_one_volume() {
+    use crate::storage::failpoints::volume::take_key_versions_asked;
+    let schema = SchemaBuilder::new("h")
+        .column("id", DataType::Integer, false, false)
+        .column("ended", DataType::Timestamp, false, false)
+        .column("began", DataType::Timestamp, false, false)
+        .build();
+    let time = chrono::DateTime::from_timestamp_nanos;
+    let mgr = Arc::new(SegmentManager::new("h", None));
+    for place in 0..4 {
+        let mut builder = VolumeBuilder::with_capacity(&schema, 5);
+        let ids = place * 5 + 1..place * 5 + 6;
+        for id in ids.clone() {
+            // The last is another key's, there from the start
+            let (key, began) = match id % 5 {
+                0 => (2, 3),
+                _ => (1, id * 10 - 9),
+            };
+            let times = [id * 10, began].map(|at| Value::Timestamp(time(at)));
+            let [ended, began] = times;
+            builder.add_row(
+                id,
+                &Row::from_values(vec![Value::Integer(key), ended, began]),
+            );
+        }
+        let meta = SegmentMeta {
+            segment_id: place as u64 + 1,
+            file_path: PathBuf::from("h.vol"),
+            row_count: 5,
+            min_row_id: ids.start,
+            max_row_id: ids.end - 1,
+            schema_version: 0,
+            creation_lsn: 0,
+            seal_seq: 0,
+        };
+        let volume = Arc::new(builder.finish().unwrap());
+        mgr.register_segment(place as u64 + 1, volume, meta, None)
+            .unwrap();
+    }
+    let hot = MockHotTable::new(schema.clone(), Vec::new());
+    let table = SegmentedTable::new(Box::new(hot), Arc::clone(&mgr));
+    for (at, id, asked) in [
+        (0, None, 0),
+        (5, Some(1), 1),
+        (75, Some(8), 1),
+        (200, None, 0),
+    ] {
+        let asks = KeyPast {
+            key: (0, 1),
+            past: (1, time(at)),
+            began: 2,
+        };
+        take_key_versions_asked();
+        let found = table.first_row_past(&asks, None, Deadline::NONE).unwrap();
+        assert_eq!(found.map(|(id, _)| id), id, "past {at}");
+        assert_eq!(take_key_versions_asked(), asked, "past {at}");
+    }
+}
+
 #[test]
 fn sealed_view_does_not_wait_behind_a_queued_seal() {
     let mgr = Arc::new(SegmentManager::new("test", None));

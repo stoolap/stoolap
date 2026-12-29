@@ -1,0 +1,228 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The first of one key's rows past a time, hot or sealed.
+
+use super::*;
+
+/// Positions a walk over a key's side file entry takes at once: it mostly
+/// ends at the first
+const WALK_WINDOW: usize = 64;
+
+/// The rows of one volume a read asks one by one
+struct VolumeAsks<'a> {
+    cs: &'a super::manifest::ColdSegment,
+    volume: &'a Arc<FrozenVolume>,
+    /// The key's and the time's columns in the volume
+    columns: (usize, usize),
+    /// The first position the time leaves
+    start: usize,
+}
+
+impl SegmentedTable {
+    pub(super) fn first_row_past_impl(
+        &self,
+        asks: &KeyPast,
+        needed: Option<&[bool]>,
+        deadline: Deadline,
+    ) -> Result<Option<(i64, Row)>> {
+        if let Some(found) = self.unsealed(|hot| hot.first_row_past(asks, needed, deadline)) {
+            return found;
+        }
+        self.settled_across_seals(|| {
+            let cut = self.read_cut();
+            let mut found = self.hot.first_row_past(asks, needed, deadline)?;
+            #[cfg(any(test, feature = "test-failpoints"))]
+            crate::storage::failpoints::volume::hot_rows_taken();
+            self.check_cold()?;
+            let view = self.born_snapshot(&cut);
+            self.check_cold()?;
+
+            let schema = self.hot.schema();
+            let name = |column: usize| schema.columns[column].name.as_str();
+            let (key, past) = (Value::Integer(asks.key.1), Value::Timestamp(asks.past.1));
+            // The times first: a Bloom filter may have to be read for the key
+            let comparisons = [
+                (name(asks.began), crate::core::Operator::Lte, &past),
+                (name(asks.past.0), crate::core::Operator::Gt, &past),
+                (name(asks.key.0), crate::core::Operator::Eq, &key),
+            ];
+            let blooms = Self::precompute_bloom_hashes(&comparisons);
+            let def = self.order_side_def(asks.key.0);
+
+            // By their smallest ids: once one is above the row found, so is
+            // every row of the volumes left
+            let mut volumes: smallvec::SmallVec<[_; 16]> = (view.volumes())
+                .filter_map(|(seg_id, cs)| Some((cs.volume.id_bounds()?.0, seg_id, cs)))
+                .collect();
+            volumes.sort_unstable_by_key(|(smallest, seg_id, _)| (*smallest, *seg_id));
+            for (smallest, seg_id, cs) in volumes {
+                if found.as_ref().is_some_and(|(id, _)| *id < smallest) {
+                    break;
+                }
+                deadline.check()?;
+                let prune = |volume| Self::prune_volume(volume, &cs.mapping, &comparisons, &blooms);
+                let (skip, mut start, _) = prune(&cs.volume)?;
+                if skip {
+                    continue;
+                }
+                let loaded;
+                let volume = if cs.volume.is_cold() {
+                    let Some(volume) = self.load_volume_of_view(&view, seg_id)? else {
+                        return Err(crate::core::Error::internal(
+                            "a sealed volume left its view",
+                        ));
+                    };
+                    loaded = volume;
+                    // Its sorted columns can be searched now
+                    let (skip, first, _) = prune(&loaded)?;
+                    if skip {
+                        continue;
+                    }
+                    start = first;
+                    &loaded
+                } else {
+                    cs.volume.mark_accessed();
+                    &cs.volume
+                };
+                let (Some(key_at), Some(past_at)) = (
+                    cs.physical_column(asks.key.0),
+                    cs.physical_column(asks.past.0),
+                ) else {
+                    return Err(crate::core::Error::internal(
+                        "a sealed volume without the key or the time of its rows",
+                    ));
+                };
+                let asked = VolumeAsks {
+                    cs,
+                    volume,
+                    columns: (key_at, past_at),
+                    start,
+                };
+                let shows = |id| self.shows_sealed(id, &view, &cut, deadline);
+                let older = found.as_ref().map(|(id, _)| *id);
+                if let Some((id, at)) =
+                    Self::first_in_volume(&asked, asks, def.as_ref(), older, &shows, deadline)?
+                {
+                    let mut reader = super::writer::RowReader::new(Arc::clone(volume));
+                    let row = reader.row_needed(at, Some(id), &cs.mapping, needed)?;
+                    found = Some((id, row));
+                }
+            }
+            Ok(found)
+        })
+    }
+
+    /// Whether this handle's reads at `cut` see the sealed copy of `id`
+    fn shows_sealed(
+        &self,
+        id: i64,
+        view: &super::manifest::ColdSnapshot,
+        cut: &CommitCut,
+        deadline: Deadline,
+    ) -> Result<bool> {
+        Ok(!self.is_row_tombstoned(&view.ts, id, cut)
+            && !self.segment_mgr.is_pending_tombstone(self.pending(), id)
+            && !self.hot.has_visible_row(id, deadline)?)
+    }
+
+    /// The row of smallest id, and its position, among the volume's rows
+    /// `asks` names that `shows` keeps, when it is below `older`
+    fn first_in_volume(
+        asked: &VolumeAsks<'_>,
+        asks: &KeyPast,
+        def: Option<&SideIndexDef>,
+        older: Option<i64>,
+        shows: &dyn Fn(i64) -> Result<bool>,
+        deadline: Deadline,
+    ) -> Result<Option<(i64, usize)>> {
+        use super::secondary::{is_refused, READS};
+        let VolumeAsks {
+            cs,
+            volume,
+            columns: (key_at, past_at),
+            start,
+        } = *asked;
+        let ids = volume.row_ids()?;
+        // The first row met is then the one of smallest id
+        let in_order = ids.ascends() && volume.is_sorted(past_at);
+        let mut first: Option<(i64, usize)> = None;
+        // Whether the walk goes on past the row at `at`, one of the key
+        let mut ask = |at: usize| -> Result<bool> {
+            #[cfg(any(test, feature = "test-failpoints"))]
+            crate::storage::failpoints::volume::key_version_asked();
+            let id = ids.at(at);
+            let below = first.map(|(id, _)| id).or(older);
+            if below.is_some_and(|below| below <= id) {
+                return Ok(!in_order);
+            }
+            let past = match volume.cell(past_at, at)? {
+                Value::Timestamp(time) => time > asks.past.1,
+                _ => false,
+            };
+            if !past || !cs.is_visible(at) || !shows(id)? {
+                return Ok(true);
+            }
+            READS.count(&READS.rows, 1);
+            first = Some((id, at));
+            Ok(!in_order)
+        };
+
+        if let Some(def) = def
+            && let Some(side) = cs.side_for(def, Capability::Equality)
+        {
+            match side.reader(def.identity, WALK_WINDOW) {
+                Ok(mut reader) => {
+                    READS.count(&READS.probes, 1);
+                    let Some(range) = reader.equal(asks.key.1).map_err(side_error)? else {
+                        READS.count(&READS.misses, 1);
+                        return Ok(None);
+                    };
+                    let from = reader.first_at_least(range, start as u32);
+                    reader.walk((from.map_err(side_error)?, range.1));
+                    while let Some(window) = reader.next_window().map_err(side_error)? {
+                        READS.count(&READS.windows, 1);
+                        READS.count(&READS.candidates, window.len() as u64);
+                        for &at in window {
+                            deadline.charge(DeadlineSite::StorageRead, 1)?;
+                            if !ask(at as usize)? {
+                                return Ok(first);
+                            }
+                        }
+                    }
+                    return Ok(first);
+                }
+                Err(error) if is_refused(&error) => READS.count(&READS.refused, 1),
+                Err(error) => return Err(side_error(error)),
+            }
+        }
+        volume.for_each_group_from(key_at, start, |base, column| {
+            let column::ColumnData::Int64 { values, nulls } = column else {
+                return Err(crate::core::Error::internal("a key column of another type"));
+            };
+            let from = start.saturating_sub(base);
+            for beat in (from..values.len()).step_by(CHARGE_BEAT) {
+                let end = (beat + CHARGE_BEAT).min(values.len());
+                deadline.charge(DeadlineSite::StorageRead, end - beat)?;
+                for at in beat..end {
+                    if values[at] == asks.key.1 && !nulls[at] && !ask(base + at)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(first)
+    }
+}

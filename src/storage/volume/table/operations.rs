@@ -521,6 +521,15 @@ impl Table for SegmentedTable {
         self.fetch_rows_needed_into(row_ids, (filter, None), buffer, deadline)
     }
 
+    fn first_row_past(
+        &self,
+        asks: &KeyPast,
+        needed: Option<&[bool]>,
+        deadline: Deadline,
+    ) -> Result<Option<(i64, Row)>> {
+        self.first_row_past_impl(asks, needed, deadline)
+    }
+
     // =========================================================================
     // LIMIT pushdowns
     // =========================================================================

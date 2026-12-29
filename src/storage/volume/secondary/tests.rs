@@ -698,9 +698,21 @@ fn a_key_with_a_million_positions_spans_pages_and_a_window_holds_a_bounded_slice
     );
     INDEX_PAGES.clear();
     let baseline = INDEX_PAGES.stats().charged_bytes;
-    let file = IndexFile::open(&path, 2).unwrap();
+    let file = Arc::new(IndexFile::open(&path, 2).unwrap());
     let range = file.equal(1, 42).unwrap().unwrap();
     assert_eq!(range, (0, n as u64));
+    {
+        // The positions are 0, 1, 2, ..., so each stands at its own index
+        let reader = file.reader(1, 1).unwrap();
+        let first = |range, position| reader.first_at_least(range, position).unwrap();
+        for position in (0..n).step_by(4999).chain([1, n - 1, n]) {
+            assert_eq!(first(range, position), position as u64);
+        }
+        assert_eq!(first((5000, 900_000), 7), 5000);
+        assert_eq!(first((5000, 900_000), 950_000), 900_000);
+        assert_eq!(first((70, 70), 7), 70);
+    }
+    INDEX_PAGES.clear();
     // Eight pages of budget over the directory: the walk over 4 MB of
     // positions must fit in it, holding one page and one window at a
     // time; the high-water mark sees every charge, not the state

@@ -806,6 +806,45 @@ impl Reader {
         equal_with(self, key)
     }
 
+    /// The first index in `[start, end)`, one key's range, whose position is
+    /// at least `position`, `end` when none is; reads the position pages a
+    /// binary search over the range meets
+    pub fn first_at_least(&self, (start, end): (u64, u64), position: u32) -> std::io::Result<u64> {
+        let col = column_of(self)?;
+        let (mut low, mut high) = (start, end);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let page_no = col
+                .pos_pages
+                .partition_point(|p| p.pos_start <= mid)
+                .checked_sub(1)
+                .ok_or_else(|| invalid("position index before the first page"))?;
+            let page_start = col.pos_pages[page_no].pos_start;
+            let from = low.max(page_start);
+            let (at, to) = self.with_page(PageKind::Positions, page_no, |content| {
+                let PageContent::Positions(positions) = content else {
+                    return Err(invalid("expected a position page"));
+                };
+                let to = high.min(page_start + positions.len() as u64);
+                if to <= mid {
+                    return Err(invalid("position page does not cover its index"));
+                }
+                let held = &positions[(from - page_start) as usize..(to - page_start) as usize];
+                let before = held.partition_point(|&held| held < position);
+                Ok((from + before as u64, to))
+            })??;
+            // Inside the page, or in one before or after it
+            if at == from {
+                high = from;
+            } else if at == to {
+                low = to;
+            } else {
+                return Ok(at);
+            }
+        }
+        Ok(low)
+    }
+
     /// The exact position index range of keys in `[low, high]`; reads the
     /// boundary key pages.
     pub fn range(&self, low: i64, high: i64) -> std::io::Result<(u64, u64)> {

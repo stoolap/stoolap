@@ -829,9 +829,9 @@ thread_local! {
     static HOT_ROWS_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
-/// Run once on this thread when its next unordered LIMIT read has taken its
-/// hot rows and not yet its cold volume list, so a test can seal inside that
-/// window.
+/// Run once on this thread when its next unordered LIMIT read, or read of a
+/// key's first row past a time, has taken its hot rows and not yet its cold
+/// volume list, so a test can seal inside that window.
 pub fn after_hot_rows_taken(hook: impl FnOnce() + 'static) {
     HOT_ROWS_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -1630,6 +1630,20 @@ pub fn volume_rows_left() -> usize {
 
 pub(crate) fn volume_range_pruned(rows: usize) {
     VOLUME_ROWS_LEFT.fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+}
+
+thread_local! {
+    static KEY_VERSIONS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Versions this thread's reads of a key's first row past a time have asked
+/// for their time since the last call
+pub fn take_key_versions_asked() -> usize {
+    KEY_VERSIONS_ASKED.with(|asked| asked.take())
+}
+
+pub(crate) fn key_version_asked() {
+    KEY_VERSIONS_ASKED.with(|asked| asked.set(asked.get() + 1));
 }
 
 /// Process-wide: rows a volume scanner built for its filter

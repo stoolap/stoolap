@@ -1,0 +1,418 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! One key of a system-versioned table read AS OF TIMESTAMP: the one
+//! version its history is asked for, and the order of the versions, which
+//! that read rests on
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+use stoolap::core::Value;
+use stoolap::executor::DeadlineSite;
+use stoolap::storage::traits::Engine;
+use stoolap::test_failpoints::{self as fp, FailpointGuard};
+use stoolap::{Database, Error};
+
+use crate::oracle;
+
+const RECORDED: oracle::Answers = crate::answers!("versioning_key");
+
+const HOUR: i64 = 3_600_000_000_000;
+
+const CREATE: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER) WITH SYSTEM VERSIONING";
+
+/// Two small volumes are merged
+fn open(dir: &Path) -> Database {
+    let dsn = format!(
+        "file://{}?checkpoint_interval=0&checkpoint_on_close=off&compact_threshold=2",
+        dir.display()
+    );
+    Database::open(&dsn).unwrap_or_else(|e| panic!("the open failed: {e}"))
+}
+
+fn run(db: &Database, sql: &str) {
+    db.execute(sql, ()).unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// The numbers of `sql`, a TIMESTAMP as nanoseconds, `$1` a key and `$2` a
+/// time
+fn numbers(db: &Database, sql: &str, params: Vec<Value>) -> Result<Vec<i64>, Error> {
+    let mut numbers = Vec::new();
+    for row in db.query(sql, params)? {
+        let row = row?;
+        numbers.extend((0..row.len()).map(|at| match row.get_value(at) {
+            Some(Value::Integer(n)) => *n,
+            Some(Value::Timestamp(at)) => at.timestamp_nanos_opt().unwrap(),
+            other => panic!("{sql}: {other:?}"),
+        }));
+    }
+    Ok(numbers)
+}
+
+const READ: &str = "SELECT id, n, valid_from FROM t AS OF TIMESTAMP $2 WHERE id = $1";
+
+fn read(db: &Database, key: i64, time: i64) -> Result<Vec<i64>, Error> {
+    numbers(db, READ, vec![Value::Integer(key), Value::Integer(time)])
+}
+
+/// `READ`, written by hand from the two tables
+const UNION: &str = "SELECT id, n, valid_from FROM t WHERE id = $1 AND valid_from <= $2 \
+                     UNION ALL SELECT id, n, valid_from FROM t_history \
+                     WHERE id = $1 AND valid_from <= $2 AND valid_to > $2";
+
+/// The answer of `sql`: the column names, then each row's types and values,
+/// with a time as the place of its commit among `commits`
+fn answer(db: &Database, sql: &str, key: i64, time: i64, commits: &[i64]) -> String {
+    let time = Value::Timestamp(chrono::DateTime::from_timestamp_nanos(time));
+    let rows = db.query(sql, vec![Value::Integer(key), time]).unwrap();
+    let mut answer = rows.columns().join("|");
+    for row in rows {
+        for value in row.unwrap().as_row().iter() {
+            let kind = value.data_type();
+            answer += &match value {
+                Value::Timestamp(at) => {
+                    let at = at.timestamp_nanos_opt().unwrap();
+                    format!(" {kind}:commit {}", commits.binary_search(&at).unwrap())
+                }
+                value => format!(" {kind}:{value}"),
+            };
+        }
+    }
+    answer
+}
+
+/// Reads keys 1 to 4 at each time a version of theirs begins or ends and
+/// just before it; one read asks no more than `most` versions
+fn check(db: &Database, since: i64, most: usize, when: &str) {
+    let mut times = numbers(
+        db,
+        "SELECT valid_from, valid_to FROM t_history UNION ALL SELECT valid_from, valid_from FROM t",
+        Vec::new(),
+    )
+    .unwrap();
+    times.sort_unstable();
+    times.dedup();
+    // Every one of the last, where the small keys changed, some of the others
+    let (step, last) = (times.len() / 40 + 1, times.len() - times.len().min(20));
+    let kept = |at: usize| at >= last || at.is_multiple_of(step);
+    let asked_at: Vec<(String, i64)> = (times.iter().enumerate())
+        .filter(|(at, _)| kept(*at))
+        .flat_map(|(at, &time)| {
+            [
+                (format!("before commit {at}"), time - 1),
+                (format!("commit {at}"), time),
+            ]
+        })
+        .filter(|(_, time)| *time >= since)
+        .collect();
+    for key in 1..=4 {
+        let answers = |sql: &str, most: usize| -> Vec<String> {
+            let answer = |(at, time): &(String, i64)| {
+                fp::take_key_versions_asked();
+                let answer = answer(db, sql, key, *time, &times);
+                let asked = fp::take_key_versions_asked();
+                assert!(asked <= most, "{when}: key {key} asked {asked} versions");
+                format!("{at}: {answer}")
+            };
+            asked_at.iter().map(answer).collect()
+        };
+        let given = Ok(answers(READ, most));
+        let name = format!("{READ}, key {key}, {when}");
+        let confirm = || Ok(answers(UNION, usize::MAX));
+        let wrong = oracle::check_confirmed(&RECORDED, &name, &given, confirm);
+        assert_eq!(wrong, None);
+    }
+    let sql = format!("EXPLAIN ANALYZE {READ}");
+    let params = vec![Value::Integer(1), Value::Integer(since)];
+    let plan: Vec<String> = (db.query(&sql, params).unwrap())
+        .map(|line| line.unwrap().get(0).unwrap())
+        .collect();
+    let taken = plan.iter().any(|line| line.contains("as_of.key_version"));
+    assert!(taken, "{when}: {plan:?}");
+}
+
+/// Key 1 with many versions, key 2 with a few, key 3 deleted and back, and
+/// key 4 never there
+#[test]
+fn a_key_at_a_time_is_one_version_wherever_its_history_stands() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)");
+    let since = numbers(&db, "SELECT MAX(valid_from) FROM t", Vec::new()).unwrap()[0];
+    let change = |db: &Database| {
+        for round in 0..150 {
+            run(db, "UPDATE t SET n = n + 1 WHERE id = 1");
+            if round == 50 {
+                run(db, "UPDATE t SET n = n + 1 WHERE id <> 1");
+            }
+        }
+        run(db, "DELETE FROM t WHERE id = 3");
+        run(db, "UPDATE t SET n = n + 1 WHERE id = 1");
+        run(db, "INSERT INTO t VALUES (3, 7)");
+    };
+    // A binary search over a few hundred versions
+    let hot = 16;
+    change(&db);
+    check(&db, since, hot, "hot");
+    run(&db, "PRAGMA CHECKPOINT");
+    // The side file and the order name the one
+    check(&db, since, 1, "sealed");
+    change(&db);
+    check(&db, since, hot + 1, "sealed and hot");
+    run(&db, "PRAGMA CHECKPOINT");
+    change(&db);
+    run(&db, "PRAGMA CHECKPOINT");
+    check(&db, since, 2, "sealed again and merged");
+    db.close().unwrap();
+    db = open(dir.path());
+    check(&db, since, 2, "reopened");
+    change(&db);
+    check(&db, since, hot + 2, "reopened and changed");
+}
+
+/// The other conditions of the statement are asked of the version of the
+/// time, and choose no other
+#[test]
+fn a_condition_does_not_choose_another_version_of_the_key() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 0)");
+    let since = numbers(&db, "SELECT MAX(valid_from) FROM t", Vec::new()).unwrap()[0];
+    for _ in 0..5 {
+        run(&db, "UPDATE t SET n = n + 1");
+    }
+    for sealed in [false, true] {
+        if sealed {
+            run(&db, "PRAGMA CHECKPOINT");
+        }
+        let version: &[i64] = &[1, 0, since];
+        for (condition, want) in [
+            ("n = 0", version),
+            ("n = 1", &[]),
+            ("n > 0", &[]),
+            ("n < 9", version),
+        ] {
+            let sql = format!("{READ} AND {condition}");
+            let params = vec![Value::Integer(1), Value::Integer(since)];
+            let found = numbers(&db, &sql, params).unwrap();
+            assert_eq!(found, want, "{condition}, sealed: {sealed}");
+        }
+    }
+}
+
+/// A seal and a commit that land between the hot rows and the volumes of a
+/// read leave its answer alone
+#[test]
+fn a_seal_or_a_commit_inside_the_read_does_not_change_it() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 0)");
+    let last = || numbers(&db, "SELECT MAX(valid_from) FROM t", Vec::new()).unwrap()[0];
+    let since = last();
+    run(&db, "UPDATE t SET n = 1");
+    let first = last();
+    run(&db, "PRAGMA CHECKPOINT");
+    run(&db, "UPDATE t SET n = 2");
+    let middle = last() - 1;
+    for (time, want) in [(since, [1, 0, since]), (middle, [1, 1, first])] {
+        for change in ["PRAGMA CHECKPOINT", "UPDATE t SET n = n + 1"] {
+            run(&db, "UPDATE t SET n = n + 1");
+            let other = db.clone();
+            let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = std::rc::Rc::clone(&ran);
+            fp::after_hot_rows_taken(move || {
+                std::thread::spawn(move || run(&other, change))
+                    .join()
+                    .unwrap();
+                seen.set(true);
+            });
+            assert_eq!(read(&db, 1, time).unwrap(), want, "{change}");
+            assert!(ran.get(), "{change} did not run inside the read");
+        }
+    }
+}
+
+/// Versions committed after the read began stand among the hot ones it
+/// searches, and it steps past them
+#[test]
+fn commits_after_the_read_began_leave_its_search_alone() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 0)");
+    for _ in 0..3 {
+        run(&db, "UPDATE t SET n = n + 1");
+    }
+    let mut times = numbers(&db, "SELECT valid_from FROM t_history", Vec::new()).unwrap();
+    times.sort_unstable();
+    assert_eq!(times.len(), 3);
+    for (n, time) in (0..).zip(times) {
+        let want = [1, n, time];
+        let other = db.clone();
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::clone(&ran);
+        fp::before_history_read(move || {
+            std::thread::spawn(move || (0..20).for_each(|_| run(&other, "UPDATE t SET n = n + 1")))
+                .join()
+                .unwrap();
+            seen.set(true);
+        });
+        assert_eq!(read(&db, 1, time).unwrap(), want);
+        assert!(ran.get(), "no commit landed inside the read");
+    }
+}
+
+/// A read of a key's history ends at its deadline, hot and sealed
+#[test]
+fn a_read_of_a_key_ends_at_its_deadline() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 0)");
+    let since = numbers(&db, "SELECT MAX(valid_from) FROM t", Vec::new()).unwrap()[0];
+    for _ in 0..20 {
+        run(&db, "UPDATE t SET n = n + 1");
+    }
+    let sql = format!("SELECT n FROM t AS OF TIMESTAMP {since} WHERE id = 1");
+    let timed = |sql: &str| -> Result<usize, Error> {
+        let rows = db.query_with_timeout(sql, (), 3_600_000)?;
+        rows.map(|row| row.map(|_| 1)).sum()
+    };
+    for sealed in [false, true] {
+        if sealed {
+            run(&db, "PRAGMA CHECKPOINT");
+        }
+        assert_eq!(timed(&sql), Ok(1));
+        let taken = sql.clone();
+        fp::before_history_read(|| fp::pass_deadline_at_here(DeadlineSite::StorageRead));
+        let stopped = timed(&taken);
+        fp::keep_deadlines();
+        assert_eq!(stopped, Err(Error::QueryCancelled), "sealed: {sealed}");
+    }
+}
+
+/// The history's rows as (key, row id, valid_from, valid_to)
+fn versions(db: &Database) -> BTreeMap<i64, Vec<(i64, i64, i64)>> {
+    let tx = db.engine().begin_transaction().unwrap();
+    let rows = (tx.get_table("t_history").unwrap())
+        .collect_all_rows(None)
+        .unwrap();
+    let nanos = |value: Option<&Value>| match value {
+        Some(Value::Timestamp(at)) => at.timestamp_nanos_opt().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let mut versions: BTreeMap<i64, Vec<_>> = BTreeMap::new();
+    for (row_id, row) in rows.iter() {
+        let Some(&Value::Integer(key)) = row.get(0) else {
+            panic!("{row:?}");
+        };
+        let version = (*row_id, nanos(row.get(2)), nanos(row.get(3)));
+        versions.entry(key).or_default().push(version);
+    }
+    versions.values_mut().for_each(|held| held.sort_unstable());
+    versions
+}
+
+/// The rule a read of one key rests on: among a key's versions the end
+/// rises with the row id, and no version begins before the one before it
+/// ended
+fn in_order(db: &Database, count: usize, when: &str) {
+    let versions = versions(db);
+    let held: usize = versions.values().map(Vec::len).sum();
+    assert_eq!(held, count, "{when}");
+    for (key, versions) in versions {
+        for (row_id, from, to) in &versions {
+            assert!(from < to, "{when}: row {row_id} of key {key} is of no time");
+        }
+        for pair in versions.windows(2) {
+            let ((_, _, ended), (_, from, to)) = (pair[0], pair[1]);
+            assert!(ended < to && ended <= from, "{when}: key {key}: {pair:?}");
+        }
+    }
+}
+
+#[test]
+fn a_keys_versions_end_in_the_order_of_their_row_ids() {
+    const WRITERS: i64 = 4;
+    const EACH: usize = 40;
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)");
+    // Every writer changes every key; one that lost a row to another tries
+    // again
+    let write = |db: &Database| {
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let db = db.clone();
+                scope.spawn(move || {
+                    for round in 0..EACH as i64 {
+                        let key = (writer + round) % 3 + 1;
+                        let sql = format!("UPDATE t SET n = n + 1 WHERE id = {key}");
+                        while let Err(error) = db.execute(&sql, ()) {
+                            let conflict = matches!(error, Error::WriteConflict { .. });
+                            assert!(conflict, "{sql}: {error}");
+                        }
+                    }
+                });
+            }
+        });
+        WRITERS as usize * EACH
+    };
+    let mut count = write(&db);
+    in_order(&db, count, "after concurrent commits");
+
+    run(&db, "BEGIN");
+    run(&db, "UPDATE t SET n = -1");
+    run(&db, "ROLLBACK");
+    fp::before_commit_marker(|| fp::WAL_WRITE_FAIL.store(true, Ordering::Release));
+    assert!(db.execute("UPDATE t SET n = -1", ()).is_err());
+    fp::WAL_WRITE_FAIL.store(false, Ordering::Release);
+    // A log whose write failed takes no more until it is opened again
+    let _ = db.close();
+    db = open(dir.path());
+    count += write(&db);
+    in_order(&db, count, "after commits that were undone");
+
+    run(&db, "PRAGMA CHECKPOINT");
+    count += write(&db);
+    db.close().unwrap();
+    fp::COMMIT_CLOCK_SHIFT.store(-HOUR, Ordering::Release);
+    db = open(dir.path());
+    in_order(&db, count, "reopened with the clock set back");
+    count += write(&db);
+    in_order(&db, count, "after commits with the clock set back");
+
+    let merged = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&merged);
+    fp::after_compaction_published(move || seen.set(true));
+    run(&db, "PRAGMA CHECKPOINT");
+    count += write(&db);
+    run(&db, "PRAGMA CHECKPOINT");
+    assert!(merged.get(), "no volumes were merged");
+    in_order(&db, count, "after a compaction");
+    db.close().unwrap();
+    fp::COMMIT_CLOCK_SHIFT.store(0, Ordering::Release);
+}
