@@ -958,6 +958,7 @@ mod failpoints {
     /// restore, and leaves no version behind
     #[test]
     fn an_undo_after_a_truncate_leaves_no_version() {
+        use stoolap::storage::Engine;
         let _guard = test_failpoints::FailpointGuard::new();
         let db = Database::open("memory://hot_schema_undo_after_truncate").unwrap();
         for table in ["a", "z"] {
@@ -974,11 +975,14 @@ mod failpoints {
         }
         let store = db.engine().get_version_store("a").unwrap();
         // The first table's commit displaces b9; at the second's, the
-        // first is truncated and the second's columns change
+        // first is truncated and the second's columns change. Through a
+        // table handle: the statement waits for the commit
         let other = db.clone();
         test_failpoints::after_indexes_published(move || {
             test_failpoints::after_indexes_published(move || {
-                other.execute("TRUNCATE TABLE a", ()).unwrap();
+                let mut txn = other.engine().begin_transaction().unwrap();
+                txn.get_table("a").unwrap().truncate().unwrap();
+                txn.commit().unwrap();
                 other
                     .execute("ALTER TABLE z ADD COLUMN c TEXT", ())
                     .unwrap();

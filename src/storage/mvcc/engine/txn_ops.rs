@@ -463,7 +463,7 @@ impl EngineOperations {
         let going = self.version_stores().read().get(&table_name_lower).cloned();
         let _hold = (going
             .as_deref()
-            .map(|store| hold_commits_for_name(store, name, "DROP TABLE")))
+            .map(|store| hold_commits_for_statement(store, name, "DROP TABLE")))
         .transpose()?;
         // A view taken before the rows go, or while they go, is overtaken
         let _destruction = self.registry.begin_destruction();
@@ -1272,7 +1272,7 @@ impl TransactionEngineOperations for EngineOperations {
         )?;
         let moving = self.version_stores().read().get(&old_name_lower).cloned();
         let _hold = (moving.as_deref())
-            .map(|store| hold_commits_for_name(store, old_name, "RENAME TABLE"))
+            .map(|store| hold_commits_for_statement(store, old_name, "RENAME TABLE"))
             .transpose()?;
 
         // A table with an id keeps its files where they are

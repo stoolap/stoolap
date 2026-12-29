@@ -218,6 +218,7 @@ thread_local! {
     static UNSEALED_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static CLEAR_GENERATION_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static TRUNCATE_MARKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static TRUNCATE_RECORDED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COUNT_CAPTURED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static BLOOM_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static EQUALITY_READER_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -368,6 +369,19 @@ pub fn after_truncate_marked(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn truncate_marked() {
     let hook = TRUNCATE_MARKED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next TRUNCATE took the rows away and
+/// has not logged itself yet
+pub fn before_truncate_recorded(hook: impl FnOnce() + 'static) {
+    TRUNCATE_RECORDED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn truncate_record_next() {
+    let hook = TRUNCATE_RECORDED_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -1949,6 +1963,7 @@ pub(super) fn reset() {
     UNSEALED_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
     CLEAR_GENERATION_HOOK.with(|slot| *slot.borrow_mut() = None);
     TRUNCATE_MARKED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TRUNCATE_RECORDED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COUNT_CAPTURED_HOOK.with(|slot| *slot.borrow_mut() = None);
     BLOOM_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
     EQUALITY_READER_HOOK.with(|slot| *slot.borrow_mut() = None);
