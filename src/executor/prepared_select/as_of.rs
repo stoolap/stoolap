@@ -52,10 +52,6 @@ fn each_statement_inside<'s>(stmt: &'s SelectStatement, f: &mut dyn FnMut(&'s Se
         GroupByModifier::GroupingSets(sets) => sets.as_slice(),
         _ => &[],
     };
-    let windows = stmt
-        .window_defs
-        .iter()
-        .flat_map(WindowDefinition::expressions);
     for expr in stmt
         .columns
         .iter()
@@ -67,10 +63,14 @@ fn each_statement_inside<'s>(stmt: &'s SelectStatement, f: &mut dyn FnMut(&'s Se
         .chain(stmt.order_by.iter().map(|o| &o.expression))
         .chain(stmt.limit.as_deref())
         .chain(stmt.offset.as_deref())
-        .chain(windows)
     {
         each_nested_statement(expr, f);
     }
+    // A named window runs as far as a window names it
+    let _ = Executor::try_for_each_used_window_value(stmt, &mut |value| {
+        each_nested_statement(value, f);
+        Ok::<(), std::convert::Infallible>(())
+    });
     stmt.set_operations.iter().for_each(|op| f(&op.right));
     stmt.with
         .iter()

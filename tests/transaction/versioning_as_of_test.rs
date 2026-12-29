@@ -434,6 +434,41 @@ fn a_view_of_the_table_is_read_as_it_is_now() {
     assert_eq!(at(&db, beside, first).unwrap(), ["0|1"]);
 }
 
+/// A named window's subquery is a read of the statement as far as a window
+/// reads the definition: elsewhere it makes no mixed read
+#[test]
+fn a_definition_no_window_reads_is_no_read_of_the_statement() {
+    let _guard = FailpointGuard::new();
+    let db = Database::open("memory://versioning_as_of_windows").unwrap();
+    tables(&db);
+    let sql = |window: &str| {
+        format!(
+            "SELECT d.n, {window} FROM d AS OF TIMESTAMP $1 \
+             WINDOW w AS (ORDER BY (SELECT MAX(v.n) FROM v AS OF TIMESTAMP $1))"
+        )
+    };
+    let used = ["RANK() OVER w", "SUM(d.n) OVER (w) + 1"].map(sql);
+    let unused = [
+        "1",
+        "RANK() OVER (ORDER BY d.n)",
+        "RANK() OVER (w ORDER BY d.n)",
+    ]
+    .map(sql);
+    held_commit(&db, &["UPDATE v SET n = 1"], false, || {
+        refuses_waits("a mixed read by a window");
+        for sql in &used {
+            let error = at(&db, sql, NOW).unwrap_err();
+            assert!(error.contains("no single answer"), "{sql}: {error}");
+        }
+        for sql in &unused {
+            assert_eq!(at(&db, sql, NOW).unwrap(), ["0|1"], "{sql}");
+        }
+    });
+    for sql in used.iter().chain(&unused) {
+        assert_eq!(at(&db, sql, NOW).unwrap(), ["0|1"], "{sql}");
+    }
+}
+
 /// A star of a subquery over the table read AS OF stands for the columns it
 /// stands for of the table now: not for `valid_from`, which its name reads
 #[test]

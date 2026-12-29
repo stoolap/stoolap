@@ -826,6 +826,31 @@ fn test_as_of_selects_the_columns_it_names() {
     }
 }
 
+/// A subquery of a named window that no window reads never runs, so a source
+/// it cannot read, a CTE AS OF or an unknown table, refuses nothing; a
+/// window that reads the definition finds both
+#[test]
+fn a_definition_no_window_reads_refuses_no_statement() {
+    let db = Database::open("memory://as_of_unused_window").unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", ())
+        .unwrap();
+    db.execute("INSERT INTO t VALUES (1)", ()).unwrap();
+    for source in ["c AS OF TIMESTAMP '2099-01-01'", "missing"] {
+        let run = |item: &str| {
+            let sql = format!(
+                "WITH c AS (SELECT 1 AS x) SELECT {item} FROM t \
+                 WINDOW w AS (ORDER BY (SELECT x FROM {source}))"
+            );
+            let rows = db.query(&sql, ())?.collect::<Result<Vec<_>, _>>()?;
+            rows.iter()
+                .map(|row| row.get(0))
+                .collect::<stoolap::Result<Vec<i64>>>()
+        };
+        assert_eq!(run("id"), Ok(vec![1]), "{source}");
+        assert!(run("RANK() OVER w").is_err(), "{source}");
+    }
+}
+
 /// Each value beside its type: equality alone takes 1 and 1.0 for one value
 fn typed(rows: Vec<Vec<Value>>) -> Vec<Vec<(stoolap::DataType, Value)>> {
     rows.into_iter()
