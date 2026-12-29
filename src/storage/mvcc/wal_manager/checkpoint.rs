@@ -448,6 +448,7 @@ impl WALManager {
             self.current_lsn.load(Ordering::Acquire),
             Need::OwnSync,
             true,
+            None,
         )
     }
 

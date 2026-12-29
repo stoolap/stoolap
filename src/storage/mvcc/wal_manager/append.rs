@@ -62,7 +62,7 @@ impl WALManager {
             };
             // Past the trigger the buffer is written, as any append writes it
             if let Some(&last) = lsns.last().filter(|_| full) {
-                self.flush_and_maybe_sync(last, Need::Written, false)?;
+                self.flush_and_maybe_sync(last, Need::Written, false, None)?;
             }
             return Ok(lsns);
         }
@@ -184,7 +184,7 @@ impl WALManager {
                     Need::Written
                 };
             let sync = durable && self.should_sync(operation);
-            self.flush_and_maybe_sync(lsn, need, sync)?;
+            self.flush_and_maybe_sync(lsn, need, sync, Some(operation))?;
         }
 
         Ok(lsn)
@@ -214,7 +214,13 @@ impl WALManager {
     /// succeeds once the record at `lsn` meets `need`, even when a later
     /// failure poisoned the log; a failure is cleaned up before any other
     /// outcome is reported. A failed log is never written again
-    pub(super) fn flush_and_maybe_sync(&self, lsn: u64, need: Need, sync: bool) -> Result<()> {
+    pub(super) fn flush_and_maybe_sync(
+        &self,
+        lsn: u64,
+        need: Need,
+        sync: bool,
+        operation: Option<WALOperationType>,
+    ) -> Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
         if sync {
             crate::storage::failpoints::persistence::wal_sync_starting();
@@ -234,11 +240,21 @@ impl WALManager {
             self.clean_failure(&wal_file, &name(), self.failed_write_cut());
             return self.outcome(lsn, need, e);
         }
-        if sync && let Err(e) = self.sync_with_file(&wal_file) {
-            // Written bytes stay in Normal mode: a sync is a commit's
-            // requirement only in Full mode, which goes to its floor
-            self.clean_failure(&wal_file, &name(), Cut::Keep);
-            return self.outcome(lsn, need, e);
+        if sync {
+            let full_commit = need == Need::Synced && operation == Some(WALOperationType::Commit);
+            if full_commit && lsn <= self.synced_lsn.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Err(e) = self.sync_with_file(&wal_file) {
+                // Written bytes stay in Normal mode: a sync is a commit's
+                // requirement only in Full mode, which goes to its floor
+                self.clean_failure(&wal_file, &name(), Cut::Keep);
+                return self.outcome(lsn, need, e);
+            }
+            if full_commit {
+                // Give the waiters a turn before draining another batch.
+                parking_lot::MutexGuard::unlock_fair(wal_file);
+            }
         }
         Ok(())
     }
@@ -436,6 +452,7 @@ impl WALManager {
             self.current_lsn.load(Ordering::Acquire),
             Need::OwnSync,
             true,
+            None,
         )
     }
 
@@ -449,6 +466,7 @@ impl WALManager {
             self.current_lsn.load(Ordering::Acquire),
             Need::Written,
             false,
+            None,
         )
     }
 

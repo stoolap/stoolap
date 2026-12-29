@@ -65,7 +65,7 @@ fn wal_file(dir: &Path) -> PathBuf {
 }
 
 /// Each record's start, length and flags
-fn records(bytes: &[u8]) -> Vec<(usize, usize, u8)> {
+pub(super) fn records(bytes: &[u8]) -> Vec<(usize, usize, u8)> {
     let mut out = Vec::new();
     let mut at = 0;
     while at + 32 <= bytes.len() {
@@ -78,7 +78,7 @@ fn records(bytes: &[u8]) -> Vec<(usize, usize, u8)> {
 }
 
 /// Whether the file is whole records end to end, each with its checksum
-fn whole_records(bytes: &[u8]) -> bool {
+pub(super) fn whole_records(bytes: &[u8]) -> bool {
     let mut at = 0;
     for (start, len, _) in records(bytes) {
         let magic = u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap());
