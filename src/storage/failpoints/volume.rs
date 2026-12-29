@@ -1177,6 +1177,7 @@ thread_local! {
     static ROW_ID_ORDER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_COLD_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_SIDE_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HIDDEN_ROW_MARKINGS:std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_INDEX_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TOP_K_INDEX_VOLUMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1757,6 +1758,16 @@ pub fn top_k_cold_rows() -> usize {
 
 pub(crate) fn top_k_cold_row_built() {
     TOP_K_COLD_ROWS.with(|n| n.set(n.get() + 1));
+}
+
+/// How many times this thread marked the rows a read passes over in bits, so
+/// far
+pub fn hidden_row_markings() -> usize {
+    HIDDEN_ROW_MARKINGS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn hidden_rows_marked() {
+    HIDDEN_ROW_MARKINGS.with(|n| n.set(n.get() + 1));
 }
 
 /// Position ranges this thread's top-k reads took from side files, so far

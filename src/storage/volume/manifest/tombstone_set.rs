@@ -380,13 +380,22 @@ impl TombstoneSet {
 
     /// Every (row id, commit sequence), in no order to rely on
     pub fn iter(&self) -> impl Iterator<Item = (i64, u64)> + '_ {
+        self.chunks().flatten()
+    }
+
+    /// `iter` in runs of at most `CHUNK`, for a loop that a step across them
+    /// would slow
+    pub(crate) fn chunks(
+        &self,
+    ) -> impl Iterator<Item = impl ExactSizeIterator<Item = (i64, u64)> + '_> + '_ {
         let chunks = self.table.as_ref().map_or(&[][..], |table| &table.chunks);
-        chunks
-            .iter()
-            .filter_map(OnceLock::get)
-            .flat_map(|chunk| chunk.iter())
-            .take(self.len)
-            .map(Entry::read)
+        let mut left = self.len;
+        chunks.iter().map_while(move |chunk| {
+            let chunk = chunk.get().filter(|_| left > 0)?;
+            let run = &chunk[..left.min(chunk.len())];
+            left -= run.len();
+            Some(run.iter().map(Entry::read))
+        })
     }
 
     /// Whether both are empty, or hold as many entries of one table: the

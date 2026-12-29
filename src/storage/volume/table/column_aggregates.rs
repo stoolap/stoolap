@@ -146,10 +146,12 @@ impl SegmentedTable {
                 return Ok(None);
             }
 
+            let hidden =
+                Self::hidden_in(tombstones_arc, hot_skip, volumes.iter().map(|(_, cs)| cs));
+
             for (_, cs) in volumes.iter() {
                 let vol = &cs.volume;
-                let shown =
-                    ShownRows(self.shown_rows(cs, &tombstones_arc, &hot_skip, &cut, deadline)?);
+                let shown = ShownRows(self.shown_rows(cs, &hidden, &cut, deadline)?);
                 let mut start = None;
                 for mut rows in row_groups(0..vol.meta.row_count) {
                     deadline.charge(DeadlineSite::StorageAggregate, rows.len())?;
@@ -327,7 +329,8 @@ impl SegmentedTable {
             if self.seal_moved(generation) {
                 return Ok(None);
             }
-            let tombstones_ref = &tombstones_arc;
+            let hidden =
+                Self::hidden_in(tombstones_arc, hot_skip, volumes.iter().map(|(_, cs)| cs));
 
             for (_, cs) in volumes.iter() {
                 let vol = &cs.volume;
@@ -359,8 +362,7 @@ impl SegmentedTable {
                 }
 
                 let row_ids = vol.row_ids()?;
-                let shown =
-                    ShownRows(self.shown_rows(cs, tombstones_ref, &hot_skip, &cut, deadline)?);
+                let shown = ShownRows(self.shown_rows(cs, &hidden, &cut, deadline)?);
                 // Typed direct scan: compare on primitive types to avoid Value alloc
                 if let Some(pi) = phys {
                     let col = vol.columns.get(pi)?;
@@ -478,8 +480,7 @@ impl SegmentedTable {
                 } else if has_non_null_default {
                     // Column missing from this volume (ALTER TABLE ADD COLUMN):
                     // every visible row has the default value
-                    let has_visible =
-                        self.shows_any_row(cs, row_ids, tombstones_ref, &hot_skip, &cut, deadline)?;
+                    let has_visible = self.shows_any_row(cs, row_ids, &hidden, &cut, deadline)?;
                     if has_visible {
                         match &overall_min {
                             None => overall_min = Some(default_val.clone()),
@@ -600,7 +601,8 @@ impl SegmentedTable {
             if self.seal_moved(generation) {
                 return Ok(None);
             }
-            let tombstones_ref = &tombstones_arc;
+            let hidden =
+                Self::hidden_in(tombstones_arc, hot_skip, volumes.iter().map(|(_, cs)| cs));
 
             for (_, cs) in volumes.iter() {
                 let vol = &cs.volume;
@@ -632,8 +634,7 @@ impl SegmentedTable {
                 }
 
                 let row_ids = vol.row_ids()?;
-                let shown =
-                    ShownRows(self.shown_rows(cs, tombstones_ref, &hot_skip, &cut, deadline)?);
+                let shown = ShownRows(self.shown_rows(cs, &hidden, &cut, deadline)?);
                 // Typed direct scan: compare on primitive types to avoid Value alloc
                 if let Some(pi) = phys {
                     let col = vol.columns.get(pi)?;
@@ -748,8 +749,7 @@ impl SegmentedTable {
                         }
                     }
                 } else if has_non_null_default {
-                    let has_visible =
-                        self.shows_any_row(cs, row_ids, tombstones_ref, &hot_skip, &cut, deadline)?;
+                    let has_visible = self.shows_any_row(cs, row_ids, &hidden, &cut, deadline)?;
                     if has_visible {
                         match &overall_max {
                             None => overall_max = Some(default_val.clone()),

@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::*;
+use crate::storage::volume::hidden_rows::Way;
+
 /// The tombstones and the volumes an aggregate reads, taken together
 pub(super) type ColdView = (TombstoneSet, Arc<Vec<(u64, super::manifest::ColdSegment)>>);
 
@@ -317,6 +319,19 @@ impl SegmentedTable {
         Ok((tombstones, self.newest_born(volumes)))
     }
 
+    /// What an aggregate over `volumes` passes over in them
+    pub(super) fn hidden_in<'a>(
+        tombstones: TombstoneSet,
+        hot_skip: KeySet<i64>,
+        volumes: impl IntoIterator<Item = &'a super::manifest::ColdSegment>,
+    ) -> HiddenRows {
+        let hidden = HiddenRows::new(tombstones, hot_skip);
+        for cs in volumes {
+            hidden.will_read(&cs.volume.meta.row_ids, cs.volume.meta.row_count);
+        }
+        hidden
+    }
+
     /// Adds to `hot_skip` the hot ids and pending tombstones that hide
     /// sealed copies, read after the volumes they hide rows of
     fn hide_hot_copies(&self, hot_skip: &mut KeySet<i64>) {
@@ -335,23 +350,22 @@ impl SegmentedTable {
     }
 
     /// The positions of `cs` the statement sees, as bits; None when it sees
-    /// every row. Each tombstoned or hot id is located in the volume, or,
-    /// when their searches would read more than one pass over the rows,
-    /// each row's id is looked up
+    /// every row. Each hidden id is located in the volume, or each row's is
+    /// read from the marks or looked up, whichever costs least
     pub(super) fn shown_rows(
         &self,
         cs: &super::manifest::ColdSegment,
-        tombstones: &TombstoneSet,
-        hot_skip: &KeySet<i64>,
+        hidden: &HiddenRows,
         cut: &CommitCut,
         deadline: Deadline,
     ) -> Result<Option<Vec<u64>>> {
         let vol = &cs.volume;
         let rows = vol.meta.row_count;
-        let hidden = tombstones.len() + hot_skip.len();
-        if cs.visible.is_none() && hidden == 0 {
+        let (tombstones, hot_skip) = (&hidden.tombstones, &hidden.others);
+        if cs.visible.is_none() && hidden.is_empty() {
             return Ok(None);
         }
+        let row_ids = vol.row_ids()?;
         let mut bits = match &cs.visible {
             Some(bits) => bits.to_vec(),
             None => vec![u64::MAX; rows.div_ceil(64)],
@@ -361,42 +375,45 @@ impl SegmentedTable {
             bits[i >> 6] &= !(1u64 << (i & 63));
             cleared = true;
         };
-        let search_reads = (usize::BITS - rows.leading_zeros()) as usize;
-        if hidden.saturating_mul(search_reads) <= rows {
-            let mut unpaid = 0;
-            for (id, seq) in tombstones.iter() {
-                unpaid += 1;
-                if unpaid == CHARGE_BEAT {
-                    unpaid = 0;
-                    deadline.charge(DeadlineSite::StorageRead, CHARGE_BEAT)?;
+        let mut ids = Vec::new();
+        match hidden.way_for(row_ids, rows) {
+            Way::Locate => {
+                let mut unpaid = 0;
+                for (id, seq) in tombstones.iter() {
+                    deadline.charge_one(DeadlineSite::StorageRead, &mut unpaid)?;
+                    if let Some(i) = vol
+                        .locate(id)
+                        .filter(|_| self.is_tombstone_visible(seq, cut))
+                    {
+                        hide(i);
+                    }
                 }
-                if let Some(i) = vol
-                    .locate(id)
-                    .filter(|_| self.is_tombstone_visible(seq, cut))
-                {
-                    hide(i);
-                }
-            }
-            for &id in hot_skip.iter() {
-                unpaid += 1;
-                if unpaid == CHARGE_BEAT {
-                    unpaid = 0;
-                    deadline.charge(DeadlineSite::StorageRead, CHARGE_BEAT)?;
-                }
-                if let Some(i) = vol.locate(id) {
-                    hide(i);
+                for &id in hot_skip.iter() {
+                    deadline.charge_one(DeadlineSite::StorageRead, &mut unpaid)?;
+                    if let Some(i) = vol.locate(id) {
+                        hide(i);
+                    }
                 }
             }
-        } else {
-            let row_ids = vol.row_ids()?;
-            let mut ids = Vec::new();
-            for start in (0..row_ids.len()).step_by(CHARGE_BEAT) {
-                let end = (start + CHARGE_BEAT).min(row_ids.len());
-                deadline.charge(DeadlineSite::StorageRead, end - start)?;
-                row_ids.copy_into(start..end, &mut ids);
-                for (at, &id) in (start..).zip(&ids) {
-                    if hot_skip.contains(&id) || self.is_row_tombstoned(tombstones, id, cut) {
-                        hide(at);
+            Way::Marks => {
+                let marks = hidden.marks(|seq| self.is_tombstone_visible(seq, cut), deadline)?;
+                deadline.charge(DeadlineSite::StorageRead, rows)?;
+                for (at, word) in bits.iter_mut().enumerate() {
+                    let from = at * 64;
+                    let gone = marks.hidden(row_ids, from..rows.min(from + 64), &mut ids);
+                    *word &= !gone;
+                    cleared |= gone != 0;
+                }
+            }
+            Way::Ask => {
+                for start in (0..row_ids.len()).step_by(CHARGE_BEAT) {
+                    let end = (start + CHARGE_BEAT).min(row_ids.len());
+                    deadline.charge(DeadlineSite::StorageRead, end - start)?;
+                    row_ids.copy_into(start..end, &mut ids);
+                    for (at, &id) in (start..).zip(&ids) {
+                        if hot_skip.contains(&id) || self.is_row_tombstoned(tombstones, id, cut) {
+                            hide(at);
+                        }
                     }
                 }
             }
@@ -583,11 +600,11 @@ impl SegmentedTable {
         &self,
         cs: &super::manifest::ColdSegment,
         row_ids: &RowIds,
-        tombstones: &TombstoneSet,
-        hot_skip: &KeySet<i64>,
+        hidden: &HiddenRows,
         cut: &CommitCut,
         deadline: Deadline,
     ) -> Result<bool> {
+        let (tombstones, hot_skip) = (&hidden.tombstones, &hidden.others);
         for mut rows in row_groups(0..cs.volume.meta.row_count) {
             deadline.charge(DeadlineSite::StorageAggregate, rows.len())?;
             if rows.any(|i| self.shows_cold_row(cs, i, row_ids.at(i), tombstones, hot_skip, cut)) {

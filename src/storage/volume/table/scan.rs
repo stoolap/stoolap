@@ -296,7 +296,7 @@ impl SegmentedTable {
             self.segment_mgr
                 .insert_pending_tombstones_into(self.pending(), &mut skip);
 
-            let Some(cold) = self.count_cold_rows(&skip, generation, &cut, deadline)? else {
+            let Some(cold) = self.count_cold_rows(skip, generation, &cut, deadline)? else {
                 return Ok(None);
             };
             Ok(Some(cold + hot_rows.len()))
@@ -307,7 +307,7 @@ impl SegmentedTable {
     /// the volumes' row ids; None when a seal moved past `generation`
     fn count_cold_rows(
         &self,
-        hot_skip: &KeySet<i64>,
+        hot_skip: KeySet<i64>,
         generation: u64,
         cut: &CommitCut,
         deadline: Deadline,
@@ -325,10 +325,10 @@ impl SegmentedTable {
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::volume::cold_volumes_taken();
 
-        let tombstones = &view.ts;
         let volumes: Vec<_> = view.volumes().collect();
+        let hidden = Self::hidden_in(view.ts.clone(), hot_skip, volumes.iter().map(|&(_, cs)| cs));
         let count_volume = |(_, cs): &(u64, &super::manifest::ColdSegment)| -> Result<usize> {
-            let shown_rows = ShownRows(self.shown_rows(cs, tombstones, hot_skip, cut, deadline)?);
+            let shown_rows = ShownRows(self.shown_rows(cs, &hidden, cut, deadline)?);
             let mut shown = 0;
             for rows in row_groups(0..cs.volume.row_ids()?.len()) {
                 deadline.charge(DeadlineSite::StorageRead, rows.len())?;

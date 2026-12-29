@@ -25,8 +25,13 @@ enum Repr {
     Range { start: i64, len: usize },
     /// Ascending ids within 2^32 of the smallest, packed by blocks of 64
     Blocks(Box<Blocks>),
-    /// `base + offsets[pos]`: ids within 2^32 of the smallest, four bytes each
-    Offsets { base: i64, offsets: Vec<u32> },
+    /// `base + offsets[pos]`: ids within 2^32 of the smallest, four bytes
+    /// each; `span` is the largest offset
+    Offsets {
+        base: i64,
+        span: u32,
+        offsets: Vec<u32>,
+    },
     /// Any other ids, eight bytes each
     Full(Vec<i64>),
 }
@@ -45,9 +50,9 @@ impl From<Vec<i64>> for RowIds {
         let (min, max) = ids
             .iter()
             .fold((start, start), |(min, max), &id| (min.min(id), max.max(id)));
-        if u32::try_from(i128::from(max) - i128::from(min)).is_err() {
+        let Ok(span) = u32::try_from(i128::from(max) - i128::from(min)) else {
             return Self(Repr::Full(ids));
-        }
+        };
         let blocks = ids
             .windows(2)
             .all(|w| w[0] < w[1])
@@ -56,11 +61,16 @@ impl From<Vec<i64>> for RowIds {
             Some(blocks) if blocks.memory_size() < ids.len() * 4 => Self(Repr::Blocks(blocks)),
             _ => Self(Repr::Offsets {
                 base: min,
+                span,
                 offsets: ids.iter().map(|&id| (id - min) as u32).collect(),
             }),
         }
     }
 }
+
+/// What asking a hash table of row ids for one row costs, in the unit of
+/// `RowIds::search_cost`; both measured over 300,000 rows
+pub(crate) const LOOKUP_COST: usize = 4;
 
 /// Positions per block of `Blocks`
 const BLOCK: usize = 64;
@@ -302,7 +312,7 @@ impl RowIds {
     #[inline(always)]
     pub fn at(&self, pos: usize) -> i64 {
         match &self.0 {
-            Repr::Offsets { base, offsets } => base + i64::from(offsets[pos]),
+            Repr::Offsets { base, offsets, .. } => base + i64::from(offsets[pos]),
             Repr::Blocks(blocks) => blocks.at(pos),
             Repr::Full(ids) => ids[pos],
             Repr::Range { start, len } => {
@@ -319,7 +329,7 @@ impl RowIds {
     pub fn get(&self, pos: usize) -> Option<i64> {
         match &self.0 {
             Repr::Range { start, len } => (pos < *len).then(|| start + pos as i64),
-            Repr::Offsets { base, offsets } => {
+            Repr::Offsets { base, offsets, .. } => {
                 offsets.get(pos).map(|&offset| base + i64::from(offset))
             }
             Repr::Blocks(blocks) => blocks.get(pos),
@@ -338,12 +348,19 @@ impl RowIds {
     /// The largest id held
     pub fn max(&self) -> Option<i64> {
         match &self.0 {
-            Repr::Range { .. } => self.last(),
-            Repr::Offsets { base, offsets } => {
-                offsets.iter().max().map(|&offset| base + i64::from(offset))
-            }
-            Repr::Blocks(blocks) => Some(blocks.max),
             Repr::Full(ids) => ids.iter().max().copied(),
+            _ => self.bounds().map(|(_, max)| max),
+        }
+    }
+
+    /// The smallest and the largest id, where the form knows them; not for
+    /// none and for ids over 2^32 apart
+    pub fn bounds(&self) -> Option<(i64, i64)> {
+        match &self.0 {
+            Repr::Range { start, .. } => Some((*start, self.last()?)),
+            Repr::Blocks(blocks) => Some((blocks.min, blocks.max)),
+            Repr::Offsets { base, span, .. } => Some((*base, base + i64::from(*span))),
+            Repr::Full(_) => None,
         }
     }
 
@@ -364,7 +381,7 @@ impl RowIds {
                     left: positions.len(),
                 }
             }
-            Repr::Offsets { base, offsets } => IterRepr::Offsets {
+            Repr::Offsets { base, offsets, .. } => IterRepr::Offsets {
                 base: *base,
                 offsets: offsets[positions].iter(),
             },
@@ -390,7 +407,7 @@ impl RowIds {
         out.clear();
         match &self.0 {
             Repr::Range { .. } => out.extend(self.iter_range(positions)),
-            Repr::Offsets { base, offsets } => out.extend(
+            Repr::Offsets { base, offsets, .. } => out.extend(
                 offsets[positions]
                     .iter()
                     .map(|&offset| base + i64::from(offset)),
@@ -433,6 +450,29 @@ impl RowIds {
         }
     }
 
+    /// What finding the position of one id costs, in the unit of
+    /// `LOOKUP_COST`: a subtraction in a range, a few blocks' reads around
+    /// a guess in packed ids, a binary search in the others. Each id is
+    /// taken from the hash table and hidden on its own, more than a lookup
+    pub(crate) fn search_cost(&self) -> usize {
+        match &self.0 {
+            Repr::Range { .. } => 2 * LOOKUP_COST,
+            Repr::Blocks(_) => 5 * LOOKUP_COST,
+            Repr::Offsets { .. } | Repr::Full(_) => {
+                (usize::BITS - self.len().leading_zeros()) as usize * LOOKUP_COST
+            }
+        }
+    }
+
+    /// What reading each row's bit from the marks of hidden ids costs, in the
+    /// unit of `LOOKUP_COST`: a range takes 64 bits at once
+    pub(crate) fn marks_cost(&self) -> usize {
+        match &self.0 {
+            Repr::Range { .. } => 0,
+            _ => 1,
+        }
+    }
+
     /// The position of `id` in ids that ascend
     pub fn search_ascending(&self, id: i64) -> Option<usize> {
         match &self.0 {
@@ -440,7 +480,7 @@ impl RowIds {
                 let pos = usize::try_from(id.checked_sub(*start)?).ok()?;
                 (pos < *len).then_some(pos)
             }
-            Repr::Offsets { base, offsets } => {
+            Repr::Offsets { base, offsets, .. } => {
                 let offset = u32::try_from(id.checked_sub(*base)?).ok()?;
                 if offset > *offsets.last()? {
                     return None;
@@ -466,7 +506,7 @@ impl RowIds {
                 let from = i128::from(id) - i128::from(*start);
                 (from.clamp(positions.start as i128, positions.end as i128)) as usize
             }
-            Repr::Offsets { base, offsets } => {
+            Repr::Offsets { base, offsets, .. } => {
                 let below = &offsets[positions.clone()];
                 let found = match u32::try_from(i128::from(id) - i128::from(*base)) {
                     Ok(offset) => below.partition_point(|&o| o < offset),
