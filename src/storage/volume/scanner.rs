@@ -35,6 +35,7 @@ use crate::storage::expression::passes;
 use crate::storage::mvcc::registry::{CommitCut, StatementView};
 use crate::storage::traits::Scanner;
 
+use super::hidden_rows::{HiddenRows, ShownWindow};
 use super::writer::FrozenVolume;
 
 // =============================================================================
@@ -342,15 +343,20 @@ pub struct VolumeScanner {
     /// Stored as packed u64 words: word w covers rows [w*64 .. w*64+63].
     /// When None, all rows are assumed visible (no inter-volume dedup needed).
     visibility_bitmap: Option<Arc<Vec<u64>>>,
-    /// Per-transaction pending cold deletes (deferred, not yet in shared DV).
-    /// The owning transaction sees these as deleted; other transactions don't.
-    pending_cold_deletes: Option<Arc<crate::common::KeySet<i64>>>,
-    /// Committed tombstones (a shared set, no clone).
-    /// Kept separate from pending_cold_deletes to avoid cloning the tombstone set.
-    /// row_id → commit_seq (for snapshot isolation filtering).
+    /// The rows this read of the table passes over in all its volumes; None
+    /// when there is none
+    hidden: Option<Arc<HiddenRows>>,
+    /// Its committed tombstones, held here for a lookup per row
     committed_tombstones: super::manifest::TombstoneSet,
-    /// Whether one of the two holds a row id, so every row's is asked for
+    /// Whether every row's id is asked for among the hidden ones, and
+    /// whether some of those are not tombstones
     asks_row_ids: bool,
+    asks_others: bool,
+    /// How many more rows a linear scan asks for before it reads the marks
+    /// of all hidden rows
+    asks_left: usize,
+    /// The rows a linear scan shows among the next 64, once it reads the marks
+    shown: Option<ShownWindow>,
     /// The next 64 ids of a linear scan, loaded as it reaches them when
     /// tombstones or pending deletes make it read every row's id
     group_ids: super::row_ids::GroupRowIds,
@@ -692,9 +698,12 @@ impl VolumeScanner {
             side: None,
             match_idx: 0,
             visibility_bitmap: None,
-            pending_cold_deletes: None,
+            hidden: None,
             committed_tombstones: Default::default(),
             asks_row_ids: false,
+            asks_others: false,
+            asks_left: usize::MAX,
+            shown: None,
             group_ids: Default::default(),
             view: None,
             cut: CommitCut::every(),
@@ -763,9 +772,12 @@ impl VolumeScanner {
             side: None,
             match_idx: 0,
             visibility_bitmap: None,
-            pending_cold_deletes: None,
+            hidden: None,
             committed_tombstones: Default::default(),
             asks_row_ids: false,
+            asks_others: false,
+            asks_left: usize::MAX,
+            shown: None,
             group_ids: Default::default(),
             view: None,
             cut: CommitCut::every(),
@@ -798,18 +810,13 @@ impl VolumeScanner {
         Ok(s)
     }
 
-    /// Set both committed tombstones (a shared set, no clone) and dynamic
-    /// skip set (hot row_ids + pending tombstones + per-volume dedup IDs).
-    /// This avoids cloning the potentially large committed tombstone set.
-    pub fn set_skip_sets(
-        &mut self,
-        committed: super::manifest::TombstoneSet,
-        dynamic: Arc<crate::common::KeySet<i64>>,
-    ) {
-        // An empty set skips nothing, so a row's id is read only when one is not
-        self.asks_row_ids = !committed.is_empty() || !dynamic.is_empty();
-        self.committed_tombstones = committed;
-        self.pending_cold_deletes = (!dynamic.is_empty()).then_some(dynamic);
+    /// Sets the rows to pass over, shared with the other volumes' scanners
+    pub(crate) fn set_hidden_rows(&mut self, hidden: &Arc<HiddenRows>) {
+        // An empty set hides nothing, so a row's id is read only when one is not
+        self.asks_row_ids = !hidden.is_empty();
+        self.asks_others = !hidden.others.is_empty();
+        self.committed_tombstones = hidden.tombstones.clone();
+        self.hidden = self.asks_row_ids.then(|| Arc::clone(hidden));
     }
 
     /// Set a pre-computed inter-volume visibility bitmap.
@@ -867,9 +874,12 @@ impl VolumeScanner {
             side: None,
             match_idx: 0,
             visibility_bitmap: None,
-            pending_cold_deletes: None,
+            hidden: None,
             committed_tombstones: Default::default(),
             asks_row_ids: false,
+            asks_others: false,
+            asks_left: usize::MAX,
+            shown: None,
             group_ids: Default::default(),
             view: None,
             cut: CommitCut::every(),
@@ -1513,12 +1523,28 @@ impl VolumeScanner {
         {
             return true;
         }
-        if let Some(ref pending) = self.pending_cold_deletes
-            && pending.contains(&rid)
-        {
-            return true;
-        }
-        false
+        self.asks_others
+            && (self.hidden.as_ref()).is_some_and(|hidden| hidden.others.contains(&rid))
+    }
+
+    /// Loads the 64 rows from the scan's position on, or those left in their
+    /// row group, as the marks of all hidden rows show them
+    #[inline(never)]
+    fn load_shown(&mut self) -> Result<()> {
+        let Some(hidden) = &self.hidden else {
+            return Ok(());
+        };
+        let (cut, view) = (&self.cut, &self.view);
+        let sees = |seq: u64| {
+            let seq = seq as i64;
+            cut.sees(seq) && view.as_ref().is_none_or(|view| view.sees_commit(seq))
+        };
+        let marks = hidden.marks(sees, self.deadline)?;
+        let end = (self.current_idx + 64).min(self.next_group_boundary);
+        let shown = self.shown.get_or_insert_default();
+        shown.load(marks, &self.volume.meta.row_ids, self.current_idx..end);
+        self.asks_row_ids = false;
+        Ok(())
     }
 
     /// Check dictionary pre-filters for a row index. Returns true if the row
@@ -1846,11 +1872,19 @@ impl VolumeScanner {
                     && group_idx < skips.len()
                     && skips[group_idx]
                 {
+                    if let Some(hidden) = &self.hidden {
+                        hidden.begin(self.next_group_boundary - self.current_idx);
+                    }
                     self.current_idx = self.next_group_boundary;
                     continue;
                 }
                 let rows = self.next_group_boundary - self.current_idx;
                 self.deadline.charge(DeadlineSite::StorageRead, rows)?;
+                if self.asks_row_ids
+                    && let Some(hidden) = &self.hidden
+                {
+                    self.asks_left = hidden.asks_before_marks(&self.volume.meta.row_ids, rows);
+                }
 
                 // Load per-group cache (V4 only)
                 if use_group_cache {
@@ -1862,6 +1896,32 @@ impl VolumeScanner {
                 }
             }
 
+            if self.hidden.is_some() {
+                if let Some(shown) = &self.shown {
+                    match shown.next_from(self.current_idx) {
+                        Some(at) => self.current_idx = at,
+                        None if self.current_idx < shown.end() => {
+                            self.current_idx = shown.end();
+                            continue;
+                        }
+                        None => {
+                            self.load_shown()?;
+                            continue;
+                        }
+                    }
+                } else if !self.group_ids.holds(self.current_idx) {
+                    let end = (self.current_idx + 64).min(self.next_group_boundary);
+                    let rows = end - self.current_idx;
+                    if self.asks_left < rows {
+                        self.load_shown()?;
+                        continue;
+                    }
+                    self.asks_left -= rows;
+                    self.group_ids
+                        .load(&self.volume.meta.row_ids, self.current_idx..end);
+                }
+            }
+
             if self.stop_key.is_some() && self.past_stop_key(self.current_idx)? {
                 self.stopped_at = Some(self.current_idx);
                 self.current_idx = self.end_idx;
@@ -1869,11 +1929,6 @@ impl VolumeScanner {
                 return Ok(false);
             }
 
-            if self.asks_row_ids && !self.group_ids.holds(self.current_idx) {
-                let end = (self.current_idx + 64).min(self.next_group_boundary);
-                self.group_ids
-                    .load(&self.volume.meta.row_ids, self.current_idx..end);
-            }
             if self.should_skip_row(self.current_idx) || self.past_skip_key(self.current_idx)? {
                 self.current_idx += 1;
                 continue;

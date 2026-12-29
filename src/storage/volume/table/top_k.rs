@@ -704,7 +704,11 @@ impl SegmentedTable {
             if self.seal_moved(generation) {
                 return Ok(None);
             }
-            let hot_skip_arc = Arc::new(hot_skip);
+            let hidden = Arc::new(Self::hidden_in(
+                tombstones_arc,
+                hot_skip,
+                ordered.iter().map(|&(i, ..)| &volumes[i].1),
+            ));
             let current_schema = self.hot.schema();
             let all_cols: Vec<usize> = (0..current_schema.columns.len()).collect();
             let prepared_filter = where_expr.map(|expr| {
@@ -750,7 +754,7 @@ impl SegmentedTable {
                 let mut scanner =
                     VolumeScanner::with_range(Arc::clone(vol), all_cols.clone(), start, end, None)?;
                 scanner.deadline = deadline;
-                scanner.set_skip_sets(tombstones_arc.clone(), Arc::clone(&hot_skip_arc));
+                scanner.set_hidden_rows(&hidden);
                 scanner.set_visibility_bitmap(cs.visible.clone());
                 scanner.view = self.view.clone();
                 scanner.cut = cut.clone();

@@ -27,6 +27,9 @@ use crate::core::Result;
 
 /// What marking one id costs, in the unit of `LOOKUP_COST`
 const MARK_COST: usize = 1;
+/// Rows a scan asks for one by one before it may mark, over the marks' own
+/// cost: a short read then never allocates the bits
+const SHORT_READ: usize = 1024;
 /// Bits the marks may take for each row the read may ask for
 const BITS_PER_ROW: u64 = 64;
 
@@ -111,14 +114,18 @@ impl HiddenRows {
         usize::try_from(span).ok().filter(|_| span <= most)
     }
 
-    /// What marking still costs, less what was spent asking since; None when
-    /// the ids are too far apart to be marked
-    fn marking_cost(&self) -> Option<usize> {
-        if self.marks.get().is_some() {
-            return Some(0);
+    /// What marking still costs a volume with these ids; None when it reads
+    /// no marks: they lie too far apart, or the volume was not added
+    fn marking_cost(&self, ids: &RowIds) -> Option<usize> {
+        let (low, high) = ids.bounds()?;
+        if self.low.load(Relaxed) > low || self.high.load(Relaxed) < high {
+            return None;
         }
         self.span()?;
-        Some(self.len().saturating_mul(MARK_COST))
+        Some(match self.marks.get() {
+            Some(_) => 0,
+            None => self.len().saturating_mul(MARK_COST),
+        })
     }
 
     /// How to find the hidden rows of a volume whose `rows` rows are all read
@@ -126,7 +133,7 @@ impl HiddenRows {
         let left = (self.begin(rows) + rows).max(1);
         let locate = self.len().saturating_mul(ids.search_cost());
         let ask = rows.saturating_mul(LOOKUP_COST);
-        let marks = self.marking_cost().map_or(usize::MAX, |cost| {
+        let marks = self.marking_cost(ids).map_or(usize::MAX, |cost| {
             let unpaid = cost.saturating_sub(self.asked.load(Relaxed) * LOOKUP_COST);
             // The volumes to come share the marks
             let share = (unpaid as u64).saturating_mul(rows as u64) / left as u64;
@@ -139,6 +146,25 @@ impl HiddenRows {
         } else {
             self.asked.fetch_add(rows, Relaxed);
             Way::Ask
+        }
+    }
+
+    /// How many of the next `rows` rows a scan asks for one by one before it
+    /// reads the marks, `usize::MAX` for all of them. A scan may stop at any
+    /// row, so it marks only once it has asked for what that costs, and only
+    /// for as many rows more
+    pub(super) fn asks_before_marks(&self, ids: &RowIds, rows: usize) -> usize {
+        let later = self.begin(rows);
+        let asked = self.asked.fetch_add(rows, Relaxed);
+        let cost = match self.marking_cost(ids) {
+            None => return usize::MAX,
+            Some(0) => return 0,
+            Some(cost) => cost / LOOKUP_COST + SHORT_READ,
+        };
+        let before = cost.saturating_sub(asked);
+        match before < rows && rows - before + later >= cost {
+            true => before,
+            false => usize::MAX,
         }
     }
 
@@ -180,6 +206,41 @@ impl HiddenRows {
     }
 }
 
+/// The lowest `count` bits, 64 at most
+#[inline(always)]
+fn first_bits(count: usize) -> u64 {
+    u64::MAX.checked_shr(64 - count as u32).unwrap_or(0)
+}
+
+/// The rows a scan shows among 64 of them at most, as the marks tell
+#[derive(Default)]
+pub(super) struct ShownWindow {
+    start: usize,
+    end: usize,
+    bits: u64,
+    ids: Vec<i64>,
+}
+
+impl ShownWindow {
+    pub(super) fn load(&mut self, marks: &Marks, ids: &RowIds, positions: std::ops::Range<usize>) {
+        (self.start, self.end) = (positions.start, positions.end);
+        let shown = first_bits(positions.len());
+        self.bits = shown & !marks.hidden(ids, positions, &mut self.ids);
+    }
+
+    #[inline(always)]
+    pub(super) fn end(&self) -> usize {
+        self.end
+    }
+
+    /// The first row shown from position `at` of the window on
+    #[inline(always)]
+    pub(super) fn next_from(&self, at: usize) -> Option<usize> {
+        let ahead = self.bits.checked_shr((at - self.start) as u32)?;
+        (ahead != 0).then(|| at + ahead.trailing_zeros() as usize)
+    }
+}
+
 /// A bit for each id from `low` on, set for a hidden one
 pub(super) struct Marks {
     low: i64,
@@ -204,7 +265,8 @@ impl Marks {
         if let Some((start, _)) = ids.as_range() {
             let first = (start + positions.start as i64).wrapping_sub(self.low) as usize;
             let (at, shift) = (first >> 6, first & 63);
-            return self.word(at) >> shift | self.word(at + 1) << 1 << (63 - shift);
+            let bits = self.word(at) >> shift | self.word(at + 1) << 1 << (63 - shift);
+            return bits & first_bits(positions.len());
         }
         ids.copy_into(positions, scratch);
         let hidden = |id: &i64| {
@@ -212,5 +274,136 @@ impl Marks {
             self.word(at >> 6) >> (at & 63) & 1
         };
         scratch.iter().rfold(0, |bits, id| bits << 1 | hidden(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::volume::manifest::SegmentManager;
+
+    /// The tombstones of `ids`, each with sequence 1
+    fn tombstones(ids: &[i64]) -> TombstoneSet {
+        let mgr = SegmentManager::new("t", None);
+        mgr.add_tombstones(ids, 1);
+        mgr.tombstone_set()
+    }
+
+    fn hidden(ids: &[i64], others: &[i64], volumes: &[&RowIds]) -> HiddenRows {
+        let hidden = HiddenRows::new(tombstones(ids), others.iter().copied().collect());
+        for ids in volumes {
+            hidden.will_read(ids, ids.len());
+        }
+        hidden
+    }
+
+    /// The positions of `ids` the marks hide, read in windows of 64
+    fn hidden_positions(marks: &Marks, ids: &RowIds) -> Vec<usize> {
+        let mut found = Vec::new();
+        for from in (0..ids.len()).step_by(64) {
+            let positions = from..(from + 64).min(ids.len());
+            let bits = marks.hidden(ids, positions, &mut Vec::new());
+            found.extend((0..64).filter(|k| bits >> k & 1 == 1).map(|k| from + k));
+        }
+        found
+    }
+
+    #[test]
+    fn every_form_of_ids_reads_its_hidden_rows_from_one_marking() {
+        let range = RowIds::range(1_000, 130);
+        let packed = RowIds::from((0..200).map(|i| 1_130 + i * 3).collect::<Vec<_>>());
+        let unordered = RowIds::from(vec![2_000, 1_900, 1_950]);
+        // 999 and 2,001 are no volume's; 1,131 is between two packed ids
+        let hidden = hidden(
+            &[999, 1_000, 1_063, 1_064, 1_129, 1_130, 1_131, 1_322, 2_001],
+            &[1_100, 1_727, 1_950],
+            &[&range, &packed, &unordered],
+        );
+        let marks = hidden.marks(|_| true, Deadline::NONE).unwrap();
+        assert_eq!(hidden_positions(marks, &range), [0, 63, 64, 100, 129]);
+        assert_eq!(hidden_positions(marks, &packed), [0, 64, 199]);
+        assert_eq!(hidden_positions(marks, &unordered), [2]);
+    }
+
+    #[test]
+    fn a_tombstone_the_read_does_not_see_is_not_marked() {
+        let ids = RowIds::range(0, 100);
+        let hidden = hidden(&[3, 4], &[5], &[&ids]);
+        let marks = hidden.marks(|_| false, Deadline::NONE).unwrap();
+        assert_eq!(hidden_positions(marks, &ids), [5]);
+    }
+
+    #[test]
+    fn threads_that_read_together_mark_once() {
+        let ids = RowIds::range(0, 100_000);
+        let gone: Vec<i64> = (0..50_000).collect();
+        let hidden = hidden(&gone, &[], &[&ids]);
+        let marked = AtomicUsize::new(0);
+        let sees = |_| marked.fetch_add(1, Relaxed) < usize::MAX;
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let marks = hidden.marks(sees, Deadline::NONE).unwrap();
+                    assert_eq!(hidden_positions(marks, &ids).len(), 50_000);
+                });
+            }
+        });
+        assert_eq!(marked.into_inner(), 50_000);
+    }
+
+    #[test]
+    fn a_marking_stops_at_the_deadline() {
+        let ids = RowIds::range(0, 100_000);
+        let gone: Vec<i64> = (0..50_000).collect();
+        let hidden = hidden(&gone, &[], &[&ids]);
+        let marked = AtomicUsize::new(0);
+        let sees = |_| marked.fetch_add(1, Relaxed) < usize::MAX;
+        let past = Deadline::at(Some(crate::common::time_compat::Instant::now()));
+        for _ in 0..2 {
+            let stopped = hidden.marks(sees, past).map(|_| ());
+            assert_eq!(stopped, Err(crate::core::Error::QueryCancelled));
+        }
+        assert!(marked.into_inner() < 5_000);
+    }
+
+    #[test]
+    fn a_volume_reads_marks_only_where_they_cover_its_ids() {
+        let near = RowIds::range(0, 10_000);
+        let gone: Vec<i64> = (0..5_000).collect();
+        let far = RowIds::range(1 << 40, 10_000);
+        let apart = hidden(&gone, &[], &[&near, &far]);
+        assert_eq!(apart.way_for(&near, 10_000), Way::Locate);
+        assert_eq!(apart.asks_before_marks(&far, 10_000), usize::MAX);
+        let alone = hidden(&gone, &[], &[&near]);
+        assert_eq!(alone.asks_before_marks(&near, 5_000), 2_274);
+        assert_eq!(
+            alone.asks_before_marks(&far, 5_000),
+            usize::MAX,
+            "not added"
+        );
+    }
+
+    #[test]
+    fn an_aggregate_takes_the_way_that_costs_least() {
+        let range = RowIds::range(0, 10_000);
+        let packed = RowIds::from((0..10_000).map(|i| i * 3).collect::<Vec<_>>());
+        let few: Vec<i64> = (0..10).collect();
+        let many: Vec<i64> = (0..9_000).collect();
+        assert_eq!(
+            hidden(&few, &[], &[&range]).way_for(&range, 10_000),
+            Way::Locate
+        );
+        assert_eq!(
+            hidden(&few, &[], &[&packed]).way_for(&packed, 10_000),
+            Way::Locate
+        );
+        assert_eq!(
+            hidden(&many, &[], &[&packed]).way_for(&packed, 10_000),
+            Way::Marks
+        );
+        // Two volumes share the marks, where each would search for every id
+        let next = RowIds::range(10_000, 10_000);
+        let both = hidden(&many, &[], &[&range, &next]);
+        assert_eq!(both.way_for(&range, 10_000), Way::Marks);
     }
 }

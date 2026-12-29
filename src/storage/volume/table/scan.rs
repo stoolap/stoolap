@@ -722,11 +722,8 @@ impl SegmentedTable {
             return Ok(Some(Vec::new()));
         }
 
-        // Committed tombstones are kept as a shared Arc (no clone).
-        let tombstones_arc = &view.ts;
-
-        // hot_skip is shared across all scanners via Arc — no clone per volume.
-        let hot_skip_arc = Arc::new(hot_skip);
+        // Shared by the scanners of all volumes, no copy for each
+        let hidden = Arc::new(HiddenRows::new(view.ts.clone(), hot_skip));
 
         let asks = self.reach_asks(&comparisons)?;
         let mut scanners_reverse: Vec<Box<dyn Scanner>> = Vec::with_capacity(view.seg_ids.len());
@@ -736,7 +733,6 @@ impl SegmentedTable {
             let Some(reach) = self.volume_reach(cs, &asks)? else {
                 continue;
             };
-            #[cfg(feature = "test-failpoints")]
             let positioned = reach.walk.is_some() || reach.positions.is_some();
             // Load cold volume on demand after zone-map/bloom pruning.
             let loaded;
@@ -778,9 +774,11 @@ impl SegmentedTable {
             } else {
                 VolumeScanner::new(Arc::clone(vol), column_indices.to_vec(), None)
             }?;
-            // Each scanner gets the same small hot_skip Arc (no clone of hot IDs).
             // Inter-volume dedup is handled by the per-volume visibility bitmap.
-            scanner.set_skip_sets(tombstones_arc.clone(), Arc::clone(&hot_skip_arc));
+            // A volume read by position takes no part in what marks save
+            let scanned = if positioned { 0 } else { end - start };
+            hidden.will_read(&vol.meta.row_ids, scanned);
+            scanner.set_hidden_rows(&hidden);
             scanner.set_visibility_bitmap(cs.visible.clone());
             scanner.view = self.view.clone();
             scanner.cut = cut.clone();
