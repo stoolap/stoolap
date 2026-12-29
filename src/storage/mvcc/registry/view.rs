@@ -181,6 +181,13 @@ impl CommitCut {
         commit_seq <= self.floor || self.sees_past_floor(commit_seq)
     }
 
+    /// Whether a read at the cut sees the commit `commit_seq`: one the cut
+    /// counts, and one its statement view sees when it has one
+    #[inline(always)]
+    pub fn shows(&self, commit_seq: i64, view: Option<&StatementView>) -> bool {
+        self.sees(commit_seq) && view.is_none_or(|view| view.sees_commit(commit_seq))
+    }
+
     /// Whether every commit at or below `seq` was complete at the cut
     #[inline]
     pub fn sees_through(&self, seq: i64) -> bool {

@@ -19,7 +19,9 @@
 #![cfg(feature = "test-failpoints")]
 
 use stoolap::api::Transaction;
-use stoolap::core::IsolationLevel;
+use stoolap::core::{IsolationLevel, Value};
+use stoolap::executor::Deadline;
+use stoolap::storage::traits::Engine;
 use stoolap::test_failpoints::hidden_row_markings;
 use stoolap::Database;
 
@@ -211,7 +213,7 @@ fn a_transactions_own_deletes_and_a_newer_copy_stay_hidden_past_the_marking() {
 }
 
 #[test]
-fn a_write_past_the_marking_names_its_rows() {
+fn a_delete_that_returns_its_rows_marks_and_an_update_looks_each_up() {
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path(), 1, 1);
     db.execute("DELETE FROM t WHERE w = 0", ()).unwrap();
@@ -219,15 +221,41 @@ fn a_write_past_the_marking_names_its_rows() {
         read(
             &db,
             "UPDATE t SET v = v + 1 WHERE w + 0 = 9 RETURNING id, v"
-        )
-        .0,
-        (1_000, 5_005_000, 5_004_000)
+        ),
+        ((1_000, 5_005_000, 5_004_000), 0)
     );
     assert_eq!(
-        read(&db, "DELETE FROM t WHERE w + 0 = 8 RETURNING id, v").0,
-        (1_000, 5_003_000, 5_003_000)
+        read(&db, "DELETE FROM t WHERE w + 0 = 8 RETURNING id, v"),
+        ((1_000, 5_003_000, 5_003_000), 1)
     );
-    assert_eq!(read(&db, ALL).0, (8_000, 39_998_000, 39_997_000));
+    assert_eq!(read(&db, ALL), ((8_000, 39_998_000, 39_997_000), 1));
+}
+
+#[test]
+fn a_scan_past_the_marking_names_each_row_by_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed(dir.path(), 3, 2);
+    db.execute("DELETE FROM t WHERE w = 0", ()).unwrap();
+    let tx = db.engine().begin_transaction().unwrap();
+    let table = tx.get_table("t").unwrap();
+    for takes in [false, true] {
+        let before = hidden_row_markings();
+        let mut scan = table.scan(&[0, 1], None, Deadline::NONE).unwrap();
+        let (mut rows, mut ids) = (0, 0);
+        while scan.next() {
+            let (id, row) = match takes {
+                true => scan.take_row_with_id(),
+                false => (scan.current_row_id(), scan.row().clone()),
+            };
+            assert_eq!(row.get(0), Some(&Value::Integer(id)));
+            assert_eq!(row.get(1), Some(&Value::Integer(id / 3)));
+            (rows, ids) = (rows + 1, ids + id);
+        }
+        assert!(scan.err().is_none());
+        // Three times the sum of 0..19999 without the multiples of 10
+        assert_eq!((rows, ids), (18_000, 540_000_000), "takes {takes}");
+        assert_eq!(hidden_row_markings() - before, 1, "takes {takes}");
+    }
 }
 
 #[test]
@@ -235,11 +263,13 @@ fn ties_keep_the_order_of_row_ids_past_the_marking() {
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path(), 1, 1);
     db.execute("DELETE FROM t WHERE w = 0", ()).unwrap();
+    let before = hidden_row_markings();
     let rows = db
         .query("SELECT id FROM t ORDER BY w LIMIT 3 OFFSET 998", ())
         .unwrap();
     let ids: Vec<i64> = rows.map(|row| row.unwrap().get(0).unwrap()).collect();
     assert_eq!(ids, [9_981, 9_991, 2]);
+    assert_eq!(hidden_row_markings() - before, 1);
 }
 
 #[test]

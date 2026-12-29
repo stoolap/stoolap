@@ -451,11 +451,7 @@ impl SegmentedTable {
     /// one `cut` counts and the statement view sees
     #[inline]
     fn sees_commit(&self, commit_seq: i64, cut: &CommitCut) -> bool {
-        cut.sees(commit_seq)
-            && self
-                .view
-                .as_ref()
-                .is_none_or(|view| view.sees_commit(commit_seq))
+        cut.shows(commit_seq, self.view.as_ref())
     }
 
     /// Whether this handle's reads at `cut` see the rows of `cs`: none of a

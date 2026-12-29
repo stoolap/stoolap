@@ -564,6 +564,11 @@ impl GroupRowIds {
         ids.copy_into(positions, &mut self.ids);
     }
 
+    /// The array, for another use of its memory
+    pub(crate) fn into_ids(self) -> Vec<i64> {
+        self.ids
+    }
+
     /// The id at volume position `pos`, one of the loaded positions
     #[inline(always)]
     pub fn at(&self, pos: usize) -> i64 {

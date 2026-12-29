@@ -1515,11 +1515,7 @@ impl VolumeScanner {
             false => self.volume.meta.row_ids.at(idx),
         };
         if let Some(commit_seq) = self.committed_tombstones.get(&rid)
-            && self.cut.sees(commit_seq as i64)
-            && self
-                .view
-                .as_ref()
-                .is_none_or(|view| view.sees_commit(commit_seq as i64))
+            && self.cut.shows(commit_seq as i64, self.view.as_ref())
         {
             return true;
         }
@@ -1534,14 +1530,12 @@ impl VolumeScanner {
         let Some(hidden) = &self.hidden else {
             return Ok(());
         };
-        let (cut, view) = (&self.cut, &self.view);
-        let sees = |seq: u64| {
-            let seq = seq as i64;
-            cut.sees(seq) && view.as_ref().is_none_or(|view| view.sees_commit(seq))
-        };
-        let marks = hidden.marks(sees, self.deadline)?;
+        let (cut, view) = (&self.cut, self.view.as_ref());
+        let marks = hidden.marks(|seq| cut.shows(seq as i64, view), self.deadline)?;
         let end = (self.current_idx + 64).min(self.next_group_boundary);
-        let shown = self.shown.get_or_insert_default();
+        let group_ids = &mut self.group_ids;
+        let shown = (self.shown)
+            .get_or_insert_with(|| ShownWindow::reusing(std::mem::take(group_ids).into_ids()));
         shown.load(marks, &self.volume.meta.row_ids, self.current_idx..end);
         self.asks_row_ids = false;
         Ok(())

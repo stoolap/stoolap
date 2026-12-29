@@ -184,9 +184,10 @@ impl HiddenRows {
         let span = self.span().unwrap_or(0);
         let mut words = vec![0u64; span.div_ceil(64)].into_boxed_slice();
         let mut mark = |id: i64| {
-            let at = id.wrapping_sub(low) as usize;
-            if at < span {
-                words[at >> 6] |= 1 << (at & 63);
+            // Compared at 64 bits: a 32-bit `usize` would fold a far id onto a near one
+            let at = id.wrapping_sub(low) as u64;
+            if at < span as u64 {
+                words[(at >> 6) as usize] |= 1 << (at & 63);
             }
         };
         for run in self.tombstones.chunks() {
@@ -213,7 +214,6 @@ fn first_bits(count: usize) -> u64 {
 }
 
 /// The rows a scan shows among 64 of them at most, as the marks tell
-#[derive(Default)]
 pub(super) struct ShownWindow {
     start: usize,
     end: usize,
@@ -222,6 +222,16 @@ pub(super) struct ShownWindow {
 }
 
 impl ShownWindow {
+    /// A window of no rows yet, which unpacks ids into `ids`
+    pub(super) fn reusing(ids: Vec<i64>) -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            bits: 0,
+            ids,
+        }
+    }
+
     pub(super) fn load(&mut self, marks: &Marks, ids: &RowIds, positions: std::ops::Range<usize>) {
         (self.start, self.end) = (positions.start, positions.end);
         let shown = first_bits(positions.len());
