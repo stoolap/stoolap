@@ -126,7 +126,7 @@ impl ColumnAddition<'_> {
             self.engine.refresh_schema_cache(&table.name)?;
         }
         #[cfg(feature = "test-failpoints")]
-        crate::executor::failpoints::add_column_published();
+        crate::storage::failpoints::mvcc::add_column_published();
         // A check reads the rows already there with the column begun here,
         // not as a volume's column of the name
         for table in &self.tables {
