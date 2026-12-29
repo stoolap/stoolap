@@ -561,26 +561,26 @@ impl SegmentManager {
         out: &mut crate::core::RowVec,
     ) -> crate::core::Result<()> {
         let ts = self.tombstones.read().snapshot();
-        // Few volumes are listed in place
-        let (mut few, many);
-        let (seg_ids, segments): (&[(u64, i64, i64)], _) = {
+        // Few volumes are listed in place, more in room made without the lock
+        let mut few = [(0, 0, 0); 16];
+        let mut many = Vec::new();
+        let (seg_ids, segments): (&[(u64, i64, i64)], _) = loop {
             let manifest = self.manifest.read();
             let oldest_first = manifest.segments.iter();
             let listed = oldest_first.map(|m| (m.segment_id, m.min_row_id, m.max_row_id));
-            let segments = Arc::clone(&*self.segments.read());
-            few = [(0, 0, 0); 16];
-            match few.get_mut(..listed.len()) {
-                Some(few) => {
-                    for (slot, volume) in few.iter_mut().zip(listed) {
-                        *slot = volume;
-                    }
-                    (few, segments)
+            let count = listed.len();
+            if let Some(few) = few.get_mut(..count) {
+                for (slot, volume) in few.iter_mut().zip(listed) {
+                    *slot = volume;
                 }
-                None => {
-                    many = listed.collect::<Vec<_>>();
-                    (&many, segments)
-                }
+                break (few, Arc::clone(&*self.segments.read()));
             }
+            if count <= many.capacity() {
+                many.extend(listed);
+                break (&many, Arc::clone(&*self.segments.read()));
+            }
+            drop(manifest);
+            many.reserve_exact(count);
         };
         #[cfg(feature = "test-failpoints")]
         let mut looked_up = false;

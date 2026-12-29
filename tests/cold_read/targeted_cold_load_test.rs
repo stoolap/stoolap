@@ -122,6 +122,27 @@ fn a_damaged_volume_the_statement_prunes_does_not_fail_it() {
     db.execute("DELETE FROM t WHERE id = 5", ()).unwrap();
 }
 
+/// Sixteen volumes are listed in place and more in a buffer
+#[test]
+fn a_read_by_key_gives_the_newest_copy_among_few_volumes_and_many() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = cold_table(dir.path(), 1);
+    for volumes in 2..=18 {
+        let sql = format!("UPDATE t SET v = {volumes} WHERE id IN (1, 1000)");
+        db.execute(&sql, ()).unwrap();
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+        assert_eq!(db.engine().cold_volumes_for_test("t").0, volumes as usize);
+        for (id, v) in [(1, volumes), (1000, volumes), (500, 0)] {
+            let sql = format!("SELECT v FROM t WHERE id = {id}");
+            let got: i64 = db.query_one(&sql, ()).unwrap();
+            assert_eq!(got, v, "id {id}, {volumes} volumes");
+        }
+        let gone = db.query("SELECT v FROM t WHERE id = 1001", ()).unwrap();
+        assert_eq!(gone.count(), 0, "{volumes} volumes");
+    }
+}
+
 fn count(db: &Database) -> i64 {
     db.query_one("SELECT COUNT(*) FROM t", ()).unwrap()
 }
