@@ -1058,6 +1058,34 @@ pub(crate) fn segment_row_hot_checked() {
 }
 
 thread_local! {
+    static MANY_VOLUMES_ROOM_MADE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next fetch of sealed rows by id has made
+/// room to list many volumes and has not yet taken the manifest lock again
+pub fn after_many_volumes_room_made(hook: impl FnOnce() + 'static) {
+    MANY_VOLUMES_ROOM_MADE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn many_volumes_room_made() {
+    run_hook(&MANY_VOLUMES_ROOM_MADE_HOOK);
+}
+
+thread_local! {
+    static ROW_ORDER_ASKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when a volume next finds out whether its ids
+/// ascend, before it reads or sorts anything for it
+pub fn when_row_order_is_asked(hook: impl FnOnce() + 'static) {
+    ROW_ORDER_ASKED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn row_order_asked() {
+    run_hook(&ROW_ORDER_ASKED_HOOK);
+}
+
+thread_local! {
     static COLD_ROW_FETCHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 

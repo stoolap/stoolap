@@ -1308,6 +1308,67 @@ fn a_seal_registration_sorts_no_permutation_for_an_older_volume() {
     );
 }
 
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_read_by_key_finds_a_volumes_order_without_the_manifest_lock() {
+    use crate::storage::failpoints::volume::when_row_order_is_asked;
+    let mgr = Arc::new(SegmentManager::new("row_order_unlocked", None));
+    let older: Vec<i64> = (1..=300).rev().collect();
+    let dir = tempfile::tempdir().unwrap();
+    let reopened = reopened_volume_of(dir.path(), 1, &older);
+    mgr.register_segment(1, reopened, meta_for_ids(1, &older), None)
+        .unwrap();
+    let newer: Vec<i64> = (100..=110).collect();
+    assert!(register_prepared(&mgr, 2, &newer));
+    let read = |id: i64| {
+        let mut rows = crate::core::RowVec::new();
+        let cut = crate::storage::mvcc::registry::CommitCut::every();
+        mgr.get_cold_rows_normalized([id], None, &cut, &mut rows)
+            .unwrap();
+        rows.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+    };
+    let known = || mgr.segments_raw()[&1].volume.meta.row_order.get().is_some();
+    assert_eq!(read(105), [105]);
+    assert!(!known(), "a row the newer volume holds asks no older one");
+    let unlocked = Arc::new(parking_lot::Mutex::new(None));
+    let (seen, asked) = (Arc::clone(&unlocked), Arc::clone(&mgr));
+    when_row_order_is_asked(move || {
+        *seen.lock() = Some(asked.manifest.try_write().is_some());
+    });
+    assert_eq!(read(200), [200]);
+    assert_eq!(*unlocked.lock(), Some(true));
+    assert!(known());
+    assert_eq!(read(201), [201]);
+    assert!(read(301).is_empty());
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_read_by_key_lists_the_volume_added_after_it_made_room() {
+    use crate::storage::failpoints::volume::after_many_volumes_room_made;
+    let mgr = Arc::new(SegmentManager::new("volume_added_after_room", None));
+    let add = |mgr: &SegmentManager, id: i64| {
+        mgr.register_segment(
+            id as u64,
+            volume_of(&[id]),
+            meta_for_ids(id as u64, &[id]),
+            None,
+        )
+        .unwrap();
+    };
+    for id in 1..=18 {
+        add(&mgr, id);
+    }
+    let added = Arc::clone(&mgr);
+    after_many_volumes_room_made(move || add(&added, 19));
+    let mut rows = crate::core::RowVec::new();
+    let cut = crate::storage::mvcc::registry::CommitCut::every();
+    mgr.get_cold_rows_normalized([1, 18, 19, 20], None, &cut, &mut rows)
+        .unwrap();
+    let read: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    assert_eq!(read, [1, 18, 19]);
+}
+
 /// Two segments, and a preparation for ids 50 to 60 made before the
 /// second one masked rows it never saw
 fn stale_registration(name: &str) -> (SegmentManager, Vec<SealedEntry>, PreparedRegistration) {

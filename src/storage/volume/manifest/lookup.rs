@@ -14,6 +14,20 @@
 
 use super::*;
 
+/// Where the row `row_id` lies in the volume of `cold`, None when a read of
+/// `cut` takes no copy from it
+#[inline(always)]
+fn place_in(
+    cold: &ColdSegment,
+    row_id: i64,
+    cut: &crate::storage::mvcc::registry::CommitCut,
+) -> Option<usize> {
+    if !cold.born.is_none_or(|seq| cut.sees(seq)) {
+        return None;
+    }
+    cold.locate_authoritative(row_id)
+}
+
 impl SegmentManager {
     /// Capture a consistent, statement-scoped view of the cold state:
     /// newest-first segment ids, the segment map, and the committed
@@ -561,6 +575,46 @@ impl SegmentManager {
         out: &mut crate::core::RowVec,
     ) -> crate::core::Result<()> {
         let ts = self.tombstones.read().snapshot();
+        // A tombstone of a commit `cut` does not count hides nothing yet
+        let hidden = |id: &i64| ts.get(id).is_some_and(|seq| cut.sees(seq as i64));
+        let mut row_ids = row_ids.into_iter();
+        let mut one = None;
+        if row_ids.size_hint().1 == Some(1) {
+            one = row_ids.next();
+            let Some(row_id) = one.filter(|id| !hidden(id)) else {
+                return Ok(());
+            };
+            // Searched while the volumes are walked, so none is listed. One
+            // that has yet to find its ids' order may read its file for it,
+            // which is not done under the lock
+            let manifest = self.manifest.read();
+            let segments = Arc::clone(&*self.segments.read());
+            let (mut copy, mut ordered) = (None, true);
+            for volume in manifest.segments.iter().rev() {
+                if row_id < volume.min_row_id || row_id > volume.max_row_id {
+                    continue;
+                }
+                if let Some(cold) = segments.get(&volume.segment_id) {
+                    ordered = cold.volume.meta.row_order.get().is_some();
+                    if !ordered {
+                        break;
+                    }
+                    if let Some(idx) = place_in(cold, row_id, cut) {
+                        copy = Some((volume.segment_id, cold, idx));
+                        break;
+                    }
+                }
+            }
+            drop(manifest);
+            if ordered {
+                if let Some(copy) = copy
+                    && let Some(row) = self.row_of_copy(row_id, copy, needed, cut)?
+                {
+                    out.push((row_id, row));
+                }
+                return Ok(());
+            }
+        }
         // Few volumes are listed in place, more in room made without the lock
         let mut few = [(0, 0, 0); 16];
         let mut many = Vec::new();
@@ -581,56 +635,65 @@ impl SegmentManager {
             }
             drop(manifest);
             many.reserve_exact(count);
+            #[cfg(feature = "test-failpoints")]
+            crate::storage::failpoints::volume::many_volumes_room_made();
         };
         #[cfg(feature = "test-failpoints")]
         let mut looked_up = false;
-        'ids: for row_id in row_ids {
+        'ids: for row_id in one.into_iter().chain(row_ids) {
             #[cfg(feature = "test-failpoints")]
             if std::mem::replace(&mut looked_up, true) {
                 crate::storage::failpoints::volume::cold_row_fetched();
             }
-            // A tombstone of a commit `cut` does not count hides nothing yet
-            if ts.get(&row_id).is_some_and(|seq| cut.sees(seq as i64)) {
+            if hidden(&row_id) {
                 continue;
             }
-            for (seg_id, min_id, max_id) in seg_ids.iter().rev() {
-                if row_id < *min_id || row_id > *max_id {
+            for &(seg_id, min_id, max_id) in seg_ids.iter().rev() {
+                if row_id < min_id || row_id > max_id {
                     continue;
                 }
-                if let Some(cold) = segments.get(seg_id)
-                    && cold.born.is_none_or(|seq| cut.sees(seq))
-                    && let Some(idx) = cold.locate_authoritative(row_id)
+                if let Some(cold) = segments.get(&seg_id)
+                    && let Some(idx) = place_in(cold, row_id, cut)
                 {
-                    let vol = if cold.volume.is_cold() {
-                        // Through the file this capture pinned, so a segment a
-                        // compaction dropped since is still the one read
-                        let loaded = match &cold.file {
-                            Some(handle) => self.ensure_pinned_volume(*seg_id, handle)?,
-                            None => self.ensure_volume(*seg_id)?,
-                        };
-                        match loaded {
-                            Some(v) => v,
-                            None => {
-                                // A segment without a pinned file that compaction
-                                // removed, which takes no born volume: fresh state
-                                if let Some(row) =
-                                    self.get_cold_row_normalized_retry(row_id, needed, cut)?
-                                {
-                                    out.push((row_id, row));
-                                }
-                                continue 'ids;
-                            }
-                        }
-                    } else {
-                        cold.volume.mark_accessed();
-                        Arc::clone(&cold.volume)
-                    };
-                    out.push((row_id, row_of(&vol, idx, &cold.mapping, needed)?));
+                    let copy = (seg_id, cold, idx);
+                    if let Some(row) = self.row_of_copy(row_id, copy, needed, cut)? {
+                        out.push((row_id, row));
+                    }
                     continue 'ids;
                 }
             }
         }
         Ok(())
+    }
+
+    /// The row `row_id` read from the copy [`place_in`] found in a volume,
+    /// None when the row is gone since
+    #[inline(always)]
+    fn row_of_copy(
+        &self,
+        row_id: i64,
+        (seg_id, cold, idx): (u64, &ColdSegment, usize),
+        needed: Option<&[bool]>,
+        cut: &crate::storage::mvcc::registry::CommitCut,
+    ) -> crate::core::Result<Option<crate::core::Row>> {
+        let vol = if cold.volume.is_cold() {
+            // Through the file this capture pinned, so a segment a
+            // compaction dropped since is still the one read
+            let loaded = match &cold.file {
+                Some(handle) => self.ensure_pinned_volume(seg_id, handle)?,
+                None => self.ensure_volume(seg_id)?,
+            };
+            match loaded {
+                Some(v) => v,
+                // A segment without a pinned file that compaction removed,
+                // which takes no born volume: fresh state
+                None => return self.get_cold_row_normalized_retry(row_id, needed, cut),
+            }
+        } else {
+            cold.volume.mark_accessed();
+            Arc::clone(&cold.volume)
+        };
+        Ok(Some(row_of(&vol, idx, &cold.mapping, needed)?))
     }
 
     /// Retry get_cold_row_normalized with a fresh consistent snapshot after compaction.
