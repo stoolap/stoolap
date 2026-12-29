@@ -128,6 +128,9 @@ pub struct TransactionRegistry {
     /// begins or ends a history; taken before the DDL guard
     versioned_turn: parking_lot::FairMutex<()>,
 
+    /// Versioned tables have been published since the last open or restore.
+    pub(crate) versioned: AtomicBool,
+
     /// The engine's DDL guard, kept here for the table handles to reach
     ddl_serial: Arc<parking_lot::ReentrantMutex<()>>,
 }
@@ -170,6 +173,7 @@ impl TransactionRegistry {
             destructions_active: AtomicU32::new(0),
             commit_log: CommitLog::new(log_capacity()),
             versioned_turn: parking_lot::FairMutex::new(()),
+            versioned: AtomicBool::new(false),
             ddl_serial: Arc::new(parking_lot::ReentrantMutex::new(())),
         }
     }

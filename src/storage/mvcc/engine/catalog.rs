@@ -393,9 +393,6 @@ pub(super) struct DdlShared {
     /// Whether the open or a restore found a table whose column takes the
     /// row identity's name; a table's reads ask its schema only then
     pub(super) reserved_names: AtomicBool,
-    /// Whether a table was ever system-versioned since the open; a
-    /// statement's star asks its tables' schemas only then
-    pub(super) versioned: AtomicBool,
     /// How many times a table left its name, by a rename, a drop or a
     /// restore: a name found before and after an unchanged count names one
     /// table
@@ -410,7 +407,6 @@ impl DdlShared {
             name_epochs: parking_lot::RwLock::new(KeyMap::default()),
             name_floor: AtomicU64::new(0),
             reserved_names: AtomicBool::new(false),
-            versioned: AtomicBool::new(false),
             names_left: AtomicU64::new(0),
         }
     }

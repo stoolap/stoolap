@@ -551,6 +551,75 @@ impl MvccTransaction {
         self.cleanup();
     }
 
+    #[inline(always)]
+    fn wait_to_commit(&self) {
+        // Before any fence or lock: the first commit allocates the log here.
+        self.registry.prepare_commit_log();
+        if let Some(ops) = &self.engine_operations {
+            ops.wait_for_hot_admission(self.id);
+        }
+    }
+
+    #[inline(always)]
+    fn start_plain_commit(&self) -> (i64, Option<SealFenceGuard>) {
+        self.wait_to_commit();
+        let fence = self
+            .engine_operations
+            .as_ref()
+            .and_then(|ops| ops.acquire_seal_fence());
+        (self.registry.start_commit(self.id), fence)
+    }
+
+    #[inline(never)]
+    fn start_commit_with_history<'a>(
+        &mut self,
+        registry: &'a TransactionRegistry,
+    ) -> Result<(
+        i64,
+        Option<SealFenceGuard>,
+        Option<parking_lot::FairMutexGuard<'a, ()>>,
+    )> {
+        let Some(ops) = &self.engine_operations else {
+            let (seq, fence) = self.start_plain_commit();
+            return Ok((seq, fence, None));
+        };
+        let versioned = ops.versioned_writes(self.id);
+        if versioned.is_empty() {
+            let (seq, fence) = self.start_plain_commit();
+            return Ok((seq, fence, None));
+        }
+        if registry.ddl_serial().is_owned_by_current_thread() {
+            self.abort_unpublished_commit(None);
+            return Err(Error::NotSupported(
+                "COMMIT writing a system-versioned table inside a function another DDL statement calls"
+                    .to_string(),
+            ));
+        }
+        self.wait_to_commit();
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::mvcc::versioned_turn_next();
+        let turn = registry.versioned_turn();
+        let histories = match ops.bind_versioned_writes(self.id, &versioned) {
+            Ok(histories) => histories,
+            Err(error) => {
+                self.abort_unpublished_commit(None);
+                return Err(error);
+            }
+        };
+        let fence = ops.acquire_seal_fence();
+        let (seq, stamp) = registry.start_versioned_commit(self.id);
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::mvcc::versioned_stamp_taken();
+        let staged = ops.stage_versioned_writes(self.id, &versioned, &histories, stamp);
+        #[cfg(feature = "test-failpoints")]
+        let staged = staged.and_then(|()| crate::storage::failpoints::mvcc::versioned_staged());
+        if let Err(error) = staged {
+            self.abort_unpublished_commit(fence);
+            return Err(error);
+        }
+        Ok((seq, fence, Some(turn)))
+    }
+
     /// Check if this is a read-only transaction
     fn is_read_only(&self) -> bool {
         // Check for DDL changes
@@ -669,66 +738,15 @@ impl Transaction for MvccTransaction {
 
         // Two-phase commit protocol
         if !is_read_only {
-            let versioned = self
-                .engine_operations
-                .as_ref()
-                .map_or_else(SmallVec::new, |ops| ops.versioned_writes(self.id));
-            let writes_versioned = !versioned.is_empty();
-            if writes_versioned && self.registry.ddl_serial().is_owned_by_current_thread() {
-                self.abort_unpublished_commit(None);
-                return Err(Error::NotSupported(
-                    "COMMIT writing a system-versioned table inside a function another DDL statement calls"
-                        .to_string(),
-                ));
-            }
-            // Before any fence or lock: the first commit allocates the log here
-            self.registry.prepare_commit_log();
-            if let Some(ops) = &self.engine_operations {
-                ops.wait_for_hot_admission(self.id);
-            }
-            let versioned_registry = writes_versioned.then(|| Arc::clone(&self.registry));
-            let turn = versioned_registry.as_ref().map(|registry| {
-                #[cfg(feature = "test-failpoints")]
-                crate::storage::failpoints::mvcc::versioned_turn_next();
-                registry.versioned_turn()
-            });
-            let histories = if let (Some(ops), true) = (&self.engine_operations, writes_versioned) {
-                match ops.bind_versioned_writes(self.id, &versioned) {
-                    Ok(histories) => histories,
-                    Err(error) => {
-                        self.abort_unpublished_commit(None);
-                        return Err(error);
-                    }
-                }
-            } else {
-                SmallVec::new()
-            };
-            // Acquire seal fence shared lock. This signals to the checkpoint
-            // micro-seal that a commit is in-flight. The micro-seal waits for
-            // all in-flight commits to finish before draining hot rows.
-            // Held until complete_commit (end of this block).
-            let _seal_guard = self
-                .engine_operations
-                .as_ref()
-                .and_then(|ops| ops.acquire_seal_fence());
-
-            // Phase 1: Start commit - mark transaction as "committing"
-            let commit_seq = if let (Some(ops), true) = (&self.engine_operations, writes_versioned)
+            // Phase 1: Hold the seal fence and reserve publication.
+            let versioned_registry;
+            let (commit_seq, _seal_guard, turn) = if self.registry.versioned.load(Ordering::Acquire)
             {
-                let (seq, stamp) = self.registry.start_versioned_commit(self.id);
-                #[cfg(feature = "test-failpoints")]
-                crate::storage::failpoints::mvcc::versioned_stamp_taken();
-                let staged = ops.stage_versioned_writes(self.id, &versioned, &histories, stamp);
-                #[cfg(feature = "test-failpoints")]
-                let staged =
-                    staged.and_then(|()| crate::storage::failpoints::mvcc::versioned_staged());
-                if let Err(error) = staged {
-                    self.abort_unpublished_commit(_seal_guard);
-                    return Err(error);
-                }
-                seq
+                versioned_registry = Arc::clone(&self.registry);
+                self.start_commit_with_history(&versioned_registry)?
             } else {
-                self.registry.start_commit(self.id)
+                let (seq, fence) = self.start_plain_commit();
+                (seq, fence, None)
             };
             // Held until the transaction is visible or undone: readers that
             // trust an index's order stand down while it publishes

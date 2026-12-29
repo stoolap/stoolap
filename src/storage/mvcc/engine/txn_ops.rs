@@ -981,23 +981,30 @@ impl EngineOperations {
         Ok(())
     }
 
-    /// Gets a local store, admitting a new one before it can be shared.
-    fn txn_table_store(
+    #[inline(always)]
+    fn cached_txn_table_store(
+        &self,
+        txn_id: i64,
+        name: &str,
+        parent: &VersionStore,
+    ) -> Option<Arc<TxnTableStore>> {
+        let cache = self.txn_version_stores().read();
+        if let Some(tables) = cache.get(txn_id) {
+            store_named(tables, name, parent)
+        } else {
+            None
+        }
+    }
+
+    /// Admits a new local store before it can be shared.
+    #[inline(always)]
+    fn enlist_txn_table_store(
         &self,
         txn_id: i64,
         name: &str,
         parent: &Arc<VersionStore>,
-        create: bool,
         names_left: Option<u64>,
-    ) -> Result<(Option<Arc<TxnTableStore>>, Option<u64>)> {
-        let found = self
-            .txn_version_stores()
-            .read()
-            .get(txn_id)
-            .and_then(|tables| store_named(tables, name, parent));
-        if found.is_some() || !create {
-            return Ok((found, None));
-        }
+    ) -> Result<(Arc<TxnTableStore>, Option<u64>)> {
         #[cfg(feature = "test-failpoints")]
         if names_left.is_some() {
             crate::storage::failpoints::mvcc::txn_store_listing();
@@ -1015,7 +1022,7 @@ impl EngineOperations {
         }
         let tables = cache.entry(txn_id).or_default();
         if let Some(cached) = store_named(tables, name, parent) {
-            return Ok((Some(cached), None));
+            return Ok((cached, None));
         }
         let layout = parent.layout();
         let unique_at = parent.unique_generation();
@@ -1025,7 +1032,7 @@ impl EngineOperations {
             local.write_store().track_keys();
         }
         tables.push((name.into(), Arc::clone(&local)));
-        Ok((Some(local), Some(layout)))
+        Ok((local, Some(layout)))
     }
 }
 
@@ -1074,18 +1081,25 @@ impl TransactionEngineOperations for EngineOperations {
             self.ddl.check_reserved(&version_store)?;
         }
 
-        let (txn_versions, admitted) = self.txn_table_store(
-            txn_id,
-            &table_name_lower,
-            &version_store,
-            matches!(table_use, TableUse::Write | TableUse::Ddl),
-            Some(names_left),
-        )?;
+        let found = self.cached_txn_table_store(txn_id, &table_name_lower, &version_store);
+        let (txn_versions, admitted) = if let Some(cached) = found {
+            (Some(cached), None)
+        } else if !matches!(table_use, TableUse::Write | TableUse::Ddl) {
+            (None, None)
+        } else {
+            let (store, layout) = self.enlist_txn_table_store(
+                txn_id,
+                &table_name_lower,
+                &version_store,
+                Some(names_left),
+            )?;
+            (Some(store), layout)
+        };
         let cut = match table_use {
             TableUse::ReadAsFound(cut) => cut,
             _ => crate::storage::mvcc::version_store::EVERY_WRITE,
         };
-        let history = self.ddl.versioned.load(Ordering::Acquire)
+        let history = self.registry.versioned.load(Ordering::Acquire)
             && history_base_name(&table_name_lower).is_some()
             && history_base(&self.schemas().read(), &table_name_lower).is_some();
         let open = |version_store| {
@@ -1505,9 +1519,6 @@ impl TransactionEngineOperations for EngineOperations {
     }
 
     fn versioned_writes(&self, txn_id: i64) -> SmallVec<[VersionedWrite; 2]> {
-        if !self.ddl.versioned.load(Ordering::Acquire) {
-            return SmallVec::new();
-        }
         let candidates: SmallVec<[_; 2]> = self
             .txn_version_stores()
             .read()
@@ -1609,10 +1620,13 @@ impl TransactionEngineOperations for EngineOperations {
             if archived.is_empty() {
                 continue;
             }
-            let (Some(local), _) =
-                self.txn_table_store(txn_id, &write.history_name, history, true, None)?
-            else {
-                return Err(Error::internal("could not enlist a history table"));
+            let local = if let Some(local) =
+                self.cached_txn_table_store(txn_id, &write.history_name, history)
+            {
+                local
+            } else {
+                self.enlist_txn_table_store(txn_id, &write.history_name, history, None)?
+                    .0
             };
             let mut store = local.write_store();
             store.note_inserting();
@@ -2083,7 +2097,11 @@ impl TransactionEngineOperations for EngineOperations {
         }
         // A table whose existing rows this transaction claimed is left out:
         // the seal skips claimed rows, so the wait could not end
-        let history_writes = self.versioned_writes(txn_id);
+        let history_writes = self
+            .registry
+            .versioned
+            .load(Ordering::Acquire)
+            .then(|| self.versioned_writes(txn_id));
         let stores: Vec<Arc<VersionStore>> = {
             let cache = self.txn_version_stores().read();
             let Some(txn_tables) = cache.get(txn_id) else {
@@ -2094,7 +2112,7 @@ impl TransactionEngineOperations for EngineOperations {
                 .iter()
                 .filter(|(_, txn_store)| !txn_store.read().holds_hot_rows())
                 .filter_map(|(table_name, _)| stores.get(table_name.as_str()).cloned())
-                .chain(history_writes.iter().filter_map(|write| {
+                .chain(history_writes.iter().flatten().filter_map(|write| {
                     write
                         .source
                         .read()

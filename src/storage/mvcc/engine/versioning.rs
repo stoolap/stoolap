@@ -133,7 +133,7 @@ impl MVCCEngine {
     /// look at a schema
     #[inline]
     pub(crate) fn has_versioned_tables(&self) -> bool {
-        self.ddl.versioned.load(Ordering::Acquire)
+        self.registry.versioned.load(Ordering::Acquire)
     }
 
     /// An error when `table_name` is a history table; `what` is what the
@@ -340,7 +340,7 @@ impl MVCCEngine {
         schema: CompactArc<Schema>,
         lsn: Option<u64>,
     ) -> Result<()> {
-        self.ddl.versioned.store(true, Ordering::Release);
+        self.registry.versioned.store(true, Ordering::Release);
         store.publish_columns(schema, None);
         self.refresh_schema_cache(name)?;
         let mgr = self.segment_managers.read().get(name).cloned();
@@ -462,7 +462,7 @@ impl MVCCEngine {
 
     /// Puts `tables` in reach of every statement at once
     fn publish_tables(&self, tables: Vec<NewTable>) {
-        self.ddl.versioned.store(true, Ordering::Release);
+        self.registry.versioned.store(true, Ordering::Release);
         let mut schemas = self.schemas.write();
         let mut stores = self.version_stores.write();
         let mut managers = self.segment_managers.write();
@@ -495,7 +495,7 @@ impl MVCCEngine {
             .filter(|schema| schema.is_versioned())
             .cloned()
             .collect();
-        self.ddl
+        self.registry
             .versioned
             .store(!versioned.is_empty(), Ordering::Release);
         let mut largest = None;
