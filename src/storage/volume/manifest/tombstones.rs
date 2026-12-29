@@ -97,6 +97,12 @@ impl SegmentManager {
         self.tombstones.read().snapshot()
     }
 
+    /// Whether the committed tombstones are still those of `read`, asked
+    /// without taking a set
+    pub(crate) fn tombstones_are(&self, read: &TombstoneSet) -> bool {
+        self.tombstones.read().is_same(read)
+    }
+
     /// Check if the tombstone set is empty without cloning.
     pub fn is_tombstone_set_empty(&self) -> bool {
         self.tombstones.read().is_empty()

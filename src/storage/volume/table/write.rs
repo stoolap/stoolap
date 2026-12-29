@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::*;
+use std::borrow::Borrow;
+
 /// What an UPDATE has prepared so far, across the rounds a landing seal
 /// makes it take
 #[derive(Default)]
@@ -32,11 +34,11 @@ struct ColdPrepare {
 /// What the last round of a statement read, so the claims skip the checks
 /// nothing since can have changed
 #[derive(Default)]
-pub(super) struct RoundSeen {
+pub(super) struct RoundSeen<T = TombstoneSet> {
     /// The hot store's publish epoch before the round's hot checks
     quiet: Option<u64>,
     /// The committed tombstones the round read with no snapshot filter
-    tombstones: Option<TombstoneSet>,
+    tombstones: Option<T>,
 }
 
 /// What the cold half of an UPDATE prepared, held with the seal fence
@@ -472,11 +474,11 @@ impl SegmentedTable {
 
     /// The committed tombstones a round that stood read, when this handle
     /// reads them with no snapshot filter and its cut counted every one
-    fn unfiltered_tombstones(&self, held: &HeldRound<'_>) -> Option<TombstoneSet> {
+    fn unfiltered_tombstones<'h>(&self, held: &'h HeldRound<'_>) -> Option<&'h TombstoneSet> {
         if self.snapshot.is_some() || !held.whole {
             return None;
         }
-        held.snap.as_ref().map(|snap| snap.tombstones.clone())
+        held.snap.as_ref().map(|snap| &snap.tombstones)
     }
 
     /// The rows prepared in earlier rounds are still the rows they were
@@ -692,7 +694,7 @@ impl SegmentedTable {
         mgr: &super::manifest::SegmentManager,
         rows: &[T],
         row_id: impl Fn(&T) -> i64,
-        seen: &RoundSeen,
+        seen: &RoundSeen<impl Borrow<TombstoneSet>>,
     ) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -747,7 +749,7 @@ impl SegmentedTable {
         hot: &dyn Table,
         mgr: &super::manifest::SegmentManager,
         rows: &[(i64, Row)],
-        seen: &RoundSeen,
+        seen: &RoundSeen<impl Borrow<TombstoneSet>>,
         deadline: Deadline,
     ) -> Result<Vec<i64>> {
         let mut taken = Vec::with_capacity(rows.len());
@@ -778,7 +780,7 @@ impl SegmentedTable {
         mgr: &super::manifest::SegmentManager,
         rows: &[T],
         row_id: &impl Fn(&T) -> i64,
-        seen: &RoundSeen,
+        seen: &RoundSeen<impl Borrow<TombstoneSet>>,
         claim: &mut impl FnMut(i64) -> Result<()>,
     ) -> Result<()> {
         let quiet = seen.quiet;
@@ -803,15 +805,13 @@ impl SegmentedTable {
         }
         // A delete committed since the round leaves a tombstone even once
         // its hot version is collected; no snapshot filter applies here
-        let committed = mgr.tombstone_set();
         // The same set a round read unfiltered skipped every row it holds
-        if seen
-            .tombstones
-            .as_ref()
-            .is_some_and(|read| read.is_same(&committed))
+        if let Some(read) = &seen.tombstones
+            && mgr.tombstones_are(read.borrow())
         {
             return Ok(());
         }
+        let committed = mgr.tombstone_set();
         if let Some(id) = rows
             .iter()
             .map(row_id)
@@ -1079,7 +1079,7 @@ impl SegmentedTable {
         let seen = RoundSeen {
             quiet: prep.quiet,
             tombstones: (!prep.deletes.is_empty())
-                .then(|| self.unfiltered_tombstones(&held))
+                .then(|| self.unfiltered_tombstones(&held).cloned())
                 .flatten(),
         };
         Ok(PreparedDeletes {
