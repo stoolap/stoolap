@@ -429,7 +429,10 @@ impl WALManager {
         {
             Err(Error::internal("failpoint: retired WAL sync"))
         } else {
-            Self::sync_retired(file.as_ref(), &self.path)
+            let length = crate::storage::failpoints::persistence::length_to_sync(file.as_ref());
+            Self::sync_retired(file.as_ref(), &self.path).inspect(|()| {
+                crate::storage::failpoints::persistence::file_synced(path.clone(), length);
+            })
         };
         #[cfg(not(any(test, feature = "test-failpoints")))]
         let synced = Self::sync_retired(file.as_ref(), &self.path);

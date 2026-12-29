@@ -395,10 +395,17 @@ impl WALManager {
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::persistence::retired_awaited();
         self.settle_retired()?;
+        #[cfg(any(test, feature = "test-failpoints"))]
+        let length = crate::storage::failpoints::persistence::length_to_sync(wal_file.as_ref());
         if let Some(file) = wal_file.as_ref() {
             file.sync_all()
                 .map_err(|e| Error::internal(format!("failed to sync WAL: {}", e)))?;
         }
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::storage::failpoints::persistence::file_synced(
+            self.path.join(&*self.current_wal_file.lock()),
+            length,
+        );
         // Everything written so far is durable, the retired file settled
         // above included; callers hold the wal_file lock, so the position
         // and the written LSN are stable here

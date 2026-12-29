@@ -121,9 +121,10 @@ fn schema_record(schema: &Schema, mgr: Option<&SegmentManager>) -> DdlRecord {
 }
 
 impl MVCCEngine {
-    /// The turn a versioned commit holds, for a statement that begins or
-    /// ends a history. Taken before the DDL guard: a commit that holds the
-    /// turn may wait for the guard, never the other way round
+    /// The turn a versioned commit holds, for a statement that begins, ends
+    /// or changes the columns of a history. Taken before the DDL guard: a
+    /// commit that holds the turn may wait for the guard, never the other
+    /// way round
     pub(crate) fn versioning_turn(&self) -> Result<FairMutexGuard<'_, ()>> {
         self.refuse_inside_ddl_statement("a DDL statement")?;
         Ok(self.registry.versioned_turn())
@@ -136,6 +137,14 @@ impl MVCCEngine {
         self.registry.versioned.load(Ordering::Acquire)
     }
 
+    /// Whether `table_name` is system-versioned
+    pub(crate) fn is_versioned_table(&self, table_name: &str) -> bool {
+        self.has_versioned_tables()
+            && (self.schemas.read())
+                .get(to_lowercase_cow(table_name).as_ref())
+                .is_some_and(|table| table.is_versioned())
+    }
+
     /// An error when `table_name` is a history table; `what` is what the
     /// statement does to it
     pub(crate) fn refuse_history_change(&self, table_name: &str, what: &str) -> Result<()> {
@@ -145,6 +154,19 @@ impl MVCCEngine {
             return Ok(());
         }
         refuse_on_history(&self.schemas.read(), name.as_ref(), what)
+    }
+
+    /// An error when `table_name` is system-versioned and `column`, to be
+    /// added to it, takes a name its history uses
+    pub(crate) fn check_history_takes(&self, table_name: &str, column: &str) -> Result<()> {
+        let taken = [VALID_FROM, VALID_TO].contains(&to_lowercase_cow(column).as_ref());
+        match taken && self.is_versioned_table(table_name) {
+            true => Err(Error::invalid_argument(format!(
+                "ADD COLUMN '{column}' is refused on '{table_name}': it takes a name the \
+                 table's history uses"
+            ))),
+            false => Ok(()),
+        }
     }
 
     /// An error when `table_name` is system-versioned or a history table.

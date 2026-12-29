@@ -51,6 +51,7 @@ use crate::storage::traits::{Engine, Index, NewIndex, Table, Transaction};
 use crate::storage::volume::manifest::Pending;
 use crate::storage::volume::row_ids::RowIds;
 
+mod add_column;
 mod backups;
 mod catalog;
 mod checkpoint;
@@ -70,6 +71,7 @@ mod txn_ops;
 mod versioning;
 mod volume_load;
 
+use add_column::add_column_record;
 use backups::{fill_schema_defaults, remove_migration_volumes};
 pub use catalog::ViewDefinition;
 use catalog::{
@@ -510,55 +512,7 @@ impl Engine for MVCCEngine {
         if self.should_skip_wal() {
             return Ok(());
         }
-        let column_name = column.name.as_str();
-        let data_type = column.data_type;
-        let nullable = column.nullable;
-        let default_expr = column.default_expr.as_deref();
-
-        // Serialize: operation_type(1) + table_name_len(2) + table_name + column_name_len(2) + column_name
-        //          + data_type(1) + [IF Vector: vec_dims(2)] + nullable(1) + default_expr_len(2) + default_expr
-        //          + default_value_len(2) + default_value
-        let mut data = Vec::new();
-        data.push(1u8); // Operation type: AddColumn = 1
-
-        // Table name
-        data.extend_from_slice(&(table_name.len() as u16).to_le_bytes());
-        data.extend_from_slice(table_name.as_bytes());
-
-        // Column name
-        data.extend_from_slice(&(column_name.len() as u16).to_le_bytes());
-        data.extend_from_slice(column_name.as_bytes());
-
-        // Data type (1 byte, + 2 bytes dimension for Vector)
-        data.push(data_type.as_u8());
-        if data_type == DataType::Vector {
-            data.extend_from_slice(&vector_dimensions.to_le_bytes());
-        }
-
-        // Nullable, and that the manifest keeps where the column began
-        data.push(u8::from(nullable) | 2);
-
-        // Default expression
-        if let Some(expr) = default_expr {
-            data.extend_from_slice(&(expr.len() as u16).to_le_bytes());
-            data.extend_from_slice(expr.as_bytes());
-        } else {
-            data.extend_from_slice(&0u16.to_le_bytes());
-        }
-
-        // The default the existing rows took, last so a record without it
-        // reads as before; replay reads its expression again only then
-        let default_value = column
-            .default_value
-            .as_ref()
-            .and_then(|value| super::persistence::serialize_value(value).ok());
-        match default_value {
-            Some(bytes) => {
-                data.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-                data.extend_from_slice(&bytes);
-            }
-            None => data.extend_from_slice(&0u16.to_le_bytes()),
-        }
+        let data = add_column_record(table_name, column, vector_dimensions);
 
         // If this column was previously dropped, clear it from dropped_columns.
         // Recompute cold mappings with the post-add schema.
@@ -566,18 +520,9 @@ impl Engine for MVCCEngine {
         // the dropped name, new volumes get the re-added column at a new position.
         self.refresh_column_mappings(table_name)?;
 
-        // The column's CHECK, last and only when it has one, so a record
-        // without it reads as before: its length(4) and text
-        if let Some(check) = column.check_expr.as_deref() {
-            data.extend_from_slice(&(check.len() as u32).to_le_bytes());
-            data.extend_from_slice(check.as_bytes());
-        }
-
         self.record_ddl(table_name, WALOperationType::AlterTable, &data)?;
-        let name = to_lowercase_cow(table_name);
-        let mgr = self.segment_managers.read().get(name.as_ref()).cloned();
-        if let (Some(mgr), Some(lsn)) = (mgr, self.recorded_ddl_lsn()) {
-            mgr.note_ddl_lsn(lsn);
+        if let Some(lsn) = self.recorded_ddl_lsn() {
+            self.note_column_recorded(table_name, lsn);
         }
         Ok(())
     }

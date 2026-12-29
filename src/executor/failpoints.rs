@@ -357,7 +357,6 @@ thread_local! {
     static FK_CHILD_PROBE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static FK_PARENT_HOLD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static TRUNCATE_CHECKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
-    static ADD_COLUMN_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static JOIN_INDEX_CHOSEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static JOIN_NEXT_CHUNK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static ALTER_DDL_GUARD_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -1034,16 +1033,6 @@ pub(crate) fn truncate_checked() {
     run_hook(&TRUNCATE_CHECKED_HOOK);
 }
 
-/// Run once on this thread when its next ADD COLUMN has published the
-/// schema and has not yet recorded the change or laid out the rows
-pub fn after_add_column_published(hook: impl FnOnce() + 'static) {
-    ADD_COLUMN_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-}
-
-pub(crate) fn add_column_published() {
-    run_hook(&ADD_COLUMN_PUBLISHED_HOOK);
-}
-
 thread_local! {
     static STATEMENT_VIEW_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
@@ -1440,7 +1429,6 @@ pub(crate) fn reset_executor() {
     FK_CHILD_PROBE_HOOK.with(|slot| *slot.borrow_mut() = None);
     FK_PARENT_HOLD_HOOK.with(|slot| *slot.borrow_mut() = None);
     TRUNCATE_CHECKED_HOOK.with(|slot| *slot.borrow_mut() = None);
-    ADD_COLUMN_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     JOIN_INDEX_CHOSEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     JOIN_NEXT_CHUNK_HOOK.with(|slot| *slot.borrow_mut() = None);
     ALTER_DDL_GUARD_HOOK.with(|slot| *slot.borrow_mut() = None);

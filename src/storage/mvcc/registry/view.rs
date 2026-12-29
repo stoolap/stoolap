@@ -393,8 +393,10 @@ impl TransactionRegistry {
     }
 
     /// Waits for the turn of versioned commits and of the statements that
-    /// begin or end a history, first come first served
+    /// begin, end or change a history, first come first served
     pub(crate) fn versioned_turn(&self) -> parking_lot::FairMutexGuard<'_, ()> {
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::mvcc::versioned_turn_next();
         self.versioned_turn.lock()
     }
 

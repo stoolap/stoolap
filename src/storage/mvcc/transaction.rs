@@ -596,8 +596,6 @@ impl MvccTransaction {
             ));
         }
         self.wait_to_commit();
-        #[cfg(feature = "test-failpoints")]
-        crate::storage::failpoints::mvcc::versioned_turn_next();
         let turn = registry.versioned_turn();
         let histories = match ops.bind_versioned_writes(self.id, &versioned) {
             Ok(histories) => histories,

@@ -204,6 +204,7 @@ thread_local! {
     static ARENA_META_CLEARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static SAME_ROWS_HOLDING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COLUMN_CHANGE_WAITING_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static ADD_COLUMN_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static INDEX_GET_IDS_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static INDEX_GET_MANAGER_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static INDEX_GET_NAME_CHECKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -417,6 +418,16 @@ pub(crate) fn column_change_waiting() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+/// Run once on this thread when its next ADD COLUMN has published the
+/// schema and has not yet recorded the change or laid out the rows
+pub fn after_add_column_published(hook: impl FnOnce() + 'static) {
+    ADD_COLUMN_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn add_column_published() {
+    run_hook(&ADD_COLUMN_PUBLISHED_HOOK);
 }
 
 /// Run once on this thread when its next commit counted itself in the
@@ -1011,8 +1022,8 @@ thread_local! {
     static VERSIONED_STAGED_HOOK: RefCell<Option<VersionedStageHook>> = RefCell::new(None);
 }
 
-/// This thread's next statement that begins a table's history fails with
-/// its records in the log and their marker not
+/// This thread's next statement that begins a table's history or adds a
+/// column to it fails with its records in the log and their marker not
 pub fn cut_next_versioning_before_marker() {
     VERSIONING_CUT.with(|cut| cut.set(true));
 }
@@ -1035,7 +1046,8 @@ pub(crate) fn versioning_settled() {
 }
 
 /// Run once on this thread when its next statement that begins a table's
-/// history has logged it and has not yet published the tables
+/// history or adds a column to it has logged that and has not yet published
+/// the tables
 pub fn after_versioning_recorded(hook: impl FnOnce() + 'static) {
     VERSIONING_RECORDED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -1060,7 +1072,8 @@ pub(crate) fn versioning_published() {
     }
 }
 
-/// Runs before this thread's next versioned commit waits for its turn.
+/// Runs before this thread next waits for the versioned turn, for a commit
+/// or for a statement that changes a history.
 pub fn before_versioned_turn(hook: impl FnOnce() + 'static) {
     VERSIONED_TURN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -1651,6 +1664,7 @@ pub(super) fn reset() {
     ARENA_META_CLEARED_HOOK.with(|slot| *slot.borrow_mut() = None);
     SAME_ROWS_HOLDING_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLUMN_CHANGE_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
+    ADD_COLUMN_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     CLOSE_BEGAN_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_GET_IDS_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_GET_MANAGER_HOOK.with(|slot| *slot.borrow_mut() = None);

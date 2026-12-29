@@ -773,14 +773,21 @@ impl<T: Clone> CompactArc<[T]> {
     /// and the allocation is freed. No memory is leaked.
     #[must_use]
     pub fn from_slice(slice: &[T]) -> Self {
-        Self::from_slice_with_tail(slice, None)
+        Self::from_slice_inserting(slice, slice.len(), None)
     }
 
+    /// The elements of `slice` with `value` at `at`, before the one there or
+    /// after the last
+    ///
+    /// # Panics
+    ///
+    /// If `at` is past the end of `slice`.
     #[inline]
-    pub(crate) fn from_slice_with_tail(slice: &[T], tail: Option<T>) -> Self {
+    pub(crate) fn from_slice_inserting(slice: &[T], at: usize, value: Option<T>) -> Self {
+        let (before, after) = slice.split_at(at);
         let len = slice
             .len()
-            .checked_add(usize::from(tail.is_some()))
+            .checked_add(usize::from(value.is_some()))
             .unwrap_or_else(|| panic!("slice length overflow"));
         let data_offset = data_offset_for::<T>();
         let align = mem::align_of::<T>().max(mem::align_of::<Header>());
@@ -841,10 +848,11 @@ impl<T: Clone> CompactArc<[T]> {
             };
 
             // Clone elements - if this panics, guard cleans up
-            for (i, item) in slice.iter().cloned().chain(tail).enumerate() {
-                ptr::write(data_ptr.add(i), item);
+            let items = before.iter().cloned().chain(value);
+            items.chain(after.iter().cloned()).for_each(|item| {
+                ptr::write(data_ptr.add(guard.written), item);
                 guard.written += 1;
-            }
+            });
 
             // Success! Prevent guard from cleaning up
             mem::forget(guard);
@@ -1330,6 +1338,16 @@ mod tests {
         assert_eq!(&*arr, empty);
         assert_eq!(arr.len(), 0);
         assert!(arr.is_empty());
+    }
+
+    #[test]
+    fn test_slice_inserting() {
+        let words = ["a", "b"].map(String::from);
+        let with = |at: usize| CompactArc::from_slice_inserting(&words, at, Some("x".into()));
+        assert_eq!(&*with(0), ["x", "a", "b"]);
+        assert_eq!(&*with(1), ["a", "x", "b"]);
+        assert_eq!(&*with(2), ["a", "b", "x"]);
+        assert_eq!(words, ["a", "b"]);
     }
 
     #[test]

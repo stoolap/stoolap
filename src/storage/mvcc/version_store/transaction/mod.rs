@@ -1791,16 +1791,18 @@ impl TransactionVersionStore {
     }
 
     /// Stamps only the final live writes, returning the first committed
-    /// images they replaced. Fresh rows cannot replace a committed image.
+    /// images they replaced, each with the time it ended right after the
+    /// one it began in `column`. Fresh rows cannot replace a committed image.
     pub(crate) fn stage_history(
         &mut self,
         column: usize,
+        width: usize,
         stamp: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<Row>, Error> {
         let invalid = || Error::internal("a versioned row has an invalid valid_from");
         let mark = |version: &mut RowVersion| {
             if !version.is_deleted() {
-                if version.data.len() != column + 1 {
+                if version.data.len() != width {
                     return Err(invalid());
                 }
                 version.data.set(column, Value::Timestamp(stamp))?;
@@ -1812,13 +1814,15 @@ impl TransactionVersionStore {
         let write_set = self.write_set.as_ref();
         let mut stage = |row_id, version: &mut RowVersion| {
             if let Some(old) = Self::replaced_image(write_set, row_id) {
-                if old.len() != column + 1
+                if old.len() != width
                     || !matches!(old.get(column), Some(Value::Timestamp(time)) if *time < stamp)
                 {
                     return Err(invalid());
                 }
-                archived.push(Row::from_arc(CompactArc::from_slice_with_tail(
+                // The columns added since the history began follow the end
+                archived.push(Row::from_arc(CompactArc::from_slice_inserting(
                     old.as_slice(),
+                    column + 1,
                     Some(Value::Timestamp(stamp)),
                 )));
             }
