@@ -24,7 +24,7 @@ use crate::core::{IndexType, Result, Row, RowVec, Schema, SumAccumulator, Value}
 use crate::parser::ast::{Expression, GroupByModifier, SelectStatement};
 use crate::planner::GlobalSource;
 use crate::storage::expression::Expression as StorageExpr;
-use crate::storage::mvcc::version_store::{AggregateInput, GroupBy};
+use crate::storage::mvcc::version_store::{AggregateCall, AggregateInput, AggregateOp, GroupBy};
 use crate::storage::traits::transaction::{StatementTable, TableUse};
 use crate::storage::traits::{Index, QueryResult, Table};
 
@@ -473,27 +473,10 @@ impl Executor {
         ),
         deadline: Deadline,
     ) -> Result<Option<CompactVec<Value>>> {
-        use crate::storage::mvcc::version_store::AggregateOp;
-        let mut ops = Vec::with_capacity(aggregations.len());
-        for (at, (agg, &column)) in aggregations.iter().zip(columns).enumerate() {
-            if agg.name == "COUNT" && agg.counts_rows() {
-                ops.push((AggregateOp::CountStar, AggregateInput::Column(0)));
-                continue;
-            }
-            let op = match agg.name.as_str() {
-                "COUNT" => AggregateOp::Count,
-                "SUM" => AggregateOp::Sum,
-                "AVG" => AggregateOp::Avg,
-                "MIN" => AggregateOp::Min,
-                "MAX" => AggregateOp::Max,
-                _ => return Ok(None),
-            };
-            let argument = held.and_then(|held| held[at].as_ref());
-            let Some(input) = call_input(agg, (column, argument), table.schema(), ctx) else {
-                return Ok(None);
-            };
-            ops.push((op, input));
-        }
+        let Some(ops) = Self::storage_calls(aggregations, (columns, held), table.schema(), ctx)
+        else {
+            return Ok(None);
+        };
         let Some(groups) = table.compute_grouped_aggregates(&[], &ops, pushed, deadline)? else {
             return Ok(None);
         };
@@ -508,6 +491,33 @@ impl Executor {
             .into_iter()
             .next()
             .map(|(_, row)| row.into_values().into_iter().collect()))
+    }
+
+    pub(super) fn storage_calls(
+        aggregations: &[SqlAggregateFunction],
+        (columns, held): CallReads<'_>,
+        schema: &Schema,
+        ctx: Option<&ExecutionContext>,
+    ) -> Option<Vec<AggregateCall>> {
+        let mut ops = Vec::with_capacity(aggregations.len());
+        for (at, (agg, &column)) in aggregations.iter().zip(columns).enumerate() {
+            if agg.name == "COUNT" && agg.counts_rows() {
+                ops.push((AggregateOp::CountStar, AggregateInput::Column(0)));
+                continue;
+            }
+            let op = match agg.name.as_str() {
+                "COUNT" => AggregateOp::Count,
+                "SUM" => AggregateOp::Sum,
+                "AVG" => AggregateOp::Avg,
+                "MIN" => AggregateOp::Min,
+                "MAX" => AggregateOp::Max,
+                _ => return None,
+            };
+            let argument = held.and_then(|held| held[at].as_ref());
+            let input = call_input(agg, (column, argument), schema, ctx)?;
+            ops.push((op, input));
+        }
+        Some(ops)
     }
 
     /// Each call's column in `columns`, the one table's, whatever qualifier
@@ -543,7 +553,7 @@ impl Executor {
     /// for a SELECT list of nothing but the calls, `held` the prepared calls
     /// that hold its projection
     #[allow(clippy::too_many_arguments)]
-    fn finish_global(
+    pub(super) fn finish_global(
         &self,
         path: AggregatePath,
         stmt: &SelectStatement,

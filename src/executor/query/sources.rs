@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::SmartString;
-use crate::core::{Error, Result, Row, RowVec, Value};
-use crate::executor::as_of::{time_of_value, SourceAsks};
+use crate::core::{Error, Result, Row, Value};
+use crate::executor::as_of::{time_of_value, AsOfAnswer, SourceAsks};
 use crate::executor::context::ExecutionContext;
 use crate::executor::query_cache::CachedPlanRef;
 use crate::executor::result::AliasedResult;
@@ -508,7 +508,7 @@ impl Executor {
         as_of: &AsOfClause,
         asks: SourceAsks<'_>,
         ctx: &ExecutionContext,
-    ) -> Result<(Vec<String>, RowVec)> {
+    ) -> Result<(Vec<String>, AsOfAnswer)> {
         // A statement entered without a cut, through a caller's own plan, takes its own
         let own;
         let cut = match ctx.historical_cut() {
@@ -565,7 +565,7 @@ impl Executor {
         if !rows.is_sorted_by_key(|(id, _)| *id) {
             rows.sort_unstable_by_key(|(id, _)| *id);
         }
-        Ok((columns, rows))
+        Ok((columns, AsOfAnswer::Rows(rows, false)))
     }
 
     /// The error for AS OF on `name`, a view or a CTE: AS OF reads a table

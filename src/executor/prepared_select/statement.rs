@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::*;
+use crate::executor::as_of::{AsOfAnswer, AsOfPath};
+use crate::functions::aggregate::GroupedAggregates;
 
 /// What a name in a FROM reads
 pub(super) enum Named<'c> {
@@ -415,8 +417,13 @@ impl Executor {
                     where_: source.where_.as_ref(),
                     reads: (source.needed.as_deref())
                         .map_or(ColumnsRead::Every, ColumnsRead::Marked),
+                    aggregate: false,
                 };
-                self.as_of_rows(&source.table, &source.as_of, asks, ctx)?
+                let (columns, answer) = self.as_of_rows(&source.table, &source.as_of, asks, ctx)?;
+                match answer {
+                    AsOfAnswer::Rows(rows, _) => (columns, rows),
+                    AsOfAnswer::Groups(_) => return Err(Error::internal("a block asked for rows")),
+                }
             }
             BlockSource::Values(values, programs) => {
                 let programs = programs.as_ref().map_err(Clone::clone)?;
@@ -816,9 +823,17 @@ impl Executor {
                             scope,
                             where_: stmt.where_clause.as_deref(),
                             reads: ColumnsRead::Of(stmt),
+                            aggregate: whole && ctx.query_depth == 0,
                         };
-                        let (columns, rows) = self.as_of_rows(name, as_of, asks, ctx)?;
-                        Some(StatementSource::Rows(columns, rows))
+                        let (columns, answer) = self.as_of_rows(name, as_of, asks, ctx)?;
+                        Some(match answer {
+                            AsOfAnswer::Rows(rows, answers_order) => {
+                                StatementSource::Rows(columns, rows, answers_order)
+                            }
+                            AsOfAnswer::Groups(groups) => {
+                                StatementSource::AsOfGroups(columns, groups)
+                            }
+                        })
                     }
                     (Named::Table, None) => None,
                 };
@@ -868,7 +883,7 @@ impl Executor {
             None => {
                 let mut row = RowVec::with_capacity(1);
                 row.push((0, Row::new()));
-                (Some(StatementSource::Rows(Vec::new(), row)), None)
+                (Some(StatementSource::Rows(Vec::new(), row, false)), None)
             }
             _ => return Err(Error::internal("a prepared statement without one table")),
         };
@@ -1203,7 +1218,7 @@ impl Executor {
         source: StatementSource<'_>,
     ) -> Result<(CompactArc<Vec<String>>, RowVec)> {
         match source {
-            StatementSource::Rows(columns, rows) if prepared.where_.conjuncts == 0 => {
+            StatementSource::Rows(columns, rows, _) if prepared.where_.conjuncts == 0 => {
                 Ok((CompactArc::new(columns), rows))
             }
             StatementSource::Stream(columns, mut result) if prepared.where_.conjuncts == 0 => {
@@ -1413,7 +1428,25 @@ impl Executor {
         let unfiltered = stmt.where_clause.is_none();
         let aggregate = |input| self.grouped_answer(windows, stmt, calls, ctx, input, columns);
         let source = match source {
-            StatementSource::Rows(_, rows) if unfiltered => {
+            StatementSource::AsOfGroups(.., groups) => {
+                AsOfPath::Grouped.taken();
+                let names = (
+                    prepared.calls.and_then(|calls| calls.alone.as_ref()),
+                    prepared.calls,
+                );
+                let result = self.finish_global(
+                    AggregatePath::StorageFiltered,
+                    stmt,
+                    aggregations,
+                    columns,
+                    ctx,
+                    calls.1,
+                    names,
+                    groups.into_rows()?,
+                )?;
+                return Ok((result, None));
+            }
+            StatementSource::Rows(_, rows, _) if unfiltered => {
                 return aggregate(FeedInput::<StreamedRows<'_>>::Rows(&rows))
             }
             StatementSource::Cte((_, rows)) if unfiltered => {
@@ -1427,10 +1460,12 @@ impl Executor {
         };
         let (hold, hint) = match &source {
             StatementSource::Stream(..) => (false, 0),
-            StatementSource::Rows(_, rows) => (true, rows.len()),
+            StatementSource::Rows(_, rows, _) => (true, rows.len()),
             StatementSource::Values(_, values) => (true, values.rows.len()),
             StatementSource::Cte((_, rows)) => (true, rows.len()),
-            StatementSource::Table(_) | StatementSource::Function(..) => (true, 0),
+            StatementSource::Table(_)
+            | StatementSource::Function(..)
+            | StatementSource::AsOfGroups(..) => (true, 0),
         };
         let run = (runner, prepared);
         let read = |take, keep: &mut dyn FnMut(i64, u64, Row) -> bool| {
@@ -1574,7 +1609,7 @@ impl Executor {
                 (take, runner.first_rows),
                 &mut keep,
             ),
-            StatementSource::Rows(_, rows) => runner.rows_passing(
+            StatementSource::Rows(_, rows, _) => runner.rows_passing(
                 prepared.where_,
                 rows.into_iter().map(Ok),
                 ctx,
@@ -1625,6 +1660,7 @@ impl Executor {
             StatementSource::Function(..) => Err(Error::internal(
                 "a table function read before its blocks answered its arguments",
             )),
+            StatementSource::AsOfGroups(..) => Err(Error::internal("a row read over AS OF groups")),
         };
         passing.map(SourceRead::Passing)
     }
@@ -1677,7 +1713,8 @@ impl Executor {
                 table_columns = table.schema().column_names_arc();
                 &table_columns
             }
-            StatementSource::Rows(columns, _)
+            StatementSource::Rows(columns, ..)
+            | StatementSource::AsOfGroups(columns, _)
             | StatementSource::Stream(columns, _)
             | StatementSource::Values(columns, _)
             | StatementSource::Function(columns, _) => columns,
@@ -1686,6 +1723,7 @@ impl Executor {
         let schema = || match &source {
             StatementSource::Table(table) => (std::borrow::Cow::Borrowed(table.schema()), true),
             StatementSource::Rows(..)
+            | StatementSource::AsOfGroups(..)
             | StatementSource::Stream(..)
             | StatementSource::Values(..)
             | StatementSource::Function(..)
@@ -1731,17 +1769,17 @@ impl Executor {
                 if !prepared.blocks.subqueries.is_empty() =>
             {
                 let rows = result_rows(&mut *result).collect::<Result<_>>()?;
-                StatementSource::Rows(columns, rows)
+                StatementSource::Rows(columns, rows, false)
             }
             source => source,
         };
         let statement_rows = match &source {
             StatementSource::Table(table) => table.row_count_hint(),
-            StatementSource::Rows(_, rows) => rows.len(),
+            StatementSource::Rows(_, rows, _) => rows.len(),
             StatementSource::Stream(_, result) => result.estimated_count().unwrap_or(0),
             StatementSource::Values(_, values) => values.rows.len(),
             StatementSource::Cte((_, rows)) => rows.len(),
-            StatementSource::Function(..) => 0,
+            StatementSource::Function(..) | StatementSource::AsOfGroups(..) => 0,
         };
         let mut runner = PreparedRunner::new(
             self,
@@ -2144,9 +2182,33 @@ impl Executor {
                 true,
             ))
         };
+        let mut as_of_ordered = false;
         let read = match (ordered.or(nearest), source) {
             _ if keeps_none => Passing::Pruned,
             (Some(rows), _) => Passing::Answers(rows),
+            (None, StatementSource::Rows(_, rows, answers_order))
+                if target.is_none()
+                    && stmt.where_clause.is_none()
+                    && (stmt.order_by.is_empty()
+                        || answers_order && limit.is_none() && offset == 0)
+                    && !stmt.distinct
+                    && stmt.distinct_on.is_empty()
+                    && stmt.set_operations.is_empty()
+                    && !prepared.asks_blocks()
+                    && matches!(stmt.table_expr.as_deref(), Some(Expression::TableSource(ts)) if ts.as_of.is_some()) =>
+            {
+                if !rows.is_empty() {
+                    ctx.charge(DeadlineSite::Scan, rows.len())?;
+                }
+                ctx.check_deadline()?;
+                if answers_order {
+                    as_of_ordered = true;
+                    AsOfPath::OrderedRows.taken();
+                } else {
+                    AsOfPath::OwnedRows.taken();
+                }
+                Passing::Answers(rows)
+            }
             (None, source) => {
                 let run = (&runner, prepared.rows_read());
                 match self.source_read(run, stmt, source, ctx, (target, take), &mut keep)? {
@@ -2193,7 +2255,7 @@ impl Executor {
             let keep = limit.unwrap_or(usize::MAX);
             rows = rows.into_iter().skip(offset).take(keep).collect();
         }
-        limit_applied |= read_in_order;
+        limit_applied |= read_in_order || as_of_ordered;
         if let (Some(source_order), Some(limit)) = (source_order, limit) {
             super::result::OrderLimitPath::PreparedTopRows.taken();
             let input = scanned.take().unwrap_or(SortInput::Rows(&rows));
@@ -2339,8 +2401,9 @@ pub(super) struct OpenedSource<'s> {
 pub(super) enum StatementSource<'s> {
     Table(Box<dyn Table>),
     /// Columns and rows read once: a stream's whose statement's subqueries
-    /// ask how many rows it reads
-    Rows(Vec<String>, RowVec),
+    /// ask how many rows it reads. The flag says they answer the ORDER BY.
+    Rows(Vec<String>, RowVec, bool),
+    AsOfGroups(Vec<String>, Box<GroupedAggregates>),
     /// A view's, a derived table's or a table function's columns and rows,
     /// read as the WHERE reads them
     Stream(Vec<String>, Box<dyn QueryResult>),
@@ -2358,7 +2421,8 @@ impl StatementSource<'_> {
     pub(super) fn columns(&self) -> Option<&[String]> {
         match self {
             StatementSource::Table(_) => None,
-            StatementSource::Rows(columns, _)
+            StatementSource::Rows(columns, ..)
+            | StatementSource::AsOfGroups(columns, _)
             | StatementSource::Stream(columns, _)
             | StatementSource::Values(columns, _)
             | StatementSource::Function(columns, _) => Some(columns),

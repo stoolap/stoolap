@@ -265,7 +265,9 @@ fn a_versioned_read_waits_for_the_commit_its_time_includes() {
     for reader in readers {
         assert_eq!(reader.join().unwrap().unwrap(), ["1|1"]);
     }
-    assert_eq!(at(&db, sql, stamp(&db) - 1).unwrap(), ["1|0", "2|0"]);
+    let mut before = at(&db, sql, stamp(&db) - 1).unwrap();
+    before.sort_unstable();
+    assert_eq!(before, ["1|0", "2|0"]);
 }
 
 #[test]
@@ -343,13 +345,15 @@ fn a_transaction_reads_what_was_committed_and_never_its_own_writes() {
         run(&other, "INSERT INTO v VALUES (5, 50)");
         let all = "SELECT id, n FROM v AS OF TIMESTAMP $1";
         let check = |db: &Database| {
-            assert_eq!(at(db, all, first).unwrap(), ["1|10", "2|20", "3|30"]);
-            assert_eq!(at(db, all, second).unwrap(), ["1|11", "2|20", "3|30"]);
-            assert_eq!(
-                at(db, all, NOW).unwrap(),
-                ["1|11", "2|20", "3|30", "5|50"],
-                "{isolation}"
-            );
+            for (time, expected) in [
+                (first, &["1|10", "2|20", "3|30"][..]),
+                (second, &["1|11", "2|20", "3|30"]),
+                (NOW, &["1|11", "2|20", "3|30", "5|50"]),
+            ] {
+                let mut got = at(db, all, time).unwrap();
+                got.sort_unstable();
+                assert_eq!(got, expected, "{isolation} at {time}");
+            }
             let of_key = |id: i64, time: i64| {
                 let sql = format!("SELECT n FROM v AS OF TIMESTAMP $1 WHERE id = {id}");
                 at(db, &sql, time).unwrap()
@@ -959,7 +963,9 @@ fn a_read_from_a_filter_asked_under_the_fence_does_not_wait_beside_a_seal() {
         seal = Some(waiting);
     });
     assert!(seal.unwrap().join().unwrap().is_ok());
-    assert_eq!(at(&db, VERSIONED, NOW).unwrap(), ["1", "7"]);
+    let mut got = at(&db, VERSIONED, NOW).unwrap();
+    got.sort_unstable();
+    assert_eq!(got, ["1", "7"]);
 }
 
 /// An update's own AS OF waits before the update takes a lock: a seal moves

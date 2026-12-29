@@ -18,19 +18,24 @@
 
 use smallvec::SmallVec;
 
+use super::aggregation::Modifiers;
 use super::prepared_select::{each_as_of, each_as_of_in};
 use super::utils::needed_columns;
 use super::{ExecutionContext, Executor, STATEMENT_RUNS};
 use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::SmartString;
 use crate::core::{
-    history_table_name, Error, Operator, Result, Row, RowVec, Schema, Value, VALID_FROM, VALID_TO,
+    history_table_name, DataType, Error, Operator, Result, Row, RowVec, Schema, Value, VALID_FROM,
+    VALID_TO,
 };
+use crate::functions::aggregate::GroupedAggregates;
 use crate::functions::{global_registry, Volatility};
 use crate::parser::ast::{
-    AsOfClause, Expression, InfixOperator, SelectStatement, SimpleTableSource, Statement,
+    AsOfClause, Expression, GroupByModifier, InfixOperator, SelectStatement, SimpleTableSource,
+    Statement,
 };
 use crate::parser::expr_key::ExprKey;
+use crate::parser::order_keys::{bind_order_key, OrderKey};
 use crate::parser::reads::visit_column_refs;
 use crate::storage::expression::{
     AndExpr, ComparisonExpr, ConstBoolExpr, Expression as StorageExpr,
@@ -38,6 +43,7 @@ use crate::storage::expression::{
 use crate::storage::mvcc::commit_log::HistoricalCut;
 use crate::storage::mvcc::registry::StatementView;
 use crate::storage::mvcc::table::pk_conjunct_id;
+use crate::storage::mvcc::version_store::{AggregateCall, AggregateInput, AggregateOp};
 use crate::storage::traits::{ScanAccess, Table};
 
 /// One table a statement reads AS OF, in lower case, and how
@@ -154,6 +160,28 @@ pub(super) fn time_of_value(value: Value) -> Result<i64> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum AsOfPath {
+    KeyOrder,
+    Unordered,
+    OwnedRows,
+    OrderedRows,
+    Grouped,
+}
+
+impl AsOfPath {
+    pub(crate) fn taken(self) {
+        let name = match self {
+            Self::KeyOrder => "key_order",
+            Self::Unordered => "unordered",
+            Self::OwnedRows => "owned_rows",
+            Self::OrderedRows => "ordered_rows",
+            Self::Grouped => "grouped",
+        };
+        crate::common::path_trace::note("as_of", name);
+    }
+}
+
 /// What a statement asks of a table it reads AS OF. It asks its conditions
 /// of the rows itself: these only spare it rows and columns
 #[derive(Clone, Copy)]
@@ -162,6 +190,12 @@ pub(crate) struct SourceAsks<'a> {
     pub(crate) scope: &'a str,
     pub(crate) where_: Option<&'a Expression>,
     pub(crate) reads: ColumnsRead<'a>,
+    pub(crate) aggregate: bool,
+}
+
+pub(crate) enum AsOfAnswer {
+    Rows(RowVec, bool),
+    Groups(Box<GroupedAggregates>),
 }
 
 /// The columns a statement reads of a source's rows
@@ -188,6 +222,40 @@ impl ColumnsRead<'_> {
                 columns.iter().map(String::as_str),
             ),
         }
+    }
+
+    fn needs_key_order(self, ctx: &ExecutionContext) -> bool {
+        let Self::Of(stmt) = self else {
+            return true;
+        };
+        if ctx.query_depth != 0
+            || !stmt.order_by.is_empty()
+            || !stmt.set_operations.is_empty()
+            || stmt.distinct
+            || !stmt.distinct_on.is_empty()
+        {
+            return true;
+        }
+        let shape = super::query_classification::get_classification(stmt);
+        shape.has_aggregation
+            || shape.has_group_by
+            || shape.has_having
+            || shape.has_window_functions
+            || shape.has_cte
+            || shape.where_has_subqueries
+            || shape.output_has_subqueries
+    }
+
+    fn asks_primary_key_order(self, schema: &Schema) -> bool {
+        let Self::Of(stmt) = self else {
+            return false;
+        };
+        let [order] = stmt.order_by.as_slice() else {
+            return false;
+        };
+        order.ascending
+            && matches!(bind_order_key(&order.expression, stmt), OrderKey::Input(_, name)
+                if schema.get_column_index(name).is_some_and(|at| schema.primary_key_indices() == [at]))
     }
 }
 
@@ -294,6 +362,52 @@ fn rows_asked(
 }
 
 impl Executor {
+    fn versioned_aggregate_calls(
+        &self,
+        asks: SourceAsks<'_>,
+        schema: &Schema,
+    ) -> Option<Vec<AggregateCall>> {
+        let ColumnsRead::Of(stmt) = asks.reads else {
+            return None;
+        };
+        if stmt.where_clause.is_some()
+            || stmt.having.is_some()
+            || !stmt.group_by.columns.is_empty()
+            || !matches!(stmt.group_by.modifier, GroupByModifier::None)
+            || stmt.distinct
+            || !stmt.distinct_on.is_empty()
+            || !stmt.order_by.is_empty()
+            || !stmt.set_operations.is_empty()
+        {
+            return None;
+        }
+        let shape = super::query_classification::get_classification(stmt);
+        if !shape.has_aggregation || shape.has_window_functions || shape.output_has_subqueries {
+            return None;
+        }
+        let (calls, others) = self.parse_aggregation_shape(stmt).ok()?;
+        if calls.is_empty()
+            || !others.is_empty()
+            || !calls
+                .iter()
+                .all(|call| call.counts_rows() || call.answered_with(Modifiers::NONE))
+        {
+            return None;
+        }
+        let names = schema.column_names_arc();
+        let columns = Self::call_columns(&calls, &names);
+        let ops = Self::storage_calls(&calls, (&columns, None), schema, None)?;
+        ops.iter()
+            .all(|(op, input)| match input {
+                AggregateInput::Column(column) => {
+                    matches!(op, AggregateOp::Count | AggregateOp::CountStar)
+                        || schema.columns[*column].data_type == DataType::Integer
+                }
+                AggregateInput::Program(_) => false,
+            })
+            .then_some(ops)
+    }
+
     /// The cut the AS OF reads `reads` of a statement resolve against, taken
     /// now. When one reads a system-versioned table at a time, every time is
     /// resolved here, once, with `ctx`; a time that such a read shares with
@@ -388,7 +502,7 @@ impl Executor {
         time: i64,
         asks: SourceAsks<'_>,
         ctx: &ExecutionContext,
-    ) -> Result<(Vec<String>, RowVec)> {
+    ) -> Result<(Vec<String>, AsOfAnswer)> {
         for _ in 0..STATEMENT_RUNS {
             // A fresh view, never the open transaction's own handle: a row
             // the transaction changed is under no stamp yet, and its old
@@ -414,7 +528,7 @@ impl Executor {
         time: i64,
         asks: SourceAsks<'_>,
         ctx: &ExecutionContext,
-    ) -> Result<(Vec<String>, RowVec)> {
+    ) -> Result<(Vec<String>, AsOfAnswer)> {
         let deadline = ctx.deadline_of_call();
         let changed = || Error::SchemaChanged {
             table: name.to_string(),
@@ -454,6 +568,14 @@ impl Executor {
         }
         let began = || ComparisonExpr::lte(VALID_FROM, Value::Timestamp(moment));
         let current = asked_of(schema, [began()], &conditions, ctx);
+        let mut aggregate = None;
+        if asks.aggregate
+            && let Some(calls) = self.versioned_aggregate_calls(asks, schema)
+            && let Some(groups) =
+                table.compute_grouped_aggregates(&[], &calls, Some(&current), deadline)?
+        {
+            aggregate = Some((calls, groups));
+        }
         let mut rows = match pk_conjunct_id(&current, schema) {
             // The current row by its key alone: one valid at `time` is the
             // answer whatever the conditions say of it, and an image of it
@@ -466,10 +588,11 @@ impl Executor {
                 });
                 if !rows.is_empty() {
                     holds(&*table, name)?;
-                    return Ok((columns, rows));
+                    return Ok((columns, AsOfAnswer::Rows(rows, false)));
                 }
                 rows
             }
+            None if aggregate.is_some() => RowVec::new(),
             None => rows_asked(&*table, &current, needed.as_deref(), deadline)?,
         };
 
@@ -488,6 +611,24 @@ impl Executor {
         let (Some(places), Some(to_at)) = (places, place(VALID_TO)) else {
             return Err(changed());
         };
+        let ended = ComparisonExpr::new(VALID_TO, Operator::Gt, Value::Timestamp(moment));
+        let past = asked_of(kept, [began(), ended], &conditions, ctx);
+        if let Some((mut calls, mut groups)) = aggregate {
+            for (_, input) in &mut calls {
+                if let AggregateInput::Column(column) = input {
+                    *column = places[*column];
+                }
+            }
+            if let Some(older) =
+                history.compute_grouped_aggregates(&[], &calls, Some(&past), deadline)?
+            {
+                holds(&*table, name)?;
+                holds(&*history, &history_name)?;
+                groups.merge(older);
+                return Ok((columns, AsOfAnswer::Groups(Box::new(groups))));
+            }
+            rows = rows_asked(&*table, &current, needed.as_deref(), deadline)?;
+        }
         let needed = needed.map(|needed| {
             let mut mask = vec![false; kept.columns.len()];
             for (&place, needed) in places.iter().zip(needed) {
@@ -496,8 +637,6 @@ impl Executor {
             mask[to_at] = true;
             mask
         });
-        let ended = ComparisonExpr::new(VALID_TO, Operator::Gt, Value::Timestamp(moment));
-        let past = asked_of(kept, [began(), ended], &conditions, ctx);
         let images = rows_asked(&*history, &past, needed.as_deref(), deadline)?;
         let leading = (places.iter().enumerate()).all(|(at, &place)| at == place);
         rows.reserve(images.len());
@@ -520,12 +659,19 @@ impl Executor {
         }
         holds(&*table, name)?;
         holds(&*history, &history_name)?;
-        // The rows come in row id order, which an ORDER BY's ties keep: the
-        // table's are mostly in it already, a long run a stable sort keeps
-        if !rows.is_sorted_by_key(|(id, _)| *id) {
-            rows.sort_by_key(|(id, _)| *id);
+        // ORDER BY ties and order-sensitive consumers keep row id order.
+        if rows.len() > 1 {
+            if asks.reads.needs_key_order(ctx) {
+                AsOfPath::KeyOrder.taken();
+                if !rows.is_sorted_by_key(|(id, _)| *id) {
+                    rows.sort_by_key(|(id, _)| *id);
+                }
+            } else {
+                AsOfPath::Unordered.taken();
+            }
         }
-        Ok((columns, rows))
+        let answers_order = asks.reads.asks_primary_key_order(schema);
+        Ok((columns, AsOfAnswer::Rows(rows, answers_order)))
     }
 }
 
@@ -560,10 +706,15 @@ mod tests {
                 scope: "t",
                 where_: None,
                 reads,
+                aggregate: false,
             };
             let time = at.timestamp_nanos_opt().unwrap();
             let ctx = ExecutionContext::new();
-            let (columns, rows) = executor.versioned_rows("t", time, asks, &ctx).unwrap();
+            let (columns, AsOfAnswer::Rows(rows, _)) =
+                executor.versioned_rows("t", time, asks, &ctx).unwrap()
+            else {
+                panic!("expected rows");
+            };
             assert_eq!(columns, ["id", "a", "b", "valid_from"]);
             let cells = |row: &Row| row.iter().map(Value::to_string).collect::<Vec<_>>();
             rows.iter()

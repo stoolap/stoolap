@@ -20,8 +20,13 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use stoolap::core::Value;
+use stoolap::executor::DeadlineSite;
 use stoolap::test_failpoints::{self as fp, FailpointGuard};
-use stoolap::Database;
+use stoolap::{Database, Error};
+
+use crate::oracle;
+
+const RECORDED: oracle::Answers = crate::answers!("versioning_as_of");
 
 fn open(dir: &Path) -> Database {
     let dsn = format!(
@@ -48,6 +53,26 @@ fn answer(db: &Database, sql: &str, time: i64) -> Result<Vec<String>, String> {
 
 fn rows(db: &Database, sql: &str, time: i64) -> Vec<String> {
     answer(db, sql, time).unwrap_or_else(|e| panic!("{sql} at {time}: {e}"))
+}
+
+fn check_recorded(db: &Database, sql: &str, time: i64, unordered: bool) {
+    let result = db.query(sql, (time,)).unwrap();
+    let columns = result.columns().join("|");
+    let mut values: Vec<_> = result
+        .map(|row| {
+            row.unwrap()
+                .as_row()
+                .iter()
+                .map(|value| format!("{}:{value}", value.data_type()))
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect();
+    if unordered {
+        values.sort_unstable();
+    }
+    values.insert(0, columns);
+    assert_eq!(oracle::check(&RECORDED, sql, &values), None);
 }
 
 /// The one time `sql` selects, in nanoseconds
@@ -104,11 +129,11 @@ fn check_time(db: &Database, time: i64, held: &[&str], when: &str) {
     };
     let all = "SELECT id, n, s FROM t AS OF TIMESTAMP $1 ORDER BY id";
     assert_eq!(rows(db, all, time), held, "{when}");
-    assert_eq!(
-        rows(db, "SELECT * FROM t AS OF TIMESTAMP $1", time),
-        held,
-        "{when}: in the order of their keys"
-    );
+    let mut unordered = rows(db, "SELECT * FROM t AS OF TIMESTAMP $1", time);
+    unordered.sort_unstable();
+    let mut expected = held.to_vec();
+    expected.sort_unstable();
+    assert_eq!(unordered, expected, "{when}: without ORDER BY");
     for id in 1..=4 {
         let of_key = with(&format!("|{id}|"));
         let of_key: Vec<_> = (of_key.into_iter())
@@ -152,6 +177,185 @@ fn check_commits(db: &Database, stamps: &[i64], when: &str) {
 
 const CREATE: &str =
     "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, s TEXT) WITH SYSTEM VERSIONING";
+
+#[test]
+fn as_of_skips_order_only_for_an_unordered_row_consumer() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(
+        &db,
+        "INSERT INTO t VALUES (1, 0, 'a'), (2, 0, 'b'), (3, 0, 'c')",
+    );
+    let time = last_commit(&db);
+    run(&db, "UPDATE t SET n = 1 WHERE id = 2");
+    for seal in [false, true] {
+        if seal {
+            run(&db, "PRAGMA CHECKPOINT");
+        }
+        for (sql, unordered) in [
+            ("SELECT id FROM t AS OF TIMESTAMP $1", true),
+            ("SELECT id FROM t AS OF TIMESTAMP $1 ORDER BY n DESC", false),
+            ("SELECT id FROM t AS OF TIMESTAMP $1 ORDER BY id", false),
+        ] {
+            check_recorded(&db, sql, time, unordered);
+        }
+        for (sql, path, expected) in [
+            (
+                "SELECT id FROM t AS OF TIMESTAMP $1",
+                "unordered",
+                &["1", "2", "3"][..],
+            ),
+            (
+                "SELECT id FROM t AS OF TIMESTAMP $1 ORDER BY n DESC",
+                "key_order",
+                &["1", "2", "3"],
+            ),
+            (
+                "SELECT id FROM t AS OF TIMESTAMP $1 ORDER BY id",
+                "ordered_rows",
+                &["1", "2", "3"],
+            ),
+            (
+                "SELECT -id AS id FROM t AS OF TIMESTAMP $1 ORDER BY id",
+                "key_order",
+                &["-3", "-2", "-1"],
+            ),
+            (
+                "SELECT id FROM t AS OF TIMESTAMP $1 ORDER BY id DESC",
+                "key_order",
+                &["3", "2", "1"],
+            ),
+            (
+                "SELECT id FROM t AS OF TIMESTAMP $1 ORDER BY n DESC LIMIT 1 OFFSET 1",
+                "key_order",
+                &["2"],
+            ),
+            (
+                "SELECT id, ROW_NUMBER() OVER (ORDER BY n) FROM t AS OF TIMESTAMP $1 ORDER BY id",
+                "key_order",
+                &["1|1", "2|2", "3|3"],
+            ),
+            (
+                "SELECT d.id FROM (SELECT id FROM t AS OF TIMESTAMP $1 LIMIT 1) d",
+                "key_order",
+                &["1"],
+            ),
+        ] {
+            let mut got = rows(&db, sql, time);
+            if path == "unordered" {
+                got.sort_unstable();
+            }
+            assert_eq!(got, expected, "{sql}");
+            let plan = rows(&db, &format!("EXPLAIN ANALYZE {sql}"), time);
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains(&format!("as_of.{path}"))),
+                "{sql}: {plan:?}"
+            );
+            assert_eq!(
+                plan.iter().any(|line| line.contains("as_of.ordered_rows")),
+                path == "ordered_rows",
+                "{sql}: {plan:?}"
+            );
+            if path == "unordered" {
+                assert!(
+                    plan.iter().any(|line| line.contains("as_of.owned_rows")),
+                    "{sql}: {plan:?}"
+                );
+            }
+            if matches!(path, "unordered" | "ordered_rows") {
+                fp::pass_deadline_at_here(DeadlineSite::Scan);
+                let error = db.query_with_timeout(sql, (time,), 3_600_000).err();
+                fp::keep_deadlines();
+                assert!(
+                    matches!(error, Some(Error::QueryCancelled)),
+                    "{sql}: {error:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn as_of_merges_typed_aggregates_over_the_same_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(
+        &db,
+        "INSERT INTO t VALUES (1, 4, 'a'), (2, 8, 'b'), (3, NULL, 'c')",
+    );
+    let past = last_commit(&db);
+    run(&db, "UPDATE t SET n = 11 WHERE id = 2");
+    run(&db, "PRAGMA CHECKPOINT");
+    run(&db, "UPDATE t SET n = 24 WHERE id = 1");
+    let live = last_commit(&db);
+
+    let stats = "SELECT COUNT(*), SUM(n), AVG(n), MIN(n), MAX(n) FROM t AS OF TIMESTAMP $1";
+    check_recorded(&db, stats, past, false);
+    for (sql, time, expected, grouped) in [
+        (stats, past - 1, &["0|NULL|NULL|NULL|NULL"][..], true),
+        (stats, past, &["3|12|6|4|8"], true),
+        (stats, live, &["3|35|17.5|11|24"], true),
+        (
+            "SELECT SUM(n) + 1 AS total FROM t AS OF TIMESTAMP $1",
+            past,
+            &["13"],
+            true,
+        ),
+        (
+            "SELECT COUNT(*), SUM(n) FROM t AS OF TIMESTAMP $1 WHERE id = 3",
+            past,
+            &["1|NULL"],
+            false,
+        ),
+        (
+            "SELECT s, SUM(n) FROM t AS OF TIMESTAMP $1 GROUP BY s ORDER BY s",
+            past,
+            &["a|4", "b|8", "c|NULL"],
+            false,
+        ),
+        (
+            "SELECT STRING_AGG(s, ',') FROM t AS OF TIMESTAMP $1",
+            past,
+            &["a,b,c"],
+            false,
+        ),
+        (
+            "SELECT COUNT(DISTINCT n), SUM(n) FILTER (WHERE id > 1), SUM(n + 1) FROM t AS OF TIMESTAMP $1",
+            past,
+            &["2|8|14"],
+            false,
+        ),
+    ] {
+        assert_eq!(rows(&db, sql, time), expected, "{sql} at {time}");
+        let plan = rows(&db, &format!("EXPLAIN ANALYZE {sql}"), time);
+        assert_eq!(
+            plan.iter().any(|line| line.contains("as_of.grouped")),
+            grouped,
+            "{sql}: {plan:?}"
+        );
+    }
+
+    run(&db, "UPDATE t SET n = NULL");
+    let nulls = last_commit(&db);
+    run(&db, "UPDATE t SET s = s || '!'");
+    assert_eq!(rows(&db, stats, nulls), ["3|NULL|NULL|NULL|NULL"]);
+    run(&db, "UPDATE t SET n = 9223372036854775807 WHERE id = 1");
+    run(&db, "UPDATE t SET n = 1 WHERE id = 2");
+    let overflow = last_commit(&db);
+    run(&db, "UPDATE t SET n = NULL WHERE id = 1");
+    assert!(answer(&db, stats, overflow)
+        .unwrap_err()
+        .contains("Integer overflow in SUM: 9223372036854775808 is outside the INTEGER range"));
+    run(&db, "DELETE FROM t");
+    assert_eq!(rows(&db, stats, past), ["3|12|6|4|8"]);
+    assert!(rows(&db, &format!("EXPLAIN ANALYZE {stats}"), past)
+        .iter()
+        .any(|line| line.contains("as_of.grouped")));
+}
 
 #[test]
 fn each_time_answers_alike_however_its_rows_are_stored() {

@@ -14,6 +14,10 @@
 
 //! Durability: the WAL, snapshots, recovery and reopening a database
 
+#[cfg(feature = "test-failpoints")]
+#[path = "../oracle/mod.rs"]
+mod oracle;
+
 mod added_default_fixture_test;
 mod alter_check_checkpoint_test;
 mod auto_increment_column_test;
