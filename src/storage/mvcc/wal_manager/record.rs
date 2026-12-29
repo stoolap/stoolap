@@ -14,9 +14,13 @@
 
 //! The WAL record: its format, flags, operation types, encoding and decoding
 
+use std::cell::RefCell;
+
 use crate::common::time_compat::{SystemTime, UNIX_EPOCH};
 use crate::core::{Error, Result};
-use crate::storage::lz4::{decompress_size_prepended, PrefixedCompressor};
+use crate::storage::lz4::{append_compressed, decompress_size_prepended, trim_scratch, Compressor};
+use crate::storage::mvcc::persistence::serialize_row_version_into;
+use crate::storage::mvcc::version_store::RowVersion;
 
 /// Magic bytes for WAL entry marker ("WALE" in ASCII)
 /// Used to detect entry boundaries and partial writes
@@ -57,9 +61,8 @@ pub(super) const WAL_HEADER_SIZE: u16 = 32;
 const COMPRESSION_THRESHOLD: usize = 64;
 
 thread_local! {
-    /// The LZ4 compressor and output buffer one thread reuses for WAL payloads
-    static WAL_COMPRESSION: std::cell::RefCell<PrefixedCompressor> =
-        std::cell::RefCell::new(PrefixedCompressor::new());
+    /// What one thread reuses to encode its records
+    static ENCODER: RefCell<RecordEncoder> = RefCell::new(RecordEncoder::new());
 }
 
 /// WAL entry flags (stored in 1 byte)
@@ -175,6 +178,202 @@ impl WALOperationType {
     }
 }
 
+/// Nanoseconds since the epoch, a record's timestamp
+fn now_nanos() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+/// What a record holds beside its data, its table named by the caller
+pub(super) struct RecordHead<'a> {
+    lsn: u64,
+    previous_lsn: u64,
+    flags: WalFlags,
+    pub(super) txn_id: i64,
+    table_name: &'a str,
+    row_id: i64,
+    pub(super) operation: WALOperationType,
+    timestamp: i64,
+}
+
+/// A record's data: its bytes, or the row they are serialized from
+#[derive(Clone, Copy)]
+pub(super) enum RecordData<'a> {
+    Bytes(&'a [u8]),
+    Row(&'a RowVersion),
+}
+
+impl<'a> RecordHead<'a> {
+    /// The head of a row's record, made now
+    pub(super) fn row(
+        txn_id: i64,
+        table_name: &'a str,
+        row_id: i64,
+        operation: WALOperationType,
+    ) -> Self {
+        Self {
+            lsn: 0,
+            previous_lsn: 0,
+            flags: WalFlags::NO_LEAP_SECOND,
+            txn_id,
+            table_name,
+            row_id,
+            operation,
+            timestamp: now_nanos(),
+        }
+    }
+
+    /// Encodes the record in the thread's buffers and hands its bytes to
+    /// `take`, called once. The buffers are borrowed until it returns:
+    /// `take` encodes no record, nor runs what may
+    pub(super) fn encode<T>(
+        &self,
+        data: RecordData<'_>,
+        mut take: impl FnMut(&mut [u8]) -> T,
+    ) -> T {
+        match ENCODER.try_with(|encoder| encoder.borrow_mut().encode(self, data, &mut take)) {
+            Ok(taken) => taken,
+            // The thread is ending and its buffers are gone: a transaction
+            // it kept writes its abort marker now
+            Err(_) => RecordEncoder::new().encode(self, data, &mut take),
+        }
+    }
+
+    /// Writes the record up to its data; returns where the data starts.
+    /// `finish` fills in what depends on the data
+    fn start(&self, buf: &mut Vec<u8>) -> usize {
+        // ========== HEADER (32 bytes) ==========
+        // Magic marker (4 bytes)
+        buf.extend_from_slice(&WAL_ENTRY_MAGIC.to_le_bytes());
+
+        // Version (1 byte)
+        buf.push(WAL_FORMAT_VERSION);
+
+        // Flags (1 byte), see `finish`
+        buf.push(0);
+
+        // Header Size (2 bytes)
+        buf.extend_from_slice(&WAL_HEADER_SIZE.to_le_bytes());
+
+        // LSN (8 bytes)
+        buf.extend_from_slice(&self.lsn.to_le_bytes());
+
+        // Previous LSN (8 bytes)
+        buf.extend_from_slice(&self.previous_lsn.to_le_bytes());
+
+        // Entry Size (4 bytes), see `finish`, and Reserved (4 bytes)
+        buf.extend_from_slice(&[0u8; 8]);
+
+        // ========== DATA PORTION ==========
+        // TxnID (8 bytes)
+        buf.extend_from_slice(&self.txn_id.to_le_bytes());
+
+        // Table name length (2 bytes) + table name
+        buf.extend_from_slice(&(self.table_name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(self.table_name.as_bytes());
+
+        // RowID (8 bytes)
+        buf.extend_from_slice(&self.row_id.to_le_bytes());
+
+        // Operation (1 byte)
+        buf.push(self.operation as u8);
+
+        // Timestamp (8 bytes)
+        buf.extend_from_slice(&self.timestamp.to_le_bytes());
+
+        // Data length (4 bytes), see `finish`
+        buf.extend_from_slice(&[0u8; 4]);
+        buf.len()
+    }
+
+    /// Completes the record whose data, compressed or not, lies in `buf`
+    /// from `data_start` on: its flags, its sizes and its CRC
+    fn finish(&self, buf: &mut Vec<u8>, data_start: usize, compressed: bool) {
+        // COMPRESSED exactly when the data is compressed, so a decoded entry
+        // written back raw does not keep the flag it was read with
+        let mut flags = self.flags;
+        if compressed {
+            flags.set(WalFlags::COMPRESSED);
+        } else {
+            flags.clear(WalFlags::COMPRESSED);
+        }
+        buf[5] = flags.as_byte();
+
+        // Size of the data portion only
+        let entry_size = (buf.len() - WAL_HEADER_SIZE as usize) as u32;
+        buf[24..28].copy_from_slice(&entry_size.to_le_bytes());
+
+        // When compressed, the data starts with its decoded size
+        let data_len = (buf.len() - data_start) as u32;
+        buf[data_start - 4..data_start].copy_from_slice(&data_len.to_le_bytes());
+
+        // ========== CRC32 (4 bytes) ==========
+        // Calculate CRC over data portion only (starting after 32-byte header)
+        // This allows decode() to verify integrity without needing the header bytes
+        let crc = crc32fast::hash(&buf[WAL_HEADER_SIZE as usize..]);
+        buf.extend_from_slice(&crc.to_le_bytes());
+    }
+}
+
+/// The LZ4 compressor and the buffers a thread's records are encoded in,
+/// kept from record to record; see `trim_scratch`
+struct RecordEncoder {
+    /// Made for the first data it compresses: a thread of short records and
+    /// markers needs no table
+    compressor: Option<Compressor>,
+    /// A row's serialized bytes
+    payload: Vec<u8>,
+    /// The whole record
+    frame: Vec<u8>,
+}
+
+impl RecordEncoder {
+    fn new() -> Self {
+        Self {
+            compressor: None,
+            payload: Vec::new(),
+            frame: Vec::new(),
+        }
+    }
+
+    fn encode<T>(
+        &mut self,
+        head: &RecordHead<'_>,
+        data: RecordData<'_>,
+        take: &mut impl FnMut(&mut [u8]) -> T,
+    ) -> T {
+        let Self {
+            compressor,
+            payload,
+            frame,
+        } = self;
+        let data = match data {
+            RecordData::Bytes(bytes) => bytes,
+            RecordData::Row(version) => {
+                payload.clear();
+                serialize_row_version_into(payload, version);
+                payload.as_slice()
+            }
+        };
+        frame.clear();
+        let data_start = head.start(frame);
+        let compressed = data.len() >= COMPRESSION_THRESHOLD
+            && append_compressed(compressor.get_or_insert_with(Compressor::new), data, frame)
+            && frame.len() - data_start < data.len();
+        if !compressed {
+            frame.truncate(data_start);
+            frame.extend_from_slice(data);
+        }
+        head.finish(frame, data_start, compressed);
+        let taken = take(frame);
+        trim_scratch(payload);
+        trim_scratch(frame);
+        taken
+    }
+}
+
 /// WAL entry representing a single operation
 #[derive(Debug, Clone)]
 pub struct WALEntry {
@@ -207,11 +406,6 @@ impl WALEntry {
         operation: WALOperationType,
         data: Vec<u8>,
     ) -> Self {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-
         Self {
             lsn: 0,          // Will be assigned by WALManager
             previous_lsn: 0, // Will be assigned by WALManager
@@ -223,7 +417,7 @@ impl WALEntry {
             row_id,
             operation,
             data,
-            timestamp,
+            timestamp: now_nanos(),
         }
     }
 
@@ -315,89 +509,31 @@ impl WALEntry {
     /// │ CRC32 (4 bytes): checksum of header + data                      │
     /// └─────────────────────────────────────────────────────────────────┘
     pub fn encode(&self) -> Vec<u8> {
-        if self.data.len() < COMPRESSION_THRESHOLD {
-            return self.encode_payload(&self.data, false);
+        self.head()
+            .encode(RecordData::Bytes(&self.data), |encoded| encoded.to_vec())
+    }
+
+    /// The entry's fields beside its data
+    pub(super) fn head(&self) -> RecordHead<'_> {
+        RecordHead {
+            lsn: self.lsn,
+            previous_lsn: self.previous_lsn,
+            flags: self.flags,
+            txn_id: self.txn_id,
+            table_name: &self.table_name,
+            row_id: self.row_id,
+            operation: self.operation,
+            timestamp: self.timestamp,
         }
-        WAL_COMPRESSION.with(|scratch| {
-            let mut scratch = scratch.borrow_mut();
-            let encoded = match scratch.compress(&self.data) {
-                Some(packed) if packed.len() < self.data.len() => self.encode_payload(packed, true),
-                _ => self.encode_payload(&self.data, false),
-            };
-            scratch.trim();
-            encoded
-        })
     }
 
     /// The entry's bytes with `payload` as its data, compressed or not
-    pub(super) fn encode_payload(&self, payload: &[u8], use_compression: bool) -> Vec<u8> {
-        // Calculate data portion size: txnID(8) + tableNameLen(2) + tableName + rowID(8) + op(1) + ts(8) + dataLen(4) + data
-        let data_size = 8 + 2 + self.table_name.len() + 8 + 1 + 8 + 4 + payload.len();
-
-        // Total buffer: header(32) + data + CRC(4)
-        let mut buf = Vec::with_capacity(WAL_HEADER_SIZE as usize + data_size + 4);
-
-        // ========== HEADER (32 bytes) ==========
-        // Magic marker (4 bytes)
-        buf.extend_from_slice(&WAL_ENTRY_MAGIC.to_le_bytes());
-
-        // Version (1 byte)
-        buf.push(WAL_FORMAT_VERSION);
-
-        // Flags (1 byte) - COMPRESSED exactly when `payload` is compressed, so
-        // a decoded entry written back raw does not keep the flag it was read
-        // with
-        let mut flags = self.flags;
-        if use_compression {
-            flags.set(WalFlags::COMPRESSED);
-        } else {
-            flags.clear(WalFlags::COMPRESSED);
-        }
-        buf.push(flags.as_byte());
-
-        // Header Size (2 bytes)
-        buf.extend_from_slice(&WAL_HEADER_SIZE.to_le_bytes());
-
-        // LSN (8 bytes)
-        buf.extend_from_slice(&self.lsn.to_le_bytes());
-
-        // Previous LSN (8 bytes)
-        buf.extend_from_slice(&self.previous_lsn.to_le_bytes());
-
-        // Entry Size (4 bytes) - size of data portion only
-        buf.extend_from_slice(&(data_size as u32).to_le_bytes());
-
-        // Reserved (4 bytes)
-        buf.extend_from_slice(&[0u8; 4]);
-
-        // ========== DATA PORTION ==========
-        // TxnID (8 bytes)
-        buf.extend_from_slice(&self.txn_id.to_le_bytes());
-
-        // Table name length (2 bytes) + table name
-        buf.extend_from_slice(&(self.table_name.len() as u16).to_le_bytes());
-        buf.extend_from_slice(self.table_name.as_bytes());
-
-        // RowID (8 bytes)
-        buf.extend_from_slice(&self.row_id.to_le_bytes());
-
-        // Operation (1 byte)
-        buf.push(self.operation as u8);
-
-        // Timestamp (8 bytes)
-        buf.extend_from_slice(&self.timestamp.to_le_bytes());
-
-        // Data length (4 bytes) + data (possibly compressed)
-        // When compressed, the data starts with its decoded size
-        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    #[cfg(test)]
+    pub(super) fn encode_payload(&self, payload: &[u8], compressed: bool) -> Vec<u8> {
+        let (head, mut buf) = (self.head(), Vec::new());
+        let data_start = head.start(&mut buf);
         buf.extend_from_slice(payload);
-
-        // ========== CRC32 (4 bytes) ==========
-        // Calculate CRC over data portion only (starting after 32-byte header)
-        // This allows decode() to verify integrity without needing the header bytes
-        let crc = crc32fast::hash(&buf[WAL_HEADER_SIZE as usize..]);
-        buf.extend_from_slice(&crc.to_le_bytes());
-
+        head.finish(&mut buf, data_start, compressed);
         buf
     }
 

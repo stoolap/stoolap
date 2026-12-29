@@ -591,12 +591,8 @@ impl PersistenceManager {
 
         let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
 
-        // Serialize row data
-        let data = serialize_row_version(version)?;
-
-        let entry = WALEntry::new(txn_id, table_name.to_string(), row_id, op, data);
-
-        wal.append_entry(entry).map(Some)
+        wal.append_row(txn_id, table_name, row_id, op, version)
+            .map(Some)
     }
 
     /// Record a transaction commit
@@ -713,7 +709,12 @@ const ROW_VERSION_MAGIC_V2: [u8; 8] = [0x52, 0x56, 0x32, 0x00, 0x00, 0x00, 0x00,
 /// Format v1 (legacy): txn_id(8) + deleted_at(8) + row_id(8) + create_time(8) + values
 pub fn serialize_row_version(version: &RowVersion) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
+    serialize_row_version_into(&mut buf, version);
+    Ok(buf)
+}
 
+/// Appends what `serialize_row_version` returns to `buf`
+pub(super) fn serialize_row_version_into(buf: &mut Vec<u8>, version: &RowVersion) {
     // Magic bytes for v2 format
     buf.extend_from_slice(&ROW_VERSION_MAGIC_V2);
 
@@ -735,12 +736,10 @@ pub fn serialize_row_version(version: &RowVersion) -> Result<Vec<u8>> {
         let len_pos = buf.len();
         buf.extend_from_slice(&0u32.to_le_bytes()); // placeholder for length
         let start = buf.len();
-        serialize_value_into(&mut buf, value);
+        serialize_value_into(buf, value);
         let written = (buf.len() - start) as u32;
         buf[len_pos..len_pos + 4].copy_from_slice(&written.to_le_bytes());
     }
-
-    Ok(buf)
 }
 
 /// Deserialize a RowVersion from binary format
