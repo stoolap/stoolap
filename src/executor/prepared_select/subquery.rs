@@ -431,6 +431,8 @@ pub(super) struct AsOfSource {
     pub(super) as_of: AsOfClause,
     /// The name that qualifies its columns
     pub(super) scope: SmartString,
+    /// The table's hidden column, which a star does not show
+    pub(super) hidden: Option<usize>,
     /// Conditions every row it gives is asked later
     pub(super) where_: Option<Expression>,
     /// The columns read of its rows; None for all

@@ -1417,6 +1417,7 @@ impl Builder<'_> {
                                     table: ts.name.value_lower.clone(),
                                     as_of: as_of.clone(),
                                     scope: name,
+                                    hidden: schema.versioning_index(),
                                     where_: where_clause.cloned(),
                                     needed: None,
                                 })),
@@ -1505,10 +1506,13 @@ impl Builder<'_> {
         let picks = grouped_block(sq) || !matches!(form, Form::Scalar);
         // A source's columns have no type, as a statement's own source's
         let over_source = |name: Option<SmartString>, source: BlockSource, columns: Vec<String>| {
-            let schema = CompactArc::new(untyped_schema(
-                name.as_deref().unwrap_or_default(),
-                &columns,
-            ));
+            let mut schema = untyped_schema(name.as_deref().unwrap_or_default(), &columns);
+            if let BlockSource::AsOf(as_of) = &source
+                && let Some(at) = as_of.hidden
+            {
+                schema.columns[at].hidden = true;
+            }
+            let schema = CompactArc::new(schema);
             let scope = ScopeTable::of(name, &schema);
             (None, Some(source), schema, scope)
         };

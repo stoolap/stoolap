@@ -434,6 +434,52 @@ fn a_view_of_the_table_is_read_as_it_is_now() {
     assert_eq!(at(&db, beside, first).unwrap(), ["0|1"]);
 }
 
+/// A star of a subquery over the table read AS OF stands for the columns it
+/// stands for of the table now: not for `valid_from`, which its name reads
+#[test]
+fn a_star_in_a_subquery_leaves_the_hidden_column_out() {
+    let _guard = FailpointGuard::new();
+    let db = Database::open("memory://versioning_as_of_star").unwrap();
+    tables(&db);
+    run(
+        &db,
+        "CREATE TABLE k (id INTEGER PRIMARY KEY) WITH SYSTEM VERSIONING",
+    );
+    run(&db, "INSERT INTO k VALUES (7)");
+    let time = nanos(&db, "SELECT valid_from FROM k");
+    run(&db, "UPDATE v SET n = 1");
+    run(&db, "DELETE FROM k");
+    for (sql, answer) in [
+        ("SELECT (SELECT * FROM k AS OF TIMESTAMP $1)", "7"),
+        ("SELECT (SELECT k.* FROM k AS OF TIMESTAMP $1)", "7"),
+        ("SELECT (SELECT a.* FROM k AS OF TIMESTAMP $1 a)", "7"),
+        ("SELECT 7 IN (SELECT * FROM k AS OF TIMESTAMP $1)", "true"),
+        ("SELECT 8 IN (SELECT * FROM k AS OF TIMESTAMP $1)", "false"),
+        (
+            "SELECT (1, 0) IN (SELECT * FROM v AS OF TIMESTAMP $1)",
+            "true",
+        ),
+        (
+            "SELECT (SELECT valid_from FROM k AS OF TIMESTAMP $1) IS NULL",
+            "false",
+        ),
+    ] {
+        assert_eq!(
+            at(&db, sql, time).as_deref(),
+            Ok(&[answer.to_string()][..]),
+            "{sql}"
+        );
+        let prepared = db.prepare(sql).unwrap();
+        for _ in 0..2 {
+            let row = prepared.query((time,)).unwrap().next().unwrap().unwrap();
+            assert_eq!(row.get_value(0).unwrap().to_string(), answer, "{sql}");
+        }
+    }
+    let two = "SELECT (SELECT * FROM v AS OF TIMESTAMP $1)";
+    let error = at(&db, two, time).unwrap_err();
+    assert!(error.contains('2') && !error.contains('3'), "{error}");
+}
+
 thread_local! {
     static ASKED: Cell<i64> = const { Cell::new(0) };
     static WHEN_ASKED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
