@@ -18,13 +18,16 @@
 
 #![cfg(feature = "test-failpoints")]
 
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+use super::synced_copy::synced_copy;
+use super::wal_torn_tail_test::{records, whole_records};
 use stoolap::core::Error;
 use stoolap::storage::config::PersistenceConfig;
-use stoolap::storage::mvcc::wal_manager::{WALEntry, WALManager, WALOperationType};
+use stoolap::storage::mvcc::wal_manager::{WALEntry, WALManager, WALOperationType, WalFlags};
 use stoolap::storage::SyncMode;
 use stoolap::test_failpoints as fp;
 use stoolap::Database;
@@ -174,10 +177,61 @@ fn a_normal_commit_acknowledged_before_a_failed_rotation_survives() {
 fn two_full_commits_wait_for_the_same_sync() {
     let _guard = fp::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
+    fp::note_synced_files_under(Some(dir.path()));
     let wal = wal(dir.path(), SyncMode::Full);
     assert!(commit(&wal, 1));
-    insert(&wal, 10);
-    insert(&wal, 20);
+    let log = fp::synced_files().into_keys().next().unwrap();
+    let (a, b, at_a_return) = share_full_sync(&wal, &log, None);
+    assert!(marker_end(&log, a) < marker_end(&log, b));
+    assert_eq!(
+        at_a_return,
+        marker_end(&log, b),
+        "A returns at B's sync boundary"
+    );
+    check_synced_prefix(dir.path(), &[1, 10, 20]);
+    check_short_prefix(dir.path(), &log, b, &[1, 10]);
+    check_short_prefix(dir.path(), &log, a, &[1]);
+}
+
+fn marker_end(log: &Path, lsn: u64) -> u64 {
+    let bytes = std::fs::read(log).unwrap();
+    assert!(whole_records(&bytes), "the live WAL holds whole frames");
+    records(&bytes)
+        .into_iter()
+        .find_map(|(start, len, flags)| {
+            let sequence = u64::from_le_bytes(bytes[start + 8..start + 16].try_into().unwrap());
+            (sequence == lsn && WalFlags::from_byte(flags).contains(WalFlags::COMMIT_MARKER))
+                .then_some((start + len) as u64)
+        })
+        .unwrap_or_else(|| panic!("missing commit marker LSN {lsn}"))
+}
+
+fn check_synced_prefix(live: &Path, expected: &[i64]) {
+    let copy = tempfile::tempdir().unwrap();
+    synced_copy(live, copy.path());
+    assert_eq!(replayed(copy.path()), expected);
+}
+
+fn check_short_prefix(live: &Path, log: &Path, lsn: u64, expected: &[i64]) {
+    let copy = tempfile::tempdir().unwrap();
+    synced_copy(live, copy.path());
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(copy.path().join(log.file_name().unwrap()))
+        .unwrap();
+    let end = marker_end(log, lsn);
+    assert!(file.metadata().unwrap().len() >= end);
+    file.set_len(end - 1).unwrap();
+    drop(file);
+    assert_eq!(replayed(copy.path()), expected);
+}
+
+fn share_full_sync(wal: &WALManager, log: &Path, before_c: Option<&Path>) -> (u64, u64, u64) {
+    insert(wal, 10);
+    insert(wal, 20);
+    if before_c.is_some() {
+        insert(wal, 30);
+    }
 
     std::thread::scope(|scope| {
         let (a_buffered, marker_buffered) = mpsc::channel();
@@ -188,7 +242,6 @@ fn two_full_commits_wait_for_the_same_sync() {
         let (sync_b, b_can_sync) = mpsc::channel();
         let (b_done, b_outcome) = mpsc::channel();
         let timeout = Duration::from_secs(10);
-        let wal = &wal;
         scope.spawn(move || {
             fp::after_record_buffered(move || {
                 a_buffered.send(()).unwrap();
@@ -196,17 +249,40 @@ fn two_full_commits_wait_for_the_same_sync() {
             });
             fp::before_wal_sync(move || a_flushing.send(()).unwrap());
             fp::before_retired_wait(|| panic!("A must not sync its already durable marker"));
-            a_done.send(wal.write_commit_marker(10)).unwrap();
+            let a = wal.write_commit_marker(10).unwrap();
+            let synced = fp::synced_files()[log];
+            a_done.send((a, synced)).unwrap();
         });
         marker_buffered.recv_timeout(timeout).unwrap();
         scope.spawn(move || {
             fp::before_retired_wait(move || {
+                fp::before_retired_wait(|| panic!("B must sync exactly once"));
                 b_syncing.send(()).unwrap();
                 b_can_sync.recv_timeout(timeout).unwrap();
             });
             b_done.send(wal.write_commit_marker(20)).unwrap();
         });
         b_drained.recv_timeout(timeout).unwrap();
+        let late_commit = before_c.map(|before_c| {
+            let (c_buffered, marker_buffered) = mpsc::channel();
+            let (flush_c, c_can_flush) = mpsc::channel();
+            let (c_syncing, c_sync) = mpsc::channel();
+            let c = scope.spawn(move || {
+                fp::after_record_buffered(move || {
+                    c_buffered.send(()).unwrap();
+                    c_can_flush.recv_timeout(timeout).unwrap();
+                });
+                let path = log.to_owned();
+                fp::before_retired_wait(move || {
+                    fp::before_retired_wait(|| panic!("C must sync exactly once"));
+                    c_syncing.send(fp::synced_files()[&path]).unwrap();
+                });
+                let c = wal.write_commit_marker(30).unwrap();
+                (c, fp::synced_files()[log])
+            });
+            marker_buffered.recv_timeout(timeout).unwrap();
+            (before_c, flush_c, c_sync, c)
+        });
         flush_a.send(()).unwrap();
         a_at_lock.recv_timeout(timeout).unwrap();
         assert!(matches!(
@@ -218,12 +294,79 @@ fn two_full_commits_wait_for_the_same_sync() {
             Err(mpsc::TryRecvError::Empty)
         ));
         sync_b.send(()).unwrap();
-        assert!(b_outcome.recv_timeout(timeout).unwrap().is_ok());
-        assert!(a_outcome.recv_timeout(timeout).unwrap().is_ok());
-    });
+        let b = b_outcome.recv_timeout(timeout).unwrap().unwrap();
+        let (a, at_a_return) = a_outcome.recv_timeout(timeout).unwrap();
+        if let Some((before_c, flush_c, c_sync, c)) = late_commit {
+            let written = marker_end(log, b + 1);
+            assert_eq!(std::fs::metadata(log).unwrap().len(), written);
+            assert_eq!(at_a_return, marker_end(log, b));
+            assert!(
+                at_a_return < written,
+                "A wrote C's marker without syncing it"
+            );
+            synced_copy(log.parent().unwrap(), before_c);
+            flush_c.send(()).unwrap();
+            let (c, at_c_return) = c.join().unwrap();
+            assert_eq!(c, b + 1);
+            assert_eq!(at_c_return, written, "C returns at its own sync boundary");
+            assert_eq!(c_sync.try_recv().unwrap(), at_a_return);
+        }
+        (a, b, at_a_return)
+    })
+}
 
-    drop(wal);
-    assert_eq!(replayed(dir.path()), [1, 10, 20]);
+#[test]
+fn a_marker_written_after_the_shared_sync_needs_its_own_sync() {
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    let before_c = dir.path().join("before_c");
+    fp::note_synced_files_under(Some(&live));
+    let wal = wal(&live, SyncMode::Full);
+    assert!(commit(&wal, 1));
+    let log = fp::synced_files().into_keys().next().unwrap();
+    let (_, b, _) = share_full_sync(&wal, &log, Some(&before_c));
+    assert_eq!(replayed(&before_c), [1, 10, 20]);
+    check_synced_prefix(&live, &[1, 10, 20, 30]);
+    check_short_prefix(&live, &log, b + 1, &[1, 10, 20]);
+}
+
+#[test]
+fn an_exit_after_both_shared_commits_leaves_both_in_the_log() {
+    const NAME: &str =
+        "wal_acknowledged_commit_test::an_exit_after_both_shared_commits_leaves_both_in_the_log";
+    const CHILD: &str = "STOOLAP_SHARED_COMMIT_EXIT_DIR";
+    const RETURNED: i32 = 42;
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = std::path::PathBuf::from(dir);
+        fp::note_synced_files_under(Some(&dir));
+        let wal = wal(&dir, SyncMode::Full);
+        assert!(commit(&wal, 1));
+        let log = fp::synced_files().into_keys().next().unwrap();
+        share_full_sync(&wal, &log, None);
+        let length = std::fs::metadata(log).unwrap().len();
+        std::fs::write(dir.with_extension("returned"), length.to_string()).unwrap();
+        // Process exit bypasses close but does not discard the page cache.
+        std::process::exit(RETURNED);
+    }
+
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("live");
+    let exit = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME])
+        .env(CHILD, &live)
+        .status()
+        .unwrap();
+    assert_eq!(exit.code(), Some(RETURNED));
+    let returned = std::fs::read_to_string(live.with_extension("returned")).unwrap();
+    let log = std::fs::read_dir(&live)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "log"))
+        .unwrap();
+    assert_eq!(std::fs::metadata(log).unwrap().len().to_string(), returned);
+    assert_eq!(replayed(&live), [1, 10, 20]);
 }
 
 /// Full mode keeps its cut at the synced floor: the synced commit stays,
@@ -409,8 +552,10 @@ fn rotating_full_wal(dir: &std::path::Path) -> Arc<WALManager> {
 fn a_full_commit_whose_marker_the_retired_sync_covers_does_not_sync_again() {
     let _guard = fp::FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
+    fp::note_synced_files_under(Some(dir.path()));
     let wal = rotating_full_wal(dir.path());
     assert!(commit(&wal, 1));
+    let retired = fp::synced_files().into_keys().next().unwrap();
     insert(&wal, 10);
     let rotating = Arc::clone(&wal);
     fp::after_record_buffered(move || {
@@ -426,7 +571,10 @@ fn a_full_commit_whose_marker_the_retired_sync_covers_does_not_sync_again() {
     fp::WAL_SYNC_FAIL.store(true, Ordering::SeqCst);
     let marker = wal.write_commit_marker(10);
     fp::WAL_SYNC_FAIL.store(false, Ordering::SeqCst);
-    assert!(marker.is_ok(), "the retired sync made the marker durable");
+    let marker = marker.expect("the retired sync made the marker durable");
+    assert_eq!(fp::synced_files()[&retired], marker_end(&retired, marker));
+    check_synced_prefix(dir.path(), &[1, 10]);
+    check_short_prefix(dir.path(), &retired, marker, &[1]);
     assert!(commit(&wal, 20), "the new file still accepts commits");
     drop(wal);
     assert_eq!(replayed(dir.path()), [1, 10, 20]);
