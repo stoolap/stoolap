@@ -409,7 +409,15 @@ impl Executor {
                 )
             }
             BlockSource::Derived(run, ..) => self.statement_rows(run, ctx)?,
-            BlockSource::AsOf(name, as_of) => self.as_of_rows(name, as_of, ctx)?,
+            BlockSource::AsOf(source) => {
+                let asks = SourceAsks {
+                    scope: &source.scope,
+                    where_: source.where_.as_ref(),
+                    reads: (source.needed.as_deref())
+                        .map_or(ColumnsRead::Every, ColumnsRead::Marked),
+                };
+                self.as_of_rows(&source.table, &source.as_of, asks, ctx)?
+            }
             BlockSource::Values(values, programs) => {
                 let programs = programs.as_ref().map_err(Clone::clone)?;
                 let empty = Row::new();
@@ -793,6 +801,7 @@ impl Executor {
         let (source, scope_name) = match stmt.table_expr.as_deref() {
             Some(Expression::TableSource(ts)) => {
                 let name = &ts.name.value_lower;
+                let scope = ts.alias.as_ref().map_or(name, |alias| &alias.value_lower);
                 let source = match (self.named(ctx, name)?, &ts.as_of) {
                     (Named::Cte(_) | Named::View(_), Some(_)) => {
                         return Err(Self::as_of_not_a_table(name))
@@ -803,12 +812,16 @@ impl Executor {
                         Some(StatementSource::Stream(result.columns().to_vec(), result))
                     }
                     (Named::Table, Some(as_of)) => {
-                        let (columns, rows) = self.as_of_rows(name, as_of, ctx)?;
+                        let asks = SourceAsks {
+                            scope,
+                            where_: stmt.where_clause.as_deref(),
+                            reads: ColumnsRead::Of(stmt),
+                        };
+                        let (columns, rows) = self.as_of_rows(name, as_of, asks, ctx)?;
                         Some(StatementSource::Rows(columns, rows))
                     }
                     (Named::Table, None) => None,
                 };
-                let scope = ts.alias.as_ref().map_or(name, |alias| &alias.value_lower);
                 (source, Some(scope))
             }
             Some(Expression::SubquerySource(ss)) => {

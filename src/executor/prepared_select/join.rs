@@ -424,6 +424,13 @@ impl JoinBlocks {
             runs: true,
             trying: false,
         };
+        // The columns `needed` marks of side `i`, a table's
+        let side_mask = |i: usize, schema: &Schema| {
+            let at = if i == 0 { 0 } else { left_width };
+            (needed.as_ref())
+                .and_then(|mask| mask.get(at..at + schema.columns.len()))
+                .map(<[bool]>::to_vec)
+        };
         // A side read as rows from a source the blocks read, as a block's
         // FROM, or streamed; one they cannot read keeps its own conditions
         let mut side_sources: [Option<SideSource>; 2] = [None, None];
@@ -438,7 +445,10 @@ impl JoinBlocks {
                 FromEntry::Source(_, BlockSource::View(..) | BlockSource::Derived(..), _) => {
                     Some(SideSource::Stream)
                 }
-                FromEntry::Source(_, source, _) => {
+                FromEntry::Source(_, mut source, _) => {
+                    if let BlockSource::AsOf(source) = &mut source {
+                        source.needed = side_mask(i, schema);
+                    }
                     Some(SideSource::Rows(source, CompactArc::clone(schema)))
                 }
                 FromEntry::Table(..) | FromEntry::Statement => None,
@@ -627,10 +637,7 @@ impl JoinBlocks {
                     where_.conjuncts = 0;
                 }
                 if !rows_sides[i] {
-                    let at = if i == 0 { 0 } else { left_width };
-                    where_.needed = (needed.as_ref())
-                        .and_then(|mask| mask.get(at..at + schema.columns.len()))
-                        .map(<[bool]>::to_vec);
+                    where_.needed = side_mask(i, schema);
                 }
                 // As a statement over the table plans its scan
                 if blockless

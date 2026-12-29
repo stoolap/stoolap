@@ -1794,6 +1794,7 @@ impl MVCCEngine {
             return Err(error);
         }
         self.resume_stamps();
+        self.registry.forget_stamp_spans();
 
         // Increment schema epoch to invalidate all caches
         self.ddl

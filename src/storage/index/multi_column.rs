@@ -43,6 +43,7 @@ use crate::common::KeyMap;
 
 use super::id_list::IdList;
 use crate::core::{DataType, Error, IndexEntry, IndexType, Operator, Result, Value};
+use crate::storage::held::HeldLock;
 use crate::storage::traits::Index;
 
 // ============================================================================
@@ -1056,6 +1057,7 @@ impl Index for MultiColumnIndex {
                 parking_lot::RwLockWriteGuard::downgrade(orders)
             }
         };
+        let _held = HeldLock::enter();
         let Some(order) = orders.get(&group) else {
             return true;
         };
@@ -1127,6 +1129,7 @@ impl Index for MultiColumnIndex {
         }
         self.ensure_btree_built();
         let sorted_values = self.sorted_values.read();
+        let _held = HeldLock::enter();
         let order = KeyOrder {
             keys: &sorted_values,
             ascending,

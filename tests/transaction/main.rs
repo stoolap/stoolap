@@ -85,6 +85,8 @@ mod unique_statement_end_test;
 #[cfg(feature = "test-failpoints")]
 mod versioning_add_column_test;
 #[cfg(feature = "test-failpoints")]
+mod versioning_as_of_test;
+#[cfg(feature = "test-failpoints")]
 mod versioning_begin_test;
 #[cfg(feature = "test-failpoints")]
 mod versioning_commit_test;

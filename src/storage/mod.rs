@@ -25,6 +25,7 @@ pub mod config;
 pub mod expression;
 #[cfg(any(test, feature = "test-failpoints"))]
 pub(crate) mod failpoints;
+pub(crate) mod held;
 pub mod index;
 pub(crate) mod lz4;
 pub mod mvcc;

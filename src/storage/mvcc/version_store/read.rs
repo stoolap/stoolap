@@ -1288,6 +1288,7 @@ impl VersionStore {
         // Lock ordering: versions first, then arena (matches commit path)
         let versions = self.versions.read();
         let arena_guard = self.arena.read_guard();
+        let _held = crate::storage::held::HeldLock::enter();
         let store = (&*versions, arena_guard.meta(), arena_guard.data());
         if TIMED {
             for ids in row_ids.chunks(CHARGE_BEAT) {

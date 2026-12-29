@@ -34,6 +34,22 @@ pub(crate) fn as_of_resolving() {
     }
 }
 
+thread_local! {
+    static HISTORY_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next AS OF read has read a
+/// system-versioned table and is about to open its history table
+pub fn before_history_read(hook: impl FnOnce() + 'static) {
+    HISTORY_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn history_reading() {
+    if let Some(hook) = HISTORY_READ_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// Run every text by its own plan, none shared by its literals
 pub static LITERAL_SHARING_OFF: AtomicBool = AtomicBool::new(false);
 

@@ -58,6 +58,7 @@ mod shared_literals;
 pub mod statistics;
 
 mod aggregation;
+mod as_of;
 mod copy;
 pub(crate) mod cte;
 mod ddl;
@@ -258,47 +259,9 @@ fn reads_through_a_view(statement: &Statement) -> bool {
 
 /// Whether `statement` reads a table AS OF anywhere
 pub(crate) fn statement_holds_as_of(statement: &Statement) -> bool {
-    match statement {
-        Statement::Select(stmt) => prepared_select::holds_as_of(stmt),
-        Statement::CreateTable(stmt) => stmt
-            .as_select
-            .as_deref()
-            .is_some_and(prepared_select::holds_as_of),
-        other => dml_holds_as_of(other),
-    }
-}
-
-/// Whether DML `statement` reads a table AS OF in its query, a subquery or a CTE
-fn dml_holds_as_of(statement: &Statement) -> bool {
-    use prepared_select::{expr_holds_as_of, holds_as_of};
-    let any = |exprs: &[crate::parser::ast::Expression]| exprs.iter().any(expr_holds_as_of);
-    let maybe = |expr: &Option<Box<crate::parser::ast::Expression>>| {
-        expr.as_deref().is_some_and(expr_holds_as_of)
-    };
-    let with = |with: &Option<crate::parser::ast::WithClause>| {
-        with.iter()
-            .flat_map(|with| &with.ctes)
-            .any(|cte| holds_as_of(&cte.query))
-    };
-    match statement {
-        Statement::Insert(stmt) => {
-            stmt.select.as_deref().is_some_and(holds_as_of)
-                || stmt.values.iter().any(|row| any(row))
-                || any(&stmt.update_expressions)
-                || maybe(&stmt.update_where)
-                || any(&stmt.returning)
-        }
-        Statement::Update(stmt) => {
-            with(&stmt.with)
-                || maybe(&stmt.where_clause)
-                || stmt.updates.values().any(expr_holds_as_of)
-                || any(&stmt.returning)
-        }
-        Statement::Delete(stmt) => {
-            with(&stmt.with) || maybe(&stmt.where_clause) || any(&stmt.returning)
-        }
-        _ => false,
-    }
+    let mut holds = false;
+    as_of::each_as_of_read(statement, &mut |_, _| holds = true);
+    holds
 }
 
 /// A CTE `statement` reads AS OF, where each of its WITH names is read
@@ -1084,19 +1047,21 @@ impl Executor {
     ) -> Result<Box<dyn QueryResult>> {
         utils::statement_form_error(statement, crate::functions::global_registry())?;
         let holds = statement_holds_as_of(statement);
-        let ctx = self.with_statement_cut(statement, std::borrow::Cow::Borrowed(ctx), holds)?;
+        let ctx = std::borrow::Cow::Borrowed(ctx);
+        let ctx = self.with_statement_cut(statement, ctx, holds, || self.active_txn_id())?;
         self.execute_statement_inner(statement, ctx, self.active_txn_id(), None, None)
     }
 
-    /// `ctx` with the bounds every AS OF of `statement`, which `holds` one,
-    /// resolves against, taken as it starts, before any path reads a row. A
-    /// CTE read AS OF is refused here, before a path inlines it. A call
-    /// that sets no deadline gets the session's query timeout from now
+    /// `ctx` with the cut every AS OF of `statement`, which `holds` one,
+    /// resolves against, taken as it starts, before any path reads a row,
+    /// in the open transaction `txn_id` gives. A call that sets no deadline
+    /// gets the session's query timeout from now
     pub(crate) fn with_statement_cut<'c>(
         &self,
         statement: &Statement,
         mut ctx: std::borrow::Cow<'c, ExecutionContext>,
         holds: bool,
+        txn_id: impl FnOnce() -> Option<i64>,
     ) -> Result<std::borrow::Cow<'c, ExecutionContext>> {
         let timeout_ms = self.query_timeout_ms();
         if timeout_ms > 0 && ctx.deadline().is_none() {
@@ -1105,13 +1070,8 @@ impl Executor {
         if !holds || ctx.historical_cut().is_some() {
             return Ok(ctx);
         }
-        if let Some(name) = cte_read_as_of(statement) {
-            return Err(Self::as_of_not_a_table(&name));
-        }
-        let cut = self.engine.registry().historical_cut();
-        Ok(std::borrow::Cow::Owned(
-            ctx.into_owned().into_historical_cut(cut),
-        ))
+        self.with_as_of_cut(statement, ctx.into_owned(), txn_id())
+            .map(std::borrow::Cow::Owned)
     }
 
     /// Execute a single statement with pre-captured transaction state.
@@ -1444,7 +1404,9 @@ impl Executor {
         // The fast paths read tables by name: CTEs the context brings are
         // read by the plans, which hold the CTE names they bound
         let held = !ctx.brings_ctes();
-        let ctx = self.with_statement_cut(&plan.statement, ctx, plan.holds_as_of)?;
+        let ctx = self.with_statement_cut(&plan.statement, ctx, plan.holds_as_of, || {
+            self.gated_txn_id(&gate)
+        })?;
         if let (Statement::Insert(stmt), true) = (plan.statement.as_ref(), held) {
             return self.execute_insert_with_compiled_cache(stmt, &ctx, &plan.compiled);
         }
