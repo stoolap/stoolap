@@ -515,6 +515,7 @@ TRUNCATE TABLE logs;
 - TRUNCATE waits for a commit that is writing to the table. When it cannot run within 2 seconds it fails with the retryable `write_conflict` and removes nothing
 - TRUNCATE restarts AUTO_INCREMENT at 1, unless another transaction holds an uncommitted inserted row; then numbering continues from where it was, so that row's id is not handed out again
 - TRUNCATE will fail if the table is referenced by foreign key constraints with existing child rows
+- TRUNCATE of a table a foreign key references fails with the retryable `write_conflict` and removes nothing while another open transaction has written a child row that names one of its keys
 
 ### COPY FROM
 

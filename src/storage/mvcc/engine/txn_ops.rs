@@ -369,6 +369,22 @@ impl MVCCEngine {
             .hold_key(txn_id, table, (column, at), value, alone)
     }
 
+    /// Holds every key of `table`, whose version store is `store`, alone for
+    /// `txn_id` until the transaction ends; a key an open transaction holds
+    /// refuses it. The caller holds the DDL guard
+    pub(crate) fn hold_every_key(
+        &self,
+        txn_id: i64,
+        table: &str,
+        store: &VersionStore,
+    ) -> Result<()> {
+        store
+            .key_holds()
+            .hold_every(table, &store.schema(), txn_id, |holder| {
+                self.registry.is_open(holder)
+            })
+    }
+
     /// The operations every transaction of the engine shares: their fields
     /// are the engine's own for its whole life
     pub(super) fn operations(&self) -> &Arc<EngineOperations> {

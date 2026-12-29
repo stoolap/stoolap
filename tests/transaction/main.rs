@@ -73,6 +73,8 @@ mod transaction_parse_cache_test;
 mod transaction_test;
 #[cfg(feature = "test-failpoints")]
 mod truncate_commit_test;
+#[cfg(feature = "test-failpoints")]
+mod truncate_referenced_keys_test;
 mod tx_pk_fast_path_layout_test;
 mod tx_pk_fast_path_test;
 mod txn_gate_test;
