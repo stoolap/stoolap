@@ -392,6 +392,8 @@ pub struct VersionStore {
     indexes: RwLock<KeyMap<String, IndexEntry>>,
     /// Whether this store has been closed
     closed: AtomicBool,
+    /// Whether this table is the history of a currently versioned table
+    managed_history: AtomicBool,
     /// Held by a commit with new keys, the stripes of its keys, from its key
     /// check to its publication: two commits of one key cannot both publish it
     key_stripes: Box<[Mutex<()>; 64]>,
@@ -537,6 +539,7 @@ impl VersionStore {
             schema: RwLock::new(CompactArc::new(schema)),
             indexes: RwLock::new(KeyMap::default()),
             closed: AtomicBool::new(false),
+            managed_history: AtomicBool::new(false),
             key_stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             cold_unavailable: AtomicBool::new(false),
             cold_read_only: std::sync::OnceLock::new(),
@@ -590,6 +593,7 @@ impl VersionStore {
             schema: RwLock::new(CompactArc::new(schema)),
             indexes: RwLock::new(KeyMap::default()),
             closed: AtomicBool::new(false),
+            managed_history: AtomicBool::new(false),
             key_stripes: Box::new(std::array::from_fn(|_| Mutex::new(()))),
             cold_unavailable: AtomicBool::new(false),
             cold_read_only: std::sync::OnceLock::new(),
@@ -662,6 +666,14 @@ impl VersionStore {
     /// Returns the table name
     pub fn table_name(&self) -> &str {
         &self.table_name
+    }
+
+    pub(crate) fn set_managed_history(&self, managed: bool) {
+        self.managed_history.store(managed, Ordering::Release);
+    }
+
+    pub(crate) fn is_managed_history(&self) -> bool {
+        self.managed_history.load(Ordering::Acquire)
     }
 
     /// This store's number, distinct from every other store's

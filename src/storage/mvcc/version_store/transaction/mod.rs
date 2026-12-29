@@ -1051,8 +1051,12 @@ impl TransactionVersionStore {
     }
 
     /// The oldest layout the transaction's surviving rows were written under
-    fn layout_bound(&self) -> Option<u64> {
+    pub(crate) fn layout_bound(&self) -> Option<u64> {
         self.bound.iter().map(|(layout, _)| *layout).min()
+    }
+
+    pub(crate) fn parent_store(&self) -> &VersionStore {
+        &self.parent_store
     }
 
     pub fn put(&mut self, row_id: i64, data: Row, is_delete: bool) -> Result<(), Error> {
@@ -1770,6 +1774,76 @@ impl TransactionVersionStore {
     /// Returns true if this transaction has any uncommitted local changes
     pub fn has_local_changes(&self) -> bool {
         self.local_rows().len() != 0
+    }
+
+    fn replaced_image(write_set: Option<&I64Map<WriteSetEntry>>, row_id: i64) -> Option<&Row> {
+        let version = write_set?.get(row_id)?.read_version.as_ref()?;
+        (!version.is_deleted()).then_some(&version.data)
+    }
+
+    pub(crate) fn writes_history(&self) -> bool {
+        let (Some(versions), Some(write_set)) = (&self.local_versions, &self.write_set) else {
+            return false;
+        };
+        versions
+            .keys()
+            .any(|id| Self::replaced_image(Some(write_set), id).is_some())
+    }
+
+    /// Stamps only the final live writes, returning the first committed
+    /// images they replaced. Fresh rows cannot replace a committed image.
+    pub(crate) fn stage_history(
+        &mut self,
+        column: usize,
+        stamp: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<Row>, Error> {
+        let invalid = || Error::internal("a versioned row has an invalid valid_from");
+        let mark = |version: &mut RowVersion| {
+            if !version.is_deleted() {
+                if version.data.len() != column + 1 {
+                    return Err(invalid());
+                }
+                version.data.set(column, Value::Timestamp(stamp))?;
+                version.data = std::mem::take(&mut version.data).into_shared();
+            }
+            Ok(())
+        };
+        let mut archived = Vec::new();
+        let write_set = self.write_set.as_ref();
+        let mut stage = |row_id, version: &mut RowVersion| {
+            if let Some(old) = Self::replaced_image(write_set, row_id) {
+                if old.len() != column + 1
+                    || !matches!(old.get(column), Some(Value::Timestamp(time)) if *time < stamp)
+                {
+                    return Err(invalid());
+                }
+                archived.push(Row::from_arc(CompactArc::from_slice_with_tail(
+                    old.as_slice(),
+                    Some(Value::Timestamp(stamp)),
+                )));
+            }
+            mark(version)
+        };
+        if let Some(local) = self.local_versions.as_mut() {
+            let mut result = Ok(());
+            local.retain(|row_id, versions| {
+                if result.is_ok()
+                    && let Some(version) = versions.last_mut()
+                {
+                    result = stage(row_id, version);
+                }
+                true
+            });
+            result?;
+        }
+        if let Some(fresh) = self.fresh.as_mut() {
+            for (_, version) in fresh.rows.iter_mut() {
+                if let Some(version) = version {
+                    mark(version)?;
+                }
+            }
+        }
+        Ok(archived)
     }
 
     /// Whether the store holds rows or claims for a discard to let go

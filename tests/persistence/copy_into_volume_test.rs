@@ -72,6 +72,38 @@ fn volume_rows(db: &Database) -> i64 {
         .sum()
 }
 
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_large_copy_into_a_versioned_table_stamps_each_row_through_the_transaction() {
+    use stoolap::test_failpoints as fp;
+
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let input = csv(dir.path(), "versioned.csv", 1..=ROWS);
+    let db = Database::open(&format!(
+        "file://{}?checkpoint_interval=0&hot_max_rows=0",
+        dir.path().display()
+    ))
+    .unwrap();
+    db.execute(&format!("{TABLE} WITH SYSTEM VERSIONING"), ())
+        .unwrap();
+    db.execute("BEGIN", ()).unwrap();
+    let sql = copy_sql(&input);
+    let error = db.execute(&sql, ()).unwrap_err().to_string();
+    assert!(error.contains("explicit transaction"), "{error}");
+    db.execute("ROLLBACK", ()).unwrap();
+    fp::before_volume_load_publishes(|| panic!("COPY took the volume-only commit path"));
+    assert_eq!(db.execute(&sql, ()).unwrap(), ROWS);
+    assert_eq!(volume_rows(&db), 0);
+    assert_eq!(scalar(&db, "SELECT COUNT(valid_from) FROM t"), ROWS);
+    assert_eq!(scalar(&db, "SELECT COUNT(DISTINCT valid_from) FROM t"), 1);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM t_history"), 0);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    assert_eq!(volume_rows(&db), ROWS);
+    db.execute("UPDATE t SET n = 11 WHERE id = 1", ()).unwrap();
+    assert_eq!(scalar(&db, "SELECT n FROM t_history WHERE id = 1"), 2);
+}
+
 /// The database files as they stand, as a crash would leave them
 fn crash_image(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();

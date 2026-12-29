@@ -213,7 +213,7 @@ fn a_delete_reads_the_head_the_arena_holds() {
     )
     .unwrap();
     txn.note_commit_seq(1);
-    txn.commit().unwrap();
+    txn.commit_published().unwrap();
     same(2, Value::from(99i64));
     txn.undo_publication();
     same(2, Value::from(20i64));

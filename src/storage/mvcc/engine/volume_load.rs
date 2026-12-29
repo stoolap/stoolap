@@ -158,10 +158,11 @@ impl Drop for VolumeLoad {
     }
 }
 
-/// Whether `table` may take a load into volumes: none of its constraints
-/// or indexes is checked or kept by the hot store alone
+/// Whether `table` may take a load into volumes without the write path
+/// that checks constraints, updates hot indexes and stamps versioned rows
 fn takes_volume_load(schema: &Schema, store: &VersionStore) -> bool {
     schema.cluster_key.is_empty()
+        && !schema.is_versioned()
         && schema.foreign_keys.is_empty()
         && schema.pk_column_index().is_some()
         && !store.is_cold_restricted()
@@ -204,9 +205,7 @@ impl MVCCEngine {
         let schema = store.schema();
         // A name a rename the log still holds gave or took: its replay moves
         // directories by name, and a load's file could go with the wrong one.
-        // A system-versioned table's rows take the stamp of their commit
         if !CompactArc::ptr_eq(&schema, checked)
-            || schema.is_versioned()
             || !takes_volume_load(&schema, &store)
             || self.renamed_since_cut.lock().contains(&table)
         {

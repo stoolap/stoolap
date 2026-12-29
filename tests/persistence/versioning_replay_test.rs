@@ -243,14 +243,20 @@ fn drop_and_a_second_history_replay_in_order() {
             "ALTER TABLE t_history RENAME TO first_history",
             "INSERT INTO first_history VALUES (1, 1, NOW(), NOW())",
             ADD,
-            "INSERT INTO t VALUES (7, 70)",
         ],
     );
+    let stamp = since(&db);
+    run(&db, &["INSERT INTO t VALUES (7, 70)"]);
     let read = "SELECT id, n, valid_from FROM t ORDER BY id";
     let expected = rows(&db, read);
     assert_eq!(expected.len(), 7);
-    assert!(expected[6].ends_with("NULL"), "{expected:?}");
-    assert!(!expected[5].ends_with("NULL"), "{expected:?}");
+    assert_eq!(
+        rows(
+            &db,
+            &format!("SELECT id FROM t WHERE valid_from > '{stamp}'")
+        ),
+        ["7"]
+    );
     db.close().unwrap();
     for turn in 0..4 {
         let db = open(dir.path());
@@ -457,4 +463,176 @@ fn a_restore_with_the_clock_set_back_goes_on_from_the_restored_time() {
     );
     let later = "SELECT COUNT(*) FROM u JOIN t ON u.valid_from > t.valid_from";
     assert_eq!(rows(&db, later), ["4"]);
+}
+
+#[test]
+fn reused_versioned_names_do_not_move_old_writes_on_reopen() {
+    for history in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("{}&sync_mode=full", dsn(dir.path()));
+        let db = Database::open(&dsn).unwrap();
+        let ddl = db.clone();
+        run(&db, &["CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)"]);
+        if history {
+            run(&db, &["CREATE TABLE t_history (id INTEGER, n INTEGER, valid_from TIMESTAMP, valid_to TIMESTAMP)"]);
+        }
+        run(&db, &["BEGIN"]);
+        if history {
+            run(
+                &db,
+                &["INSERT INTO t_history VALUES (10, 99, NOW(), NOW())"],
+            );
+            run(&ddl, &["ALTER TABLE t_history RENAME TO old", ADD]);
+        } else {
+            run(&db, &["INSERT INTO t VALUES (10, 99)"]);
+            run(
+                &ddl,
+                &[
+                    "ALTER TABLE t RENAME TO old",
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER) WITH SYSTEM VERSIONING",
+                ],
+            );
+        }
+        run(&db, &["COMMIT"]);
+        run(&ddl, &["INSERT INTO t VALUES (1, 10)"]);
+
+        for reopen in [false, true] {
+            let current = if reopen {
+                Database::open(&dsn).unwrap()
+            } else {
+                db.clone()
+            };
+            assert_eq!(rows(&current, "SELECT id, n FROM t ORDER BY id"), ["1|10"]);
+            assert!(rows(&current, "SELECT id, n FROM t_history").is_empty());
+            assert_eq!(rows(&current, "SELECT id, n FROM old"), ["10|99"]);
+            current.close().unwrap();
+        }
+    }
+}
+
+#[test]
+fn versioned_dml_replays_both_tables_at_its_one_marker() {
+    const CHILD_DSN: &str = "STOOLAP_VERSIONED_CRASH_DSN";
+    const CHILD_MARKER: &str = "STOOLAP_VERSIONED_CRASH_MARKER";
+    const HALTED: i32 = 42;
+    if let Ok(dsn) = std::env::var(CHILD_DSN) {
+        let db = Database::open(&dsn).unwrap();
+        let halt: fn() = || std::process::exit(HALTED);
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            fp::before_commit_visible(halt);
+        } else {
+            fp::before_commit_marker(halt);
+        }
+        run(&db, &["UPDATE t SET n = n + 100 WHERE id IN (1, 3)"]);
+        panic!("commit did not reach the crash point");
+    }
+
+    let _guard = FailpointGuard::new();
+    for durable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let dsn = format!("{}&sync_mode=full", dsn(dir.path()));
+        let db = Database::open(&dsn).unwrap();
+        mixed_table(&db);
+        run(&db, &[ADD]);
+        let e = since(&db);
+        db.close().unwrap();
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "versioning_replay_test::versioned_dml_replays_both_tables_at_its_one_marker",
+            ])
+            .env(CHILD_DSN, &dsn)
+            .env_remove(CHILD_MARKER);
+        if durable {
+            child.env(CHILD_MARKER, "yes");
+        }
+        assert_eq!(child.status().unwrap().code(), Some(HALTED));
+
+        let db = Database::open(&dsn).unwrap();
+        let live = "SELECT id, n, valid_from FROM t ORDER BY id";
+        let history = "SELECT id, n, valid_from, valid_to FROM t_history ORDER BY id, valid_from";
+        let changed = "SELECT COUNT(*) FROM t AS b JOIN t_history h ON b.id = h.id \
+                       WHERE b.valid_from = h.valid_to AND b.n = h.n + 100";
+        if durable {
+            assert_eq!(
+                rows(&db, "SELECT * FROM t ORDER BY id"),
+                ["1|110", "2|21", "3|131", "4|40"]
+            );
+            assert_eq!(rows(&db, changed), ["2"]);
+            assert_eq!(
+                rows(
+                    &db,
+                    &format!("SELECT COUNT(*) FROM t_history WHERE valid_from = '{e}'")
+                ),
+                ["2"]
+            );
+        } else {
+            assert_eq!(rows(&db, "SELECT * FROM t ORDER BY id"), MIXED);
+            assert!(rows(&db, history).is_empty());
+            assert_eq!(since(&db), e);
+        }
+        let before = (rows(&db, live), rows(&db, history));
+        run(&db, &["PRAGMA CHECKPOINT"]);
+        db.close().unwrap();
+        fp::COMMIT_CLOCK_SHIFT.store(-HOUR, Ordering::Release);
+        let db = Database::open(&dsn).unwrap();
+        assert_eq!((rows(&db, live), rows(&db, history)), before);
+        run(&db, &["UPDATE t SET n = 200 WHERE id IN (1, 3)"]);
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT COUNT(*) FROM t AS b JOIN t_history h ON b.id = h.id \
+                             WHERE b.valid_from = h.valid_to AND h.valid_from < h.valid_to"
+            ),
+            ["2"]
+        );
+        assert_eq!(
+            rows(&db, "SELECT COUNT(DISTINCT _rowid_) FROM t_history"),
+            [if durable { "4" } else { "2" }]
+        );
+        fp::COMMIT_CLOCK_SHIFT.store(0, Ordering::Release);
+    }
+}
+
+#[test]
+fn reopened_and_restored_history_is_refused_by_direct_store_commits() {
+    use stoolap::core::{Row, Value};
+    use stoolap::storage::mvcc::version_store::TransactionVersionStore;
+    use stoolap::storage::Engine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    mixed_table(&db);
+    run(
+        &db,
+        &[ADD, "UPDATE t SET n = 100 WHERE id = 1", "PRAGMA SNAPSHOT"],
+    );
+    let history = "SELECT * FROM t_history WHERE id = 1";
+    let old = rows(&db, history);
+    assert_eq!(old.len(), 1);
+    db.close().unwrap();
+    let db = open(dir.path());
+    let check = |db: &Database| {
+        let mut txn = db.engine().begin_transaction().unwrap();
+        let history_store = db.engine().get_version_store("t_history").unwrap();
+        let mut raw = TransactionVersionStore::new(history_store, txn.id());
+        raw.put_new(9, Row::from_values(vec![Value::Integer(1); 4]))
+            .unwrap();
+        let error = raw.commit().unwrap_err().to_string();
+        assert!(error.contains("holds the history"), "{error}");
+        txn.rollback().unwrap();
+        assert_eq!(rows(db, history), old);
+    };
+    check(&db);
+    run(
+        &db,
+        &[
+            "ALTER TABLE t DROP SYSTEM VERSIONING",
+            "DROP TABLE t_history",
+            "PRAGMA RESTORE",
+        ],
+    );
+    check(&db);
 }

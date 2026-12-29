@@ -133,7 +133,7 @@ impl MVCCEngine {
     /// look at a schema
     #[inline]
     pub(crate) fn has_versioned_tables(&self) -> bool {
-        self.ddl.versioned.load(Ordering::Acquire)
+        self.registry.versioned.load(Ordering::Acquire)
     }
 
     /// An error when `table_name` is a history table; `what` is what the
@@ -308,6 +308,9 @@ impl MVCCEngine {
         };
         self.drop_column_logged(table_name, &column.name)?;
         let history = history_table_name(table_name);
+        if let Some(store) = self.version_stores.read().get(&history) {
+            store.set_managed_history(false);
+        }
         self.ddl.changed(&[history.as_str()]);
         Ok(())
     }
@@ -337,7 +340,7 @@ impl MVCCEngine {
         schema: CompactArc<Schema>,
         lsn: Option<u64>,
     ) -> Result<()> {
-        self.ddl.versioned.store(true, Ordering::Release);
+        self.registry.versioned.store(true, Ordering::Release);
         store.publish_columns(schema, None);
         self.refresh_schema_cache(name)?;
         let mgr = self.segment_managers.read().get(name).cloned();
@@ -398,7 +401,9 @@ impl MVCCEngine {
             columns: vec![key.name.clone()],
             unique: false,
         };
-        self.new_table(schema, &[index])
+        let history = self.new_table(schema, &[index])?;
+        history.store.set_managed_history(true);
+        Ok(history)
     }
 
     fn new_table(&self, schema: Schema, indexes: &[NewIndex]) -> Result<NewTable> {
@@ -457,7 +462,7 @@ impl MVCCEngine {
 
     /// Puts `tables` in reach of every statement at once
     fn publish_tables(&self, tables: Vec<NewTable>) {
-        self.ddl.versioned.store(true, Ordering::Release);
+        self.registry.versioned.store(true, Ordering::Release);
         let mut schemas = self.schemas.write();
         let mut stores = self.version_stores.write();
         let mut managers = self.segment_managers.write();
@@ -480,11 +485,17 @@ impl MVCCEngine {
     /// table holds: the clock may have been set back since it was taken.
     /// Called once the rows are loaded and the volumes mapped
     pub(super) fn resume_stamps(&self) {
+        {
+            let schemas = self.schemas.read();
+            for (name, store) in self.version_stores.read().iter() {
+                store.set_managed_history(history_base(&schemas, name).is_some());
+            }
+        }
         let versioned: Vec<CompactArc<Schema>> = (self.schemas.read().values())
             .filter(|schema| schema.is_versioned())
             .cloned()
             .collect();
-        self.ddl
+        self.registry
             .versioned
             .store(!versioned.is_empty(), Ordering::Release);
         let mut largest = None;

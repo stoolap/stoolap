@@ -773,11 +773,20 @@ impl<T: Clone> CompactArc<[T]> {
     /// and the allocation is freed. No memory is leaked.
     #[must_use]
     pub fn from_slice(slice: &[T]) -> Self {
-        let len = slice.len();
+        Self::from_slice_with_tail(slice, None)
+    }
+
+    #[inline]
+    pub(crate) fn from_slice_with_tail(slice: &[T], tail: Option<T>) -> Self {
+        let len = slice
+            .len()
+            .checked_add(usize::from(tail.is_some()))
+            .unwrap_or_else(|| panic!("slice length overflow"));
         let data_offset = data_offset_for::<T>();
         let align = mem::align_of::<T>().max(mem::align_of::<Header>());
-        let layout = Layout::from_size_align(data_offset + mem::size_of_val(slice), align)
-            .expect("layout overflow");
+        let bytes = Layout::array::<T>(len).unwrap_or_else(|_| panic!("layout overflow"));
+        let layout = Layout::from_size_align(data_offset + bytes.size(), align)
+            .unwrap_or_else(|_| panic!("layout overflow"));
 
         // SAFETY: We allocate memory with the correct layout for Header + [T].
         // We use a CloneGuard for panic safety - if any clone() panics, the guard
@@ -832,8 +841,8 @@ impl<T: Clone> CompactArc<[T]> {
             };
 
             // Clone elements - if this panics, guard cleans up
-            for (i, item) in slice.iter().enumerate() {
-                ptr::write(data_ptr.add(i), item.clone());
+            for (i, item) in slice.iter().cloned().chain(tail).enumerate() {
+                ptr::write(data_ptr.add(i), item);
                 guard.written += 1;
             }
 
