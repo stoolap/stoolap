@@ -232,7 +232,8 @@ impl TransactionVersionStore {
     /// conflict that publishes nothing. It does not wait: its caller holds
     /// this store, which a build of the transaction's own reads. A build
     /// seen before the place is taken refuses it with no place taken, and
-    /// a transaction that ended gets its own error, build or not
+    /// a transaction that ended gets its own error, build or not. A rename
+    /// or a drop holds the table as a build does, and refuses it the same
     #[cold]
     fn publish_outside_commit(&mut self) -> Result<(), Error> {
         let (store, txn_id) = (Arc::clone(&self.parent_store), self.txn_id);
@@ -248,7 +249,7 @@ impl TransactionVersionStore {
                 store.table_name(),
                 None,
                 None,
-                "an index was being built on the table",
+                "the table was held for an index build, a rename or a drop",
             )
         };
         if building() {

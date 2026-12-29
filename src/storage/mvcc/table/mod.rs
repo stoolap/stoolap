@@ -34,7 +34,7 @@ use crate::storage::mvcc::index_plan::{self, IndexPlan, Read};
 use crate::storage::mvcc::registry::{CommitCut, StatementView};
 use crate::storage::mvcc::scanner::{HotScanner, MVCCScanner};
 use crate::storage::mvcc::txn_gate::{Admission, GateRef, TxnGate};
-use crate::storage::mvcc::version_store::IndexBuildHold;
+use crate::storage::mvcc::version_store::CommitsHold;
 use crate::storage::mvcc::version_store::LayoutToken;
 use crate::storage::mvcc::version_store::Reader;
 use crate::storage::mvcc::version_store::TxnStoreWrite;
@@ -338,24 +338,21 @@ impl MVCCTable {
 
     /// Holds new commits off the table while an index is filled and added,
     /// once the commits publishing now are done; a write conflict when they
-    /// are not, or another build holds the table, within 2 s. Refused when
+    /// are not, or another hold has the table, within 2 s. Refused when
     /// this transaction published rows here before its commit: the fill
     /// would leave them out, and the index would miss them once it commits
-    fn hold_commits_for_index(&self) -> Result<IndexBuildHold<'_>> {
+    fn hold_commits_for_index(&self) -> Result<CommitsHold<'_>> {
         use crate::common::time_compat::Instant;
         self.refuse_history("CREATE INDEX")?;
         let deadline = Instant::now() + std::time::Duration::from_secs(2);
-        let hold = self
-            .version_store
-            .hold_commits_for_index(deadline)
-            .ok_or_else(|| {
-                Error::write_conflict(
-                    self.name(),
-                    None,
-                    None,
-                    "the table kept committing while an index waited for it",
-                )
-            })?;
+        let hold = self.version_store.hold_commits(deadline).ok_or_else(|| {
+            Error::write_conflict(
+                self.name(),
+                None,
+                None,
+                "an index waited 2 s for a commit on the table or another change of it",
+            )
+        })?;
         if self.version_store.published_early_by(self.txn_id) {
             return Err(Error::NotSupported(
                 "an index on a table this transaction published rows to before its commit"

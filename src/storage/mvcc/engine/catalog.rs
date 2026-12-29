@@ -71,6 +71,49 @@ pub(super) fn check_name_changeable(
     Ok(())
 }
 
+/// Holds commits off `store`, the table a drop or a rename takes the name
+/// `table` from, until the hold goes: the change and its record land between
+/// two commits, so the log names the table in each commit's records as it is
+/// named there. A write conflict naming `statement` when one is still
+/// publishing, or an index build holds the table, after 2 s
+pub(super) fn hold_commits_for_name<'a>(
+    store: &'a VersionStore,
+    table: &str,
+    statement: &str,
+) -> Result<super::version_store::CommitsHold<'a>> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    store.hold_commits(deadline).ok_or_else(|| {
+        Error::write_conflict(
+            table,
+            None,
+            None,
+            format!(
+                "{statement} '{table}' waited 2 s for a commit or an index build on the table \
+                 and changed nothing"
+            ),
+        )
+    })
+}
+
+/// Takes the store and the segment manager of the dropped table `name`,
+/// lower case, out of reach as one step: a commit that finds the hot rows
+/// gone finds no sealed rows whose deletes it would log after the drop
+#[allow(clippy::type_complexity)]
+pub(super) fn unlist_table(
+    ddl: &DdlShared,
+    stores: &RwLock<KeyMap<String, Arc<VersionStore>>>,
+    managers: &RwLock<KeyMap<String, Arc<crate::storage::volume::manifest::SegmentManager>>>,
+    name: &str,
+) -> (
+    Option<Arc<VersionStore>>,
+    Option<Arc<crate::storage::volume::manifest::SegmentManager>>,
+) {
+    let mut stores = stores.write();
+    ddl.name_leaves();
+    let mgr = managers.write().remove(name);
+    (stores.remove(name), mgr)
+}
+
 /// Remove FK constraints referencing `parent_table_lower` from all child schemas.
 /// Updates both the schemas map and each affected VersionStore's schema.
 /// Caller must hold schemas as write-locked and version_stores as read-locked.
@@ -352,9 +395,38 @@ pub(super) struct DdlShared {
     /// Whether a table was ever system-versioned since the open; a
     /// statement's star asks its tables' schemas only then
     pub(super) versioned: AtomicBool,
+    /// How many times a table left its name, by a rename, a drop or a
+    /// restore: a name found before and after an unchanged count names one
+    /// table
+    names_left: AtomicU64,
 }
 
 impl DdlShared {
+    pub(super) fn new(serial: Arc<parking_lot::ReentrantMutex<()>>) -> Self {
+        Self {
+            serial,
+            schema_epoch: AtomicU64::new(0),
+            name_epochs: parking_lot::RwLock::new(KeyMap::default()),
+            name_floor: AtomicU64::new(0),
+            reserved_names: AtomicBool::new(false),
+            versioned: AtomicBool::new(false),
+            names_left: AtomicU64::new(0),
+        }
+    }
+
+    /// Counts a table that leaves its name; called with the version stores
+    /// locked to write, before the table leaves them, so whoever finds it
+    /// gone reads the new count
+    pub(super) fn name_leaves(&self) {
+        self.names_left.fetch_add(1, Ordering::Release);
+    }
+
+    /// The count of tables that left their names
+    #[inline]
+    pub(super) fn names_left(&self) -> u64 {
+        self.names_left.load(Ordering::Acquire)
+    }
+
     /// The DDL guard, waited for while another thread holds it
     pub(super) fn guard(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
         #[cfg(feature = "test-failpoints")]
@@ -737,6 +809,11 @@ impl MVCCEngine {
             dropped.as_ref(),
             "DROP TABLE",
         )?;
+        let going = self.version_stores.read().get(dropped.as_ref()).cloned();
+        let _hold = (going
+            .as_deref()
+            .map(|store| hold_commits_for_name(store, name, "DROP TABLE")))
+        .transpose()?;
         // A view taken before the rows go, or while they go, is overtaken
         let _destruction = self.registry.begin_destruction();
 
@@ -761,11 +838,14 @@ impl MVCCEngine {
         };
 
         // Close and remove version store
-        {
-            let mut stores = self.version_stores.write();
-            if let Some(store) = stores.remove(&table_name) {
-                store.close();
-            }
+        let (store, mgr) = unlist_table(
+            &self.ddl,
+            &self.version_stores,
+            &self.segment_managers,
+            &table_name,
+        );
+        if let Some(store) = store {
+            store.close();
         }
 
         // WAL FIRST: record the drop before deleting segment files.
@@ -774,11 +854,11 @@ impl MVCCEngine {
         self.record_ddl(name, WALOperationType::DropTable, &[])?;
 
         // Clear in-memory segment state
-        let mgr = self.segment_managers.read().get(&table_name).cloned();
         if let Some(mgr) = &mgr {
             mgr.clear();
             mgr.persist()?;
         }
+        // A read still running may have made an empty one under the name
         self.segment_managers.write().remove(&table_name);
         remove_dropped_table_files(&self.persistence, &table_name, mgr.as_deref())?;
 

@@ -1674,7 +1674,11 @@ impl MVCCEngine {
 
         // Clear all in-memory state
         self.schemas.write().clear();
-        self.version_stores.write().clear();
+        {
+            let mut stores = self.version_stores.write();
+            self.ddl.name_leaves();
+            stores.clear();
+        }
         self.views.write().clear();
         self.txn_version_stores.write().clear();
         self.snapshot_timestamps.write().clear();

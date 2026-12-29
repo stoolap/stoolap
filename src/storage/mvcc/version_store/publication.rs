@@ -39,11 +39,11 @@ impl Drop for PublishGuard {
     }
 }
 
-/// New commits held off a table while an index is built on it; see
-/// VersionStore::hold_commits_for_index
-pub struct IndexBuildHold<'a>(&'a VersionStore);
+/// New commits held off a table while an index is built on it or its name
+/// goes; see VersionStore::hold_commits
+pub struct CommitsHold<'a>(&'a VersionStore);
 
-impl Drop for IndexBuildHold<'_> {
+impl Drop for CommitsHold<'_> {
     fn drop(&mut self) {
         self.0.index_build.store(false, Ordering::SeqCst);
     }
@@ -109,7 +109,8 @@ impl Drop for GcAdmission<'_> {
 pub struct PublishHold {
     guards: SmallVec<[PublishGuard; 4]>,
     stores: SmallVec<[Arc<TxnTableStore>; 4]>,
-    /// An index was being built on a table as the commit was counted on it
+    /// A table was held, for an index build or its name's change, as the
+    /// commit was counted on it
     building: bool,
 }
 
@@ -137,7 +138,8 @@ impl PublishHold {
     /// Waits, counted on none of its tables, while an index is built on
     /// any of them: the build waits for its table's count to reach zero,
     /// and the commit, counted again once none is built, reads the indexes
-    /// with the new ones among them. Called with no lock held
+    /// with the new ones among them. A rename or a drop is waited for as a
+    /// build is. Called with no lock held
     pub fn wait_for_index_builds(&self) {
         if self.building {
             self.step_out_for_index_builds();
@@ -357,12 +359,13 @@ impl VersionStore {
 
     /// Holds new commits off the table until the returned hold goes, once
     /// those publishing now are done: an index filled and added under it
-    /// misses no row a commit publishes. None when another build holds the
-    /// table, or a publication is still running, at `deadline`
-    pub fn hold_commits_for_index(
+    /// misses no row a commit publishes, and a name changed under it changes
+    /// between two commits' records. None when another hold has the table,
+    /// or a publication is still running, at `deadline`
+    pub fn hold_commits(
         &self,
         deadline: crate::common::time_compat::Instant,
-    ) -> Option<IndexBuildHold<'_>> {
+    ) -> Option<CommitsHold<'_>> {
         while self
             .index_build
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -378,7 +381,7 @@ impl VersionStore {
             #[cfg(not(target_arch = "wasm32"))]
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
-        let hold = IndexBuildHold(self);
+        let hold = CommitsHold(self);
         self.wait_until_quiet(deadline).then_some(hold)
     }
 
@@ -438,6 +441,8 @@ impl VersionStore {
     /// false when one still is at `deadline`
     pub fn wait_until_quiet(&self, deadline: crate::common::time_compat::Instant) -> bool {
         while self.publishing.load(Ordering::SeqCst) != 0 {
+            #[cfg(feature = "test-failpoints")]
+            crate::storage::failpoints::mvcc::waiting_for_commits();
             // Single-threaded: a publication still running never finishes
             if cfg!(target_arch = "wasm32")
                 || crate::common::time_compat::Instant::now() >= deadline

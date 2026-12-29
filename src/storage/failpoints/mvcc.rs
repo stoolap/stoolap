@@ -1115,7 +1115,18 @@ pub(crate) fn raw_publication_made() {
 }
 
 thread_local! {
+    static TXN_STORE_LISTING_HOOK: HookSlot = RefCell::new(None);
     static TXN_STORE_PUBLISHED_HOOK:RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next table open has found the table by
+/// its name and is about to list a new transaction-local store over it
+pub fn before_txn_store_listed(hook: impl FnOnce() + 'static) {
+    TXN_STORE_LISTING_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn txn_store_listing() {
+    run_hook(&TXN_STORE_LISTING_HOOK);
 }
 
 /// Run once on this thread when its next table open has published a new
@@ -1237,6 +1248,7 @@ thread_local! {
     static INDEX_FILLED_HOOK: HookSlot = RefCell::new(None);
     static INDEX_BUILD_WAITING_HOOK: HookSlot = RefCell::new(None);
     static COMMIT_WAITING_FOR_INDEX_HOOK: HookSlot = RefCell::new(None);
+    static WAITING_FOR_COMMITS_HOOK: HookSlot = RefCell::new(None);
     static COMMIT_ROUND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static RECHECK_STORE_LOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -1303,6 +1315,16 @@ pub fn on_commit_waiting_for_index(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn commit_waiting_for_index() {
     run_hook(&COMMIT_WAITING_FOR_INDEX_HOOK);
+}
+
+/// Run once on this thread when a change it makes finds a commit counted
+/// on the table, before it waits for the commit
+pub fn on_waiting_for_commits(hook: impl FnOnce() + 'static) {
+    WAITING_FOR_COMMITS_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn waiting_for_commits() {
+    run_hook(&WAITING_FOR_COMMITS_HOOK);
 }
 
 /// Run once on this thread when its commit dropped a cold recheck round
@@ -1594,6 +1616,8 @@ pub(super) fn reset() {
     INDEX_FILLED_HOOK.with(|slot| *slot.borrow_mut() = None);
     INDEX_BUILD_WAITING_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_WAITING_FOR_INDEX_HOOK.with(|slot| *slot.borrow_mut() = None);
+    WAITING_FOR_COMMITS_HOOK.with(|slot| *slot.borrow_mut() = None);
+    TXN_STORE_LISTING_HOOK.with(|slot| *slot.borrow_mut() = None);
     COMMIT_ROUND_HOOK.with(|slot| *slot.borrow_mut() = None);
     TXN_GATE_WAIT_HOOK.with(|slot| *slot.borrow_mut() = None);
     TXN_GATE_HELD_OFF_HOOK.with(|slot| *slot.borrow_mut() = None);

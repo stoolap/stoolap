@@ -459,8 +459,8 @@ impl MVCCEngine {
     fn publish_tables(&self, tables: Vec<NewTable>) {
         self.ddl.versioned.store(true, Ordering::Release);
         let mut schemas = self.schemas.write();
-        let mut managers = self.segment_managers.write();
         let mut stores = self.version_stores.write();
+        let mut managers = self.segment_managers.write();
         let mut names = Vec::with_capacity(tables.len());
         for NewTable { schema, store, mgr } in tables {
             let name = schema.table_name_lower.clone();

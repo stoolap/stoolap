@@ -71,7 +71,7 @@ use layout::is_closed;
 pub use layout::{HotCast, LayoutToken};
 pub use map_pool::clear_version_map_pools;
 pub use publication::{
-    ColumnClosure, GcAdmission, IndexBuildHold, ParkedPublication, PublishGuard, PublishHold,
+    ColumnClosure, CommitsHold, GcAdmission, ParkedPublication, PublishGuard, PublishHold,
 };
 pub use read::{CommitOf, Reader, VisibilityChecker, WriterState, UNSTAMPED};
 pub(crate) use read::{HotIds, HotRows, ScanFilter};
@@ -443,8 +443,9 @@ pub struct VersionStore {
     upsert_mutex: Arc<parking_lot::Mutex<()>>,
     /// Commits between their index updates and their versions being visible
     publishing: AtomicUsize,
-    /// Raised while an index is filled and added: a commit that would begin
-    /// publishing waits for it to fall; see `hold_commits_for_index`
+    /// Raised while an index is filled and added, or the table's name goes: a
+    /// commit that would begin publishing waits for it to fall; see
+    /// `hold_commits`
     index_build: AtomicBool,
     /// Publishes completed
     publish_epoch: AtomicU64,
