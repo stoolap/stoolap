@@ -15,12 +15,14 @@
 use crate::common::CompactArc;
 use crate::core::{Result, Row, RowVec, ROWID_SLOT};
 use crate::executor::context::ExecutionContext;
+use crate::expr::compiler::CompileContext;
 use crate::expr::program::{Program, SharedProgram};
 use crate::parser::ast::Expression;
 use crate::parser::{Identifier, Position, Token, TokenType};
 use crate::storage::traits::result::ExecutorResult;
 use crate::storage::traits::{Engine, QueryResult, Transaction};
 use smallvec::SmallVec;
+use std::cell::OnceCell;
 
 use super::Executor;
 
@@ -61,19 +63,10 @@ impl Executor {
     /// A write to `table`, refused on a history table whatever rows it
     /// finds: its `returning` with each star written as the columns it
     /// shows, when the table hides one; None when it hides none. An error
-    /// when a reference binds to the written row's hidden column
+    /// when [`returning_programs`] would read the written row's hidden column
     pub(super) fn write_admitted(
         &self,
         table: &str,
-        returning: &[Expression],
-    ) -> Result<Option<Vec<Expression>>> {
-        self.write_admitted_as(table, table, returning)
-    }
-
-    pub(super) fn write_admitted_as(
-        &self,
-        table: &str,
-        scope: &str,
         returning: &[Expression],
     ) -> Result<Option<Vec<Expression>>> {
         if !self.engine.has_versioned_tables() {
@@ -86,10 +79,32 @@ impl Executor {
         let Ok(schema) = self.engine.get_table_schema(table) else {
             return Ok(None);
         };
-        if schema.versioning_column().is_none() {
+        let Some((at, hidden)) = schema.versioning_column() else {
             return Ok(None);
+        };
+        let names = OnceCell::new();
+        let mut read = false;
+        for expr in returning {
+            crate::parser::reads::visit_column_refs(expr, &mut |name| {
+                let own = match name {
+                    Expression::Identifier(id) => &id.value_lower,
+                    Expression::QualifiedIdentifier(q) => &q.name.value_lower,
+                    _ => return,
+                };
+                // The compiler lowers a name again, and no other name reads the
+                // column: most statements then build no names
+                if own.to_lowercase().ends_with(hidden.name_lower.as_str()) {
+                    let names = names.get_or_init(|| {
+                        CompileContext::with_global_registry(schema.column_names_owned())
+                    });
+                    let column = names.reference(name).and_then(|name| name.row_column());
+                    read |= column.is_some_and(|column| usize::from(column) == at);
+                }
+            });
         }
-        Self::check_flat_returning(&schema, scope, returning)?;
+        if read {
+            hidden.refuse_hidden("RETURNING")?;
+        }
         let column = |name: &str| {
             let token = Token::new(TokenType::Identifier, name, Position::default());
             Expression::Identifier(Identifier {
