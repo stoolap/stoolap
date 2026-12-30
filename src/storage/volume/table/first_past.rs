@@ -96,8 +96,12 @@ impl SegmentedTable {
                     continue;
                 }
                 let mut side = def.as_ref().and_then(|def| {
+                    let Some(file) = cs.side_for(def, Capability::Equality) else {
+                        READS.count(&READS.ineligible, 1);
+                        return None;
+                    };
                     Some(KeySide {
-                        file: cs.side_for(def, Capability::Equality)?,
+                        file,
                         identity: def.identity,
                         range: None,
                     })
@@ -134,6 +138,9 @@ impl SegmentedTable {
                             "a sealed volume left its view",
                         ));
                     };
+                    if side.is_some() {
+                        READS.count(&READS.reloads, 1);
+                    }
                     loaded = volume;
                     // Its sorted columns can be searched now
                     let (skip, first, last) = prune(&loaded)?;
@@ -230,7 +237,6 @@ impl SegmentedTable {
             if !past || !cs.is_visible(at) || !shows(id)? {
                 return Ok(true);
             }
-            READS.count(&READS.rows, 1);
             *first = Some((id, at));
             Ok(!in_order)
         };
@@ -260,17 +266,19 @@ impl SegmentedTable {
                         range.1
                     };
                     reader.walk((from, to));
-                    while let Some(window) = reader.next_window().map_err(side_error)? {
+                    'walk: while let Some(window) = reader.next_window().map_err(side_error)? {
                         READS.count(&READS.windows, 1);
                         READS.count(&READS.candidates, window.len() as u64);
                         for &at in window {
                             deadline.charge(DeadlineSite::StorageRead, 1)?;
                             if !ask(&mut first, at as usize)? {
-                                return Ok(first);
+                                break 'walk;
                             }
                         }
                     }
-                    if first.is_none() && to < range.1 {
+                    if first.is_some() {
+                        READS.count(&READS.rows, 1);
+                    } else if to < range.1 {
                         // The first position beyond `end` is a future version, not an answer.
                         reader.walk((to, to + 1));
                         if let Some(&at) = reader
@@ -278,6 +286,7 @@ impl SegmentedTable {
                             .map_err(side_error)?
                             .and_then(|w| w.first())
                         {
+                            READS.count(&READS.windows, 1);
                             lower_ceiling(at as usize);
                         }
                     }

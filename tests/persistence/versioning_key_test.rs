@@ -69,8 +69,37 @@ fn read(db: &Database, key: i64, time: i64) -> Result<Vec<i64>, Error> {
     numbers(db, READ, vec![Value::Integer(key), Value::Integer(time)])
 }
 
+fn check_index_reads<T>(db: &Database, expected: &[(&str, u64)], query: impl FnOnce() -> T) -> T {
+    let snapshot = || {
+        let rows = db.query("PRAGMA index_read_stats", ()).unwrap();
+        let names = rows.columns().to_vec();
+        let row = rows.into_iter().next().unwrap().unwrap();
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(at, name)| (name, row.get::<i64>(at).unwrap()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let before = snapshot();
+    let thread = fp::thread_index_reads();
+    let result = query();
+    let after = snapshot();
+    for (name, now) in fp::thread_index_reads() {
+        let count = expected
+            .iter()
+            .find(|&&(key, _)| key == name)
+            .map_or(0, |&(_, n)| n);
+        assert_eq!(now - thread[name], count, "{name}: {expected:?}");
+        assert!(
+            after[name] - before[name] >= count as i64,
+            "PRAGMA {name}: {expected:?}"
+        );
+    }
+    result
+}
+
 #[test]
-fn a_cold_history_key_miss_probes_the_side_file_without_loading_the_volume() {
+fn keyed_history_counts_side_file_reads_and_each_fallback() {
     let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
@@ -84,32 +113,59 @@ fn a_cold_history_key_miss_probes_the_side_file_without_loading_the_volume() {
     run(&db, "PRAGMA CHECKPOINT");
     assert_eq!(db.engine().cold_volumes_for_test("t_history"), (1, 1));
 
-    let misses = fp::thread_index_reads()["misses"];
     let loads = fp::volume_loads();
-    let mut missed_side = false;
-    for key in (3..4000).step_by(2) {
-        assert!(read(&db, key, since).unwrap().is_empty());
-        if fp::thread_index_reads()["misses"] > misses {
-            missed_side = true;
-            break;
+    check_index_reads(&db, &[("probes", 1), ("misses", 1)], || {
+        let misses = fp::thread_index_reads()["misses"];
+        for key in (3..4000).step_by(2) {
+            assert!(read(&db, key, since).unwrap().is_empty());
+            if fp::thread_index_reads()["misses"] > misses {
+                return;
+            }
         }
-    }
-    assert!(
-        missed_side,
-        "no absent key passed the history volume's Bloom filter"
-    );
+        panic!("no absent key passed the history volume's Bloom filter");
+    });
     assert_eq!(
         fp::volume_loads(),
         loads,
         "a side file miss loaded the history"
     );
 
-    assert_eq!(read(&db, 2, since).unwrap(), [2, 1, since]);
+    let hit = |db: &Database| assert_eq!(read(db, 2, since).unwrap(), [2, 1, since]);
+    let side = [
+        ("probes", 1),
+        ("candidates", 1),
+        ("rows", 1),
+        ("windows", 1),
+    ];
+    let mut cold = side.to_vec();
+    cold.push(("reloads", 1));
+    check_index_reads(&db, &cold, || hit(&db));
     assert_eq!(
         fp::volume_loads().0,
         loads.0 + 1,
         "a side file hit loads the history"
     );
+    check_index_reads(&db, &side, || hit(&db));
+    {
+        let _restore = RestoreSideCache(INDEX_PAGES.stats().budget_bytes);
+        run(&db, "PRAGMA INDEX_CACHE_MB = 0");
+        check_index_reads(&db, &[("refused", 1)], || hit(&db));
+    }
+    db.close().unwrap();
+    drop(db);
+    remove_history_side_file(dir.path());
+    let db = open(dir.path());
+    check_index_reads(&db, &[("ineligible", 1)], || hit(&db));
+}
+
+fn remove_history_side_file(dir: &Path) {
+    let history = table_dir_named(&dir.join("volumes"), "t_history").unwrap();
+    let file = std::fs::read_dir(history)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sidx"))
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
 }
 
 struct RestoreSideCache(u64);
@@ -151,7 +207,7 @@ fn a_history_walk_does_not_ask_for_a_version_after_the_time_range() {
             after["refused"] - before["refused"],
         )
     };
-    let side = asked(&db);
+    let side = check_index_reads(&db, &[("probes", 1), ("windows", 1)], || asked(&db));
     let refused = {
         let _restore = RestoreSideCache(INDEX_PAGES.stats().budget_bytes);
         run(&db, "PRAGMA INDEX_CACHE_MB = 0");
@@ -159,13 +215,7 @@ fn a_history_walk_does_not_ask_for_a_version_after_the_time_range() {
     };
     db.close().unwrap();
     drop(db);
-    let history = table_dir_named(&dir.path().join("volumes"), "t_history").unwrap();
-    let file = std::fs::read_dir(history)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.extension().is_some_and(|ext| ext == "sidx"))
-        .unwrap();
-    std::fs::remove_file(file).unwrap();
+    remove_history_side_file(dir.path());
     let without = asked(&open(dir.path()));
     assert_eq!([side, refused, without], [(0, 1, 0), (0, 0, 1), (0, 0, 0)]);
 }
