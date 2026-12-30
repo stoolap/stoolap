@@ -1533,6 +1533,11 @@ impl VolumeScanner {
     /// once it has asked for as many rows as those cost
     #[inline(never)]
     fn load_shown(&mut self) -> Result<()> {
+        if self.stop_key.is_some() && self.past_stop_key(self.current_idx)? {
+            self.stopped_at = Some(self.current_idx);
+            self.current_idx = self.end_idx;
+            return Ok(());
+        }
         let Some(hidden) = &self.hidden else {
             return Ok(());
         };

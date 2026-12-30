@@ -23,7 +23,7 @@ use stoolap::core::{IsolationLevel, Value};
 use stoolap::executor::{Deadline, DeadlineSite};
 use stoolap::storage::traits::Engine;
 use stoolap::test_failpoints::{
-    an_hour_away, hidden_row_markings, keep_deadlines, pass_deadline_after_here,
+    an_hour_away, hidden_row_markings, keep_deadlines, pass_deadline_after_here, top_k_cold_rows,
 };
 use stoolap::{Database, Error};
 
@@ -153,6 +153,54 @@ fn a_short_or_selective_or_backward_read_marks_nothing() {
         ((9_994, 49_994_985, 49_994_985), 0),
         "backward"
     );
+}
+
+#[test]
+fn an_ordered_limit_stops_before_marking_a_deleted_run() {
+    let dir = tempfile::tempdir().unwrap();
+    for deleted in [2_000, 6_000] {
+        let db = sealed(&dir.path().join(deleted.to_string()), 1, 1);
+        db.execute("DELETE FROM t WHERE v BETWEEN 1 AND $1", (deleted,))
+            .unwrap();
+        let sql = "SELECT id, v FROM t ORDER BY v ASC LIMIT 1";
+        let plan = db.query(&format!("EXPLAIN {sql}"), ()).unwrap();
+        assert!(plan
+            .map(Result::unwrap)
+            .any(|row| row.get::<String>(0).unwrap().contains("TopK t v ASC")));
+        assert_eq!(read(&db, sql), ((1, 0, 0), 0), "{deleted} deletes");
+    }
+}
+
+#[test]
+fn a_descending_limit_stops_at_a_deleted_row_past_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed(dir.path(), 1, 1);
+    db.execute("DELETE FROM t WHERE v BETWEEN 3999 AND 9998", ())
+        .unwrap();
+    let before = top_k_cold_rows();
+    assert_eq!(
+        read(&db, "SELECT id, v FROM t ORDER BY v DESC LIMIT 1"),
+        ((1, 9_999, 9_999), 0)
+    );
+    assert_eq!(top_k_cold_rows() - before, 1);
+}
+
+#[test]
+fn an_ordered_limit_checks_the_key_where_a_hidden_run_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed(dir.path(), 1, 0);
+    fill(&db, 1, 0, ROWS - 1, "value / 2");
+    db.execute(
+        "DELETE FROM t WHERE id BETWEEN 1 AND 2 OR id BETWEEN 9996 AND 9998",
+        (),
+    )
+    .unwrap();
+    for (order, expected) in [("ASC", (1, 0, 0)), ("DESC", (1, 4_999, 9_999))] {
+        let before = top_k_cold_rows();
+        let sql = format!("SELECT id, w FROM t ORDER BY w {order} LIMIT 1");
+        assert_eq!(read(&db, &sql), (expected, 0), "{order}");
+        assert_eq!(top_k_cold_rows() - before, 1, "{order}");
+    }
 }
 
 #[test]
