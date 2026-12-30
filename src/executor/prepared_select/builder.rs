@@ -1194,7 +1194,7 @@ impl Builder<'_> {
             BlockSource::Values(values, _) => {
                 !(values.rows.iter().flatten()).any(|v| expression_draws_per_call(v, registry))
             }
-            BlockSource::AsOf(_, as_of) => !expression_draws_per_call(&as_of.value, registry),
+            BlockSource::AsOf(source) => !expression_draws_per_call(&source.as_of.value, registry),
             BlockSource::Function(function, _) => {
                 registry.table_volatility(&function.function.value) != Volatility::PerCall
                     && !(function.arguments.iter()).any(|a| expression_draws_per_call(a, registry))
@@ -1361,8 +1361,8 @@ impl Builder<'_> {
         Ok(Some((source, named)))
     }
 
-    /// How `entry` is read under the scopes `outer`, a table function's range
-    /// narrowed by `where_clause`
+    /// How `entry` is read under the scopes `outer`, the range of a table
+    /// function and the rows of a table read AS OF narrowed by `where_clause`
     pub(super) fn entry_read(
         &mut self,
         entry: &Expression,
@@ -1412,11 +1412,15 @@ impl Builder<'_> {
                         match as_of {
                             // A table read AS OF is a source read once per run
                             Some(as_of) => FromEntry::Source(
-                                Some(name),
-                                BlockSource::AsOf(
-                                    ts.name.value_lower.clone(),
-                                    Box::new(as_of.clone()),
-                                ),
+                                Some(name.clone()),
+                                BlockSource::AsOf(Box::new(AsOfSource {
+                                    table: ts.name.value_lower.clone(),
+                                    as_of: as_of.clone(),
+                                    scope: name,
+                                    hidden: schema.versioning_index(),
+                                    where_: where_clause.cloned(),
+                                    needed: None,
+                                })),
                                 schema.column_names_owned().to_vec(),
                             ),
                             None => FromEntry::Table(ts.name.value_lower.clone(), name, schema),
@@ -1502,10 +1506,13 @@ impl Builder<'_> {
         let picks = grouped_block(sq) || !matches!(form, Form::Scalar);
         // A source's columns have no type, as a statement's own source's
         let over_source = |name: Option<SmartString>, source: BlockSource, columns: Vec<String>| {
-            let schema = CompactArc::new(untyped_schema(
-                name.as_deref().unwrap_or_default(),
-                &columns,
-            ));
+            let mut schema = untyped_schema(name.as_deref().unwrap_or_default(), &columns);
+            if let BlockSource::AsOf(as_of) = &source
+                && let Some(at) = as_of.hidden
+            {
+                schema.columns[at].hidden = true;
+            }
+            let schema = CompactArc::new(schema);
             let scope = ScopeTable::of(name, &schema);
             (None, Some(source), schema, scope)
         };
@@ -1530,7 +1537,17 @@ impl Builder<'_> {
                     let scope = ScopeTable::of_table(name, &schema, names_rowid(sq))?;
                     (Some(table), None, schema, scope)
                 }
-                FromEntry::Source(name, source, columns) => over_source(name, source, columns),
+                FromEntry::Source(name, mut source, columns) => {
+                    if let BlockSource::AsOf(source) = &mut source {
+                        let lower: Vec<_> = columns.iter().map(|c| c.to_lowercase()).collect();
+                        source.needed = needed_columns(
+                            sq,
+                            sq.where_clause.as_deref(),
+                            lower.iter().map(String::as_str),
+                        );
+                    }
+                    over_source(name, source, columns)
+                }
             },
         };
         if volatile_alias_keys(sq, registry, Some(&scope.lower), exists) {

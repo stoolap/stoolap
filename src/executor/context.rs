@@ -20,7 +20,7 @@
 use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::time_compat::Instant;
 use crate::common::KeyMap;
-use crate::storage::mvcc::commit_log::HistoricalCut;
+use crate::executor::as_of::StatementCut;
 use crate::storage::mvcc::registry::StatementView;
 use crate::storage::traits::transaction::{StatementTable, TableUse};
 use lru::LruCache;
@@ -670,9 +670,9 @@ pub struct ExecutionContext {
     /// The LIMIT and OFFSET subqueries a statement read before its rows,
     /// behind an Arc, as few statements have one
     read_counts: Option<Arc<ReadCounts>>,
-    /// The bounds every AS OF of the statement resolves against, taken at
-    /// its start; behind an Arc, as few statements have one
-    historical_cut: Option<Arc<HistoricalCut>>,
+    /// The cut every AS OF of the statement resolves against, taken at its
+    /// start; behind an Arc, as few statements have one
+    historical_cut: Option<Arc<StatementCut>>,
     /// Whether the statement is an autocommit SELECT under a view it took
     /// itself, whose result may read a set past the call; no statement
     /// inside it is one
@@ -1059,13 +1059,13 @@ impl ExecutionContext {
         Some(ctx)
     }
 
-    /// The bounds the statement's AS OF reads resolve against, if it took them
-    pub(crate) fn historical_cut(&self) -> Option<HistoricalCut> {
-        self.historical_cut.as_deref().copied()
+    /// The cut the statement's AS OF reads resolve against, if it took one
+    pub(crate) fn historical_cut(&self) -> Option<&StatementCut> {
+        self.historical_cut.as_deref()
     }
 
-    /// This context with the statement's AS OF bounds
-    pub(crate) fn into_historical_cut(mut self, cut: HistoricalCut) -> Self {
+    /// This context with the cut the statement's AS OF reads resolve against
+    pub(crate) fn into_historical_cut(mut self, cut: StatementCut) -> Self {
         self.historical_cut = Some(Arc::new(cut));
         self
     }

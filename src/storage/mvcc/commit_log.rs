@@ -63,6 +63,21 @@ pub struct HistoricalCut {
     /// The ordinal a completion last went unrecorded at: the newest point
     /// is then not extended to the cut
     skipped_at: u64,
+    /// The stamp of the versioned commit that was not complete at the cut
+    stamp_in_flight: Option<i64>,
+}
+
+impl HistoricalCut {
+    /// The time the statement treats as now: every later stamp is above it
+    pub(crate) fn now(&self) -> i64 {
+        self.now
+    }
+
+    /// The stamp of the versioned commit not complete at the cut, when rows
+    /// valid at `time` may be its own
+    pub(crate) fn stamp_in_flight_at(&self, time: i64) -> Option<i64> {
+        self.stamp_in_flight.filter(|&stamp| stamp <= time)
+    }
 }
 
 /// A point K: what had completed when the K-th commit did
@@ -195,8 +210,9 @@ impl CommitLog {
         time
     }
 
-    /// Appends a completion. Called under the transactions lock
-    pub fn append(&self, completion: Completion, clock: i64) {
+    /// Appends a completion and gives its time. Called under the
+    /// transactions lock
+    pub fn append(&self, completion: Completion, clock: i64) -> i64 {
         let time = self.next_time(clock);
         if !self.prepared.load(Ordering::Acquire) {
             // Before the first commit only history events complete: the open
@@ -204,7 +220,7 @@ impl CommitLog {
             self.open_seq
                 .store(completion.completed_through, Ordering::Release);
             self.open_time.store(time, Ordering::Release);
-            return;
+            return time;
         }
         let k = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Relaxed);
@@ -214,7 +230,7 @@ impl CommitLog {
             self.bound
                 .fetch_max(completion.commit_seq, Ordering::Release);
             self.skipped_at.store(k, Ordering::Release);
-            return;
+            return time;
         };
         if k - tail >= self.capacity as u64 {
             let evicted = slot.commit_seq.load(Ordering::Relaxed);
@@ -230,11 +246,22 @@ impl CommitLog {
         slot.assigned_through
             .store(completion.assigned_through, Ordering::Release);
         self.head.store(k + 1, Ordering::Release);
+        time
     }
 
-    /// A statement's cut, `completed_through` read with it. Called under
-    /// the transactions lock
-    pub fn cut(&self, clock: i64, completed_through: i64) -> HistoricalCut {
+    /// The largest time handed out or promised
+    pub fn latest_time(&self) -> i64 {
+        self.time_floor.load(Ordering::Acquire)
+    }
+
+    /// A statement's cut, `completed_through` and the versioned commit in
+    /// flight read with it. Called under the transactions lock
+    pub fn cut(
+        &self,
+        clock: i64,
+        completed_through: i64,
+        stamp_in_flight: Option<i64>,
+    ) -> HistoricalCut {
         let now = clock.max(self.time_floor.load(Ordering::Relaxed));
         self.time_floor.store(now, Ordering::Release);
         HistoricalCut {
@@ -244,6 +271,7 @@ impl CommitLog {
             open_time: self.open_time.load(Ordering::Acquire),
             completed_through,
             skipped_at: self.skipped_at.load(Ordering::Acquire),
+            stamp_in_flight,
         }
     }
 
@@ -303,9 +331,7 @@ impl CommitLog {
         match low {
             // Every kept entry is later: the open point, unless entries
             // between it and the oldest kept one were evicted
-            k if k == tail && tail > 1 => {
-                Err(self.unavailable("older than the commit log reaches"))
-            }
+            k if k == tail && tail > 1 => Err(self.out_of_reach()),
             k if k == tail => self.point(0, touched, &cut),
             k => self.point(k - 1, touched, &cut),
         }
@@ -385,10 +411,10 @@ impl CommitLog {
     /// no evicted entry
     fn validate(&self, touched: u64, completed_through: i64) -> Result<()> {
         if touched < self.tail.load(Ordering::Acquire) {
-            return Err(self.unavailable("older than the commit log reaches"));
+            return Err(self.out_of_reach());
         }
         if completed_through < self.bound.load(Ordering::Acquire) {
-            return Err(self.unavailable("older than the commit log reaches"));
+            return Err(self.out_of_reach());
         }
         Ok(())
     }
@@ -401,8 +427,12 @@ impl CommitLog {
 
     /// The slot of an ordinal a completion was appended at
     fn kept(&self, k: u64) -> Result<&Slot> {
-        self.slot(k)
-            .ok_or_else(|| self.unavailable("older than the commit log reaches"))
+        self.slot(k).ok_or_else(|| self.out_of_reach())
+    }
+
+    /// The error for a time the log no longer reaches
+    pub fn out_of_reach(&self) -> Error {
+        self.unavailable("older than the commit log reaches")
     }
 
     fn unavailable(&self, why: &str) -> Error {
@@ -483,7 +513,7 @@ mod tests {
         for seq in 1..=last {
             complete(&log, seq);
         }
-        let cut = log.cut(wall_clock(), last);
+        let cut = log.cut(wall_clock(), last, None);
         assert!(
             log.point_at_time(i64::MAX, cut).is_err(),
             "the newest kept entry predates the unrecorded commits"

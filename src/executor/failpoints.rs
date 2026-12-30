@@ -34,6 +34,38 @@ pub(crate) fn as_of_resolving() {
     }
 }
 
+thread_local! {
+    static HISTORY_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next AS OF read has read a
+/// system-versioned table and is about to open its history table
+pub fn before_history_read(hook: impl FnOnce() + 'static) {
+    HISTORY_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn history_reading() {
+    if let Some(hook) = HISTORY_READ_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+thread_local! {
+    static HISTORY_MERGE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next AS OF read has read a history
+/// table and is about to add its rows to those of the table
+pub fn before_history_merge(hook: impl FnOnce() + 'static) {
+    HISTORY_MERGE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn history_read() {
+    if let Some(hook) = HISTORY_MERGE_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
 /// Run every text by its own plan, none shared by its literals
 pub static LITERAL_SHARING_OFF: AtomicBool = AtomicBool::new(false);
 
@@ -1425,6 +1457,7 @@ pub(crate) fn reset_executor() {
     KEY_READS_OFF.with(|off| off.set(false));
     ANALYZE_ROWS_COLLECTED_HOOK.with(|slot| *slot.borrow_mut() = None);
     AS_OF_RESOLVING_HOOK.with(|slot| *slot.borrow_mut() = None);
+    HISTORY_MERGE_HOOK.with(|slot| *slot.borrow_mut() = None);
     SELECT_TABLE_OPENED_HOOK.with(|slot| *slot.borrow_mut() = None);
     FK_CHILD_PROBE_HOOK.with(|slot| *slot.borrow_mut() = None);
     FK_PARENT_HOLD_HOOK.with(|slot| *slot.borrow_mut() = None);

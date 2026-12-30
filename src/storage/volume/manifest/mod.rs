@@ -669,6 +669,8 @@ impl StatementSnapshot {
 /// current thread holds it
 pub struct SealRead<'a> {
     _guard: parking_lot::RwLockReadGuard<'a, ()>,
+    /// A read under the fence asks its filter, an UPDATE its setter
+    _held: crate::storage::held::HeldLock,
 }
 
 impl Drop for SealRead<'_> {
@@ -1519,7 +1521,10 @@ impl SegmentManager {
         let guard = self.seal_fence.read();
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::volume::seal_fence_entered();
-        SealRead { _guard: guard }
+        SealRead {
+            _guard: guard,
+            _held: crate::storage::held::HeldLock::enter(),
+        }
     }
 
     /// Acquire the exclusive guard for the seal critical section.
@@ -1545,6 +1550,12 @@ impl SegmentManager {
             self.seal_fence.try_write()
         };
         held
+    }
+
+    /// Whether the seal fence is held for a seal, or one waits for it
+    #[cfg(feature = "test-failpoints")]
+    pub(crate) fn seal_at_fence(&self) -> bool {
+        self.seal_fence.try_read().is_none()
     }
 
     /// Current generation of the segment set. Incremented when a segment is

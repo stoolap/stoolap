@@ -52,10 +52,6 @@ fn each_statement_inside<'s>(stmt: &'s SelectStatement, f: &mut dyn FnMut(&'s Se
         GroupByModifier::GroupingSets(sets) => sets.as_slice(),
         _ => &[],
     };
-    let windows = stmt
-        .window_defs
-        .iter()
-        .flat_map(WindowDefinition::expressions);
     for expr in stmt
         .columns
         .iter()
@@ -67,10 +63,14 @@ fn each_statement_inside<'s>(stmt: &'s SelectStatement, f: &mut dyn FnMut(&'s Se
         .chain(stmt.order_by.iter().map(|o| &o.expression))
         .chain(stmt.limit.as_deref())
         .chain(stmt.offset.as_deref())
-        .chain(windows)
     {
         each_nested_statement(expr, f);
     }
+    // A named window runs as far as a window names it
+    let _ = Executor::try_for_each_used_window_value(stmt, &mut |value| {
+        each_nested_statement(value, f);
+        Ok::<(), std::convert::Infallible>(())
+    });
     stmt.set_operations.iter().for_each(|op| f(&op.right));
     stmt.with
         .iter()
@@ -81,16 +81,42 @@ fn each_statement_inside<'s>(stmt: &'s SelectStatement, f: &mut dyn FnMut(&'s Se
 /// Whether `stmt` reads a table AS OF anywhere: its FROM, a join side, or
 /// any statement inside it
 pub(crate) fn holds_as_of(stmt: &SelectStatement) -> bool {
-    fn from(source: &Expression) -> bool {
+    let mut holds = false;
+    each_as_of(stmt, &mut |_, _| holds = true);
+    holds
+}
+
+/// Each table `stmt` reads AS OF, at any depth
+pub(crate) fn each_as_of<'s>(
+    stmt: &'s SelectStatement,
+    f: &mut dyn FnMut(&'s SimpleTableSource, &'s AsOfClause),
+) {
+    fn from<'s>(source: &'s Expression, f: &mut dyn FnMut(&'s SimpleTableSource, &'s AsOfClause)) {
         match source {
-            Expression::TableSource(ts) => ts.as_of.is_some(),
-            Expression::JoinSource(join) => from(&join.left) || from(&join.right),
-            _ => false,
+            Expression::TableSource(table) => {
+                if let Some(as_of) = &table.as_of {
+                    f(table, as_of);
+                }
+            }
+            Expression::JoinSource(join) => {
+                from(&join.left, f);
+                from(&join.right, f);
+            }
+            _ => {}
         }
     }
-    let mut holds = stmt.table_expr.as_deref().is_some_and(from);
-    each_statement_inside(stmt, &mut |inside| holds = holds || holds_as_of(inside));
-    holds
+    if let Some(source) = stmt.table_expr.as_deref() {
+        from(source, f);
+    }
+    each_statement_inside(stmt, &mut |inside| each_as_of(inside, f));
+}
+
+/// Each table a subquery of `expr` reads AS OF, at any depth
+pub(crate) fn each_as_of_in<'s>(
+    expr: &'s Expression,
+    f: &mut dyn FnMut(&'s SimpleTableSource, &'s AsOfClause),
+) {
+    each_nested_statement(expr, &mut |inside| each_as_of(inside, f));
 }
 
 /// A CTE `stmt` reads AS OF, by the names the statements around it,
@@ -167,13 +193,6 @@ pub(crate) fn expr_cte_read_as_of(expr: &Expression, names: &[&str]) -> Option<S
         }
     });
     found
-}
-
-/// Whether a subquery of `expr` reads a table AS OF
-pub(crate) fn expr_holds_as_of(expr: &Expression) -> bool {
-    let mut holds = false;
-    each_nested_statement(expr, &mut |inside| holds = holds || holds_as_of(inside));
-    holds
 }
 
 /// Whether a statement inside `stmt`, at any depth, has its own WITH with

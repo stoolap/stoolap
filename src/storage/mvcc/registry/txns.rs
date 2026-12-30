@@ -16,6 +16,7 @@
 
 use smallvec::SmallVec;
 
+use super::spans::StampSpans;
 use super::status::TxnState;
 use super::view::LiveView;
 use crate::common::I64Map;
@@ -38,6 +39,8 @@ pub(super) struct TxnTable {
     /// Publications made outside a transaction's commit while it was open,
     /// in the order they began, settled by its end
     pub(super) parked: I64Map<ParkedList>,
+    /// The versioned commit in flight, and the spans of the completed ones
+    pub(super) spans: StampSpans,
 }
 
 /// The publications one transaction made outside its commit
@@ -76,7 +79,7 @@ impl ParkedList {
 }
 
 impl TxnTable {
-    pub(super) fn with_capacity(capacity: usize) -> Self {
+    pub(super) fn with_capacity(capacity: usize, spans: usize) -> Self {
         Self {
             map: I64Map::with_capacity(capacity),
             committing: SmallVec::new(),
@@ -84,6 +87,7 @@ impl TxnTable {
             next_view_id: 0,
             slotless: I64Map::new(),
             parked: I64Map::new(),
+            spans: StampSpans::new(spans),
         }
     }
 

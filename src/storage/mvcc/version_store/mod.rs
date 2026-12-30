@@ -937,7 +937,10 @@ impl VersionStore {
         if !uncommitted.is_empty() {
             return Err(crate::core::Error::TableHasActiveTransactions);
         }
-        after_check();
+        {
+            let _held = crate::storage::held::HeldLock::enter();
+            after_check();
+        }
         // A reader that trusts the indexes' order stands down while the
         // rows leave, and one that captured them before sees the epoch move
         // afterwards, as it does across a commit's publication

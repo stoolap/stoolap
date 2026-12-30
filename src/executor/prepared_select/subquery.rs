@@ -329,7 +329,7 @@ impl PreparedSubquery {
             (_, Some(BlockSource::View(name, ..) | BlockSource::Cte(name)), _) => name.to_string(),
             (_, Some(BlockSource::Derived(..)), _) => "a derived table".to_string(),
             (_, Some(BlockSource::Values(..)), _) => "VALUES".to_string(),
-            (_, Some(BlockSource::AsOf(name, _)), _) => format!("{name} AS OF"),
+            (_, Some(BlockSource::AsOf(source)), _) => format!("{} AS OF", source.table),
             (_, Some(BlockSource::Function(..)), _) => "a table function".to_string(),
             (_, None, Some(table)) => table.to_string(),
             (_, None, None) => "no table".to_string(),
@@ -419,9 +419,24 @@ pub(super) enum BlockSource {
         std::result::Result<SourcePrograms, Error>,
     ),
     /// A table read AS OF
-    AsOf(SmartString, Box<AsOfClause>),
+    AsOf(Box<AsOfSource>),
     /// A table function, with the WHERE's conjuncts that narrow its range
     Function(Box<FunctionTableSource>, Option<Box<Expression>>),
+}
+
+/// A table read AS OF, with what spares its read rows and columns
+#[derive(Debug)]
+pub(super) struct AsOfSource {
+    pub(super) table: SmartString,
+    pub(super) as_of: AsOfClause,
+    /// The name that qualifies its columns
+    pub(super) scope: SmartString,
+    /// The table's hidden column, which a star does not show
+    pub(super) hidden: Option<usize>,
+    /// Conditions every row it gives is asked later
+    pub(super) where_: Option<Expression>,
+    /// The columns read of its rows; None for all
+    pub(super) needed: Option<Vec<bool>>,
 }
 
 impl BlockSource {

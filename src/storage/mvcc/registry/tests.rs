@@ -14,6 +14,8 @@
 
 use super::status::{BASE_WORK, STATUS_SEGMENTS, STATUS_SEGMENT_LEN};
 use super::*;
+use crate::common::deadline::Deadline;
+use crate::storage::mvcc::commit_log::HistoricalCut;
 use crate::storage::VisibilityChecker;
 
 #[test]
@@ -990,4 +992,130 @@ fn a_snapshot_never_sees_a_commit_in_flight_at_its_begin() {
     assert!(registry.is_visible(b, reader));
     let (later, _) = registry.begin_transaction_at(IsolationLevel::SnapshotIsolation);
     assert!(registry.is_visible(a, later));
+}
+
+/// A versioned commit taken up to its stamp: its transaction and the stamp
+fn stamped(registry: &TransactionRegistry) -> (i64, i64) {
+    let (txn, _) = registry.begin_transaction();
+    let (_, stamp) = registry.start_versioned_commit(txn);
+    (txn, stamp.timestamp_nanos_opt().expect("a time of today"))
+}
+
+/// Whether a statement of both kinds of table is refused at `time`
+fn refused(registry: &TransactionRegistry, time: i64, cut: &HistoricalCut) -> Option<String> {
+    (registry.check_mixed_time(time, cut).err()).map(|error| error.to_string())
+}
+
+#[test]
+fn a_mixed_time_is_refused_from_the_stamp_to_the_completion() {
+    let registry = TransactionRegistry::new();
+    let empty = registry.historical_cut();
+    assert_eq!(empty.stamp_in_flight_at(empty.now()), None);
+    assert_eq!(refused(&registry, empty.now(), &empty), None);
+
+    let (txn, stamp) = stamped(&registry);
+    let during = registry.historical_cut();
+    assert_eq!(during.stamp_in_flight_at(during.now()), Some(stamp));
+    assert_eq!(during.stamp_in_flight_at(stamp - 1), None);
+    assert_eq!(refused(&registry, stamp - 1, &during), None);
+    let error = refused(&registry, stamp, &during).expect("in flight at the cut");
+    assert!(
+        error.contains("read at or before") && error.contains("still completing"),
+        "{error}"
+    );
+
+    registry.complete_commit(txn);
+    let completed = registry.commit_log.latest_time();
+    assert!(stamp < completed);
+    assert!(
+        refused(&registry, during.now(), &during).is_some(),
+        "the cut was taken before the completion"
+    );
+    let after = registry.historical_cut();
+    assert_eq!(after.stamp_in_flight_at(after.now()), None);
+    assert_eq!(refused(&registry, stamp - 1, &after), None);
+    let error = refused(&registry, stamp, &after).expect("inside the span");
+    let bound = chrono::DateTime::from_timestamp_nanos(completed).to_rfc3339();
+    assert!(error.contains(&format!("at or after {bound}")), "{error}");
+    assert!(refused(&registry, completed - 1, &after).is_some());
+    assert_eq!(refused(&registry, completed, &after), None);
+}
+
+#[test]
+fn a_commit_undone_or_unversioned_takes_no_span() {
+    let registry = TransactionRegistry::new();
+    let (txn, stamp) = stamped(&registry);
+    let (other, _) = registry.begin_transaction();
+    registry.commit_transaction(other);
+    let during = registry.historical_cut();
+    assert_eq!(
+        during.stamp_in_flight_at(during.now()),
+        Some(stamp),
+        "another commit's completion ended it"
+    );
+    registry.abort_transaction(txn);
+    let after = registry.historical_cut();
+    assert_eq!(after.stamp_in_flight_at(after.now()), None);
+    assert_eq!(refused(&registry, stamp, &after), None);
+}
+
+#[test]
+fn a_database_without_versioned_commits_makes_no_room_for_spans() {
+    let registry = TransactionRegistry::new();
+    for _ in 0..100 {
+        let (txn, _) = registry.begin_transaction();
+        registry.start_commit(txn);
+        registry.complete_commit(txn);
+    }
+    let room = |registry: &TransactionRegistry| registry.transactions.lock().spans.room();
+    assert_eq!(room(&registry), 0);
+    let (txn, _) = stamped(&registry);
+    registry.complete_commit(txn);
+    assert!(room(&registry) > 0);
+}
+
+#[test]
+fn a_wait_ends_with_the_commit_or_the_deadline() {
+    let registry = TransactionRegistry::new();
+    let (txn, stamp) = stamped(&registry);
+    assert!(
+        (registry.wait_for_stamp(stamp - 1, Deadline::NONE)).is_ok(),
+        "no such commit is in flight"
+    );
+    assert!(matches!(
+        registry.wait_for_stamp(stamp, Deadline::after_ms(10)),
+        Err(crate::core::Error::QueryCancelled)
+    ));
+    registry.complete_commit(txn);
+    assert!(registry.wait_for_stamp(stamp, Deadline::NONE).is_ok());
+
+    let (undone, stamp) = stamped(&registry);
+    let registry = Arc::new(registry);
+    let (told, tells) = std::sync::mpsc::channel();
+    let waiter = {
+        let registry = Arc::clone(&registry);
+        std::thread::spawn(move || {
+            #[cfg(feature = "test-failpoints")]
+            crate::storage::failpoints::mvcc::before_stamp_wait(move || {
+                told.send(()).expect("the test waits for it")
+            });
+            #[cfg(not(feature = "test-failpoints"))]
+            told.send(()).expect("the test waits for it");
+            registry.wait_for_stamp(stamp, Deadline::NONE)
+        })
+    };
+    tells.recv().expect("the waiter is about to wait");
+    registry.abort_transaction(undone);
+    assert!(waiter.join().expect("the waiter ends").is_ok());
+}
+
+#[test]
+fn a_restore_lets_every_earlier_span_go() {
+    let registry = TransactionRegistry::new();
+    let (txn, stamp) = stamped(&registry);
+    registry.complete_commit(txn);
+    registry.forget_stamp_spans();
+    let after = registry.historical_cut();
+    assert!(refused(&registry, stamp - 1, &after).is_some_and(|e| e.contains("commit log")));
+    assert_eq!(refused(&registry, after.now(), &after), None);
 }

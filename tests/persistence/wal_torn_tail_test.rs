@@ -55,7 +55,7 @@ fn wal_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The WAL file records are appended to: the one starting at the highest LSN
-fn wal_file(dir: &Path) -> PathBuf {
+pub(super) fn wal_file(dir: &Path) -> PathBuf {
     let start = |p: &PathBuf| -> u64 {
         let name = p.file_stem().unwrap().to_str().unwrap();
         name.rsplit_once("-lsn-")

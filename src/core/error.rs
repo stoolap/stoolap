@@ -94,6 +94,14 @@ pub enum Error {
     #[error("a truncate or drop overtook the statement's view; retry the statement")]
     ViewOvertaken,
 
+    /// An AS OF read met a commit still completing where it cannot wait for
+    /// it: the commit may be waiting for what the call runs inside
+    #[error(
+        "AS OF TIMESTAMP reads a time that a commit still completing may write, and cannot wait \
+         for it inside {inside}; retry the statement"
+    )]
+    CommitInFlight { inside: &'static str },
+
     /// Table column count mismatch
     #[error("table columns don't match, expected {expected}, got {got}")]
     TableColumnsNotMatch { expected: usize, got: usize },
@@ -386,6 +394,7 @@ impl Error {
             Error::SchemaChanged { .. } => "schema_changed",
             Error::TableReadOnly { .. } => "table_read_only",
             Error::ViewOvertaken => "view_overtaken",
+            Error::CommitInFlight { .. } => "commit_in_flight",
             Error::TableColumnsNotMatch { .. } => "table_columns_not_match",
             Error::TableHasActiveTransactions => "table_has_active_transactions",
             Error::TableHasOpenTransactionRows { .. } => "table_has_open_transaction_rows",
@@ -607,9 +616,9 @@ impl Error {
     }
 
     /// Whether the statement that failed may succeed when run again: another
-    /// transaction's write was in the way, or its view was overtaken. After a
-    /// failed COMMIT that is the whole transaction, from a new BEGIN; never
-    /// a statement that already succeeded
+    /// transaction's write or commit was in the way, or its view was
+    /// overtaken. After a failed COMMIT that is the whole transaction, from
+    /// a new BEGIN; never a statement that already succeeded
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -617,6 +626,7 @@ impl Error {
                 | Error::TransactionAborted
                 | Error::SchemaChanged { .. }
                 | Error::ViewOvertaken
+                | Error::CommitInFlight { .. }
         )
     }
 }

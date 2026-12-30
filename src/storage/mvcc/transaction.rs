@@ -588,12 +588,10 @@ impl MvccTransaction {
             let (seq, fence) = self.start_plain_commit();
             return Ok((seq, fence, None));
         }
-        if registry.ddl_serial().is_owned_by_current_thread() {
+        if let Err(error) = registry.check_versioned_turn("COMMIT writing a system-versioned table")
+        {
             self.abort_unpublished_commit(None);
-            return Err(Error::NotSupported(
-                "COMMIT writing a system-versioned table inside a function another DDL statement calls"
-                    .to_string(),
-            ));
+            return Err(error);
         }
         self.wait_to_commit();
         let turn = registry.versioned_turn();

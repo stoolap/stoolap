@@ -22,6 +22,7 @@
 //! Memory: O(active_transactions + aborted_transactions)
 
 mod gc;
+mod spans;
 mod status;
 mod txns;
 mod view;
@@ -32,12 +33,13 @@ use std::sync::atomic::{
 };
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use super::commit_log::{wall_clock, CommitLog, Completion, COMMIT_LOG_CAPACITY};
 use crate::common::I64Map;
 use crate::core::IsolationLevel;
 
+use spans::StampSpans;
 use status::{slot_open, TxnStatusTable, SLOT_ABORTED, SLOT_ID_LIMIT};
 use txns::{ParkedList, TxnTable};
 use view::SnapshotCut;
@@ -128,6 +130,14 @@ pub struct TransactionRegistry {
     /// begins or ends a history; taken before the DDL guard
     versioned_turn: parking_lot::FairMutex<()>,
 
+    /// Told when the versioned commit in flight is visible or undone;
+    /// waited on with the transactions lock
+    stamp_ended: Condvar,
+
+    /// Whether the next versioned commit brings room for more spans: read
+    /// outside the transactions lock, so none is allocated under it
+    span_chunk_wanted: AtomicBool,
+
     /// Versioned tables have been published since the last open or restore.
     pub(crate) versioned: AtomicBool,
 
@@ -153,7 +163,7 @@ impl TransactionRegistry {
     /// Creates a new transaction registry with pre-allocated capacity.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            transactions: Mutex::new(TxnTable::with_capacity(capacity)),
+            transactions: Mutex::new(TxnTable::with_capacity(capacity, log_capacity())),
             snapshot_seqs: Mutex::new(I64Map::new()),
             snapshots: Mutex::new(I64Map::new()),
             snapshot_count: AtomicUsize::new(0),
@@ -173,6 +183,8 @@ impl TransactionRegistry {
             destructions_active: AtomicU32::new(0),
             commit_log: CommitLog::new(log_capacity()),
             versioned_turn: parking_lot::FairMutex::new(()),
+            stamp_ended: Condvar::new(),
+            span_chunk_wanted: AtomicBool::new(true),
             versioned: AtomicBool::new(false),
             ddl_serial: Arc::new(parking_lot::ReentrantMutex::new(())),
         }
@@ -331,22 +343,27 @@ impl TransactionRegistry {
     }
 
     /// Takes the data stamp in the same lock section as the commit sequence.
+    /// The caller holds the versioned turn: one such commit is in flight at
+    /// a time, and a reader finds it in its cut or meets a later stamp
     pub(crate) fn start_versioned_commit(
         &self,
         txn_id: i64,
     ) -> (i64, chrono::DateTime<chrono::Utc>) {
+        let spare = (self.span_chunk_wanted.load(Ordering::Relaxed)).then(StampSpans::chunk);
         let mut txns = self.transactions.lock();
         let seq = self.start_commit_in(&mut txns, txn_id);
-        (seq, self.next_stamp())
+        let stamp = self.commit_log.next_time(wall_clock());
+        // Only a commit the table tracks tells its end
+        if txns.committing.last() == Some(&seq) {
+            txns.spans.begin(stamp, seq, spare);
+            self.span_chunk_wanted.store(false, Ordering::Relaxed);
+        }
+        (seq, chrono::DateTime::from_timestamp_nanos(stamp))
     }
 
     /// The stamp of a DDL that starts a history, in the same clock as commits.
     pub(crate) fn take_stamp(&self) -> chrono::DateTime<chrono::Utc> {
         let _txns = self.transactions.lock();
-        self.next_stamp()
-    }
-
-    fn next_stamp(&self) -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::from_timestamp_nanos(self.commit_log.next_time(wall_clock()))
     }
 
@@ -381,7 +398,12 @@ impl TransactionRegistry {
             let seq = txns.get(txn_id).map(|e| e.commit_seq()).unwrap_or(0);
             if seq > 0 {
                 txns.uncommitting(seq);
-                self.log_completion(&txns, txn_id, seq);
+                let completed = self.log_completion(&txns, txn_id, seq);
+                if txns.spans.complete(seq, completed) {
+                    self.span_chunk_wanted
+                        .store(txns.spans.wants_chunk(), Ordering::Relaxed);
+                    self.stamp_ended.notify_all();
+                }
             }
 
             // Store commit_seq for snapshot isolation while holding transactions lock
@@ -472,6 +494,9 @@ impl TransactionRegistry {
                 *state = TxnState::new_aborted();
                 if let Some(seq) = committing {
                     txns.uncommitting(seq);
+                    if txns.spans.undone(seq) {
+                        self.stamp_ended.notify_all();
+                    }
                 }
                 self.status.set(txn_id, SLOT_ABORTED);
                 if committing.is_some() {
@@ -684,9 +709,9 @@ impl TransactionRegistry {
 
     /// Records a completion in the commit log, in the lock section that
     /// makes it visible; `commit_seq` has left the in-flight list
-    /// The time is read here, in that section: read before it, a reader
-    /// could see the commit absent at a later time
-    fn log_completion(&self, txns: &TxnTable, txn_id: i64, commit_seq: i64) {
+    /// The time, which it gives back, is read here, in that section: read
+    /// before it, a reader could see the commit absent at a later time
+    fn log_completion(&self, txns: &TxnTable, txn_id: i64, commit_seq: i64) -> i64 {
         let clock = wall_clock();
         let assigned_through = self.next_sequence.load(Ordering::Acquire);
         let completion = Completion {
@@ -695,7 +720,7 @@ impl TransactionRegistry {
             completed_through: Self::completed_through(txns, assigned_through),
             assigned_through,
         };
-        self.commit_log.append(completion, clock);
+        self.commit_log.append(completion, clock)
     }
 
     /// Waits for active transactions to complete with timeout.

@@ -126,7 +126,8 @@ impl MVCCEngine {
     /// commit that holds the turn may wait for the guard, never the other
     /// way round
     pub(crate) fn versioning_turn(&self) -> Result<FairMutexGuard<'_, ()>> {
-        self.refuse_inside_ddl_statement("a DDL statement")?;
+        self.registry
+            .check_versioned_turn("DDL changing system versioning or its history")?;
         Ok(self.registry.versioned_turn())
     }
 

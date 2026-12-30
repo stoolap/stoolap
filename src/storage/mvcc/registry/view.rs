@@ -19,11 +19,15 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 
+use super::spans::SpanAt;
 use super::status::TxnStatus;
 use super::txns::TxnTable;
 use super::TransactionRegistry;
-use crate::core::Error;
+use crate::common::deadline::Deadline;
+use crate::common::time_compat::Instant;
+use crate::core::{Error, Value};
 use crate::storage::mvcc::commit_log::{wall_clock, HistoricalCut, ReadPoint};
+use crate::storage::mvcc::txn_gate::TxnGate;
 
 /// What the registry keeps of a live statement view
 #[derive(Clone, Copy)]
@@ -336,7 +340,107 @@ impl TransactionRegistry {
     pub fn historical_cut(&self) -> HistoricalCut {
         let txns = self.transactions.lock();
         let completed = Self::completed_through(&txns, self.next_sequence.load(Ordering::Acquire));
-        self.commit_log.cut(wall_clock(), completed)
+        (self.commit_log).cut(wall_clock(), completed, txns.spans.in_flight())
+    }
+
+    /// Waits until the versioned commit stamped `stamp` is visible or
+    /// undone; an error to retry where that commit may wait for this thread
+    pub(crate) fn wait_for_stamp(&self, stamp: i64, deadline: Deadline) -> crate::core::Result<()> {
+        let mut txns = self.transactions.lock();
+        if txns.spans.in_flight() != Some(stamp) {
+            return Ok(());
+        }
+        if let Some(inside) = self.may_hold_a_commit_up() {
+            return Err(Error::CommitInFlight { inside });
+        }
+        #[cfg(feature = "test-failpoints")]
+        parking_lot::MutexGuard::unlocked(
+            &mut txns,
+            crate::storage::failpoints::mvcc::stamp_waited_for,
+        );
+        while txns.spans.in_flight() == Some(stamp) {
+            deadline.check()?;
+            match deadline.instant() {
+                None => self.stamp_ended.wait(&mut txns),
+                Some(at) => {
+                    let left = at.saturating_duration_since(Instant::now());
+                    // wasm32, where it panics, was refused above
+                    #[allow(clippy::disallowed_methods)]
+                    self.stamp_ended.wait_for(&mut txns, left);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What this thread runs inside that a commit past its stamp may wait
+    /// for: the DDL guard an index build holds, a write through a handle, a
+    /// statement's locks that a function or a closure it calls runs under,
+    /// or the thread pool. None for a statement run on its own
+    fn may_hold_a_commit_up(&self) -> Option<&'static str> {
+        if self.ddl_serial.is_owned_by_current_thread() {
+            return Some("a DDL statement");
+        }
+        if TxnGate::admits_here() {
+            return Some("a write");
+        }
+        if crate::storage::held::holds_lock() {
+            return Some("another statement");
+        }
+        // A worker sees no lock of the thread that waits for it, and a
+        // commit may want the pool that waiting workers would fill
+        #[cfg(feature = "parallel")]
+        if rayon::current_thread_index().is_some() {
+            return Some("the thread pool");
+        }
+        // One thread runs both: the commit cannot go on
+        cfg!(target_arch = "wasm32").then_some("the only thread")
+    }
+
+    /// An error when a statement that reads system-versioned tables and
+    /// others at `time`, at most its cut's now, has no single answer: a
+    /// commit stamped at or before `time` completed after it, or had not at
+    /// `cut`. It asks of no table which ones the commit wrote: a reader of
+    /// two commits may see the later one alone just the same
+    pub(crate) fn check_mixed_time(
+        &self,
+        time: i64,
+        cut: &HistoricalCut,
+    ) -> crate::core::Result<()> {
+        // As a TIMESTAMP is written, to be read AS OF
+        let at = |nanos| Value::Timestamp(chrono::DateTime::from_timestamp_nanos(nanos));
+        let inside = |stamp: i64, end: String| {
+            Err(Error::invalid_argument(format!(
+                "read at or before {}, or {end}: AS OF TIMESTAMP {} falls inside a commit to a \
+                 system-versioned table, where a statement that also reads a table without \
+                 system versioning has no single answer; either bound may be out of reach",
+                at(stamp - 1),
+                at(time),
+            )))
+        };
+        if let Some(stamp) = cut.stamp_in_flight_at(time) {
+            return inside(
+                stamp,
+                "once that commit, still completing, is done".to_string(),
+            );
+        }
+        // A commit that began after the cut has a stamp above `time`
+        let span = self.transactions.lock().spans.at(time);
+        match span {
+            SpanAt::Outside => Ok(()),
+            SpanAt::Inside { stamp, completed } => {
+                inside(stamp, format!("at or after {}", at(completed)))
+            }
+            SpanAt::Forgotten => Err(self.commit_log.out_of_reach()),
+        }
+    }
+
+    /// Lets go of the spans of versioned commits before now: a RESTORE
+    /// replaced the rows they wrote
+    pub(crate) fn forget_stamp_spans(&self) {
+        let mut txns = self.transactions.lock();
+        txns.spans.forget(self.commit_log.latest_time());
+        self.span_chunk_wanted.store(true, Ordering::Relaxed);
     }
 
     /// The point AS OF TIMESTAMP `time` (nanoseconds) reads under `cut`
@@ -390,6 +494,28 @@ impl TransactionRegistry {
     pub(crate) fn resume_history_at(&self, stamp: i64) {
         let _txns = self.transactions.lock();
         self.commit_log.resume_at(stamp);
+    }
+
+    /// Refuses a turn waiter inside a callback whose locks the holder may
+    /// need, and on a pool worker, which sees no lock of the thread that
+    /// waits for it
+    pub(crate) fn check_versioned_turn(&self, statement: &str) -> crate::core::Result<()> {
+        let inside = if self.ddl_serial.is_owned_by_current_thread() {
+            "a DDL statement"
+        } else if crate::storage::held::holds_lock() {
+            "a statement holding storage locks"
+        } else {
+            #[cfg(feature = "parallel")]
+            if rayon::current_thread_index().is_some() {
+                return Err(Error::NotSupported(format!(
+                    "{statement} on a worker of a thread pool; run it outside the thread pool"
+                )));
+            }
+            return Ok(());
+        };
+        Err(Error::NotSupported(format!(
+            "{statement} inside a function called by {inside}; run it outside the function"
+        )))
     }
 
     /// Waits for the turn of versioned commits and of the statements that

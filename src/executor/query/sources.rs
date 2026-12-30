@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use crate::common::deadline::{Deadline, DeadlineSite};
 use crate::common::SmartString;
-use crate::core::{Error, Result, Row, RowVec, Value};
+use crate::core::{Error, Result, Row, Value};
+use crate::executor::as_of::{time_of_value, AsOfAnswer, SourceAsks};
 use crate::executor::context::ExecutionContext;
 use crate::executor::query_cache::CachedPlanRef;
 use crate::executor::result::AliasedResult;
@@ -26,6 +27,7 @@ use crate::executor::Executor;
 use crate::functions::global_registry;
 use crate::parser::ast::*;
 use crate::parser::comparison::{flip_operator, infix_to_operator};
+use crate::storage::mvcc::commit_log::{HistoricalCut, ReadPoint};
 use crate::storage::mvcc::engine::ViewDefinition;
 use crate::storage::traits::{Engine, QueryResult};
 use crate::storage::volume::side_index::{resolve_known, Domain, Resolved};
@@ -496,16 +498,45 @@ impl Executor {
         }
     }
 
-    /// Every row of table `name` read AS OF, every column in the table's
-    /// order, read through the statement's transaction at the point `as_of`
-    /// names under the statement's cut
+    /// The rows of table `name` read AS OF, every column in the table's
+    /// order, at the point `as_of` names under the statement's cut: every
+    /// row, read through the statement's transaction, or a system-versioned
+    /// table's at a time, where those `asks` has no use for may be missing
     pub(crate) fn as_of_rows(
         &self,
         name: &str,
         as_of: &AsOfClause,
+        asks: SourceAsks<'_>,
         ctx: &ExecutionContext,
-    ) -> Result<(Vec<String>, RowVec)> {
-        let point = self.as_of_point(as_of, ctx)?;
+    ) -> Result<(Vec<String>, AsOfAnswer)> {
+        // A statement entered without a cut, through a caller's own plan, takes its own
+        let own;
+        let cut = match ctx.historical_cut() {
+            Some(cut) => cut,
+            None => {
+                own = self.statement_cut(&[(name, as_of)], ctx)?;
+                &own
+            }
+        };
+        let point = match cut.time_of(name, as_of)? {
+            Some(read) => {
+                let time = read.time.clone()?;
+                #[cfg(feature = "test-failpoints")]
+                crate::executor::failpoints::as_of_resolving();
+                match (read.versioned, self.engine.is_versioned_table(name)) {
+                    (_, true) => return self.versioned_rows(name, time, asks, ctx),
+                    (true, false) => {
+                        return Err(Error::SchemaChanged {
+                            table: name.to_string(),
+                        })
+                    }
+                    (false, false) => {
+                        (self.engine.registry_ref()).point_at_time(time, cut.bounds())?
+                    }
+                }
+            }
+            None => self.as_of_point(as_of, cut.bounds(), ctx)?,
+        };
         let columns = self
             .engine
             .get_table_schema(name)
@@ -534,7 +565,7 @@ impl Executor {
         if !rows.is_sorted_by_key(|(id, _)| *id) {
             rows.sort_unstable_by_key(|(id, _)| *id);
         }
-        Ok((columns, rows))
+        Ok((columns, AsOfAnswer::Rows(rows, false)))
     }
 
     /// The error for AS OF on `name`, a view or a CTE: AS OF reads a table
@@ -544,20 +575,17 @@ impl Executor {
         ))
     }
 
-    /// The point an AS OF value names, resolved against the statement's cut
+    /// The point an AS OF value names, resolved against the bounds `cut`
     fn as_of_point(
         &self,
         as_of: &AsOfClause,
+        cut: HistoricalCut,
         ctx: &ExecutionContext,
-    ) -> Result<crate::storage::mvcc::commit_log::ReadPoint> {
+    ) -> Result<ReadPoint> {
         let value = super::expression::evaluate_once(&as_of.value, Some(ctx))?;
         #[cfg(feature = "test-failpoints")]
         crate::executor::failpoints::as_of_resolving();
         let registry = self.engine.registry();
-        // A statement entered without one, through a caller's own plan, takes its own
-        let cut = ctx
-            .historical_cut()
-            .unwrap_or_else(|| registry.historical_cut());
         match as_of.as_of_type.to_uppercase().as_str() {
             "TRANSACTION" => match value {
                 Value::Integer(txn_id) => registry.point_of_transaction(txn_id, cut),
@@ -565,29 +593,7 @@ impl Executor {
                     "AS OF TRANSACTION requires integer value",
                 )),
             },
-            "TIMESTAMP" => {
-                // Commit times are nanoseconds: a time past their range reads as its end
-                let nanos = |ts: chrono::DateTime<chrono::Utc>| match ts.timestamp_nanos_opt() {
-                    Some(nanos) => Ok(nanos),
-                    None if !crate::core::value::timestamp_computable(&ts) => Err(Error::Type(
-                        format!("AS OF TIMESTAMP {ts} is outside years 0000 to 9999"),
-                    )),
-                    None if ts.timestamp() < 0 => Ok(i64::MIN),
-                    None => Ok(i64::MAX),
-                };
-                let nanos = match value {
-                    Value::Timestamp(ts) => nanos(crate::core::value::without_leap_second(ts))?,
-                    Value::Text(s) => nanos(crate::core::parse_timestamp(&s)?)?,
-                    // Nanoseconds since the epoch
-                    Value::Integer(i) => i,
-                    _ => {
-                        return Err(Error::invalid_argument(
-                            "AS OF TIMESTAMP requires timestamp or string value",
-                        ))
-                    }
-                };
-                registry.point_at_time(nanos, cut)
-            }
+            "TIMESTAMP" => registry.point_at_time(time_of_value(value)?, cut),
             _ => Err(Error::invalid_argument(format!(
                 "Unsupported AS OF type: {}",
                 as_of.as_of_type

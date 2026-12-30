@@ -33,6 +33,7 @@ use std::sync::Arc;
 use crate::common::deadline::{Deadline, DeadlineSite, CHARGE_BEAT};
 use crate::common::I64Set;
 use crate::core::{DataType, Error, IndexEntry, IndexType, Operator, Result, Value};
+use crate::storage::held::HeldLock;
 use crate::storage::index::id_list::GroupIds;
 use crate::storage::traits::RemovalBuffers;
 use crate::storage::Index;
@@ -778,6 +779,7 @@ impl Index for PkIndex {
         callback: &mut dyn FnMut(&Value, GroupIds<'_>) -> Result<bool>,
     ) -> Option<Result<()>> {
         let inner = self.data.read();
+        let _held = HeldLock::enter();
 
         if inner.overflow_empty() {
             // Fast path: bitset only, already in ascending order.

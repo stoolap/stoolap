@@ -228,6 +228,11 @@ impl TxnGate {
         ADMITTED.with(|held| held.contains(address))
     }
 
+    /// Whether this thread is inside a statement of any gate
+    pub(crate) fn admits_here() -> bool {
+        ADMITTED.with(|held| held.len.get() > 0)
+    }
+
     /// Admits a statement on a handle that has a gate; a handle owned by
     /// another, which admits for it, has none
     #[inline(always)]

@@ -1019,6 +1019,7 @@ thread_local! {
     static VERSIONING_PUBLISHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static VERSIONED_TURN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static VERSIONED_STAMP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static STAMP_WAIT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static VERSIONED_STAGED_HOOK: RefCell<Option<VersionedStageHook>> = RefCell::new(None);
 }
 
@@ -1091,6 +1092,18 @@ pub fn after_versioned_stamp(hook: impl FnOnce() + 'static) {
 
 pub(crate) fn versioned_stamp_taken() {
     if let Some(hook) = VERSIONED_STAMP_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Run once on this thread when its next AS OF read is about to wait for
+/// the versioned commit in flight
+pub fn before_stamp_wait(hook: impl FnOnce() + 'static) {
+    STAMP_WAIT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn stamp_waited_for() {
+    if let Some(hook) = STAMP_WAIT_HOOK.with(|slot| slot.borrow_mut().take()) {
         hook();
     }
 }

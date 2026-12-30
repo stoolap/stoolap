@@ -77,6 +77,7 @@ use super::aggregation::{
     ungrouped_column, AggregatePath, CallInputs, FeedInput, GroupByItem, HeldFeed, HeldNames,
     Modifiers, PartRun, PostProjection, RowSource, SqlAggregateFunction, COUNT_STAR,
 };
+use super::as_of::{ColumnsRead, SourceAsks};
 use super::context::{
     cache_block_answer, get_cached_block_answer, subquery_cache_tables, BlockAnswer, BlockOrigin,
     CteScope, ExecutionContext, ExistsKeys, ExistsOutcome, MemberKeys, SubqueryStamp,
@@ -146,7 +147,7 @@ mod writes;
 
 use as_of::nested_statements;
 pub(crate) use as_of::{
-    cte_read_as_of, ctes_read_as_of, expr_cte_read_as_of, expr_holds_as_of, holds_as_of,
+    cte_read_as_of, ctes_read_as_of, each_as_of, each_as_of_in, expr_cte_read_as_of, holds_as_of,
     redefines_cte,
 };
 use builder::{Builder, Rewritten, SelectItems};
@@ -198,7 +199,7 @@ use statement::{
 };
 pub(crate) use subquery::explain_held_blocks;
 use subquery::{
-    deferred, Answer, BlockOrder, BlockSource, CutReader, FailedSlots, Form, FromEntry,
+    deferred, Answer, AsOfSource, BlockOrder, BlockSource, CutReader, FailedSlots, Form, FromEntry,
     GroupedKeys, Grouping, HeldRow, Hole, HoleSet, Kept, KeyReader, KeyedPlan, MemberGroup,
     MemberTest, Members, NamedSource, Narrowing, PreparedBlocks, PreparedSubquery, SideReading,
     SideSource, StatementBlock, StatementForm, StatementRun,

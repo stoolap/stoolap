@@ -31,6 +31,7 @@ use std::sync::Arc;
 use super::value_tree::{Ids, ValueTree};
 use crate::common::deadline::{Deadline, DeadlineSite, CHARGE_BEAT};
 use crate::core::{DataType, Error, IndexEntry, IndexType, Operator, Result, Value};
+use crate::storage::held::HeldLock;
 use crate::storage::index::id_list::GroupIds;
 use crate::storage::traits::Index;
 
@@ -814,6 +815,7 @@ impl Index for BTreeIndex {
         }
 
         let sorted_values = self.sorted_values.read();
+        let _held = HeldLock::enter();
 
         // One call per whole group in key order, borrowed: no allocation
         let mut outcome = Ok(());

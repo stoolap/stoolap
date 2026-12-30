@@ -747,6 +747,7 @@ impl VersionStore {
             return HeadsPass::Unheld;
         };
         let arena_guard = self.arena.read_guard();
+        let _held = crate::storage::held::HeldLock::enter();
         if arena_guard.is_empty() {
             return HeadsPass::Empty;
         }
