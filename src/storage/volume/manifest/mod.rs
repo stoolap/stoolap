@@ -67,6 +67,7 @@ impl Pending {
 use crate::common::SmartString;
 use crate::core::{Result, Value};
 
+use super::group_cache::GroupAsk;
 use super::writer::FrozenVolume;
 
 /// A cold segment: immutable volume + pre-computed column mapping.
@@ -182,38 +183,84 @@ impl ColdSegment {
 }
 
 /// Row `idx` of `vol` through `mapping`, only the columns `needed` marks
-/// read, the others null
+/// read, the others null. The groups the decoded group cache holds are taken
+/// under one lock for each 32 schema columns; one it does not hold goes once
+/// its cell is read, so a wide row never holds a group of every column
 fn row_of(
-    vol: &Arc<FrozenVolume>,
+    vol: &FrozenVolume,
     idx: usize,
-    mapping: &super::writer::ColumnMapping,
+    mapping: &writer::ColumnMapping,
     needed: Option<&[bool]>,
 ) -> std::io::Result<crate::core::Row> {
-    // The row id column is read from the row ids, not from the cache
-    let reads_id = |needed: &[bool]| {
-        vol.meta.row_id_column.is_some_and(|id| {
-            needed.get(id) == Some(&true)
-                && match mapping.sources.get(id) {
-                    Some(source) => {
-                        matches!(source, super::writer::ColSource::Volume(at) if *at == id)
-                    }
-                    None => mapping.is_identity,
-                }
-        })
+    const RUN: usize = 32;
+    let FrozenVolume { columns, meta, .. } = vol;
+    let shift = meta.group_shift();
+    let null = |source: &writer::ColSource| match source {
+        writer::ColSource::Volume(column) => Value::Null(columns.data_type(*column)),
+        writer::ColSource::Default(value) => Value::Null(value.data_type()),
     };
-    match needed {
-        // One column asks the decoded group cache once without a reader
-        Some(needed)
-            if needed.iter().filter(|&&read| read).count() <= 1 + usize::from(reads_id(needed)) =>
-        {
-            match mapping.is_identity {
-                true => vol.get_row_needed(idx, needed),
-                false => vol.get_row_mapped_needed(idx, mapping, needed),
+    let source = |place: usize| match mapping.is_identity {
+        true => Ok(place),
+        false => match &mapping.sources[place] {
+            writer::ColSource::Volume(column) => Ok(*column),
+            writer::ColSource::Default(value) => Err(value),
+        },
+    };
+    let width = match mapping.is_identity {
+        true => columns.len(),
+        false => mapping.sources.len(),
+    };
+    let mut values: Vec<Value> = Vec::new();
+    let mut others = smallvec::SmallVec::<[usize; RUN]>::new();
+    let mut asks = smallvec::SmallVec::<[GroupAsk; RUN]>::new();
+    for first in (0..width).step_by(RUN) {
+        for place in first..width.min(first + RUN) {
+            if needed.is_some_and(|needed| needed.get(place) != Some(&true)) {
+                continue;
+            }
+            match source(place) {
+                Ok(column)
+                    if columns.resident(column).is_none() && meta.row_id_column != Some(column) =>
+                {
+                    asks.push(GroupAsk {
+                        column,
+                        place,
+                        held: None,
+                    });
+                }
+                _ => others.push(place),
             }
         }
-        _ => super::writer::RowReader::for_one_row(Arc::clone(vol))
-            .row_needed(idx, None, mapping, needed),
+        if let Some(store) = columns.compressed_store() {
+            match &mut asks[..] {
+                [] => {}
+                [ask] => ask.held = Some(store.group_column(ask.column, idx >> shift)?),
+                asks => store.take_held(idx >> shift, asks),
+            }
+        }
+        // Filled after the lock: going from it to the next shared count slows other readers
+        if first == 0 {
+            values = match mapping.is_identity {
+                true => (0..width)
+                    .map(|column| Value::Null(columns.data_type(column)))
+                    .collect(),
+                false => mapping.sources.iter().map(null).collect(),
+            };
+        }
+        for place in others.drain(..) {
+            values[place] = match source(place) {
+                Ok(column) => vol.cell(column, idx)?,
+                Err(value) => value.clone(),
+            };
+        }
+        for ask in asks.drain(..) {
+            values[ask.place] = match ask.held {
+                Some(group) => group.get_value(idx & ((1 << shift) - 1)),
+                None => vol.cell(ask.column, idx)?,
+            };
+        }
     }
+    Ok(crate::core::Row::from_values(values))
 }
 
 /// A bitmap over `row_count` rows with every bit set but `dead`'s

@@ -29,9 +29,11 @@ struct Counting;
 
 static LIVE: AtomicI64 = AtomicI64::new(0);
 static PEAK: AtomicI64 = AtomicI64::new(0);
+static CALLS: AtomicI64 = AtomicI64::new(0);
 
 impl Counting {
     fn change(by: i64) {
+        CALLS.fetch_add(i64::from(by > 0), Ordering::Relaxed);
         let live = LIVE.fetch_add(by, Ordering::Relaxed) + by;
         PEAK.fetch_max(live, Ordering::Relaxed);
     }
@@ -78,10 +80,8 @@ impl Drop for Serial {
 const ROWS: i64 = 65_536;
 const COLUMNS: i64 = 16;
 
-#[test]
-fn a_key_read_of_a_wide_sealed_row_holds_one_decoded_group_at_a_time() {
-    let _serial = serial();
-    let dir = tempfile::tempdir().unwrap();
+/// `id` and COLUMNS integers of value `id + c`, sealed and opened again
+fn sealed_table(dir: &tempfile::TempDir) -> Database {
     let dsn = format!(
         "file://{}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
         dir.path().display()
@@ -101,7 +101,43 @@ fn a_key_read_of_a_wide_sealed_row_holds_one_decoded_group_at_a_time() {
     .unwrap();
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     drop(db);
-    let db = Database::open(&dsn).unwrap();
+    Database::open(&dsn).unwrap()
+}
+
+/// A second column costs a key read of a sealed row no allocation: what it
+/// takes from the decoded group cache is held on the stack
+#[test]
+fn a_key_read_of_two_sealed_columns_allocates_as_often_as_of_one() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed_table(&dir);
+    DECODED_GROUPS.set_budget_bytes(DEFAULT_BUDGET_BYTES);
+    let calls = |sql: &str, columns: usize| {
+        // The least of many reads: other threads allocate too
+        (1..=50)
+            .map(|id: i64| {
+                let before = CALLS.load(Ordering::Relaxed);
+                let mut rows = db.query(sql, (id,)).unwrap();
+                let row = rows.next().unwrap().unwrap();
+                for at in 0..columns {
+                    assert_eq!(row.get::<i64>(at).unwrap(), id + 3 + at as i64);
+                }
+                drop((row, rows));
+                CALLS.load(Ordering::Relaxed) - before
+            })
+            .min()
+            .unwrap()
+    };
+    let one = calls("SELECT c3 FROM t WHERE id = $1", 1);
+    let two = calls("SELECT c3, c4 FROM t WHERE id = $1", 2);
+    assert_eq!(two, one);
+}
+
+#[test]
+fn a_key_read_of_a_wide_sealed_row_holds_one_decoded_group_at_a_time() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed_table(&dir);
     let read = |id: i64| {
         let mut rows = db.query("SELECT * FROM t WHERE id = $1", (id,)).unwrap();
         let row = rows.next().unwrap().unwrap();

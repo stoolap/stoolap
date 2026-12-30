@@ -591,14 +591,15 @@ impl SegmentManager {
                     && cold.born.is_none_or(|seq| cut.sees(seq))
                     && let Some(idx) = cold.locate_authoritative(row_id)
                 {
+                    let loaded;
                     let vol = if cold.volume.is_cold() {
                         // Through the file this capture pinned, so a segment a
                         // compaction dropped since is still the one read
-                        let loaded = match &cold.file {
+                        loaded = match &cold.file {
                             Some(handle) => self.ensure_pinned_volume(*seg_id, handle)?,
                             None => self.ensure_volume(*seg_id)?,
                         };
-                        match loaded {
+                        match &loaded {
                             Some(v) => v,
                             None => {
                                 // A segment without a pinned file that compaction
@@ -612,10 +613,11 @@ impl SegmentManager {
                             }
                         }
                     } else {
+                        // The capture keeps it: no count of its own to share
                         cold.volume.mark_accessed();
-                        Arc::clone(&cold.volume)
+                        &cold.volume
                     };
-                    out.push((row_id, row_of(&vol, idx, &cold.mapping, needed)?));
+                    out.push((row_id, row_of(vol, idx, &cold.mapping, needed)?));
                     continue 'ids;
                 }
             }

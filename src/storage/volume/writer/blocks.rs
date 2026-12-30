@@ -23,6 +23,7 @@ use super::super::format::{
     deserialize_column_block, deserialize_column_block_into, serialize_column_block, COL_BYTES,
     COL_DICTIONARY,
 };
+use super::super::group_cache::GroupAsk;
 use super::super::row_ids::RowIds;
 use super::{read_exact_at, LazyColumns, VolumeFile};
 
@@ -378,25 +379,18 @@ impl CompressedBlockStore {
         self.cached_group_column(col_idx, group_idx, Some(reads.column(col_idx)))
     }
 
-    /// Puts the groups `group_idx` of `columns` the decoded group cache holds
-    /// into their slots of `pinned`, emptied before, all under one lock of it
-    pub(super) fn pin_held_columns(
-        &self,
-        columns: &[usize],
-        group_idx: usize,
-        pinned: &mut [Option<(Arc<ColumnData>, usize)>],
-    ) {
+    /// Gives each of `asks`, empty before, its column's group `group_idx`
+    /// when the decoded group cache holds it, all under one lock of it
+    pub(in crate::storage::volume) fn take_held(&self, group_idx: usize, asks: &mut [GroupAsk]) {
         #[cfg(feature = "test-failpoints")]
-        if (columns.iter())
-            .any(|&col| crate::storage::failpoints::volume::group_decode_fails(col, group_idx))
-        {
+        if (asks.iter()).any(|ask| {
+            crate::storage::failpoints::volume::group_decode_fails(ask.column, group_idx)
+        }) {
             return;
         }
-        let Ok(group) = u32::try_from(group_idx) else {
-            return;
-        };
-        let start = group_idx * self.group_size;
-        super::group_cache::DECODED_GROUPS.take_held(self.id, columns, group, start, pinned);
+        if let Ok(group) = u32::try_from(group_idx) {
+            super::group_cache::DECODED_GROUPS.take_held(self.id, group, asks);
+        }
     }
 
     /// Builds the groups of `column` from `row_ids` instead of decoding its

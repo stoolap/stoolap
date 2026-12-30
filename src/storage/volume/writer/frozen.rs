@@ -18,6 +18,7 @@ use crate::common::SmartString;
 use crate::core::{Row, Value};
 
 use super::super::column::ColumnData;
+use super::super::group_cache::GroupAsk;
 use super::super::row_ids::RowIds;
 use super::unique::{unique_cell_hashes, unique_matches};
 use super::{
@@ -56,8 +57,6 @@ pub struct RowReader {
     pinned: Vec<Option<(Arc<ColumnData>, usize)>>,
     /// The group `pin_held` last asked the decoded group cache for
     asked: Option<usize>,
-    /// Whether a group `cell` decodes stays pinned for the rows after it
-    keeps_decoded: bool,
 }
 
 impl RowReader {
@@ -67,16 +66,6 @@ impl RowReader {
             volume,
             pinned: vec![None; columns],
             asked: None,
-            keeps_decoded: true,
-        }
-    }
-
-    /// A reader of one row: a group it has to decode goes once its cell is
-    /// read, so a wide row does not hold a group of every column at once
-    pub(crate) fn for_one_row(volume: Arc<FrozenVolume>) -> Self {
-        Self {
-            keeps_decoded: false,
-            ..Self::new(volume)
         }
     }
 
@@ -104,13 +93,19 @@ impl RowReader {
         };
         let start = group << shift;
         let pinned = &mut self.pinned;
-        let mut wanted = smallvec::SmallVec::<[usize; 32]>::new();
+        let mut asks = smallvec::SmallVec::<[GroupAsk; 32]>::new();
         let mut want = |col: usize| {
             if columns.resident(col).is_none()
                 && meta.row_id_column != Some(col)
                 && !matches!(&pinned[col], Some((_, held)) if *held == start)
             {
-                wanted.push(col);
+                // The last group's column is let go before the lock
+                pinned[col] = None;
+                asks.push(GroupAsk {
+                    column: col,
+                    place: col,
+                    held: None,
+                });
             }
         };
         if mapping.is_identity {
@@ -124,10 +119,11 @@ impl RowReader {
                 }
             }
         }
-        // The last group's columns are let go before the lock, not under it
-        wanted.iter().for_each(|&col| pinned[col] = None);
-        if !wanted.is_empty() {
-            store.pin_held_columns(&wanted, group, pinned);
+        if !asks.is_empty() {
+            store.take_held(group, &mut asks);
+        }
+        for ask in asks {
+            pinned[ask.place] = ask.held.map(|column| (column, start));
         }
     }
 
@@ -162,9 +158,7 @@ impl RowReader {
         })?;
         let column = store.group_column(col_idx, row_idx >> shift)?;
         let value = column.get_value(row_idx - start);
-        if self.keeps_decoded {
-            self.pinned[col_idx] = Some((column, start));
-        }
+        self.pinned[col_idx] = Some((column, start));
         Ok(value)
     }
 

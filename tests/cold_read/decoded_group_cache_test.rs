@@ -315,6 +315,51 @@ fn a_sealed_row_takes_the_columns_held_under_one_lock() {
     assert_eq!(row(7), (8, "b7".to_string(), 3.5, 0, "e7".to_string(), 4));
 }
 
+/// A key read of a row wider than 32 columns takes one lock for each 32 of
+/// them, and every column its own value
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_sealed_row_of_seventy_columns_takes_three_locks() {
+    use stoolap::test_failpoints::group_cache_locks;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}/seventy", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    let columns: String = (1..70).map(|c| format!(", c{c} INTEGER")).collect();
+    let values: String = (1..70).map(|c| format!(", value * {c}")).collect();
+    db.execute(
+        &format!("CREATE TABLE t (id INTEGER PRIMARY KEY{columns})"),
+        (),
+    )
+    .unwrap();
+    db.execute(
+        &format!("INSERT INTO t SELECT value{values} FROM generate_series(1, 100)"),
+        (),
+    )
+    .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    drop(db);
+    let db = Database::open(&dsn).unwrap();
+    db.execute("ALTER TABLE t ADD COLUMN z INTEGER DEFAULT 4", ())
+        .unwrap();
+    DECODED_GROUPS.set_budget_bytes(DEFAULT_BUDGET_BYTES);
+    let read = |id: i64| {
+        let mut rows = db.query("SELECT * FROM t WHERE id = $1", (id,)).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        for c in 1..70 {
+            assert_eq!(row.get::<i64>(c as usize).unwrap(), id * c, "column c{c}");
+        }
+        assert_eq!(
+            (row.get::<i64>(0).unwrap(), row.get::<i64>(70).unwrap()),
+            (id, 4)
+        );
+    };
+    read(5);
+    let locks = group_cache_locks();
+    read(6);
+    assert_eq!(group_cache_locks() - locks, 3);
+}
+
 /// A cold table of wide columns, sealed and reopened, under a cache too
 /// small for a group of them
 fn wide_table(dir: &tempfile::TempDir) -> (Database, String) {

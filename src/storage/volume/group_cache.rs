@@ -34,6 +34,14 @@ pub const DEFAULT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// (block store id, column, group)
 pub type GroupKey = (usize, u32, u32);
 
+/// One column a row read asks the cache for
+pub(super) struct GroupAsk {
+    pub(super) column: usize,
+    /// Where the reader puts what it reads of the column
+    pub(super) place: usize,
+    pub(super) held: Option<Arc<ColumnData>>,
+}
+
 struct Slot {
     cell: OnceLock<std::io::Result<Arc<ColumnData>>>,
     /// The decoder charges the entry's bytes once
@@ -82,32 +90,24 @@ impl DecodedGroupCache {
         }
     }
 
-    /// Puts the groups `group` of `columns` held here decoded into `pinned`,
-    /// by column and with their first row, all under one lock; the others are
-    /// left to `get_or_decode`. The caller empties the slots of `columns`
-    /// first, so nothing is freed under the lock
-    pub(super) fn take_held(
-        &self,
-        store_id: usize,
-        columns: &[usize],
-        group: u32,
-        first_row: usize,
-        pinned: &mut [Option<(Arc<ColumnData>, usize)>],
-    ) {
+    /// Gives each of `asks` its column's group `group` when it is held here
+    /// decoded, all under one lock; the others are left to `get_or_decode`.
+    /// The asks come empty, so nothing is freed under the lock
+    pub(super) fn take_held(&self, store_id: usize, group: u32, asks: &mut [GroupAsk]) {
         if self.budget.load(Ordering::Relaxed) == 0 {
             return;
         }
         let mut hits = 0;
         let mut inner = self.lock();
         let Inner { entries, tick, .. } = &mut *inner;
-        for &col in columns {
-            if let Some(entry) = entries.get_mut(&(store_id, col as u32, group))
+        for ask in asks {
+            if let Some(entry) = entries.get_mut(&(store_id, ask.column as u32, group))
                 && let Some(Ok(column)) = entry.slot.cell.get()
             {
                 *tick += 1;
                 entry.last_used = *tick;
                 hits += 1;
-                pinned[col] = Some((Arc::clone(column), first_row));
+                ask.held = Some(Arc::clone(column));
             }
         }
         drop(inner);
