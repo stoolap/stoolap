@@ -1218,6 +1218,23 @@ pub(crate) fn txn_store_published() {
     }
 }
 
+#[cfg(feature = "parallel")]
+thread_local! {
+    static COUNT_SHARED_OUT_HOOK: HookSlot = RefCell::new(None);
+}
+
+/// Run once on this thread when its next count of row ids is about to wait
+/// for the thread pool
+#[cfg(feature = "parallel")]
+pub fn before_count_shared_out(hook: impl FnOnce() + 'static) {
+    COUNT_SHARED_OUT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(feature = "parallel")]
+pub(crate) fn count_shared_out() {
+    run_hook(&COUNT_SHARED_OUT_HOOK);
+}
+
 thread_local! {
     static PK_HOT_FETCHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
