@@ -17,6 +17,8 @@
 //! column names, the same rows and the same errors, as recorded
 
 use crate::oracle;
+use stoolap::parser::ast::{Expression, Statement};
+use stoolap::parser::Parser;
 use stoolap::Database;
 
 /// What the queries of [`STARS`] and [`REPEATED_NAMES`] answer
@@ -592,6 +594,91 @@ fn returning_cannot_read_the_written_rows_time_through_a_subquery() {
             }
         }
         assert!(failures.is_empty(), "{layout}: {failures:#?}");
+    });
+}
+
+/// The parser refuses a qualifier that names no table; a statement whose
+/// tree the application changed reaches the RETURNING with one
+#[test]
+fn returning_cannot_read_the_written_rows_time_under_an_unknown_qualifier() {
+    each_layout("returning_qualifier", |db, plain, layout| {
+        let state = "SELECT *, valid_from FROM p ORDER BY id";
+        let before = answer(db, state).unwrap();
+        for (write, ids) in [
+            ("INSERT INTO p VALUES (9, 90, 'n')", Some("9")),
+            (
+                "INSERT INTO p SELECT id + 50, n, kind FROM p",
+                Some("51 52 54"),
+            ),
+            (
+                "INSERT INTO p VALUES (1, 90, 'n') ON CONFLICT (id) DO UPDATE SET n = 90",
+                Some("1"),
+            ),
+            ("UPDATE p SET n = 90 WHERE id = 1", None),
+            ("DELETE FROM p WHERE id = 1", None),
+        ] {
+            let sql = format!("{write} RETURNING bogus.valid_from");
+            for refused in [
+                db.query(&sql, ()).map(|_| ()),
+                db.prepare(&sql).and_then(|stmt| stmt.query(()).map(|_| ())),
+            ] {
+                let error = refused.expect_err(&sql).to_string();
+                assert!(error.contains("unknown table or alias 'bogus'"), "{error}");
+            }
+            let returned = |db: &Database, column: &str| {
+                let sql = format!("{write} RETURNING p.id");
+                let mut program = Parser::new(&sql).parse_program().unwrap();
+                let items = match &mut program.statements[0] {
+                    Statement::Insert(insert) => &mut insert.returning,
+                    Statement::Update(update) => &mut update.returning,
+                    Statement::Delete(delete) => &mut delete.returning,
+                    other => panic!("{other}"),
+                };
+                let Expression::QualifiedIdentifier(name) = &mut items[0] else {
+                    panic!("{sql}");
+                };
+                name.qualifier.value = "bogus".into();
+                name.qualifier.value_lower = "bogus".into();
+                name.name.value = column.into();
+                name.name.value_lower = column.into();
+                let mut tx = db.begin().unwrap();
+                let rows = |rows: stoolap::Rows| {
+                    rows.map(|row| {
+                        let row = row.unwrap();
+                        let cells = (0..row.len()).map(|at| row.get_value(at).unwrap().to_string());
+                        cells.collect::<Vec<_>>().join(",")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                };
+                let state = "SELECT * FROM p ORDER BY id";
+                let before = rows(tx.query(state, ()).unwrap());
+                let answered = tx.query_prepared(&program.statements[0], ()).map(rows);
+                let unchanged = rows(tx.query(state, ()).unwrap()) == before;
+                tx.rollback().unwrap();
+                (answered.map_err(|e| e.to_string()), unchanged)
+            };
+            for column in ["valid_from", "VALID_FROM"] {
+                let (time, unchanged) = returned(db, column);
+                let error = time.expect_err(&format!("{layout}: {write}: {column}"));
+                assert!(
+                    error.contains("'valid_from'") && error.contains("system versioning"),
+                    "{layout}: {write}: {error}"
+                );
+                assert!(unchanged, "{layout}: {write}: {column}");
+            }
+            let shown = match ids {
+                Some(ids) => (Ok(ids.to_string()), false),
+                None => (
+                    Err("invalid argument: unknown table or alias 'bogus'".to_string()),
+                    true,
+                ),
+            };
+            for db in [db, plain] {
+                assert_eq!(returned(db, "id"), shown, "{layout}: {write}");
+            }
+        }
+        assert_eq!(answer(db, state).unwrap(), before, "{layout}");
     });
 }
 

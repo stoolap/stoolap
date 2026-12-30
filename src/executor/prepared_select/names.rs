@@ -2180,29 +2180,23 @@ impl Chain<'_> {
     }
 
     pub(super) fn resolve(&self, expr: &Expression) -> Result<Resolved> {
-        let read = self.bind_name(expr)?;
+        let read = match expr {
+            Expression::Identifier(id) => self.bare(id)?,
+            Expression::QualifiedIdentifier(q) => Some(self.qualified(
+                &q.qualifier.value_lower,
+                &q.name.value_lower,
+                q.name.quoted,
+                q,
+            )?),
+            _ => None,
+        };
         if let Some((depth, index)) = read {
             self.check_read(depth, index)?;
         }
         Ok(read)
     }
 
-    pub(super) fn bind_name(&self, expr: &Expression) -> Result<Resolved> {
-        match expr {
-            Expression::Identifier(id) => self.bare(id),
-            Expression::QualifiedIdentifier(q) => self
-                .qualified(
-                    &q.qualifier.value_lower,
-                    &q.name.value_lower,
-                    q.name.quoted,
-                    q,
-                )
-                .map(Some),
-            _ => Ok(None),
-        }
-    }
-
-    pub(super) fn check_read(&self, depth: usize, index: usize) -> Result<()> {
+    fn check_read(&self, depth: usize, index: usize) -> Result<()> {
         let scope = self.scopes[depth];
         if scope.returning_hidden == Some(index) {
             return Err(Error::invalid_argument(format!(
