@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 use stoolap::core::Value;
 use stoolap::executor::DeadlineSite;
 use stoolap::storage::traits::Engine;
+use stoolap::storage::volume::{manifest::table_dir_named, secondary::INDEX_PAGES};
 use stoolap::test_failpoints::{self as fp, FailpointGuard};
 use stoolap::{Database, Error};
 
@@ -109,6 +110,64 @@ fn a_cold_history_key_miss_probes_the_side_file_without_loading_the_volume() {
         loads.0 + 1,
         "a side file hit loads the history"
     );
+}
+
+struct RestoreSideCache(u64);
+
+impl Drop for RestoreSideCache {
+    fn drop(&mut self) {
+        INDEX_PAGES.set_budget_bytes(self.0);
+    }
+}
+
+#[test]
+fn a_history_walk_does_not_ask_for_a_version_after_the_time_range() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(&db, "INSERT INTO t VALUES (1, 0)");
+    let from = numbers(&db, "SELECT valid_from FROM t WHERE id = 1", Vec::new()).unwrap()[0];
+    run(&db, "DELETE FROM t WHERE id = 1");
+    let to = numbers(
+        &db,
+        "SELECT valid_to FROM t_history WHERE id = 1",
+        Vec::new(),
+    )
+    .unwrap()[0];
+    let time = from + (to - from) / 2;
+    run(&db, "INSERT INTO t VALUES (2, 0)");
+    run(&db, "DELETE FROM t WHERE id = 2");
+    run(&db, "PRAGMA CHECKPOINT");
+
+    let asked = |db: &Database| {
+        fp::take_key_versions_asked();
+        let before = fp::thread_index_reads();
+        assert!(read(db, 2, time).unwrap().is_empty());
+        let after = fp::thread_index_reads();
+        (
+            fp::take_key_versions_asked(),
+            after["probes"] - before["probes"],
+            after["refused"] - before["refused"],
+        )
+    };
+    let side = asked(&db);
+    let refused = {
+        let _restore = RestoreSideCache(INDEX_PAGES.stats().budget_bytes);
+        run(&db, "PRAGMA INDEX_CACHE_MB = 0");
+        asked(&db)
+    };
+    db.close().unwrap();
+    drop(db);
+    let history = table_dir_named(&dir.path().join("volumes"), "t_history").unwrap();
+    let file = std::fs::read_dir(history)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sidx"))
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
+    let without = asked(&open(dir.path()));
+    assert_eq!([side, refused, without], [(0, 1, 0), (0, 0, 1), (0, 0, 0)]);
 }
 
 /// `READ`, written by hand from the two tables

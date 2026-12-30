@@ -44,8 +44,8 @@ struct VolumeAsks<'a> {
     side: Option<KeySide<'a>>,
     /// The key's and the time's columns in the volume
     columns: (usize, usize),
-    /// The first position the time leaves
-    start: usize,
+    /// The positions the time leaves
+    positions: std::ops::Range<usize>,
 }
 
 impl SegmentedTable {
@@ -79,19 +79,19 @@ impl SegmentedTable {
             let blooms = Self::precompute_bloom_hashes(&comparisons);
             let def = self.order_side_def(asks.key.0);
 
-            // By their smallest ids: once one is above the row found, so is
-            // every row of the volumes left
+            // Once a volume starts above the search ceiling, so do the rest.
             let mut volumes: smallvec::SmallVec<[_; 16]> = (view.volumes())
                 .filter_map(|(seg_id, cs)| Some((cs.volume.id_bounds()?.0, seg_id, cs)))
                 .collect();
             volumes.sort_unstable_by_key(|(smallest, seg_id, _)| (*smallest, *seg_id));
+            let mut older = found.as_ref().map(|(id, _)| *id);
             for (smallest, seg_id, cs) in volumes {
-                if found.as_ref().is_some_and(|(id, _)| *id < smallest) {
+                if older.is_some_and(|id| id < smallest) {
                     break;
                 }
                 deadline.check()?;
                 let prune = |volume| Self::prune_volume(volume, &cs.mapping, &comparisons, &blooms);
-                let (skip, mut start, _) = prune(&cs.volume)?;
+                let (skip, mut start, mut end) = prune(&cs.volume)?;
                 if skip {
                     continue;
                 }
@@ -136,11 +136,11 @@ impl SegmentedTable {
                     };
                     loaded = volume;
                     // Its sorted columns can be searched now
-                    let (skip, first, _) = prune(&loaded)?;
+                    let (skip, first, last) = prune(&loaded)?;
                     if skip {
                         continue;
                     }
-                    start = first;
+                    (start, end) = (first, last);
                     &loaded
                 } else {
                     cs.volume.mark_accessed();
@@ -159,16 +159,16 @@ impl SegmentedTable {
                     volume,
                     side,
                     columns: (key_at, past_at),
-                    start,
+                    positions: start..end,
                 };
                 let shows = |id| self.shows_sealed(id, &view, &cut, deadline);
-                let older = found.as_ref().map(|(id, _)| *id);
                 if let Some((id, at)) =
-                    Self::first_in_volume(&asked, asks, older, &shows, deadline)?
+                    Self::first_in_volume(&asked, asks, &mut older, &shows, deadline)?
                 {
                     let mut reader = super::writer::RowReader::new(Arc::clone(volume));
                     let row = reader.row_needed(at, Some(id), &cs.mapping, needed)?;
                     found = Some((id, row));
+                    older = Some(id);
                 }
             }
             Ok(found)
@@ -189,11 +189,11 @@ impl SegmentedTable {
     }
 
     /// The row of smallest id, and its position, among the volume's rows
-    /// `asks` names that `shows` keeps, when it is below `older`
+    /// `asks` names that `shows` keeps, below a ceiling a future row may lower.
     fn first_in_volume(
         asked: &VolumeAsks<'_>,
         asks: &KeyPast,
-        older: Option<i64>,
+        older: &mut Option<i64>,
         shows: &dyn Fn(i64) -> Result<bool>,
         deadline: Deadline,
     ) -> Result<Option<(i64, usize)>> {
@@ -202,18 +202,24 @@ impl SegmentedTable {
             volume,
             side,
             columns: (key_at, past_at),
-            start,
+            ref positions,
         } = *asked;
+        let (start, end) = (positions.start, positions.end);
         let ids = volume.row_ids()?;
         // The first row met is then the one of smallest id
         let in_order = ids.ascends() && volume.is_sorted(past_at);
+        let ceiling = *older;
+        let mut lower_ceiling = |at| {
+            let id = ids.at(at);
+            *older = Some(ceiling.map_or(id, |ceiling| ceiling.min(id)));
+        };
         let mut first: Option<(i64, usize)> = None;
         // Whether the walk goes on past the row at `at`, one of the key
-        let mut ask = |at: usize| -> Result<bool> {
+        let ask = |first: &mut Option<(i64, usize)>, at: usize| -> Result<bool> {
             #[cfg(any(test, feature = "test-failpoints"))]
             crate::storage::failpoints::volume::key_version_asked();
             let id = ids.at(at);
-            let below = first.map(|(id, _)| id).or(older);
+            let below = first.map(|(id, _)| id).or(ceiling);
             if below.is_some_and(|below| below <= id) {
                 return Ok(!in_order);
             }
@@ -225,7 +231,7 @@ impl SegmentedTable {
                 return Ok(true);
             }
             READS.count(&READS.rows, 1);
-            first = Some((id, at));
+            *first = Some((id, at));
             Ok(!in_order)
         };
 
@@ -243,16 +249,36 @@ impl SegmentedTable {
                             range
                         }
                     };
-                    let from = reader.first_at_least(range, start as u32);
-                    reader.walk((from.map_err(side_error)?, range.1));
+                    let from = reader
+                        .first_at_least(range, start as u32)
+                        .map_err(side_error)?;
+                    let to = if end < volume.meta.row_count {
+                        reader
+                            .first_at_least((from, range.1), end as u32)
+                            .map_err(side_error)?
+                    } else {
+                        range.1
+                    };
+                    reader.walk((from, to));
                     while let Some(window) = reader.next_window().map_err(side_error)? {
                         READS.count(&READS.windows, 1);
                         READS.count(&READS.candidates, window.len() as u64);
                         for &at in window {
                             deadline.charge(DeadlineSite::StorageRead, 1)?;
-                            if !ask(at as usize)? {
+                            if !ask(&mut first, at as usize)? {
                                 return Ok(first);
                             }
+                        }
+                    }
+                    if first.is_none() && to < range.1 {
+                        // The first position beyond `end` is a future version, not an answer.
+                        reader.walk((to, to + 1));
+                        if let Some(&at) = reader
+                            .next_window()
+                            .map_err(side_error)?
+                            .and_then(|w| w.first())
+                        {
+                            lower_ceiling(at as usize);
                         }
                     }
                     return Ok(first);
@@ -266,11 +292,29 @@ impl SegmentedTable {
                 return Err(crate::core::Error::internal("a key column of another type"));
             };
             let from = start.saturating_sub(base);
-            for beat in (from..values.len()).step_by(CHARGE_BEAT) {
-                let end = (beat + CHARGE_BEAT).min(values.len());
-                deadline.charge(DeadlineSite::StorageRead, end - beat)?;
-                for at in beat..end {
-                    if values[at] == asks.key.1 && !nulls[at] && !ask(base + at)? {
+            let until = end.saturating_sub(base).min(values.len());
+            for beat in (from..until).step_by(CHARGE_BEAT) {
+                let last = (beat + CHARGE_BEAT).min(until);
+                deadline.charge(DeadlineSite::StorageRead, last - beat)?;
+                for at in beat..last {
+                    if values[at] == asks.key.1 && !nulls[at] && !ask(&mut first, base + at)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            if base + until < end {
+                return Ok(true);
+            }
+            if first.is_some() {
+                return Ok(false);
+            }
+            // In the suffix only the key is read; a match can bound later volumes.
+            for beat in (until..values.len()).step_by(CHARGE_BEAT) {
+                let last = (beat + CHARGE_BEAT).min(values.len());
+                deadline.charge(DeadlineSite::StorageRead, last - beat)?;
+                for at in beat..last {
+                    if values[at] == asks.key.1 && !nulls[at] {
+                        lower_ceiling(base + at);
                         return Ok(false);
                     }
                 }

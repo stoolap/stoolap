@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::side_index::SideIndexDef;
 use super::super::writer::VolumeBuilder;
 use super::top_k::{KeptRows, TopK};
 use super::*;
@@ -214,6 +215,7 @@ fn a_sealed_select_shares_columns_and_can_transfer_its_rows() {
 struct MockHotTable {
     schema: Schema,
     rows: Vec<(i64, Row)>,
+    side: Option<SideIndexDef>,
     /// Ids with a hot version no reader sees
     unseen: Vec<i64>,
     hint: usize,
@@ -224,6 +226,7 @@ impl MockHotTable {
         Self {
             schema,
             rows,
+            side: None,
             unseen: Vec::new(),
             hint: usize::MAX,
         }
@@ -258,6 +261,11 @@ impl Table for MockHotTable {
     }
     fn schema(&self) -> &Schema {
         &self.schema
+    }
+    fn for_each_side_index_def(&self, each: &mut dyn FnMut(SideIndexDef)) {
+        if let Some(def) = &self.side {
+            each(def.clone());
+        }
     }
     fn for_each_unique_non_pk_index(
         &self,
@@ -932,6 +940,96 @@ fn the_first_row_past_a_time_is_found_in_volumes_of_any_layout() {
                 let (found, want) = (found.filter(begun), want.filter(begun));
                 assert_eq!(found, want, "case {case}: key {key} past {at}");
             }
+        }
+    }
+}
+
+#[test]
+fn a_future_history_version_bounds_an_overlapping_volume_without_answering() {
+    use super::super::io::{read_volume_from_disk, write_volume_to_disk};
+    use super::super::secondary::build_side_for;
+    use super::super::side_index::{schema_entries, Component, Domain, KeyKind};
+
+    let schema = SchemaBuilder::new("h")
+        .column("key", DataType::Integer, false, false)
+        .column("ended", DataType::Timestamp, false, false)
+        .column("began", DataType::Timestamp, false, false)
+        .build();
+    let def = SideIndexDef {
+        identity: 1,
+        components: smallvec::smallvec![Component {
+            column: 0,
+            domain: Domain::Integer
+        }],
+        kind: KeyKind::OrderedI64,
+        index_type: crate::core::IndexType::BTree,
+    };
+    let targets = schema_entries(std::slice::from_ref(&def));
+    let time = chrono::DateTime::from_timestamp_nanos;
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(SegmentManager::new("h", None));
+    for (segment_id, rows) in [
+        (1, [(1, 1, 0, 100), (8, 2, 30, 40)]),
+        (2, [(4, 2, 10, 20), (9, 3, 20, 90)]),
+    ] {
+        let mut builder = VolumeBuilder::with_capacity(&schema, rows.len());
+        for (id, key, began, ended) in rows {
+            builder.add_row(
+                id,
+                &Row::from_values(vec![
+                    Value::Integer(key),
+                    Value::Timestamp(time(ended)),
+                    Value::Timestamp(time(began)),
+                ]),
+            );
+        }
+        let volume = builder.finish().unwrap();
+        let file_path = write_volume_to_disk(dir.path(), "h", segment_id, &volume).unwrap();
+        let side = build_side_for(&volume, &file_path, segment_id, &targets)
+            .unwrap()
+            .unwrap();
+        let volume = Arc::new(read_volume_from_disk(&file_path).unwrap());
+        if segment_id == 1 {
+            assert!(!volume.is_sorted(1));
+            assert!(volume.columns.resident(1).is_none());
+        }
+        let meta = SegmentMeta {
+            segment_id,
+            file_path,
+            row_count: rows.len(),
+            min_row_id: rows[0].0,
+            max_row_id: rows[1].0,
+            schema_version: 0,
+            creation_lsn: 0,
+            seal_seq: 0,
+        };
+        mgr.register_segment(segment_id, volume, meta, None)
+            .unwrap();
+        mgr.attach_side(segment_id, side).unwrap();
+    }
+    for side in [Some(def), None] {
+        let indexed = side.is_some();
+        let mut hot = MockHotTable::new(schema.clone(), Vec::new());
+        hot.side = side;
+        let table = SegmentedTable::new(Box::new(hot), Arc::clone(&mgr));
+        for (at, expected) in [(5, None), (15, Some(4)), (25, None)] {
+            let asks = KeyPast {
+                key: (0, 2),
+                past: (1, time(at)),
+                began: 2,
+            };
+            #[cfg(feature = "test-failpoints")]
+            if !indexed && at == 5 {
+                crate::storage::failpoints::volume::fail_group_decode(Some((1, 0)));
+            }
+            let found = table.first_row_past(&asks, None, Deadline::NONE);
+            #[cfg(feature = "test-failpoints")]
+            crate::storage::failpoints::volume::fail_group_decode(None);
+            assert_eq!(
+                found.unwrap().map(|(id, _)| id),
+                expected,
+                "past {at}, indexed {indexed}"
+            );
         }
     }
 }

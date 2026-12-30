@@ -44,9 +44,9 @@ impl<T: Table> AsTable for T {
 
 /// The rows of one key past a time: INTEGER column `key.0` is `key.1`, and
 /// TIMESTAMP column `past.0`, which rises with the row id among the rows of
-/// one key, is after `past.1`. Rows whose TIMESTAMP column `began` is after
-/// `past.1` too are of no use to the reader, and may be left out. Only the
-/// crate builds one
+/// one key, is after `past.1`. The TIMESTAMP column `began` also rises with
+/// the row id of one key. Rows that began after `past.1` may be left out.
+/// Only the crate builds one
 #[derive(Clone, Copy)]
 pub struct KeyPast {
     pub(crate) key: (usize, i64),
