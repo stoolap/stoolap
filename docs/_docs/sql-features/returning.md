@@ -100,6 +100,8 @@ RETURNING id, price, (SELECT name FROM categories WHERE categories.id = products
 
 See [Subqueries in RETURNING]({% link _docs/sql-features/subqueries.md %}#subqueries-in-returning) for the rules.
 
+When system versioning is enabled, `RETURNING` cannot read the written row's hidden `valid_from` column, even through a subquery. A subquery can still read `valid_from` from its own source.
+
 ## Row Identity
 
 `RETURNING _rowid_` returns each row's identity, which in a table without a primary key is the id the insert assigned:

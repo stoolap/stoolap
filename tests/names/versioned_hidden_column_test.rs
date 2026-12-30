@@ -554,6 +554,102 @@ fn a_write_and_returning_cannot_name_the_column() {
 }
 
 #[test]
+fn returning_cannot_read_the_written_rows_time_through_a_subquery() {
+    each_layout("returning_outer_time", |db, _, layout| {
+        let state = "SELECT *, valid_from FROM p ORDER BY id";
+        let before = answer(db, state).unwrap();
+        let mut failures = Vec::new();
+        for prepared in [false, true] {
+            for write in [
+                "INSERT INTO p VALUES (9, 90, 'n')",
+                "UPDATE p SET n = 90 WHERE id = 1",
+                "DELETE FROM p WHERE id = 1",
+            ] {
+                for expr in [
+                    "(SELECT p.valid_from)",
+                    "(SELECT valid_from)",
+                    "(SELECT (SELECT valid_from))",
+                    "EXISTS (SELECT p.valid_from)",
+                ] {
+                    let sql = format!("{write} RETURNING {expr}");
+                    db.execute("BEGIN", ()).unwrap();
+                    let result = if prepared {
+                        db.prepare(&sql).and_then(|stmt| stmt.query(()).map(|_| ()))
+                    } else {
+                        db.query(&sql, ()).map(|_| ())
+                    };
+                    let same = answer(db, state).unwrap() == before;
+                    db.execute("ROLLBACK", ()).unwrap();
+                    if !same
+                        || !result.is_err_and(|e| {
+                            let e = e.to_string();
+                            e.contains("'valid_from'") && e.contains("system versioning")
+                        })
+                    {
+                        failures.push(format!("{sql} (prepared={prepared}, unchanged={same})"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{layout}: {failures:#?}");
+    });
+}
+
+#[test]
+fn returning_can_read_the_time_of_a_subquerys_own_row() {
+    each_layout("returning_inner_time", |db, _, layout| {
+        for prepared in [false, true] {
+            for write in [
+                "INSERT INTO p VALUES (9, 90, 'n')",
+                "UPDATE p SET n = 90 WHERE id = 1",
+                "DELETE FROM p WHERE id = 1",
+            ] {
+                let sql = format!("{write} RETURNING (SELECT MAX(valid_from) FROM p) IS NOT NULL");
+                db.execute("BEGIN", ()).unwrap();
+                let result: bool = if prepared {
+                    db.prepare(&sql).unwrap().query_one(()).unwrap()
+                } else {
+                    db.query_one(&sql, ()).unwrap()
+                };
+                db.execute("ROLLBACK", ()).unwrap();
+                assert!(result, "{layout}: {sql} (prepared={prepared})");
+            }
+        }
+    });
+}
+
+#[test]
+fn only_returning_cannot_read_the_written_rows_time() {
+    each_layout("returning_scope", |db, _, layout| {
+        let statement = db
+            .prepare(
+                "UPDATE p SET n = CASE WHEN valid_from IS NOT NULL THEN 11 ELSE 12 END \
+                 WHERE id = $1 AND valid_from IS NOT NULL RETURNING n",
+            )
+            .unwrap();
+        assert_eq!(
+            statement.query_one::<i64, _>((1_i64,)).unwrap(),
+            11,
+            "{layout}"
+        );
+
+        for expr in ["target.valid_from", "(SELECT target.valid_from)"] {
+            let sql = format!("DELETE FROM p AS target WHERE target.id = 1 RETURNING {expr}");
+            let error = db.query(&sql, ()).map(|_| ()).expect_err(&sql).to_string();
+            assert!(
+                error.contains("system versioning"),
+                "{layout}: {sql}: {error}"
+            );
+        }
+        assert_eq!(
+            db.query_one::<i64, _>("SELECT n FROM p WHERE id = 1", ())
+                .unwrap(),
+            11
+        );
+    });
+}
+
+#[test]
 fn a_row_its_transaction_wrote_has_no_time_yet() {
     each_layout("own_rows", |db, _, layout| {
         let null = |id: i64| -> bool {

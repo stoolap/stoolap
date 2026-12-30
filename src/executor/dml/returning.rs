@@ -61,11 +61,19 @@ impl Executor {
     /// A write to `table`, refused on a history table whatever rows it
     /// finds: its `returning` with each star written as the columns it
     /// shows, when the table hides one; None when it hides none. An error
-    /// when it names the hidden column: the commit that gives its value
-    /// comes after the rows
+    /// when a reference binds to the written row's hidden column
     pub(super) fn write_admitted(
         &self,
         table: &str,
+        returning: &[Expression],
+    ) -> Result<Option<Vec<Expression>>> {
+        self.write_admitted_as(table, table, returning)
+    }
+
+    pub(super) fn write_admitted_as(
+        &self,
+        table: &str,
+        scope: &str,
         returning: &[Expression],
     ) -> Result<Option<Vec<Expression>>> {
         if !self.engine.has_versioned_tables() {
@@ -78,22 +86,10 @@ impl Executor {
         let Ok(schema) = self.engine.get_table_schema(table) else {
             return Ok(None);
         };
-        let Some((_, hidden)) = schema.versioning_column() else {
+        if schema.versioning_column().is_none() {
             return Ok(None);
-        };
-        let mut named = false;
-        for expr in returning {
-            crate::parser::reads::visit_column_refs(expr, &mut |read| {
-                named |= match read {
-                    Expression::Identifier(id) => id.value_lower == hidden.name_lower,
-                    Expression::QualifiedIdentifier(q) => q.name.value_lower == hidden.name_lower,
-                    _ => false,
-                }
-            });
         }
-        if named {
-            hidden.refuse_hidden("RETURNING")?;
-        }
+        Self::check_flat_returning(&schema, scope, returning)?;
         let column = |name: &str| {
             let token = Token::new(TokenType::Identifier, name, Position::default());
             Expression::Identifier(Identifier {

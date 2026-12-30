@@ -95,6 +95,30 @@ pub(crate) fn returning_values(returning: &[Expression]) -> impl Iterator<Item =
         .filter(|value| !matches!(value, Expression::Star(_)))
 }
 
+impl Executor {
+    /// RETURNING outside the prepared family cannot run subqueries.
+    pub(in crate::executor) fn check_flat_returning(
+        schema: &Schema,
+        name: &str,
+        returning: &[Expression],
+    ) -> Result<()> {
+        let scope = ScopeTable::of(SmartString::from(name), schema).for_returning();
+        let chain = Chain { scopes: &[&scope] };
+        for expr in returning_values(returning) {
+            let mut checked = Ok(());
+            crate::parser::reads::visit_column_refs(expr, &mut |read| {
+                if checked.is_ok()
+                    && let Ok(Some((depth, index))) = chain.bind_name(read)
+                {
+                    checked = chain.check_read(depth, index);
+                }
+            });
+            checked?;
+        }
+        Ok(())
+    }
+}
+
 impl PreparedDml {
     /// Prepare the WHERE, `sets`, `values`, `conflict` and `returning` of a
     /// statement over its target `schema`, named `scope_name`, for executions with
@@ -264,6 +288,7 @@ impl PreparedDml {
                 // The row returned has its id, an inserted one's included
                 let slot = sites.values.iter().any(expr_names_rowid);
                 ScopeTable::of_table(scope_name.clone(), sites.schema, slot)
+                    .map(ScopeTable::for_returning)
             })
             .transpose()?;
         let mut returning_parts = None;
@@ -273,7 +298,11 @@ impl PreparedDml {
             let mut values = Vec::with_capacity(sites.values.len());
             for value in sites.values.iter().map(unaliased) {
                 if matches!(value, Expression::Star(_)) {
-                    values.extend((0..sites.schema.columns.len()).map(|i| chain.column(0, i)));
+                    values.extend(
+                        returning_scope
+                            .shown(0..sites.schema.columns.len())
+                            .map(|i| chain.column(0, i)),
+                    );
                     continue;
                 }
                 let mut value_work = Rewritten::default();
