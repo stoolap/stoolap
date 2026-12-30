@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use super::*;
-use std::borrow::Borrow;
 
 /// What an UPDATE has prepared so far, across the rounds a landing seal
 /// makes it take
@@ -33,12 +32,13 @@ struct ColdPrepare {
 
 /// What the last round of a statement read, so the claims skip the checks
 /// nothing since can have changed
-#[derive(Default)]
-pub(super) struct RoundSeen<T = TombstoneSet> {
+pub(super) struct RoundSeen<'r> {
     /// The hot store's publish epoch before the round's hot checks
     quiet: Option<u64>,
     /// The committed tombstones the round read with no snapshot filter
-    tombstones: Option<T>,
+    tombstones: Option<&'r TombstoneSet>,
+    /// The volumes the round read
+    segments: Option<&'r Arc<KeyMap<u64, super::manifest::ColdSegment>>>,
 }
 
 /// What the cold half of an UPDATE prepared, held with the seal fence
@@ -101,11 +101,12 @@ struct ColdDeletes {
 
 /// What the cold half of a DELETE prepared, held with the seal fence
 pub(super) struct PreparedDeletes<'m> {
-    _held: HeldRound<'m>,
+    pub(super) held: HeldRound<'m>,
     pub(super) deletes: ColdDeleteRows,
     /// None when the table has no volume: every id named is the hot store's
     pub(super) hot_ids: Option<Vec<i64>>,
-    pub(super) seen: RoundSeen,
+    /// The hot store's publish epoch before the round's hot checks
+    pub(super) quiet: Option<u64>,
 }
 
 /// One round of `cold_rounds`: its snapshot, the commits its tombstones
@@ -472,13 +473,21 @@ impl SegmentedTable {
         Err(Self::cold_reads_unsettled(mgr))
     }
 
-    /// The committed tombstones a round that stood read, when this handle
-    /// reads them with no snapshot filter and its cut counted every one
-    fn unfiltered_tombstones<'h>(&self, held: &'h HeldRound<'_>) -> Option<&'h TombstoneSet> {
-        if self.snapshot.is_some() || !held.whole {
-            return None;
+    /// What a round that stood read: its volumes, and the committed
+    /// tombstones when this handle reads them with no snapshot filter and
+    /// its cut counted every one
+    pub(super) fn round_seen<'h>(
+        &self,
+        held: &'h HeldRound<'_>,
+        quiet: Option<u64>,
+    ) -> RoundSeen<'h> {
+        let snap = held.snap.as_ref();
+        let unfiltered = self.snapshot.is_none() && held.whole;
+        RoundSeen {
+            quiet,
+            tombstones: snap.filter(|_| unfiltered).map(|snap| &snap.tombstones),
+            segments: snap.map(|snap| &snap.segs),
         }
-        held.snap.as_ref().map(|snap| &snap.tombstones)
     }
 
     /// The rows prepared in earlier rounds are still the rows they were
@@ -694,7 +703,7 @@ impl SegmentedTable {
         mgr: &super::manifest::SegmentManager,
         rows: &[T],
         row_id: impl Fn(&T) -> i64,
-        seen: &RoundSeen<impl Borrow<TombstoneSet>>,
+        seen: &RoundSeen<'_>,
     ) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -726,10 +735,7 @@ impl SegmentedTable {
         if plan.cold.is_empty() && plan.cold_same.is_empty() {
             return Ok(Vec::new());
         }
-        let seen = RoundSeen {
-            quiet: None,
-            tombstones: self.unfiltered_tombstones(held),
-        };
+        let seen = self.round_seen(held, None);
         let hot = self.hot.as_ref();
         Self::claim_prepared(hot, &self.segment_mgr, &plan.cold, |c| c.row_id, &seen)?;
         let holds = Self::hold_prepared(hot, &self.segment_mgr, &plan.cold_same, &seen, deadline);
@@ -749,7 +755,7 @@ impl SegmentedTable {
         hot: &dyn Table,
         mgr: &super::manifest::SegmentManager,
         rows: &[(i64, Row)],
-        seen: &RoundSeen<impl Borrow<TombstoneSet>>,
+        seen: &RoundSeen<'_>,
         deadline: Deadline,
     ) -> Result<Vec<i64>> {
         let mut taken = Vec::with_capacity(rows.len());
@@ -774,13 +780,15 @@ impl SegmentedTable {
         }
     }
 
-    /// Claims, with `claim`, and checks the rows in order
+    /// Claims, with `claim`, and checks the rows in order. A row deleted since
+    /// the round has a hot version, else a tombstone, else, once compaction
+    /// dropped it, no volume
     fn claim_each<T>(
         hot: &dyn Table,
         mgr: &super::manifest::SegmentManager,
         rows: &[T],
         row_id: &impl Fn(&T) -> i64,
-        seen: &RoundSeen<impl Borrow<TombstoneSet>>,
+        seen: &RoundSeen<'_>,
         claim: &mut impl FnMut(i64) -> Result<()>,
     ) -> Result<()> {
         let quiet = seen.quiet;
@@ -806,27 +814,36 @@ impl SegmentedTable {
         // A delete committed since the round leaves a tombstone even once
         // its hot version is collected; no snapshot filter applies here
         // The same set a round read unfiltered skipped every row it holds
-        let committed = match &seen.tombstones {
-            Some(read) => match mgr.tombstones_since(read.borrow()) {
+        let committed = match seen.tombstones {
+            Some(read) => match mgr.tombstones_since(read) {
                 Some(committed) => committed,
                 None => return Ok(()),
             },
             None => mgr.tombstone_set(),
         };
-        Self::check_none_deleted(mgr, rows, row_id, committed)
+        Self::check_none_deleted(mgr, rows, row_id, seen, committed)
     }
 
-    /// Checks the claimed rows against the tombstones committed by now. Out
-    /// of line: a claim whose tombstones did not change bears none of it
+    /// Checks the claimed rows against the tombstones committed by now, then
+    /// the volumes. Out of line: a claim whose tombstones did not change
+    /// bears none of it
     #[inline(never)]
     fn check_none_deleted<T>(
         mgr: &super::manifest::SegmentManager,
         rows: &[T],
         row_id: &impl Fn(&T) -> i64,
+        seen: &RoundSeen<'_>,
         committed: TombstoneSet,
     ) -> Result<()> {
         let deleted = |id: &i64| committed.contains_key(id);
-        match rows.iter().map(row_id).find(deleted) {
+        if let Some(id) = rows.iter().map(row_id).find(deleted) {
+            return Err(Self::write_conflict(mgr, id));
+        }
+        // Asked after the tombstones: they go only once new volumes stand
+        if seen.segments.is_some_and(|read| mgr.segments_are(read)) {
+            return Ok(());
+        }
+        match mgr.first_in_no_volume(rows.iter().map(row_id)) {
             Some(id) => Err(Self::write_conflict(mgr, id)),
             None => Ok(()),
         }
@@ -1033,7 +1050,7 @@ impl SegmentedTable {
             let guard = mgr.acquire_seal_read();
             if !mgr.has_segments() {
                 return Ok(PreparedDeletes {
-                    _held: HeldRound {
+                    held: HeldRound {
                         guard: Some(guard),
                         snap: None,
                         whole: true,
@@ -1041,7 +1058,7 @@ impl SegmentedTable {
                     },
                     deletes: ColdDeleteRows::new(),
                     hot_ids: None,
-                    seen: RoundSeen::default(),
+                    quiet: None,
                 });
             }
             drop(guard);
@@ -1086,17 +1103,11 @@ impl SegmentedTable {
                 }
             }
         })?;
-        let seen = RoundSeen {
-            quiet: prep.quiet,
-            tombstones: (!prep.deletes.is_empty())
-                .then(|| self.unfiltered_tombstones(&held).cloned())
-                .flatten(),
-        };
         Ok(PreparedDeletes {
-            _held: held,
+            held,
             deletes: prep.deletes,
             hot_ids: Some(prep.hot_ids.unwrap_or_default()),
-            seen,
+            quiet: prep.quiet,
         })
     }
 
@@ -1352,7 +1363,7 @@ impl SegmentedTable {
     pub(super) fn apply_cold_deletes(
         &mut self,
         deletes: ColdDeleteRows,
-        seen: RoundSeen,
+        seen: RoundSeen<'_>,
         hot_half: impl FnOnce(&mut Box<dyn Table>, &[i64]) -> Result<i32>,
     ) -> Result<i32> {
         let count = self.apply_cold_deletes_unless_held(deletes, seen, |hot, own| {
@@ -1367,7 +1378,7 @@ impl SegmentedTable {
     pub(super) fn apply_cold_deletes_unless_held(
         &mut self,
         mut deletes: ColdDeleteRows,
-        seen: RoundSeen,
+        seen: RoundSeen<'_>,
         hot_half: impl FnOnce(&mut Box<dyn Table>, &[i64]) -> Result<Option<i32>>,
     ) -> Result<Option<i32>> {
         Self::claim_prepared(

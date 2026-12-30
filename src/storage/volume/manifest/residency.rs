@@ -471,6 +471,29 @@ impl SegmentManager {
         Arc::ptr_eq(&*self.segments.read(), segs)
     }
 
+    /// The smallest of `ids` that no registered volume holds with authority,
+    /// whatever its tombstones. It reads no file and sorts nothing: a volume
+    /// whose order is not decided and not ascending is walked once for them all
+    pub(crate) fn first_in_no_volume(&self, ids: impl Iterator<Item = i64>) -> Option<i64> {
+        let mut missing: KeySet<i64> = ids.collect();
+        for cold in self.segments_raw().values() {
+            if missing.is_empty() {
+                break;
+            }
+            let held = &cold.volume.meta.row_ids;
+            if cold.volume.meta.row_order.get().is_some() || held.ascends() {
+                missing.retain(|&id| cold.locate_authoritative(id).is_none());
+                continue;
+            }
+            for (idx, id) in held.iter().enumerate() {
+                if missing.contains(&id) && !cold.is_dead(idx) {
+                    missing.remove(&id);
+                }
+            }
+        }
+        missing.into_iter().min()
+    }
+
     /// Reload a single cold volume by segment ID. Returns the loaded volume
     /// if successful. Used by point lookups to avoid reloading all cold volumes.
     /// `Ok(None)` means the segment was removed by concurrent compaction
