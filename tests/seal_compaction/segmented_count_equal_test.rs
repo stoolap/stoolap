@@ -84,6 +84,60 @@ fn a_correlated_count_without_volumes_leaves_out_a_deleted_row() {
     assert_eq!(counts(&db).0, [298, 101]);
 }
 
+/// Every thread of the pool waits for a commit to the table being counted,
+/// and the count waits for the pool: the commit must not wait for the count
+#[test]
+#[cfg(feature = "parallel")]
+fn a_count_waiting_for_the_pool_does_not_hold_up_a_commit() {
+    use std::sync::{Arc, Barrier, Condvar, Mutex};
+    use std::time::Duration;
+
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    db.execute(
+        "INSERT INTO o SELECT value, 1 FROM generate_series(1001, 3000)",
+        (),
+    )
+    .unwrap();
+    let committed = Arc::new((Mutex::new(false), Condvar::new()));
+    let threads = rayon::current_num_threads();
+    let (writer, ended) = (db.clone(), Arc::clone(&committed));
+    let (ran, seen) = std::sync::mpsc::channel();
+    fp::before_count_shared_out(move || {
+        let taken = Arc::new(Barrier::new(threads + 1));
+        let (at, waited) = (Arc::clone(&taken), Arc::clone(&ended));
+        rayon::spawn_broadcast(move |_| {
+            at.wait();
+            let (done, told) = &*waited;
+            let wait = Duration::from_secs(10);
+            let (done, _) = told
+                .wait_timeout_while(done.lock().unwrap(), wait, |done| !*done)
+                .unwrap();
+            let _ = ran.send(*done);
+        });
+        taken.wait();
+        std::thread::spawn(move || {
+            writer
+                .execute("UPDATE o SET user_id = 3 WHERE id = 400", ())
+                .unwrap();
+            *ended.0.lock().unwrap() = true;
+            ended.1.notify_all();
+        });
+    });
+    assert_eq!(counts(&db).0[0], 2300);
+    for _ in 0..threads {
+        let committed = seen
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the count did not go to the pool");
+        assert!(committed, "the commit waited for the count");
+    }
+    assert_eq!(counts(&db).0, [2300, 99]);
+    let moved = |sql| db.query_one::<i64, _>(sql, ()).unwrap();
+    assert_eq!(moved("SELECT user_id FROM o WHERE id = 400"), 3);
+    assert_eq!(moved("SELECT id FROM o WHERE user_id = 3"), 400);
+}
+
 #[test]
 fn candidates_from_volumes_are_counted_with_the_hot_ones() {
     let dir = tempfile::tempdir().unwrap();

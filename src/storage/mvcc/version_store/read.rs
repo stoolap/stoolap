@@ -1417,121 +1417,82 @@ impl VersionStore {
         /// Minimum batch size before enabling parallel processing
         #[cfg(feature = "parallel")]
         const PARALLEL_THRESHOLD: usize = 1000;
-        /// Chunk size for parallel processing
+        /// Smallest chunk for parallel processing
         #[cfg(feature = "parallel")]
         const PARALLEL_CHUNK_SIZE: usize = 512;
+        /// Chunks a large batch gives each thread: each one takes the arena
+        #[cfg(feature = "parallel")]
+        const CHUNKS_PER_THREAD: usize = 4;
 
         // Lock ordering: versions first, then arena (matches commit path)
         // Clone CowBTree for parallel path (O(1) Arc clone of root node)
         let versions = self.versions.read().clone();
-        let arena_guard = self.arena.read_guard();
-        let arena_meta = arena_guard.meta();
 
-        #[cfg(feature = "parallel")]
-        if row_ids.len() >= PARALLEL_THRESHOLD {
-            return row_ids
-                .par_chunks(PARALLEL_CHUNK_SIZE)
-                .map(|chunk| {
-                    let mut chunk_count = 0;
-                    for &row_id in chunk {
-                        // Speculative arena probe: O(1) for auto-increment PKs
-                        if row_id > 0 {
-                            let probe_idx = (row_id - 1) as usize;
-                            if probe_idx < arena_meta.len() {
-                                let meta = arena_meta[probe_idx];
-                                if meta.row_id == row_id && checker.is_visible(meta.txn_id, txn_id)
-                                {
-                                    if meta.deleted_at_txn_id == 0
-                                        || !checker.is_visible(meta.deleted_at_txn_id, txn_id)
-                                    {
-                                        chunk_count += 1;
-                                    }
-                                    continue;
-                                }
+        // The arena is taken by the thread that counts: a guard held while the
+        // pool is waited for would hold up every commit to the table
+        let count_in = |ids: &[i64]| -> usize {
+            let arena_guard = self.arena.read_guard();
+            let arena_meta = arena_guard.meta();
+            let mut count = 0;
+            for &row_id in ids {
+                // Speculative arena probe: O(1) for auto-increment PKs
+                if row_id > 0 {
+                    let probe_idx = (row_id - 1) as usize;
+                    if probe_idx < arena_meta.len() {
+                        let meta = arena_meta[probe_idx];
+                        if meta.row_id == row_id && checker.is_visible(meta.txn_id, txn_id) {
+                            if meta.deleted_at_txn_id == 0
+                                || !checker.is_visible(meta.deleted_at_txn_id, txn_id)
+                            {
+                                count += 1;
                             }
-                        }
-
-                        // CowBTree fallback: O(log n)
-                        if let Some(chain) = versions.get(row_id) {
-                            let head_txn_id = chain.version.txn_id;
-                            let head_deleted_at = chain.version.deleted_at_txn_id;
-
-                            if checker.is_visible(head_txn_id, txn_id) {
-                                if head_deleted_at == 0
-                                    || !checker.is_visible(head_deleted_at, txn_id)
-                                {
-                                    chunk_count += 1;
-                                }
-                                continue;
-                            }
-
-                            let mut current: Option<&VersionChainEntry> =
-                                chain.prev.as_ref().map(|b| b.as_ref());
-                            while let Some(e) = current {
-                                if checker.is_visible(e.version.txn_id, txn_id) {
-                                    if e.version.deleted_at_txn_id == 0
-                                        || !checker.is_visible(e.version.deleted_at_txn_id, txn_id)
-                                    {
-                                        chunk_count += 1;
-                                    }
-                                    break;
-                                }
-                                current = e.prev.as_ref().map(|b| b.as_ref());
-                            }
+                            continue;
                         }
                     }
-                    chunk_count
-                })
-                .sum();
-        }
+                }
 
-        // Sequential path for small batches (or when parallel feature is disabled)
-        let mut count = 0;
-        for &row_id in row_ids {
-            // Speculative arena probe: O(1) for auto-increment PKs
-            if row_id > 0 {
-                let probe_idx = (row_id - 1) as usize;
-                if probe_idx < arena_meta.len() {
-                    let meta = arena_meta[probe_idx];
-                    if meta.row_id == row_id && checker.is_visible(meta.txn_id, txn_id) {
-                        if meta.deleted_at_txn_id == 0
-                            || !checker.is_visible(meta.deleted_at_txn_id, txn_id)
-                        {
+                // CowBTree fallback: O(log n)
+                if let Some(chain) = versions.get(row_id) {
+                    let head_txn_id = chain.version.txn_id;
+                    let head_deleted_at = chain.version.deleted_at_txn_id;
+
+                    if checker.is_visible(head_txn_id, txn_id) {
+                        if head_deleted_at == 0 || !checker.is_visible(head_deleted_at, txn_id) {
                             count += 1;
                         }
                         continue;
                     }
-                }
-            }
 
-            // CowBTree fallback: O(log n)
-            if let Some(chain) = versions.get(row_id) {
-                let head_txn_id = chain.version.txn_id;
-                let head_deleted_at = chain.version.deleted_at_txn_id;
-
-                if checker.is_visible(head_txn_id, txn_id) {
-                    if head_deleted_at == 0 || !checker.is_visible(head_deleted_at, txn_id) {
-                        count += 1;
-                    }
-                    continue;
-                }
-
-                let mut current: Option<&VersionChainEntry> =
-                    chain.prev.as_ref().map(|b| b.as_ref());
-                while let Some(e) = current {
-                    if checker.is_visible(e.version.txn_id, txn_id) {
-                        if e.version.deleted_at_txn_id == 0
-                            || !checker.is_visible(e.version.deleted_at_txn_id, txn_id)
-                        {
-                            count += 1;
+                    let mut current: Option<&VersionChainEntry> =
+                        chain.prev.as_ref().map(|b| b.as_ref());
+                    while let Some(e) = current {
+                        if checker.is_visible(e.version.txn_id, txn_id) {
+                            if e.version.deleted_at_txn_id == 0
+                                || !checker.is_visible(e.version.deleted_at_txn_id, txn_id)
+                            {
+                                count += 1;
+                            }
+                            break;
                         }
-                        break;
+                        current = e.prev.as_ref().map(|b| b.as_ref());
                     }
-                    current = e.prev.as_ref().map(|b| b.as_ref());
                 }
             }
+            count
+        };
+
+        #[cfg(feature = "parallel")]
+        if row_ids.len() >= PARALLEL_THRESHOLD {
+            #[cfg(feature = "test-failpoints")]
+            crate::storage::failpoints::mvcc::count_shared_out();
+            let chunk = row_ids.len() / (CHUNKS_PER_THREAD * rayon::current_num_threads());
+            return row_ids
+                .par_chunks(chunk.max(PARALLEL_CHUNK_SIZE))
+                .map(count_in)
+                .sum();
         }
-        count
+
+        count_in(row_ids)
     }
 
     /// Gets visible versions for batch update operations
