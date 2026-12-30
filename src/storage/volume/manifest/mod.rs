@@ -184,16 +184,35 @@ impl ColdSegment {
 /// Row `idx` of `vol` through `mapping`, only the columns `needed` marks
 /// read, the others null
 fn row_of(
-    vol: &FrozenVolume,
+    vol: &Arc<FrozenVolume>,
     idx: usize,
     mapping: &super::writer::ColumnMapping,
     needed: Option<&[bool]>,
 ) -> std::io::Result<crate::core::Row> {
-    match (needed, mapping.is_identity) {
-        (None, true) => vol.get_row(idx),
-        (None, false) => vol.get_row_mapped(idx, mapping),
-        (Some(needed), true) => vol.get_row_needed(idx, needed),
-        (Some(needed), false) => vol.get_row_mapped_needed(idx, mapping, needed),
+    // The row id column is read from the row ids, not from the cache
+    let reads_id = |needed: &[bool]| {
+        vol.meta.row_id_column.is_some_and(|id| {
+            needed.get(id) == Some(&true)
+                && match mapping.sources.get(id) {
+                    Some(source) => {
+                        matches!(source, super::writer::ColSource::Volume(at) if *at == id)
+                    }
+                    None => mapping.is_identity,
+                }
+        })
+    };
+    match needed {
+        // One column asks the decoded group cache once without a reader
+        Some(needed)
+            if needed.iter().filter(|&&read| read).count() <= 1 + usize::from(reads_id(needed)) =>
+        {
+            match mapping.is_identity {
+                true => vol.get_row_needed(idx, needed),
+                false => vol.get_row_mapped_needed(idx, mapping, needed),
+            }
+        }
+        _ => super::writer::RowReader::for_one_row(Arc::clone(vol))
+            .row_needed(idx, None, mapping, needed),
     }
 }
 

@@ -1151,6 +1151,7 @@ thread_local! {
     static ESTIMATE_COLD_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ESTIMATE_COLD_VIEW_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static GROUP_CACHE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GROUP_CACHE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static GROUP_COLUMN_DECODES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     static COLD_MAP_CAPTURED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
@@ -1856,6 +1857,16 @@ pub fn group_cache_loads() -> usize {
 
 pub(crate) fn group_cache_loaded() {
     GROUP_CACHE_LOADS.with(|n| n.set(n.get() + 1));
+}
+
+/// Times this thread took the decoded group cache's lock
+pub fn group_cache_locks() -> usize {
+    GROUP_CACHE_LOCKS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn group_cache_locked() {
+    // A store dropped with the thread's locals takes the lock too
+    let _ = GROUP_CACHE_LOCKS.try_with(|n| n.set(n.get() + 1));
 }
 
 /// The (column, row group) blocks this thread decoded since the last call,

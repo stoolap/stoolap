@@ -378,6 +378,27 @@ impl CompressedBlockStore {
         self.cached_group_column(col_idx, group_idx, Some(reads.column(col_idx)))
     }
 
+    /// Puts the groups `group_idx` of `columns` the decoded group cache holds
+    /// into their slots of `pinned`, emptied before, all under one lock of it
+    pub(super) fn pin_held_columns(
+        &self,
+        columns: &[usize],
+        group_idx: usize,
+        pinned: &mut [Option<(Arc<ColumnData>, usize)>],
+    ) {
+        #[cfg(feature = "test-failpoints")]
+        if (columns.iter())
+            .any(|&col| crate::storage::failpoints::volume::group_decode_fails(col, group_idx))
+        {
+            return;
+        }
+        let Ok(group) = u32::try_from(group_idx) else {
+            return;
+        };
+        let start = group_idx * self.group_size;
+        super::group_cache::DECODED_GROUPS.take_held(self.id, columns, group, start, pinned);
+    }
+
     /// Builds the groups of `column` from `row_ids` instead of decoding its
     /// blocks: the volume's row id column, whose cells the writer found
     /// equal to them, none NULL

@@ -237,6 +237,84 @@ fn a_scan_through_a_column_mapping_decodes_each_group_once() {
     assert_eq!(misses, 4, "groups decoded {misses} times");
 }
 
+/// The columns of a sealed row the cache holds are taken under one lock, the
+/// others decoded one by one, in either row group and beside an added column
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_sealed_row_takes_the_columns_held_under_one_lock() {
+    use stoolap::test_failpoints::group_cache_locks;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}/one_lock", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c FLOAT, d INTEGER, e TEXT)",
+        (),
+    )
+    .unwrap();
+    // Two row groups of 65,536
+    db.execute(
+        "INSERT INTO t SELECT value, value, 'b' || value, value / 2.0, value % 7, \
+         'e' || (value % 11) FROM generate_series(1, 70000)",
+        (),
+    )
+    .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    drop(db);
+    let db = Database::open(&dsn).unwrap();
+    db.execute("ALTER TABLE t ADD COLUMN z INTEGER DEFAULT 4", ())
+        .unwrap();
+    DECODED_GROUPS.set_budget_bytes(DEFAULT_BUDGET_BYTES);
+    // The locks, hits and misses of `run`
+    let cost = |run: &dyn Fn()| {
+        let stats = DECODED_GROUPS.stats();
+        let locks = group_cache_locks();
+        run();
+        let taken = group_cache_locks() - locks;
+        let now = DECODED_GROUPS.stats();
+        (taken, now.hits - stats.hits, now.misses - stats.misses)
+    };
+    let update = |id: i64| {
+        cost(&|| {
+            let changed = db.execute("UPDATE t SET a = a + 1 WHERE id = $1", (id,));
+            assert_eq!(changed.unwrap(), 1);
+        })
+    };
+    let row = |id: i64| {
+        let sql = "SELECT a, b, c, d, e, z FROM t WHERE id = $1";
+        let row = db.query(sql, (id,)).unwrap().next().unwrap().unwrap();
+        (
+            row.get::<i64>(0).unwrap(),
+            row.get::<String>(1).unwrap(),
+            row.get::<f64>(2).unwrap(),
+            row.get::<i64>(3).unwrap(),
+            row.get::<String>(4).unwrap(),
+            row.get::<i64>(5).unwrap(),
+        )
+    };
+    for (first, second, a, b, c, d, e) in [
+        (5, 6, 7, "b6", 3.0, 6, "e6"),
+        (69_999, 70_000, 70_001, "b70000", 35_000.0, 0, "e7"),
+    ] {
+        let (_, hits, misses) = update(first);
+        assert_eq!((hits, misses), (0, 5), "row {first}");
+        // A key SELECT of the sealed row, then its UPDATE
+        let sealed = (a - 1, b.to_string(), c, d, e.to_string(), 4);
+        let read = cost(&|| assert_eq!(row(second), sealed));
+        assert_eq!(read, (1, 5, 0), "row {second}");
+        assert_eq!(update(second), (1, 5, 0), "row {second}");
+        assert_eq!(row(second), (a, b.to_string(), c, d, e.to_string(), 4));
+    }
+    // Only b is held: the row takes it and decodes the other four
+    DECODED_GROUPS.set_budget_bytes(0);
+    DECODED_GROUPS.set_budget_bytes(DEFAULT_BUDGET_BYTES);
+    let b: String = db.query_one("SELECT b FROM t WHERE id = 7", ()).unwrap();
+    assert_eq!(b, "b7");
+    let (_, hits, misses) = update(7);
+    assert_eq!((hits, misses), (1, 4));
+    assert_eq!(row(7), (8, "b7".to_string(), 3.5, 0, "e7".to_string(), 4));
+}
+
 /// A cold table of wide columns, sealed and reopened, under a cache too
 /// small for a group of them
 fn wide_table(dir: &tempfile::TempDir) -> (Database, String) {

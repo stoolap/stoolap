@@ -54,6 +54,10 @@ pub struct RowReader {
     volume: Arc<FrozenVolume>,
     /// By physical column: the group held and its first row
     pinned: Vec<Option<(Arc<ColumnData>, usize)>>,
+    /// The group `pin_held` last asked the decoded group cache for
+    asked: Option<usize>,
+    /// Whether a group `cell` decodes stays pinned for the rows after it
+    keeps_decoded: bool,
 }
 
 impl RowReader {
@@ -62,6 +66,17 @@ impl RowReader {
         Self {
             volume,
             pinned: vec![None; columns],
+            asked: None,
+            keeps_decoded: true,
+        }
+    }
+
+    /// A reader of one row: a group it has to decode goes once its cell is
+    /// read, so a wide row does not hold a group of every column at once
+    pub(crate) fn for_one_row(volume: Arc<FrozenVolume>) -> Self {
+        Self {
+            keeps_decoded: false,
+            ..Self::new(volume)
         }
     }
 
@@ -71,6 +86,49 @@ impl RowReader {
 
     pub(crate) fn pin_group_column(&mut self, col: usize, start: usize, data: Arc<ColumnData>) {
         self.pinned[col] = Some((data, start));
+    }
+
+    /// Pins what the decoded group cache holds of row `idx`'s group, of the
+    /// schema columns `reads` names, under one lock; `cell` takes that lock
+    /// for each column it does not find pinned
+    fn pin_held(&mut self, idx: usize, mapping: &ColumnMapping, reads: impl Fn(usize) -> bool) {
+        let FrozenVolume { columns, meta, .. } = &*self.volume;
+        let shift = meta.group_shift();
+        let group = idx >> shift;
+        if self.asked == Some(group) || !columns.should_use_group_cache() {
+            return;
+        }
+        self.asked = Some(group);
+        let Some(store) = columns.compressed_store() else {
+            return;
+        };
+        let start = group << shift;
+        let pinned = &mut self.pinned;
+        let mut wanted = smallvec::SmallVec::<[usize; 32]>::new();
+        let mut want = |col: usize| {
+            if columns.resident(col).is_none()
+                && meta.row_id_column != Some(col)
+                && !matches!(&pinned[col], Some((_, held)) if *held == start)
+            {
+                wanted.push(col);
+            }
+        };
+        if mapping.is_identity {
+            (0..columns.len()).filter(|&ci| reads(ci)).for_each(want);
+        } else {
+            for (ci, source) in mapping.sources.iter().enumerate() {
+                if let ColSource::Volume(col) = source
+                    && reads(ci)
+                {
+                    want(*col);
+                }
+            }
+        }
+        // The last group's columns are let go before the lock, not under it
+        wanted.iter().for_each(|&col| pinned[col] = None);
+        if !wanted.is_empty() {
+            store.pin_held_columns(&wanted, group, pinned);
+        }
     }
 
     /// The cell of `col_idx` at `row_idx`, whose row id is `row_id` when the
@@ -104,7 +162,9 @@ impl RowReader {
         })?;
         let column = store.group_column(col_idx, row_idx >> shift)?;
         let value = column.get_value(row_idx - start);
-        self.pinned[col_idx] = Some((column, start));
+        if self.keeps_decoded {
+            self.pinned[col_idx] = Some((column, start));
+        }
         Ok(value)
     }
 
@@ -117,8 +177,10 @@ impl RowReader {
         known: &[bool],
         row: &mut Row,
     ) -> std::io::Result<()> {
+        let is_known = |ci: usize| known.get(ci).copied().unwrap_or(false);
+        self.pin_held(idx, mapping, |ci| !is_known(ci));
         for (ci, value) in row.values_mut().iter_mut().enumerate() {
-            if known.get(ci).copied().unwrap_or(false) {
+            if is_known(ci) {
                 continue;
             }
             *value = match mapping.sources.get(ci) {
@@ -143,6 +205,7 @@ impl RowReader {
         row_id: Option<i64>,
         mapping: &ColumnMapping,
     ) -> std::io::Result<Row> {
+        self.pin_held(idx, mapping, |_| true);
         if mapping.is_identity {
             let mut values = Vec::with_capacity(self.volume.columns.len());
             for col_idx in 0..self.volume.columns.len() {
@@ -172,6 +235,8 @@ impl RowReader {
         let Some(needed) = needed else {
             return self.row_with_id(idx, row_id, mapping);
         };
+        let reads = |ci: usize| needed.get(ci).copied().unwrap_or(false);
+        self.pin_held(idx, mapping, reads);
         let width = match mapping.is_identity {
             true => self.volume.columns.len(),
             false => mapping.sources.len(),
@@ -185,8 +250,7 @@ impl RowReader {
                     ColSource::Default(value) => Err(value),
                 },
             };
-            let read = needed.get(ci).copied().unwrap_or(false);
-            values.push(match (source, read) {
+            values.push(match (source, reads(ci)) {
                 (Ok(col_idx), true) => self.cell(col_idx, idx, row_id)?,
                 (Ok(col_idx), false) => Value::Null(self.volume.columns.data_type(col_idx)),
                 (Err(value), true) => value.clone(),

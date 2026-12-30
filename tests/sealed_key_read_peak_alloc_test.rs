@@ -1,0 +1,127 @@
+// Copyright 2026 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A read of one sealed row by its key, whose columns the decoded group cache
+//! has no room for, holds the decoded group of one column at a time
+
+// The jemalloc feature, on by default, sets the library's own global allocator
+#![cfg(not(feature = "jemalloc"))]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+use stoolap::storage::volume::group_cache::{DECODED_GROUPS, DEFAULT_BUDGET_BYTES};
+use stoolap::Database;
+
+struct Counting;
+
+static LIVE: AtomicI64 = AtomicI64::new(0);
+static PEAK: AtomicI64 = AtomicI64::new(0);
+
+impl Counting {
+    fn change(by: i64) {
+        let live = LIVE.fetch_add(by, Ordering::Relaxed) + by;
+        PEAK.fetch_max(live, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: forwards to the system allocator; the counters are atomics
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        Self::change(layout.size() as i64);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        Self::change(-(layout.size() as i64));
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        Self::change(new_size as i64 - layout.size() as i64);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+// The cache's budget and the counters are process-wide: a test here takes
+// this lock and hands the default budget back when it is done
+static SERIAL: Mutex<()> = Mutex::new(());
+
+struct Serial(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+fn serial() -> Serial {
+    Serial(SERIAL.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl Drop for Serial {
+    fn drop(&mut self) {
+        DECODED_GROUPS.set_budget_bytes(DEFAULT_BUDGET_BYTES);
+    }
+}
+
+/// One row group, 512 KiB of values a column
+const ROWS: i64 = 65_536;
+const COLUMNS: i64 = 16;
+
+#[test]
+fn a_key_read_of_a_wide_sealed_row_holds_one_decoded_group_at_a_time() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?sync_mode=none&checkpoint_on_close=off&checkpoint_interval=0",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    let columns: String = (0..COLUMNS).map(|c| format!(", c{c} INTEGER")).collect();
+    let values: String = (0..COLUMNS).map(|c| format!(", value + {c}")).collect();
+    db.execute(
+        &format!("CREATE TABLE t (id INTEGER PRIMARY KEY{columns})"),
+        (),
+    )
+    .unwrap();
+    db.execute(
+        &format!("INSERT INTO t SELECT value{values} FROM generate_series(1, {ROWS})"),
+        (),
+    )
+    .unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    drop(db);
+    let db = Database::open(&dsn).unwrap();
+    let read = |id: i64| {
+        let mut rows = db.query("SELECT * FROM t WHERE id = $1", (id,)).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        for c in 0..COLUMNS {
+            assert_eq!(row.get::<i64>(c as usize + 1).unwrap(), id + c);
+        }
+    };
+    // No cache, then one that holds a column's group and not two
+    for budget in [0, 700 << 10] {
+        DECODED_GROUPS.set_budget_bytes(budget);
+        // The volume, the plan and what the cache keeps are there before the count
+        read(5);
+        let before = LIVE.load(Ordering::Relaxed);
+        PEAK.store(before, Ordering::Relaxed);
+        read(6);
+        let held = PEAK.load(Ordering::Relaxed) - before;
+        eprintln!("budget {budget}: a key read holds {held} bytes at its peak");
+        assert!(
+            held < 3 << 20,
+            "budget {budget}: a key read of {COLUMNS} columns holds {held} bytes"
+        );
+    }
+}

@@ -82,6 +82,38 @@ impl DecodedGroupCache {
         }
     }
 
+    /// Puts the groups `group` of `columns` held here decoded into `pinned`,
+    /// by column and with their first row, all under one lock; the others are
+    /// left to `get_or_decode`. The caller empties the slots of `columns`
+    /// first, so nothing is freed under the lock
+    pub(super) fn take_held(
+        &self,
+        store_id: usize,
+        columns: &[usize],
+        group: u32,
+        first_row: usize,
+        pinned: &mut [Option<(Arc<ColumnData>, usize)>],
+    ) {
+        if self.budget.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let mut hits = 0;
+        let mut inner = self.lock();
+        let Inner { entries, tick, .. } = &mut *inner;
+        for &col in columns {
+            if let Some(entry) = entries.get_mut(&(store_id, col as u32, group))
+                && let Some(Ok(column)) = entry.slot.cell.get()
+            {
+                *tick += 1;
+                entry.last_used = *tick;
+                hits += 1;
+                pinned[col] = Some((Arc::clone(column), first_row));
+            }
+        }
+        drop(inner);
+        self.hits.fetch_add(hits, Ordering::Relaxed);
+    }
+
     /// The decoded column for `key`, decoding it with `decode` when absent.
     /// A budget of zero bypasses the cache.
     pub fn get_or_decode(
@@ -240,6 +272,8 @@ impl DecodedGroupCache {
     }
 
     fn lock(&self) -> parking_lot::MutexGuard<'_, Inner> {
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::volume::group_cache_locked();
         self.inner.lock()
     }
 }
