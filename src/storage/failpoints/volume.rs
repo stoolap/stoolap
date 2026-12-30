@@ -1024,6 +1024,20 @@ pub(crate) fn segment_row_hot_checked() {
 }
 
 thread_local! {
+    static ROW_ORDER_ASKED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when a volume next finds out whether its ids
+/// ascend, before it reads or sorts anything for it
+pub fn when_row_order_is_asked(hook: impl FnOnce() + 'static) {
+    ROW_ORDER_ASKED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn row_order_asked() {
+    run_hook(&ROW_ORDER_ASKED_HOOK);
+}
+
+thread_local! {
     static COLD_ROW_FETCHED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 

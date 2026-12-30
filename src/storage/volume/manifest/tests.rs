@@ -868,6 +868,26 @@ fn visible_positions(mgr: &SegmentManager, id: u64) -> Vec<usize> {
 }
 
 #[test]
+fn ids_are_looked_for_in_an_undecided_volume_without_ordering_it() {
+    let mgr = SegmentManager::new("t", None);
+    let unordered = ColdSegment {
+        volume: volume_of(&[9, 5, 7]),
+        ..segment_holding(&[1, 2, 3], Some(&[1]))
+    };
+    let segments = [
+        (1, segment_holding(&[1, 2], None)),
+        (2, undecided(unordered)),
+    ];
+    *mgr.segments.write() = Arc::new(segments.into_iter().collect());
+    let missing = |ids: &[i64]| mgr.first_in_no_volume(ids.iter().copied());
+    assert_eq!(missing(&[9, 2, 7]), None);
+    assert_eq!(missing(&[9, 6, 2, 3]), Some(3));
+    assert_eq!(missing(&[7, 5]), Some(5), "5 has only a dead copy");
+    let segments = mgr.segments_raw();
+    assert!(segments[&2].volume.meta.row_order.get().is_none());
+}
+
+#[test]
 fn a_dead_copy_stays_folded_through_every_recompute() {
     let mgr = SegmentManager::new("t", None);
     register_with_dead(&mgr, 1, &[1, 2, 3, 4], &[1]);
