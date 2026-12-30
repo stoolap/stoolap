@@ -97,10 +97,20 @@ impl SegmentManager {
         self.tombstones.read().snapshot()
     }
 
-    /// Whether the committed tombstones are still those of `read`, asked
-    /// without taking a set
-    pub(crate) fn tombstones_are(&self, read: &TombstoneSet) -> bool {
-        self.tombstones.read().is_same(read)
+    /// The committed tombstones as of now, None while they are still those
+    /// of `read`: compared and taken under one lock
+    pub(crate) fn tombstones_since(&self, read: &TombstoneSet) -> Option<TombstoneSet> {
+        // Out of line, so a set that did not change costs its comparison alone
+        #[cold]
+        #[inline(never)]
+        fn taken(now: parking_lot::RwLockReadGuard<'_, Tombstones>) -> TombstoneSet {
+            now.snapshot()
+        }
+        let now = self.tombstones.read();
+        if now.is_same(read) {
+            return None;
+        }
+        Some(taken(now))
     }
 
     /// Check if the tombstone set is empty without cloning.

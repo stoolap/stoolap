@@ -806,20 +806,30 @@ impl SegmentedTable {
         // A delete committed since the round leaves a tombstone even once
         // its hot version is collected; no snapshot filter applies here
         // The same set a round read unfiltered skipped every row it holds
-        if let Some(read) = &seen.tombstones
-            && mgr.tombstones_are(read.borrow())
-        {
-            return Ok(());
+        let committed = match &seen.tombstones {
+            Some(read) => match mgr.tombstones_since(read.borrow()) {
+                Some(committed) => committed,
+                None => return Ok(()),
+            },
+            None => mgr.tombstone_set(),
+        };
+        Self::check_none_deleted(mgr, rows, row_id, committed)
+    }
+
+    /// Checks the claimed rows against the tombstones committed by now. Out
+    /// of line: a claim whose tombstones did not change bears none of it
+    #[inline(never)]
+    fn check_none_deleted<T>(
+        mgr: &super::manifest::SegmentManager,
+        rows: &[T],
+        row_id: &impl Fn(&T) -> i64,
+        committed: TombstoneSet,
+    ) -> Result<()> {
+        let deleted = |id: &i64| committed.contains_key(id);
+        match rows.iter().map(row_id).find(deleted) {
+            Some(id) => Err(Self::write_conflict(mgr, id)),
+            None => Ok(()),
         }
-        let committed = mgr.tombstone_set();
-        if let Some(id) = rows
-            .iter()
-            .map(row_id)
-            .find(|id| committed.contains_key(id))
-        {
-            return Err(Self::write_conflict(mgr, id));
-        }
-        Ok(())
     }
 
     /// Updates the rows named for a statement already admitted

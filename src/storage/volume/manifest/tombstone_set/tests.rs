@@ -214,6 +214,21 @@ fn a_removal_of_many_keeps_the_rest_shared_or_alone() {
     assert!(!holding(0..10).remove_at(Vec::new()));
 }
 
+#[test]
+fn an_empty_set_is_not_the_one_from_before_tombstones_came_and_went() {
+    let mut now = Tombstones::default();
+    let before = now.snapshot();
+    assert!(before.is_same(&now));
+    now.insert(1, 5);
+    assert!(now.remove_at(vec![0]));
+    let between = now.snapshot();
+    assert!(between.is_empty() && !before.is_same(&between));
+    assert!(between.is_same(&now));
+    now.insert(2, 6);
+    now.clear();
+    assert!(now.is_empty() && !between.is_same(&now));
+}
+
 /// An old snapshot, and the table grown from its own with no reader yet: the
 /// two share chunks
 fn grown_past_a_snapshot() -> (TombstoneSet, Tombstones) {

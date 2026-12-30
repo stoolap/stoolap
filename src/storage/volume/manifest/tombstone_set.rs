@@ -396,18 +396,21 @@ pub struct TombstoneSet {
     /// None while there is no tombstone: a copy then touches no count that
     /// other readers do
     table: Option<Arc<Table>>,
-    len: usize,
+    /// The entries of the table that are in the set. With no table, how often
+    /// the writer's last tombstone went: an empty set taken before tombstones
+    /// came and went is not the one after
+    bound: usize,
 }
 
 impl TombstoneSet {
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        self.table.as_ref().map_or(0, |_| self.bound)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.table.is_none()
     }
 
     /// The commit sequence of the row id's tombstone
@@ -427,13 +430,13 @@ impl TombstoneSet {
     #[inline]
     pub(crate) fn among(&self, ids: &[i64], sees: impl Fn(u64) -> bool) -> u64 {
         debug_assert!(ids.len() <= 64);
-        (self.table.as_ref()).map_or(0, |table| table.among(ids, self.len, sees))
+        (self.table.as_ref()).map_or(0, |table| table.among(ids, self.bound, sees))
     }
 
     /// Where the row id stands, and its entry
     #[inline(always)]
     fn find(&self, id: i64) -> Option<(usize, &Entry)> {
-        self.table.as_ref()?.find(id, self.len).ok()
+        self.table.as_ref()?.find(id, self.bound).ok()
     }
 
     /// Every (row id, commit sequence), in no order to rely on
@@ -447,7 +450,7 @@ impl TombstoneSet {
         &self,
     ) -> impl Iterator<Item = impl ExactSizeIterator<Item = (i64, u64)> + '_> + '_ {
         let chunks = self.table.as_ref().map_or(&[][..], |table| &table.chunks);
-        let mut left = self.len;
+        let mut left = self.bound;
         chunks.iter().map_while(move |chunk| {
             let chunk = chunk.get().filter(|_| left > 0)?;
             let run = &chunk[..left.min(chunk.len())];
@@ -456,10 +459,10 @@ impl TombstoneSet {
         })
     }
 
-    /// Whether both are empty, or hold as many entries of one table: the
-    /// same tombstones, asked without reading one
+    /// Whether both hold as many entries of one table, or are empty with no
+    /// tombstone added and removed between them: asked without reading one
     pub fn is_same(&self, other: &Self) -> bool {
-        self.len == other.len
+        self.bound == other.bound
             && match (&self.table, &other.table) {
                 (Some(table), Some(others)) => Arc::ptr_eq(table, others),
                 (None, None) => true,
@@ -484,6 +487,8 @@ impl FromIterator<(i64, u64)> for TombstoneSet {
 #[derive(Default)]
 pub(super) struct Tombstones {
     set: TombstoneSet,
+    /// How often `clear` took the table away
+    emptied: usize,
 }
 
 impl std::ops::Deref for Tombstones {
@@ -525,8 +530,8 @@ impl Tombstones {
     /// Adds a tombstone, or gives one its new sequence, and returns the
     /// sequence it had
     pub(super) fn insert(&mut self, id: i64, seq: u64) -> Option<u64> {
-        let len = self.set.len;
         if let Some(table) = &self.set.table {
+            let len = self.set.bound;
             match table.find(id, len) {
                 Ok((position, entry)) => {
                     let old = entry.seq.load(Relaxed);
@@ -537,15 +542,16 @@ impl Tombstones {
                 }
                 Err(vacant) if len < table.capacity() => {
                     table.append(vacant, len, id, seq);
-                    self.set.len += 1;
+                    self.set.bound = len + 1;
                     return None;
                 }
                 Err(_) => {}
             }
         }
+        let len = self.set.len();
         let table = self.grow();
         table.append(table.vacant(id), len, id, seq);
-        self.set.len += 1;
+        self.set.bound = len + 1;
         None
     }
 
@@ -559,7 +565,7 @@ impl Tombstones {
     fn restamp(&mut self, position: usize, id: i64, seq: u64) {
         if self.alone().is_none() {
             count_rebuild(Rebuild::Restamp);
-            self.rebuild(self.set.len, |_| true);
+            self.rebuild(self.set.len(), |_| true);
         }
         if let Some(entry) = self.set.table.as_ref().and_then(|t| t.entry(position)) {
             entry.write(id, seq);
@@ -571,7 +577,7 @@ impl Tombstones {
     #[cold]
     fn grow(&mut self) -> &Table {
         count_rebuild(Rebuild::Growth);
-        let mut table = Table::new(self.set.len + 1);
+        let mut table = Table::new(self.set.len() + 1);
         let full = table.capacity().min(CHUNK);
         let old = self.set.table.as_ref().map_or(&[][..], |old| &old.chunks);
         for (to, from) in table.chunks.iter_mut().zip(old) {
@@ -597,7 +603,7 @@ impl Tombstones {
     /// accepts, in their order; none for no entry
     fn rebuild(&mut self, kept: usize, mut keep: impl FnMut(usize) -> bool) {
         if kept == 0 {
-            self.set = TombstoneSet::default();
+            self.clear();
             return;
         }
         let table = Table::new(kept);
@@ -608,9 +614,16 @@ impl Tombstones {
                 len += 1;
             }
         }
+        self.set.table = Some(Arc::new(table));
+        self.set.bound = len;
+    }
+
+    /// Removes every tombstone
+    pub(super) fn clear(&mut self) {
+        self.emptied += 1;
         self.set = TombstoneSet {
-            table: Some(Arc::new(table)),
-            len,
+            table: None,
+            bound: self.emptied,
         };
     }
 
@@ -623,8 +636,9 @@ impl Tombstones {
         if positions.is_empty() {
             return false;
         }
-        let kept = self.set.len - positions.len();
-        let lasts = (kept..self.set.len).rev();
+        let len = self.set.len();
+        let kept = len - positions.len();
+        let lasts = (kept..len).rev();
         if positions.len() < kept
             && let Some(table) = self.alone()
         {
@@ -633,7 +647,7 @@ impl Tombstones {
             for (position, last) in positions.into_iter().rev().zip(lasts) {
                 table.remove(position, last);
             }
-            self.set.len = kept;
+            self.set.bound = kept;
             return true;
         }
         count_rebuild(Rebuild::Removal);

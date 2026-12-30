@@ -494,7 +494,7 @@ impl SegmentManager {
             }
             #[cfg(feature = "test-failpoints")]
             crate::storage::failpoints::volume::segments_clearing();
-            *self.tombstones.write() = Tombstones::default();
+            self.tombstones.write().clear();
         }
         self.key_order_verdicts.lock().clear();
         self.invalidate_count();
