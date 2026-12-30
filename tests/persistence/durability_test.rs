@@ -183,6 +183,145 @@ fn find_entry_boundaries(data: &[u8]) -> Vec<WalEntryInfo> {
     entries
 }
 
+#[cfg(feature = "test-failpoints")]
+fn versioned_turn_in_storage_callback(ddl: bool) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use stoolap::test_failpoints::{self as fp, FailpointGuard};
+    use stoolap::Error;
+
+    const WATCHDOG: Duration = Duration::from_secs(20);
+
+    let _guard = FailpointGuard::new();
+    let dir = tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?sync_mode=full&checkpoint_interval=0&checkpoint_on_close=off",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    for sql in [
+        "CREATE TABLE v (id INTEGER PRIMARY KEY, n INTEGER) WITH SYSTEM VERSIONING",
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, n INTEGER) WITH SYSTEM VERSIONING",
+        "INSERT INTO v VALUES (1, 0)",
+        "INSERT INTO w VALUES (1, 0)",
+        "CREATE INDEX v_n ON v (n)",
+    ] {
+        db.execute(sql, ()).unwrap();
+    }
+    let commit_markers = || -> Vec<_> {
+        find_wal_files(dir.path())
+            .iter()
+            .flat_map(|file| find_entry_boundaries(&fs::read(file).unwrap()))
+            .filter(|entry| entry.flags & COMMIT_MARKER_FLAG != 0)
+            .map(|entry| entry.txn_id)
+            .collect()
+    };
+    let mut expected_markers = commit_markers();
+
+    let (at_stamp, stamped) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let (a_finished, a_result) = mpsc::channel();
+    let a = db.clone();
+    let writer = std::thread::spawn(move || {
+        let mut tx = a.begin().unwrap();
+        tx.execute("UPDATE v SET n = 1 WHERE id = 1", ()).unwrap();
+        let id = tx.id();
+        fp::after_versioned_stamp(move || {
+            at_stamp.send(id).unwrap();
+            go.recv_timeout(WATCHDOG).unwrap();
+        });
+        a_finished.send(tx.commit()).unwrap();
+    });
+    let a_id = stamped.recv_timeout(WATCHDOG).expect("A took its stamp");
+
+    let (in_callback, reading) = mpsc::channel();
+    let (b_finished, b_result) = mpsc::channel();
+    let b = db.clone();
+    let reader = std::thread::spawn(move || {
+        let mut tx = b.begin().unwrap();
+        if !ddl {
+            tx.execute("UPDATE w SET n = 2 WHERE id = 1", ()).unwrap();
+        }
+        let id = tx.id();
+        let store = b.engine().get_version_store("v").unwrap();
+        let at_turn = Rc::new(Cell::new(false));
+        let reached = Rc::clone(&at_turn);
+        fp::before_versioned_turn(move || reached.set(true));
+        let mut result = None;
+        store
+            .for_each_visible(&[1], id.into(), Default::default(), |_, _| {
+                in_callback.send(id).unwrap();
+                result = Some(if ddl {
+                    b.execute("ALTER TABLE w ADD COLUMN extra INTEGER", ())
+                        .map(|_| ())
+                } else {
+                    tx.commit()
+                });
+                false
+            })
+            .unwrap();
+        b_finished.send((result.unwrap(), at_turn.get())).unwrap();
+    });
+    let b_id = reading.recv_timeout(WATCHDOG).expect("B read v's row");
+    resume.send(()).unwrap();
+    let (result, waited) = b_result
+        .recv_timeout(WATCHDOG)
+        .expect("B must finish inside the callback without waiting for A's turn");
+    let error = result.unwrap_err();
+    assert!(matches!(error, Error::NotSupported(_)), "{error}");
+    assert!(
+        error.to_string().contains("outside the function"),
+        "{error}"
+    );
+    assert!(!waited, "B reached the turn hook");
+    a_result
+        .recv_timeout(WATCHDOG)
+        .expect("A must finish")
+        .unwrap();
+    writer.join().unwrap();
+    reader.join().unwrap();
+
+    let mut markers = commit_markers();
+    if !ddl {
+        assert!(
+            !markers.contains(&b_id),
+            "B's marker is present: {markers:?}"
+        );
+    }
+    expected_markers.push(a_id);
+    expected_markers.sort_unstable();
+    markers.sort_unstable();
+    assert_eq!(markers, expected_markers, "only A added a commit marker");
+    db.close().unwrap();
+
+    let db = Database::open(&dsn).unwrap();
+    for (sql, expected) in [
+        ("SELECT n FROM v WHERE id = 1", 1),
+        ("SELECT id FROM v WHERE n = 1", 1),
+        ("SELECT COUNT(*) FROM v WHERE n = 0", 0),
+        ("SELECT n FROM v_history WHERE id = 1", 0),
+        ("SELECT n FROM w WHERE id = 1", 0),
+        ("SELECT COUNT(*) FROM w_history", 0),
+    ] {
+        assert_eq!(db.query_one::<i64, _>(sql, ()).unwrap(), expected, "{sql}");
+    }
+    assert!(db.query("SELECT extra FROM w", ()).is_err());
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn versioned_commit_does_not_wait_for_a_turn_inside_a_storage_callback() {
+    versioned_turn_in_storage_callback(false);
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn history_ddl_does_not_wait_for_a_turn_inside_a_storage_callback() {
+    versioned_turn_in_storage_callback(true);
+}
+
 /// Zero out a range of bytes in a buffer
 fn zero_range(data: &mut [u8], offset: usize, len: usize) {
     let end = (offset + len).min(data.len());

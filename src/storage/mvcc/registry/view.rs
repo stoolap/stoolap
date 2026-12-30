@@ -496,6 +496,20 @@ impl TransactionRegistry {
         self.commit_log.resume_at(stamp);
     }
 
+    /// Refuses a turn waiter inside a callback whose locks the holder may need.
+    pub(crate) fn check_versioned_turn(&self, statement: &str) -> crate::core::Result<()> {
+        let inside = if self.ddl_serial.is_owned_by_current_thread() {
+            "a DDL statement"
+        } else if crate::storage::held::holds_lock() {
+            "a statement holding storage locks"
+        } else {
+            return Ok(());
+        };
+        Err(Error::NotSupported(format!(
+            "{statement} inside a function called by {inside}; run it outside the function"
+        )))
+    }
+
     /// Waits for the turn of versioned commits and of the statements that
     /// begin, end or change a history, first come first served
     pub(crate) fn versioned_turn(&self) -> parking_lot::FairMutexGuard<'_, ()> {
