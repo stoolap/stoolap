@@ -73,6 +73,18 @@ const UNION: &str = "SELECT id, n, valid_from FROM t WHERE id = $1 AND valid_fro
                      UNION ALL SELECT id, n, valid_from FROM t_history \
                      WHERE id = $1 AND valid_from <= $2 AND valid_to > $2";
 
+/// `READ` and the aggregates of its rows, each with the same written by hand
+fn reads() -> Vec<(String, String)> {
+    let mut reads = vec![(READ.to_string(), UNION.to_string())];
+    for asked in ["COUNT(*)", "SUM(n)", "MIN(n)"] {
+        reads.push((
+            format!("SELECT {asked} AS a FROM t AS OF TIMESTAMP $2 WHERE id = $1"),
+            format!("SELECT {asked} AS a FROM ({UNION}) AS u"),
+        ));
+    }
+    reads
+}
+
 /// The answer of `sql`: the column names, then each row's types and values,
 /// with a time as the place of its commit among `commits`
 fn answer(db: &Database, sql: &str, key: i64, time: i64, commits: &[i64]) -> String {
@@ -118,30 +130,32 @@ fn check(db: &Database, since: i64, most: usize, when: &str) {
         })
         .filter(|(_, time)| *time >= since)
         .collect();
-    for key in 1..=4 {
-        let answers = |sql: &str, most: usize| -> Vec<String> {
-            let answer = |(at, time): &(String, i64)| {
-                fp::take_key_versions_asked();
-                let answer = answer(db, sql, key, *time, &times);
-                let asked = fp::take_key_versions_asked();
-                assert!(asked <= most, "{when}: key {key} asked {asked} versions");
-                format!("{at}: {answer}")
+    for (read, union) in reads() {
+        for key in 1..=4 {
+            let answers = |sql: &str, most: usize| -> Vec<String> {
+                let answer = |(at, time): &(String, i64)| {
+                    fp::take_key_versions_asked();
+                    let answer = answer(db, sql, key, *time, &times);
+                    let asked = fp::take_key_versions_asked();
+                    assert!(asked <= most, "{when}: key {key} asked {asked} versions");
+                    format!("{at}: {answer}")
+                };
+                asked_at.iter().map(answer).collect()
             };
-            asked_at.iter().map(answer).collect()
-        };
-        let given = Ok(answers(READ, most));
-        let name = format!("{READ}, key {key}, {when}");
-        let confirm = || Ok(answers(UNION, usize::MAX));
-        let wrong = oracle::check_confirmed(&RECORDED, &name, &given, confirm);
-        assert_eq!(wrong, None);
+            let given = Ok(answers(&read, most));
+            let name = format!("{read}, key {key}, {when}");
+            let confirm = || Ok(answers(&union, usize::MAX));
+            let wrong = oracle::check_confirmed(&RECORDED, &name, &given, confirm);
+            assert_eq!(wrong, None);
+        }
+        let sql = format!("EXPLAIN ANALYZE {read}");
+        let params = vec![Value::Integer(1), Value::Integer(since)];
+        let plan: Vec<String> = (db.query(&sql, params).unwrap())
+            .map(|line| line.unwrap().get(0).unwrap())
+            .collect();
+        let taken = plan.iter().any(|line| line.contains("as_of.key_version"));
+        assert!(taken, "{when}: {plan:?}");
     }
-    let sql = format!("EXPLAIN ANALYZE {READ}");
-    let params = vec![Value::Integer(1), Value::Integer(since)];
-    let plan: Vec<String> = (db.query(&sql, params).unwrap())
-        .map(|line| line.unwrap().get(0).unwrap())
-        .collect();
-    let taken = plan.iter().any(|line| line.contains("as_of.key_version"));
-    assert!(taken, "{when}: {plan:?}");
 }
 
 /// Key 1 with many versions, key 2 with a few, key 3 deleted and back, and
