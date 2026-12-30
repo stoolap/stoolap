@@ -68,6 +68,49 @@ fn read(db: &Database, key: i64, time: i64) -> Result<Vec<i64>, Error> {
     numbers(db, READ, vec![Value::Integer(key), Value::Integer(time)])
 }
 
+#[test]
+fn a_cold_history_key_miss_probes_the_side_file_without_loading_the_volume() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    run(&db, CREATE);
+    run(
+        &db,
+        "INSERT INTO t SELECT value * 2, value FROM generate_series(1, 2000)",
+    );
+    let since = numbers(&db, "SELECT MAX(valid_from) FROM t", Vec::new()).unwrap()[0];
+    run(&db, "DELETE FROM t");
+    run(&db, "PRAGMA CHECKPOINT");
+    assert_eq!(db.engine().cold_volumes_for_test("t_history"), (1, 1));
+
+    let misses = fp::thread_index_reads()["misses"];
+    let loads = fp::volume_loads();
+    let mut missed_side = false;
+    for key in (3..4000).step_by(2) {
+        assert!(read(&db, key, since).unwrap().is_empty());
+        if fp::thread_index_reads()["misses"] > misses {
+            missed_side = true;
+            break;
+        }
+    }
+    assert!(
+        missed_side,
+        "no absent key passed the history volume's Bloom filter"
+    );
+    assert_eq!(
+        fp::volume_loads(),
+        loads,
+        "a side file miss loaded the history"
+    );
+
+    assert_eq!(read(&db, 2, since).unwrap(), [2, 1, since]);
+    assert_eq!(
+        fp::volume_loads().0,
+        loads.0 + 1,
+        "a side file hit loads the history"
+    );
+}
+
 /// `READ`, written by hand from the two tables
 const UNION: &str = "SELECT id, n, valid_from FROM t WHERE id = $1 AND valid_from <= $2 \
                      UNION ALL SELECT id, n, valid_from FROM t_history \

@@ -14,16 +14,34 @@
 
 //! The first of one key's rows past a time, hot or sealed.
 
+use super::secondary::{is_refused, IndexFile, READS};
 use super::*;
 
 /// Positions a walk over a key's side file entry takes at once: it mostly
 /// ends at the first
 const WALK_WINDOW: usize = 64;
 
+#[derive(Clone, Copy)]
+struct KeySide<'a> {
+    file: &'a Arc<IndexFile>,
+    identity: u64,
+    /// A range already probed before loading a cold volume
+    range: Option<(u64, u64)>,
+}
+
+fn counted_probe(range: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    READS.count(&READS.probes, 1);
+    if range.is_none() {
+        READS.count(&READS.misses, 1);
+    }
+    range
+}
+
 /// The rows of one volume a read asks one by one
 struct VolumeAsks<'a> {
     cs: &'a super::manifest::ColdSegment,
     volume: &'a Arc<FrozenVolume>,
+    side: Option<KeySide<'a>>,
     /// The key's and the time's columns in the volume
     columns: (usize, usize),
     /// The first position the time leaves
@@ -77,8 +95,40 @@ impl SegmentedTable {
                 if skip {
                     continue;
                 }
+                let mut side = def.as_ref().and_then(|def| {
+                    Some(KeySide {
+                        file: cs.side_for(def, Capability::Equality)?,
+                        identity: def.identity,
+                        range: None,
+                    })
+                });
                 let loaded;
                 let volume = if cs.volume.is_cold() {
+                    if let Some(entry) = &mut side {
+                        // A temporary reader gives up its reservation before the volume load.
+                        let range = entry.file.equal(entry.identity, asks.key.1).or_else(|err| {
+                            if !is_refused(&err) {
+                                return Err(err);
+                            }
+                            entry
+                                .file
+                                .reader(entry.identity, WALK_WINDOW)?
+                                .equal(asks.key.1)
+                        });
+                        match range {
+                            Ok(range) => {
+                                let Some(range) = counted_probe(range) else {
+                                    continue;
+                                };
+                                entry.range = Some(range);
+                            }
+                            Err(error) if is_refused(&error) => {
+                                READS.count(&READS.refused, 1);
+                                side = None;
+                            }
+                            Err(error) => return Err(side_error(error)),
+                        }
+                    }
                     let Some(volume) = self.load_volume_of_view(&view, seg_id)? else {
                         return Err(crate::core::Error::internal(
                             "a sealed volume left its view",
@@ -107,13 +157,14 @@ impl SegmentedTable {
                 let asked = VolumeAsks {
                     cs,
                     volume,
+                    side,
                     columns: (key_at, past_at),
                     start,
                 };
                 let shows = |id| self.shows_sealed(id, &view, &cut, deadline);
                 let older = found.as_ref().map(|(id, _)| *id);
                 if let Some((id, at)) =
-                    Self::first_in_volume(&asked, asks, def.as_ref(), older, &shows, deadline)?
+                    Self::first_in_volume(&asked, asks, older, &shows, deadline)?
                 {
                     let mut reader = super::writer::RowReader::new(Arc::clone(volume));
                     let row = reader.row_needed(at, Some(id), &cs.mapping, needed)?;
@@ -142,15 +193,14 @@ impl SegmentedTable {
     fn first_in_volume(
         asked: &VolumeAsks<'_>,
         asks: &KeyPast,
-        def: Option<&SideIndexDef>,
         older: Option<i64>,
         shows: &dyn Fn(i64) -> Result<bool>,
         deadline: Deadline,
     ) -> Result<Option<(i64, usize)>> {
-        use super::secondary::{is_refused, READS};
         let VolumeAsks {
             cs,
             volume,
+            side,
             columns: (key_at, past_at),
             start,
         } = *asked;
@@ -179,15 +229,19 @@ impl SegmentedTable {
             Ok(!in_order)
         };
 
-        if let Some(def) = def
-            && let Some(side) = cs.side_for(def, Capability::Equality)
-        {
-            match side.reader(def.identity, WALK_WINDOW) {
+        if let Some(side) = side {
+            match side.file.reader(side.identity, WALK_WINDOW) {
                 Ok(mut reader) => {
-                    READS.count(&READS.probes, 1);
-                    let Some(range) = reader.equal(asks.key.1).map_err(side_error)? else {
-                        READS.count(&READS.misses, 1);
-                        return Ok(None);
+                    let range = match side.range {
+                        Some(range) => range,
+                        None => {
+                            let Some(range) =
+                                counted_probe(reader.equal(asks.key.1).map_err(side_error)?)
+                            else {
+                                return Ok(None);
+                            };
+                            range
+                        }
                     };
                     let from = reader.first_at_least(range, start as u32);
                     reader.walk((from.map_err(side_error)?, range.1));
