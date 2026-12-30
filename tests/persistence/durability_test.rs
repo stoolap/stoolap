@@ -183,11 +183,30 @@ fn find_entry_boundaries(data: &[u8]) -> Vec<WalEntryInfo> {
     entries
 }
 
+/// A statement that waits for the versioned turn
 #[cfg(feature = "test-failpoints")]
-fn versioned_turn_in_storage_callback(ddl: bool) {
-    use std::cell::Cell;
-    use std::rc::Rc;
-    use std::sync::mpsc;
+type TurnWaiter<'a> = &'a mut (dyn FnMut() -> stoolap::Result<()> + Send);
+
+#[cfg(feature = "test-failpoints")]
+fn in_the_callback(waiter: TurnWaiter<'_>) -> stoolap::Result<()> {
+    waiter()
+}
+
+/// The callback waits for a pool's worker, which holds no lock itself
+#[cfg(all(feature = "test-failpoints", feature = "parallel"))]
+fn on_a_worker(waiter: TurnWaiter<'_>) -> stoolap::Result<()> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+    pool.unwrap().install(waiter)
+}
+
+#[cfg(feature = "test-failpoints")]
+fn versioned_turn_in_storage_callback(
+    ddl: bool,
+    run: fn(TurnWaiter<'_>) -> stoolap::Result<()>,
+    advice: &str,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
     use std::time::Duration;
     use stoolap::test_failpoints::{self as fp, FailpointGuard};
     use stoolap::Error;
@@ -246,23 +265,27 @@ fn versioned_turn_in_storage_callback(ddl: bool) {
         }
         let id = tx.id();
         let store = b.engine().get_version_store("v").unwrap();
-        let at_turn = Rc::new(Cell::new(false));
-        let reached = Rc::clone(&at_turn);
-        fp::before_versioned_turn(move || reached.set(true));
+        let at_turn = Arc::new(AtomicBool::new(false));
+        let mut waiter = || {
+            let reached = Arc::clone(&at_turn);
+            fp::before_versioned_turn(move || reached.store(true, Ordering::Release));
+            if ddl {
+                b.execute("ALTER TABLE w ADD COLUMN extra INTEGER", ())
+                    .map(|_| ())
+            } else {
+                tx.commit()
+            }
+        };
         let mut result = None;
         store
             .for_each_visible(&[1], id.into(), Default::default(), |_, _| {
                 in_callback.send(id).unwrap();
-                result = Some(if ddl {
-                    b.execute("ALTER TABLE w ADD COLUMN extra INTEGER", ())
-                        .map(|_| ())
-                } else {
-                    tx.commit()
-                });
+                result = Some(run(&mut waiter));
                 false
             })
             .unwrap();
-        b_finished.send((result.unwrap(), at_turn.get())).unwrap();
+        let waited = at_turn.load(Ordering::Acquire);
+        b_finished.send((result.unwrap(), waited)).unwrap();
     });
     let b_id = reading.recv_timeout(WATCHDOG).expect("B read v's row");
     resume.send(()).unwrap();
@@ -271,10 +294,7 @@ fn versioned_turn_in_storage_callback(ddl: bool) {
         .expect("B must finish inside the callback without waiting for A's turn");
     let error = result.unwrap_err();
     assert!(matches!(error, Error::NotSupported(_)), "{error}");
-    assert!(
-        error.to_string().contains("outside the function"),
-        "{error}"
-    );
+    assert!(error.to_string().contains(advice), "{error}");
     assert!(!waited, "B reached the turn hook");
     a_result
         .recv_timeout(WATCHDOG)
@@ -313,13 +333,25 @@ fn versioned_turn_in_storage_callback(ddl: bool) {
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn versioned_commit_does_not_wait_for_a_turn_inside_a_storage_callback() {
-    versioned_turn_in_storage_callback(false);
+    versioned_turn_in_storage_callback(false, in_the_callback, "outside the function");
 }
 
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn history_ddl_does_not_wait_for_a_turn_inside_a_storage_callback() {
-    versioned_turn_in_storage_callback(true);
+    versioned_turn_in_storage_callback(true, in_the_callback, "outside the function");
+}
+
+#[cfg(all(feature = "test-failpoints", feature = "parallel"))]
+#[test]
+fn versioned_commit_on_a_pool_worker_does_not_wait_for_a_turn() {
+    versioned_turn_in_storage_callback(false, on_a_worker, "outside the thread pool");
+}
+
+#[cfg(all(feature = "test-failpoints", feature = "parallel"))]
+#[test]
+fn history_ddl_on_a_pool_worker_does_not_wait_for_a_turn() {
+    versioned_turn_in_storage_callback(true, on_a_worker, "outside the thread pool");
 }
 
 /// Zero out a range of bytes in a buffer

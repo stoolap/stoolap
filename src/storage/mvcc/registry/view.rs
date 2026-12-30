@@ -496,13 +496,21 @@ impl TransactionRegistry {
         self.commit_log.resume_at(stamp);
     }
 
-    /// Refuses a turn waiter inside a callback whose locks the holder may need.
+    /// Refuses a turn waiter inside a callback whose locks the holder may
+    /// need, and on a pool worker, which sees no lock of the thread that
+    /// waits for it
     pub(crate) fn check_versioned_turn(&self, statement: &str) -> crate::core::Result<()> {
         let inside = if self.ddl_serial.is_owned_by_current_thread() {
             "a DDL statement"
         } else if crate::storage::held::holds_lock() {
             "a statement holding storage locks"
         } else {
+            #[cfg(feature = "parallel")]
+            if rayon::current_thread_index().is_some() {
+                return Err(Error::NotSupported(format!(
+                    "{statement} on a worker of a thread pool; run it outside the thread pool"
+                )));
+            }
             return Ok(());
         };
         Err(Error::NotSupported(format!(

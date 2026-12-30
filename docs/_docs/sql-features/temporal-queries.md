@@ -148,6 +148,8 @@ A point is a moment in the order commits complete, the order in which they becom
 
 8. **Tables only**: `AS OF` names a table. On a view or a CTE it is an error, and a view's query cannot read a table `AS OF`.
 
+9. **Thread pools**: When system versioning is enabled, a `COMMIT` that writes a system-versioned table and a DDL statement that changes system versioning or a history table are refused on a worker of a Rayon thread pool, the application's own pools included; run them on a thread outside the pool.
+
 ## History Window
 
 Stoolap answers a point exactly or not at all. When it no longer holds what a point needs, the statement fails with an error that names the oldest point it can still read. A point is out of reach when it is:
