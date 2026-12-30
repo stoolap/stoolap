@@ -335,9 +335,39 @@ fn a_key_at_a_time_is_one_version_wherever_its_history_stands() {
     let hot = 16;
     change(&db);
     check(&db, since, hot, "hot");
+    let ids = fp::hot_index_ids_read();
+    let lookups = fp::view_index_lookups();
+    assert_eq!(read(&db, 1, since).unwrap(), [1, 0, since]);
+    assert!(
+        fp::hot_index_ids_read() > ids,
+        "hot history did not read index ids"
+    );
+    assert!(
+        fp::view_index_lookups() > lookups,
+        "hot history did not use the statement view's index"
+    );
+
     run(&db, "PRAGMA CHECKPOINT");
     // The side file and the order name the one
     check(&db, since, 1, "sealed");
+    let side = fp::thread_index_reads();
+    assert_eq!(read(&db, 1, since).unwrap(), [1, 0, since]);
+    let sealed = fp::thread_index_reads();
+    assert_eq!(
+        sealed["probes"] - side["probes"],
+        1,
+        "sealed history did not probe the side file"
+    );
+    assert!(
+        sealed["candidates"] > side["candidates"],
+        "sealed history did not walk side candidates"
+    );
+    assert_eq!(
+        sealed["rows"] - side["rows"],
+        1,
+        "the side file did not yield the sealed version"
+    );
+
     change(&db);
     check(&db, since, hot + 1, "sealed and hot");
     run(&db, "PRAGMA CHECKPOINT");
