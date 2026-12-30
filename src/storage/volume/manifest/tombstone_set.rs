@@ -30,6 +30,8 @@ const LOWS: u64 = 0x0101_0101_0101_0101;
 const HIGHS: u64 = 0x8080_8080_8080_8080;
 /// Entries of a chunk; a table with room for fewer has one chunk of its size
 const CHUNK: usize = 2048;
+/// A removal of at least one entry in so many fills the index anew
+const SWEPT_FROM: usize = 4;
 
 #[derive(Default)]
 struct Entry {
@@ -280,8 +282,9 @@ impl Table {
         self.control[group].store(word ^ filled, Relaxed);
     }
 
-    /// The group of the row id that stands at `position`, and its bucket there
-    fn bucket_of(&self, id: i64, position: usize) -> Option<(usize, usize)> {
+    /// The group and the bucket there of the row id whose position `is` accepts
+    #[inline(always)]
+    fn bucket_of(&self, id: i64, is: impl Fn(usize) -> bool) -> Option<(usize, usize)> {
         let hash = slot_hash(id);
         let mask = self.control.len() - 1;
         let mut group = hash as usize & mask;
@@ -290,7 +293,7 @@ impl Table {
             let mut hits = tagged(word, tag_of(hash));
             while hits != 0 {
                 let at = first_byte(hits);
-                if self.positions.get(group, at) == position {
+                if is(self.positions.get(group, at)) {
                     return Some((group, at));
                 }
                 hits &= hits - 1;
@@ -354,19 +357,37 @@ impl Table {
         !self.chunks_shared
     }
 
-    /// Takes out the entry at `position` and puts the one at `last` in its
-    /// place; for a table that has its chunks alone
-    fn remove(&mut self, position: usize, last: usize) {
-        let Some((id, _)) = self.entry(position).map(Entry::read) else {
-            return;
-        };
-        if let Some(bucket) = self.bucket_of(id, position) {
-            self.unlink(bucket);
+    /// Takes every entry of row id `doomed` out of the first `len`, the rest
+    /// staying in their order, and fills the index anew
+    fn sweep(&mut self, len: usize, doomed: i64) {
+        for word in &mut self.control {
+            *word.get_mut() = HIGHS;
         }
+        let mut kept = 0;
+        for position in 0..len {
+            let Some((id, seq)) = self.entry(position).map(Entry::read) else {
+                break;
+            };
+            if id == doomed {
+                continue;
+            }
+            if let Some(entry) = self.entry(kept).filter(|_| kept != position) {
+                entry.write(id, seq);
+            }
+            self.fill(self.vacant(id), kept);
+            kept += 1;
+        }
+    }
+
+    /// Takes out the entry of `bucket` and puts the one at `last` in its
+    /// place; for a table that has its chunks alone
+    fn remove(&mut self, bucket: (usize, usize), last: usize) {
+        let position = self.positions.get(bucket.0, bucket.1);
+        self.unlink(bucket);
         if position != last
             && let Some((id, seq)) = self.entry(last).map(Entry::read)
         {
-            if let Some(bucket) = self.bucket_of(id, last) {
+            if let Some(bucket) = self.bucket_of(id, |at| at == last) {
                 self.positions.set(bucket, position);
             }
             if let Some(entry) = self.entry(position) {
@@ -521,12 +542,6 @@ impl Tombstones {
         self.set.clone()
     }
 
-    /// Where the row id stands, for `remove_at`, and its commit sequence
-    pub(super) fn position(&self, id: i64) -> Option<(usize, u64)> {
-        let (position, entry) = self.set.find(id)?;
-        Some((position, entry.seq.load(Relaxed)))
-    }
-
     /// Adds a tombstone, or gives one its new sequence, and returns the
     /// sequence it had
     pub(super) fn insert(&mut self, id: i64, seq: u64) -> Option<u64> {
@@ -627,30 +642,69 @@ impl Tombstones {
         };
     }
 
-    /// Removes the entries at these positions: in place when the table is held
-    /// alone and most stay, else into a new one of the size that stays.
-    /// Returns whether any went
-    pub(super) fn remove_at(&mut self, mut positions: Vec<usize>) -> bool {
+    /// Removes the tombstones of the row ids `named`, those given a sequence
+    /// only while it is still theirs. In place when the table is held alone,
+    /// else into a new one of the size that stays. Returns whether any went
+    pub(super) fn remove_each(
+        &mut self,
+        named: impl ExactSizeIterator<Item = (i64, Option<u64>)>,
+    ) -> bool {
+        let before = self.set.len();
+        let few = named.len() < before / SWEPT_FROM;
+        let Some(table) = self.alone() else {
+            let found = named.filter_map(|(id, seq)| {
+                let (position, entry) = self.set.find(id)?;
+                let now = entry.seq.load(Relaxed);
+                seq.is_none_or(|seq| seq == now).then_some(position)
+            });
+            let found = found.collect();
+            return self.remove_at(found);
+        };
+        // The first row id to be swept marks the entries that go: none that stays has it
+        let (mut len, mut doomed) = (before, None);
+        for (id, seq) in named {
+            if doomed == Some(id) {
+                continue;
+            }
+            let entry = |at| table.entry(at);
+            let is = |at| entry(at).is_some_and(|entry| entry.id.load(Relaxed) == id);
+            let Some(bucket) = table.bucket_of(id, is) else {
+                continue;
+            };
+            let Some(entry) = entry(table.positions.get(bucket.0, bucket.1)) else {
+                continue;
+            };
+            if seq.is_some_and(|seq| seq != entry.seq.load(Relaxed)) {
+                continue;
+            }
+            len -= 1;
+            if few {
+                table.remove(bucket, len);
+            } else {
+                entry.id.store(*doomed.get_or_insert(id), Relaxed);
+            }
+        }
+        if let Some(doomed) = doomed {
+            if len == 0 {
+                self.clear();
+                return true;
+            }
+            table.sweep(before, doomed);
+        }
+        self.set.bound = len;
+        len < before
+    }
+
+    /// Leaves the shared table to its readers for a new one without the
+    /// entries at these positions. Returns whether there were any
+    fn remove_at(&mut self, mut positions: Vec<usize>) -> bool {
         positions.sort_unstable();
         positions.dedup();
         if positions.is_empty() {
             return false;
         }
-        let len = self.set.len();
-        let kept = len - positions.len();
-        let lasts = (kept..len).rev();
-        if positions.len() < kept
-            && let Some(table) = self.alone()
-        {
-            // From the last on, so the entry moved into a hole is one that
-            // stays
-            for (position, last) in positions.into_iter().rev().zip(lasts) {
-                table.remove(position, last);
-            }
-            self.set.bound = kept;
-            return true;
-        }
         count_rebuild(Rebuild::Removal);
+        let kept = self.set.len() - positions.len();
         let mut gone = positions.into_iter().peekable();
         self.rebuild(kept, |position| gone.next_if_eq(&position).is_none());
         true

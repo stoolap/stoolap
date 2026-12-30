@@ -655,12 +655,12 @@ impl MVCCEngine {
                     // alone never makes it build a new table
                     let sealed_ids = {
                         let ts = mgr.tombstone_set();
-                        let mut sealed_ids: KeySet<i64> = KeySet::default();
+                        let mut sealed_ids: Vec<i64> = Vec::new();
                         if !ts.is_empty() {
                             for (vol, _, _) in &sealed_volumes {
                                 for rid in vol.meta.row_ids.iter() {
                                     if ts.contains_key(&rid) && !skip_set.contains(&rid) {
-                                        sealed_ids.insert(rid);
+                                        sealed_ids.push(rid);
                                     }
                                 }
                             }

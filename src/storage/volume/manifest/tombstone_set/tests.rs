@@ -30,6 +30,11 @@ fn over(table: Table) -> Tombstones {
     now
 }
 
+fn remove(now: &mut Tombstones, ids: impl IntoIterator<Item = i64>) -> bool {
+    let ids: Vec<i64> = ids.into_iter().collect();
+    now.remove_each(ids.iter().map(|&id| (id, None)))
+}
+
 fn table_of(set: &TombstoneSet) -> &Arc<Table> {
     set.table.as_ref().unwrap()
 }
@@ -173,8 +178,7 @@ fn a_removal_in_place_leaves_every_other_id_found() {
     let mut gone = Vec::new();
     while !left.is_empty() {
         let id = left.remove((gone_first + gone.len() * 7) % left.len());
-        let (position, _) = now.position(id).unwrap();
-        assert!(now.remove_at(vec![position]));
+        assert!(remove(&mut now, [id]));
         gone.push(id);
         assert_eq!(now.len(), left.len());
         assert!(left.iter().all(|id| now.get(id) == Some(seq_of(*id))));
@@ -186,32 +190,81 @@ fn a_removal_in_place_leaves_every_other_id_found() {
 }
 
 #[test]
-fn a_removal_of_many_keeps_the_rest_shared_or_alone() {
-    // In place, into a new table for its reader, and for the few that stay
-    for (shared, kept) in [(false, 4_000), (true, 4_000), (false, 1_000), (false, 0)] {
+fn a_removal_of_any_share_keeps_the_rest_shared_or_alone() {
+    // One by one, half, most and all: in place, or into a new table when a
+    // reader has it
+    let shares = [5_999, 5_900, 3_000, 1_000, 1, 0];
+    let cases = shares.map(|kept| [(kept, false), (kept, true)]);
+    for (kept, shared) in cases.into_iter().flatten() {
         let mut now = holding(0..6_000);
         let table = now.table.as_ref().map(Arc::as_ptr);
         let held = shared.then(|| now.snapshot());
-        let mut positions: Vec<usize> = (kept..6_000)
-            .map(|id| now.position(id).unwrap().0)
-            .collect();
-        positions.push(positions[0]);
-        assert!(now.remove_at(positions));
+        // One of them twice, and one the set does not have
+        let gone = (kept..6_000).chain([5_999, 6_000]);
+        assert!(remove(&mut now, gone));
         assert_eq!(
             now.table.as_ref().map(Arc::as_ptr) == table,
-            !shared && kept == 4_000,
+            !shared && kept > 0,
             "{shared} {kept}"
         );
         assert_holds(&now, 0..kept, &[kept, 5_999]);
+        let words = now.table.iter().flat_map(|table| &table.control);
+        let filled: u32 = words.map(|w| (!w.load(Relaxed) & HIGHS).count_ones()).sum();
+        assert_eq!(filled as i64, kept, "a bucket stayed behind");
+        let between = now.snapshot();
         for id in kept..6_000 {
             now.insert(id, seq_of(id));
         }
+        assert_holds(&between, 0..kept, &[kept, 5_999]);
         assert_holds(&now, 0..6_000, &[6_000]);
         if let Some(held) = held {
             assert_holds(&held, 0..6_000, &[6_000]);
         }
+        assert!(!remove(&mut now, [6_000]), "none to remove");
+        assert!(!remove(&mut now, []), "none named");
     }
-    assert!(!holding(0..10).remove_at(Vec::new()));
+}
+
+#[test]
+fn a_removal_by_sequence_leaves_the_newer_ones() {
+    // Few of them, and most
+    for named in [100, 5_000] {
+        let mut now = holding(0..6_000);
+        now.insert(7, 999_999);
+        let applied: Vec<_> = (0..named).map(|id| (id, Some(seq_of(id)))).collect();
+        assert!(now.remove_each(applied.into_iter()));
+        assert_eq!(now.len() as i64, 6_000 - named + 1);
+        assert_eq!((now.get(&7), now.get(&8)), (Some(999_999), None));
+        assert!((named..6_000).all(|id| now.get(&id) == Some(seq_of(id))));
+    }
+}
+
+#[test]
+fn a_tombstone_of_the_largest_sequence_stays_and_goes_like_any_other() {
+    let seq = |id: i64| if id % 2 == 0 { u64::MAX } else { seq_of(id) };
+    // One, a few, most and all of a hundred
+    for gone in [1, 10, 60, 100] {
+        for (shared, by_sequence) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut now: Tombstones = (0..100).map(|id| (id, seq(id))).collect();
+            let held = shared.then(|| now.snapshot());
+            // The first of them once more at the end
+            let named: Vec<_> = (0..gone)
+                .chain([0])
+                .map(|id| (id, by_sequence.then(|| seq(id))))
+                .collect();
+            assert!(now.remove_each(named.into_iter()));
+            assert_eq!(now.len() as i64, 100 - gone);
+            for id in 0..100 {
+                assert_eq!(now.get(&id), (id >= gone).then(|| seq(id)), "id {id}");
+            }
+            let mut left: Vec<_> = now.iter().collect();
+            left.sort_unstable();
+            assert!(left.into_iter().eq((gone..100).map(|id| (id, seq(id)))));
+            if let Some(held) = held {
+                assert_eq!((held.len(), held.get(&0)), (100, Some(u64::MAX)));
+            }
+        }
+    }
 }
 
 #[test]
@@ -220,7 +273,7 @@ fn an_empty_set_is_not_the_one_from_before_tombstones_came_and_went() {
     let before = now.snapshot();
     assert!(before.is_same(&now));
     now.insert(1, 5);
-    assert!(now.remove_at(vec![0]));
+    assert!(remove(&mut now, [1]));
     let between = now.snapshot();
     assert!(between.is_empty() && !before.is_same(&between));
     assert!(between.is_same(&now));
@@ -252,7 +305,7 @@ fn a_new_sequence_after_a_growth_does_not_reach_the_old_snapshot() {
 #[test]
 fn a_removal_after_a_growth_does_not_reach_the_old_snapshot() {
     let (old, mut now) = grown_past_a_snapshot();
-    assert!(now.remove_at(vec![5]));
+    assert!(remove(&mut now, [5]));
     assert_eq!((now.get(&5), now.len()), (None, 3_584));
     assert_holds(&old, 0..3_584, &[3_584]);
 }
@@ -260,8 +313,8 @@ fn a_removal_after_a_growth_does_not_reach_the_old_snapshot() {
 #[test]
 fn an_addition_over_a_removed_last_entry_does_not_reach_the_old_snapshot() {
     let (old, mut now) = grown_past_a_snapshot();
-    assert!(now.remove_at(vec![3_584]));
-    assert!(now.remove_at(vec![3_583]));
+    assert!(remove(&mut now, [3_584]));
+    assert!(remove(&mut now, [3_583]));
     assert_eq!(now.insert(-9, 1), None);
     assert_eq!((now.get(&-9), now.get(&3_583)), (Some(1), None));
     assert_holds(&old, 0..3_584, &[3_584, -9]);
@@ -278,7 +331,7 @@ fn a_grown_table_changes_in_place_once_the_old_snapshot_is_gone() {
         // Its chunks are its own from here on, with the old snapshot or not
         let before = Arc::as_ptr(table_of(&now));
         now.insert(6, 78);
-        assert!(now.remove_at(vec![0]));
+        assert!(remove(&mut now, [0]));
         assert_eq!(Arc::as_ptr(table_of(&now)), before);
         drop(held);
     }
@@ -317,7 +370,7 @@ fn positions_of_both_widths_read_back() {
         now.insert(id, seq_of(id));
     }
     assert_holds(&now, 0..5_000, &[5_000]);
-    assert!(now.remove_at((4_000..5_000).collect()));
+    assert!(remove(&mut now, 4_000..5_000));
     assert_holds(&now, 0..4_000, &[4_000, 4_999]);
 }
 

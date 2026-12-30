@@ -45,27 +45,14 @@ impl SegmentManager {
     /// Remove tombstones only for row_ids that were in the compacted volumes.
     /// Used by partial compaction (merging a subset of volumes) where tombstones
     /// for unmerged volumes must remain.
-    pub fn remove_tombstones_for_rows(&self, row_ids: &KeySet<i64>) {
+    pub fn remove_tombstones_for_rows(&self, row_ids: &[i64]) {
         if row_ids.is_empty() {
             return;
         }
         let _manifest = self.manifest.write();
         let mut ts = self.tombstones.write();
-        let found: Vec<usize> = if row_ids.capacity() < ts.len() {
-            let of = |rid: &i64| {
-                count_cleanup_visit();
-                ts.position(*rid).map(|(position, _)| position)
-            };
-            row_ids.iter().filter_map(of).collect()
-        } else {
-            let named = |&(_, (rid, _)): &(usize, (i64, u64))| {
-                count_cleanup_visit();
-                row_ids.contains(&rid)
-            };
-            let all = ts.iter().enumerate();
-            all.filter(named).map(|(position, _)| position).collect()
-        };
-        if ts.remove_at(found) {
+        let named = row_ids.iter().inspect(|_| count_cleanup_visit());
+        if ts.remove_each(named.map(|&rid| (rid, None))) {
             self.invalidate_count();
         }
     }
@@ -79,13 +66,8 @@ impl SegmentManager {
         }
         let _manifest = self.manifest.write();
         let mut ts = self.tombstones.write();
-        let current = |&(rid, seq): &(i64, u64)| {
-            count_cleanup_visit();
-            let (position, now) = ts.position(rid)?;
-            (now == seq).then_some(position)
-        };
-        let found: Vec<usize> = applied.iter().filter_map(current).collect();
-        if ts.remove_at(found) {
+        let applied = applied.iter().inspect(|_| count_cleanup_visit());
+        if ts.remove_each(applied.map(|&(rid, seq)| (rid, Some(seq)))) {
             self.invalidate_count();
         }
     }

@@ -142,7 +142,8 @@ fn a_tombstone_set_mostly_emptied_costs_a_count_what_it_still_holds() {
     .collect();
     let bounds = [(1, 0, 999), (2, 1000, 1999)];
     let mut tombstones: Tombstones = (0..100_000).map(|id| (id, 1)).collect();
-    assert!(tombstones.remove_at((0..100_000).filter(|&at| at != 5).collect()));
+    let gone: Vec<_> = (0..100_000).filter(|&id| id != 5).collect();
+    assert!(tombstones.remove_each(gone.iter().map(|&id| (id, None))));
     let before = crate::storage::failpoints::volume::count_ids_walked();
     assert_eq!(tombstoned_visible(&segments, &tombstones, &bounds), 1);
     if cfg!(feature = "test-failpoints") {
@@ -281,6 +282,23 @@ fn test_manifest_serialize_roundtrip() {
 }
 
 #[test]
+fn a_cleanup_keeps_a_tombstone_of_the_largest_sequence_in_the_manifest() {
+    let mgr = SegmentManager::new("t", None);
+    mgr.add_tombstones(&[1], u64::MAX);
+    mgr.add_tombstones(&[2, 3], 7);
+    let stored = || {
+        let data = mgr.manifest().serialize(&mgr.tombstone_set()).unwrap();
+        let mut stored = TableManifest::deserialize(&data).unwrap().tombstones;
+        stored.sort_unstable();
+        stored
+    };
+    mgr.remove_tombstones_for_rows(&[2]);
+    assert_eq!(stored(), [(1, u64::MAX), (3, 7)]);
+    mgr.remove_tombstones_for_rows(&[1]);
+    assert_eq!(stored(), [(3, 7)]);
+}
+
+#[test]
 fn test_manifest_serialize_reserves_once() {
     let mut m = TableManifest::new("t");
     m.column_renames
@@ -407,8 +425,7 @@ fn a_cleanup_that_removes_nothing_leaves_the_shared_map_in_place() {
     mgr.add_tombstones(&ids, 1);
     let snapshot = mgr.tombstone_set();
 
-    let absent: KeySet<i64> = [5_000, 5_001].into_iter().collect();
-    mgr.remove_tombstones_for_rows(&absent);
+    mgr.remove_tombstones_for_rows(&[5_000, 5_001]);
     assert!(
         snapshot.is_same(&mgr.tombstone_set()),
         "removing absent ids copied the map"
@@ -432,7 +449,7 @@ fn a_small_cleanup_visits_its_batch_not_the_map() {
     mgr.add_tombstones(&ids, 1);
     let visits = || CLEANUP_VISITS.with(|v| v.get());
 
-    let batch: KeySet<i64> = (0..10).collect();
+    let batch: Vec<i64> = (0..10).collect();
     let before = visits();
     mgr.remove_tombstones_for_rows(&batch);
     assert!(visits() - before <= 20, "visited {}", visits() - before);
@@ -445,37 +462,24 @@ fn a_small_cleanup_visits_its_batch_not_the_map() {
 }
 
 #[test]
-fn a_map_held_alone_is_walked_once() {
+fn a_cleanup_that_removes_nothing_keeps_the_count() {
     use std::sync::atomic::Ordering::Relaxed;
     let mgr = SegmentManager::new("t", None);
-    let ids: Vec<i64> = (0..100_000).collect();
+    let ids: Vec<i64> = (0..1_000).collect();
     mgr.add_tombstones(&ids, 1);
-    let mut targets: KeySet<i64> = KeySet::with_capacity_and_hasher(100_000, Default::default());
-    targets.insert(99_999);
-    targets.insert(-1);
-    let visits = || CLEANUP_VISITS.with(|v| v.get());
-
-    let before = visits();
-    mgr.remove_tombstones_for_rows(&targets);
-    assert!(
-        visits() - before <= 100_000,
-        "visited {}",
-        visits() - before
-    );
-    assert_eq!(mgr.tombstone_count(), 99_999);
+    mgr.remove_tombstones_for_rows(&[999, -1]);
+    assert_eq!(mgr.tombstone_count(), 999);
 
     let epoch = mgr.count_epoch.load(Relaxed);
-    mgr.remove_tombstones_for_rows(&targets);
-    assert_eq!(
-        mgr.count_epoch.load(Relaxed),
-        epoch,
-        "a cleanup that removed nothing reset the count"
-    );
+    mgr.remove_tombstones_for_rows(&[999, -1]);
+    mgr.remove_applied_tombstones(&[(5, 2), (-1, 1)]);
+    assert_eq!(mgr.count_epoch.load(Relaxed), epoch);
+    assert_eq!(mgr.tombstone_count(), 999);
 }
 
 #[test]
 fn a_cleanup_keeps_old_views_newer_stamps_and_other_ids() {
-    // A small target set walks the targets; a large one walks the map
+    // Fewer ids named than the set holds, and more
     for extra in [0_i64, 1_000] {
         let mgr = SegmentManager::new("t", None);
         let ids: Vec<i64> = (1..=10).collect();
@@ -487,7 +491,7 @@ fn a_cleanup_keeps_old_views_newer_stamps_and_other_ids() {
             .map(|rid| (rid, snapshot.get(&rid).unwrap()))
             .collect();
         mgr.remove_applied_tombstones(&applied);
-        let rows: KeySet<i64> = [5, 99].into_iter().chain(200..200 + extra).collect();
+        let rows: Vec<i64> = [5, 99].into_iter().chain(200..200 + extra).collect();
         mgr.remove_tombstones_for_rows(&rows);
 
         let mut expected = vec![(3, 5)];
