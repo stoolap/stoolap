@@ -184,8 +184,8 @@ impl ColdSegment {
 
 /// Row `idx` of `vol` through `mapping`, only the columns `needed` marks
 /// read, the others null. The groups the decoded group cache holds are taken
-/// under one lock for each 32 schema columns; one it does not hold goes once
-/// its cell is read, so a wide row never holds a group of every column
+/// under one lock for each 32 schema columns and dropped before any misses
+/// are decoded, which can evict the cached groups.
 fn row_of(
     vol: &FrozenVolume,
     idx: usize,
@@ -195,6 +195,7 @@ fn row_of(
     const RUN: usize = 32;
     let FrozenVolume { columns, meta, .. } = vol;
     let shift = meta.group_shift();
+    let local = idx & ((1 << shift) - 1);
     let null = |source: &writer::ColSource| match source {
         writer::ColSource::Volume(column) => Value::Null(columns.data_type(*column)),
         writer::ColSource::Default(value) => Value::Null(value.data_type()),
@@ -231,13 +232,18 @@ fn row_of(
                 _ => others.push(place),
             }
         }
-        if let Some(store) = columns.compressed_store() {
+        let mixed = if let Some(store) = columns.compressed_store() {
             match &mut asks[..] {
-                [] => {}
-                [ask] => ask.held = Some(store.group_column(ask.column, idx >> shift)?),
+                [] => false,
+                [ask] => {
+                    ask.held = Some(store.group_column(ask.column, idx >> shift)?);
+                    false
+                }
                 asks => store.take_held(idx >> shift, asks),
             }
-        }
+        } else {
+            false
+        };
         // Filled after the lock: going from it to the next shared count slows other readers
         if first == 0 {
             values = match mapping.is_identity {
@@ -253,9 +259,18 @@ fn row_of(
                 Err(value) => value.clone(),
             };
         }
+        if mixed {
+            asks.retain(|ask| match ask.held.take() {
+                Some(group) => {
+                    values[ask.place] = group.get_value(local);
+                    false
+                }
+                None => true,
+            });
+        }
         for ask in asks.drain(..) {
             values[ask.place] = match ask.held {
-                Some(group) => group.get_value(idx & ((1 << shift) - 1)),
+                Some(group) => group.get_value(local),
                 None => vol.cell(ask.column, idx)?,
             };
         }

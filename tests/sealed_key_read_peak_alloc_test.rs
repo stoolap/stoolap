@@ -30,6 +30,8 @@ struct Counting;
 static LIVE: AtomicI64 = AtomicI64::new(0);
 static PEAK: AtomicI64 = AtomicI64::new(0);
 static CALLS: AtomicI64 = AtomicI64::new(0);
+static GROUP_LIVE: AtomicI64 = AtomicI64::new(0);
+static GROUP_PEAK: AtomicI64 = AtomicI64::new(0);
 
 impl Counting {
     fn change(by: i64) {
@@ -37,22 +39,34 @@ impl Counting {
         let live = LIVE.fetch_add(by, Ordering::Relaxed) + by;
         PEAK.fetch_max(live, Ordering::Relaxed);
     }
+
+    // The full INTEGER groups in this fixture allocate values and nulls separately.
+    fn group_bytes(by: i64) {
+        if matches!(by.abs(), ROWS | GROUP_VALUES_BYTES) {
+            let live = GROUP_LIVE.fetch_add(by, Ordering::Relaxed) + by;
+            GROUP_PEAK.fetch_max(live, Ordering::Relaxed);
+        }
+    }
 }
 
 // SAFETY: forwards to the system allocator; the counters are atomics
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         Self::change(layout.size() as i64);
+        Self::group_bytes(layout.size() as i64);
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         Self::change(-(layout.size() as i64));
+        Self::group_bytes(-(layout.size() as i64));
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         Self::change(new_size as i64 - layout.size() as i64);
+        Self::group_bytes(-(layout.size() as i64));
+        Self::group_bytes(new_size as i64);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -79,6 +93,7 @@ impl Drop for Serial {
 /// One row group, 512 KiB of values a column
 const ROWS: i64 = 65_536;
 const COLUMNS: i64 = 16;
+const GROUP_VALUES_BYTES: i64 = ROWS * 8;
 
 /// `id` and COLUMNS integers of value `id + c`, sealed and opened again
 fn sealed_table(dir: &tempfile::TempDir) -> Database {
@@ -160,4 +175,24 @@ fn a_key_read_of_a_wide_sealed_row_holds_one_decoded_group_at_a_time() {
             "budget {budget}: a key read of {COLUMNS} columns holds {held} bytes"
         );
     }
+
+    const BUDGET: usize = 5 << 20;
+    const GROUP_BYTES: usize = (GROUP_VALUES_BYTES + ROWS) as usize;
+    DECODED_GROUPS.set_budget_bytes(0);
+    DECODED_GROUPS.set_budget_bytes(BUDGET);
+    read(5);
+    let cached = DECODED_GROUPS.stats().bytes;
+    assert_eq!(cached, 8 * GROUP_BYTES);
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let decoded_before = GROUP_LIVE.load(Ordering::Relaxed);
+    GROUP_PEAK.store(decoded_before, Ordering::Relaxed);
+    read(5);
+    let peak = cached as i64 + PEAK.load(Ordering::Relaxed) - before;
+    let decoded_peak = cached as i64 + GROUP_PEAK.load(Ordering::Relaxed) - decoded_before;
+    eprintln!("budget {BUDGET}: peak {peak} bytes, {decoded_peak} bytes of decoded groups");
+    assert!(
+        decoded_peak < (BUDGET + GROUP_BYTES) as i64,
+        "{decoded_peak} decoded bytes for a cache budget of {BUDGET}"
+    );
 }

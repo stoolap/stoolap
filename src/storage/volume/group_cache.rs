@@ -92,15 +92,15 @@ impl DecodedGroupCache {
 
     /// Gives each of `asks` its column's group `group` when it is held here
     /// decoded, all under one lock; the others are left to `get_or_decode`.
-    /// The asks come empty, so nothing is freed under the lock
-    pub(super) fn take_held(&self, store_id: usize, group: u32, asks: &mut [GroupAsk]) {
+    /// The asks come empty. Returns whether there were both hits and misses.
+    pub(super) fn take_held(&self, store_id: usize, group: u32, asks: &mut [GroupAsk]) -> bool {
         if self.budget.load(Ordering::Relaxed) == 0 {
-            return;
+            return false;
         }
         let mut hits = 0;
         let mut inner = self.lock();
         let Inner { entries, tick, .. } = &mut *inner;
-        for ask in asks {
+        for ask in asks.iter_mut() {
             if let Some(entry) = entries.get_mut(&(store_id, ask.column as u32, group))
                 && let Some(Ok(column)) = entry.slot.cell.get()
             {
@@ -112,6 +112,7 @@ impl DecodedGroupCache {
         }
         drop(inner);
         self.hits.fetch_add(hits, Ordering::Relaxed);
+        hits > 0 && (hits as usize) < asks.len()
     }
 
     /// The decoded column for `key`, decoding it with `decode` when absent.

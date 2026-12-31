@@ -380,17 +380,20 @@ impl CompressedBlockStore {
     }
 
     /// Gives each of `asks`, empty before, its column's group `group_idx`
-    /// when the decoded group cache holds it, all under one lock of it
-    pub(in crate::storage::volume) fn take_held(&self, group_idx: usize, asks: &mut [GroupAsk]) {
+    /// when held, under one lock. Returns whether the cache held some but not all.
+    pub(in crate::storage::volume) fn take_held(
+        &self,
+        group_idx: usize,
+        asks: &mut [GroupAsk],
+    ) -> bool {
         #[cfg(feature = "test-failpoints")]
         if (asks.iter()).any(|ask| {
             crate::storage::failpoints::volume::group_decode_fails(ask.column, group_idx)
         }) {
-            return;
+            return false;
         }
-        if let Ok(group) = u32::try_from(group_idx) {
-            super::group_cache::DECODED_GROUPS.take_held(self.id, group, asks);
-        }
+        u32::try_from(group_idx)
+            .is_ok_and(|group| super::group_cache::DECODED_GROUPS.take_held(self.id, group, asks))
     }
 
     /// Builds the groups of `column` from `row_ids` instead of decoding its
