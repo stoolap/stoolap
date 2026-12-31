@@ -20,7 +20,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -242,16 +241,34 @@ fn a_change_waiting_on_a_commit_whose_marker_fails_keeps_the_old_schema() {
     let other = db.clone();
     fp::before_commit_marker(move || {
         *slot.borrow_mut() = Some(change_waiting(&other));
-        fp::WAL_WRITE_FAIL.store(true, Ordering::Release);
+        fp::fail_wal_writes_here(true);
     });
     let inserted = db.execute("INSERT INTO t VALUES (2, 8)", ());
     let changed = change.borrow_mut().take().unwrap().join().unwrap();
-    fp::WAL_WRITE_FAIL.store(false, Ordering::Release);
+    fp::fail_wal_writes_here(false);
     assert!(inserted.is_err(), "the marker failed: {inserted:?}");
     // The failed write poisons the log: the change's own record fails too
     assert!(changed.is_err(), "{changed:?}");
     assert_eq!(k_type(&db), DataType::Integer, "the old schema stays");
     assert_eq!(count(&db), 1, "the commit was undone");
+}
+
+#[test]
+fn refusing_a_change_record_leaves_other_threads_writing() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = open(other_dir.path());
+    fp::fail_wal_writes_here(true);
+    let inserted = std::thread::spawn(move || other.execute("INSERT INTO t VALUES (1, 7)", ()))
+        .join()
+        .unwrap();
+    let changed = db.execute(MODIFY, ());
+    fp::fail_wal_writes_here(false);
+    let error = changed.unwrap_err().to_string();
+    assert!(error.contains("failpoint: WAL write"), "{error}");
+    assert_eq!(inserted.unwrap(), 1);
 }
 
 #[test]

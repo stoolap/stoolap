@@ -233,9 +233,9 @@ fn a_change_whose_record_the_log_refuses_leaves_everything_as_it_was() {
     let db = sealed(dir.path());
     db.execute("INSERT INTO t VALUES (3, 9)", ()).unwrap();
     let files = volume_files(dir.path());
-    fp::WAL_WRITE_FAIL.store(true, Ordering::SeqCst);
+    fp::fail_wal_writes_here(true);
     let changed = db.execute(MODIFY, ());
-    fp::WAL_WRITE_FAIL.store(false, Ordering::SeqCst);
+    fp::fail_wal_writes_here(false);
     assert!(changed.is_err(), "the record was refused: {changed:?}");
     assert!(
         !matches!(changed, Err(stoolap::Error::WalOutcomeUnknown { .. })),
@@ -252,16 +252,24 @@ fn a_change_whose_record_the_log_refuses_leaves_everything_as_it_was() {
     assert_eq!(volume_files(dir.path()), files, "the rewrites were removed");
 }
 
+fn assert_another_thread_can_write_and_checkpoint() {
+    std::thread::spawn(|| {
+        let dir = tempfile::tempdir().unwrap();
+        sealed(dir.path());
+    })
+    .join()
+    .unwrap();
+}
+
 #[test]
 fn a_change_whose_record_may_or_may_not_be_in_the_log_keeps_the_table_closed() {
     let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path());
-    fp::WAL_WRITE_PARTIAL.store(true, Ordering::SeqCst);
-    fp::WAL_CUT_FAIL.store(true, Ordering::SeqCst);
+    fp::fail_partial_wal_and_cut_here(true);
+    assert_another_thread_can_write_and_checkpoint();
     let changed = db.execute(MODIFY, ());
-    fp::WAL_CUT_FAIL.store(false, Ordering::SeqCst);
-    fp::WAL_WRITE_PARTIAL.store(false, Ordering::SeqCst);
+    fp::fail_partial_wal_and_cut_here(false);
     assert!(
         matches!(changed, Err(stoolap::Error::WalOutcomeUnknown { .. })),
         "{changed:?}"
@@ -274,9 +282,10 @@ fn a_change_whose_manifest_fails_stays_closed_and_completes_at_the_next_open() {
     let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path());
-    fp::MANIFEST_WRITE_FAIL.store(true, Ordering::SeqCst);
+    fp::fail_manifest_writes_here(true);
+    assert_another_thread_can_write_and_checkpoint();
     let changed = db.execute(MODIFY, ());
-    fp::MANIFEST_WRITE_FAIL.store(false, Ordering::SeqCst);
+    fp::fail_manifest_writes_here(false);
     let error = changed.expect_err("the manifest write failed").to_string();
     assert!(error.contains("durable"), "{error}");
     assert_closed(&db, "manifest failed");
@@ -295,9 +304,9 @@ fn a_checkpoint_holding_a_cut_across_a_failed_manifest_does_not_skip_the_change(
     let failed = std::rc::Rc::new(std::cell::Cell::new(false));
     let seen = std::rc::Rc::clone(&failed);
     fp::after_checkpoint_cut_taken(move || {
-        fp::MANIFEST_WRITE_FAIL.store(true, Ordering::SeqCst);
+        fp::fail_manifest_writes_here(true);
         seen.set(other.execute(MODIFY, ()).is_err());
-        fp::MANIFEST_WRITE_FAIL.store(false, Ordering::SeqCst);
+        fp::fail_manifest_writes_here(false);
     });
     db.execute("PRAGMA CHECKPOINT", ()).unwrap();
     assert!(

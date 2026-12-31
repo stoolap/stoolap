@@ -262,11 +262,11 @@ impl WALManager {
     /// Writes `buffer` to the current file
     fn write_buffer(wal_file: &mut Option<File>, buffer: &[u8]) -> Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
-        if crate::storage::failpoints::persistence::WAL_WRITE_FAIL.load(Ordering::Acquire) {
+        if crate::storage::failpoints::persistence::wal_write_fails() {
             return Err(Error::internal("failpoint: WAL write"));
         }
         #[cfg(any(test, feature = "test-failpoints"))]
-        if crate::storage::failpoints::persistence::WAL_WRITE_PARTIAL.load(Ordering::Acquire) {
+        if crate::storage::failpoints::persistence::wal_write_is_partial() {
             if let Some(file) = wal_file.as_mut() {
                 let _ = file.write_all(&buffer[..buffer.len().saturating_sub(5)]);
             }
