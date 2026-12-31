@@ -730,9 +730,7 @@ impl SegmentManager {
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::storage::failpoints::volume::manifest_captured();
         #[cfg(feature = "test-failpoints")]
-        if crate::storage::failpoints::volume::MANIFEST_WRITE_FAIL
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if crate::storage::failpoints::volume::manifest_write_fails() {
             return Err(crate::core::Error::internal(
                 "failpoint: manifest write failed",
             ));

@@ -484,7 +484,7 @@ impl WALManager {
 #[cfg(not(windows))]
 pub(super) fn shorten_wal_file(file: &File, _path: &Path, len: u64) -> io::Result<()> {
     #[cfg(any(test, feature = "test-failpoints"))]
-    if crate::storage::failpoints::persistence::WAL_CUT_FAIL.load(Ordering::Acquire) {
+    if crate::storage::failpoints::persistence::wal_cut_fails() {
         return Err(io::Error::other("failpoint: WAL cut"));
     }
     file.set_len(len)?;
@@ -496,7 +496,7 @@ pub(super) fn shorten_wal_file(file: &File, _path: &Path, len: u64) -> io::Resul
 #[cfg(windows)]
 pub(super) fn shorten_wal_file(_file: &File, path: &Path, len: u64) -> io::Result<()> {
     #[cfg(any(test, feature = "test-failpoints"))]
-    if crate::storage::failpoints::persistence::WAL_CUT_FAIL.load(Ordering::Acquire) {
+    if crate::storage::failpoints::persistence::wal_cut_fails() {
         return Err(io::Error::other("failpoint: WAL cut"));
     }
     let file = OpenOptions::new().write(true).open(path)?;

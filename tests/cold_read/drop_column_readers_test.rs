@@ -594,11 +594,11 @@ fn a_refused_add_column_leaves_no_cell_for_a_later_column() {
                 let _ = done.send(writer.execute("INSERT INTO t VALUES (2, 20, 99)", ()));
             });
             let inserted = finished.recv_timeout(Duration::from_secs(5));
-            fp::WAL_WRITE_FAIL.store(true, Ordering::SeqCst);
+            fp::fail_wal_writes_here(true);
             let _ = sent.send(format!("{inserted:?}"));
         });
         let added = db.execute("ALTER TABLE t ADD COLUMN c INTEGER", ());
-        fp::WAL_WRITE_FAIL.store(false, Ordering::SeqCst);
+        fp::fail_wal_writes_here(false);
         let inserted = received.recv_timeout(Duration::from_secs(10)).unwrap();
         report.push(format!(
             "ok note: insert in the window {inserted}; ADD {added:?}"
