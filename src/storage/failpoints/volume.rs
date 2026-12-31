@@ -1640,6 +1640,20 @@ pub(crate) fn cold_claim_taken() {
     }
 }
 
+thread_local! {
+    static CLAIM_VOLUMES_TAKEN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next claim has taken the volumes it
+/// looks for its rows in and not yet looked in one
+pub fn after_claim_volumes_taken(hook: impl FnOnce() + 'static) {
+    CLAIM_VOLUMES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn claim_volumes_taken() {
+    run_hook(&CLAIM_VOLUMES_TAKEN_HOOK);
+}
+
 /// Segment maps this thread copied to publish reloaded volumes
 pub fn segment_map_clones() -> usize {
     SEGMENT_MAP_CLONES.with(std::cell::Cell::get)
@@ -2107,4 +2121,5 @@ pub(super) fn reset() {
     READ_PATHS.with(|paths| paths.borrow_mut().clear());
     INDEX_BOUND_HOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_CLAIM_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    CLAIM_VOLUMES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
 }

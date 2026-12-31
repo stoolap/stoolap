@@ -832,6 +832,48 @@ fn a_volume_retired_after_the_round_stood_is_let_go_outside_the_fence() {
     );
 }
 
+/// Compacts row 3 away once the round of `sql` stood, so its claims look for
+/// their rows in the new volumes, and row 4 while they look, which retires
+/// those; the rows changed, whether both compactions were done, and the
+/// volume files `sql` let go last as (outside, under) the seal fence
+fn run_with_two_compactions(sql: &str) -> (i64, bool, (usize, usize)) {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seal_rows(&db, &[(1, 10), (2, 20), (4, 40)]);
+    seal_rows(&db, &[(3, 30)]);
+    // Too large to join the others, yet with it one of them is not alone
+    seal_rows(&db, &(5..=40).map(|id| (id, 50)).collect::<Vec<_>>());
+    let other = db.clone();
+    let done = Rc::new(Cell::new(false));
+    let slot = Rc::clone(&done);
+    stoolap::test_failpoints::after_cold_round_settled(move || {
+        let first = delete_and_compact_away_apart(&other, 3);
+        stoolap::test_failpoints::after_claim_volumes_taken(move || {
+            slot.set(first && delete_and_compact_away_apart(&other, 4));
+        });
+    });
+    let files = volume_file_drops_by_fence();
+    let changed = db.execute(sql, ()).unwrap();
+    let files = delta(volume_file_drops_by_fence(), files);
+    (changed, done.get(), files)
+}
+
+#[test]
+fn a_volume_retired_while_the_claims_look_in_it_is_let_go_outside_the_fence() {
+    let statements = [
+        ("UPDATE t SET x = 7 WHERE id = 1", 1),
+        // Row 1 stays as it is and row 2 changes: each half looks by itself
+        ("UPDATE t SET x = id - 1 WHERE v <= 20", 2),
+        ("DELETE FROM t WHERE id = 1", 1),
+        ("DELETE FROM t WHERE v <= 20", 2),
+    ];
+    let ran = statements.map(|(sql, _)| (sql, run_with_two_compactions(sql)));
+    // Two files of the round and one of the claims
+    let expected = statements.map(|(sql, changed)| (sql, (changed, true, (3, 0))));
+    assert_eq!(ran, expected);
+}
+
 #[test]
 fn a_row_another_commit_made_hot_before_its_tombstone_fails_the_delete_before_any_change() {
     let _guard = FailpointGuard::new();

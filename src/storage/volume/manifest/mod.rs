@@ -213,6 +213,24 @@ fn bits_without(row_count: usize, dead: &[u32]) -> Vec<u64> {
 /// One built unique index of a volume: its column set and its entries
 type BuiltUniqueIndex = (Vec<usize>, Arc<Vec<super::writer::UniqueEntry>>);
 
+/// The segment maps a statement's claims looked for their rows in, kept
+/// until the statement let go of the seal fence. An UPDATE looks twice at
+/// most, for the rows it changes and for those it leaves as they are
+#[derive(Default)]
+pub(crate) struct LookedMaps {
+    maps: [std::cell::OnceCell<Arc<KeyMap<u64, ColdSegment>>>; 2],
+}
+
+impl LookedMaps {
+    /// Keeps `map` without an allocation, for a caller under a lock
+    fn keep(&self, map: Arc<KeyMap<u64, ColdSegment>>) -> &KeyMap<u64, ColdSegment> {
+        let [first, second] = &self.maps;
+        let looked_once = first.get().is_some();
+        debug_assert!(!looked_once || second.get().is_none(), "a third look");
+        (if looked_once { second } else { first }).get_or_init(|| map)
+    }
+}
+
 /// Gives `into` every unique index `from` has built that `into` has not,
 /// sharing the entries; the guards are never held together
 fn merge_unique_indices(into: &FrozenVolume, from: &FrozenVolume) {

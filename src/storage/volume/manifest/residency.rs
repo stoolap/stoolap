@@ -473,10 +473,19 @@ impl SegmentManager {
 
     /// The smallest of `ids` that no registered volume holds with authority,
     /// whatever its tombstones. It reads no file and sorts nothing: a volume
-    /// whose order is not decided and not ascending is walked once for them all
-    pub(crate) fn first_in_no_volume(&self, ids: impl Iterator<Item = i64>) -> Option<i64> {
+    /// whose order is not decided and not ascending is walked once for them all.
+    /// The map it looks in goes to `looked`: the last holder of a retired volume
+    /// removes its file, which the caller may not do where it stands
+    pub(crate) fn first_in_no_volume(
+        &self,
+        ids: impl Iterator<Item = i64>,
+        looked: &LookedMaps,
+    ) -> Option<i64> {
         let mut missing: KeySet<i64> = ids.collect();
-        for cold in self.segments_raw().values() {
+        let segments = looked.keep(self.segments_raw());
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::storage::failpoints::volume::claim_volumes_taken();
+        for cold in segments.values() {
             if missing.is_empty() {
                 break;
             }

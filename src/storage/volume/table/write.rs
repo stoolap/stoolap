@@ -39,6 +39,8 @@ pub(super) struct RoundSeen<'r> {
     tombstones: Option<&'r TombstoneSet>,
     /// The volumes the round read
     segments: Option<&'r Arc<KeyMap<u64, super::manifest::ColdSegment>>>,
+    /// The volumes the claims look in, for the held round to let go
+    looked: &'r super::manifest::LookedMaps,
 }
 
 /// What the cold half of an UPDATE prepared, held with the seal fence
@@ -121,12 +123,14 @@ type ColdRound<'a> = dyn FnMut(
 
 /// The seal fence of a round that stood, the snapshot it read through and
 /// whether its cut counted every tombstone the snapshot holds; the loads
-/// are published and the snapshot let go after the fence
+/// are published and the snapshot let go after the fence. The volumes the
+/// claims look in go to the statement's `looked`, which outlives the fence
 pub(super) struct HeldRound<'m> {
     guard: Option<super::manifest::SealRead<'m>>,
     snap: Option<super::manifest::StatementSnapshot>,
     whole: bool,
     mgr: &'m super::manifest::SegmentManager,
+    looked: &'m super::manifest::LookedMaps,
 }
 
 impl Drop for HeldRound<'_> {
@@ -356,6 +360,7 @@ impl SegmentedTable {
         where_expr: Option<&dyn Expression>,
         setter: &mut RowSetter<'_>,
         deadline: Deadline,
+        looked: &'m super::manifest::LookedMaps,
     ) -> Result<PreparedCold<'m>> {
         if !mgr.has_segments() {
             let guard = mgr.acquire_seal_read();
@@ -366,6 +371,7 @@ impl SegmentedTable {
                         snap: None,
                         whole: true,
                         mgr,
+                        looked,
                     },
                     changes: Vec::new(),
                     same: Vec::new(),
@@ -381,7 +387,7 @@ impl SegmentedTable {
             .unwrap_or_default();
         let asks = self.reach_asks(&comparisons)?;
         let mut prep = ColdPrepare::default();
-        let held = self.cold_rounds(mgr, &mut |snap, cut, round, settled| {
+        let held = self.cold_rounds(mgr, looked, &mut |snap, cut, round, settled| {
             prep.hot_ids.clear();
             if round > 0 {
                 self.revalidate_prepared(snap, cut, &mut prep, deadline)?;
@@ -417,6 +423,7 @@ impl SegmentedTable {
     fn cold_rounds<'m>(
         &self,
         mgr: &'m super::manifest::SegmentManager,
+        looked: &'m super::manifest::LookedMaps,
         round: &mut ColdRound<'_>,
     ) -> Result<HeldRound<'m>> {
         // The cold volumes read so far, carried from round to round
@@ -463,6 +470,7 @@ impl SegmentedTable {
                     snap: Some(snap),
                     whole: cut.whole(),
                     mgr,
+                    looked,
                 });
             }
             #[cfg(feature = "test-failpoints")]
@@ -487,6 +495,7 @@ impl SegmentedTable {
             quiet,
             tombstones: snap.filter(|_| unfiltered).map(|snap| &snap.tombstones),
             segments: snap.map(|snap| &snap.segs),
+            looked: held.looked,
         }
     }
 
@@ -843,7 +852,7 @@ impl SegmentedTable {
         if seen.segments.is_some_and(|read| mgr.segments_are(read)) {
             return Ok(());
         }
-        match mgr.first_in_no_volume(rows.iter().map(row_id)) {
+        match mgr.first_in_no_volume(rows.iter().map(row_id), seen.looked) {
             Some(id) => Err(Self::write_conflict(mgr, id)),
             None => Ok(()),
         }
@@ -859,8 +868,10 @@ impl SegmentedTable {
         let txn_id = self.txn_id();
         // The cold rows named are read, set and checked outside the fence;
         // the ids no cold volume holds are the hot store's
+        let looked = Default::default();
+        let mgr = &self.segment_mgr;
         let prepared =
-            self.prepare_cold_updates(&self.segment_mgr, Some(row_ids), None, setter, deadline)?;
+            self.prepare_cold_updates(mgr, Some(row_ids), None, setter, deadline, &looked)?;
         let mut plan = PlannedUpdate {
             cold: prepared.changes,
             cold_same: prepared.same,
@@ -878,7 +889,6 @@ impl SegmentedTable {
                 deadline,
             )
         };
-        let mgr = &self.segment_mgr;
         Self::publish_prepared(&mut self.hot, mgr, txn_id, (plan, held), planned)
     }
 
@@ -1045,6 +1055,7 @@ impl SegmentedTable {
         where_expr: Option<&dyn Expression>,
         hot_ids: bool,
         deadline: Deadline,
+        looked: &'m super::manifest::LookedMaps,
     ) -> Result<PreparedDeletes<'m>> {
         if !mgr.has_segments() {
             let guard = mgr.acquire_seal_read();
@@ -1055,6 +1066,7 @@ impl SegmentedTable {
                         snap: None,
                         whole: true,
                         mgr,
+                        looked,
                     },
                     deletes: ColdDeleteRows::new(),
                     hot_ids: None,
@@ -1072,7 +1084,7 @@ impl SegmentedTable {
             hot_ids: hot_ids.then(Vec::new),
             ..ColdDeletes::default()
         };
-        let held = self.cold_rounds(mgr, &mut |snap, cut, round, settled| {
+        let held = self.cold_rounds(mgr, looked, &mut |snap, cut, round, settled| {
             // Read before the round looks at the hot store; see claim_prepared.
             // A snapshot keeps a row whose hot version it does not see, one
             // published before this epoch: the claim asks each row

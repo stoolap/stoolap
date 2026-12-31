@@ -853,7 +853,7 @@ fn ids_are_looked_for_in_an_undecided_volume_without_ordering_it() {
         (2, undecided(unordered)),
     ];
     *mgr.segments.write() = Arc::new(segments.into_iter().collect());
-    let missing = |ids: &[i64]| mgr.first_in_no_volume(ids.iter().copied());
+    let missing = |ids: &[i64]| mgr.first_in_no_volume(ids.iter().copied(), &LookedMaps::default());
     assert_eq!(missing(&[9, 2, 7]), None);
     assert_eq!(missing(&[9, 6, 2, 3]), Some(3));
     assert_eq!(missing(&[7, 5]), Some(5), "5 has only a dead copy");
