@@ -574,6 +574,7 @@ fn file_volume(
             group_rows: group_size,
             file_identity: std::sync::OnceLock::new(),
             legacy_timestamps: meta.legacy_timestamps,
+            bounds_of_cells: meta.bounds_of_cells,
         }),
         blooms: Arc::new(blooms),
         unique_indices: std::sync::Arc::new(super::writer::UniqueIndexes::new(

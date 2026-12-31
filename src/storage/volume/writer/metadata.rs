@@ -69,6 +69,10 @@ pub struct VolumeMeta {
     /// nanoseconds that may lie outside the stored words' window: their
     /// bloom filter and side file keys are not stored words
     pub legacy_timestamps: Vec<usize>,
+    /// Whether the volume's bounds and statistics are those of the cells it
+    /// holds. Not known of a V4 file: v0.4.2 and earlier stored a value of
+    /// another type than its column's as zero and counted it as it came
+    pub bounds_of_cells: bool,
 }
 
 /// The locator section of a V5 file: its offset, its length and its CRC
@@ -449,10 +453,11 @@ impl VolumeMeta {
     }
 
     /// Whether the volume's zone map shows that every row passes
-    /// `col op value`, see [`ZoneMap::all_pass`]; the bounds of a time
-    /// column in the older form are not trusted to hold every cell
+    /// `col op value`, see [`ZoneMap::all_pass`]; never when its bounds may
+    /// not be those of its cells, nor of a time column in the older form
     pub(crate) fn all_pass(&self, col: usize, op: Operator, value: &Value) -> bool {
-        !self.legacy_timestamps.contains(&col)
+        self.bounds_of_cells
+            && !self.legacy_timestamps.contains(&col)
             && self
                 .zone_maps
                 .get(col)

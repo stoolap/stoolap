@@ -169,7 +169,7 @@ fn a_zone_proves_a_condition_exactly_when_each_of_its_rows_passes() {
 }
 
 #[test]
-fn bounds_prove_nothing_of_another_type_or_of_a_time_in_the_older_form() {
+fn bounds_prove_nothing_of_another_type_a_v4_file_or_a_time_in_the_older_form() {
     let integers = ColumnData::Int64 {
         values: vec![1, 2],
         nulls: vec![false, false],
@@ -193,8 +193,12 @@ fn bounds_prove_nothing_of_another_type_or_of_a_time_in_the_older_form() {
     let later = time("2025-01-01 00:00:00");
     assert!(vol.meta.all_pass(1, Operator::Lte, &later));
     assert!(!older.meta.all_pass(1, Operator::Lte, &later));
-    // Its other columns' bounds hold
-    assert!(older.meta.all_pass(0, Operator::Gte, &Value::Integer(1)));
+    assert!(!older.meta.all_pass(0, Operator::Gte, &Value::Integer(1)));
+    // A V5 file may hold times in the older form too: its other columns prove
+    let mut marked = (*vol.meta).clone();
+    marked.legacy_timestamps = vec![1];
+    assert!(!marked.all_pass(1, Operator::Lte, &later));
+    assert!(marked.all_pass(0, Operator::Gte, &Value::Integer(1)));
 }
 
 #[test]

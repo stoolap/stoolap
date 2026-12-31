@@ -100,6 +100,72 @@ fn old_typed_volumes_open_cast_to_the_schema_type() {
     assert_eq!(refused_by(&db, "INSERT INTO t VALUES (3, '7')"), Some(1));
 }
 
+/// The first four bytes of every volume file under `root`, its format's name
+fn volume_formats(root: &Path) -> Vec<String> {
+    contents(root)
+        .into_iter()
+        .filter(|(path, _)| path.extension().is_some_and(|end| end == "vol"))
+        .map(|(_, content)| String::from_utf8_lossy(&content[..4]).into_owned())
+        .collect()
+}
+
+/// v0.4.2 sealed the 7 and the 7.5 below as 0, and took the volume's bounds
+/// and statistics from the 7 and the 7.5
+#[test]
+fn a_volume_sealed_after_a_type_change_answers_from_its_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    copy_tree(&fixture("retyped_before_seal"), dir.path());
+    let dsn = format!("file://{}?checkpoint_interval=3600", dir.path().display());
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(rows(&db, "SELECT x FROM t WHERE id = 1"), ["Float(0.0)"]);
+    assert_eq!(rows(&db, "SELECT x FROM f WHERE id = 1"), ["Integer(0)"]);
+    for table in ["t", "f"] {
+        let add = format!("ALTER TABLE {table} ADD COLUMN d INTEGER DEFAULT 7");
+        db.execute(&add, ()).unwrap();
+    }
+    // The statement, its answer, and the proofs it takes from the volume of
+    // the older format and from the one a compaction writes in its place
+    let none: &[&str] = &[];
+    let statistics: &[&str] = &["volume.statistics"];
+    let both: &[&str] = &["volume.condition_proved", "volume.statistics"];
+    let cases = [
+        ("COUNT(*) FROM t WHERE x >= 6.5", "Integer(2)", [none, none]),
+        ("COUNT(*) FROM f WHERE x >= 6", "Integer(2)", [none, none]),
+        ("COUNT(*) FROM t WHERE x >= 0", "Integer(3)", [none, both]),
+        ("MIN(x) FROM t WHERE id >= 1", "Float(0.0)", [none, both]),
+        ("MIN(x) FROM f WHERE id >= 1", "Integer(0)", [none, both]),
+        (
+            "SUM(x), MAX(x) FROM f WHERE id >= 1",
+            "Integer(14),Integer(8)",
+            [none, both],
+        ),
+        // The older volume lacks the added column, whose default is compared
+        // once for it: that leaves no condition and proves none
+        ("MIN(x) FROM t WHERE d = 7", "Float(0.0)", [none, both]),
+        ("SUM(x) FROM f WHERE d = 7", "Integer(14)", [none, both]),
+        (
+            "COUNT(*), COUNT(x) FROM t WHERE d = 7",
+            "Integer(3),Integer(3)",
+            [statistics, both],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (at, format) in ["STV4", "STV5"].into_iter().enumerate() {
+        assert_eq!(volume_formats(dir.path()), [format; 2]);
+        for (sql, expected, proofs) in &cases {
+            let given = rows(&db, &format!("SELECT {sql}"));
+            let plan = rows(&db, &format!("EXPLAIN ANALYZE SELECT {sql}")).join("\n");
+            let words = plan.split([' ', ',', '"']);
+            let taken: Vec<_> = words.filter(|word| word.starts_with("volume.")).collect();
+            if given != [*expected] || taken != proofs[at] {
+                wrong.push(format!("{format}: {sql}: {given:?}, proofs {taken:?}"));
+            }
+        }
+        db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn volumes_that_collide_once_cast_refuse_to_open_and_keep_their_files() {
     let source = contents(&fixture("colliding_volumes"));
