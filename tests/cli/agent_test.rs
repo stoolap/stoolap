@@ -74,31 +74,31 @@ fn without_hash(line: &str) -> String {
 
 #[test]
 fn the_first_line_names_the_build() {
+    use stoolap::common::version::{GIT_COMMIT, VERSION};
+
     let (out, _, code) = run(&["--agent", "-e", "SELECT 1"], &[], "");
-    let build: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!(code, 0, "{out}");
     let kind = match cfg!(debug_assertions) {
         true => "debug",
         false => "release",
     };
-    assert_eq!(
-        (
-            build["stoolap"].as_str(),
-            build["build"].as_str(),
-            build["dsn"].as_str(),
-            build["commit"].is_string(),
-            build["features"].is_array(),
-            code
-        ),
-        (
-            Some(env!("CARGO_PKG_VERSION")),
-            Some(kind),
-            Some("memory://"),
-            true,
-            true,
-            0
-        ),
-        "{out}"
+    let features: &[&str] = &[
+        #[cfg(feature = "parallel")]
+        "parallel",
+        #[cfg(feature = "jemalloc")]
+        "jemalloc",
+        #[cfg(feature = "semantic")]
+        "semantic",
+        #[cfg(feature = "heap-profile")]
+        "heap-profile",
+        #[cfg(feature = "test-failpoints")]
+        "test-failpoints",
+    ];
+    let features = serde_json::to_string(features).unwrap();
+    let expected = format!(
+        r#"{{"stoolap":"{VERSION}","commit":"{GIT_COMMIT}","build":"{kind}","features":{features},"dsn":"memory://"}}"#
     );
+    assert_eq!(out.lines().next().unwrap(), expected);
 }
 
 #[test]

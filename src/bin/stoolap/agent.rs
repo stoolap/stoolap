@@ -112,6 +112,7 @@ fn write_build_line(w: &mut impl Write, dsn: &str) -> io::Result<()> {
         ("jemalloc", cfg!(feature = "jemalloc")),
         ("semantic", cfg!(feature = "semantic")),
         ("heap-profile", cfg!(feature = "heap-profile")),
+        ("test-failpoints", cfg!(feature = "test-failpoints")),
     ]
     .into_iter()
     .filter_map(|(name, on)| on.then_some(name))
