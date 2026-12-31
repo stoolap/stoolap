@@ -63,4 +63,12 @@ mod tests {
         mvcc::version_root_captured();
         volume::as_of_hot_read();
     }
+
+    #[test]
+    fn the_storage_guard_resets_the_row_order_hook() {
+        let guard = guard();
+        volume::when_row_order_is_asked(|| panic!("row order hook survived guard drop"));
+        drop(guard);
+        volume::row_order_asked();
+    }
 }

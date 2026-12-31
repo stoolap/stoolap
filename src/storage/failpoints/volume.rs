@@ -2122,4 +2122,5 @@ pub(super) fn reset() {
     INDEX_BOUND_HOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_CLAIM_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
     CLAIM_VOLUMES_TAKEN_HOOK.with(|slot| *slot.borrow_mut() = None);
+    ROW_ORDER_ASKED_HOOK.with(|slot| *slot.borrow_mut() = None);
 }
