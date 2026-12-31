@@ -1110,7 +1110,7 @@ impl SegmentedTable {
                         && let Some(runs) = runs_from_stats(vol, mapping, aggregates)
                         && let Some(group) = part.group(&[] as &[Value])
                     {
-                        deadline.check()?;
+                        deadline.charge(DeadlineSite::StorageAggregate, 1)?;
                         for (run, of_volume) in part.aggregates(group).iter_mut().zip(runs) {
                             *run = of_volume;
                         }
