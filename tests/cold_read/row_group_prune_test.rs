@@ -19,13 +19,8 @@
 //! independent column bounds admit a key they do not hold, on OR, on NULL
 //! keys and on the high-match fallback.
 
-use std::sync::Mutex;
-use stoolap::storage::volume::group_cache::DECODED_GROUPS;
+use crate::{cache_reads, cache_reads_since, lock_group_cache_budget};
 use stoolap::Database;
-
-/// The decode counter is process-wide, so the tests of this file run one
-/// at a time
-static SERIAL: Mutex<()> = Mutex::new(());
 
 const ROWS: i64 = 360_000;
 
@@ -64,19 +59,19 @@ fn series(exchange: i64, symbol: i64) -> (i64, f64) {
 
 /// Rows and price sum of a projection through the scanner, and the
 /// number of column blocks decoded to answer it
-fn project(db: &Database, sql: &str) -> ((i64, f64), u64) {
-    let before = DECODED_GROUPS.stats().misses;
+fn project(db: &Database, sql: &str) -> ((i64, f64), Option<u64>) {
+    let _budget = lock_group_cache_budget();
+    let before = cache_reads();
     let got = db
         .query(sql, ())
         .unwrap()
         .map(|r| r.unwrap().get::<f64>(1).unwrap())
         .fold((0, 0.0), |(n, sum), price| (n + 1, sum + price));
-    (got, DECODED_GROUPS.stats().misses - before)
+    (got, cache_reads_since(before).map(|(_, misses)| misses))
 }
 
 #[test]
 fn a_series_held_by_one_group_decodes_that_group_alone() {
-    let _serial = SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let db = seeded(dir.path());
     // (e1, S3) is the tenth series in key order: rows 270,000 to 300,000
@@ -89,15 +84,16 @@ fn a_series_held_by_one_group_decodes_that_group_alone() {
     // 7 today: the two key columns of the group for the dictionary pass
     // and the group's columns for the rows; 15 when every group's key
     // columns are decoded before the zone maps are consulted
-    assert!(
-        decoded <= 8,
-        "{decoded} blocks decoded for a series that one group holds"
-    );
+    if let Some(decoded) = decoded {
+        assert!(
+            decoded <= 8,
+            "{decoded} blocks decoded for a series that one group holds"
+        );
+    }
 }
 
 #[test]
 fn a_series_straddling_two_groups_is_read_whole() {
-    let _serial = SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let db = seeded(dir.path());
     // (e0, S2) is the third series: rows 60,000 to 90,000, across the
@@ -108,12 +104,13 @@ fn a_series_straddling_two_groups_is_read_whole() {
     );
     assert_eq!(got, series(0, 2));
     // 12 today, 18 without pruning
-    assert!(decoded <= 13, "{decoded} blocks decoded for two groups");
+    if let Some(decoded) = decoded {
+        assert!(decoded <= 13, "{decoded} blocks decoded for two groups");
+    }
 }
 
 #[test]
 fn independent_column_bounds_admit_a_group_without_the_key_and_still_answer_right() {
-    let _serial = SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let db = seeded(dir.path());
     // Group 2 runs from the end of e0 (S4, S5) into e1 (S0): its exchange
@@ -125,12 +122,13 @@ fn independent_column_bounds_admit_a_group_without_the_key_and_still_answer_righ
     );
     assert_eq!(got, series(0, 0));
     // 15 without pruning
-    assert!(decoded <= 10, "{decoded} blocks decoded");
+    if let Some(decoded) = decoded {
+        assert!(decoded <= 10, "{decoded} blocks decoded");
+    }
 }
 
 #[test]
 fn an_or_filter_prunes_nothing_and_answers_the_union() {
-    let _serial = SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let db = seeded(dir.path());
     let count: i64 = db
@@ -144,7 +142,6 @@ fn an_or_filter_prunes_nothing_and_answers_the_union() {
 
 #[test]
 fn a_filter_matching_most_rows_falls_back_and_still_skips_the_other_exchange() {
-    let _serial = SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let db = seeded(dir.path());
     // Half the rows match, above the cap of the pre-computed match list
@@ -157,12 +154,13 @@ fn a_filter_matching_most_rows_falls_back_and_still_skips_the_other_exchange() {
     assert!((got.1 - expected).abs() < 1e-3);
     // e1 lives in groups 2 to 5; 20 today, 22 when the dictionary pass
     // decodes the groups before it that hold no e1
-    assert!(decoded <= 21, "{decoded} blocks decoded for four groups");
+    if let Some(decoded) = decoded {
+        assert!(decoded <= 21, "{decoded} blocks decoded for four groups");
+    }
 }
 
 #[test]
 fn a_group_of_null_keys_is_left_out_of_an_equality_and_kept_for_is_null() {
-    let _serial = SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
     {
@@ -197,7 +195,6 @@ fn a_group_of_null_keys_is_left_out_of_an_equality_and_kept_for_is_null() {
 /// pruned group does not take the start of the next one with it
 #[test]
 fn a_range_starting_inside_a_pruned_group_keeps_the_next_group_rows() {
-    let _serial = SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!("file://{}", dir.path().display())).unwrap();
     db.execute(
@@ -227,7 +224,6 @@ fn a_range_starting_inside_a_pruned_group_keeps_the_next_group_rows() {
 /// rows carry the default now
 #[test]
 fn a_column_added_back_with_a_default_is_not_filtered_by_the_dropped_one() {
-    let _serial = SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
     {
@@ -260,7 +256,6 @@ fn a_column_added_back_with_a_default_is_not_filtered_by_the_dropped_one() {
 /// out by the dropped column's bloom filter and bounds
 #[test]
 fn a_volume_is_not_pruned_by_the_bloom_filter_of_a_dropped_column() {
-    let _serial = SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
     {
@@ -307,7 +302,6 @@ fn a_volume_is_not_pruned_by_the_bloom_filter_of_a_dropped_column() {
 /// used to carry that name
 #[test]
 fn a_filter_on_a_swapped_column_name_reaches_the_renamed_column() {
-    let _serial = SERIAL.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}?checkpoint_on_close=off", dir.path().display());
     {

@@ -22,7 +22,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use stoolap::core::{DataType, Error, Row, SchemaBuilder, Value};
@@ -102,39 +102,6 @@ fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Op
         let _ = done.send(work());
     });
     finished.recv_timeout(WATCHDOG).ok()
-}
-
-/// The process-wide group cache budget at zero while held, restored on
-/// drop; held one at a time, since tests share the process under cargo test
-struct NoGroupCache<'a> {
-    db: &'a Database,
-    budget: i64,
-    _serial: MutexGuard<'static, ()>,
-}
-
-static GROUP_CACHE_BUDGET: Mutex<()> = Mutex::new(());
-
-impl<'a> NoGroupCache<'a> {
-    fn set(db: &'a Database) -> Self {
-        let serial = GROUP_CACHE_BUDGET
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let budget: i64 = db.query_one("PRAGMA GROUP_CACHE_MB", ()).unwrap();
-        db.execute("PRAGMA GROUP_CACHE_MB = 0", ()).unwrap();
-        Self {
-            db,
-            budget,
-            _serial: serial,
-        }
-    }
-}
-
-impl Drop for NoGroupCache<'_> {
-    fn drop(&mut self) {
-        let _ = self
-            .db
-            .execute(&format!("PRAGMA GROUP_CACHE_MB = {}", self.budget), ());
-    }
 }
 
 /// Compacts the table's volumes into one right after the next INSERT took
@@ -302,7 +269,7 @@ fn an_insert_whose_volumes_keep_changing_reads_no_file_under_the_fence() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     seal_rows(&db, &[(1, 10), (3, 30)]);
-    let _no_cache = NoGroupCache::set(&db);
+    let _no_cache = crate::without_group_cache();
     let rounds = Rc::new(Cell::new(0));
     seal_in_three_rounds(db.clone(), Rc::clone(&rounds));
     db.engine().cold_volumes_for_test("t");

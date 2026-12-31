@@ -184,11 +184,13 @@ fn maintenance_retries_when_ddl_changes_its_captured_schema() {
 
 #[test]
 fn readers_share_a_retired_volume_without_keeping_its_payload_alive() {
+    use crate::{cache_reads, cache_reads_since, lock_group_cache_budget};
     use stoolap::core::{DataType, Row, SchemaBuilder};
     use stoolap::storage::volume::manifest::{SegmentManager, SegmentMeta};
     use stoolap::storage::volume::{io, writer::VolumeBuilder};
 
     let _serial = serial();
+    let _budget = lock_group_cache_budget();
     let dir = tempfile::tempdir().unwrap();
     let schema = SchemaBuilder::new("t")
         .column("id", DataType::Integer, false, true)
@@ -241,18 +243,15 @@ fn readers_share_a_retired_volume_without_keeping_its_payload_alive() {
             .collect::<Vec<_>>()
     });
     assert!(loaded.iter().all(|v| Arc::ptr_eq(v, &loaded[0])));
-    let before = stoolap::storage::volume::group_cache::DECODED_GROUPS
-        .stats()
-        .misses;
+    let before = cache_reads();
     for volume in &loaded {
         let row = volume.get_row(0).unwrap();
         assert_eq!(row[0], Value::Integer(1));
         assert_eq!(row[1], Value::Integer(10));
     }
-    let after = stoolap::storage::volume::group_cache::DECODED_GROUPS
-        .stats()
-        .misses;
-    assert_eq!(after - before, 1);
+    if let Some((_, misses)) = cache_reads_since(before) {
+        assert_eq!(misses, 1);
+    }
     let weak = Arc::downgrade(&loaded[0]);
     drop(loaded);
     assert!(
@@ -758,8 +757,10 @@ fn a_rename_in_flight_does_not_break_the_view_a_reader_takes() {
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_second_read_of_a_metadata_only_volume_reuses_the_first() {
+    use stoolap::test_failpoints::group_cache_reads;
+
     let _serial = serial();
-    use stoolap::storage::volume::group_cache::DECODED_GROUPS;
+    let _budget = crate::lock_group_cache_budget();
 
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&format!(
@@ -782,15 +783,16 @@ fn a_second_read_of_a_metadata_only_volume_reuses_the_first() {
 
     let mut tx = db.engine().begin_transaction().unwrap();
     let table = tx.get_table("t").unwrap();
+    let before = group_cache_reads().1;
     let first = table.collect_all_rows(None).unwrap().len();
-    let after_first = DECODED_GROUPS.stats().misses;
+    let after_first = group_cache_reads().1;
     let second = table.collect_all_rows(None).unwrap().len();
-    let after_second = DECODED_GROUPS.stats().misses;
+    let after_second = group_cache_reads().1;
     tx.rollback().unwrap();
 
     assert_eq!(first, 3, "the first read answers every row");
     assert_eq!(second, 3, "and so does the second");
-    assert!(after_first > 0, "the first read decodes the volume");
+    assert!(after_first > before, "the first read decodes the volume");
     assert_eq!(
         after_second, after_first,
         "the second read decodes nothing the first already had"

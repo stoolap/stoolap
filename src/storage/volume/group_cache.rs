@@ -112,6 +112,8 @@ impl DecodedGroupCache {
         }
         drop(inner);
         self.hits.fetch_add(hits, Ordering::Relaxed);
+        #[cfg(feature = "test-failpoints")]
+        crate::storage::failpoints::volume::group_cache_read(hits, 0);
         hits > 0 && (hits as usize) < asks.len()
     }
 
@@ -134,10 +136,14 @@ impl DecodedGroupCache {
                 Some(entry) => {
                     entry.last_used = tick;
                     self.hits.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "test-failpoints")]
+                    crate::storage::failpoints::volume::group_cache_read(1, 0);
                     Arc::clone(&entry.slot)
                 }
                 None => {
                     self.misses.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "test-failpoints")]
+                    crate::storage::failpoints::volume::group_cache_read(0, 1);
                     let slot = Arc::new(Slot {
                         cell: OnceLock::new(),
                         charged: AtomicBool::new(false),

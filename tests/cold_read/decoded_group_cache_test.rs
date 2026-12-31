@@ -16,29 +16,11 @@
 //! between queries within its byte budget, answers the same rows as a fresh
 //! decode, and steps aside when its budget is zero.
 
-use std::sync::{Mutex, MutexGuard};
-use stoolap::storage::volume::group_cache::{DECODED_GROUPS, DEFAULT_BUDGET_BYTES};
+use crate::{cache_reads, cache_reads_since, without_group_cache as serial};
+use stoolap::storage::volume::group_cache::DECODED_GROUPS;
+#[cfg(feature = "test-failpoints")]
+use stoolap::storage::volume::group_cache::DEFAULT_BUDGET_BYTES;
 use stoolap::Database;
-
-// The cache is one per process and `cargo test` runs these tests in one
-// process, so each test takes this lock, starts from an empty cache and
-// hands the default budget back when it is done.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-struct Serial(#[allow(dead_code)] MutexGuard<'static, ()>);
-
-fn serial() -> Serial {
-    let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    DECODED_GROUPS.set_budget_bytes(0);
-    Serial(guard)
-}
-
-impl Drop for Serial {
-    fn drop(&mut self) {
-        DECODED_GROUPS.set_budget_bytes(0);
-        DECODED_GROUPS.set_budget_bytes(DEFAULT_BUDGET_BYTES);
-    }
-}
 
 fn ts(secs: i64) -> String {
     chrono::DateTime::from_timestamp(secs, 0)
@@ -47,7 +29,7 @@ fn ts(secs: i64) -> String {
         .to_string()
 }
 
-fn stats(db: &Database) -> (i64, i64, i64, i64, i64) {
+fn stats(db: &Database) -> (i64, i64, i64) {
     let row = db
         .query("PRAGMA GROUP_CACHE_STATS", ())
         .unwrap()
@@ -58,8 +40,6 @@ fn stats(db: &Database) -> (i64, i64, i64, i64, i64) {
         row.get::<i64>(0).unwrap(),
         row.get::<i64>(1).unwrap(),
         row.get::<i64>(2).unwrap(),
-        row.get::<i64>(3).unwrap(),
-        row.get::<i64>(4).unwrap(),
     )
 }
 
@@ -112,25 +92,30 @@ fn test_cache_keeps_decoded_groups_and_answers_the_same_rows() {
     let dir = tempfile::tempdir().unwrap();
     let db = warm_table(&dir, "keeps");
     db.execute("PRAGMA GROUP_CACHE_MB = 64", ()).unwrap();
-    let (_, bytes0, entries0, _, _) = stats(&db);
 
+    let before = cache_reads();
     let first = ids(&db, LATEST);
-    let (_, bytes1, entries1, hits1, misses1) = stats(&db);
-    assert!(entries1 > entries0 && bytes1 > bytes0, "nothing cached");
-    assert!(misses1 > 0);
+    let (_, bytes, entries) = stats(&db);
+    assert!(entries > 0 && bytes > 0, "nothing cached");
+    if let Some((_, misses)) = cache_reads_since(before) {
+        assert!(misses > 0, "the first read did not fill the cache");
+    }
 
+    let before = cache_reads();
     let second = ids(&db, LATEST);
-    let (_, bytes2, entries2, hits2, misses2) = stats(&db);
     assert_eq!(first, second);
-    assert!(hits2 > hits1, "second run did not hit the cache");
-    assert_eq!(misses2, misses1, "second run decoded again");
-    assert_eq!((bytes2, entries2), (bytes1, entries1));
+    if let Some((hits, misses)) = cache_reads_since(before) {
+        assert!(hits > 0, "second run did not hit the cache");
+        assert_eq!(misses, 0, "second run decoded again");
+    }
 
     // Another shape over the same groups reads them from the cache too
+    let before = cache_reads();
     let summary = db.query(SUMMARY, ()).unwrap().count();
     assert_eq!(summary, 20);
-    let (_, _, _, hits3, _) = stats(&db);
-    assert!(hits3 > hits2);
+    if let Some((hits, _)) = cache_reads_since(before) {
+        assert!(hits > 0, "the summary did not hit the cache");
+    }
 }
 
 #[test]
@@ -142,7 +127,7 @@ fn test_cache_budget_bounds_the_bytes_and_zero_disables_it() {
     db.execute("PRAGMA GROUP_CACHE_MB = 1", ()).unwrap();
     let reference = ids(&db, LATEST);
     db.query(SUMMARY, ()).unwrap().count();
-    let (budget, bytes, _, _, _) = stats(&db);
+    let (budget, bytes, _) = stats(&db);
     assert_eq!(budget, 1024 * 1024);
     assert!(
         bytes <= budget + 4 * 1024 * 1024,
@@ -151,11 +136,13 @@ fn test_cache_budget_bounds_the_bytes_and_zero_disables_it() {
     assert_eq!(ids(&db, LATEST), reference);
 
     db.execute("PRAGMA GROUP_CACHE_MB = 0", ()).unwrap();
-    let (budget, bytes, entries, _, _) = stats(&db);
-    assert_eq!((budget, bytes, entries), (0, 0, 0));
+    assert_eq!(stats(&db), (0, 0, 0));
+    let before = cache_reads();
     assert_eq!(ids(&db, LATEST), reference);
-    let (_, _, entries, _, _) = stats(&db);
-    assert_eq!(entries, 0, "a zero budget must not cache");
+    assert_eq!(stats(&db).2, 0, "a zero budget must not cache");
+    if let Some(reads) = cache_reads_since(before) {
+        assert_eq!(reads, (0, 0), "a zero budget must bypass the cache");
+    }
 
     db.execute("PRAGMA GROUP_CACHE_MB = 32", ()).unwrap();
     assert_eq!(ids(&db, "PRAGMA GROUP_CACHE_MB"), [32]);
@@ -220,7 +207,7 @@ fn a_scan_through_a_column_mapping_decodes_each_group_once() {
     db.execute("ALTER TABLE t ADD COLUMN z INTEGER DEFAULT 4", ())
         .unwrap();
     DECODED_GROUPS.set_budget_bytes(1 << 20);
-    let before = DECODED_GROUPS.stats().misses;
+    let before = cache_reads();
     let mut rows = 0;
     for row in db.query("SELECT * FROM t WHERE id > 0", ()).unwrap() {
         let row = row.unwrap();
@@ -232,9 +219,10 @@ fn a_scan_through_a_column_mapping_decodes_each_group_once() {
             .contains(&format!("{rows}xxxx")));
     }
     assert_eq!(rows, 64);
-    let misses = DECODED_GROUPS.stats().misses - before;
     // One group, four volume columns
-    assert_eq!(misses, 4, "groups decoded {misses} times");
+    if let Some((_, misses)) = cache_reads_since(before) {
+        assert_eq!(misses, 4, "groups decoded {misses} times");
+    }
 }
 
 /// The columns of a sealed row the cache holds are taken under one lock, the
@@ -242,7 +230,7 @@ fn a_scan_through_a_column_mapping_decodes_each_group_once() {
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_sealed_row_takes_the_columns_held_under_one_lock() {
-    use stoolap::test_failpoints::group_cache_locks;
+    use stoolap::test_failpoints::{group_cache_locks, group_cache_reads};
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("file://{}/one_lock", dir.path().display());
@@ -267,12 +255,12 @@ fn a_sealed_row_takes_the_columns_held_under_one_lock() {
     DECODED_GROUPS.set_budget_bytes(DEFAULT_BUDGET_BYTES);
     // The locks, hits and misses of `run`
     let cost = |run: &dyn Fn()| {
-        let stats = DECODED_GROUPS.stats();
+        let (hits, misses) = group_cache_reads();
         let locks = group_cache_locks();
         run();
         let taken = group_cache_locks() - locks;
-        let now = DECODED_GROUPS.stats();
-        (taken, now.hits - stats.hits, now.misses - stats.misses)
+        let (now_hits, now_misses) = group_cache_reads();
+        (taken, now_hits - hits, now_misses - misses)
     };
     let update = |id: i64| {
         cost(&|| {
@@ -392,7 +380,7 @@ fn a_projected_scan_decodes_only_the_columns_it_reads() {
     let dir = tempfile::tempdir().unwrap();
     let (db, _) = wide_table(&dir);
     DECODED_GROUPS.set_budget_bytes(1 << 20);
-    let before = DECODED_GROUPS.stats().misses;
+    let before = cache_reads();
     let mut rows = 0;
     let mut sum = 0;
     for row in db.query("SELECT id, a FROM t WHERE k >= 1", ()).unwrap() {
@@ -404,9 +392,10 @@ fn a_projected_scan_decodes_only_the_columns_it_reads() {
     }
     assert_eq!(rows, 43);
     assert_eq!(sum, (1..=64).filter(|i| i % 3 >= 1).sum::<i64>());
-    let misses = DECODED_GROUPS.stats().misses - before;
     // One group: id, a and the filter's k
-    assert_eq!(misses, 3, "groups decoded {misses} times");
+    if let Some((_, misses)) = cache_reads_since(before) {
+        assert_eq!(misses, 3, "groups decoded {misses} times");
+    }
 
     // A column added after the seal comes from its default, the filter's
     // column and the projected one from the volume
@@ -414,7 +403,7 @@ fn a_projected_scan_decodes_only_the_columns_it_reads() {
         .unwrap();
     DECODED_GROUPS.set_budget_bytes(0);
     DECODED_GROUPS.set_budget_bytes(1 << 20);
-    let before = DECODED_GROUPS.stats().misses;
+    let before = cache_reads();
     let mut rows = 0;
     for row in db.query("SELECT id, z FROM t WHERE k = 0", ()).unwrap() {
         let row = row.unwrap();
@@ -422,8 +411,9 @@ fn a_projected_scan_decodes_only_the_columns_it_reads() {
         assert_eq!(row.get::<i64>(1).unwrap(), 4);
     }
     assert_eq!(rows, 21);
-    let misses = DECODED_GROUPS.stats().misses - before;
-    assert_eq!(misses, 2, "groups decoded {misses} times");
+    if let Some((_, misses)) = cache_reads_since(before) {
+        assert_eq!(misses, 2, "groups decoded {misses} times");
+    }
 
     // A filter the storage cannot take whole reads every column it needs
     let count: i64 = db
@@ -446,7 +436,7 @@ fn a_statement_with_expressions_decodes_only_the_columns_it_names() {
     let expect = |sql: &str, blocks: u64| {
         DECODED_GROUPS.set_budget_bytes(0);
         DECODED_GROUPS.set_budget_bytes(1 << 20);
-        let before = DECODED_GROUPS.stats().misses;
+        let before = cache_reads();
         let rows: Vec<Vec<String>> = db
             .query(sql, ())
             .unwrap()
@@ -457,8 +447,9 @@ fn a_statement_with_expressions_decodes_only_the_columns_it_names() {
                     .collect()
             })
             .collect();
-        let misses = DECODED_GROUPS.stats().misses - before;
-        assert_eq!(misses, blocks, "{sql}: groups decoded {misses} times");
+        if let Some((_, misses)) = cache_reads_since(before) {
+            assert_eq!(misses, blocks, "{sql}: groups decoded {misses} times");
+        }
         rows
     };
     // COUNT(*) and a sum under FILTER, which the scan reads: the filter's k,

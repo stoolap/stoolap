@@ -92,6 +92,7 @@ fn a_volume_of_small_row_groups_answers_every_read() {
     let dir = tempfile::tempdir().unwrap();
     let dsn = sealed(dir.path(), 4096);
     let db = Database::open(&dsn).unwrap();
+    let _budget = crate::lock_group_cache_budget();
     for cache_mb in [0, 64] {
         db.execute(&format!("PRAGMA GROUP_CACHE_MB = {cache_mb}"), ())
             .unwrap();

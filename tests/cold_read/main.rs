@@ -61,3 +61,49 @@ mod upsert_cold_dupe_test;
 mod zone_map_any_segment_test;
 mod zone_map_visibility_test;
 mod zonemap_test;
+
+use std::sync::{Mutex, MutexGuard};
+use stoolap::storage::volume::group_cache::DECODED_GROUPS;
+
+struct GroupCacheBudget {
+    saved: usize,
+    _lock: MutexGuard<'static, ()>,
+}
+
+fn lock_group_cache_budget() -> GroupCacheBudget {
+    static BUDGET: Mutex<()> = Mutex::new(());
+    let lock = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+    GroupCacheBudget {
+        saved: DECODED_GROUPS.budget_bytes(),
+        _lock: lock,
+    }
+}
+
+fn without_group_cache() -> GroupCacheBudget {
+    let budget = lock_group_cache_budget();
+    DECODED_GROUPS.set_budget_bytes(0);
+    budget
+}
+
+impl Drop for GroupCacheBudget {
+    fn drop(&mut self) {
+        DECODED_GROUPS.set_budget_bytes(self.saved);
+    }
+}
+
+fn cache_reads() -> Option<(u64, u64)> {
+    #[cfg(feature = "test-failpoints")]
+    {
+        Some(stoolap::test_failpoints::group_cache_reads())
+    }
+    #[cfg(not(feature = "test-failpoints"))]
+    {
+        None
+    }
+}
+
+fn cache_reads_since(before: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let (before_hits, before_misses) = before?;
+    let (hits, misses) = cache_reads()?;
+    Some((hits - before_hits, misses - before_misses))
+}
