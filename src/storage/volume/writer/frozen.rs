@@ -18,7 +18,7 @@ use crate::common::SmartString;
 use crate::core::{Row, Value};
 
 use super::super::column::ColumnData;
-use super::super::group_cache::GroupAsk;
+use super::super::group_cache::{GroupAsk, DECODED_GROUPS};
 use super::super::row_ids::RowIds;
 use super::unique::{unique_cell_hashes, unique_matches};
 use super::{
@@ -78,9 +78,9 @@ impl RowReader {
     }
 
     /// Pins what the decoded group cache holds of row `idx`'s group, of the
-    /// schema columns `reads` names, under one lock; `cell` takes that lock
-    /// for each column it does not find pinned
+    /// schema columns `reads` names, 32 at a time under one lock each.
     fn pin_held(&mut self, idx: usize, mapping: &ColumnMapping, reads: impl Fn(usize) -> bool) {
+        const RUN: usize = 32;
         let FrozenVolume { columns, meta, .. } = &*self.volume;
         let shift = meta.group_shift();
         let group = idx >> shift;
@@ -93,7 +93,14 @@ impl RowReader {
         };
         let start = group << shift;
         let pinned = &mut self.pinned;
-        let mut asks = smallvec::SmallVec::<[GroupAsk; 32]>::new();
+        let cache_on = DECODED_GROUPS.budget_bytes() != 0;
+        let mut asks = smallvec::SmallVec::<[GroupAsk; RUN]>::new();
+        let flush = |asks: &mut smallvec::SmallVec<[GroupAsk; RUN]>, pinned: &mut [_]| {
+            store.take_held(group, asks);
+            for ask in asks.drain(..) {
+                pinned[ask.place] = ask.held.map(|column| (column, start));
+            }
+        };
         let mut want = |col: usize| {
             if columns.resident(col).is_none()
                 && meta.row_id_column != Some(col)
@@ -101,11 +108,16 @@ impl RowReader {
             {
                 // The last group's column is let go before the lock
                 pinned[col] = None;
-                asks.push(GroupAsk {
-                    column: col,
-                    place: col,
-                    held: None,
-                });
+                if cache_on {
+                    asks.push(GroupAsk {
+                        column: col,
+                        place: col,
+                        held: None,
+                    });
+                    if asks.len() == RUN {
+                        flush(&mut asks, pinned);
+                    }
+                }
             }
         };
         if mapping.is_identity {
@@ -120,10 +132,7 @@ impl RowReader {
             }
         }
         if !asks.is_empty() {
-            store.take_held(group, &mut asks);
-        }
-        for ask in asks {
-            pinned[ask.place] = ask.held.map(|column| (column, start));
+            flush(&mut asks, pinned);
         }
     }
 

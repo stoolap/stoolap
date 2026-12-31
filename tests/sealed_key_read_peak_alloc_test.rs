@@ -20,9 +20,12 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use stoolap::core::{DataType, Row, SchemaBuilder, Value};
 use stoolap::storage::volume::group_cache::{DECODED_GROUPS, DEFAULT_BUDGET_BYTES};
+use stoolap::storage::volume::io::serialize_v4_public;
+use stoolap::storage::volume::writer::{ColumnMapping, RowReader, VolumeBuilder};
 use stoolap::Database;
 
 struct Counting;
@@ -195,4 +198,49 @@ fn a_key_read_of_a_wide_sealed_row_holds_one_decoded_group_at_a_time() {
         decoded_peak < (BUDGET + GROUP_BYTES) as i64,
         "{decoded_peak} decoded bytes for a cache budget of {BUDGET}"
     );
+}
+
+#[test]
+fn a_seventy_column_reader_changes_cached_groups_without_allocating() {
+    let _serial = serial();
+    DECODED_GROUPS.set_budget_bytes(DEFAULT_BUDGET_BYTES);
+    let schema = (1..70)
+        .fold(
+            SchemaBuilder::new("t").add_primary_key("id", DataType::Integer),
+            |schema, column| schema.add(format!("c{column}"), DataType::Integer),
+        )
+        .build();
+    let mut builder = VolumeBuilder::new(&schema);
+    let mut row = Row::from_values(vec![Value::Integer(0); 70]);
+    for i in 0..=ROWS {
+        for (c, value) in row.iter_mut().enumerate() {
+            *value = Value::Integer(i + c as i64);
+        }
+        builder.add_row(i, &row);
+    }
+    let mut volume = builder.finish().unwrap();
+    let (_, store) = serialize_v4_public(&volume).unwrap();
+    volume.columns.attach_compressed_store(store);
+    let mut reader = RowReader::new(Arc::new(volume.to_warm().unwrap()));
+    let mapping = ColumnMapping {
+        sources: Vec::new(),
+        names: Vec::new(),
+        is_identity: true,
+    };
+    reader.fill(0, &mapping, &[], &mut row).unwrap();
+    reader.fill(ROWS as usize, &mapping, &[], &mut row).unwrap();
+    let allocations = (0..16)
+        .map(|turn| {
+            let idx = (turn % 2) * ROWS as usize;
+            let before = CALLS.load(Ordering::Relaxed);
+            reader.fill(idx, &mapping, &[], &mut row).unwrap();
+            let calls = CALLS.load(Ordering::Relaxed) - before;
+            for (c, value) in row.iter().enumerate() {
+                assert_eq!(*value, Value::Integer((idx + c) as i64));
+            }
+            calls
+        })
+        .min()
+        .unwrap();
+    assert_eq!(allocations, 0, "allocations when changing cached groups");
 }
