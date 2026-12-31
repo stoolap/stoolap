@@ -361,6 +361,8 @@ pub struct VolumeScanner {
     /// How many more rows a linear scan asks for before it reads the marks
     /// of all hidden rows
     asks_left: usize,
+    /// The original budget, to report completed asks once per group.
+    asks_budget: usize,
     /// The rows a linear scan shows among the next 64 at most, loaded as it
     /// reaches them when some may be hidden
     shown: ShownWindow,
@@ -707,6 +709,7 @@ impl VolumeScanner {
             asks_row_ids: false,
             asks_others: false,
             asks_left: usize::MAX,
+            asks_budget: usize::MAX,
             shown: Default::default(),
             view: None,
             cut: CommitCut::every(),
@@ -780,6 +783,7 @@ impl VolumeScanner {
             asks_row_ids: false,
             asks_others: false,
             asks_left: usize::MAX,
+            asks_budget: usize::MAX,
             shown: Default::default(),
             view: None,
             cut: CommitCut::every(),
@@ -881,6 +885,7 @@ impl VolumeScanner {
             asks_row_ids: false,
             asks_others: false,
             asks_left: usize::MAX,
+            asks_budget: usize::MAX,
             shown: Default::default(),
             view: None,
             cut: CommitCut::every(),
@@ -1559,6 +1564,16 @@ impl VolumeScanner {
         Ok(())
     }
 
+    fn finish_scan_asks(&mut self) {
+        let asked = self.asks_budget - self.asks_left;
+        if asked != 0
+            && let Some(hidden) = &self.hidden
+        {
+            hidden.record_scan_asks(asked);
+            self.asks_budget = self.asks_left;
+        }
+    }
+
     /// Check dictionary pre-filters for a row index. Returns true if the row
     /// does NOT match (should be skipped). Only called when dict_filters is
     /// non-empty.
@@ -1895,7 +1910,12 @@ impl VolumeScanner {
                 if self.asks_row_ids
                     && let Some(hidden) = &self.hidden
                 {
-                    self.asks_left = hidden.asks_before_marks(&self.volume.meta.row_ids, rows);
+                    self.asks_left = hidden.asks_before_marks(
+                        &self.volume.meta.row_ids,
+                        rows,
+                        self.asks_budget - self.asks_left,
+                    );
+                    self.asks_budget = self.asks_left;
                 }
 
                 // Load per-group cache (V4 only)
@@ -1960,11 +1980,18 @@ impl VolumeScanner {
     }
 }
 
+impl Drop for VolumeScanner {
+    fn drop(&mut self) {
+        self.finish_scan_asks();
+    }
+}
+
 impl Scanner for VolumeScanner {
     fn next(&mut self) -> bool {
         match self.next_row() {
             Ok(true) => true,
             Ok(false) => {
+                self.finish_scan_asks();
                 // A truncate or drop under the view leaves the scan without its end
                 if self.view.as_ref().is_some_and(StatementView::overtaken) {
                     self.error = Some(Error::ViewOvertaken);
@@ -1988,6 +2015,7 @@ impl Scanner for VolumeScanner {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.finish_scan_asks();
         self.has_current = false;
         // The side walk's reader and reservation go with the scanner's use
         self.side = None;

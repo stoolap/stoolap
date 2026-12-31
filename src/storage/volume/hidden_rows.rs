@@ -186,9 +186,14 @@ impl HiddenRows {
     /// for as many rows more
     // Asked once for a row group: inlined, it costs the scan's loop registers
     #[inline(never)]
-    pub(super) fn asks_before_marks(&self, ids: &RowIds, rows: usize) -> usize {
+    pub(super) fn asks_before_marks(
+        &self,
+        ids: &RowIds,
+        rows: usize,
+        asked_before: usize,
+    ) -> usize {
         let later = self.begin(rows);
-        let asked = self.asked.fetch_add(rows, Relaxed);
+        let asked = self.record_scan_asks(asked_before);
         let cost = match self.marking_cost(ids) {
             None => return usize::MAX,
             Some(0) => return 0,
@@ -198,6 +203,14 @@ impl HiddenRows {
         match before < rows && rows - before + later >= cost {
             true => before,
             false => usize::MAX,
+        }
+    }
+
+    pub(super) fn record_scan_asks(&self, rows: usize) -> usize {
+        if rows == 0 {
+            self.asked.load(Relaxed)
+        } else {
+            self.asked.fetch_add(rows, Relaxed) + rows
         }
     }
 
@@ -603,11 +616,11 @@ mod tests {
         let far = RowIds::range(1 << 40, 10_000);
         let apart = hidden(&gone, &[], &[&near, &far]);
         assert_eq!(apart.way_for(&near, 10_000), Way::Locate);
-        assert_eq!(apart.asks_before_marks(&far, 10_000), usize::MAX);
+        assert_eq!(apart.asks_before_marks(&far, 10_000, 0), usize::MAX);
         let alone = hidden(&gone, &[], &[&near]);
-        assert_eq!(alone.asks_before_marks(&near, 5_000), 2_274);
+        assert_eq!(alone.asks_before_marks(&near, 5_000, 0), 2_274);
         assert_eq!(
-            alone.asks_before_marks(&far, 5_000),
+            alone.asks_before_marks(&far, 5_000, 0),
             usize::MAX,
             "not added"
         );

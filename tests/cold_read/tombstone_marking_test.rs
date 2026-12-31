@@ -172,6 +172,29 @@ fn an_ordered_limit_stops_before_marking_a_deleted_run() {
 }
 
 #[test]
+fn an_ordered_limit_does_not_mark_when_two_volumes_share_the_minimum() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed(dir.path(), 1, 1);
+    db.execute(
+        "INSERT INTO t SELECT value + 10000, value, value % 10 FROM generate_series(0, 9999)",
+        (),
+    )
+    .unwrap();
+    db.engine().seal_for_test().unwrap();
+    assert_eq!(db.engine().volume_stats().len(), 2);
+    assert_eq!(
+        db.execute("DELETE FROM t WHERE v BETWEEN 1 AND 1000", ())
+            .unwrap(),
+        2_000
+    );
+    let before = top_k_cold_rows();
+    let (got, markings) = read(&db, "SELECT id, v FROM t ORDER BY v ASC LIMIT 1");
+    assert_eq!(got, (1, 0, 0));
+    assert_eq!(top_k_cold_rows() - before, 2);
+    assert_eq!(markings, 0);
+}
+
+#[test]
 fn a_descending_limit_stops_at_a_deleted_row_past_its_key() {
     let dir = tempfile::tempdir().unwrap();
     let db = sealed(dir.path(), 1, 1);
