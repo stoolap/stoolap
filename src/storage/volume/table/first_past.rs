@@ -46,6 +46,10 @@ struct VolumeAsks<'a> {
     columns: (usize, usize),
     /// The positions the time leaves
     positions: std::ops::Range<usize>,
+    /// Whether a later volume may hold an older row of the key: only that
+    /// one can be left out by the row id of a version past the time. Looks
+    /// at each volume up to that one, so a walk asks it once
+    later: &'a dyn Fn() -> Result<bool>,
 }
 
 impl SegmentedTable {
@@ -85,7 +89,13 @@ impl SegmentedTable {
                 .collect();
             volumes.sort_unstable_by_key(|(smallest, seg_id, _)| (*smallest, *seg_id));
             let mut older = found.as_ref().map(|(id, _)| *id);
-            for (smallest, seg_id, cs) in volumes {
+            let may_hold = |cs: &super::manifest::ColdSegment| {
+                let zone = |column| Some(&cs.volume.meta.zone_maps[cs.physical_column(column)?]);
+                zone(asks.began).is_none_or(|began| began.may_contain_lte(&past, false))
+                    && zone(asks.past.0).is_none_or(|ended| ended.may_contain_gte(&past, false))
+                    && zone(asks.key.0).is_none_or(|keys| keys.may_contain_eq(&key, false))
+            };
+            for (at, &(smallest, seg_id, cs)) in volumes.iter().enumerate() {
                 if older.is_some_and(|id| id < smallest) {
                     break;
                 }
@@ -161,12 +171,28 @@ impl SegmentedTable {
                         "a sealed volume without the key or the time of its rows",
                     ));
                 };
+                let ceiling = older;
+                let later = || {
+                    for &(smallest, _, cs) in &volumes[at + 1..] {
+                        if ceiling.is_some_and(|id| id < smallest) {
+                            break;
+                        }
+                        deadline.charge(DeadlineSite::StorageRead, 1)?;
+                        #[cfg(any(test, feature = "test-failpoints"))]
+                        crate::storage::failpoints::volume::later_volume_asked();
+                        if may_hold(cs) {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                };
                 let asked = VolumeAsks {
                     cs,
                     volume,
                     side,
                     columns: (key_at, past_at),
                     positions: start..end,
+                    later: &later,
                 };
                 let shows = |id| self.shows_sealed(id, &view, &cut, deadline);
                 if let Some((id, at)) =
@@ -210,6 +236,7 @@ impl SegmentedTable {
             side,
             columns: (key_at, past_at),
             ref positions,
+            later,
         } = *asked;
         let (start, end) = (positions.start, positions.end);
         let ids = volume.row_ids()?;
@@ -278,7 +305,7 @@ impl SegmentedTable {
                     }
                     if first.is_some() {
                         READS.count(&READS.rows, 1);
-                    } else if to < range.1 {
+                    } else if to < range.1 && later()? {
                         // The first position beyond `end` is a future version, not an answer.
                         reader.walk((to, to + 1));
                         if let Some(&at) = reader
@@ -296,6 +323,7 @@ impl SegmentedTable {
                 Err(error) => return Err(side_error(error)),
             }
         }
+        let mut reads_on = false;
         volume.for_each_group_from(key_at, start, |base, column| {
             let column::ColumnData::Int64 { values, nulls } = column else {
                 return Err(crate::core::Error::internal("a key column of another type"));
@@ -314,9 +342,11 @@ impl SegmentedTable {
             if base + until < end {
                 return Ok(true);
             }
-            if first.is_some() {
+            let ends = first.is_some() || end >= volume.meta.row_count;
+            if ends || !(reads_on || later()?) {
                 return Ok(false);
             }
+            reads_on = true;
             // In the suffix only the key is read; a match can bound later volumes.
             for beat in (until..values.len()).step_by(CHARGE_BEAT) {
                 let last = (beat + CHARGE_BEAT).min(values.len());

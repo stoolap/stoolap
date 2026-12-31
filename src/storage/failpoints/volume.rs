@@ -1646,6 +1646,20 @@ pub(crate) fn key_version_asked() {
     KEY_VERSIONS_ASKED.with(|asked| asked.set(asked.get() + 1));
 }
 
+thread_local! {
+    static LATER_VOLUMES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Volumes this thread's reads of a key's first row past a time have asked,
+/// from an earlier volume, whether they may hold the key since the last call
+pub fn take_later_volumes_asked() -> usize {
+    LATER_VOLUMES_ASKED.with(|asked| asked.take())
+}
+
+pub(crate) fn later_volume_asked() {
+    LATER_VOLUMES_ASKED.with(|asked| asked.set(asked.get() + 1));
+}
+
 /// Process-wide: rows a volume scanner built for its filter
 static ROWS_MATERIALIZED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 

@@ -207,7 +207,7 @@ fn a_history_walk_does_not_ask_for_a_version_after_the_time_range() {
             after["refused"] - before["refused"],
         )
     };
-    let side = check_index_reads(&db, &[("probes", 1), ("windows", 1)], || asked(&db));
+    let side = check_index_reads(&db, &[("probes", 1)], || asked(&db));
     let refused = {
         let _restore = RestoreSideCache(INDEX_PAGES.stats().budget_bytes);
         run(&db, "PRAGMA INDEX_CACHE_MB = 0");
