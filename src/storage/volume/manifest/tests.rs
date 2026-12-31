@@ -948,9 +948,13 @@ fn a_look_for_ids_is_charged_by_the_beat_in_every_volume_it_reads() {
     let ascending: Vec<i64> = (0..many).map(|n| n << 32).collect();
     let mut last_apart = ascending.clone();
     last_apart.swap(many as usize - 2, many as usize - 1);
+    // Each beat's ids ascend, and only the first two beats' meet out of order
+    let mut beats_apart = ascending.clone();
+    beats_apart.swap(CHARGE_BEAT - 1, CHARGE_BEAT);
     let descending: Vec<i64> = ascending.iter().rev().copied().collect();
     let below: Vec<i64> = (-many..0).collect();
     let (one, late) = (&ascending[1..2], &ascending[many as usize - 2..][..1]);
+    let past = &ascending[CHARGE_BEAT - 1..][..1];
     // Taking the ids, listing the volumes, comparing the volume's ids, then
     // searching for the ids or gathering them and walking the volume
     for (held, order_known, asked, missing, beats) in [
@@ -958,6 +962,7 @@ fn a_look_for_ids_is_charged_by_the_beat_in_every_volume_it_reads() {
         (&ascending, true, &below[..], Some(-many), 3 + 1),
         (&ascending, false, one, None, 1 + 1 + 3 + 1),
         (&last_apart, false, late, None, 1 + 1 + 3 + 1 + 3),
+        (&beats_apart, false, past, None, 1 + 1 + 2 + 1 + 2),
         (&descending, false, one, None, 1 + 1 + 1 + 1 + 3),
     ] {
         let mgr = SegmentManager::new("t", None);
