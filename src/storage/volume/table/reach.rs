@@ -1076,11 +1076,15 @@ impl SegmentedTable {
         (start > 0 || end < vol.meta.row_count) && end - start <= super::secondary::SIDE_WINDOW
     }
 
+    /// Whether no row of `vol` can pass `comparisons`, and the rows that may.
+    /// A caller that `drops_proved` comparisons reads no cell of one, so its
+    /// sorted column is not searched; the others test it on each row anyway
     pub(super) fn prune_volume(
         vol: &FrozenVolume,
         mapping: &super::writer::ColumnMapping,
         comparisons: &[(&str, crate::core::Operator, &Value)],
         bloom_hashes: &[Option<u64>],
+        drops_proved: bool,
     ) -> Result<(bool, usize, usize)> {
         let mut start = 0usize;
         let mut end = vol.meta.row_count;
@@ -1115,7 +1119,12 @@ impl SegmentedTable {
                 // V4 path: uses row-group zone maps to decompress only the target group.
                 // Skip for cold volumes (no columns/compressed store available).
                 // Zone maps already pruned; exact range narrowing runs after load.
-                if vol.is_sorted(col_idx) && !vol.is_cold() {
+                if vol.is_sorted(col_idx)
+                    && !vol.is_cold()
+                    && !(drops_proved
+                        && op != crate::core::Operator::Eq
+                        && vol.meta.all_pass(col_idx, op, value))
+                {
                     let target = match value {
                         Value::Integer(i) => Some(*i),
                         Value::Timestamp(ts) => crate::core::value::timestamp_code(ts),
@@ -1288,7 +1297,7 @@ impl SegmentedTable {
         let vol = &cs.volume;
         let comparisons = asks.comparisons;
         let (should_skip, start, end) =
-            Self::prune_volume(vol, &cs.mapping, comparisons, &asks.bloom_hashes)?;
+            Self::prune_volume(vol, &cs.mapping, comparisons, &asks.bloom_hashes, false)?;
         if should_skip {
             return Ok((None, None));
         }
@@ -1348,7 +1357,13 @@ impl SegmentedTable {
         if reach.positions.is_some() || walking {
             return Ok(Some((0, vol.meta.row_count)));
         }
-        let (_, s, e) = Self::prune_volume(vol, &cs.mapping, asks.comparisons, &asks.bloom_hashes)?;
+        let (_, s, e) = Self::prune_volume(
+            vol,
+            &cs.mapping,
+            asks.comparisons,
+            &asks.bloom_hashes,
+            false,
+        )?;
         let (s, e) = Self::narrow_to_equalities(vol, &cs.mapping, asks.comparisons, s, e)?;
         // Narrowings that share no row leave nothing to read
         Ok((s < e).then_some((s, e)))

@@ -100,7 +100,8 @@ impl SegmentedTable {
                     break;
                 }
                 deadline.check()?;
-                let prune = |volume| Self::prune_volume(volume, &cs.mapping, &comparisons, &blooms);
+                let prune =
+                    |volume| Self::prune_volume(volume, &cs.mapping, &comparisons, &blooms, false);
                 let (skip, mut start, mut end) = prune(&cs.volume)?;
                 if skip {
                     continue;

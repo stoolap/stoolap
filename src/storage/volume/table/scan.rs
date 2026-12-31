@@ -888,6 +888,7 @@ impl SegmentedTable {
                     &volume.1.mapping,
                     &comparisons,
                     &bloom_hashes,
+                    false,
                 )?
                 .0
             {

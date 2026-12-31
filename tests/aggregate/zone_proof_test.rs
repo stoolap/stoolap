@@ -19,7 +19,8 @@
 #![cfg(feature = "test-failpoints")]
 
 use stoolap::test_failpoints::{
-    aggregate_paths_taken, proof_paths, reset_aggregate_paths, take_proof_paths,
+    aggregate_paths_taken, proof_paths, reset_aggregate_paths, take_group_column_decodes,
+    take_proof_paths,
 };
 use stoolap::{Database, Value};
 
@@ -281,6 +282,43 @@ fn a_float_sum_of_two_volumes_merges_by_the_sizes_of_their_rows() {
         let (paths, proofs) = (aggregate_paths_taken(), take_proof_paths());
         if given[1] != expected || paths != ["storage_filtered"] || proofs != [CONDITION] {
             wrong.push(format!("{name}: {given:?}, {paths:?}, proofs {proofs:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Four row groups of a sorted column that holds one value, none decoded yet
+#[test]
+fn a_proved_condition_decodes_no_block_of_its_sorted_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "file://{}?checkpoint_on_close=off&checkpoint_interval=0&compact_threshold=100",
+        dir.path().display()
+    );
+    let db = Database::open(&dsn).unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v INTEGER)",
+            "INSERT INTO t SELECT value, 7, value % 10 FROM generate_series(1, 200000)",
+            "PRAGMA CHECKPOINT",
+        ],
+    );
+    db.close().unwrap();
+    let mut wrong = Vec::new();
+    for condition in ["k <= 7", "k >= 7", "k < 8", "k >= 0"] {
+        let db = Database::open(&dsn).unwrap();
+        take_proof_paths();
+        take_group_column_decodes();
+        let sql = format!("SELECT COUNT(*), SUM(v) FROM t WHERE {condition}");
+        let given = answer(&db, &sql).unwrap();
+        let (decodes, proofs) = (take_group_column_decodes(), take_proof_paths());
+        db.close().unwrap();
+        if given[1] != "Some(Integer(200000)), Some(Integer(900000))"
+            || proofs != [CONDITION, STATISTICS]
+            || !decodes.is_empty()
+        {
+            wrong.push(format!("{sql}: {given:?}, {proofs:?}, decoded {decodes:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

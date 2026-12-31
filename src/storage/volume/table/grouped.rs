@@ -411,6 +411,7 @@ impl SegmentedTable {
                         &volume.1.mapping,
                         &comparisons_for_prune,
                         &bloom_hashes,
+                        true,
                     )?
                     .0
                 {

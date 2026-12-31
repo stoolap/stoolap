@@ -540,7 +540,8 @@ impl SegmentedTable {
             // Before the volume's bloom filter, which may be read from its
             // file: the clock is read each time, as a read takes long
             scratch.deadline.check()?;
-            let (skip, _, _) = Self::prune_volume(&cs.volume, &cs.mapping, &comparisons, &bloom)?;
+            let (skip, _, _) =
+                Self::prune_volume(&cs.volume, &cs.mapping, &comparisons, &bloom, false)?;
             if !skip
                 && (cs.side_for(def, keys.capability()).is_none()
                     || Self::range_misses_nan(cs, def, &keys))
