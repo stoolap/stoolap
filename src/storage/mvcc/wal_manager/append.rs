@@ -74,6 +74,9 @@ impl WALManager {
             self.clean_failure(&wal_file, &name, Cut::Keep);
             return Err(self.failure_error(poisoned_error()));
         }
+        if wal_file.is_none() {
+            return Err(Error::WalNotRunning);
+        }
         let mut buffer = self.buffer.lock();
         if let Err(e) = self.drain_locked(&mut wal_file, &mut buffer) {
             self.clean_failure(&wal_file, &name, self.failed_write_cut());
@@ -230,11 +233,11 @@ impl WALManager {
         if sync {
             crate::storage::failpoints::persistence::wal_sync_starting();
         }
-        self.flush_round(lsn, need, sync, operation)
+        self.flush_round::<false>(lsn, need, sync, operation)
     }
 
     #[inline]
-    pub(super) fn flush_round(
+    pub(super) fn flush_round<const CLOSE: bool>(
         &self,
         lsn: u64,
         need: Need,
@@ -242,71 +245,87 @@ impl WALManager {
         operation: Option<WALOperationType>,
     ) -> Result<()> {
         let mut wal_file = self.wal_file.lock();
-        // Read only on a failure: a commit's flush allocates nothing for it
-        let name = || self.current_wal_file.lock().clone();
-        if self.poisoned.load(Ordering::Acquire) {
-            self.clean_failure(&wal_file, &name(), Cut::Keep);
-            return self.outcome(lsn, need, poisoned_error());
+        if CLOSE && wal_file.is_none() {
+            return Ok(());
         }
-        let drained = {
-            let mut buffer = self.buffer.lock();
-            self.drain_locked(&mut wal_file, &mut buffer)
-        };
-        if let Err(e) = drained {
-            self.clean_failure(&wal_file, &name(), self.failed_write_cut());
-            return self.outcome(lsn, need, e);
-        }
-        if sync {
-            let full_commit = need == Need::Synced && operation == Some(WALOperationType::Commit);
-            if full_commit && lsn <= self.synced_lsn.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if let Err(e) = self.sync_with_file(&wal_file) {
-                // Written bytes stay in Normal mode: a sync is a commit's
-                // requirement only in Full mode, which goes to its floor
-                self.clean_failure(&wal_file, &name(), Cut::Keep);
-                return self.outcome(lsn, need, e);
-            }
-            if full_commit {
-                #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-failpoints")))]
-                crate::storage::failpoints::persistence::full_wal_synced();
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.full_commits.has_waiters() {
-                    let drained = {
-                        let mut buffer = self.buffer.lock();
-                        self.drain_locked(&mut wal_file, &mut buffer)
-                    };
-                    if let Err(e) = drained {
-                        self.clean_failure(&wal_file, &name(), self.failed_write_cut());
-                        return self.outcome(lsn, need, e);
-                    }
+        debug_assert!(!CLOSE || (sync && need == Need::OwnSync && operation.is_none()));
+        let result = 'flush: {
+            // Read only on a failure: a commit's flush allocates nothing for it
+            let name = || self.current_wal_file.lock().clone();
+            if self.poisoned.load(Ordering::Acquire) {
+                if wal_file.is_some() {
+                    self.clean_failure(&wal_file, &name(), Cut::Keep);
                 }
-                // Give the waiters a turn before draining another batch.
-                parking_lot::MutexGuard::unlock_fair(wal_file);
+                break 'flush self.outcome(lsn, need, poisoned_error());
             }
+            let drained = {
+                let mut buffer = self.buffer.lock();
+                self.drain_locked(&mut wal_file, &mut buffer)
+            };
+            if let Err(e) = drained {
+                if wal_file.is_some() {
+                    self.clean_failure(&wal_file, &name(), self.failed_write_cut());
+                }
+                break 'flush self.outcome(lsn, need, e);
+            }
+            if sync {
+                let full_commit =
+                    !CLOSE && need == Need::Synced && operation == Some(WALOperationType::Commit);
+                if full_commit && lsn <= self.synced_lsn.load(Ordering::Acquire) {
+                    break 'flush Ok(());
+                }
+                if let Err(e) = self.sync_with_file(&wal_file) {
+                    // Written bytes stay in Normal mode: a sync is a commit's
+                    // requirement only in Full mode, which goes to its floor
+                    if wal_file.is_some() {
+                        self.clean_failure(&wal_file, &name(), Cut::Keep);
+                    }
+                    break 'flush self.outcome(lsn, need, e);
+                }
+                if full_commit {
+                    #[cfg(all(
+                        not(target_arch = "wasm32"),
+                        any(test, feature = "test-failpoints")
+                    ))]
+                    crate::storage::failpoints::persistence::full_wal_synced();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.full_commits.has_waiters() {
+                        let drained = {
+                            let mut buffer = self.buffer.lock();
+                            self.drain_locked(&mut wal_file, &mut buffer)
+                        };
+                        if let Err(e) = drained {
+                            self.clean_failure(&wal_file, &name(), self.failed_write_cut());
+                            break 'flush self.outcome(lsn, need, e);
+                        }
+                    }
+                    // Give the waiters a turn before draining another batch.
+                    parking_lot::MutexGuard::unlock_fair(wal_file);
+                    return Ok(());
+                }
+            }
+            Ok(())
+        };
+        if CLOSE {
+            self.running.store(false, Ordering::SeqCst);
+            *wal_file = None;
         }
-        Ok(())
+        result
     }
 
     /// Writes `buffer` to the current file
-    fn write_buffer(wal_file: &mut Option<File>, buffer: &[u8]) -> Result<()> {
+    fn write_buffer(file: &mut File, buffer: &[u8]) -> Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
         if crate::storage::failpoints::persistence::wal_write_fails() {
             return Err(Error::internal("failpoint: WAL write"));
         }
         #[cfg(any(test, feature = "test-failpoints"))]
         if crate::storage::failpoints::persistence::wal_write_is_partial() {
-            if let Some(file) = wal_file.as_mut() {
-                let _ = file.write_all(&buffer[..buffer.len().saturating_sub(5)]);
-            }
+            let _ = file.write_all(&buffer[..buffer.len().saturating_sub(5)]);
             return Err(Error::internal("failpoint: partial WAL write"));
         }
-        match wal_file.as_mut() {
-            Some(file) => file
-                .write_all(buffer)
-                .map_err(|e| Error::internal(format!("failed to write to WAL: {}", e))),
-            None => Err(Error::WalFileClosed),
-        }
+        file.write_all(buffer)
+            .map_err(|e| Error::internal(format!("failed to write to WAL: {}", e)))
     }
 
     /// Writes what the buffer holds under the held `wal_file` lock. A failed
@@ -317,11 +336,14 @@ impl WALManager {
         wal_file: &mut Option<File>,
         buffer: &mut Vec<u8>,
     ) -> Result<()> {
+        let Some(file) = wal_file.as_mut() else {
+            return Err(Error::WalFileClosed);
+        };
         if buffer.is_empty() {
             return Ok(());
         }
         let last = self.buffered_lsn.load(Ordering::Acquire);
-        if let Err(e) = Self::write_buffer(wal_file, buffer) {
+        if let Err(e) = Self::write_buffer(file, buffer) {
             buffer.clear();
             return Err(e);
         }

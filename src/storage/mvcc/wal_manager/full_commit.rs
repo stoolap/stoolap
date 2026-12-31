@@ -45,7 +45,6 @@ impl Rounds {
         {
             drop(state);
             crate::storage::failpoints::persistence::full_wal_waiting();
-            crate::storage::failpoints::persistence::wal_sync_starting();
             state = self.lock();
         }
         while generation == state.generation {
@@ -78,14 +77,11 @@ impl Drop for Leader<'_> {
 
 impl WALManager {
     pub(super) fn finish_full_commit(&self, lsn: u64) -> Result<()> {
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::storage::failpoints::persistence::wal_sync_starting();
         let mut state = self.full_commits.lock();
         loop {
             if lsn <= self.synced_lsn.load(Ordering::Acquire) {
-                #[cfg(any(test, feature = "test-failpoints"))]
-                {
-                    drop(state);
-                    crate::storage::failpoints::persistence::wal_sync_starting();
-                }
                 return Ok(());
             }
             if !state.active {
@@ -97,10 +93,7 @@ impl WALManager {
         drop(state);
         let _leader = Leader(&self.full_commits);
         #[cfg(any(test, feature = "test-failpoints"))]
-        {
-            crate::storage::failpoints::persistence::full_wal_leader_flushing();
-            crate::storage::failpoints::persistence::wal_sync_starting();
-        }
-        self.flush_round(lsn, Need::Synced, true, Some(WALOperationType::Commit))
+        crate::storage::failpoints::persistence::full_wal_leader_flushing();
+        self.flush_round::<false>(lsn, Need::Synced, true, Some(WALOperationType::Commit))
     }
 }

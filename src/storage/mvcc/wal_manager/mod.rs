@@ -381,26 +381,19 @@ impl WALManager {
             return Ok(()); // Already closed
         }
 
-        // Everything appended is written and synced, unless the log failed:
-        // then it is only cleaned up, and the close reports the failure
-        // after the handle is released
-        let closed = self
-            .flush_and_maybe_sync(
-                self.current_lsn.load(Ordering::Acquire),
-                Need::OwnSync,
-                true,
-                None,
-            )
-            .and_then(|()| {
-                if self.poisoned.load(Ordering::Acquire) {
-                    Err(self.failure_error(poisoned_error()))
-                } else {
-                    Ok(())
-                }
-            });
+        #[cfg(any(test, feature = "test-failpoints"))]
+        crate::storage::failpoints::persistence::wal_sync_starting();
+        let closed = self.flush_round::<true>(
+            self.current_lsn.load(Ordering::Acquire),
+            Need::OwnSync,
+            true,
+            None,
+        );
 
-        self.running.store(false, Ordering::SeqCst);
-        *self.wal_file.lock() = None;
+        #[cfg(any(test, feature = "test-failpoints"))]
+        if closed.is_ok() {
+            crate::storage::failpoints::persistence::wal_close_synced();
+        }
         closed
     }
 

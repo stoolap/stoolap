@@ -237,7 +237,7 @@ fn share_full_sync(wal: &WALManager, log: &Path, before_c: Option<&Path>) -> (u6
     std::thread::scope(|scope| {
         let (a_buffered, marker_buffered) = mpsc::channel();
         let (flush_a, a_can_flush) = mpsc::channel();
-        let (a_flushing, a_at_lock) = mpsc::channel();
+        let (a_waiting, a_registered) = mpsc::channel();
         let (a_done, a_outcome) = mpsc::channel();
         let (b_syncing, b_drained) = mpsc::channel();
         let (sync_b, b_can_sync) = mpsc::channel();
@@ -248,7 +248,7 @@ fn share_full_sync(wal: &WALManager, log: &Path, before_c: Option<&Path>) -> (u6
                 a_buffered.send(()).unwrap();
                 a_can_flush.recv_timeout(timeout).unwrap();
             });
-            fp::before_wal_sync(move || a_flushing.send(()).unwrap());
+            fp::on_full_wal_wait(move || a_waiting.send(()).unwrap());
             fp::before_retired_wait(|| panic!("A must not sync its already durable marker"));
             let a = wal.write_commit_marker(10).unwrap();
             let synced = fp::synced_files()[log];
@@ -285,7 +285,7 @@ fn share_full_sync(wal: &WALManager, log: &Path, before_c: Option<&Path>) -> (u6
             (before_c, flush_c, c_sync, c)
         });
         flush_a.send(()).unwrap();
-        a_at_lock.recv_timeout(timeout).unwrap();
+        a_registered.recv_timeout(timeout).unwrap();
         assert!(matches!(
             a_outcome.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -373,6 +373,188 @@ fn round_gate(register: impl FnOnce(Box<dyn FnOnce()>)) -> (mpsc::Receiver<()>, 
         proceed.recv_timeout(ROUND_TIMEOUT).unwrap();
     }));
     (arrived, release)
+}
+
+fn transaction_marker_end(log: &Path, txn: i64, flag: WalFlags) -> Option<(u64, u64)> {
+    let bytes = std::fs::read(log).unwrap();
+    assert!(whole_records(&bytes), "the live WAL holds whole frames");
+    records(&bytes).into_iter().find_map(|(start, len, flags)| {
+        let flags = WalFlags::from_byte(flags);
+        if !flags.contains(flag) {
+            return None;
+        }
+        let lsn = u64::from_le_bytes(bytes[start + 8..start + 16].try_into().unwrap());
+        let prev = u64::from_le_bytes(bytes[start + 16..start + 24].try_into().unwrap());
+        let end = start + len;
+        let entry = WALEntry::decode(lsn, prev, flags, &bytes[start + 32..end]).unwrap();
+        if entry.txn_id != txn {
+            return None;
+        }
+        assert_eq!(
+            entry.operation,
+            if flag.contains(WalFlags::ABORT_MARKER) {
+                WALOperationType::Rollback
+            } else {
+                WALOperationType::Commit
+            }
+        );
+        Some((lsn, end as u64))
+    })
+}
+
+#[test]
+fn close_does_not_acknowledge_normal_markers_buffered_after_the_final_drain() {
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wal = &wal(dir.path(), SyncMode::Normal);
+    assert!(commit(wal, 1));
+    insert(wal, 10);
+    insert(wal, 20);
+    let (a, b) = std::thread::scope(|scope| {
+        let (send, recv) = mpsc::channel();
+        let close = scope.spawn(move || {
+            send.send(round_gate(fp::before_retired_wait)).unwrap();
+            wal.close().unwrap();
+        });
+        let (drained, finish_close) = recv.recv_timeout(ROUND_TIMEOUT).unwrap();
+        drained.recv_timeout(ROUND_TIMEOUT).unwrap();
+        let spawn = |id| {
+            let (send, recv) = mpsc::channel();
+            let worker = scope.spawn(move || {
+                send.send(round_gate(fp::after_record_buffered)).unwrap();
+                wal.write_commit_marker(id)
+            });
+            let (buffered, release) = recv.recv_timeout(ROUND_TIMEOUT).unwrap();
+            buffered.recv_timeout(ROUND_TIMEOUT).unwrap();
+            (worker, release)
+        };
+        let (a, finish_a) = spawn(10);
+        let (b, finish_b) = spawn(20);
+        finish_close.send(()).unwrap();
+        close.join().unwrap();
+        finish_a.send(()).unwrap();
+        let a = a.join().unwrap();
+        finish_b.send(()).unwrap();
+        (a, b.join().unwrap())
+    });
+    let rows = replayed(dir.path());
+    assert_eq!(rows, [1]);
+    assert!(
+        matches!(a, Err(Error::WalFileClosed)) && matches!(b, Err(Error::WalFileClosed)),
+        "A={a:?}, B={b:?}, replay={rows:?}"
+    );
+}
+
+#[test]
+fn close_does_not_leave_a_rejected_full_commit_marker() {
+    if !in_full_round_child() {
+        return;
+    }
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    fp::note_synced_files_under(Some(dir.path()));
+    let wal = &wal(dir.path(), SyncMode::Full);
+    assert!(commit(wal, 1));
+    let log = fp::synced_files().into_keys().next().unwrap();
+    insert(wal, 10);
+    insert(wal, 20);
+
+    let (a, b) = std::thread::scope(|scope| {
+        let (close_gate, at_close) = mpsc::channel();
+        let close = scope.spawn(move || {
+            close_gate
+                .send(round_gate(fp::after_wal_close_sync))
+                .unwrap();
+            wal.close().unwrap();
+        });
+        let (closed_sync, finish_close) = at_close.recv_timeout(ROUND_TIMEOUT).unwrap();
+        closed_sync.recv_timeout(ROUND_TIMEOUT).unwrap();
+
+        let (a_event, at_a) = mpsc::channel();
+        let a = scope.spawn(move || {
+            let synced = a_event.clone();
+            fp::after_full_wal_sync(move || {
+                let (release, proceed) = mpsc::channel();
+                synced.send(Some(release)).unwrap();
+                proceed.recv_timeout(ROUND_TIMEOUT).unwrap();
+            });
+            let result = wal.write_commit_marker(10);
+            if result.is_err() {
+                a_event.send(None).unwrap();
+            }
+            result
+        });
+        if let Some(finish_a) = at_a.recv_timeout(ROUND_TIMEOUT).unwrap() {
+            let (b_gate, at_b) = mpsc::channel();
+            let b = scope.spawn(move || {
+                b_gate.send(round_gate(fp::on_full_wal_wait)).unwrap();
+                wal.write_commit_marker(20)
+            });
+            let (waiting, finish_b) = at_b.recv_timeout(ROUND_TIMEOUT).unwrap();
+            waiting.recv_timeout(ROUND_TIMEOUT).unwrap();
+            finish_a.send(()).unwrap();
+            let a = a.join().unwrap();
+            let (_, end) = transaction_marker_end(&log, 20, WalFlags::COMMIT_MARKER).unwrap();
+            assert!(
+                fp::synced_files()[&log] < end,
+                "A wrote B's late marker without syncing it"
+            );
+            finish_close.send(()).unwrap();
+            close.join().unwrap();
+            finish_b.send(()).unwrap();
+            (a, b.join().unwrap())
+        } else {
+            let b = wal.write_commit_marker(20);
+            finish_close.send(()).unwrap();
+            close.join().unwrap();
+            (a.join().unwrap(), b)
+        }
+    });
+
+    let reopened = tempfile::tempdir().unwrap();
+    std::fs::copy(&log, reopened.path().join(log.file_name().unwrap())).unwrap();
+    let rows = replayed(reopened.path());
+    let mut expected = vec![1];
+    for (txn, result) in [(10, a), (20, b)] {
+        let marker = transaction_marker_end(&log, txn, WalFlags::COMMIT_MARKER);
+        match result {
+            Ok(lsn) => {
+                let (record_lsn, end) = marker.unwrap();
+                assert_eq!(record_lsn, lsn);
+                assert!(end <= fp::synced_files()[&log]);
+                expected.push(txn);
+            }
+            Err(error) => assert!(
+                marker.is_none(),
+                "commit {txn} returned {error:?}, but marker {marker:?} remains and replay gave {rows:?}"
+            ),
+        }
+    }
+    assert_eq!(rows, expected);
+    check_synced_prefix(dir.path(), &expected);
+}
+
+#[test]
+fn before_wal_sync_can_commit_on_the_same_wal() {
+    if !in_full_round_child() {
+        return;
+    }
+    let _guard = fp::FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    fp::note_synced_files_under(Some(dir.path()));
+    let wal = Arc::new(wal(dir.path(), SyncMode::Full));
+    assert!(commit(&wal, 1));
+    insert(&wal, 10);
+    insert(&wal, 20);
+    let (done, nested) = mpsc::channel();
+    let same_wal = Arc::clone(&wal);
+    fp::before_wal_sync(move || done.send(same_wal.write_commit_marker(20)).unwrap());
+    let a = wal.write_commit_marker(10).unwrap();
+    let b = nested.try_recv().unwrap().unwrap();
+    let log = fp::synced_files().into_keys().next().unwrap();
+    assert!(marker_end(&log, a) < marker_end(&log, b));
+    check_synced_prefix(dir.path(), &[1, 10, 20]);
+    check_short_prefix(dir.path(), &log, b, &[1, 10]);
 }
 
 fn full_round_with_a_late_commit(fail: Option<&std::sync::atomic::AtomicBool>) {
@@ -572,7 +754,13 @@ fn full_rollback_bypasses_a_waiting_commit_round() {
     let log = fp::synced_files().into_keys().next().unwrap();
     insert(&wal, 30);
     let [a, b] = while_full_follower_waits(&wal, || {
-        wal.write_abort_marker(30).unwrap();
+        let lsn = wal.write_abort_marker(30).unwrap();
+        let (record_lsn, end) = transaction_marker_end(&log, 30, WalFlags::ABORT_MARKER).unwrap();
+        assert_eq!(record_lsn, lsn);
+        assert!(
+            end <= fp::synced_files()[&log],
+            "the abort marker is durable on return"
+        );
         check_synced_prefix(dir.path(), &[1, 10, 20]);
     });
     let (a, b) = (a.unwrap(), b.unwrap());
