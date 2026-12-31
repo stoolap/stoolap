@@ -948,6 +948,23 @@ pub(crate) fn seal_indexes_cleaned() {
 }
 
 thread_local! {
+    static SEAL_TOMBSTONES_CLEARED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next seal, under the table's fence, has
+/// cleared the tombstones of the rows it sealed
+pub fn in_seal_after_tombstones_cleared(hook: impl FnOnce() + 'static) {
+    SEAL_TOMBSTONES_CLEARED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn seal_tombstones_cleared() {
+    let hook = SEAL_TOMBSTONES_CLEARED_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+thread_local! {
     static JOIN_PROBE_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
