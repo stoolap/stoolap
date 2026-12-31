@@ -333,20 +333,24 @@ fn a_row_another_transaction_deleted_and_collected_while_prepared_is_a_write_con
 }
 
 /// From another thread: deletes the row and commits, collects its hot version
-/// and compacts; whether all of it was done and the tombstone was applied
+/// and compacts; whether all of it was done, the tombstone was applied and
+/// the volumes without the row were published
 fn delete_and_compact_away_apart(db: &Database, id: i64) -> bool {
     let db = db.clone();
     on_thread(move || {
         db.execute("DELETE FROM t WHERE id = $1", (id,)).unwrap();
         let (removed, applied) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+        let published = Rc::new(Cell::new(false));
         let slot = Rc::clone(&removed);
         stoolap::test_failpoints::after_gc_rows_removed(move || slot.set(true));
         db.execute("VACUUM", ()).unwrap();
         let slot = Rc::clone(&applied);
         stoolap::test_failpoints::after_compaction_dedup(move |pairs| slot.set(pairs));
+        let slot = Rc::clone(&published);
+        stoolap::test_failpoints::after_compaction_published(move || slot.set(true));
         db.engine().compact_for_test().unwrap();
-        (removed.get(), applied.get())
-    }) == Some((true, 1))
+        (removed.get(), applied.get(), published.get())
+    }) == Some((true, 1, true))
 }
 
 /// Rows 1 and 2 sealed in one volume and row 3 in another, then `sql` run
