@@ -163,6 +163,17 @@ fn a_nested_write_of_a_setter_that_fails_lets_its_volumes_go_outside_the_fence()
 }
 
 #[test]
+fn a_truncate_lets_its_volumes_go_outside_its_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seal_for_two_compactions(&db);
+    let before = volume_file_drops_by_fence();
+    assert_eq!(db.execute("TRUNCATE TABLE t", ()).unwrap(), 40);
+    let files = delta(volume_file_drops_by_fence(), before);
+    assert_eq!(files, (3, 0));
+}
+
+#[test]
 fn a_statement_that_is_not_nested_keeps_no_segment_map() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());

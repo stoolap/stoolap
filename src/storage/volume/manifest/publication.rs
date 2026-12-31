@@ -478,6 +478,8 @@ impl SegmentManager {
 
     /// Remove all segments and tombstones (for DROP TABLE / TRUNCATE).
     pub fn clear(&self) {
+        // The volumes go after the locks, and a TRUNCATE's after its fence
+        let _cleared = self.map(MapRoom::make());
         let _destruction = self.begin_destruction();
         {
             // The tombstones go while the manifest is held, so a persist
