@@ -1482,6 +1482,17 @@ pub(crate) fn hot_published() {
 thread_local! {
     static COLD_ROUND_SETTLED_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
     static COLD_ROUND_SNAPSHOT_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    static SETTLED_VOLUMES_READ_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+}
+
+/// Run once on this thread when its next cold round has read the volumes of
+/// the settled state and still holds the seal fence
+pub fn after_settled_volumes_read(hook: impl FnOnce() + 'static) {
+    SETTLED_VOLUMES_READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+pub(crate) fn settled_volumes_read() {
+    run_hook(&SETTLED_VOLUMES_READ_HOOK);
 }
 
 /// Run once on this thread when an UPDATE's cold round has read its
@@ -2116,6 +2127,7 @@ pub(super) fn reset() {
     HOT_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_ROUND_SETTLED_HOOK.with(|slot| *slot.borrow_mut() = None);
     COLD_ROUND_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = None);
+    SETTLED_VOLUMES_READ_HOOK.with(|slot| *slot.borrow_mut() = None);
     INSERT_COLD_SNAPSHOT_HOOK.with(|slot| *slot.borrow_mut() = None);
     INSERT_ROW_CLASSIFIED_HOOK.with(|slot| *slot.borrow_mut() = None);
     READ_PATHS.with(|paths| paths.borrow_mut().clear());

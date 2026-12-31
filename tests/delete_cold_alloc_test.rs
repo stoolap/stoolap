@@ -118,6 +118,27 @@ fn a_delete_allocates_nothing_deciding_a_round_under_the_fence() {
 }
 
 #[test]
+fn a_delete_over_many_volumes_allocates_nothing_under_the_fence() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = sealed_t(dir.path());
+    for id in 4..10 {
+        db.execute("INSERT INTO t VALUES (?, 0, 40)", (id,))
+            .unwrap();
+        db.engine().seal_for_test().unwrap();
+    }
+    assert_eq!(db.engine().volume_stats().len(), 7);
+    db.engine().cold_volumes_for_test("t");
+    let before = under_fence();
+    assert_eq!(db.execute("DELETE FROM t WHERE v >= 20", ()).unwrap(), 8);
+    assert_eq!(
+        under_fence() - before,
+        0,
+        "allocations while the DELETE read or decided a round under the seal fence"
+    );
+}
+
+#[test]
 fn a_delete_refused_for_a_column_change_allocates_nothing_under_the_fence() {
     let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();

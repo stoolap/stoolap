@@ -1283,6 +1283,21 @@ impl SegmentManager {
         (bounds, segs, ts)
     }
 
+    /// Lists the volumes registered now in the empty `ids`, holding none of
+    /// them; their number when `ids` has no room, which is not made under
+    /// the manifest's lock
+    pub(crate) fn list_segment_ids(
+        &self,
+        ids: &mut smallvec::SmallVec<[u64; 4]>,
+    ) -> std::result::Result<(), usize> {
+        let manifest = self.manifest.read();
+        if manifest.segments.len() > ids.capacity() {
+            return Err(manifest.segments.len());
+        }
+        ids.extend(manifest.segments.iter().map(|m| m.segment_id));
+        Ok(())
+    }
+
     /// Get the number of segments.
     pub fn segment_count(&self) -> usize {
         self.manifest.read().segments.len()

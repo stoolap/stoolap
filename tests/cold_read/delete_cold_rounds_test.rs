@@ -1025,6 +1025,32 @@ fn a_claim_a_statement_still_needs_stays_when_another_of_its_transaction_fails()
 }
 
 #[test]
+fn a_volume_retired_while_a_round_reads_the_settled_state_is_let_go_outside_the_fence() {
+    let _guard = FailpointGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seal_rows(&db, &[(1, 10), (3, 30)]);
+    seal_rows(&db, &[(5, 50)]);
+    db.engine().cold_volumes_for_test("t");
+    db.execute("PRAGMA COMPACT_THRESHOLD = 2", ()).unwrap();
+    let compactor = db.clone();
+    let done = Rc::new(Cell::new(None));
+    let slot = Rc::clone(&done);
+    stoolap::test_failpoints::after_settled_volumes_read(move || {
+        slot.set(on_thread(move || {
+            compactor.engine().compact_for_test().is_ok()
+        }));
+    });
+    let (files, stores) = (volume_file_drops_by_fence(), block_store_drops_by_fence());
+    let deleted = db.execute("DELETE FROM t WHERE v = 30", ()).unwrap();
+    let files = delta(volume_file_drops_by_fence(), files);
+    let stores = delta(block_store_drops_by_fence(), stores);
+    assert_eq!(done.get(), Some(true), "the compaction did not finish");
+    assert_eq!((deleted, db.engine().volume_stats().len()), (1, 1));
+    assert_eq!((files.1, stores.1), (0, 0), "let go under the seal fence");
+}
+
+#[test]
 fn a_row_another_commit_made_hot_before_its_tombstone_fails_the_delete_before_any_change() {
     let _guard = FailpointGuard::new();
     let dir = tempfile::tempdir().unwrap();

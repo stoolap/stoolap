@@ -154,10 +154,26 @@ impl SegmentedTable {
     }
 
     /// The generation and the volumes of a settled state, read together
-    /// under the fence
+    /// under the fence, which is let go while room for the volumes is made
     fn settled_state(mgr: &super::manifest::SegmentManager) -> (u64, smallvec::SmallVec<[u64; 4]>) {
-        let _fence = mgr.acquire_seal_read();
-        (mgr.seal_generation(), mgr.cold_snapshot().seg_ids)
+        let mut volumes = smallvec::SmallVec::new();
+        loop {
+            let fence = mgr.acquire_seal_read();
+            #[cfg(feature = "test-failpoints")]
+            let section = crate::storage::failpoints::volume::RecheckFenceSection::enter();
+            // The ids alone: a volume held here could be let go under the fence
+            let listed = mgr.list_segment_ids(&mut volumes);
+            #[cfg(any(test, feature = "test-failpoints"))]
+            crate::storage::failpoints::volume::settled_volumes_read();
+            let generation = mgr.seal_generation();
+            #[cfg(feature = "test-failpoints")]
+            drop(section);
+            drop(fence);
+            match listed {
+                Ok(()) => return (generation, volumes),
+                Err(registered) => volumes.reserve_exact(registered),
+            }
+        }
     }
 
     /// Refuses an insert through a handle whose schema the volumes moved past,
